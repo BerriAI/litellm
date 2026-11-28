@@ -239,8 +239,9 @@ def _answer_tool_calls(
             ConversationItemCreate(
                 item=FunctionCallOutputItem(
                     call_id=call.call_id,
-                    output=WeatherResult(city=WeatherArgs.model_validate_json(call.arguments).city, temperature_f=72)
-                    .model_dump_json(),
+                    output=WeatherResult(
+                        city=WeatherArgs.model_validate_json(call.arguments).city, temperature_f=72
+                    ).model_dump_json(),
                 )
             )
         )
@@ -333,14 +334,14 @@ def _voice_turn(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
     return (_session_turn(events),)
 
 
-def _weather_chunks() -> tuple[InputAudioBufferAppend, ...]:
+def _weather_pcm_chunks() -> tuple[bytes, ...]:
     with wave.open(str(QUESTION_WAV), "rb") as wav:
         assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, GA_INPUT_RATE), (
             "fixture must be mono PCM16 at 24 kHz"
         )
         pcm: Final = wav.readframes(wav.getnframes())
     size: Final = int(GA_INPUT_RATE * CHUNK_SECONDS) * 2
-    return tuple(_pcm_append(pcm[start : start + size]) for start in range(0, len(pcm), size))
+    return tuple(pcm[start : start + size] for start in range(0, len(pcm), size))
 
 
 def _live_transcription(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
@@ -349,8 +350,8 @@ def _live_transcription(clients: Clients, key: str, model: str) -> tuple[Turn, .
         config: Final = TranscriptionSessionConfig(audio=TranscriptionAudio(input=transcription))
         session.send(TranscriptionSessionUpdate(session=config))
         session.collect_until("session.updated", timeout=30)
-        for chunk in _weather_chunks():
-            session.send(chunk)
+        for chunk in _weather_pcm_chunks():
+            session.send(_pcm_append(chunk))
         session.send(InputAudioBufferCommit())
         events: Final = session.collect_until("conversation.item.input_audio_transcription.completed", timeout=60)
     completed: Final = TranscriptionCompleted.model_validate_json(events[-1].payload)

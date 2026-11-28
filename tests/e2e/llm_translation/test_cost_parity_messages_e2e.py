@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import base64
 import io
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.resources import files
 from itertools import chain
@@ -38,9 +38,12 @@ from llm_translation.cost_parity import (
     Clients,
     Deployment,
     Driver,
+    Interrupted,
     Observation,
     Pricing,
+    Rejected,
     Scenario,
+    Sent,
     Streaming,
     Turn,
     assert_rollups_reconcile,
@@ -53,6 +56,8 @@ from llm_translation.cost_parity import (
     until_cache_read,
 )
 from llm_translation.cost_parity_backends import (
+    BEDROCK_HAIKU_CUT_AFTER_CONTENT,
+    BEDROCK_HAIKU_CUT_BEFORE_FIRST_BYTE,
     BEDROCK_CONVERSE_HAIKU,
     BEDROCK_FABLE_CONVERSE_US_EAST_1,
     BEDROCK_FABLE_INVOKE_US_EAST_1,
@@ -87,7 +92,8 @@ from llm_translation.cost_parity_bridge import (
 from llm_translation.sdk_clients import NO_PROXY_CACHE, response_header
 from llm_translation.structured_output import SENTIMENT_OUTPUT_FORMAT, SENTIMENT_PROMPT
 from proxy_client import ProxyClient
-from pydantic import JsonValue, TypeAdapter
+from models import AnthropicMessagesBody, ChatMessage
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from reportlab.lib.pagesizes import LETTER
 from reportlab.pdfgen.canvas import Canvas
 from quota_management.spend_tracking.spend_e2e_client import SpendClient
@@ -242,6 +248,130 @@ def _streamed_turn(events: Sequence[RawMessageStreamEvent], call_id: str | None)
         ),
         header_cost=None,
     )
+
+
+CUT: Final = "llm_translation/test_messages_e2e.py::TestMessagesUpstreamStreamFailure"
+CUT_PROMPT: Final = "Count from 1 to 100, one number per line."
+
+
+class FrameUsage(BaseModel):
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+
+
+class FrameMessage(BaseModel):
+    usage: FrameUsage | None = None
+
+
+class StreamFrame(BaseModel):
+    type: str = ""
+    message: FrameMessage | None = None
+    usage: FrameUsage | None = None
+
+
+def _frame(data: str) -> StreamFrame | None:
+    try:
+        return StreamFrame.model_validate_json(data)
+    except ValidationError:
+        return None
+
+
+def _delivered_usage(frames: Sequence[StreamFrame]) -> Normalized:
+    """The usage the events delivered before the cut reported: input and cache counts
+    on message_start, output on the last message_delta if one arrived, else the
+    message_start count, which is what the proxy rebuilds from the relayed chunks."""
+    starts: Final = tuple(frame.message for frame in frames if frame.type == "message_start" and frame.message)
+    opening: Final = starts[0].usage if starts else None
+    closing: Final = tuple(frame.usage for frame in frames if frame.type == "message_delta" and frame.usage)
+    output_from: Final = closing[-1] if closing else opening
+    return messages_usage(
+        input_tokens=opening.input_tokens if opening else None,
+        output_tokens=output_from.output_tokens if output_from else None,
+        cache_read_input_tokens=opening.cache_read_input_tokens if opening else None,
+        cache_creation_input_tokens=opening.cache_creation_input_tokens if opening else None,
+    )
+
+
+def _drained(
+    stream: Iterable[RawMessageStreamEvent],
+) -> tuple[tuple[RawMessageStreamEvent, ...], anthropic.APIStatusError | None]:
+    received: Final[list[RawMessageStreamEvent]] = []  # mutable-ok: events delivered before the stream raises
+    try:
+        for event in stream:
+            received.append(event)
+    except anthropic.APIStatusError as cut:
+        return tuple(received), cut
+    return tuple(received), None
+
+
+def _cut_after_content_in_the_sdk(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
+    raw: Final = clients.sdk.anthropic(key).messages.with_raw_response.create(
+        model=model,
+        max_tokens=300,
+        stream=True,
+        messages=[{"role": "user", "content": CUT_PROMPT}],
+        extra_body=NO_PROXY_CACHE,
+    )
+    call_id: Final = response_header(raw.headers, CALL_ID)
+    events, cut = _drained(raw.parse())
+    assert events and events[0].type == "message_start", f"the stream did not open with message_start: {events[:1]}"
+    assert cut is not None, "the edge cut the upstream, yet the SDK stream ended without raising"
+    assert call_id, f"/v1/messages stream for {model} answered without x-litellm-call-id"
+    frames: Final = tuple(StreamFrame.model_validate_json(event.model_dump_json()) for event in events)
+    return (Interrupted(call_id=call_id, usage=_delivered_usage(frames)),)
+
+
+def _cut_after_content_as_sse(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
+    outcome: Final = clients.proxy.messages_stream(
+        key,
+        AnthropicMessagesBody(
+            model=model, max_tokens=300, stream=True, messages=[ChatMessage(role="user", content=CUT_PROMPT)]
+        ),
+    )
+    assert outcome.is_streaming and outcome.stream_error == "event: error", (
+        f"the cut stream was not an SSE stream ending in an error event: {outcome.status_code} {outcome.stream_error}"
+    )
+    assert outcome.call_id, f"/v1/messages stream for {model} answered without x-litellm-call-id"
+    frames: Final = tuple(frame for frame in map(_frame, outcome.stream_events) if frame is not None)
+    return (Interrupted(call_id=outcome.call_id, usage=_delivered_usage(frames)),)
+
+
+def _refused_before_the_first_byte(error: anthropic.APIStatusError) -> Rejected:
+    call_id: Final = response_header(error.response.headers, CALL_ID)
+    assert 500 <= error.status_code < 600, f"a hang-up before the first byte answered {error.status_code}"
+    assert call_id, f"the {error.status_code} answer carries no x-litellm-call-id"
+    return Rejected(call_id=call_id, status_code=error.status_code)
+
+
+def _cut_before_the_first_byte_in_the_sdk(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
+    messages: Final = clients.sdk.anthropic(key).messages
+    try:
+        messages.create(
+            model=model,
+            max_tokens=300,
+            stream=True,
+            messages=[{"role": "user", "content": CUT_PROMPT}],
+            extra_body=NO_PROXY_CACHE,
+        )
+    except anthropic.APIStatusError as error:
+        return (_refused_before_the_first_byte(error),)
+    return pytest.fail("the upstream hung up before its first byte, yet the SDK opened a stream")
+
+
+def _cut_before_the_first_byte_as_json(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
+    outcome: Final = clients.proxy.messages_stream(
+        key,
+        AnthropicMessagesBody(
+            model=model, max_tokens=300, stream=True, messages=[ChatMessage(role="user", content=CUT_PROMPT)]
+        ),
+    )
+    assert not outcome.is_streaming and 500 <= outcome.status_code < 600, (
+        f"a hang-up before the first byte answered {outcome.status_code} streaming={outcome.is_streaming}"
+    )
+    assert outcome.call_id, f"the {outcome.status_code} answer carries no x-litellm-call-id"
+    return (Rejected(call_id=outcome.call_id, status_code=outcome.status_code),)
 
 
 def _ask(
@@ -643,12 +773,16 @@ def _tool_result_of_only_tool_references(clients: Clients, key: str, model: str)
             ],
         },
     ]
-    raw: Final = clients.sdk.anthropic(key).with_options(timeout=180).messages.with_raw_response.create(
-        model=model,
-        max_tokens=64,
-        messages=[],
-        tools=[TOOL_SEARCH_TOOL, WEB_FETCH_TOOL, WEB_SEARCH_TOOL],
-        extra_body={**NO_PROXY_CACHE, "messages": conversation},
+    raw: Final = (
+        clients.sdk.anthropic(key)
+        .with_options(timeout=180)
+        .messages.with_raw_response.create(
+            model=model,
+            max_tokens=64,
+            messages=[],
+            tools=[TOOL_SEARCH_TOOL, WEB_FETCH_TOOL, WEB_SEARCH_TOOL],
+            extra_body={**NO_PROXY_CACHE, "messages": conversation},
+        )
     )
     return (_answered(raw.parse(), raw.headers),)
 
@@ -663,10 +797,12 @@ def _both(
     capabilities: tuple[Capability, ...] = (),
     variant: str = "",
     skip_reason: str | None = None,
+    edge_host: bool = False,
 ) -> tuple[Scenario, Scenario]:
     def build(pricing: Pricing) -> Scenario:
         return Scenario(
             endpoint="messages",
+            edge_host=edge_host,
             deployment=deployment,
             capability=capability,
             streaming=streaming,
@@ -686,6 +822,48 @@ CACHING: Final = (Capability.PROMPT_CACHING,)
 WEATHER_PROMPT: Final = "What is the weather in Paris? Use the tool."
 
 SCENARIOS: Final = (
+    *_both(
+        BEDROCK_HAIKU_CUT_AFTER_CONTENT,
+        "upstream_stream_failure",
+        "stream",
+        (f"{CUT}::test_interrupted_upstream_stream_raises_in_the_anthropic_sdk[bedrock_at_a_frame_boundary]",),
+        _cut_after_content_in_the_sdk,
+        variant="cut_after_content_sdk",
+        edge_host=True,
+    ),
+    *_both(
+        BEDROCK_HAIKU_CUT_AFTER_CONTENT,
+        "upstream_stream_failure",
+        "stream",
+        (f"{CUT}::test_interrupted_upstream_stream_is_an_anthropic_error_event[bedrock_at_a_frame_boundary]",),
+        _cut_after_content_as_sse,
+        variant="cut_after_content_sse",
+        edge_host=True,
+    ),
+    *_both(
+        BEDROCK_HAIKU_CUT_BEFORE_FIRST_BYTE,
+        "upstream_stream_failure",
+        "stream",
+        (
+            f"{CUT}::test_upstream_that_hangs_up_before_the_first_byte_raises_with_its_status_in_the_anthropic_sdk"
+            "[bedrock_before_the_first_byte]",
+        ),
+        _cut_before_the_first_byte_in_the_sdk,
+        variant="cut_before_first_byte_sdk",
+        edge_host=True,
+    ),
+    *_both(
+        BEDROCK_HAIKU_CUT_BEFORE_FIRST_BYTE,
+        "upstream_stream_failure",
+        "stream",
+        (
+            f"{CUT}::test_upstream_that_hangs_up_before_the_first_byte_is_a_json_error_with_its_status"
+            "[bedrock_before_the_first_byte]",
+        ),
+        _cut_before_the_first_byte_as_json,
+        variant="cut_before_first_byte_json",
+        edge_host=True,
+    ),
     *_both(
         FOUNDRY_HAIKU,
         "basic",

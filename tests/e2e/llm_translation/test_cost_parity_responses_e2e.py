@@ -12,15 +12,19 @@ write count, which none of these scenarios produce.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Final
+
+import base64
+import binascii
 
 import openai
 import pytest
 from coverage_registry.schema import LlmCapability
-from e2e_config import unique_marker
+from e2e_config import REQUEST_TIMEOUT, unique_marker
 from e2e_metadata import Capability
-from llm_translation.cost_oracle import MissingUsage, Normalized, responses_usage
+from llm_translation.cost_oracle import BilledUsage, MissingUsage, Normalized, responses_usage
 from llm_translation.cost_parity import (
     Clients,
     Deployment,
@@ -38,6 +42,8 @@ from llm_translation.cost_parity import (
 )
 from llm_translation.cost_parity_backends import (
     AZURE_NANO,
+    AZURE_NANO_CONTAINERS,
+    AZURE_NANO_CONTAINERS_DECOY,
     AZURE_NANO_DATED_GA_CHAT_API,
     AZURE_NANO_PREVIEW_API,
     AZURE_NANO_RESPONSES_API_OVERRIDE,
@@ -49,11 +55,13 @@ from llm_translation.sdk_clients import NO_PROXY_CACHE, response_header
 from openai.types.responses import (
     FunctionToolParam,
     Response,
+    ResponseCodeInterpreterToolCall,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
     ResponseInputParam,
     ResponseUsage,
 )
+from openai.types.responses.tool_param import CodeInterpreter
 from proxy_client import ProxyClient
 from quota_management.spend_tracking.spend_e2e_client import SpendClient
 
@@ -61,6 +69,13 @@ pytestmark = pytest.mark.e2e
 
 RESPONSES: Final = "llm_translation/test_responses_e2e.py::TestResponses"
 RETRIEVE: Final = "llm_translation/test_responses_retrieve_e2e.py::TestStoredResponseLifecycle"
+CANCEL: Final = "llm_translation/test_responses_retrieve_e2e.py::TestBackgroundResponseCancel"
+LONG_TASK: Final = "Write a numbered list counting from 1 to 400, one number per line, with a short word after each."
+SETTLEMENT_SUFFIX: Final = "_background_cost"
+CONTAINERS: Final = "llm_translation/test_containers_e2e.py::TestAzureContainerFiles"
+CODE_INTERPRETER: Final[CodeInterpreter] = {"type": "code_interpreter", "container": {"type": "auto"}}
+CODE_INTERPRETER_PROMPT: Final = "Use python to compute 6*7 and reply with just the number."
+AZURE_PROVIDER_QUERY: Final = MappingProxyType({"custom_llm_provider": "azure"})
 INSTRUCTIONS: Final = "You are a helpful assistant"
 CALL_ID: Final = "x-litellm-call-id"
 RESPONSE_COST: Final = "x-litellm-response-cost"
@@ -208,34 +223,185 @@ def _streamed_stored_turn(
     return _turn(completed[0].response, response_header(raw.headers, CALL_ID), None)
 
 
-def _stored_then_deleted(*, stream: bool) -> Driver:
+@dataclass(frozen=True, slots=True)
+class StoredResponses:
+    """The calls of a stored-response lifecycle, injected so its cleanup guarantee is
+    checkable without a provider. `create` reports each id the provider hands back
+    through the callback it is given; `retrieve` answers (status, call id); `delete`
+    answers its call id; `retrieve_missing` answers (HTTP status, call id) for a
+    response that should be gone."""
+
+    create: Callable[[Callable[[str], None]], Turn]
+    retrieve: Callable[[str], tuple[str, str | None]]
+    delete: Callable[[str], str | None]
+    retrieve_missing: Callable[[str], tuple[int, str | None]]
+
+
+def stored_then_deleted(calls: StoredResponses) -> Turn:
     """Mirrors the stored-response lifecycle baselines: create with store=True, read
     it back by the id the create returned, delete it, and see it gone. The id is
-    recorded the moment the provider hands it back (the response body, or the
-    stream's response.created event), before any header or usage check, and the
-    delete runs in `finally`, so no stored response outlives the scenario. The
-    retrieve, delete and gone-check call ids ride on the turn as follow-up calls:
-    each may log a row of its own, which attribution requires to bill 0 to the
-    scenario's team and user, and no other row may appear on the key."""
+    recorded the moment the provider hands it back, before any header or usage
+    check, and the delete runs in `finally`, so no stored response outlives the
+    scenario. The retrieve, delete and gone-check call ids ride on the turn as
+    follow-up calls: each may log a row of its own, which attribution requires to
+    bill 0 to the scenario's team and user, and no other row may appear on the key."""
+    created: Final[list[str]] = []  # mutable-ok: holds the id the provider returned so `finally` can delete it
+    followed_up: Final[list[str | None]] = []  # mutable-ok: follow-up call ids, known only once each call answers
+    try:
+        turn: Final = calls.create(created.append)
+        status, retrieve_call_id = calls.retrieve(turn.request_id)
+        followed_up.append(retrieve_call_id)
+        assert status == "completed", f"stored response {turn.request_id} not retrievable: {status}"
+    finally:
+        followed_up.extend(calls.delete(response_id) for response_id in created)
+    gone_status, gone_call_id = calls.retrieve_missing(turn.request_id)
+    assert 400 <= gone_status < 500, f"retrieve after delete expected a 4xx, got {gone_status}"
+    followed_up.append(gone_call_id)
+    return replace(turn, audit_call_ids=tuple(call_id for call_id in followed_up if call_id))
+
+
+def _sdk_stored_responses(clients: Clients, key: str, model: str, *, stream: bool) -> StoredResponses:
+    responses: Final = clients.sdk.openai(key).responses
+    send: Final = _streamed_stored_turn if stream else _stored_turn
+
+    def retrieve(response_id: str) -> tuple[str, str | None]:
+        raw: Final = responses.with_raw_response.retrieve(response_id)
+        return raw.parse().status or "", response_header(raw.headers, CALL_ID)
+
+    def delete(response_id: str) -> str | None:
+        return response_header(responses.with_raw_response.delete(response_id).headers, CALL_ID)
+
+    def retrieve_missing(response_id: str) -> tuple[int, str | None]:
+        try:
+            responses.retrieve(response_id)
+        except openai.APIStatusError as gone:
+            return gone.status_code, response_header(gone.response.headers, CALL_ID)
+        return 200, None
+
+    return StoredResponses(
+        create=lambda record: send(clients, key, model, f"Reply with one word. {unique_marker()}", record),
+        retrieve=retrieve,
+        delete=delete,
+        retrieve_missing=retrieve_missing,
+    )
+
+
+def _stored_then_deleted(*, stream: bool) -> Driver:
+    def drive(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
+        return (stored_then_deleted(_sdk_stored_responses(clients, key, model, stream=stream)),)
+
+    return drive
+
+
+def _cancelled_background(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
+    """The baseline's background create and cancel. Both calls are free: the proxy
+    prices a background create at nothing and a cancel as a read, and the first read
+    that sees the response terminal, here the cancel itself, settles it once as a
+    spend event filed under the client's id plus _background_cost, priced from the
+    usage the cancelled response reports
+    (proxy/response_api_endpoints/endpoints.py _bill_finished_background_response)."""
+    responses: Final = clients.sdk.openai(key).responses
+    created: Final = responses.with_raw_response.create(
+        model=model, input=f"{LONG_TASK} {unique_marker()}", background=True, extra_body=NO_PROXY_CACHE
+    )
+    queued: Final = created.parse()
+    assert queued.status in ("queued", "in_progress"), f"background response was not queued: {queued.status}"
+    cancel: Final = responses.with_raw_response.cancel(queued.id)
+    cancelled: Final = cancel.parse()
+    assert cancelled.status == "cancelled", f"cancel did not stop the response: {cancelled.status}"
+    follow_ups: Final = (response_header(created.headers, CALL_ID), response_header(cancel.headers, CALL_ID))
+    return (
+        Turn(
+            request_id=f"{queued.id}{SETTLEMENT_SUFFIX}",
+            call_id="",
+            usage=_billed(cancelled.usage),
+            header_cost=None,
+            audit_call_ids=tuple(call_id for call_id in follow_ups if call_id),
+        ),
+    )
+
+
+def _routing_envelope(container_id: str) -> str | None:
+    try:
+        envelope: Final = base64.b64decode(container_id.removeprefix("cntr_"), validate=True).decode()
+    except (binascii.Error, UnicodeDecodeError):
+        return None
+    return envelope if envelope.startswith("litellm:") else None
+
+
+def _native_container_id(container_id: str) -> str:
+    envelope: Final = _routing_envelope(container_id)
+    return container_id if envelope is None else envelope.rpartition("container_id:")[2]
+
+
+def _code_interpreter_response(clients: Clients, key: str, model: str, *, stream: bool) -> tuple[Response, Turn]:
+    responses: Final = clients.sdk.openai(key).with_options(timeout=3 * REQUEST_TIMEOUT).responses
+    if not stream:
+        raw: Final = responses.with_raw_response.create(
+            model=model,
+            input=CODE_INTERPRETER_PROMPT,
+            tools=[CODE_INTERPRETER],
+            tool_choice="required",
+            extra_body=NO_PROXY_CACHE,
+        )
+        answered: Final = raw.parse()
+        cost: Final = response_header(raw.headers, RESPONSE_COST)
+        return answered, _turn(answered, response_header(raw.headers, CALL_ID), cost)
+    streamed: Final = responses.with_raw_response.create(
+        model=model,
+        input=CODE_INTERPRETER_PROMPT,
+        tools=[CODE_INTERPRETER],
+        tool_choice="required",
+        stream=True,
+        extra_body=NO_PROXY_CACHE,
+    )
+    events: Final = tuple(streamed.parse())
+    assert events and isinstance(events[-1], ResponseCompletedEvent), "the stream did not end with response.completed"
+    completed: Final = events[-1].response
+    return completed, _turn(completed, response_header(streamed.headers, CALL_ID), None)
+
+
+def _with_sessions(usage: Normalized, sessions: int) -> Normalized:
+    return replace(usage, code_interpreter_sessions=sessions) if isinstance(usage, BilledUsage) else usage
+
+
+def _container_files(*, stream: bool) -> Driver:
+    """The baseline's code_interpreter response and container file round trip on a
+    service-account key, behind a decoy deployment. Every container the response
+    opened is one code_interpreter session the response bills, and each is deleted in
+    `finally`; the file upload, read and delete ride on the turn as follow-up calls."""
 
     def drive(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
-        responses: Final = clients.sdk.openai(key).responses
-        created: Final[list[str]] = []  # mutable-ok: holds the id the provider returned so `finally` can delete it
-        followed_up: Final[list[str]] = []  # mutable-ok: follow-up call ids, known only once each call answers
-        send: Final = _streamed_stored_turn if stream else _stored_turn
+        response, turn = _code_interpreter_response(clients, key, model, stream=stream)
+        calls: Final = tuple(item for item in response.output if isinstance(item, ResponseCodeInterpreterToolCall))
+        containers: Final = tuple(sorted(frozenset(_native_container_id(call.container_id) for call in calls)))
+        assert containers, f"no code_interpreter_call in the responses output: {response.output!r}"
+        client: Final = clients.sdk.openai(key)
+        followed_up: Final[list[str | None]] = []  # mutable-ok: follow-up call ids, known only once each call answers
         try:
-            turn: Final = send(clients, key, model, f"Reply with one word. {unique_marker()}", created.append)
-            retrieved: Final = responses.with_raw_response.retrieve(turn.request_id)
-            followed_up.append(response_header(retrieved.headers, CALL_ID) or "")
-            assert retrieved.parse().status == "completed", f"stored response not retrievable: {retrieved.parse()!r}"
+            payload: Final = f"hello from {unique_marker()}\n".encode()
+            uploaded: Final = client.containers.files.with_raw_response.create(
+                containers[0], file=("cost-parity.txt", payload), extra_query=AZURE_PROVIDER_QUERY
+            )
+            followed_up.append(response_header(uploaded.headers, CALL_ID))
+            fetched: Final = client.containers.files.content.with_raw_response.retrieve(
+                uploaded.parse().id, container_id=containers[0], extra_query=AZURE_PROVIDER_QUERY
+            )
+            followed_up.append(response_header(fetched.headers, CALL_ID))
+            assert fetched.content == payload, f"container file content differs from the upload: {fetched.content!r}"
         finally:
-            deletions: Final = tuple(responses.with_raw_response.delete(response_id) for response_id in created)
-            followed_up.extend(response_header(deleted.headers, CALL_ID) or "" for deleted in deletions)
-        with pytest.raises(openai.APIStatusError) as gone:
-            responses.retrieve(turn.request_id)
-        assert 400 <= gone.value.status_code < 500, f"retrieve after delete expected a 4xx: {gone.value!r}"
-        followed_up.append(response_header(gone.value.response.headers, CALL_ID) or "")
-        return (replace(turn, audit_call_ids=tuple(call_id for call_id in followed_up if call_id)),)
+            deletions: Final = tuple(
+                client.containers.with_raw_response.delete(container, extra_query=AZURE_PROVIDER_QUERY)
+                for container in containers
+            )
+            followed_up.extend(response_header(deleted.headers, CALL_ID) for deleted in deletions)
+        return (
+            replace(
+                turn,
+                usage=_with_sessions(turn.usage, len(containers)),
+                audit_call_ids=tuple(call_id for call_id in followed_up if call_id),
+            ),
+        )
 
     return drive
 
@@ -292,10 +458,19 @@ def _both(
     *,
     capabilities: tuple[Capability, ...] = (),
     variant: str = "",
+    settled: bool = False,
+    legs: tuple[Deployment, ...] = (),
+    legs_on_key: bool = True,
+    service_account_key: bool = False,
 ) -> tuple[Scenario, Scenario]:
     def build(pricing: Pricing) -> Scenario:
         return Scenario(
             endpoint="responses",
+            legs=legs,
+            legs_on_key=legs_on_key,
+            service_account_key=service_account_key,
+            call_id_in_metadata=not settled,
+            cost_header=not settled,
             deployment=deployment,
             capability=capability,
             streaming=streaming,
@@ -312,6 +487,37 @@ def _both(
 TOOLS: Final = (Capability.FUNCTION_CALLING,)
 
 SCENARIOS: Final = (
+    *_both(
+        AZURE_NANO_CONTAINERS,
+        "code_interpreter",
+        "nonstream",
+        (f"{CONTAINERS}::test_service_account_key_reads_container_file_by_native_id",),
+        _container_files(stream=False),
+        variant="container_files",
+        legs=(AZURE_NANO_CONTAINERS_DECOY,),
+        legs_on_key=False,
+        service_account_key=True,
+    ),
+    *_both(
+        AZURE_NANO_CONTAINERS,
+        "code_interpreter",
+        "stream",
+        (f"{CONTAINERS}::test_service_account_key_reads_container_file_created_by_a_streamed_response",),
+        _container_files(stream=True),
+        variant="container_files",
+        legs=(AZURE_NANO_CONTAINERS_DECOY,),
+        legs_on_key=False,
+        service_account_key=True,
+    ),
+    *_both(
+        AZURE_NANO,
+        "basic",
+        "nonstream",
+        (f"{CANCEL}::test_cancel_background_response[azure]",),
+        _cancelled_background,
+        variant="background_cancelled",
+        settled=True,
+    ),
     *_both(
         GEMINI_FLASH, "basic", "nonstream", (f"{RESPONSES}::test_responses_gemini_returns_completion",), _one_word()
     ),
@@ -391,10 +597,7 @@ SCENARIOS: Final = (
         AZURE_NANO_RESPONSES_API_OVERRIDE,
         "basic",
         "nonstream",
-        (
-            f"{RESPONSES}"
-            "::test_responses_azure_openai_responses_api_version_overrides_a_pre_responses_api_version",
-        ),
+        (f"{RESPONSES}::test_responses_azure_openai_responses_api_version_overrides_a_pre_responses_api_version",),
         _one_word(),
         variant="responses_api_version_override",
     ),

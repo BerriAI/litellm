@@ -230,3 +230,55 @@ def dashboard_module(cell: Cell) -> str:
 def loki_module_label(module: str) -> str:
     """Return the log-safe Loki label for a dashboard module."""
     return LOKI_MODULE_LABELS[module]
+
+
+class CostParityNode(BaseModel):
+    """One collected cost parity test node and the registry cell it covers."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    nodeid: str
+    cell: str
+
+
+class CostParityNodeMap(BaseModel):
+    """llm_cost_parity_nodes.json: the exact pytest nodeid of every cost parity check, so a
+    status join reads a node's outcome without parsing its name."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: Literal[1]
+    nodes: tuple[CostParityNode, ...]
+
+
+CostParityFamily = Literal["G", "V", "BC", "BI", "BC/BI", "BM", "BU", "AZ", "AF"]
+CostParityFlag = Literal["", "!S", "!C", "!D"]
+CostParityDisposition = Literal["mapped", "not_billable", "deferred", "blocked"]
+
+
+class CostParitySource(BaseModel):
+    """One baseline translation test node in cost parity scope. `mapped` names the cost
+    cells that mirror it; every other disposition carries the reason it has none.
+    `verification_gap` marks a mapped node whose live run waits on something outside
+    the cells, such as credentials the user deferred."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    nodeid: str
+    family: CostParityFamily
+    flag: CostParityFlag
+    disposition: CostParityDisposition
+    cells: tuple[str, ...] = ()
+    reason: str | None = None
+    verification_gap: str | None = None
+
+
+class CostParitySources(BaseModel):
+    """llm_cost_parity_sources.json: every in-scope baseline node collected at
+    `baseline_sha`, the cost parity denominator."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: Literal[1]
+    baseline_sha: str
+    sources: tuple[CostParitySource, ...]

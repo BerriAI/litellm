@@ -26,6 +26,7 @@ from e2e_http import (
     PartialBody,
     Success,
     ValidationError,
+    binary_outcome,
     classify,
     request_with_retry,
     streaming_outcome,
@@ -271,3 +272,42 @@ class TestSpendLogDecoding:
 
         assert isinstance(result, ValidationError)
         assert "guardrail_mode" in result.message
+
+
+@dataclass(frozen=True, slots=True)
+class FakeBinaryResponse:
+    chunks: Sequence[bytes]
+    status_code: int = 200
+    headers: Mapping[str, str] = MappingProxyType(
+        {"content-type": "application/vnd.amazon.eventstream", "x-litellm-call-id": "call-binary"}
+    )
+    text: str = ""
+
+    def iter_content(self, chunk_size: int) -> Iterator[bytes]:
+        assert self.status_code < 300, "an error body must not be streamed as content"
+        return iter(self.chunks)
+
+
+class TestBinaryOutcome:
+    def test_every_non_empty_chunk_is_joined_in_arrival_order_byte_for_byte(self) -> None:
+        resp: Final = FakeBinaryResponse(chunks=(b"\x00\xff\xfe", b"", b"\x89PNG\r\n", b"\x80"))
+
+        result: Final = binary_outcome(resp, chunk_size=8192)
+
+        assert result.content == b"\x00\xff\xfe\x89PNG\r\n\x80"
+        assert (result.chunk_count, result.total_bytes) == (3, 10)
+        assert result.call_id == "call-binary"
+        assert result.ok and result.error_body is None
+
+    def test_an_empty_stream_has_no_content_and_no_chunks(self) -> None:
+        result: Final = binary_outcome(FakeBinaryResponse(chunks=(b"", b"")), chunk_size=8192)
+
+        assert (result.content, result.chunk_count, result.total_bytes) == (b"", 0, 0)
+
+    def test_an_error_status_keeps_its_body_and_streams_nothing(self) -> None:
+        resp: Final = FakeBinaryResponse(chunks=(b"never read",), status_code=403, text="denied")
+
+        result: Final = binary_outcome(resp, chunk_size=8192)
+
+        assert (result.status_code, result.error_body) == (403, "denied")
+        assert (result.content, result.chunk_count, result.total_bytes) == (b"", 0, 0)

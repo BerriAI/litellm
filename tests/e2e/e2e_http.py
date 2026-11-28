@@ -185,7 +185,8 @@ class BinaryStream(BaseModel):
     Unlike StreamingResponse, which line-splits an SSE text body, this iterates the
     raw bytes with iter_content and reports how many non-empty chunks arrived and
     the total byte count, so a caller can assert customer-observable streaming
-    (multiple chunks, real bytes) without decoding the payload."""
+    (multiple chunks, real bytes), and keeps the joined body in `content` for a
+    caller that decodes a binary framing such as the AWS event stream."""
 
     status_code: int
     content_type: str | None = None
@@ -195,6 +196,7 @@ class BinaryStream(BaseModel):
     error_body: str | None = None
     chunk_count: int = 0
     total_bytes: int = 0
+    content: bytes = Field(default=b"", repr=False)
 
     @property
     def ok(self) -> bool:
@@ -218,7 +220,12 @@ class SseResponse(Protocol):
     def iter_lines(self) -> Iterator[bytes]: ...
 
 
-def _hdr(resp: SseResponse, name: str) -> str | None:
+class HeaderedResponse(Protocol):
+    @property
+    def headers(self) -> Mapping[str, str]: ...
+
+
+def _hdr(resp: HeaderedResponse, name: str) -> str | None:
     value = resp.headers.get(name)
     return value if isinstance(value, str) else None
 
@@ -895,30 +902,50 @@ def stream_binary(
     except requests.RequestException as exc:
         return BinaryStream(status_code=-1, error_body=str(exc)[:300])
     with resp:
-        content_type = _hdr(resp, "content-type")
-        call_id = _hdr(resp, "x-litellm-call-id")
-        transfer_encoding = _hdr(resp, "transfer-encoding")
-        content_length = _hdr(resp, "content-length")
-        if not (200 <= resp.status_code < 300):
-            return BinaryStream(
-                status_code=resp.status_code,
-                content_type=content_type,
-                call_id=call_id,
-                transfer_encoding=transfer_encoding,
-                content_length=content_length,
-                error_body=resp.text[:300],
-            )
-        raw_chunks = cast("Iterator[bytes]", resp.iter_content(chunk_size=chunk_size))
-        chunks = tuple(chunk for chunk in raw_chunks if chunk)
+        return binary_outcome(resp, chunk_size=chunk_size)
+
+
+class BinaryResponse(Protocol):
+    @property
+    def status_code(self) -> int: ...
+
+    @property
+    def headers(self) -> Mapping[str, str]: ...
+
+    @property
+    def text(self) -> str: ...
+
+    def iter_content(self, chunk_size: int) -> Iterator[bytes]: ...
+
+
+def binary_outcome(resp: BinaryResponse, *, chunk_size: int) -> BinaryStream:
+    """The BinaryStream a binary chunked response reads as: a non-2xx status keeps the
+    error body with the counts at zero, a 2xx keeps every non-empty chunk, counted and
+    joined in arrival order."""
+    content_type: Final = _hdr(resp, "content-type")
+    call_id: Final = _hdr(resp, "x-litellm-call-id")
+    transfer_encoding: Final = _hdr(resp, "transfer-encoding")
+    content_length: Final = _hdr(resp, "content-length")
+    if not (200 <= resp.status_code < 300):
         return BinaryStream(
             status_code=resp.status_code,
             content_type=content_type,
             call_id=call_id,
             transfer_encoding=transfer_encoding,
             content_length=content_length,
-            chunk_count=len(chunks),
-            total_bytes=sum(len(chunk) for chunk in chunks),
+            error_body=resp.text[:300],
         )
+    chunks: Final = tuple(chunk for chunk in resp.iter_content(chunk_size=chunk_size) if chunk)
+    return BinaryStream(
+        status_code=resp.status_code,
+        content_type=content_type,
+        call_id=call_id,
+        transfer_encoding=transfer_encoding,
+        content_length=content_length,
+        chunk_count=len(chunks),
+        total_bytes=sum(len(chunk) for chunk in chunks),
+        content=b"".join(chunks),
+    )
 
 
 def download(url: URL, *, headers: BaseModel, timeout: float = 60.0) -> StreamingResponse:

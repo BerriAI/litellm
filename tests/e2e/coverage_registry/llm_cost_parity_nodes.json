@@ -1214,6 +1214,78 @@
    "cell": "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.reconciliation_custom_rates_bridge_store_false"
   },
   {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[azure_openai-code_interpreter-nonstream-default-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.nonstream.calculation_default_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[azure_openai-code_interpreter-nonstream-default-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.nonstream.attribution_default_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[azure_openai-code_interpreter-nonstream-default-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.nonstream.reconciliation_default_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[azure_openai-code_interpreter-nonstream-custom-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.nonstream.calculation_custom_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[azure_openai-code_interpreter-nonstream-custom-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.nonstream.attribution_custom_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[azure_openai-code_interpreter-nonstream-custom-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.nonstream.reconciliation_custom_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[azure_openai-code_interpreter-stream-default-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.stream.calculation_default_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[azure_openai-code_interpreter-stream-default-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.stream.attribution_default_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[azure_openai-code_interpreter-stream-default-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.stream.reconciliation_default_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[azure_openai-code_interpreter-stream-custom-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.stream.calculation_custom_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[azure_openai-code_interpreter-stream-custom-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.stream.attribution_custom_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[azure_openai-code_interpreter-stream-custom-container_files]",
+   "cell": "llm.responses.azure_openai.code_interpreter.stream.reconciliation_custom_rates_container_files"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[azure_openai-basic-nonstream-default-background_cancelled]",
+   "cell": "llm.responses.azure_openai.basic.nonstream.calculation_default_rates_background_cancelled"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[azure_openai-basic-nonstream-default-background_cancelled]",
+   "cell": "llm.responses.azure_openai.basic.nonstream.attribution_default_rates_background_cancelled"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[azure_openai-basic-nonstream-default-background_cancelled]",
+   "cell": "llm.responses.azure_openai.basic.nonstream.reconciliation_default_rates_background_cancelled"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[azure_openai-basic-nonstream-custom-background_cancelled]",
+   "cell": "llm.responses.azure_openai.basic.nonstream.calculation_custom_rates_background_cancelled"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[azure_openai-basic-nonstream-custom-background_cancelled]",
+   "cell": "llm.responses.azure_openai.basic.nonstream.attribution_custom_rates_background_cancelled"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[azure_openai-basic-nonstream-custom-background_cancelled]",
+   "cell": "llm.responses.azure_openai.basic.nonstream.reconciliation_custom_rates_background_cancelled"
+  },
+  {
    "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[gemini-basic-nonstream-default]",
    "cell": "llm.responses.gemini.basic.nonstream.calculation_default_rates"
   },
@@ -1572,6 +1644,102 @@
   {
    "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[azure_openai-basic-stream-custom-stored]",
    "cell": "llm.responses.azure_openai.basic.stream.reconciliation_custom_rates_stored"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-upstream_stream_failure-stream-default-cut_after_content_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_default_rates_cut_after_content_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-upstream_stream_failure-stream-default-cut_after_content_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_default_rates_cut_after_content_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-upstream_stream_failure-stream-default-cut_after_content_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_default_rates_cut_after_content_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-upstream_stream_failure-stream-custom-cut_after_content_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_custom_rates_cut_after_content_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-upstream_stream_failure-stream-custom-cut_after_content_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_custom_rates_cut_after_content_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-upstream_stream_failure-stream-custom-cut_after_content_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_custom_rates_cut_after_content_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-upstream_stream_failure-stream-default-cut_after_content_sse]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_default_rates_cut_after_content_sse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-upstream_stream_failure-stream-default-cut_after_content_sse]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_default_rates_cut_after_content_sse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-upstream_stream_failure-stream-default-cut_after_content_sse]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_default_rates_cut_after_content_sse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-upstream_stream_failure-stream-custom-cut_after_content_sse]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_custom_rates_cut_after_content_sse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-upstream_stream_failure-stream-custom-cut_after_content_sse]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_custom_rates_cut_after_content_sse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-upstream_stream_failure-stream-custom-cut_after_content_sse]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_custom_rates_cut_after_content_sse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-upstream_stream_failure-stream-default-cut_before_first_byte_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_default_rates_cut_before_first_byte_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-upstream_stream_failure-stream-default-cut_before_first_byte_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_default_rates_cut_before_first_byte_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-upstream_stream_failure-stream-default-cut_before_first_byte_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_default_rates_cut_before_first_byte_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-upstream_stream_failure-stream-custom-cut_before_first_byte_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_custom_rates_cut_before_first_byte_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-upstream_stream_failure-stream-custom-cut_before_first_byte_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_custom_rates_cut_before_first_byte_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-upstream_stream_failure-stream-custom-cut_before_first_byte_sdk]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_custom_rates_cut_before_first_byte_sdk"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-upstream_stream_failure-stream-default-cut_before_first_byte_json]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_default_rates_cut_before_first_byte_json"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-upstream_stream_failure-stream-default-cut_before_first_byte_json]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_default_rates_cut_before_first_byte_json"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-upstream_stream_failure-stream-default-cut_before_first_byte_json]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_default_rates_cut_before_first_byte_json"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-upstream_stream_failure-stream-custom-cut_before_first_byte_json]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_custom_rates_cut_before_first_byte_json"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-upstream_stream_failure-stream-custom-cut_before_first_byte_json]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_custom_rates_cut_before_first_byte_json"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-upstream_stream_failure-stream-custom-cut_before_first_byte_json]",
+   "cell": "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_custom_rates_cut_before_first_byte_json"
   },
   {
    "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[azure_foundry-basic-nonstream-default]",
@@ -2846,6 +3014,54 @@
    "cell": "llm.bedrock_native.bedrock_invoke.basic.nonstream.reconciliation_custom_rates"
   },
   {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-basic-stream-default]",
+   "cell": "llm.bedrock_native.bedrock_converse.basic.stream.calculation_default_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-basic-stream-default]",
+   "cell": "llm.bedrock_native.bedrock_converse.basic.stream.attribution_default_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-basic-stream-default]",
+   "cell": "llm.bedrock_native.bedrock_converse.basic.stream.reconciliation_default_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-basic-stream-custom]",
+   "cell": "llm.bedrock_native.bedrock_converse.basic.stream.calculation_custom_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-basic-stream-custom]",
+   "cell": "llm.bedrock_native.bedrock_converse.basic.stream.attribution_custom_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-basic-stream-custom]",
+   "cell": "llm.bedrock_native.bedrock_converse.basic.stream.reconciliation_custom_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_invoke-basic-stream-default]",
+   "cell": "llm.bedrock_native.bedrock_invoke.basic.stream.calculation_default_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_invoke-basic-stream-default]",
+   "cell": "llm.bedrock_native.bedrock_invoke.basic.stream.attribution_default_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_invoke-basic-stream-default]",
+   "cell": "llm.bedrock_native.bedrock_invoke.basic.stream.reconciliation_default_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_invoke-basic-stream-custom]",
+   "cell": "llm.bedrock_native.bedrock_invoke.basic.stream.calculation_custom_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_invoke-basic-stream-custom]",
+   "cell": "llm.bedrock_native.bedrock_invoke.basic.stream.attribution_custom_rates"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_invoke-basic-stream-custom]",
+   "cell": "llm.bedrock_native.bedrock_invoke.basic.stream.reconciliation_custom_rates"
+  },
+  {
    "nodeid": "llm_translation/test_cost_parity_native_e2e.py::TestNativeAndEmbeddingsCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-input_validation-nonstream-default-missing_messages]",
    "cell": "llm.bedrock_native.bedrock_converse.input_validation.nonstream.calculation_default_rates_missing_messages"
   },
@@ -3660,6 +3876,270 @@
   {
    "nodeid": "llm_translation/test_cost_parity_realtime_e2e.py::TestRealtimeCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[azure_openai-basic-stream-custom-ga_text_turn]",
    "cell": "llm.realtime.azure_openai.basic.stream.reconciliation_custom_rates_ga_text_turn"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking-nonstream-default-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_default_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking-nonstream-default-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_default_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking-nonstream-default-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_default_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking-nonstream-custom-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_custom_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking-nonstream-custom-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_custom_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking-nonstream-custom-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_custom_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking-stream-default-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.stream.calculation_default_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking-stream-default-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.stream.attribution_default_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking-stream-default-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.stream.reconciliation_default_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking-stream-custom-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.stream.calculation_custom_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking-stream-custom-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.stream.attribution_custom_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking-stream-custom-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.stream.reconciliation_custom_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking_with_tool_use-nonstream-default-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.calculation_default_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking_with_tool_use-nonstream-default-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.attribution_default_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking_with_tool_use-nonstream-default-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.reconciliation_default_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking_with_tool_use-nonstream-custom-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.calculation_custom_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking_with_tool_use-nonstream-custom-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.attribution_custom_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking_with_tool_use-nonstream-custom-redacted_replay]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.reconciliation_custom_rates_redacted_replay"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[anthropic-thinking-nonstream-default-redacted_anthropic_to_invoke]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.calculation_default_rates_redacted_anthropic_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[anthropic-thinking-nonstream-default-redacted_anthropic_to_invoke]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.attribution_default_rates_redacted_anthropic_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[anthropic-thinking-nonstream-default-redacted_anthropic_to_invoke]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.reconciliation_default_rates_redacted_anthropic_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[anthropic-thinking-nonstream-custom-redacted_anthropic_to_invoke]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.calculation_custom_rates_redacted_anthropic_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[anthropic-thinking-nonstream-custom-redacted_anthropic_to_invoke]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.attribution_custom_rates_redacted_anthropic_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[anthropic-thinking-nonstream-custom-redacted_anthropic_to_invoke]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.reconciliation_custom_rates_redacted_anthropic_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[anthropic-thinking-nonstream-default-redacted_anthropic_to_converse]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.calculation_default_rates_redacted_anthropic_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[anthropic-thinking-nonstream-default-redacted_anthropic_to_converse]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.attribution_default_rates_redacted_anthropic_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[anthropic-thinking-nonstream-default-redacted_anthropic_to_converse]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.reconciliation_default_rates_redacted_anthropic_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[anthropic-thinking-nonstream-custom-redacted_anthropic_to_converse]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.calculation_custom_rates_redacted_anthropic_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[anthropic-thinking-nonstream-custom-redacted_anthropic_to_converse]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.attribution_custom_rates_redacted_anthropic_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[anthropic-thinking-nonstream-custom-redacted_anthropic_to_converse]",
+   "cell": "llm.chat_completions.anthropic.thinking.nonstream.reconciliation_custom_rates_redacted_anthropic_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_invoke-thinking-nonstream-default-redacted_invoke_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_default_rates_redacted_invoke_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_invoke-thinking-nonstream-default-redacted_invoke_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_default_rates_redacted_invoke_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_invoke-thinking-nonstream-default-redacted_invoke_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_default_rates_redacted_invoke_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_invoke-thinking-nonstream-custom-redacted_invoke_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_custom_rates_redacted_invoke_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_invoke-thinking-nonstream-custom-redacted_invoke_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_custom_rates_redacted_invoke_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_invoke-thinking-nonstream-custom-redacted_invoke_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_custom_rates_redacted_invoke_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_invoke-thinking-nonstream-default-redacted_invoke_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_default_rates_redacted_invoke_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_invoke-thinking-nonstream-default-redacted_invoke_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_default_rates_redacted_invoke_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_invoke-thinking-nonstream-default-redacted_invoke_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_default_rates_redacted_invoke_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_invoke-thinking-nonstream-custom-redacted_invoke_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_custom_rates_redacted_invoke_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_invoke-thinking-nonstream-custom-redacted_invoke_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_custom_rates_redacted_invoke_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_invoke-thinking-nonstream-custom-redacted_invoke_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_custom_rates_redacted_invoke_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_invoke-thinking-nonstream-default-redacted_invoke_to_converse]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_default_rates_redacted_invoke_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_invoke-thinking-nonstream-default-redacted_invoke_to_converse]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_default_rates_redacted_invoke_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_invoke-thinking-nonstream-default-redacted_invoke_to_converse]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_default_rates_redacted_invoke_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_invoke-thinking-nonstream-custom-redacted_invoke_to_converse]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_custom_rates_redacted_invoke_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_invoke-thinking-nonstream-custom-redacted_invoke_to_converse]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_custom_rates_redacted_invoke_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_invoke-thinking-nonstream-custom-redacted_invoke_to_converse]",
+   "cell": "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_custom_rates_redacted_invoke_to_converse"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking-nonstream-default-redacted_converse_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_default_rates_redacted_converse_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking-nonstream-default-redacted_converse_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_default_rates_redacted_converse_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking-nonstream-default-redacted_converse_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_default_rates_redacted_converse_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking-nonstream-custom-redacted_converse_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_custom_rates_redacted_converse_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking-nonstream-custom-redacted_converse_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_custom_rates_redacted_converse_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking-nonstream-custom-redacted_converse_to_anthropic]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_custom_rates_redacted_converse_to_anthropic"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking-nonstream-default-redacted_converse_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_default_rates_redacted_converse_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking-nonstream-default-redacted_converse_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_default_rates_redacted_converse_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking-nonstream-default-redacted_converse_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_default_rates_redacted_converse_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking-nonstream-custom-redacted_converse_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_custom_rates_redacted_converse_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking-nonstream-custom-redacted_converse_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_custom_rates_redacted_converse_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking-nonstream-custom-redacted_converse_to_invoke]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_custom_rates_redacted_converse_to_invoke"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking-nonstream-default-openai_encrypted_reasoning]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_default_rates_openai_encrypted_reasoning"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking-nonstream-default-openai_encrypted_reasoning]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_default_rates_openai_encrypted_reasoning"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking-nonstream-default-openai_encrypted_reasoning]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_default_rates_openai_encrypted_reasoning"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_converse-thinking-nonstream-custom-openai_encrypted_reasoning]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_custom_rates_openai_encrypted_reasoning"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_converse-thinking-nonstream-custom-openai_encrypted_reasoning]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_custom_rates_openai_encrypted_reasoning"
+  },
+  {
+   "nodeid": "llm_translation/test_cost_parity_redacted_thinking_e2e.py::TestRedactedThinkingCostParity::test_key_team_user_and_usage_export_spend_equal_the_spend_rows[bedrock_converse-thinking-nonstream-custom-openai_encrypted_reasoning]",
+   "cell": "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_custom_rates_openai_encrypted_reasoning"
   }
  ]
 }

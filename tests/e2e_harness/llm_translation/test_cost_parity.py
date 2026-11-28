@@ -7,17 +7,20 @@ test, or names one that drives another model, claims parity it does not have."""
 from __future__ import annotations
 
 import ast
-import contextlib
-import io
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+import base64
+import binascii
+import json
+import struct
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import chain, product
 from pathlib import Path
 from typing import Final, Literal
 
 import pytest
-from coverage_registry.registry import REGISTRY_DIR, load_registry
+from coverage_registry.cost_parity_artifacts import SCENARIOS
+from coverage_registry.registry import load_registry
 from coverage_registry.schema import LlmCell
 from e2e_http import (
     AbandonedRequest,
@@ -29,14 +32,6 @@ from e2e_http import (
     StreamingResponse,
     Success,
 )
-from junit_properties import covers_from_item
-from llm_translation import test_cost_parity_chat_completions_e2e as chat_suite
-from llm_translation import test_cost_parity_google_e2e as google_suite
-from llm_translation import test_cost_parity_messages_e2e as messages_suite
-from llm_translation import test_cost_parity_native_e2e as native_suite
-from llm_translation import test_cost_parity_realtime_e2e as realtime_suite
-from llm_translation import test_cost_parity_responses_e2e as responses_suite
-from llm_translation import test_cost_parity_units_e2e as units_suite
 from llm_translation.cost_oracle import BilledUsage, MissingUsage, Rates
 from llm_translation.cost_parity import (
     CHECKS,
@@ -44,6 +39,9 @@ from llm_translation.cost_parity import (
     Attribution,
     Check,
     Clients,
+    Deployment,
+    Interrupted,
+    Leg,
     Observation,
     Rejected,
     Scenario,
@@ -53,10 +51,14 @@ from llm_translation.cost_parity import (
     assert_turns_attributed,
     assert_turns_billed_at_rates,
 )
-from llm_translation.cost_parity_backends import GEMINI_FLASH
+from e2e_metadata import Provider
+from llm_translation.cost_parity_backends import BEDROCK_HAIKU, GEMINI_FLASH
+from llm_translation.test_cost_parity_native_e2e import converse_stream_usage, invoke_stream_usage
+from llm_translation.test_cost_parity_responses_e2e import StoredResponses, stored_then_deleted
+from botocore.eventstream import ChecksumMismatch
 from models import KeyInfo, KeyInfoResponse, SpendLogMetadata, SpendLogRow, SpendLogs
 from proxy_client import ProxyClient
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 from quota_management.spend_tracking.spend_e2e_client import (
     DailyActivityBreakdown,
     DailyActivityKeyBreakdown,
@@ -72,18 +74,8 @@ from quota_management.spend_tracking.spend_e2e_client import (
 )
 
 E2E_DIR: Final = Path(__file__).resolve().parents[2] / "e2e"
-SCENARIOS: Final[tuple[Scenario, ...]] = (
-    *chat_suite.SCENARIOS,
-    *google_suite.SCENARIOS,
-    *messages_suite.SCENARIOS,
-    *native_suite.SCENARIOS,
-    *realtime_suite.SCENARIOS,
-    *responses_suite.SCENARIOS,
-    *units_suite.SCENARIOS,
-)
 CELLS: Final[tuple[tuple[Scenario, Check], ...]] = tuple(product(SCENARIOS, CHECKS))
 
-NODES_FILE: Final = REGISTRY_DIR / "llm_cost_parity_nodes.json"
 
 CellView = tuple[tuple[str, ...], str, str, str, str, str, str | None, str | None]
 
@@ -183,54 +175,6 @@ def test_every_registered_scenario_runs_at_default_and_custom_rates() -> None:
     priced: Final = frozenset((_shape(scenario), scenario.pricing) for scenario in SCENARIOS)
 
     assert priced == expected
-
-
-class NodeCell(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    nodeid: str
-    cell: str
-
-
-class NodeMap(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    schema_version: Literal[1]
-    nodes: tuple[NodeCell, ...]
-
-
-class _CollectedCostNodes:
-    """Pytest plugin: every collected node with the registry cells it declares."""
-
-    def __init__(self) -> None:
-        self.nodes: tuple[tuple[str, tuple[str, ...]], ...] = ()
-
-    def pytest_collection_finish(self, session: pytest.Session) -> None:
-        self.nodes = tuple((item.nodeid, covers_from_item(item)) for item in session.items)
-
-
-def _collected(paths: frozenset[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    sink: Final = _CollectedCostNodes()
-    with contextlib.redirect_stdout(io.StringIO()):
-        exit_code: Final = pytest.main(
-            ["--collect-only", "-qq", "-p", "no:cacheprovider", "-p", "no:pytest-retry", *sorted(paths)],
-            plugins=[sink],
-        )
-    assert exit_code == pytest.ExitCode.OK, f"collecting the cost parity suites exited {exit_code}"
-    return sink.nodes
-
-
-def test_nodeid_map_matches_what_pytest_collects() -> None:
-    mapped: Final = NodeMap.model_validate_json(NODES_FILE.read_text()).nodes
-    files: Final = frozenset(str(E2E_DIR / node.nodeid.split("::", 1)[0]) for node in mapped)
-
-    collected: Final = _collected(files)
-
-    assert all(len(cells) == 1 for _, cells in collected), "every cost parity node must cover exactly one cell"
-    assert sorted((nodeid, cells[0]) for nodeid, cells in collected) == sorted(
-        (node.nodeid, node.cell) for node in mapped
-    )
-    assert sorted(node.cell for node in mapped) == sorted(scenario.cell_id(check) for scenario, check in CELLS)
 
 
 def _module_strings(tree: ast.Module) -> dict[str, str]:
@@ -387,7 +331,9 @@ WHO: Final = Attribution(
 )
 
 
-def _observation(*turns: Sent, scenario: Scenario | None = None) -> Observation:
+def _observation(
+    *turns: Sent, scenario: Scenario | None = None, legs: tuple[Leg, ...] = (), who: Attribution = WHO
+) -> Observation:
     return Observation(
         scenario=scenario
         or Scenario(
@@ -399,14 +345,15 @@ def _observation(*turns: Sent, scenario: Scenario | None = None) -> Observation:
             sources=(),
             drive=_never_driven,
         ),
-        attribution=WHO,
+        attribution=who,
         rates=RATES,
         started=datetime(2026, 1, 1, tzinfo=timezone.utc),
         turns=turns or (TURN,),
+        legs=legs,
     )
 
 
-def _row(request_id: str, spend: float, **fields: str | None) -> SpendLogRow:
+def _row(request_id: str, spend: float, call_id: str = "call-1", **fields: str | None) -> SpendLogRow:
     return SpendLogRow.model_validate(
         {
             "request_id": request_id,
@@ -420,7 +367,7 @@ def _row(request_id: str, spend: float, **fields: str | None) -> SpendLogRow:
             "custom_llm_provider": GEMINI_FLASH.custom_llm_provider,
             "prompt_tokens": USAGE.input_tokens,
             "completion_tokens": USAGE.output_tokens,
-            "metadata": SpendLogMetadata(litellm_call_id=TURN.call_id).model_dump(),
+            "metadata": SpendLogMetadata(litellm_call_id=call_id).model_dump(),
             **fields,
         }
     )
@@ -464,9 +411,7 @@ class CannedProxy:
     def open_stream(self, path: str, *, headers: BaseModel, json: BaseModel) -> StreamHead:
         return pytest.fail(f"the checks only read, yet streamed {path}")
 
-    def stream_binary(
-        self, path: str, *, headers: BaseModel, json: BaseModel, chunk_size: int = 8192
-    ) -> BinaryStream:
+    def stream_binary(self, path: str, *, headers: BaseModel, json: BaseModel, chunk_size: int = 8192) -> BinaryStream:
         return pytest.fail(f"the checks only read, yet streamed {path}")
 
     def send(
@@ -501,9 +446,7 @@ class CannedProxy:
     ) -> Result[R]:
         return pytest.fail(f"the checks only read, yet sent PATCH {path}")
 
-    def put[R: BaseModel](
-        self, path: str, *, headers: BaseModel, json: BaseModel, response_type: type[R]
-    ) -> Result[R]:
+    def put[R: BaseModel](self, path: str, *, headers: BaseModel, json: BaseModel, response_type: type[R]) -> Result[R]:
         return pytest.fail(f"the checks only read, yet sent PUT {path}")
 
     def probe(self, path: str, *, params: BaseModel, headers: BaseModel | None = None) -> ProbeResult:
@@ -662,9 +605,7 @@ def test_a_zero_spend_scenario_reconciles_against_counters_that_stayed_at_zero()
             "counts 1 requests for the 2 spend rows",
             id="export_skips_a_row",
         ),
-        pytest.param(
-            _proxy((TURN_ROW,), export=(1, TOTAL * 2)), "aggregated spend", id="export_spend_drifts"
-        ),
+        pytest.param(_proxy((TURN_ROW,), export=(1, TOTAL * 2)), "aggregated spend", id="export_spend_drifts"),
         pytest.param(
             _proxy((TURN_ROW,), rollups=(TOTAL, TOTAL * 2, TOTAL)),
             "/team/info",
@@ -692,3 +633,342 @@ def test_a_zero_spend_scenario_fails_reconciliation_when_a_counter_moved() -> No
 
     with pytest.raises(AssertionError, match="/key/info"):
         assert_rollups_reconcile(SpendClient(proxy), _observation(REFUSED), ((REFUSED_ROW,),))
+
+
+@dataclass(frozen=True, slots=True)
+class FakeStoredResponses:
+    """Stands in for the provider's stored responses: `fail_at` names the call that
+    raises, and `deleted` records what the lifecycle cleaned up."""
+
+    fail_at: Literal["create_before_id", "create_after_id", "retrieve", "none"] = "none"
+    still_there_after_delete: bool = False
+    deleted: list[str] = field(default_factory=list)  # mutable-ok: the fake's record of the deletes it received
+
+    def create(self, record: Callable[[str], None]) -> Turn:
+        if self.fail_at == "create_before_id":
+            raise ConnectionError("the create never answered")
+        record("resp_stored")
+        if self.fail_at == "create_after_id":
+            raise AssertionError("the create answered without x-litellm-call-id")
+        return Turn(request_id="resp_stored", call_id="call-create", usage=USAGE, header_cost=None)
+
+    def retrieve(self, response_id: str) -> tuple[str, str | None]:
+        if self.fail_at == "retrieve":
+            raise ConnectionError(f"retrieving {response_id} failed")
+        return "completed", "call-retrieve"
+
+    def delete(self, response_id: str) -> str | None:
+        self.deleted.append(response_id)
+        return "call-delete"
+
+    def retrieve_missing(self, response_id: str) -> tuple[int, str | None]:
+        return (200, None) if self.still_there_after_delete else (404, "call-gone")
+
+    def calls(self) -> StoredResponses:
+        return StoredResponses(
+            create=self.create, retrieve=self.retrieve, delete=self.delete, retrieve_missing=self.retrieve_missing
+        )
+
+
+def test_a_stored_response_lifecycle_deletes_what_it_created_and_reports_each_follow_up_call() -> None:
+    provider: Final = FakeStoredResponses()
+
+    turn: Final = stored_then_deleted(provider.calls())
+
+    assert provider.deleted == ["resp_stored"]
+    assert turn.audit_call_ids == ("call-retrieve", "call-delete", "call-gone")
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "error"),
+    [
+        pytest.param("create_after_id", AssertionError, id="create_check_fails"),
+        pytest.param("retrieve", ConnectionError, id="retrieve_fails"),
+    ],
+)
+def test_a_stored_response_is_deleted_when_the_scenario_fails_after_its_create(
+    fail_at: Literal["create_after_id", "retrieve"], error: type[Exception]
+) -> None:
+    provider: Final = FakeStoredResponses(fail_at=fail_at)
+
+    with pytest.raises(error):
+        stored_then_deleted(provider.calls())
+
+    assert provider.deleted == ["resp_stored"]
+
+
+def test_nothing_is_deleted_when_the_create_never_returned_an_id() -> None:
+    provider: Final = FakeStoredResponses(fail_at="create_before_id")
+
+    with pytest.raises(ConnectionError):
+        stored_then_deleted(provider.calls())
+
+    assert provider.deleted == []
+
+
+def test_a_stored_response_still_retrievable_after_its_delete_fails_the_scenario() -> None:
+    provider: Final = FakeStoredResponses(still_there_after_delete=True)
+
+    with pytest.raises(AssertionError, match="expected a 4xx"):
+        stored_then_deleted(provider.calls())
+
+    assert provider.deleted == ["resp_stored"]
+
+
+CUT: Final = Interrupted(call_id="call-cut", usage=USAGE)
+CUT_ROW: Final = _row(CUT.request_id, TOTAL, status="failure")
+
+
+def test_a_stream_cut_after_content_bills_its_delivered_usage_on_one_failure_row() -> None:
+    observation: Final = _observation(CUT)
+
+    assert_turns_billed_at_rates(observation, ((CUT_ROW,),))
+    assert_turns_attributed(_proxy((CUT_ROW,)), observation, ((CUT_ROW,),))
+
+
+def test_a_cut_stream_whose_failure_row_bills_nothing_fails_calculation() -> None:
+    with pytest.raises(AssertionError, match="partial usage"):
+        assert_turns_billed_at_rates(_observation(CUT), ((_row(CUT.request_id, 0.0, status="failure"),),))
+
+
+@pytest.mark.parametrize(
+    ("row", "failure"),
+    [
+        pytest.param(_row(CUT.request_id, TOTAL), "status", id="logged_as_success"),
+        pytest.param(_row(CUT.request_id, TOTAL, status="failure", user="user-b"), "'user'", id="other_user"),
+    ],
+)
+def test_a_cut_stream_whose_failure_row_is_misfiled_fails_attribution(row: SpendLogRow, failure: str) -> None:
+    with pytest.raises(AssertionError, match=failure):
+        assert_turns_attributed(_proxy((row,)), _observation(CUT), ((row,),))
+
+
+REPLAY_RATES: Final = Rates(input=2e-6, output=8e-6)
+REPLAY_LEG: Final = Leg(deployment=GEMINI_FLASH, model="replay-model", model_id="dep-b", rates=REPLAY_RATES)
+REPLAYED_TOTAL: Final = 100 * 2e-6 + 20 * 8e-6
+REPLAYED: Final = Turn(request_id="chatcmpl-2", call_id="call-2", usage=USAGE, header_cost=REPLAYED_TOTAL, leg=1)
+
+
+def _replayed_row(spend: float, **fields: str | None) -> SpendLogRow:
+    return _row(
+        REPLAYED.request_id,
+        spend,
+        call_id=REPLAYED.call_id,
+        **{"model_id": "dep-b", "model_group": "replay-model", **fields},
+    )
+
+
+def test_each_turn_is_priced_and_attributed_by_the_leg_that_served_it() -> None:
+    observation: Final = _observation(TURN, REPLAYED, legs=(REPLAY_LEG,))
+    replayed: Final = _replayed_row(REPLAYED_TOTAL)
+
+    assert_turns_billed_at_rates(observation, ((TURN_ROW,), (replayed,)))
+    assert_turns_attributed(_proxy((TURN_ROW, replayed)), observation, ((TURN_ROW,), (replayed,)))
+
+
+def test_a_replayed_turn_priced_at_the_first_legs_rates_fails_calculation() -> None:
+    observation: Final = _observation(TURN, REPLAYED, legs=(REPLAY_LEG,))
+
+    with pytest.raises(AssertionError, match="independent price"):
+        assert_turns_billed_at_rates(observation, ((TURN_ROW,), (_replayed_row(TOTAL),)))
+
+
+@pytest.mark.parametrize(
+    ("row", "failure"),
+    [
+        pytest.param(_replayed_row(REPLAYED_TOTAL, model_id="dep-a"), "model_id", id="first_deployment"),
+        pytest.param(_replayed_row(REPLAYED_TOTAL, model_group="cost-model"), "model_group", id="first_group"),
+    ],
+)
+def test_a_replayed_turn_filed_under_the_first_leg_fails_attribution(row: SpendLogRow, failure: str) -> None:
+    observation: Final = _observation(TURN, REPLAYED, legs=(REPLAY_LEG,))
+
+    with pytest.raises(AssertionError, match=failure):
+        assert_turns_attributed(_proxy((TURN_ROW, row)), observation, ((TURN_ROW,), (row,)))
+
+
+SERVICE_ACCOUNT: Final = Attribution(
+    key=WHO.key, token=WHO.token, team_id=WHO.team_id, user_id=None, model=WHO.model, model_id=WHO.model_id
+)
+
+
+def test_a_service_account_key_files_its_rows_and_rollups_under_no_user() -> None:
+    teamed: Final = _row(TURN.request_id, TOTAL, user=None)
+    observation: Final = _observation(TURN, who=SERVICE_ACCOUNT)
+
+    assert_turns_attributed(_proxy((teamed,)), observation, ((teamed,),))
+    assert_rollups_reconcile(SpendClient(_proxy((teamed,), rollups=(TOTAL, TOTAL, 0.0))), observation, ((teamed,),))
+    with pytest.raises(AssertionError, match="'user'"):
+        assert_turns_attributed(_proxy((TURN_ROW,)), observation, ((TURN_ROW,),))
+
+
+def _event_header(name: str, value: str) -> bytes:
+    encoded: Final = value.encode()
+    return bytes([len(name)]) + name.encode() + bytes([7]) + struct.pack(">H", len(encoded)) + encoded
+
+
+def _aws_frame(payload: bytes, *, event_type: str = "", message_type: str = "event") -> bytes:
+    """One AWS event stream message: prelude, its CRC32, headers, payload, message CRC32."""
+    headers: Final = _event_header(":message-type", message_type) + (
+        _event_header(":event-type", event_type) if event_type else _event_header(":exception-type", "throttling")
+    )
+    prelude: Final = struct.pack(">II", 16 + len(headers) + len(payload), len(headers))
+    head: Final = prelude + struct.pack(">I", binascii.crc32(prelude))
+    body: Final = head + headers + payload
+    return body + struct.pack(">I", binascii.crc32(body))
+
+
+def _json_frame(event_type: str, payload: object) -> bytes:
+    return _aws_frame(json.dumps(payload).encode(), event_type=event_type)
+
+
+def _invoke_chunk(event: object) -> bytes:
+    return _json_frame("chunk", {"bytes": base64.b64encode(json.dumps(event).encode()).decode()})
+
+
+CONVERSE_STREAM: Final = b"".join(
+    (
+        _json_frame("messageStart", {"role": "assistant"}),
+        _json_frame("contentBlockDelta", {"delta": {"text": "Hi"}, "contentBlockIndex": 0}),
+        _json_frame("messageStop", {"stopReason": "end_turn"}),
+        _json_frame("metadata", {"usage": {"inputTokens": 12, "outputTokens": 5, "cacheReadInputTokens": 3}}),
+    )
+)
+
+
+def test_converse_stream_usage_is_the_metadata_events_counts() -> None:
+    usage: Final = converse_stream_usage(CONVERSE_STREAM)
+
+    assert usage == BilledUsage(input_tokens=15, output_tokens=5, cache_read_tokens=3)
+
+
+def test_a_converse_stream_without_a_metadata_event_has_no_billable_usage() -> None:
+    usage: Final = converse_stream_usage(_json_frame("messageStart", {"role": "assistant"}))
+
+    assert isinstance(usage, MissingUsage)
+
+
+def test_a_corrupted_event_stream_frame_fails_instead_of_billing_nothing() -> None:
+    corrupted: Final = CONVERSE_STREAM[:-1] + bytes([CONVERSE_STREAM[-1] ^ 0xFF])
+
+    with pytest.raises(ChecksumMismatch):
+        converse_stream_usage(corrupted)
+
+
+def test_an_exception_frame_fails_the_turn() -> None:
+    with pytest.raises(AssertionError, match="exception frames"):
+        converse_stream_usage(CONVERSE_STREAM + _aws_frame(b'{"message":"slow down"}', message_type="exception"))
+
+
+def test_invoke_stream_usage_reads_input_on_message_start_and_the_last_cumulative_output() -> None:
+    stream: Final = b"".join(
+        (
+            _invoke_chunk(
+                {"type": "message_start", "message": {"usage": {"input_tokens": 20, "cache_read_input_tokens": 4}}}
+            ),
+            _invoke_chunk({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}}),
+            _invoke_chunk({"type": "message_delta", "usage": {"output_tokens": 2}}),
+            _invoke_chunk({"type": "message_delta", "usage": {"output_tokens": 9}}),
+        )
+    )
+
+    usage: Final = invoke_stream_usage(stream)
+
+    assert usage == BilledUsage(input_tokens=24, output_tokens=9, cache_read_tokens=4)
+
+
+def test_an_invoke_stream_without_message_start_has_no_billable_usage() -> None:
+    usage: Final = invoke_stream_usage(_invoke_chunk({"type": "message_delta", "usage": {"output_tokens": 9}}))
+
+    assert isinstance(usage, MissingUsage)
+
+
+NATIVE_TURN: Final = Turn(request_id="call-native", call_id="call-native", usage=USAGE, header_cost=TOTAL)
+NATIVE_ROW: Final = _row("resp-provider", TOTAL, call_id="call-native")
+
+
+def test_a_row_filed_under_the_providers_id_is_the_turn_it_carries_the_call_id_of() -> None:
+    observation: Final = _observation(NATIVE_TURN)
+
+    assert_turns_attributed(_proxy((NATIVE_ROW,)), observation, ((NATIVE_ROW,),))
+    assert_rollups_reconcile(SpendClient(_proxy((NATIVE_ROW,))), observation, ((NATIVE_ROW,),))
+
+
+@pytest.mark.parametrize(
+    ("resolved", "key_rows", "failure"),
+    [
+        pytest.param(
+            (_row("resp-provider", TOTAL, call_id="call-other"),),
+            (_row("resp-provider", TOTAL, call_id="call-other"),),
+            "litellm_call_id",
+            id="another_calls_row",
+        ),
+        pytest.param((NATIVE_ROW,), (NATIVE_ROW, NATIVE_ROW), "other than one row", id="row_logged_twice"),
+        pytest.param((NATIVE_ROW, NATIVE_ROW), (NATIVE_ROW,), "exactly one spend row", id="lookup_resolved_two"),
+        pytest.param(
+            (NATIVE_ROW,),
+            (NATIVE_ROW, _row("resp-provider", 0.0, call_id="call-stray")),
+            "neither its turns",
+            id="unexplained_row_under_the_same_id",
+        ),
+    ],
+)
+def test_a_natively_filed_row_fails_attribution_without_an_exact_call_id_match(
+    resolved: tuple[SpendLogRow, ...], key_rows: tuple[SpendLogRow, ...], failure: str
+) -> None:
+    with pytest.raises(AssertionError, match=failure):
+        assert_turns_attributed(_proxy(key_rows), _observation(NATIVE_TURN), (resolved,))
+
+
+def test_a_follow_up_row_filed_under_the_turns_id_counts_as_its_follow_up_call() -> None:
+    follow_up: Final = _row("resp-provider", 0.0, call_id="call-retrieve")
+    observation: Final = _observation(
+        Turn(
+            request_id="call-native",
+            call_id="call-native",
+            usage=USAGE,
+            header_cost=TOTAL,
+            audit_call_ids=("call-retrieve",),
+        )
+    )
+
+    assert_turns_attributed(_proxy((NATIVE_ROW, follow_up)), observation, ((NATIVE_ROW,),))
+
+
+def _legged(*legs: Deployment, legs_on_key: bool = True) -> Scenario:
+    return Scenario(
+        endpoint="chat_completions",
+        deployment=GEMINI_FLASH,
+        capability="thinking",
+        streaming="nonstream",
+        pricing="default",
+        sources=(),
+        drive=_never_driven,
+        legs=legs,
+        legs_on_key=legs_on_key,
+    )
+
+
+def test_a_mixed_route_subject_names_every_provider_and_model_its_turns_reach() -> None:
+    subject: Final = _legged(BEDROCK_HAIKU).subject()
+
+    assert subject.providers == (Provider.GEMINI, Provider.BEDROCK)
+    assert subject.models == (GEMINI_FLASH.backend, BEDROCK_HAIKU.backend)
+
+
+def test_a_leg_on_the_scenarios_own_route_adds_no_duplicate_provider_or_model() -> None:
+    subject: Final = _legged(GEMINI_FLASH).subject()
+
+    assert (subject.providers, subject.models) == ((Provider.GEMINI,), (GEMINI_FLASH.backend,))
+
+
+def test_a_decoy_kept_off_the_key_is_not_named_in_the_subject() -> None:
+    subject: Final = _legged(BEDROCK_HAIKU, legs_on_key=False).subject()
+
+    assert (subject.providers, subject.models) == ((Provider.GEMINI,), (GEMINI_FLASH.backend,))
+
+
+def test_the_anthropic_to_invoke_replay_is_filed_under_both_providers() -> None:
+    replay: Final = next(scenario for scenario in SCENARIOS if scenario.variant == "redacted_anthropic_to_invoke")
+
+    assert replay.subject().providers == (Provider.ANTHROPIC, Provider.BEDROCK)

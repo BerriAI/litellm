@@ -12,14 +12,16 @@ A request the provider refuses is a Rejected turn: one failure row, billed zero.
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
 from typing import Final
 
 import openai
 import pytest
+from botocore.eventstream import EventStreamBuffer
 from coverage_registry.schema import LlmCapability
 from e2e_config import unique_marker
-from e2e_http import StreamingResponse
+from e2e_http import BinaryStream, StreamingResponse
 from e2e_metadata import Capability
 from llm_translation.cost_oracle import Normalized, chat_usage, messages_usage
 from llm_translation.cost_parity import (
@@ -50,7 +52,7 @@ from llm_translation.cost_parity_backends import (
 from llm_translation.sdk_clients import NO_PROXY_CACHE, response_header
 from models import ChatBody, ChatMessage, ChatResponse
 from proxy_client import ProxyClient
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from quota_management.spend_tracking.spend_e2e_client import SpendClient
 
 pytestmark = pytest.mark.e2e
@@ -119,6 +121,91 @@ class InvokeUsage(BaseModel):
 
 class InvokeReply(BaseModel):
     usage: InvokeUsage | None = None
+
+
+class FrameHeaders(BaseModel):
+    message_type: str = Field(default="event", alias=":message-type")
+    event_type: str = Field(default="", alias=":event-type")
+    exception_type: str = Field(default="", alias=":exception-type")
+
+
+class ConverseStreamMetadata(BaseModel):
+    usage: ConverseUsage | None = None
+
+
+class InvokeChunk(BaseModel):
+    encoded: str = Field(alias="bytes")
+
+
+class InvokeStreamMessage(BaseModel):
+    usage: InvokeUsage | None = None
+
+
+class InvokeStreamEvent(BaseModel):
+    type: str
+    message: InvokeStreamMessage | None = None
+    usage: InvokeUsage | None = None
+
+
+def event_frames(body: bytes) -> tuple[tuple[str, bytes], ...]:
+    """The AWS event stream frames of a native streaming answer as (event type,
+    payload), decoded with botocore; an exception frame fails the turn."""
+    buffer: Final = EventStreamBuffer()
+    buffer.add_data(body)
+    frames: Final = tuple((FrameHeaders.model_validate(message.headers), message.payload) for message in buffer)
+    errors: Final = tuple(
+        (headers.exception_type, payload) for headers, payload in frames if headers.message_type != "event"
+    )
+    assert not errors, f"the native stream carried exception frames: {errors}"
+    return tuple((headers.event_type, payload) for headers, payload in frames)
+
+
+def converse_stream_usage(body: bytes) -> Normalized:
+    """converse-stream reports the call's usage once, on its metadata event."""
+    payloads: Final = tuple(payload for kind, payload in event_frames(body) if kind == "metadata")
+    metadata: Final = tuple(ConverseStreamMetadata.model_validate_json(payload) for payload in payloads)
+    usage: Final = metadata[-1].usage if metadata and metadata[-1].usage else ConverseUsage()
+    return messages_usage(
+        input_tokens=usage.inputTokens,
+        output_tokens=usage.outputTokens,
+        cache_read_input_tokens=usage.cacheReadInputTokens,
+        cache_creation_input_tokens=usage.cacheWriteInputTokens,
+    )
+
+
+def _invoke_stream_events(body: bytes) -> tuple[InvokeStreamEvent, ...]:
+    payloads: Final = tuple(payload for kind, payload in event_frames(body) if kind == "chunk")
+    chunks: Final = tuple(InvokeChunk.model_validate_json(payload) for payload in payloads)
+    return tuple(InvokeStreamEvent.model_validate_json(base64.b64decode(chunk.encoded)) for chunk in chunks)
+
+
+def invoke_stream_usage(body: bytes) -> Normalized:
+    """invoke-with-response-stream relays Anthropic's stream: the input and cache
+    counts on message_start, the cumulative output count on the last message_delta."""
+    events: Final = _invoke_stream_events(body)
+    started: Final = next(
+        (event.message.usage for event in events if event.type == "message_start" and event.message), None
+    )
+    deltas: Final = tuple(event.usage for event in events if event.type == "message_delta" and event.usage)
+    return messages_usage(
+        input_tokens=started.input_tokens if started else None,
+        output_tokens=deltas[-1].output_tokens if deltas else None,
+        cache_read_input_tokens=started.cache_read_input_tokens if started else None,
+        cache_creation_input_tokens=started.cache_creation_input_tokens if started else None,
+    )
+
+
+def _native_stream(route: str, body: ConverseBody | InvokeBody, usage_of: Callable[[bytes], Normalized]) -> Driver:
+    def drive(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
+        path: Final = f"/bedrock/model/{model}/{route}"
+        transport: Final = clients.proxy.transport
+        sent: Final[BinaryStream] = transport.stream_binary(path, headers=transport.bearer(key), json=body)
+        assert sent.ok, f"{path} answered {sent.status_code}: {sent.error_body}"
+        assert sent.call_id, f"{path} answered without x-litellm-call-id"
+        assert sent.chunk_count > 0, f"{path} streamed no bytes"
+        return (Turn(request_id=sent.call_id, call_id=sent.call_id, usage=usage_of(sent.content), header_cost=None),)
+
+    return drive
 
 
 def _hello_converse() -> ConverseBody:
@@ -252,6 +339,12 @@ def _safety_identifier_on_chat(clients: Clients, key: str, model: str) -> tuple[
     )
 
 
+def _refusal(refused: openai.BadRequestError) -> Rejected:
+    call_id: Final = response_header(refused.response.headers, CALL_ID)
+    assert call_id, f"/v1/responses answered {refused.status_code} without x-litellm-call-id"
+    return Rejected(call_id=call_id, status_code=refused.status_code)
+
+
 def _safety_identifier_on_responses(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
     client: Final = clients.sdk.openai(key)
     try:
@@ -263,9 +356,7 @@ def _safety_identifier_on_responses(clients: Clients, key: str, model: str) -> t
             extra_body=NO_PROXY_CACHE,
         )
     except openai.BadRequestError as refused:
-        call_id: Final = response_header(refused.response.headers, CALL_ID)
-        assert call_id, f"/v1/responses answered {refused.status_code} without x-litellm-call-id"
-        return (Rejected(call_id=call_id, status_code=refused.status_code),)
+        return (_refusal(refused),)
     response: Final = raw.parse()
     answered_call_id: Final = response_header(raw.headers, CALL_ID)
     assert answered_call_id, "/v1/responses answered without x-litellm-call-id"
@@ -310,7 +401,7 @@ def _both(
             drive=drive,
             capabilities=capabilities,
             variant=variant,
-            call_id_in_metadata=endpoint != "bedrock_native",
+            call_id_in_metadata=True,
             cost_header=endpoint != "bedrock_native",
             key_allows_every_model=names_no_deployment,
             model_group_in_row=not names_no_deployment,
@@ -367,6 +458,22 @@ SCENARIOS: Final = (
         "nonstream",
         (f"{NATIVE}::test_invoke_returns_message",),
         _native("invoke", _hello_invoke(), rejected=False),
+        endpoint="bedrock_native",
+    ),
+    *_both(
+        BEDROCK_HAIKU_NATIVE_CONVERSE,
+        "basic",
+        "stream",
+        (f"{NATIVE}::test_converse_stream_returns_chunks",),
+        _native_stream("converse-stream", _hello_converse(), converse_stream_usage),
+        endpoint="bedrock_native",
+    ),
+    *_both(
+        BEDROCK_HAIKU_NATIVE_INVOKE,
+        "basic",
+        "stream",
+        (f"{NATIVE}::test_invoke_stream_returns_chunks",),
+        _native_stream("invoke-with-response-stream", _hello_invoke(), invoke_stream_usage),
         endpoint="bedrock_native",
     ),
     *_rejected_native(

@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from math import isclose
 from typing import Final, Literal
 
-BillingComponent = Literal["cache_read", "cache_creation", "reasoning", "grounding", "audio"]
+BillingComponent = Literal["cache_read", "cache_creation", "reasoning", "grounding", "audio", "code_interpreter"]
 
 COST_REL_TOLERANCE: Final = 1e-6
 COST_ABS_TOLERANCE: Final = 1e-12
@@ -41,6 +41,7 @@ class Rates:
     input_audio: float | None = None
     output_audio: float | None = None
     cache_read_audio: float | None = None
+    code_interpreter_session: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +54,7 @@ class BilledUsage:
     cache_creation_tokens: int = 0
     reasoning_tokens: int | None = None
     grounding_requests: int = 0
+    code_interpreter_sessions: int = 0
     input_audio_tokens: int = 0
     cached_audio_tokens: int = 0
     output_audio_tokens: int = 0
@@ -81,6 +83,7 @@ class CostLines:
     audio_input: float = 0.0
     audio_cache_read: float = 0.0
     audio_output: float = 0.0
+    code_interpreter: float = 0.0
 
     @property
     def total(self) -> float:
@@ -92,6 +95,7 @@ class CostLines:
                 self.text_output,
                 self.reasoning,
                 self.grounding,
+                self.code_interpreter,
                 self.audio_input,
                 self.audio_cache_read,
                 self.audio_output,
@@ -308,6 +312,7 @@ def _invalid_rates(rates: Rates) -> InvalidRates | None:
         rates.input_audio,
         rates.output_audio,
         rates.cache_read_audio,
+        rates.code_interpreter_session,
     )
     declared: Final = tuple(rate for rate in candidates if rate is not None)
     if min(declared) < 0:
@@ -320,6 +325,8 @@ def _unpriced(usage: BilledUsage, rates: Rates) -> UnpricedComponent | None:
         return UnpricedComponent("reasoning", None)
     if usage.grounding_requests and rates.grounding_request is None:
         return UnpricedComponent("grounding", usage.grounding_requests)
+    if usage.code_interpreter_sessions and rates.code_interpreter_session is None:
+        return UnpricedComponent("code_interpreter", usage.code_interpreter_sessions)
     return None
 
 
@@ -339,6 +346,7 @@ def price(usage: BilledUsage, rates: Rates) -> Priced:
         text_output=usage.text_output_tokens * rates.output,
         reasoning=(usage.reasoning_tokens or 0) * (rates.output if rates.reasoning is None else rates.reasoning),
         grounding=_billable_grounding(usage, rates) * (rates.grounding_request or 0.0),
+        code_interpreter=usage.code_interpreter_sessions * (rates.code_interpreter_session or 0.0),
         audio_input=usage.fresh_audio_input_tokens * (rates.input if rates.input_audio is None else rates.input_audio),
         audio_cache_read=usage.cached_audio_tokens
         * (cache_read if rates.cache_read_audio is None else rates.cache_read_audio),

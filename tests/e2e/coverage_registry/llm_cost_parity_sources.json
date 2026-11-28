@@ -1,0 +1,2558 @@
+{
+ "schema_version": 1,
+ "baseline_sha": "0f39d0cc18555c0c93cdf3cbced9d0cdac827f10",
+ "sources": [
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_bedrock_duplicate_text_e2e.py::TestNovaSonicAssistantText::test_nova_sonic_voice_turn_shows_each_sentence_once",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.bedrock_converse.basic.stream.attribution_custom_rates_voice_turn",
+    "llm.realtime.bedrock_converse.basic.stream.attribution_default_rates_voice_turn",
+    "llm.realtime.bedrock_converse.basic.stream.calculation_custom_rates_voice_turn",
+    "llm.realtime.bedrock_converse.basic.stream.calculation_default_rates_voice_turn",
+    "llm.realtime.bedrock_converse.basic.stream.reconciliation_custom_rates_voice_turn",
+    "llm.realtime.bedrock_converse.basic.stream.reconciliation_default_rates_voice_turn"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_bedrock_e2e.py::TestNovaSonicRealtime::test_nova_sonic_response_create_completes",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.bedrock_converse.basic.stream.attribution_custom_rates_response_create",
+    "llm.realtime.bedrock_converse.basic.stream.attribution_default_rates_response_create",
+    "llm.realtime.bedrock_converse.basic.stream.calculation_custom_rates_response_create",
+    "llm.realtime.bedrock_converse.basic.stream.calculation_default_rates_response_create",
+    "llm.realtime.bedrock_converse.basic.stream.reconciliation_custom_rates_response_create",
+    "llm.realtime.bedrock_converse.basic.stream.reconciliation_default_rates_response_create"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::test_text_conversation[azure]",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.azure_openai.basic.stream.attribution_custom_rates_text_session",
+    "llm.realtime.azure_openai.basic.stream.attribution_default_rates_text_session",
+    "llm.realtime.azure_openai.basic.stream.calculation_custom_rates_text_session",
+    "llm.realtime.azure_openai.basic.stream.calculation_default_rates_text_session",
+    "llm.realtime.azure_openai.basic.stream.reconciliation_custom_rates_text_session",
+    "llm.realtime.azure_openai.basic.stream.reconciliation_default_rates_text_session"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::test_text_conversation[gemini]",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.gemini.basic.stream.attribution_custom_rates_text_session",
+    "llm.realtime.gemini.basic.stream.attribution_default_rates_text_session",
+    "llm.realtime.gemini.basic.stream.calculation_custom_rates_text_session",
+    "llm.realtime.gemini.basic.stream.calculation_default_rates_text_session",
+    "llm.realtime.gemini.basic.stream.reconciliation_custom_rates_text_session",
+    "llm.realtime.gemini.basic.stream.reconciliation_default_rates_text_session"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::test_text_conversation[vertex_ai]",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.vertex.basic.stream.attribution_custom_rates_text_session",
+    "llm.realtime.vertex.basic.stream.attribution_default_rates_text_session",
+    "llm.realtime.vertex.basic.stream.calculation_custom_rates_text_session",
+    "llm.realtime.vertex.basic.stream.calculation_default_rates_text_session",
+    "llm.realtime.vertex.basic.stream.reconciliation_custom_rates_text_session",
+    "llm.realtime.vertex.basic.stream.reconciliation_default_rates_text_session"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::test_text_conversation[bedrock]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.bedrock_converse.basic.stream.attribution_custom_rates_text_session",
+    "llm.realtime.bedrock_converse.basic.stream.attribution_default_rates_text_session",
+    "llm.realtime.bedrock_converse.basic.stream.calculation_custom_rates_text_session",
+    "llm.realtime.bedrock_converse.basic.stream.calculation_default_rates_text_session",
+    "llm.realtime.bedrock_converse.basic.stream.reconciliation_custom_rates_text_session",
+    "llm.realtime.bedrock_converse.basic.stream.reconciliation_default_rates_text_session"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::test_tool_call_round_trip[azure]",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.azure_openai.tool_use.stream.attribution_custom_rates_tool_session",
+    "llm.realtime.azure_openai.tool_use.stream.attribution_default_rates_tool_session",
+    "llm.realtime.azure_openai.tool_use.stream.calculation_custom_rates_tool_session",
+    "llm.realtime.azure_openai.tool_use.stream.calculation_default_rates_tool_session",
+    "llm.realtime.azure_openai.tool_use.stream.reconciliation_custom_rates_tool_session",
+    "llm.realtime.azure_openai.tool_use.stream.reconciliation_default_rates_tool_session"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::test_tool_call_round_trip[gemini]",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.gemini.tool_use.stream.attribution_custom_rates_tool_session",
+    "llm.realtime.gemini.tool_use.stream.attribution_default_rates_tool_session",
+    "llm.realtime.gemini.tool_use.stream.calculation_custom_rates_tool_session",
+    "llm.realtime.gemini.tool_use.stream.calculation_default_rates_tool_session",
+    "llm.realtime.gemini.tool_use.stream.reconciliation_custom_rates_tool_session",
+    "llm.realtime.gemini.tool_use.stream.reconciliation_default_rates_tool_session"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::test_tool_call_round_trip[vertex_ai]",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.vertex.tool_use.stream.attribution_custom_rates_tool_session",
+    "llm.realtime.vertex.tool_use.stream.attribution_default_rates_tool_session",
+    "llm.realtime.vertex.tool_use.stream.calculation_custom_rates_tool_session",
+    "llm.realtime.vertex.tool_use.stream.calculation_default_rates_tool_session",
+    "llm.realtime.vertex.tool_use.stream.reconciliation_custom_rates_tool_session",
+    "llm.realtime.vertex.tool_use.stream.reconciliation_default_rates_tool_session"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::test_tool_call_round_trip[bedrock]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.bedrock_converse.tool_use.stream.attribution_custom_rates_tool_session",
+    "llm.realtime.bedrock_converse.tool_use.stream.attribution_default_rates_tool_session",
+    "llm.realtime.bedrock_converse.tool_use.stream.calculation_custom_rates_tool_session",
+    "llm.realtime.bedrock_converse.tool_use.stream.calculation_default_rates_tool_session",
+    "llm.realtime.bedrock_converse.tool_use.stream.reconciliation_custom_rates_tool_session",
+    "llm.realtime.bedrock_converse.tool_use.stream.reconciliation_default_rates_tool_session"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::test_upstream_handshake_refusal_is_an_error_event_and_policy_close[azure-bad-key]",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "not_billable",
+   "reason": "Azure refuses the websocket handshake, and AzureOpenAIRealtime.async_realtime catches InvalidStatus and closes 1008 before any RealTimeStreaming or failure dispatch exists (llms/azure/realtime/handler.py), so the session writes no spend row"
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::test_azure_ga_text_turn_is_answered_and_billed",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.azure_openai.basic.stream.attribution_custom_rates_ga_text_turn",
+    "llm.realtime.azure_openai.basic.stream.attribution_default_rates_ga_text_turn",
+    "llm.realtime.azure_openai.basic.stream.calculation_custom_rates_ga_text_turn",
+    "llm.realtime.azure_openai.basic.stream.calculation_default_rates_ga_text_turn",
+    "llm.realtime.azure_openai.basic.stream.reconciliation_custom_rates_ga_text_turn",
+    "llm.realtime.azure_openai.basic.stream.reconciliation_default_rates_ga_text_turn"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::TestRealtimeTranslation::test_spoken_english_comes_back_as_french_audio_and_transcript_and_is_billed[azure]",
+   "family": "AZ",
+   "flag": "!C",
+   "disposition": "blocked",
+   "reason": "no independent price: litellm bills session.closed input_seconds when Azure reports it, which arrives only as the client closes and never reaches the client, else the proxy's count of every appended byte including a timing-dependent number of silence frames (realtime_streaming._finalize_translation_usage); the baseline also always skips Azure pending qualification"
+  },
+  {
+   "nodeid": "llm_translation/realtime/test_realtime_e2e.py::TestRealtimeLiveTranscription::test_spoken_question_streams_transcript_deltas_that_match_the_completed_transcript[azure]",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.realtime.azure_openai.basic.stream.attribution_custom_rates_live_transcription",
+    "llm.realtime.azure_openai.basic.stream.attribution_default_rates_live_transcription",
+    "llm.realtime.azure_openai.basic.stream.calculation_custom_rates_live_transcription",
+    "llm.realtime.azure_openai.basic.stream.calculation_default_rates_live_transcription",
+    "llm.realtime.azure_openai.basic.stream.reconciliation_custom_rates_live_transcription",
+    "llm.realtime.azure_openai.basic.stream.reconciliation_default_rates_live_transcription"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_audio_transcriptions_e2e.py::TestStreamedAudioTranscriptions::test_stream_sends_transcript_deltas_then_done_and_bills_the_call[azure]",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.audio_transcriptions.azure_openai.basic.stream.attribution_custom_rates_gpt_transcribe",
+    "llm.audio_transcriptions.azure_openai.basic.stream.attribution_default_rates_gpt_transcribe",
+    "llm.audio_transcriptions.azure_openai.basic.stream.calculation_custom_rates_gpt_transcribe",
+    "llm.audio_transcriptions.azure_openai.basic.stream.calculation_default_rates_gpt_transcribe",
+    "llm.audio_transcriptions.azure_openai.basic.stream.reconciliation_custom_rates_gpt_transcribe",
+    "llm.audio_transcriptions.azure_openai.basic.stream.reconciliation_default_rates_gpt_transcribe"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_guardrail_config_e2e.py::TestBedrockGuardrail::test_guardrail_blocks_and_returns_trace",
+   "family": "BU",
+   "flag": "",
+   "disposition": "deferred",
+   "reason": "user-accepted gap: needs BEDROCK_GUARDRAIL_IDENTIFIER and BEDROCK_GUARDRAIL_VERSION to observe what a guardrail block bills"
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_kimi_k3_messages_e2e.py::TestBedrockKimiK3Messages::test_model_switch_probe_max_tokens_1_returns_message",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_model_switch_probe",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_model_switch_probe",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_model_switch_probe",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_model_switch_probe",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_model_switch_probe",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_model_switch_probe"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_mantle_output_limit_e2e.py::TestBedrockMantleChatOutputLimit::test_client_max_tokens_returns_completion",
+   "family": "BM",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.attribution_custom_rates_client_max_tokens",
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.attribution_default_rates_client_max_tokens",
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.calculation_custom_rates_client_max_tokens",
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.calculation_default_rates_client_max_tokens",
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.reconciliation_custom_rates_client_max_tokens",
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.reconciliation_default_rates_client_max_tokens"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_mantle_output_limit_e2e.py::TestBedrockMantleChatOutputLimit::test_client_max_completion_tokens_returns_completion",
+   "family": "BM",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.attribution_custom_rates_client_max_completion_tokens",
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.attribution_default_rates_client_max_completion_tokens",
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.calculation_custom_rates_client_max_completion_tokens",
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.calculation_default_rates_client_max_completion_tokens",
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.reconciliation_custom_rates_client_max_completion_tokens",
+    "llm.chat_completions.bedrock_mantle.basic.nonstream.reconciliation_default_rates_client_max_completion_tokens"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_mantle_output_limit_e2e.py::TestBedrockMantleChatOutputLimit::test_deployment_max_tokens_streams_tool_call_completion",
+   "family": "BM",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_mantle.tool_use.stream.attribution_custom_rates_deployment_max_tokens",
+    "llm.chat_completions.bedrock_mantle.tool_use.stream.attribution_default_rates_deployment_max_tokens",
+    "llm.chat_completions.bedrock_mantle.tool_use.stream.calculation_custom_rates_deployment_max_tokens",
+    "llm.chat_completions.bedrock_mantle.tool_use.stream.calculation_default_rates_deployment_max_tokens",
+    "llm.chat_completions.bedrock_mantle.tool_use.stream.reconciliation_custom_rates_deployment_max_tokens",
+    "llm.chat_completions.bedrock_mantle.tool_use.stream.reconciliation_default_rates_deployment_max_tokens"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_bedrock_chat_completion_pydantic_response",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.structured_output.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.structured_output.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.structured_output.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.structured_output.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.structured_output.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.structured_output.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_converse_returns_assistant",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.bedrock_native.bedrock_converse.basic.nonstream.attribution_custom_rates",
+    "llm.bedrock_native.bedrock_converse.basic.nonstream.attribution_default_rates",
+    "llm.bedrock_native.bedrock_converse.basic.nonstream.calculation_custom_rates",
+    "llm.bedrock_native.bedrock_converse.basic.nonstream.calculation_default_rates",
+    "llm.bedrock_native.bedrock_converse.basic.nonstream.reconciliation_custom_rates",
+    "llm.bedrock_native.bedrock_converse.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_converse_stream_returns_chunks",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.bedrock_native.bedrock_converse.basic.stream.attribution_custom_rates",
+    "llm.bedrock_native.bedrock_converse.basic.stream.attribution_default_rates",
+    "llm.bedrock_native.bedrock_converse.basic.stream.calculation_custom_rates",
+    "llm.bedrock_native.bedrock_converse.basic.stream.calculation_default_rates",
+    "llm.bedrock_native.bedrock_converse.basic.stream.reconciliation_custom_rates",
+    "llm.bedrock_native.bedrock_converse.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_invoke_returns_message",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.bedrock_native.bedrock_invoke.basic.nonstream.attribution_custom_rates",
+    "llm.bedrock_native.bedrock_invoke.basic.nonstream.attribution_default_rates",
+    "llm.bedrock_native.bedrock_invoke.basic.nonstream.calculation_custom_rates",
+    "llm.bedrock_native.bedrock_invoke.basic.nonstream.calculation_default_rates",
+    "llm.bedrock_native.bedrock_invoke.basic.nonstream.reconciliation_custom_rates",
+    "llm.bedrock_native.bedrock_invoke.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_invoke_stream_returns_chunks",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.bedrock_native.bedrock_invoke.basic.stream.attribution_custom_rates",
+    "llm.bedrock_native.bedrock_invoke.basic.stream.attribution_default_rates",
+    "llm.bedrock_native.bedrock_invoke.basic.stream.calculation_custom_rates",
+    "llm.bedrock_native.bedrock_invoke.basic.stream.calculation_default_rates",
+    "llm.bedrock_native.bedrock_invoke.basic.stream.reconciliation_custom_rates",
+    "llm.bedrock_native.bedrock_invoke.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_converse_missing_messages_returns_error",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.attribution_custom_rates_missing_messages",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.attribution_default_rates_missing_messages",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.calculation_custom_rates_missing_messages",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.calculation_default_rates_missing_messages",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.reconciliation_custom_rates_missing_messages",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.reconciliation_default_rates_missing_messages"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_converse_empty_messages_returns_client_error",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.attribution_custom_rates_empty_messages",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.attribution_default_rates_empty_messages",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.calculation_custom_rates_empty_messages",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.calculation_default_rates_empty_messages",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.reconciliation_custom_rates_empty_messages",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.reconciliation_default_rates_empty_messages"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_converse_invalid_model_returns_error",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.attribution_custom_rates_unknown_model",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.attribution_default_rates_unknown_model",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.calculation_custom_rates_unknown_model",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.calculation_default_rates_unknown_model",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.reconciliation_custom_rates_unknown_model",
+    "llm.bedrock_native.bedrock_converse.input_validation.nonstream.reconciliation_default_rates_unknown_model"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_invoke_missing_messages_returns_error",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.attribution_custom_rates_missing_messages",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.attribution_default_rates_missing_messages",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.calculation_custom_rates_missing_messages",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.calculation_default_rates_missing_messages",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.reconciliation_custom_rates_missing_messages",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.reconciliation_default_rates_missing_messages"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_invoke_missing_max_tokens_returns_error",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.attribution_custom_rates_missing_max_tokens",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.attribution_default_rates_missing_max_tokens",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.calculation_custom_rates_missing_max_tokens",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.calculation_default_rates_missing_max_tokens",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.reconciliation_custom_rates_missing_max_tokens",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.reconciliation_default_rates_missing_max_tokens"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative::test_invoke_invalid_temperature_returns_client_error",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.attribution_custom_rates_invalid_temperature",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.attribution_default_rates_invalid_temperature",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.calculation_custom_rates_invalid_temperature",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.calculation_default_rates_invalid_temperature",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.reconciliation_custom_rates_invalid_temperature",
+    "llm.bedrock_native.bedrock_invoke.input_validation.nonstream.reconciliation_default_rates_invalid_temperature"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_provider_matrix_e2e.py::TestBedrockResponseHeaders::test_bedrock_request_id_header_surfaces",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.basic.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_provider_matrix_e2e.py::TestBedrockResponseHeaders::test_bedrock_request_id_header_surfaces_on_stream",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.basic.stream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.stream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.basic.stream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.stream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.basic.stream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_provider_matrix_e2e.py::TestBedrockBatchDeploymentServesChat::test_batch_s3_keys_do_not_break_chat",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.batch_deployment.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.batch_deployment.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.batch_deployment.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.batch_deployment.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.batch_deployment.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.batch_deployment.nonstream.reconciliation_default_rates"
+   ],
+   "verification_gap": "needs AWS_BATCH_S3_BUCKET and AWS_BATCH_ROLE_ARN, which the user deferred"
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_provider_matrix_e2e.py::TestBedrockInvokeRegionalModelIds::test_invoke_regional_id_completes",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_invoke.basic.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_invoke.basic.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_invoke.basic.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_invoke.basic.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_invoke.basic.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_invoke.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_provider_matrix_e2e.py::TestBedrockInvokeRegionalModelIds::test_invoke_regional_id_streams",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_invoke.basic.stream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_invoke.basic.stream.attribution_default_rates",
+    "llm.chat_completions.bedrock_invoke.basic.stream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_invoke.basic.stream.calculation_default_rates",
+    "llm.chat_completions.bedrock_invoke.basic.stream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_invoke.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_provider_matrix_e2e.py::TestBedrockOpenAIFamilyDefaultRoute::test_openai_family_model_id_completes_with_max_tokens",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.basic.nonstream.attribution_custom_rates_openai_family",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.attribution_default_rates_openai_family",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.calculation_custom_rates_openai_family",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.calculation_default_rates_openai_family",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.reconciliation_custom_rates_openai_family",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.reconciliation_default_rates_openai_family"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_web_search_server_tool_e2e.py::TestBedrockWebSearchServerTool::test_web_search_server_tool_is_served",
+   "family": "BI",
+   "flag": "!S",
+   "disposition": "blocked",
+   "reason": "no independent price: the client sees one rebuilt answer while websearch interception runs an internal follow-up /v1/messages call and a separately billed search (websearch_interception/handler.py billed_separately) whose usage it never returns, and LiveEdge observes requests only; the baseline also skips because the e2e stack enables no websearch_interception callback or search backend"
+  },
+  {
+   "nodeid": "llm_translation/test_cache_control.py::TestCacheControl::test_bedrock_prompt_caching_reads_cache",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.prompt_cache_5m.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.prompt_cache_5m.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.prompt_cache_5m.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.prompt_cache_5m.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.prompt_cache_5m.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.prompt_cache_5m.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_cache_control.py::TestCacheControl::test_vertex_prompt_caching_reads_cache",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.vertex.prompt_cache_5m.nonstream.attribution_custom_rates_explicit_cache",
+    "llm.chat_completions.vertex.prompt_cache_5m.nonstream.attribution_default_rates_explicit_cache",
+    "llm.chat_completions.vertex.prompt_cache_5m.nonstream.calculation_custom_rates_explicit_cache",
+    "llm.chat_completions.vertex.prompt_cache_5m.nonstream.calculation_default_rates_explicit_cache",
+    "llm.chat_completions.vertex.prompt_cache_5m.nonstream.reconciliation_custom_rates_explicit_cache",
+    "llm.chat_completions.vertex.prompt_cache_5m.nonstream.reconciliation_default_rates_explicit_cache"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_cache_control_injection_tool_calls_e2e.py::TestCacheControlInjectionToolCalls::test_injection_points_respect_cap_with_tool_call_marks[azure-foundry]",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.attribution_custom_rates_cache_injection_points",
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.attribution_default_rates_cache_injection_points",
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.calculation_custom_rates_cache_injection_points",
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.calculation_default_rates_cache_injection_points",
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.reconciliation_custom_rates_cache_injection_points",
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.reconciliation_default_rates_cache_injection_points"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_cache_control_injection_tool_calls_e2e.py::TestCacheControlInjectionToolCalls::test_client_tool_call_marks_work_without_injection_points[azure-foundry]",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.attribution_custom_rates_client_cache_marks",
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.attribution_default_rates_client_cache_marks",
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.calculation_custom_rates_client_cache_marks",
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.calculation_default_rates_client_cache_marks",
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.reconciliation_custom_rates_client_cache_marks",
+    "llm.chat_completions.azure_foundry.tool_use.nonstream.reconciliation_default_rates_client_cache_marks"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestChatCompletionsRegression::test_chat_returns_real_completion[gemini-3.8-flash-gemini]",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.gemini.basic.nonstream.attribution_default_rates_gateway_config",
+    "llm.chat_completions.gemini.basic.nonstream.calculation_default_rates_gateway_config",
+    "llm.chat_completions.gemini.basic.nonstream.reconciliation_default_rates_gateway_config"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestGeminiChatCompletions::test_gemini_chat_returns_content_and_logs_cost",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.gemini.basic.nonstream.attribution_custom_rates",
+    "llm.chat_completions.gemini.basic.nonstream.attribution_default_rates",
+    "llm.chat_completions.gemini.basic.nonstream.calculation_custom_rates",
+    "llm.chat_completions.gemini.basic.nonstream.calculation_default_rates",
+    "llm.chat_completions.gemini.basic.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.gemini.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestVertexChatCompletions::test_vertex_chat_returns_content",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.vertex.basic.nonstream.attribution_custom_rates",
+    "llm.chat_completions.vertex.basic.nonstream.attribution_default_rates",
+    "llm.chat_completions.vertex.basic.nonstream.calculation_custom_rates",
+    "llm.chat_completions.vertex.basic.nonstream.calculation_default_rates",
+    "llm.chat_completions.vertex.basic.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.vertex.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestVertexChatCompletions::test_vertex_chat_returns_tool_call",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.vertex.tool_use.nonstream.attribution_custom_rates",
+    "llm.chat_completions.vertex.tool_use.nonstream.attribution_default_rates",
+    "llm.chat_completions.vertex.tool_use.nonstream.calculation_custom_rates",
+    "llm.chat_completions.vertex.tool_use.nonstream.calculation_default_rates",
+    "llm.chat_completions.vertex.tool_use.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.vertex.tool_use.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestVertexChatCompletions::test_vertex_chat_vision_describes_image",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.vertex.vision.nonstream.attribution_custom_rates",
+    "llm.chat_completions.vertex.vision.nonstream.attribution_default_rates",
+    "llm.chat_completions.vertex.vision.nonstream.calculation_custom_rates",
+    "llm.chat_completions.vertex.vision.nonstream.calculation_default_rates",
+    "llm.chat_completions.vertex.vision.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.vertex.vision.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestVertexChatCompletions::test_vertex_chat_streams_real_content",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.vertex.basic.stream.attribution_custom_rates",
+    "llm.chat_completions.vertex.basic.stream.attribution_default_rates",
+    "llm.chat_completions.vertex.basic.stream.calculation_custom_rates",
+    "llm.chat_completions.vertex.basic.stream.calculation_default_rates",
+    "llm.chat_completions.vertex.basic.stream.reconciliation_custom_rates",
+    "llm.chat_completions.vertex.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestAzureOpenAIChatCompletions::test_azure_openai_chat_returns_content",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.azure_openai.basic.nonstream.attribution_custom_rates",
+    "llm.chat_completions.azure_openai.basic.nonstream.attribution_default_rates",
+    "llm.chat_completions.azure_openai.basic.nonstream.calculation_custom_rates",
+    "llm.chat_completions.azure_openai.basic.nonstream.calculation_default_rates",
+    "llm.chat_completions.azure_openai.basic.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.azure_openai.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestAzureOpenAIChatCompletions::test_azure_openai_chat_returns_tool_call",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.azure_openai.tool_use.nonstream.attribution_custom_rates",
+    "llm.chat_completions.azure_openai.tool_use.nonstream.attribution_default_rates",
+    "llm.chat_completions.azure_openai.tool_use.nonstream.calculation_custom_rates",
+    "llm.chat_completions.azure_openai.tool_use.nonstream.calculation_default_rates",
+    "llm.chat_completions.azure_openai.tool_use.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.azure_openai.tool_use.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestAzureFoundryChatCompletions::test_azure_foundry_chat_returns_content",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.azure_foundry.basic.nonstream.attribution_custom_rates",
+    "llm.chat_completions.azure_foundry.basic.nonstream.attribution_default_rates",
+    "llm.chat_completions.azure_foundry.basic.nonstream.calculation_custom_rates",
+    "llm.chat_completions.azure_foundry.basic.nonstream.calculation_default_rates",
+    "llm.chat_completions.azure_foundry.basic.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.azure_foundry.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestBedrockConverseChatCompletions::test_bedrock_converse_chat_returns_content",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.basic.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestBedrockConverseChatCompletions::test_bedrock_converse_chat_streams_real_content",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.basic.stream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.stream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.basic.stream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.stream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.basic.stream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestBedrockConverseChatCompletions::test_bedrock_converse_chat_returns_tool_call",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.tool_use.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.tool_use.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.tool_use.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.tool_use.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.tool_use.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.tool_use.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestBedrockConverseChatCompletions::test_bedrock_converse_chat_returns_reasoning",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestBedrockConverseChatCompletions::test_bedrock_converse_chat_vision_describes_image",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.vision.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.vision.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.vision.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.vision.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.vision.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.vision.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_completions_regression_e2e.py::TestBedrockConverseChatCompletions::test_bedrock_converse_reads_a_pdf_sent_by_url",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.pdf_input.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.pdf_input.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.pdf_input.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.pdf_input.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.pdf_input.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.pdf_input.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_mid_conversation_system_e2e.py::TestBedrockInvokeChatMidConversationSystem::test_flagged_model_keeps_prompt_cache_across_system_reminder",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.attribution_custom_rates_flagged",
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.attribution_default_rates_flagged",
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.calculation_custom_rates_flagged",
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.calculation_default_rates_flagged",
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.reconciliation_custom_rates_flagged",
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.reconciliation_default_rates_flagged"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_mid_conversation_system_e2e.py::TestBedrockInvokeChatMidConversationSystem::test_unflagged_model_converts_system_reminder_and_succeeds",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.attribution_custom_rates_unflagged",
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.attribution_default_rates_unflagged",
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.calculation_custom_rates_unflagged",
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.calculation_default_rates_unflagged",
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.reconciliation_custom_rates_unflagged",
+    "llm.chat_completions.bedrock_invoke.mid_conversation_system.nonstream.reconciliation_default_rates_unflagged"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_tool_round_trip_e2e.py::TestChatToolResultRoundTrip::test_gemini",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.gemini.multi_turn.nonstream.attribution_custom_rates_flash_lite",
+    "llm.chat_completions.gemini.multi_turn.nonstream.attribution_default_rates_flash_lite",
+    "llm.chat_completions.gemini.multi_turn.nonstream.calculation_custom_rates_flash_lite",
+    "llm.chat_completions.gemini.multi_turn.nonstream.calculation_default_rates_flash_lite",
+    "llm.chat_completions.gemini.multi_turn.nonstream.reconciliation_custom_rates_flash_lite",
+    "llm.chat_completions.gemini.multi_turn.nonstream.reconciliation_default_rates_flash_lite"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_tool_round_trip_e2e.py::TestChatToolResultRoundTrip::test_bedrock_converse",
+   "family": "BC",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.multi_turn.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.multi_turn.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.multi_turn.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.multi_turn.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.multi_turn.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.multi_turn.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_chat_tool_round_trip_e2e.py::TestChatToolResultRoundTrip::test_bedrock_converse_with_extended_thinking",
+   "family": "BC",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.attribution_custom_rates",
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.attribution_default_rates",
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.calculation_custom_rates",
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.calculation_default_rates",
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_containers_e2e.py::TestAzureContainerFiles::test_service_account_key_reads_container_file_by_native_id",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.code_interpreter.nonstream.attribution_custom_rates_container_files",
+    "llm.responses.azure_openai.code_interpreter.nonstream.attribution_default_rates_container_files",
+    "llm.responses.azure_openai.code_interpreter.nonstream.calculation_custom_rates_container_files",
+    "llm.responses.azure_openai.code_interpreter.nonstream.calculation_default_rates_container_files",
+    "llm.responses.azure_openai.code_interpreter.nonstream.reconciliation_custom_rates_container_files",
+    "llm.responses.azure_openai.code_interpreter.nonstream.reconciliation_default_rates_container_files"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_containers_e2e.py::TestAzureContainerFiles::test_service_account_key_reads_container_file_created_by_a_streamed_response",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.code_interpreter.stream.attribution_custom_rates_container_files",
+    "llm.responses.azure_openai.code_interpreter.stream.attribution_default_rates_container_files",
+    "llm.responses.azure_openai.code_interpreter.stream.calculation_custom_rates_container_files",
+    "llm.responses.azure_openai.code_interpreter.stream.calculation_default_rates_container_files",
+    "llm.responses.azure_openai.code_interpreter.stream.reconciliation_custom_rates_container_files",
+    "llm.responses.azure_openai.code_interpreter.stream.reconciliation_default_rates_container_files"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_sonnet_count_names_the_count_model_and_matches_billed_input[baseline]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_sonnet_5_5_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_sonnet_5_5_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_sonnet_5_5_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_sonnet_5_5_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_sonnet_5_5_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_sonnet_5_5_baseline"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_sonnet_count_names_the_count_model_and_matches_billed_input[large_system]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_sonnet_5_5_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_sonnet_5_5_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_sonnet_5_5_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_sonnet_5_5_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_sonnet_5_5_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_sonnet_5_5_large_system"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_sonnet_count_names_the_count_model_and_matches_billed_input[large_tool]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_sonnet_5_5_large_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_sonnet_5_5_large_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_sonnet_5_5_large_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_sonnet_5_5_large_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_sonnet_5_5_large_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_sonnet_5_5_large_tool"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_sonnet_count_names_the_count_model_and_matches_billed_input[system_and_tool]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_sonnet_5_5_system_and_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_sonnet_5_5_system_and_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_sonnet_5_5_system_and_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_sonnet_5_5_system_and_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_sonnet_5_5_system_and_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_sonnet_5_5_system_and_tool"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_sonnet_count_names_the_count_model_and_matches_billed_input[pdf_1_page]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.pdf_input.nonstream.attribution_custom_rates_billed_count_sonnet_5_5_pdf_1_page",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.attribution_default_rates_billed_count_sonnet_5_5_pdf_1_page",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.calculation_custom_rates_billed_count_sonnet_5_5_pdf_1_page",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.calculation_default_rates_billed_count_sonnet_5_5_pdf_1_page",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.reconciliation_custom_rates_billed_count_sonnet_5_5_pdf_1_page",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.reconciliation_default_rates_billed_count_sonnet_5_5_pdf_1_page"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_sonnet_count_names_the_count_model_and_matches_billed_input[pdf_12_pages]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.pdf_input.nonstream.attribution_custom_rates_billed_count_sonnet_5_5_pdf_12_pages",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.attribution_default_rates_billed_count_sonnet_5_5_pdf_12_pages",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.calculation_custom_rates_billed_count_sonnet_5_5_pdf_12_pages",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.calculation_default_rates_billed_count_sonnet_5_5_pdf_12_pages",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.reconciliation_custom_rates_billed_count_sonnet_5_5_pdf_12_pages",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.reconciliation_default_rates_billed_count_sonnet_5_5_pdf_12_pages"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_haiku_count_names_the_count_model_and_matches_billed_input[baseline]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_haiku_5_5_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_haiku_5_5_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_haiku_5_5_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_haiku_5_5_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_haiku_5_5_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_haiku_5_5_baseline"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_haiku_count_names_the_count_model_and_matches_billed_input[large_system]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_haiku_5_5_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_haiku_5_5_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_haiku_5_5_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_haiku_5_5_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_haiku_5_5_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_haiku_5_5_large_system"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_haiku_count_names_the_count_model_and_matches_billed_input[large_tool]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_haiku_5_5_large_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_haiku_5_5_large_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_haiku_5_5_large_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_haiku_5_5_large_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_haiku_5_5_large_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_haiku_5_5_large_tool"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_haiku_count_names_the_count_model_and_matches_billed_input[system_and_tool]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_haiku_5_5_system_and_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_haiku_5_5_system_and_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_haiku_5_5_system_and_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_haiku_5_5_system_and_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_haiku_5_5_system_and_tool",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_haiku_5_5_system_and_tool"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_haiku_count_names_the_count_model_and_matches_billed_input[pdf_1_page]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.pdf_input.nonstream.attribution_custom_rates_billed_count_haiku_5_5_pdf_1_page",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.attribution_default_rates_billed_count_haiku_5_5_pdf_1_page",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.calculation_custom_rates_billed_count_haiku_5_5_pdf_1_page",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.calculation_default_rates_billed_count_haiku_5_5_pdf_1_page",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.reconciliation_custom_rates_billed_count_haiku_5_5_pdf_1_page",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.reconciliation_default_rates_billed_count_haiku_5_5_pdf_1_page"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockClaudeCountsWithCostMapCountModel::test_haiku_count_names_the_count_model_and_matches_billed_input[pdf_12_pages]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.pdf_input.nonstream.attribution_custom_rates_billed_count_haiku_5_5_pdf_12_pages",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.attribution_default_rates_billed_count_haiku_5_5_pdf_12_pages",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.calculation_custom_rates_billed_count_haiku_5_5_pdf_12_pages",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.calculation_default_rates_billed_count_haiku_5_5_pdf_12_pages",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.reconciliation_custom_rates_billed_count_haiku_5_5_pdf_12_pages",
+    "llm.messages.bedrock_converse.pdf_input.nonstream.reconciliation_default_rates_billed_count_haiku_5_5_pdf_12_pages"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockKimiCountsWithFramedLocalEstimate::test_text_estimate_matches_billed_input[baseline]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_kimi_k3_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_kimi_k3_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_kimi_k3_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_kimi_k3_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_kimi_k3_baseline",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_kimi_k3_baseline"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestBedrockKimiCountsWithFramedLocalEstimate::test_text_estimate_matches_billed_input[large_system]",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_kimi_k3_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_kimi_k3_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_kimi_k3_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_kimi_k3_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_kimi_k3_large_system",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_kimi_k3_large_system"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestConfiguredCountModelOverridesCostMap::test_count_names_the_model_info_count_model",
+   "family": "BU",
+   "flag": "",
+   "disposition": "not_billable",
+   "reason": "token count endpoint only, no model call is billed"
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestProviderCountErrorWithoutCountModel::test_count_keeps_the_provider_400_instead_of_estimating",
+   "family": "BU",
+   "flag": "",
+   "disposition": "not_billable",
+   "reason": "token count endpoint only, no model call is billed"
+  },
+  {
+   "nodeid": "llm_translation/test_count_tokens_source_e2e.py::TestCountSourceOnOtherCountEndpoints::test_token_counter_says_kimi_was_estimated_locally",
+   "family": "BU",
+   "flag": "",
+   "disposition": "not_billable",
+   "reason": "token count endpoint only, no model call is billed"
+  },
+  {
+   "nodeid": "llm_translation/test_custom_pricing_e2e.py::TestCustomPricing::test_custom_pricing_is_billed_at_configured_rate",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.gemini.basic.nonstream.attribution_custom_rates",
+    "llm.chat_completions.gemini.basic.nonstream.calculation_custom_rates",
+    "llm.chat_completions.gemini.basic.nonstream.reconciliation_custom_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_embeddings_endpoint_e2e.py::TestEmbeddingsEndpoint::test_bedrock_embeddings_returns_vector",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.embeddings.bedrock_converse.basic.nonstream.attribution_custom_rates_titan",
+    "llm.embeddings.bedrock_converse.basic.nonstream.attribution_default_rates_titan",
+    "llm.embeddings.bedrock_converse.basic.nonstream.calculation_custom_rates_titan",
+    "llm.embeddings.bedrock_converse.basic.nonstream.calculation_default_rates_titan",
+    "llm.embeddings.bedrock_converse.basic.nonstream.reconciliation_custom_rates_titan",
+    "llm.embeddings.bedrock_converse.basic.nonstream.reconciliation_default_rates_titan"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_embeddings_endpoint_e2e.py::TestEmbeddingsEndpoint::test_bedrock_titan_embeds_token_array_input_as_its_decoded_text",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.embeddings.bedrock_converse.basic.nonstream.attribution_custom_rates_titan_token_array_input",
+    "llm.embeddings.bedrock_converse.basic.nonstream.attribution_default_rates_titan_token_array_input",
+    "llm.embeddings.bedrock_converse.basic.nonstream.calculation_custom_rates_titan_token_array_input",
+    "llm.embeddings.bedrock_converse.basic.nonstream.calculation_default_rates_titan_token_array_input",
+    "llm.embeddings.bedrock_converse.basic.nonstream.reconciliation_custom_rates_titan_token_array_input",
+    "llm.embeddings.bedrock_converse.basic.nonstream.reconciliation_default_rates_titan_token_array_input"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_gemini_tool_call_id_length_e2e.py::TestGeminiToolCallIdLength::test_non_streaming_tool_call_id_fits_agentcore",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.gemini.tool_use.nonstream.attribution_custom_rates",
+    "llm.chat_completions.gemini.tool_use.nonstream.attribution_default_rates",
+    "llm.chat_completions.gemini.tool_use.nonstream.calculation_custom_rates",
+    "llm.chat_completions.gemini.tool_use.nonstream.calculation_default_rates",
+    "llm.chat_completions.gemini.tool_use.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.gemini.tool_use.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_gemini_tool_call_id_length_e2e.py::TestGeminiToolCallIdLength::test_streaming_tool_call_id_fits_agentcore",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.gemini.tool_use.stream.attribution_custom_rates",
+    "llm.chat_completions.gemini.tool_use.stream.attribution_default_rates",
+    "llm.chat_completions.gemini.tool_use.stream.calculation_custom_rates",
+    "llm.chat_completions.gemini.tool_use.stream.calculation_default_rates",
+    "llm.chat_completions.gemini.tool_use.stream.reconciliation_custom_rates",
+    "llm.chat_completions.gemini.tool_use.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_gemini_tool_call_id_length_e2e.py::TestGeminiToolCallIdLength::test_tool_call_round_trip_succeeds",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.gemini.multi_turn.nonstream.attribution_custom_rates",
+    "llm.chat_completions.gemini.multi_turn.nonstream.attribution_default_rates",
+    "llm.chat_completions.gemini.multi_turn.nonstream.calculation_custom_rates",
+    "llm.chat_completions.gemini.multi_turn.nonstream.calculation_default_rates",
+    "llm.chat_completions.gemini.multi_turn.nonstream.reconciliation_custom_rates",
+    "llm.chat_completions.gemini.multi_turn.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_gemini_url_context_e2e.py::TestGeminiUrlContext::test_url_context_metadata_is_returned",
+   "family": "G",
+   "flag": "!C",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.gemini.web_search.nonstream.attribution_custom_rates_url_context",
+    "llm.chat_completions.gemini.web_search.nonstream.attribution_default_rates_url_context",
+    "llm.chat_completions.gemini.web_search.nonstream.calculation_custom_rates_url_context",
+    "llm.chat_completions.gemini.web_search.nonstream.calculation_default_rates_url_context",
+    "llm.chat_completions.gemini.web_search.nonstream.reconciliation_custom_rates_url_context",
+    "llm.chat_completions.gemini.web_search.nonstream.reconciliation_default_rates_url_context"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_gemini_validated_tool_choice_e2e.py::TestGeminiValidatedToolChoice::test_gemini_validated_tool_choice_permits_text_and_required_calls_a_tool[gemini-nonstream]",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.gemini.tool_use.nonstream.attribution_custom_rates_validated_tool_choice",
+    "llm.chat_completions.gemini.tool_use.nonstream.attribution_default_rates_validated_tool_choice",
+    "llm.chat_completions.gemini.tool_use.nonstream.calculation_custom_rates_validated_tool_choice",
+    "llm.chat_completions.gemini.tool_use.nonstream.calculation_default_rates_validated_tool_choice",
+    "llm.chat_completions.gemini.tool_use.nonstream.reconciliation_custom_rates_validated_tool_choice",
+    "llm.chat_completions.gemini.tool_use.nonstream.reconciliation_default_rates_validated_tool_choice"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_gemini_validated_tool_choice_e2e.py::TestGeminiValidatedToolChoice::test_gemini_validated_tool_choice_permits_text_and_required_calls_a_tool[gemini-stream]",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.gemini.tool_use.stream.attribution_custom_rates_validated_tool_choice",
+    "llm.chat_completions.gemini.tool_use.stream.attribution_default_rates_validated_tool_choice",
+    "llm.chat_completions.gemini.tool_use.stream.calculation_custom_rates_validated_tool_choice",
+    "llm.chat_completions.gemini.tool_use.stream.calculation_default_rates_validated_tool_choice",
+    "llm.chat_completions.gemini.tool_use.stream.reconciliation_custom_rates_validated_tool_choice",
+    "llm.chat_completions.gemini.tool_use.stream.reconciliation_default_rates_validated_tool_choice"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_gemini_validated_tool_choice_e2e.py::TestGeminiValidatedToolChoice::test_gemini_validated_tool_choice_permits_text_and_required_calls_a_tool[vertex-nonstream]",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.vertex.tool_use.nonstream.attribution_custom_rates_validated_tool_choice",
+    "llm.chat_completions.vertex.tool_use.nonstream.attribution_default_rates_validated_tool_choice",
+    "llm.chat_completions.vertex.tool_use.nonstream.calculation_custom_rates_validated_tool_choice",
+    "llm.chat_completions.vertex.tool_use.nonstream.calculation_default_rates_validated_tool_choice",
+    "llm.chat_completions.vertex.tool_use.nonstream.reconciliation_custom_rates_validated_tool_choice",
+    "llm.chat_completions.vertex.tool_use.nonstream.reconciliation_default_rates_validated_tool_choice"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_gemini_validated_tool_choice_e2e.py::TestGeminiValidatedToolChoice::test_gemini_validated_tool_choice_permits_text_and_required_calls_a_tool[vertex-stream]",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.vertex.tool_use.stream.attribution_custom_rates_validated_tool_choice",
+    "llm.chat_completions.vertex.tool_use.stream.attribution_default_rates_validated_tool_choice",
+    "llm.chat_completions.vertex.tool_use.stream.calculation_custom_rates_validated_tool_choice",
+    "llm.chat_completions.vertex.tool_use.stream.calculation_default_rates_validated_tool_choice",
+    "llm.chat_completions.vertex.tool_use.stream.reconciliation_custom_rates_validated_tool_choice",
+    "llm.chat_completions.vertex.tool_use.stream.reconciliation_default_rates_validated_tool_choice"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_google_interactions_e2e.py::TestGoogleInteractions::test_interaction_accepts_content_list",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.google_native.gemini.basic.nonstream.attribution_custom_rates_interactions_content_list",
+    "llm.google_native.gemini.basic.nonstream.attribution_default_rates_interactions_content_list",
+    "llm.google_native.gemini.basic.nonstream.calculation_custom_rates_interactions_content_list",
+    "llm.google_native.gemini.basic.nonstream.calculation_default_rates_interactions_content_list",
+    "llm.google_native.gemini.basic.nonstream.reconciliation_custom_rates_interactions_content_list",
+    "llm.google_native.gemini.basic.nonstream.reconciliation_default_rates_interactions_content_list"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_google_interactions_e2e.py::TestGoogleInteractions::test_interaction_applies_system_instruction",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.google_native.gemini.basic.nonstream.attribution_custom_rates_interactions_system_instruction",
+    "llm.google_native.gemini.basic.nonstream.attribution_default_rates_interactions_system_instruction",
+    "llm.google_native.gemini.basic.nonstream.calculation_custom_rates_interactions_system_instruction",
+    "llm.google_native.gemini.basic.nonstream.calculation_default_rates_interactions_system_instruction",
+    "llm.google_native.gemini.basic.nonstream.reconciliation_custom_rates_interactions_system_instruction",
+    "llm.google_native.gemini.basic.nonstream.reconciliation_default_rates_interactions_system_instruction"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_google_interactions_e2e.py::TestGoogleInteractions::test_interaction_calls_declared_tool",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.google_native.gemini.tool_use.nonstream.attribution_custom_rates_interactions_tools",
+    "llm.google_native.gemini.tool_use.nonstream.attribution_default_rates_interactions_tools",
+    "llm.google_native.gemini.tool_use.nonstream.calculation_custom_rates_interactions_tools",
+    "llm.google_native.gemini.tool_use.nonstream.calculation_default_rates_interactions_tools",
+    "llm.google_native.gemini.tool_use.nonstream.reconciliation_custom_rates_interactions_tools",
+    "llm.google_native.gemini.tool_use.nonstream.reconciliation_default_rates_interactions_tools"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_google_native_e2e.py::TestGoogleNativeGenerateContent::test_generate_content_returns_response_cost_header",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.google_native.gemini.basic.nonstream.attribution_custom_rates",
+    "llm.google_native.gemini.basic.nonstream.attribution_default_rates",
+    "llm.google_native.gemini.basic.nonstream.calculation_custom_rates",
+    "llm.google_native.gemini.basic.nonstream.calculation_default_rates",
+    "llm.google_native.gemini.basic.nonstream.reconciliation_custom_rates",
+    "llm.google_native.gemini.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_google_native_e2e.py::TestGoogleNativeGenerateContent::test_stream_generate_content_frames_sse_the_way_google_sdks_expect",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.google_native.gemini.basic.stream.attribution_custom_rates",
+    "llm.google_native.gemini.basic.stream.attribution_default_rates",
+    "llm.google_native.gemini.basic.stream.calculation_custom_rates",
+    "llm.google_native.gemini.basic.stream.calculation_default_rates",
+    "llm.google_native.gemini.basic.stream.reconciliation_custom_rates",
+    "llm.google_native.gemini.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_image_generation_e2e.py::TestImageGeneration::test_bedrock_image_generation_returns_image",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.images_generations.bedrock_converse.basic.nonstream.attribution_custom_rates_stable_image_core",
+    "llm.images_generations.bedrock_converse.basic.nonstream.attribution_default_rates_stable_image_core",
+    "llm.images_generations.bedrock_converse.basic.nonstream.calculation_custom_rates_stable_image_core",
+    "llm.images_generations.bedrock_converse.basic.nonstream.calculation_default_rates_stable_image_core",
+    "llm.images_generations.bedrock_converse.basic.nonstream.reconciliation_custom_rates_stable_image_core",
+    "llm.images_generations.bedrock_converse.basic.nonstream.reconciliation_default_rates_stable_image_core"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_azure_foundry_e2e.py::TestAzureFoundryMessages::test_basic_nonstream",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.azure_foundry.basic.nonstream.attribution_custom_rates",
+    "llm.messages.azure_foundry.basic.nonstream.attribution_default_rates",
+    "llm.messages.azure_foundry.basic.nonstream.calculation_custom_rates",
+    "llm.messages.azure_foundry.basic.nonstream.calculation_default_rates",
+    "llm.messages.azure_foundry.basic.nonstream.reconciliation_custom_rates",
+    "llm.messages.azure_foundry.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_azure_foundry_e2e.py::TestAzureFoundryMessages::test_basic_stream",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.azure_foundry.basic.stream.attribution_custom_rates",
+    "llm.messages.azure_foundry.basic.stream.attribution_default_rates",
+    "llm.messages.azure_foundry.basic.stream.calculation_custom_rates",
+    "llm.messages.azure_foundry.basic.stream.calculation_default_rates",
+    "llm.messages.azure_foundry.basic.stream.reconciliation_custom_rates",
+    "llm.messages.azure_foundry.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_azure_foundry_e2e.py::TestAzureFoundryMessages::test_tool_use_nonstream",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.azure_foundry.tool_use.nonstream.attribution_custom_rates",
+    "llm.messages.azure_foundry.tool_use.nonstream.attribution_default_rates",
+    "llm.messages.azure_foundry.tool_use.nonstream.calculation_custom_rates",
+    "llm.messages.azure_foundry.tool_use.nonstream.calculation_default_rates",
+    "llm.messages.azure_foundry.tool_use.nonstream.reconciliation_custom_rates",
+    "llm.messages.azure_foundry.tool_use.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_azure_foundry_e2e.py::TestAzureFoundryMessages::test_tool_use_stream",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.azure_foundry.tool_use.stream.attribution_custom_rates",
+    "llm.messages.azure_foundry.tool_use.stream.attribution_default_rates",
+    "llm.messages.azure_foundry.tool_use.stream.calculation_custom_rates",
+    "llm.messages.azure_foundry.tool_use.stream.calculation_default_rates",
+    "llm.messages.azure_foundry.tool_use.stream.reconciliation_custom_rates",
+    "llm.messages.azure_foundry.tool_use.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_azure_foundry_e2e.py::TestAzureFoundryMessages::test_output_format_returns_schema_json",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.azure_foundry.structured_output.nonstream.attribution_custom_rates",
+    "llm.messages.azure_foundry.structured_output.nonstream.attribution_default_rates",
+    "llm.messages.azure_foundry.structured_output.nonstream.calculation_custom_rates",
+    "llm.messages.azure_foundry.structured_output.nonstream.calculation_default_rates",
+    "llm.messages.azure_foundry.structured_output.nonstream.reconciliation_custom_rates",
+    "llm.messages.azure_foundry.structured_output.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_bedrock_e2e.py::TestBedrockMessages::test_converse_tool_result_of_only_tool_references_is_accepted",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.tool_search.nonstream.attribution_custom_rates_tool_reference_result",
+    "llm.messages.bedrock_converse.tool_search.nonstream.attribution_default_rates_tool_reference_result",
+    "llm.messages.bedrock_converse.tool_search.nonstream.calculation_custom_rates_tool_reference_result",
+    "llm.messages.bedrock_converse.tool_search.nonstream.calculation_default_rates_tool_reference_result",
+    "llm.messages.bedrock_converse.tool_search.nonstream.reconciliation_custom_rates_tool_reference_result",
+    "llm.messages.bedrock_converse.tool_search.nonstream.reconciliation_default_rates_tool_reference_result"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_bedrock_e2e.py::TestBedrockMessages::test_converse_output_format_returns_schema_json_text",
+   "family": "BC",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.structured_output.nonstream.attribution_custom_rates",
+    "llm.messages.bedrock_converse.structured_output.nonstream.attribution_default_rates",
+    "llm.messages.bedrock_converse.structured_output.nonstream.calculation_custom_rates",
+    "llm.messages.bedrock_converse.structured_output.nonstream.calculation_default_rates",
+    "llm.messages.bedrock_converse.structured_output.nonstream.reconciliation_custom_rates",
+    "llm.messages.bedrock_converse.structured_output.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_bedrock_e2e.py::TestBedrockMessages::test_nova_stream_relays_text_usage_and_stop",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.stream.attribution_custom_rates",
+    "llm.messages.bedrock_converse.basic.stream.attribution_default_rates",
+    "llm.messages.bedrock_converse.basic.stream.calculation_custom_rates",
+    "llm.messages.bedrock_converse.basic.stream.calculation_default_rates",
+    "llm.messages.bedrock_converse.basic.stream.reconciliation_custom_rates",
+    "llm.messages.bedrock_converse.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_beta_headers_e2e.py::TestAnthropicBetaHeaders::test_every_mapped_beta_header_is_accepted_by_the_provider[azure-ai]",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.azure_foundry.basic.nonstream.attribution_custom_rates_mapped_beta_headers",
+    "llm.messages.azure_foundry.basic.nonstream.attribution_default_rates_mapped_beta_headers",
+    "llm.messages.azure_foundry.basic.nonstream.calculation_custom_rates_mapped_beta_headers",
+    "llm.messages.azure_foundry.basic.nonstream.calculation_default_rates_mapped_beta_headers",
+    "llm.messages.azure_foundry.basic.nonstream.reconciliation_custom_rates_mapped_beta_headers",
+    "llm.messages.azure_foundry.basic.nonstream.reconciliation_default_rates_mapped_beta_headers"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_beta_headers_e2e.py::TestAnthropicBetaHeaders::test_every_mapped_beta_header_is_accepted_by_the_provider[bedrock-invoke]",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_invoke.basic.nonstream.attribution_custom_rates_mapped_beta_headers",
+    "llm.messages.bedrock_invoke.basic.nonstream.attribution_default_rates_mapped_beta_headers",
+    "llm.messages.bedrock_invoke.basic.nonstream.calculation_custom_rates_mapped_beta_headers",
+    "llm.messages.bedrock_invoke.basic.nonstream.calculation_default_rates_mapped_beta_headers",
+    "llm.messages.bedrock_invoke.basic.nonstream.reconciliation_custom_rates_mapped_beta_headers",
+    "llm.messages.bedrock_invoke.basic.nonstream.reconciliation_default_rates_mapped_beta_headers"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_beta_headers_e2e.py::TestAnthropicBetaHeaders::test_every_mapped_beta_header_is_accepted_by_the_provider[bedrock-converse]",
+   "family": "BC",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_mapped_beta_headers",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_mapped_beta_headers",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_mapped_beta_headers",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_mapped_beta_headers",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_mapped_beta_headers",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_mapped_beta_headers"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_count_tokens_bedrock_e2e.py::TestBedrockMessagesCountTokens::test_count_matches_billed_input_tokens_for_a_model_bedrock_runtime_cannot_count",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_custom_rates_billed_count_cross_region",
+    "llm.messages.bedrock_converse.basic.nonstream.attribution_default_rates_billed_count_cross_region",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_custom_rates_billed_count_cross_region",
+    "llm.messages.bedrock_converse.basic.nonstream.calculation_default_rates_billed_count_cross_region",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_custom_rates_billed_count_cross_region",
+    "llm.messages.bedrock_converse.basic.nonstream.reconciliation_default_rates_billed_count_cross_region"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_mid_conversation_system_e2e.py::TestBedrockInvokeMidConversationSystem::test_flagged_model_keeps_prompt_cache_across_system_reminder",
+   "family": "BI",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.attribution_custom_rates_flagged",
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.attribution_default_rates_flagged",
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.calculation_custom_rates_flagged",
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.calculation_default_rates_flagged",
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.reconciliation_custom_rates_flagged",
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.reconciliation_default_rates_flagged"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_mid_conversation_system_e2e.py::TestBedrockInvokeMidConversationSystem::test_unflagged_model_converts_system_reminder_and_succeeds",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.attribution_custom_rates_unflagged",
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.attribution_default_rates_unflagged",
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.calculation_custom_rates_unflagged",
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.calculation_default_rates_unflagged",
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.reconciliation_custom_rates_unflagged",
+    "llm.messages.bedrock_invoke.mid_conversation_system.nonstream.reconciliation_default_rates_unflagged"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_mid_conversation_system_native_providers_e2e.py::TestAzureFoundryMidConversationSystem::test_flagged_model_keeps_prompt_cache_across_system_reminder",
+   "family": "AF",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.attribution_custom_rates_flagged",
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.attribution_default_rates_flagged",
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.calculation_custom_rates_flagged",
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.calculation_default_rates_flagged",
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.reconciliation_custom_rates_flagged",
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.reconciliation_default_rates_flagged"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_mid_conversation_system_native_providers_e2e.py::TestAzureFoundryMidConversationSystem::test_unflagged_model_converts_system_reminder_and_succeeds",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.attribution_custom_rates_unflagged",
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.attribution_default_rates_unflagged",
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.calculation_custom_rates_unflagged",
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.calculation_default_rates_unflagged",
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.reconciliation_custom_rates_unflagged",
+    "llm.messages.azure_foundry.mid_conversation_system.nonstream.reconciliation_default_rates_unflagged"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestBedrockMessagesPromptCaching::test_bedrock_messages_prompt_caching_creates_cache[bedrock-converse]",
+   "family": "BC",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.attribution_custom_rates_creates_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.attribution_default_rates_creates_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.calculation_custom_rates_creates_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.calculation_default_rates_creates_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.reconciliation_custom_rates_creates_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.reconciliation_default_rates_creates_cache"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestBedrockMessagesPromptCaching::test_bedrock_messages_prompt_caching_creates_cache[bedrock-invoke]",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.attribution_custom_rates_creates_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.attribution_default_rates_creates_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.calculation_custom_rates_creates_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.calculation_default_rates_creates_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.reconciliation_custom_rates_creates_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.reconciliation_default_rates_creates_cache"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestBedrockMessagesPromptCaching::test_bedrock_messages_prompt_caching_reads_cache_on_second_call[bedrock-converse]",
+   "family": "BC",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.attribution_custom_rates_reads_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.attribution_default_rates_reads_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.calculation_custom_rates_reads_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.calculation_default_rates_reads_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.reconciliation_custom_rates_reads_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.nonstream.reconciliation_default_rates_reads_cache"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestBedrockMessagesPromptCaching::test_bedrock_messages_prompt_caching_reads_cache_on_second_call[bedrock-invoke]",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.attribution_custom_rates_reads_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.attribution_default_rates_reads_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.calculation_custom_rates_reads_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.calculation_default_rates_reads_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.reconciliation_custom_rates_reads_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.nonstream.reconciliation_default_rates_reads_cache"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestBedrockMessagesPromptCaching::test_bedrock_messages_streaming_prompt_caching_reads_cache[bedrock-converse]",
+   "family": "BC",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.prompt_cache_5m.stream.attribution_custom_rates_reads_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.stream.attribution_default_rates_reads_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.stream.calculation_custom_rates_reads_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.stream.calculation_default_rates_reads_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.stream.reconciliation_custom_rates_reads_cache",
+    "llm.messages.bedrock_converse.prompt_cache_5m.stream.reconciliation_default_rates_reads_cache"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestBedrockMessagesPromptCaching::test_bedrock_messages_streaming_prompt_caching_reads_cache[bedrock-invoke]",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_invoke.prompt_cache_5m.stream.attribution_custom_rates_reads_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.stream.attribution_default_rates_reads_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.stream.calculation_custom_rates_reads_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.stream.calculation_default_rates_reads_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.stream.reconciliation_custom_rates_reads_cache",
+    "llm.messages.bedrock_invoke.prompt_cache_5m.stream.reconciliation_default_rates_reads_cache"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestAnthropicToolSearch::test_anthropic_tool_search_returns_a_message[bedrock-converse]",
+   "family": "BC",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.tool_search.nonstream.attribution_custom_rates",
+    "llm.messages.bedrock_converse.tool_search.nonstream.attribution_default_rates",
+    "llm.messages.bedrock_converse.tool_search.nonstream.calculation_custom_rates",
+    "llm.messages.bedrock_converse.tool_search.nonstream.calculation_default_rates",
+    "llm.messages.bedrock_converse.tool_search.nonstream.reconciliation_custom_rates",
+    "llm.messages.bedrock_converse.tool_search.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestAnthropicToolSearch::test_anthropic_tool_search_returns_a_message[bedrock-invoke]",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_invoke.tool_search.nonstream.attribution_custom_rates",
+    "llm.messages.bedrock_invoke.tool_search.nonstream.attribution_default_rates",
+    "llm.messages.bedrock_invoke.tool_search.nonstream.calculation_custom_rates",
+    "llm.messages.bedrock_invoke.tool_search.nonstream.calculation_default_rates",
+    "llm.messages.bedrock_invoke.tool_search.nonstream.reconciliation_custom_rates",
+    "llm.messages.bedrock_invoke.tool_search.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestAnthropicToolSearch::test_anthropic_tool_search_streaming_returns_a_message[bedrock-converse]",
+   "family": "BC",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.tool_search.stream.attribution_custom_rates",
+    "llm.messages.bedrock_converse.tool_search.stream.attribution_default_rates",
+    "llm.messages.bedrock_converse.tool_search.stream.calculation_custom_rates",
+    "llm.messages.bedrock_converse.tool_search.stream.calculation_default_rates",
+    "llm.messages.bedrock_converse.tool_search.stream.reconciliation_custom_rates",
+    "llm.messages.bedrock_converse.tool_search.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestAnthropicToolSearch::test_anthropic_tool_search_streaming_returns_a_message[bedrock-invoke]",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_invoke.tool_search.stream.attribution_custom_rates",
+    "llm.messages.bedrock_invoke.tool_search.stream.attribution_default_rates",
+    "llm.messages.bedrock_invoke.tool_search.stream.calculation_custom_rates",
+    "llm.messages.bedrock_invoke.tool_search.stream.calculation_default_rates",
+    "llm.messages.bedrock_invoke.tool_search.stream.reconciliation_custom_rates",
+    "llm.messages.bedrock_invoke.tool_search.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestBedrockInvokeForwardedHeaders::test_bedrock_invoke_messages_accepts_forwarded_headers",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_invoke.basic.nonstream.attribution_custom_rates_forwarded_headers",
+    "llm.messages.bedrock_invoke.basic.nonstream.attribution_default_rates_forwarded_headers",
+    "llm.messages.bedrock_invoke.basic.nonstream.calculation_custom_rates_forwarded_headers",
+    "llm.messages.bedrock_invoke.basic.nonstream.calculation_default_rates_forwarded_headers",
+    "llm.messages.bedrock_invoke.basic.nonstream.reconciliation_custom_rates_forwarded_headers",
+    "llm.messages.bedrock_invoke.basic.nonstream.reconciliation_default_rates_forwarded_headers"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_ocr_rust_e2e.py::TestRustOcrGateway::test_rust_ocr_response[azure-ai]",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.ocr.azure_foundry.pdf_input.nonstream.attribution_custom_rates_mistral_document_ai",
+    "llm.ocr.azure_foundry.pdf_input.nonstream.attribution_default_rates_mistral_document_ai",
+    "llm.ocr.azure_foundry.pdf_input.nonstream.calculation_custom_rates_mistral_document_ai",
+    "llm.ocr.azure_foundry.pdf_input.nonstream.calculation_default_rates_mistral_document_ai",
+    "llm.ocr.azure_foundry.pdf_input.nonstream.reconciliation_custom_rates_mistral_document_ai",
+    "llm.ocr.azure_foundry.pdf_input.nonstream.reconciliation_default_rates_mistral_document_ai"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_ocr_rust_e2e.py::TestRustOcrGateway::test_rust_ocr_response[azure-document-intelligence]",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.ocr.azure_foundry.pdf_input.nonstream.attribution_custom_rates_doc_intelligence_layout",
+    "llm.ocr.azure_foundry.pdf_input.nonstream.attribution_default_rates_doc_intelligence_layout",
+    "llm.ocr.azure_foundry.pdf_input.nonstream.calculation_custom_rates_doc_intelligence_layout",
+    "llm.ocr.azure_foundry.pdf_input.nonstream.calculation_default_rates_doc_intelligence_layout",
+    "llm.ocr.azure_foundry.pdf_input.nonstream.reconciliation_custom_rates_doc_intelligence_layout",
+    "llm.ocr.azure_foundry.pdf_input.nonstream.reconciliation_default_rates_doc_intelligence_layout"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_ocr_rust_e2e.py::TestOcrDocumentContent::test_ocr_reads_the_document_and_bills_its_pages[azure-ai-image]",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.ocr.azure_foundry.vision.nonstream.attribution_custom_rates_mistral_document_ai",
+    "llm.ocr.azure_foundry.vision.nonstream.attribution_default_rates_mistral_document_ai",
+    "llm.ocr.azure_foundry.vision.nonstream.calculation_custom_rates_mistral_document_ai",
+    "llm.ocr.azure_foundry.vision.nonstream.calculation_default_rates_mistral_document_ai",
+    "llm.ocr.azure_foundry.vision.nonstream.reconciliation_custom_rates_mistral_document_ai",
+    "llm.ocr.azure_foundry.vision.nonstream.reconciliation_default_rates_mistral_document_ai"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_passthrough_e2e.py::test_gemini_passthrough_nonstreaming_logs_cost",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.google_native.gemini.native_passthrough.nonstream.attribution_default_rates_gemini_passthrough",
+    "llm.google_native.gemini.native_passthrough.nonstream.calculation_default_rates_gemini_passthrough",
+    "llm.google_native.gemini.native_passthrough.nonstream.reconciliation_default_rates_gemini_passthrough"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_passthrough_e2e.py::test_gemini_passthrough_returns_the_same_header_contract_as_the_managed_route",
+   "family": "G",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.google_native.gemini.native_passthrough.nonstream.attribution_default_rates_gemini_passthrough_header_contract",
+    "llm.google_native.gemini.native_passthrough.nonstream.calculation_default_rates_gemini_passthrough_header_contract",
+    "llm.google_native.gemini.native_passthrough.nonstream.reconciliation_default_rates_gemini_passthrough_header_contract"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_passthrough_e2e.py::test_gemini_passthrough_streaming_logs_cost",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.google_native.gemini.native_passthrough.stream.attribution_default_rates_gemini_passthrough",
+    "llm.google_native.gemini.native_passthrough.stream.calculation_default_rates_gemini_passthrough",
+    "llm.google_native.gemini.native_passthrough.stream.reconciliation_default_rates_gemini_passthrough"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_passthrough_e2e.py::test_gemini_passthrough_tool_call_logs_cost",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.google_native.gemini.native_passthrough.nonstream.attribution_default_rates_gemini_passthrough_tool_call",
+    "llm.google_native.gemini.native_passthrough.nonstream.calculation_default_rates_gemini_passthrough_tool_call",
+    "llm.google_native.gemini.native_passthrough.nonstream.reconciliation_default_rates_gemini_passthrough_tool_call"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_realtime_http_e2e.py::TestRealtimeTranslationClientSecrets::test_translations_route_mints_a_french_translation_session[azure]",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "not_billable",
+   "reason": "mints a realtime client secret, no model call and no spend row; the session it would open bills on the realtime websocket"
+  },
+  {
+   "nodeid": "llm_translation/test_realtime_http_e2e.py::TestRealtimeTranscriptionClientSecrets::test_transcription_session_runs_on_the_deployment_model[azure]",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "not_billable",
+   "reason": "mints a realtime client secret, no model call and no spend row; the session it would open bills on the realtime websocket"
+  },
+  {
+   "nodeid": "llm_translation/test_reasoning_effort_e2e.py::TestReasoningEffort::test_chat_completion_returns_reasoning[azure-ai]",
+   "family": "AF",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.azure_foundry.thinking.nonstream.attribution_custom_rates_reasoning_effort",
+    "llm.chat_completions.azure_foundry.thinking.nonstream.attribution_default_rates_reasoning_effort",
+    "llm.chat_completions.azure_foundry.thinking.nonstream.calculation_custom_rates_reasoning_effort",
+    "llm.chat_completions.azure_foundry.thinking.nonstream.calculation_default_rates_reasoning_effort",
+    "llm.chat_completions.azure_foundry.thinking.nonstream.reconciliation_custom_rates_reasoning_effort",
+    "llm.chat_completions.azure_foundry.thinking.nonstream.reconciliation_default_rates_reasoning_effort"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_reasoning_effort_e2e.py::TestReasoningEffort::test_chat_completion_returns_reasoning[bedrock-converse]",
+   "family": "BC",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_custom_rates_reasoning_effort",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_default_rates_reasoning_effort",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_custom_rates_reasoning_effort",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_default_rates_reasoning_effort",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_custom_rates_reasoning_effort",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_default_rates_reasoning_effort"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_reasoning_effort_e2e.py::TestReasoningEffort::test_chat_completion_returns_reasoning[bedrock-invoke-chat]",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_custom_rates_reasoning_effort",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_default_rates_reasoning_effort",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_custom_rates_reasoning_effort",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_default_rates_reasoning_effort",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_custom_rates_reasoning_effort",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_default_rates_reasoning_effort"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_reasoning_effort_e2e.py::TestReasoningEffort::test_bedrock_invoke_messages_returns_reasoning",
+   "family": "BI",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_invoke.thinking.nonstream.attribution_custom_rates_reasoning_effort",
+    "llm.messages.bedrock_invoke.thinking.nonstream.attribution_default_rates_reasoning_effort",
+    "llm.messages.bedrock_invoke.thinking.nonstream.calculation_custom_rates_reasoning_effort",
+    "llm.messages.bedrock_invoke.thinking.nonstream.calculation_default_rates_reasoning_effort",
+    "llm.messages.bedrock_invoke.thinking.nonstream.reconciliation_custom_rates_reasoning_effort",
+    "llm.messages.bedrock_invoke.thinking.nonstream.reconciliation_default_rates_reasoning_effort"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_rerank_e2e.py::TestRerank::test_bedrock_rerank_scores_top_n",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.rerank.bedrock_converse.basic.nonstream.attribution_custom_rates_cohere_rerank",
+    "llm.rerank.bedrock_converse.basic.nonstream.attribution_default_rates_cohere_rerank",
+    "llm.rerank.bedrock_converse.basic.nonstream.calculation_custom_rates_cohere_rerank",
+    "llm.rerank.bedrock_converse.basic.nonstream.calculation_default_rates_cohere_rerank",
+    "llm.rerank.bedrock_converse.basic.nonstream.reconciliation_custom_rates_cohere_rerank",
+    "llm.rerank.bedrock_converse.basic.nonstream.reconciliation_default_rates_cohere_rerank"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_chat_conversation_caches_the_system_prompt_on_every_continued_turn[store_unset-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.attribution_custom_rates_bridge_store_unset",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.attribution_default_rates_bridge_store_unset",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.calculation_custom_rates_bridge_store_unset",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.calculation_default_rates_bridge_store_unset",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_custom_rates_bridge_store_unset",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_default_rates_bridge_store_unset"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_chat_conversation_caches_the_system_prompt_on_every_continued_turn[store_true-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.attribution_custom_rates_bridge_store_true",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.attribution_default_rates_bridge_store_true",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.calculation_custom_rates_bridge_store_true",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.calculation_default_rates_bridge_store_true",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_custom_rates_bridge_store_true",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_default_rates_bridge_store_true"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_chat_conversation_caches_the_system_prompt_on_every_continued_turn[store_false-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.attribution_custom_rates_bridge_store_false",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.attribution_default_rates_bridge_store_false",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.calculation_custom_rates_bridge_store_false",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.calculation_default_rates_bridge_store_false",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_custom_rates_bridge_store_false",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_default_rates_bridge_store_false"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_streamed_chat_conversation_caches_the_system_prompt_on_every_continued_turn[store_unset-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.attribution_custom_rates_bridge_store_unset",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.attribution_default_rates_bridge_store_unset",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.calculation_custom_rates_bridge_store_unset",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.calculation_default_rates_bridge_store_unset",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.reconciliation_custom_rates_bridge_store_unset",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.reconciliation_default_rates_bridge_store_unset"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_streamed_chat_conversation_caches_the_system_prompt_on_every_continued_turn[store_true-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.attribution_custom_rates_bridge_store_true",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.attribution_default_rates_bridge_store_true",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.calculation_custom_rates_bridge_store_true",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.calculation_default_rates_bridge_store_true",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.reconciliation_custom_rates_bridge_store_true",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.reconciliation_default_rates_bridge_store_true"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_streamed_chat_conversation_caches_the_system_prompt_on_every_continued_turn[store_false-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.attribution_custom_rates_bridge_store_false",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.attribution_default_rates_bridge_store_false",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.calculation_custom_rates_bridge_store_false",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.calculation_default_rates_bridge_store_false",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.reconciliation_custom_rates_bridge_store_false",
+    "llm.chat_completions.bedrock_mantle.prompt_cache_5m.stream.reconciliation_default_rates_bridge_store_false"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_messages_conversation_caches_the_system_prompt_on_every_continued_turn[store_unset-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.attribution_custom_rates_bridge_store_unset",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.attribution_default_rates_bridge_store_unset",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.calculation_custom_rates_bridge_store_unset",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.calculation_default_rates_bridge_store_unset",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_custom_rates_bridge_store_unset",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_default_rates_bridge_store_unset"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_messages_conversation_caches_the_system_prompt_on_every_continued_turn[store_true-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.attribution_custom_rates_bridge_store_true",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.attribution_default_rates_bridge_store_true",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.calculation_custom_rates_bridge_store_true",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.calculation_default_rates_bridge_store_true",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_custom_rates_bridge_store_true",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_default_rates_bridge_store_true"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_messages_conversation_caches_the_system_prompt_on_every_continued_turn[store_false-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.attribution_custom_rates_bridge_store_false",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.attribution_default_rates_bridge_store_false",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.calculation_custom_rates_bridge_store_false",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.calculation_default_rates_bridge_store_false",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_custom_rates_bridge_store_false",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.nonstream.reconciliation_default_rates_bridge_store_false"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_streamed_messages_conversation_caches_the_system_prompt_on_every_continued_turn[store_unset-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.attribution_custom_rates_bridge_store_unset",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.attribution_default_rates_bridge_store_unset",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.calculation_custom_rates_bridge_store_unset",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.calculation_default_rates_bridge_store_unset",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.reconciliation_custom_rates_bridge_store_unset",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.reconciliation_default_rates_bridge_store_unset"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_streamed_messages_conversation_caches_the_system_prompt_on_every_continued_turn[store_true-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.attribution_custom_rates_bridge_store_true",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.attribution_default_rates_bridge_store_true",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.calculation_custom_rates_bridge_store_true",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.calculation_default_rates_bridge_store_true",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.reconciliation_custom_rates_bridge_store_true",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.reconciliation_default_rates_bridge_store_true"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_bridge_prompt_cache_turns_e2e.py::TestBridgedConversationPromptCache::test_streamed_messages_conversation_caches_the_system_prompt_on_every_continued_turn[store_false-bedrock_mantle]",
+   "family": "BM",
+   "flag": "!S",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.attribution_custom_rates_bridge_store_false",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.attribution_default_rates_bridge_store_false",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.calculation_custom_rates_bridge_store_false",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.calculation_default_rates_bridge_store_false",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.reconciliation_custom_rates_bridge_store_false",
+    "llm.messages.bedrock_mantle.prompt_cache_5m.stream.reconciliation_default_rates_bridge_store_false"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_gemini_returns_completion",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.gemini.basic.nonstream.attribution_custom_rates",
+    "llm.responses.gemini.basic.nonstream.attribution_default_rates",
+    "llm.responses.gemini.basic.nonstream.calculation_custom_rates",
+    "llm.responses.gemini.basic.nonstream.calculation_default_rates",
+    "llm.responses.gemini.basic.nonstream.reconciliation_custom_rates",
+    "llm.responses.gemini.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_gemini_streaming_returns_completion",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.gemini.basic.stream.attribution_custom_rates",
+    "llm.responses.gemini.basic.stream.attribution_default_rates",
+    "llm.responses.gemini.basic.stream.calculation_custom_rates",
+    "llm.responses.gemini.basic.stream.calculation_default_rates",
+    "llm.responses.gemini.basic.stream.reconciliation_custom_rates",
+    "llm.responses.gemini.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_gemini_replays_legacy_function_call_output",
+   "family": "G",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.gemini.multi_turn.nonstream.attribution_custom_rates_legacy_function_call_output",
+    "llm.responses.gemini.multi_turn.nonstream.attribution_default_rates_legacy_function_call_output",
+    "llm.responses.gemini.multi_turn.nonstream.calculation_custom_rates_legacy_function_call_output",
+    "llm.responses.gemini.multi_turn.nonstream.calculation_default_rates_legacy_function_call_output",
+    "llm.responses.gemini.multi_turn.nonstream.reconciliation_custom_rates_legacy_function_call_output",
+    "llm.responses.gemini.multi_turn.nonstream.reconciliation_default_rates_legacy_function_call_output"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_bedrock_returns_completion",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.bedrock_converse.basic.nonstream.attribution_custom_rates",
+    "llm.responses.bedrock_converse.basic.nonstream.attribution_default_rates",
+    "llm.responses.bedrock_converse.basic.nonstream.calculation_custom_rates",
+    "llm.responses.bedrock_converse.basic.nonstream.calculation_default_rates",
+    "llm.responses.bedrock_converse.basic.nonstream.reconciliation_custom_rates",
+    "llm.responses.bedrock_converse.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_bedrock_returns_function_call",
+   "family": "BU",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.bedrock_converse.tool_use.nonstream.attribution_custom_rates",
+    "llm.responses.bedrock_converse.tool_use.nonstream.attribution_default_rates",
+    "llm.responses.bedrock_converse.tool_use.nonstream.calculation_custom_rates",
+    "llm.responses.bedrock_converse.tool_use.nonstream.calculation_default_rates",
+    "llm.responses.bedrock_converse.tool_use.nonstream.reconciliation_custom_rates",
+    "llm.responses.bedrock_converse.tool_use.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_vertex_returns_completion",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.vertex.basic.nonstream.attribution_custom_rates",
+    "llm.responses.vertex.basic.nonstream.attribution_default_rates",
+    "llm.responses.vertex.basic.nonstream.calculation_custom_rates",
+    "llm.responses.vertex.basic.nonstream.calculation_default_rates",
+    "llm.responses.vertex.basic.nonstream.reconciliation_custom_rates",
+    "llm.responses.vertex.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_vertex_returns_function_call",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.vertex.tool_use.nonstream.attribution_custom_rates",
+    "llm.responses.vertex.tool_use.nonstream.attribution_default_rates",
+    "llm.responses.vertex.tool_use.nonstream.calculation_custom_rates",
+    "llm.responses.vertex.tool_use.nonstream.calculation_default_rates",
+    "llm.responses.vertex.tool_use.nonstream.reconciliation_custom_rates",
+    "llm.responses.vertex.tool_use.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_azure_openai_returns_completion",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.basic.nonstream.attribution_custom_rates",
+    "llm.responses.azure_openai.basic.nonstream.attribution_default_rates",
+    "llm.responses.azure_openai.basic.nonstream.calculation_custom_rates",
+    "llm.responses.azure_openai.basic.nonstream.calculation_default_rates",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_custom_rates",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_azure_openai_streaming_returns_completion",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.basic.stream.attribution_custom_rates",
+    "llm.responses.azure_openai.basic.stream.attribution_default_rates",
+    "llm.responses.azure_openai.basic.stream.calculation_custom_rates",
+    "llm.responses.azure_openai.basic.stream.calculation_default_rates",
+    "llm.responses.azure_openai.basic.stream.reconciliation_custom_rates",
+    "llm.responses.azure_openai.basic.stream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_azure_openai_preview_api_version_accepts_truncation",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.basic.nonstream.attribution_custom_rates_preview_api_version_truncation",
+    "llm.responses.azure_openai.basic.nonstream.attribution_default_rates_preview_api_version_truncation",
+    "llm.responses.azure_openai.basic.nonstream.calculation_custom_rates_preview_api_version_truncation",
+    "llm.responses.azure_openai.basic.nonstream.calculation_default_rates_preview_api_version_truncation",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_custom_rates_preview_api_version_truncation",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_default_rates_preview_api_version_truncation"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_azure_openai_dated_ga_chat_api_version_serves_responses",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.basic.nonstream.attribution_custom_rates_dated_ga_chat_api_version",
+    "llm.responses.azure_openai.basic.nonstream.attribution_default_rates_dated_ga_chat_api_version",
+    "llm.responses.azure_openai.basic.nonstream.calculation_custom_rates_dated_ga_chat_api_version",
+    "llm.responses.azure_openai.basic.nonstream.calculation_default_rates_dated_ga_chat_api_version",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_custom_rates_dated_ga_chat_api_version",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_default_rates_dated_ga_chat_api_version"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_azure_openai_responses_api_version_overrides_a_pre_responses_api_version",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.basic.nonstream.attribution_custom_rates_responses_api_version_override",
+    "llm.responses.azure_openai.basic.nonstream.attribution_default_rates_responses_api_version_override",
+    "llm.responses.azure_openai.basic.nonstream.calculation_custom_rates_responses_api_version_override",
+    "llm.responses.azure_openai.basic.nonstream.calculation_default_rates_responses_api_version_override",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_custom_rates_responses_api_version_override",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_default_rates_responses_api_version_override"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_responses_azure_openai_returns_function_call",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.tool_use.nonstream.attribution_custom_rates",
+    "llm.responses.azure_openai.tool_use.nonstream.attribution_default_rates",
+    "llm.responses.azure_openai.tool_use.nonstream.calculation_custom_rates",
+    "llm.responses.azure_openai.tool_use.nonstream.calculation_default_rates",
+    "llm.responses.azure_openai.tool_use.nonstream.reconciliation_custom_rates",
+    "llm.responses.azure_openai.tool_use.nonstream.reconciliation_default_rates"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_bedrock_forwards_allowed_safety_identifier_as_additional_model_request_field[/v1/responses]",
+   "family": "BU",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.bedrock_converse.basic.nonstream.attribution_custom_rates_safety_identifier_responses",
+    "llm.responses.bedrock_converse.basic.nonstream.attribution_default_rates_safety_identifier_responses",
+    "llm.responses.bedrock_converse.basic.nonstream.calculation_custom_rates_safety_identifier_responses",
+    "llm.responses.bedrock_converse.basic.nonstream.calculation_default_rates_safety_identifier_responses",
+    "llm.responses.bedrock_converse.basic.nonstream.reconciliation_custom_rates_safety_identifier_responses",
+    "llm.responses.bedrock_converse.basic.nonstream.reconciliation_default_rates_safety_identifier_responses"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_e2e.py::TestResponses::test_bedrock_forwards_allowed_safety_identifier_as_additional_model_request_field[/v1/chat/completions]",
+   "family": "BU",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.basic.nonstream.attribution_custom_rates_safety_identifier_chat",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.attribution_default_rates_safety_identifier_chat",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.calculation_custom_rates_safety_identifier_chat",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.calculation_default_rates_safety_identifier_chat",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.reconciliation_custom_rates_safety_identifier_chat",
+    "llm.chat_completions.bedrock_converse.basic.nonstream.reconciliation_default_rates_safety_identifier_chat"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_retrieve_e2e.py::TestStoredResponseLifecycle::test_deleted_response_is_no_longer_retrievable[azure]",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.basic.nonstream.attribution_custom_rates_stored",
+    "llm.responses.azure_openai.basic.nonstream.attribution_default_rates_stored",
+    "llm.responses.azure_openai.basic.nonstream.calculation_custom_rates_stored",
+    "llm.responses.azure_openai.basic.nonstream.calculation_default_rates_stored",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_custom_rates_stored",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_default_rates_stored"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_retrieve_e2e.py::TestStoredResponseLifecycle::test_streamed_response_can_be_deleted[azure]",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.basic.stream.attribution_custom_rates_stored",
+    "llm.responses.azure_openai.basic.stream.attribution_default_rates_stored",
+    "llm.responses.azure_openai.basic.stream.calculation_custom_rates_stored",
+    "llm.responses.azure_openai.basic.stream.calculation_default_rates_stored",
+    "llm.responses.azure_openai.basic.stream.reconciliation_custom_rates_stored",
+    "llm.responses.azure_openai.basic.stream.reconciliation_default_rates_stored"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_responses_retrieve_e2e.py::TestBackgroundResponseCancel::test_cancel_background_response[azure]",
+   "family": "AZ",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.responses.azure_openai.basic.nonstream.attribution_custom_rates_background_cancelled",
+    "llm.responses.azure_openai.basic.nonstream.attribution_default_rates_background_cancelled",
+    "llm.responses.azure_openai.basic.nonstream.calculation_custom_rates_background_cancelled",
+    "llm.responses.azure_openai.basic.nonstream.calculation_default_rates_background_cancelled",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_custom_rates_background_cancelled",
+    "llm.responses.azure_openai.basic.nonstream.reconciliation_default_rates_background_cancelled"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_token_counter_gemini_contents_e2e.py::TestGeminiContentsTokenCounting::test_contents_are_counted_by_the_provider_endpoint[gemini-3.8-flash]",
+   "family": "G",
+   "flag": "",
+   "disposition": "not_billable",
+   "reason": "token count endpoint only, no model call is billed"
+  },
+  {
+   "nodeid": "llm_translation/test_token_counter_gemini_contents_e2e.py::TestGeminiContentsTokenCounting::test_contents_are_counted_by_the_provider_endpoint[gemini-3.8-flash-vertex]",
+   "family": "V",
+   "flag": "",
+   "disposition": "not_billable",
+   "reason": "token count endpoint only, no model call is billed"
+  },
+  {
+   "nodeid": "llm_translation/test_vertex_capabilities_e2e.py::TestVertexCapabilities::test_google_maps_tool_accepts_widget_and_location",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.vertex.tool_use.nonstream.attribution_custom_rates_google_maps_grounding",
+    "llm.chat_completions.vertex.tool_use.nonstream.attribution_default_rates_google_maps_grounding",
+    "llm.chat_completions.vertex.tool_use.nonstream.calculation_custom_rates_google_maps_grounding",
+    "llm.chat_completions.vertex.tool_use.nonstream.calculation_default_rates_google_maps_grounding",
+    "llm.chat_completions.vertex.tool_use.nonstream.reconciliation_custom_rates_google_maps_grounding",
+    "llm.chat_completions.vertex.tool_use.nonstream.reconciliation_default_rates_google_maps_grounding"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_vertex_capabilities_e2e.py::TestVertexCapabilities::test_google_search_grounding_metadata_is_returned",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.vertex.web_search.stream.attribution_custom_rates_google_search_grounding",
+    "llm.chat_completions.vertex.web_search.stream.attribution_default_rates_google_search_grounding",
+    "llm.chat_completions.vertex.web_search.stream.calculation_custom_rates_google_search_grounding",
+    "llm.chat_completions.vertex.web_search.stream.calculation_default_rates_google_search_grounding",
+    "llm.chat_completions.vertex.web_search.stream.reconciliation_custom_rates_google_search_grounding",
+    "llm.chat_completions.vertex.web_search.stream.reconciliation_default_rates_google_search_grounding"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_vertex_passthrough_e2e.py::TestVertexPassthroughSpendTracking::test_vertex_passthrough_via_managed_model_logs_cost",
+   "family": "V",
+   "flag": "",
+   "disposition": "mapped",
+   "cells": [
+    "llm.google_native.vertex.native_passthrough.nonstream.attribution_custom_rates_vertex_passthrough",
+    "llm.google_native.vertex.native_passthrough.nonstream.attribution_default_rates_vertex_passthrough",
+    "llm.google_native.vertex.native_passthrough.nonstream.calculation_custom_rates_vertex_passthrough",
+    "llm.google_native.vertex.native_passthrough.nonstream.calculation_default_rates_vertex_passthrough",
+    "llm.google_native.vertex.native_passthrough.nonstream.reconciliation_custom_rates_vertex_passthrough",
+    "llm.google_native.vertex.native_passthrough.nonstream.reconciliation_default_rates_vertex_passthrough"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_redacted_thinking_is_sent_back_to_bedrock_on_the_next_turn[nonstream]",
+   "family": "BC",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_custom_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_default_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_custom_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_default_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_custom_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_default_rates_redacted_replay"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_redacted_thinking_is_sent_back_to_bedrock_on_the_next_turn[stream]",
+   "family": "BC",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.thinking.stream.attribution_custom_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking.stream.attribution_default_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking.stream.calculation_custom_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking.stream.calculation_default_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking.stream.reconciliation_custom_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking.stream.reconciliation_default_rates_redacted_replay"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_redacted_thinking_before_a_tool_call_is_sent_back_with_the_tool_result",
+   "family": "BC",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.attribution_custom_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.attribution_default_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.calculation_custom_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.calculation_default_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.reconciliation_custom_rates_redacted_replay",
+    "llm.chat_completions.bedrock_converse.thinking_with_tool_use.nonstream.reconciliation_default_rates_redacted_replay"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_redacted_thinking_minted_on_one_claude_route_replays_on_another[anthropic-to-invoke]",
+   "family": "BI",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.anthropic.thinking.nonstream.attribution_custom_rates_redacted_anthropic_to_invoke",
+    "llm.chat_completions.anthropic.thinking.nonstream.attribution_default_rates_redacted_anthropic_to_invoke",
+    "llm.chat_completions.anthropic.thinking.nonstream.calculation_custom_rates_redacted_anthropic_to_invoke",
+    "llm.chat_completions.anthropic.thinking.nonstream.calculation_default_rates_redacted_anthropic_to_invoke",
+    "llm.chat_completions.anthropic.thinking.nonstream.reconciliation_custom_rates_redacted_anthropic_to_invoke",
+    "llm.chat_completions.anthropic.thinking.nonstream.reconciliation_default_rates_redacted_anthropic_to_invoke"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_redacted_thinking_minted_on_one_claude_route_replays_on_another[anthropic-to-converse]",
+   "family": "BC",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.anthropic.thinking.nonstream.attribution_custom_rates_redacted_anthropic_to_converse",
+    "llm.chat_completions.anthropic.thinking.nonstream.attribution_default_rates_redacted_anthropic_to_converse",
+    "llm.chat_completions.anthropic.thinking.nonstream.calculation_custom_rates_redacted_anthropic_to_converse",
+    "llm.chat_completions.anthropic.thinking.nonstream.calculation_default_rates_redacted_anthropic_to_converse",
+    "llm.chat_completions.anthropic.thinking.nonstream.reconciliation_custom_rates_redacted_anthropic_to_converse",
+    "llm.chat_completions.anthropic.thinking.nonstream.reconciliation_default_rates_redacted_anthropic_to_converse"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_redacted_thinking_minted_on_one_claude_route_replays_on_another[invoke-to-anthropic]",
+   "family": "BI",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_custom_rates_redacted_invoke_to_anthropic",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_default_rates_redacted_invoke_to_anthropic",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_custom_rates_redacted_invoke_to_anthropic",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_default_rates_redacted_invoke_to_anthropic",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_custom_rates_redacted_invoke_to_anthropic",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_default_rates_redacted_invoke_to_anthropic"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_redacted_thinking_minted_on_one_claude_route_replays_on_another[invoke-to-invoke]",
+   "family": "BI",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_custom_rates_redacted_invoke_to_invoke",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_default_rates_redacted_invoke_to_invoke",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_custom_rates_redacted_invoke_to_invoke",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_default_rates_redacted_invoke_to_invoke",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_custom_rates_redacted_invoke_to_invoke",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_default_rates_redacted_invoke_to_invoke"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_redacted_thinking_minted_on_one_claude_route_replays_on_another[invoke-to-converse]",
+   "family": "BC/BI",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_custom_rates_redacted_invoke_to_converse",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.attribution_default_rates_redacted_invoke_to_converse",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_custom_rates_redacted_invoke_to_converse",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.calculation_default_rates_redacted_invoke_to_converse",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_custom_rates_redacted_invoke_to_converse",
+    "llm.chat_completions.bedrock_invoke.thinking.nonstream.reconciliation_default_rates_redacted_invoke_to_converse"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_redacted_thinking_minted_on_one_claude_route_replays_on_another[converse-to-anthropic]",
+   "family": "BC",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_custom_rates_redacted_converse_to_anthropic",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_default_rates_redacted_converse_to_anthropic",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_custom_rates_redacted_converse_to_anthropic",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_default_rates_redacted_converse_to_anthropic",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_custom_rates_redacted_converse_to_anthropic",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_default_rates_redacted_converse_to_anthropic"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_redacted_thinking_minted_on_one_claude_route_replays_on_another[converse-to-invoke]",
+   "family": "BC/BI",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_custom_rates_redacted_converse_to_invoke",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_default_rates_redacted_converse_to_invoke",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_custom_rates_redacted_converse_to_invoke",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_default_rates_redacted_converse_to_invoke",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_custom_rates_redacted_converse_to_invoke",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_default_rates_redacted_converse_to_invoke"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_bedrock_converse_redacted_thinking_e2e.py::TestBedrockConverseRedactedThinkingReplay::test_openai_encrypted_reasoning_from_messages_is_not_sent_to_claude_on_converse",
+   "family": "BC",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_custom_rates_openai_encrypted_reasoning",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.attribution_default_rates_openai_encrypted_reasoning",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_custom_rates_openai_encrypted_reasoning",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.calculation_default_rates_openai_encrypted_reasoning",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_custom_rates_openai_encrypted_reasoning",
+    "llm.chat_completions.bedrock_converse.thinking.nonstream.reconciliation_default_rates_openai_encrypted_reasoning"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_e2e.py::TestMessagesUpstreamStreamFailure::test_interrupted_upstream_stream_raises_in_the_anthropic_sdk[bedrock_at_a_frame_boundary]",
+   "family": "BU",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_custom_rates_cut_after_content_sdk",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_default_rates_cut_after_content_sdk",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_custom_rates_cut_after_content_sdk",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_default_rates_cut_after_content_sdk",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_custom_rates_cut_after_content_sdk",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_default_rates_cut_after_content_sdk"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_e2e.py::TestMessagesUpstreamStreamFailure::test_interrupted_upstream_stream_is_an_anthropic_error_event[bedrock_at_a_frame_boundary]",
+   "family": "BU",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_custom_rates_cut_after_content_sse",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_default_rates_cut_after_content_sse",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_custom_rates_cut_after_content_sse",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_default_rates_cut_after_content_sse",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_custom_rates_cut_after_content_sse",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_default_rates_cut_after_content_sse"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_e2e.py::TestMessagesUpstreamStreamFailure::test_upstream_that_hangs_up_before_the_first_byte_raises_with_its_status_in_the_anthropic_sdk[bedrock_before_the_first_byte]",
+   "family": "BU",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_custom_rates_cut_before_first_byte_sdk",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_default_rates_cut_before_first_byte_sdk",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_custom_rates_cut_before_first_byte_sdk",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_default_rates_cut_before_first_byte_sdk",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_custom_rates_cut_before_first_byte_sdk",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_default_rates_cut_before_first_byte_sdk"
+   ]
+  },
+  {
+   "nodeid": "llm_translation/test_messages_e2e.py::TestMessagesUpstreamStreamFailure::test_upstream_that_hangs_up_before_the_first_byte_is_a_json_error_with_its_status[bedrock_before_the_first_byte]",
+   "family": "BU",
+   "flag": "!D",
+   "disposition": "mapped",
+   "cells": [
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_custom_rates_cut_before_first_byte_json",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.attribution_default_rates_cut_before_first_byte_json",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_custom_rates_cut_before_first_byte_json",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.calculation_default_rates_cut_before_first_byte_json",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_custom_rates_cut_before_first_byte_json",
+    "llm.messages.bedrock_converse.upstream_stream_failure.stream.reconciliation_default_rates_cut_before_first_byte_json"
+   ]
+  }
+ ]
+}

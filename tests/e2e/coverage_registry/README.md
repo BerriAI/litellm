@@ -95,6 +95,22 @@ responses-mode Bedrock Mantle deployment):
 | `llm.chat_completions.bedrock_converse.response_headers.stream.works` | `llm_provider-*` headers, stream | `llm_translation/test_bedrock_provider_matrix_e2e.py` |
 | `mgmt.model.test_connection.happy_path` | Test Connection, Bedrock Mantle | `management/test_model_test_connection_e2e.py` |
 
+## Cost parity artifacts
+
+`llm_cost_parity.yaml`, `llm_cost_parity_nodes.json`, `llm_cost_parity_sources.json` and
+`../llm_translation/COST_PARITY_COVERAGE.md` are generated from the scenarios in the
+`llm_translation/test_cost_parity_*_e2e.py` suites. The source inventory lists every in-scope baseline
+translation test with its disposition (`mapped`, `not_billable`, `deferred` or `blocked`), the cells that
+mirror it, and the reason a node has none, so a status join reads gaps as data instead of parsing Markdown.
+Edit an unmapped node's disposition or reason in the JSON by hand, then regenerate from `tests/e2e`:
+
+```bash
+LITELLM_MASTER_KEY=sk-harness python -m coverage_registry.cost_parity_artifacts --write
+```
+
+Without `--write` the command exits non-zero when a committed artifact is stale, and
+`tests/e2e_harness/coverage_registry/test_cost_parity_artifacts.py` runs that check in CI.
+
 ## Status: this is a draft for review
 
 The cells were enumerated from the codebase and the tiers are a first proposal. Known

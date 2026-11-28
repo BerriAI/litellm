@@ -11,9 +11,8 @@ x-litellm-call-id and x-litellm-response-cost headers.
 from __future__ import annotations
 
 import base64
-import os
-from itertools import chain
 from collections.abc import Callable
+from itertools import chain
 from pathlib import Path
 from typing import Final
 
@@ -549,10 +548,7 @@ def _mid_conversation_reminder(model: str, marker: str) -> ChatBody:
 
 def _url_context(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
     """Gemini bills the pages URL context retrieves as tool-use prompt tokens, which
-    litellm folds into prompt_tokens, so the chat usage already carries them. The
-    baseline skips without GEMINI_API_KEY in the test process, and so does this."""
-    if not os.environ.get("GEMINI_API_KEY"):
-        pytest.skip("GEMINI_API_KEY is required for Gemini URL-context provider access")
+    litellm folds into prompt_tokens, so the chat usage already carries them."""
     body: Final = ChatBody(
         model=model,
         messages=[
@@ -1025,7 +1021,6 @@ SCENARIOS: Final = (
         capabilities=(Capability.FUNCTION_CALLING, Capability.TOOL_CHOICE),
         variant="deployment_max_tokens",
     ),
-
     *_both(
         BEDROCK_HAIKU,
         "prompt_cache_5m",

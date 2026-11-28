@@ -3,13 +3,20 @@ test registers it, with the cost-map entry litellm must price it under."""
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
+from dataclasses import replace
+from types import MappingProxyType
 from typing import Final, Literal
 
 from coverage_registry.schema import LlmRoute
-from e2e_config import unique_marker
+from e2e_config import PROVIDER_EDGE_ADVERTISE_HOST, PROVIDER_EDGE_BIND_HOST, unique_marker
 from e2e_metadata import Provider
+from lifecycle import ResourceManager
 from llm_translation.cost_parity import Deployment
 from models import CacheControlInjectionPoint, LiteLLMParamsBody, ModelInfoBody
+from provider_edge import EDGE_MOUNTS, LiveEdge, StreamCut, start_provider_edge
+from provider_edge_bedrock import bedrock_signer
 
 MANTLE_OUTPUT_LIMIT_TOKENS: Final = 1000
 
@@ -102,6 +109,35 @@ BEDROCK_HAIKU: Final = Deployment(
     custom_llm_provider="bedrock",
     litellm_params=_bedrock(f"bedrock/{HAIKU_ID}"),
 )
+CUT_REGION: Final = "us-east-1"
+
+
+def _cut_bedrock_haiku(cut: StreamCut) -> Callable[[ResourceManager], LiteLLMParamsBody]:
+    """Routes the unprefixed Bedrock Haiku through a provider edge that cuts the real
+    upstream stream the way the baseline's _register_cut_bedrock does."""
+
+    def start(resources: ResourceManager) -> LiteLLMParamsBody:
+        mount: Final = f"bedrock/{CUT_REGION}"
+        edge: Final = start_provider_edge(
+            LiveEdge(cut=cut, sign=bedrock_signer(CUT_REGION)),
+            mounts=MappingProxyType({mount: EDGE_MOUNTS[mount]}),
+            bind_host=PROVIDER_EDGE_BIND_HOST,
+            advertise_host=PROVIDER_EDGE_ADVERTISE_HOST,
+        )
+        resources.defer(edge.shutdown)
+        return _bedrock(f"bedrock/{HAIKU_ID}").model_copy(
+            update={"api_base": edge.edge.api_base(mount), "aws_region_name": CUT_REGION}
+        )
+
+    return start
+
+
+BEDROCK_HAIKU_CUT_AFTER_CONTENT: Final = replace(
+    BEDROCK_HAIKU, runtime_params=_cut_bedrock_haiku(StreamCut(after_content=True))
+)
+BEDROCK_HAIKU_CUT_BEFORE_FIRST_BYTE: Final = replace(
+    BEDROCK_HAIKU, runtime_params=_cut_bedrock_haiku(StreamCut(after_content=False))
+)
 BEDROCK_HAIKU_BATCH_DEPLOYMENT: Final = Deployment(
     route="bedrock_converse",
     provider=Provider.BEDROCK,
@@ -181,8 +217,6 @@ def _mantle(max_tokens: int | None) -> Deployment:
 
 MANTLE_TERRA: Final = _mantle(None)
 MANTLE_TERRA_DEPLOYMENT_LIMIT: Final = _mantle(MANTLE_OUTPUT_LIMIT_TOKENS)
-
-
 
 
 def _bedrock_in_region(model: str) -> LiteLLMParamsBody:
@@ -305,6 +339,34 @@ def _azure_nano(api_version: str, responses_api_version: str | None) -> Deployme
     )
 
 
+def _literal_azure_nano(*, decoy: bool) -> Callable[[ResourceManager], LiteLLMParamsBody]:
+    """The container baseline registers the Azure credentials the test process reads,
+    literally, so a proxy booted without AZURE_API_BASE still serves them; its decoy
+    carries the same api_base and an invalid key."""
+
+    def params(resources: ResourceManager) -> LiteLLMParamsBody:
+        api_base: Final = os.environ.get("AZURE_API_BASE", "")
+        api_key: Final = os.environ.get("AZURE_API_KEY", "")
+        assert api_base and api_key, "set AZURE_API_BASE and AZURE_API_KEY in the pytest env"
+        return LiteLLMParamsBody(
+            model="azure/gpt-5.4-nano",
+            api_base=api_base,
+            api_key=f"decoy-{unique_marker()}" if decoy else api_key,
+            api_version="v1",
+        )
+
+    return params
+
+
+AZURE_NANO_CONTAINERS: Final = replace(
+    AZURE_NANO,
+    runtime_params=_literal_azure_nano(decoy=False),
+    provider_live=True,
+    code_interpreter_fee_key="azure/container",
+)
+AZURE_NANO_CONTAINERS_DECOY: Final = replace(
+    AZURE_NANO, runtime_params=_literal_azure_nano(decoy=True), provider_live=True
+)
 AZURE_NANO_PREVIEW_API: Final = _azure_nano("preview", None)
 AZURE_NANO_DATED_GA_CHAT_API: Final = _azure_nano("2024-10-21", None)
 AZURE_NANO_RESPONSES_API_OVERRIDE: Final = _azure_nano("2024-10-01-preview", "v1")
@@ -650,4 +712,40 @@ BEDROCK_NOVA_SONIC_UNMODED: Final = Deployment(
     cost_map_key="amazon.nova-2-sonic-v1:0",
     custom_llm_provider="bedrock",
     litellm_params=_bedrock("bedrock/amazon.nova-2-sonic-v1:0"),
+)
+SONNET_4_6_REGION: Final = "us-west-2"
+
+
+def _sonnet_4_6_west(route: LlmRoute, backend: str) -> Deployment:
+    return Deployment(
+        route=route,
+        provider=Provider.BEDROCK,
+        backend=backend,
+        cost_map_key="us.anthropic.claude-sonnet-4-6",
+        custom_llm_provider="bedrock",
+        litellm_params=_bedrock(backend).model_copy(update={"aws_region_name": SONNET_4_6_REGION}),
+    )
+
+
+BEDROCK_SONNET_4_6_CONVERSE_WEST: Final = _sonnet_4_6_west(
+    "bedrock_converse", "bedrock/converse/us.anthropic.claude-sonnet-4-6"
+)
+BEDROCK_SONNET_4_6_INVOKE_WEST: Final = _sonnet_4_6_west(
+    "bedrock_invoke", "bedrock/invoke/us.anthropic.claude-sonnet-4-6"
+)
+ANTHROPIC_SONNET_4_6: Final = Deployment(
+    route="anthropic",
+    provider=Provider.ANTHROPIC,
+    backend="anthropic/claude-sonnet-4-6",
+    cost_map_key="claude-sonnet-4-6",
+    custom_llm_provider="anthropic",
+    litellm_params=LiteLLMParamsBody(model="anthropic/claude-sonnet-4-6", api_key="os.environ/ANTHROPIC_API_KEY"),
+)
+OPENAI_GPT_5_6: Final = Deployment(
+    route="openai",
+    provider=Provider.OPENAI,
+    backend="openai/gpt-5.6",
+    cost_map_key="gpt-5.6",
+    custom_llm_provider="openai",
+    litellm_params=LiteLLMParamsBody(model="openai/gpt-5.6", api_key="os.environ/OPENAI_API_KEY"),
 )

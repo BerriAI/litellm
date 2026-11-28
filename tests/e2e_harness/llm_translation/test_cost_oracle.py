@@ -143,9 +143,12 @@ def test_messages_input_is_normalized_to_include_cache_tokens() -> None:
 def test_chat_and_responses_input_already_include_cache_tokens() -> None:
     expected: Final = BilledUsage(input_tokens=4312, output_tokens=5, cache_read_tokens=4000, reasoning_tokens=2)
 
-    assert chat_usage(
-        prompt_tokens=4312, completion_tokens=5, cached_tokens=4000, cache_creation_tokens=None, reasoning_tokens=2
-    ) == expected
+    assert (
+        chat_usage(
+            prompt_tokens=4312, completion_tokens=5, cached_tokens=4000, cache_creation_tokens=None, reasoning_tokens=2
+        )
+        == expected
+    )
     assert responses_usage(input_tokens=4312, output_tokens=5, cached_tokens=4000, reasoning_tokens=2) == expected
 
 

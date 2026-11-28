@@ -34,6 +34,7 @@ import pytest
 from _pytest.mark.structures import ParameterSet
 from coverage_registry.schema import CostCheck, CostPricing, LlmCapability, LlmRoute
 from e2e_config import unique_marker
+from e2e_http import unwrap
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta, step
 from lifecycle import ResourceManager
 from llm_translation.cost_oracle import (
@@ -52,6 +53,7 @@ from llm_translation.sdk_clients import SdkClients
 from models import (
     CostMapEntry,
     KeyGenerateBody,
+    KeyGenerateResponse,
     LiteLLMParamsBody,
     ModelInfoBody,
     ModelNewBody,
@@ -117,7 +119,13 @@ class Deployment:
     `grounding` names the grounding tool whose per-request fee the calls incur; that
     fee always comes from the backend's cost map entry, because litellm prices built-in
     tools from the model's cost map and not from a deployment's token override
-    (tool_call_cost_tracking.StandardBuiltInToolCostTracking._resolve_model_info)."""
+    (tool_call_cost_tracking.StandardBuiltInToolCostTracking._resolve_model_info).
+    `runtime_params` builds the litellm_params at registration time, for a baseline
+    that starts a provider edge in front of the backend (its shutdown deferred to the
+    scenario's resources) or registers credentials read in the test process.
+    `code_interpreter_fee_key` names the cost-map entry whose code_interpreter_cost_per_session
+    prices each container session the backend opens, in both variants, the entry
+    tool_call_cost_tracking.get_cost_for_code_interpreter reads."""
 
     route: LlmRoute
     provider: Provider
@@ -130,21 +138,27 @@ class Deployment:
     provider_live: bool = False
     unit_rate_field: UnitRateField | None = None
     grounding: Literal["search", "maps"] | None = None
+    runtime_params: Callable[[ResourceManager], LiteLLMParamsBody] | None = None
+    code_interpreter_fee_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Turn:
-    """`request_id` is the id the proxy files this call's spend row under: the response
+    """`request_id` is the id the client looks the turn's spend row up by: the response
     body id on chat completions, Messages and Responses, the x-litellm-call-id on
-    routes whose body carries no id (embeddings, native passthrough).
+    routes whose body carries no id (embeddings, native passthrough), which /spend/logs
+    resolves through the row's call id when the row is filed under another id.
     `audit_call_ids` are the call ids of follow-up calls on the turn's resource
-    (retrieve, delete) that bill nothing but may each log a row of their own."""
+    (retrieve, delete) that bill nothing but may each log a row of their own.
+    `leg` is the scenario deployment that served the turn: 0 the scenario's own,
+    n its n-th entry in `Scenario.legs`."""
 
     request_id: str
     call_id: str
     usage: Normalized
     header_cost: float | None
     audit_call_ids: tuple[str, ...] = ()
+    leg: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +174,24 @@ class Rejected:
         return self.call_id
 
 
-Sent = Turn | Rejected
+@dataclass(frozen=True, slots=True)
+class Interrupted:
+    """A stream the upstream cut after it had delivered content. The proxy files a
+    failure row under the call id and bills the usage it recovers from the chunks it
+    already relayed (streaming_handler._record_partial_usage_for_failure, which
+    prefers the usage the chunks report over a local count), so `usage` is the usage
+    the delivered events reported. That is the proxy's partial accounting, which
+    says nothing about what the provider invoices for the cut call."""
+
+    call_id: str
+    usage: Normalized
+
+    @property
+    def request_id(self) -> str:
+        return self.call_id
+
+
+Sent = Turn | Rejected | Interrupted
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +201,7 @@ class Clients:
 
     sdk: SdkClients
     proxy: ProxyClient
+    leg_models: tuple[str, ...] = ()
 
 
 Driver = Callable[[Clients, str, str], tuple[Sent, ...]]
@@ -194,7 +226,14 @@ class Scenario:
     session's single turn is found as the only row on the scenario's fresh key.
     `call_id_in_metadata` holds for proxy-native LLM routes, whose spend rows persist
     the call id in `metadata.litellm_call_id` (legacy_spend_log_rows.py and
-    rust_spend_log_rows.py both write it)."""
+    rust_spend_log_rows.py both write it). `legs` are further deployments the scenario
+    registers, before its own and at the same pricing variant, for turns another route
+    serves or as a decoy a baseline registers first; the driver reaches them through
+    `Clients.leg_models` and each turn names its leg; `legs_on_key` is False where the
+    baseline's key allows only the scenario's own model. `edge_host`
+    carries the baseline's provider_edge_host opt-in. `service_account_key` calls with
+    a team service-account key, which belongs to the team and no user, so its rows
+    and rollups name no user."""
 
     endpoint: Endpoint
     deployment: Deployment
@@ -214,6 +253,10 @@ class Scenario:
     row_deployment: Literal["registered", "none"] = "registered"
     session_row: bool = False
     subject_mode: Mode | None = None
+    legs: tuple[Deployment, ...] = ()
+    edge_host: bool = False
+    service_account_key: bool = False
+    legs_on_key: bool = True
 
     @property
     def id(self) -> str:
@@ -228,11 +271,14 @@ class Scenario:
         )
 
     def subject(self) -> Subject:
+        """Every deployment a turn reaches, in order and deduplicated: the scenario's own
+        and its legs, except legs kept off the key, which are decoys no turn reaches."""
+        exercised: Final = (self.deployment, *(self.legs if self.legs_on_key else ()))
         return Subject(
             domain=Domain.SPEND_BUDGETS,
             route=self.subject_route or _ROUTES[self.endpoint],
-            providers=(self.deployment.provider,),
-            models=(self.deployment.backend,),
+            providers=tuple(dict.fromkeys(deployment.provider for deployment in exercised)),
+            models=tuple(dict.fromkeys(deployment.backend for deployment in exercised)),
             capabilities=self.capabilities,
             mode=self.subject_mode or (Mode.STREAM if self.streaming == "stream" else Mode.NONSTREAM),
         )
@@ -260,9 +306,17 @@ class Attribution:
     key: str = field(repr=False)
     token: str
     team_id: str
-    user_id: str
+    user_id: str | None
     model: str
     model_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Leg:
+    deployment: Deployment
+    model: str
+    model_id: str | None
+    rates: DeclaredRates
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +326,18 @@ class Observation:
     rates: DeclaredRates
     started: datetime
     turns: tuple[Sent, ...]
+    legs: tuple[Leg, ...] = ()
+
+    def leg(self, index: int) -> Leg:
+        if index == 0:
+            return Leg(
+                deployment=self.scenario.deployment,
+                model=self.attribution.model,
+                model_id=self.attribution.model_id,
+                rates=self.rates,
+            )
+        assert 0 < index <= len(self.legs), f"{self.scenario.id}: a turn names leg {index} of {len(self.legs)}"
+        return self.legs[index - 1]
 
 
 def scenario_params(scenarios: Sequence[Scenario], check: Check) -> tuple[ParameterSet, ...]:
@@ -286,6 +352,7 @@ def scenario_params(scenarios: Sequence[Scenario], check: Check) -> tuple[Parame
                 pytest.mark.covers(scenario.cell_id(check)),
                 meta(scenario.subject()),
                 *((pytest.mark.skip(reason=scenario.skip_reason),) if scenario.skip_reason else ()),
+                *((pytest.mark.provider_edge_host,) if scenario.edge_host else ()),
             ),
         )
         for scenario in scenarios
@@ -359,12 +426,23 @@ def _with_grounding(rates: Rates, entry: CostMapEntry, kind: Literal["search", "
     )
 
 
-def _declared_rates(proxy: ProxyClient, scenario: Scenario) -> DeclaredRates:
-    unit_field: Final = scenario.deployment.unit_rate_field
-    grounding: Final = scenario.deployment.grounding
+def _declared_rates(proxy: ProxyClient, scenario: Scenario, deployment: Deployment) -> DeclaredRates:
+    rates: Final = _token_or_unit_rates(proxy, scenario, deployment)
+    fee_key: Final = deployment.code_interpreter_fee_key
+    if fee_key is None or not isinstance(rates, Rates):
+        return rates
+    entry: Final = proxy.model_cost_map().get(fee_key)
+    fee: Final = entry.code_interpreter_cost_per_session if entry else None
+    assert fee is not None, f"{scenario.id}: cost map entry {fee_key} declares no code_interpreter_cost_per_session"
+    return replace(rates, code_interpreter_session=fee)
+
+
+def _token_or_unit_rates(proxy: ProxyClient, scenario: Scenario, deployment: Deployment) -> DeclaredRates:
+    unit_field: Final = deployment.unit_rate_field
+    grounding: Final = deployment.grounding
     if scenario.pricing == "custom" and grounding is None:
         return custom_rates() if unit_field is None else UnitRate(field=unit_field, rate=CUSTOM_UNIT_RATE)
-    key: Final = scenario.deployment.cost_map_key
+    key: Final = deployment.cost_map_key
     entry: Final = proxy.model_cost_map().get(key)
     assert entry is not None, f"{scenario.id}: the proxy's cost map has no entry {key}"
     if scenario.pricing == "custom":
@@ -394,22 +472,30 @@ def _priced_params(params: LiteLLMParamsBody, rates: DeclaredRates, pricing: Pri
 
 
 def _serving_deployment(
-    proxy: ProxyClient, resources: ResourceManager, scenario: Scenario, rates: DeclaredRates, marker: str
+    proxy: ProxyClient,
+    resources: ResourceManager,
+    scenario: Scenario,
+    deployment: Deployment,
+    rates: DeclaredRates,
+    marker: str,
 ) -> tuple[str, str | None]:
     """The model name the scenario calls and the deployment id its rows must carry,
     None for a gateway-config deployment whose id the test does not own."""
-    preconfigured: Final = scenario.deployment.preconfigured_name
+    preconfigured: Final = deployment.preconfigured_name
     if preconfigured is not None:
         assert scenario.pricing == "default", f"{scenario.id}: a gateway-config deployment keeps its config pricing"
         return preconfigured, None
-    model: Final = f"e2e-cost-{scenario.deployment.route}-{marker}"
+    model: Final = f"e2e-cost-{deployment.route}-{marker}"
+    params: Final = (
+        deployment.litellm_params if deployment.runtime_params is None else deployment.runtime_params(resources)
+    )
     model_id: Final = proxy.register_model(
         ModelNewBody(
             model_name=model,
-            litellm_params=_priced_params(scenario.deployment.litellm_params, rates, scenario.pricing),
-            model_info=scenario.deployment.model_info,
+            litellm_params=_priced_params(params, rates, scenario.pricing),
+            model_info=deployment.model_info,
         ),
-        provider_live=scenario.deployment.provider_live,
+        provider_live=deployment.provider_live,
     )
     resources.defer(lambda: proxy.delete_model(model_id))
     return model, model_id
@@ -420,21 +506,22 @@ def observe(clients: Clients, spend: SpendClient, resources: ResourceManager, sc
     proxy: Final = clients.proxy
     started: Final = datetime.now(timezone.utc)
     marker: Final = unique_marker()
-    rates: Final = _declared_rates(proxy, scenario)
-    model, model_id = _serving_deployment(proxy, resources, scenario, rates, marker)
+    legs: Final = tuple(_leg(proxy, resources, scenario, deployment, marker) for deployment in scenario.legs)
+    rates: Final = _declared_rates(proxy, scenario, scenario.deployment)
+    model, model_id = _serving_deployment(proxy, resources, scenario, scenario.deployment, rates, marker)
     team_id: Final = proxy.create_team(TeamNewBody(team_alias=f"e2e-cost-{marker}"))
     resources.defer(lambda: proxy.delete_team(team_id))
-    user_id: Final = spend.create_user(
-        email=f"e2e-cost-{marker}@example.com", role="internal_user", user_id=f"e2e-cost-{marker}"
-    )
-    resources.defer(lambda: spend.delete_user(user_id))
-    record: Final = spend.generate_key_record(
+    user_id: Final = None if scenario.service_account_key else _scenario_user(spend, resources, marker)
+    key_legs: Final = tuple(leg.model for leg in legs) if scenario.legs_on_key else ()
+    record: Final = _scenario_key(
+        spend,
         KeyGenerateBody(
             team_id=team_id,
             user_id=user_id,
-            models=[] if scenario.key_allows_every_model else [model],
+            models=[] if scenario.key_allows_every_model else [model, *key_legs],
             key_alias=f"e2e-cost-{marker}",
-        )
+        ),
+        service_account=scenario.service_account_key,
     )
     resources.defer(lambda: proxy.delete_key(record.key))
     assert record.token, "/key/generate answered without the key's token hash"
@@ -445,8 +532,38 @@ def observe(clients: Clients, spend: SpendClient, resources: ResourceManager, sc
         ),
         rates=rates,
         started=started,
-        turns=scenario.drive(clients, record.key, model),
+        turns=scenario.drive(replace(clients, leg_models=tuple(leg.model for leg in legs)), record.key, model),
+        legs=legs,
     )
+
+
+def _scenario_user(spend: SpendClient, resources: ResourceManager, marker: str) -> str:
+    user_id: Final = spend.create_user(
+        email=f"e2e-cost-{marker}@example.com", role="internal_user", user_id=f"e2e-cost-{marker}"
+    )
+    resources.defer(lambda: spend.delete_user(user_id))
+    return user_id
+
+
+def _scenario_key(spend: SpendClient, body: KeyGenerateBody, *, service_account: bool) -> KeyGenerateResponse:
+    if not service_account:
+        return spend.generate_key_record(body)
+    return unwrap(
+        spend.proxy.transport.post(
+            "/key/service-account/generate",
+            headers=spend.proxy.management_headers(),
+            json=body,
+            response_type=KeyGenerateResponse,
+        )
+    )
+
+
+def _leg(
+    proxy: ProxyClient, resources: ResourceManager, scenario: Scenario, deployment: Deployment, marker: str
+) -> Leg:
+    rates: Final = _declared_rates(proxy, scenario, deployment)
+    model, model_id = _serving_deployment(proxy, resources, scenario, deployment, rates, f"{marker}-{unique_marker()}")
+    return Leg(deployment=deployment, model=model, model_id=model_id, rates=rates)
 
 
 CACHE_READ_ATTEMPTS: Final = 5
@@ -529,7 +646,7 @@ def _billed(label: str, turn: Turn) -> BilledUsage:
 def _assert_units_billed(observation: Observation, index: int, turn: Turn, rows: tuple[SpendLogRow, ...]) -> None:
     label: Final = _label(observation, index)
     usage: Final = turn.usage
-    rates: Final = observation.rates
+    rates: Final = observation.leg(turn.leg).rates
     assert isinstance(usage, UnitUsage) and isinstance(rates, UnitRate), f"{label}: {usage} against {rates}"
     assert usage.units > 0, f"{label}: the call reports no billed {usage.unit}"
     expected: Final = price_units(usage, rates.rate)
@@ -550,7 +667,7 @@ def _assert_turn_billed(observation: Observation, index: int, turn: Turn, rows: 
         return
     label: Final = _label(observation, index)
     usage: Final = _billed(label, turn)
-    rates: Final = observation.rates
+    rates: Final = observation.leg(turn.leg).rates
     assert isinstance(rates, Rates), f"{label}: token usage {usage} against unit rates {rates}"
     expected: Final = price(usage, rates)
     assert isinstance(expected, CostLines), f"{label}: usage {usage} cannot be priced: {expected}"
@@ -558,8 +675,7 @@ def _assert_turn_billed(observation: Observation, index: int, turn: Turn, rows: 
     assert usage.output_tokens > 0 or observation.scenario.endpoint == "embeddings", f"{label}: no output in {usage}"
     row: Final = _only_row(label, turn, rows)
     assert same_cost(row.spend, expected.total), (
-        f"{label}: spend row {row.spend} != independent price {expected.total} ({expected}) "
-        f"of usage {usage} at {observation.rates}"
+        f"{label}: spend row {row.spend} != independent price {expected.total} ({expected}) of usage {usage} at {rates}"
     )
     if observation.scenario.streaming == "nonstream" and observation.scenario.cost_header:
         assert same_cost(turn.header_cost, expected.total), (
@@ -593,23 +709,44 @@ def assert_turns_billed_at_rates(observation: Observation, rows: tuple[tuple[Spe
                 _assert_turn_billed(observation, index, sent, found)
             case Rejected():
                 _assert_rejection_billed_nothing(observation, index, sent, found)
+            case Interrupted():
+                _assert_partial_billed(observation, index, sent, found)
 
 
-def _deployment_expectation(observation: Observation, row: SpendLogRow) -> Mapping[str, tuple[object, object]]:
+def _assert_partial_billed(
+    observation: Observation, index: int, cut: Interrupted, rows: tuple[SpendLogRow, ...]
+) -> None:
+    label: Final = _label(observation, index)
+    usage: Final = cut.usage
+    rates: Final = observation.rates
+    assert isinstance(usage, BilledUsage), f"{label}: the delivered events report no billable usage: {usage}"
+    assert isinstance(rates, Rates), f"{label}: token usage {usage} against unit rates {rates}"
+    expected: Final = price(usage, rates)
+    assert isinstance(expected, CostLines), f"{label}: usage {usage} cannot be priced: {expected}"
+    row: Final = _only_row(label, cut, rows)
+    assert same_cost(row.spend, expected.total), (
+        f"{label}: the cut stream's failure row bills {row.spend}, not the partial usage it delivered, "
+        f"{usage} at {rates} = {expected.total}"
+    )
+
+
+def _deployment_expectation(
+    observation: Observation, row: SpendLogRow, leg: Leg
+) -> Mapping[str, tuple[object, object]]:
     """No deployment is routed: the row must name none. A registered deployment: the
     row must name it. A gateway-config deployment whose id the test does not own: unchecked."""
     if observation.scenario.row_deployment == "none":
         return MappingProxyType({"model_id": (row.model_id or None, None)})
-    if observation.attribution.model_id is None:
+    if leg.model_id is None:
         return MappingProxyType({})
-    return MappingProxyType({"model_id": (row.model_id, observation.attribution.model_id)})
+    return MappingProxyType({"model_id": (row.model_id, leg.model_id)})
 
 
-def _identity(observation: Observation, row: SpendLogRow) -> Mapping[str, tuple[object, object]]:
+def _identity(observation: Observation, row: SpendLogRow, leg: Leg) -> Mapping[str, tuple[object, object]]:
     who: Final = observation.attribution
-    deployment_id: Final = _deployment_expectation(observation, row)
-    model_group: Final = (
-        {"model_group": (row.model_group, who.model)} if observation.scenario.model_group_in_row else {}
+    deployment_id: Final = _deployment_expectation(observation, row, leg)
+    model_group: Final[Mapping[str, tuple[object, object]]] = (
+        {"model_group": (row.model_group, leg.model)} if observation.scenario.model_group_in_row else {}
     )
     return MappingProxyType(
         {
@@ -617,7 +754,7 @@ def _identity(observation: Observation, row: SpendLogRow) -> Mapping[str, tuple[
             **model_group,
             "api_key": (row.api_key, who.token),
             "team_id": (row.team_id, who.team_id),
-            "user": (row.user, who.user_id),
+            "user": (row.user or None, who.user_id),
         }
     )
 
@@ -646,15 +783,18 @@ def _assert_turn_attributed(observation: Observation, index: int, turn: Turn, ro
     label: Final = _label(observation, index)
     row: Final = _only_row(label, turn, rows)
     stored_call_id: Final = row.metadata.litellm_call_id if row.metadata else None
-    call_id: Final = (
+    call_id: Final[Mapping[str, tuple[object, object]]] = (
         {"litellm_call_id": (stored_call_id, turn.call_id)} if observation.scenario.call_id_in_metadata else {}
     )
-    tokens: Final = {} if isinstance(turn.usage, UnitUsage) else _token_fields(row, _billed(label, turn))
+    tokens: Final[Mapping[str, tuple[object, object]]] = (
+        MappingProxyType({}) if isinstance(turn.usage, UnitUsage) else _token_fields(row, _billed(label, turn))
+    )
+    leg: Final = observation.leg(turn.leg)
     expected: Final = {
-        **_identity(observation, row),
+        **_identity(observation, row, leg),
         **call_id,
         **tokens,
-        "custom_llm_provider": (row.custom_llm_provider, observation.scenario.deployment.custom_llm_provider),
+        "custom_llm_provider": (row.custom_llm_provider, leg.deployment.custom_llm_provider),
         "status": (row.status, "success"),
     }
     wrong: Final = {name: pair for name, pair in expected.items() if pair[0] != pair[1]}
@@ -666,9 +806,27 @@ def _assert_rejection_attributed(
 ) -> None:
     label: Final = _label(observation, index)
     row: Final = _only_row(label, rejected, rows)
-    expected: Final = {**_identity(observation, row), "status": (row.status, "failure")}
+    expected: Final = {**_identity(observation, row, observation.leg(0)), "status": (row.status, "failure")}
     wrong: Final = {name: pair for name, pair in expected.items() if pair[0] != pair[1]}
     assert not wrong, f"{label}: failure row fields as (stored, expected) that disagree: {wrong}"
+
+
+def _assert_partial_attributed(
+    observation: Observation, index: int, cut: Interrupted, rows: tuple[SpendLogRow, ...]
+) -> None:
+    label: Final = _label(observation, index)
+    row: Final = _only_row(label, cut, rows)
+    usage: Final = cut.usage
+    tokens: Final[Mapping[str, tuple[object, object]]] = (
+        _token_fields(row, usage) if isinstance(usage, BilledUsage) else MappingProxyType({})
+    )
+    expected: Final = {
+        **_identity(observation, row, observation.leg(0)),
+        **tokens,
+        "status": (row.status, "failure"),
+    }
+    wrong: Final = {name: pair for name, pair in expected.items() if pair[0] != pair[1]}
+    assert not wrong, f"{label}: cut stream's failure row fields as (stored, expected) that disagree: {wrong}"
 
 
 def assert_turns_attributed(
@@ -680,47 +838,65 @@ def assert_turns_attributed(
                 _assert_turn_attributed(observation, index, sent, found)
             case Rejected():
                 _assert_rejection_attributed(observation, index, sent, found)
+            case Interrupted():
+                _assert_partial_attributed(observation, index, sent, found)
     expected: Final = _turn_request_ids(observation, rows)
     assert len(expected) == len(observation.turns), f"{observation.scenario.id}: two turns share a request id"
+    own: Final = frozenset(_row_identity(row) for row in chain.from_iterable(rows))
     on_key: Final = proxy.poll_logs_for_key(
         observation.attribution.key,
         min_rows=len(expected),
         predicate=lambda found: frozenset(row.request_id for row in found) >= expected,
     )
     audits: Final = frozenset(chain.from_iterable(_audit_ids(sent) for sent in observation.turns))
-    extra: Final = tuple(row for row in on_key if row.request_id not in expected)
-    unexplained: Final = tuple(row.request_id for row in extra if row.request_id not in audits)
+    extra: Final = tuple(row for row in on_key if _row_identity(row) not in own)
+    unexplained: Final = tuple(_row_identity(row) for row in extra if _audit_call(row, audits) is None)
     assert not unexplained, (
-        f"{observation.scenario.id}: the key holds spend rows {unexplained} that are neither its turns "
-        f"{sorted(expected)} nor their follow-up calls {sorted(audits)}"
+        f"{observation.scenario.id}: the key holds spend rows (request id, call id) {unexplained} that are neither "
+        f"its turns {sorted(expected)} nor their follow-up calls {sorted(audits)}"
     )
     wrong: Final = tuple(
         (row.request_id, row.spend, row.team_id, row.user)
         for row in extra
-        if (row.spend, row.team_id, row.user) != (0, observation.attribution.team_id, observation.attribution.user_id)
+        if (row.spend, row.team_id, row.user or None)
+        != (0, observation.attribution.team_id, observation.attribution.user_id)
     )
     assert not wrong, f"{observation.scenario.id}: follow-up rows must bill 0 to the scenario's team and user: {wrong}"
     duplicated: Final = sorted(
-        request_id for request_id in expected if sum(row.request_id == request_id for row in on_key) != 1
+        identity for identity in own if sum(_row_identity(row) == identity for row in on_key) != 1
     )
     assert not duplicated, f"{observation.scenario.id}: turns with other than one row on the key: {duplicated}"
     repeated_audits: Final = sorted(
-        call_id for call_id in audits if sum(row.request_id == call_id for row in extra) > 1
+        call_id for call_id in audits if sum(_audit_call(row, audits) == call_id for row in extra) > 1
     )
     assert not repeated_audits, f"{observation.scenario.id}: follow-up calls with more than one row: {repeated_audits}"
 
 
+def _row_identity(row: SpendLogRow) -> tuple[str, str]:
+    return (row.request_id or "", (row.metadata.litellm_call_id if row.metadata else None) or "")
+
+
+def _audit_call(row: SpendLogRow, audits: frozenset[str]) -> str | None:
+    """The follow-up call a row belongs to, by its request id or the call id it persists."""
+    request_id, call_id = _row_identity(row)
+    return request_id if request_id in audits else call_id if call_id in audits else None
+
+
 def _turn_request_ids(observation: Observation, rows: tuple[tuple[SpendLogRow, ...], ...]) -> frozenset[str]:
-    if observation.scenario.session_row:
-        return frozenset(row.request_id or "" for row in chain.from_iterable(rows))
-    return frozenset(turn.request_id for turn in observation.turns)
+    """The canonical request ids of the turns' own rows. A turn is looked up by the id
+    the client holds, which /spend/logs also resolves through the row's call id, while
+    the row may be filed under another id (a native passthrough row under the provider's
+    response id), so the key's rows are matched against the rows the lookup resolved,
+    each already held to exactly one row and, where the route persists it, its call id."""
+    assert all(len(found) == 1 for found in rows), f"{observation.scenario.id}: a turn resolved other than one row"
+    return frozenset(row.request_id or "" for row in chain.from_iterable(rows))
 
 
 def _audit_ids(sent: Sent) -> tuple[str, ...]:
     match sent:
         case Turn():
             return sent.audit_call_ids
-        case Rejected():
+        case Rejected() | Interrupted():
             return ()
 
 
@@ -728,12 +904,13 @@ def _rollups(spend: SpendClient, who: Attribution, total: float) -> Mapping[str,
     """A positive total waits for each counter to reach it. A zero total has no
     threshold to wait on, so the caller has already waited for the usage export to
     count every request, and the counters are read as they stand."""
+    user_id: Final = who.user_id
     if total == 0:
         return MappingProxyType(
             {
                 "/key/info spend": spend.proxy.key_info(who.key).spend or 0.0,
                 "/team/info spend": spend.team_spend(who.team_id),
-                "/user/info spend": spend.user_spend(who.user_id),
+                **({} if user_id is None else {"/user/info spend": spend.user_spend(user_id)}),
             }
         )
     floor: Final = total * ROLLUP_FLOOR
@@ -741,7 +918,7 @@ def _rollups(spend: SpendClient, who: Attribution, total: float) -> Mapping[str,
         {
             "/key/info spend": spend.poll_key_spend(who.key, minimum=floor),
             "/team/info spend": spend.poll_team_spend(who.team_id, minimum=floor),
-            "/user/info spend": spend.poll_user_spend(who.user_id, minimum=floor),
+            **({} if user_id is None else {"/user/info spend": spend.poll_user_spend(user_id, minimum=floor)}),
         }
     )
 

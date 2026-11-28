@@ -1320,6 +1320,7 @@ class CostMapEntry(BaseModel):
     output_cost_per_image: float | None = None
     ocr_cost_per_page: float | None = None
     input_cost_per_second: float | None = None
+    code_interpreter_cost_per_session: float | None = None
     web_search_billing_unit: str | None = None
     input_cost_per_audio_token: float | None = None
     output_cost_per_audio_token: float | None = None
