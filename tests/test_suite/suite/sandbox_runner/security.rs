@@ -542,3 +542,55 @@ async fn envelope_with_a_duplicated_name_is_refused() {
     assert_eq!(live_instances(&rig).await, 0);
     rig.stop().await;
 }
+
+#[test]
+fn runner_dependency_closure_holds_only_util_domain_ports_and_protocol_among_workspace_crates() {
+    let output = std::process::Command::new("cargo")
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .current_dir(litellm_test_suite::workspace_root())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let metadata: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    let direct = |name: &str| -> Vec<String> {
+        packages
+            .iter()
+            .find(|p| p["name"] == name)
+            .map(|p| {
+                p["dependencies"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|d| d["name"].as_str())
+                    .filter(|d| packages.iter().any(|p| p["name"] == *d))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec!["litellm-sandbox-runner".to_owned()];
+    while let Some(name) = pending.pop() {
+        if seen.insert(name.clone()) {
+            pending.extend(direct(&name));
+        }
+    }
+    let allowed: std::collections::BTreeSet<String> = [
+        "litellm-sandbox-runner",
+        "litellm-util",
+        "litellm-domain",
+        "litellm-ports",
+        "litellm-protocol",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(seen, allowed);
+}

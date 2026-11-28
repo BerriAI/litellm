@@ -76,6 +76,16 @@ impl LocalBackend {
         }
     }
 
+    /// Whether the group `pgid` is the one this runner started. A leader that is gone while its
+    /// group lives is ours, since a pid is never reused while it names a process group. A live
+    /// leader is ours only when its start time is the recorded one, which guards against pid reuse.
+    async fn is_ours(&self, pgid: Pid, backend_ref: &str) -> bool {
+        match start_time_of(pgid).await {
+            None => true,
+            Some(now) => recorded_start(backend_ref) == Some(now.as_str()),
+        }
+    }
+
     fn is_held(&self, backend_ref: &str) -> bool {
         self.held
             .lock()
@@ -87,9 +97,22 @@ impl LocalBackend {
 fn pgid_of(backend_ref: &str) -> Option<Pid> {
     backend_ref
         .strip_prefix("local:")
-        .and_then(|raw| raw.parse::<i32>().ok())
+        .and_then(|raw| {
+            raw.split_once('@')
+                .map_or(raw, |(pid, _)| pid)
+                .parse::<i32>()
+                .ok()
+        })
         .filter(|pid| *pid > 1)
         .map(Pid::from_raw)
+}
+
+fn recorded_start(backend_ref: &str) -> Option<&str> {
+    backend_ref
+        .strip_prefix("local:")
+        .and_then(|raw| raw.split_once('@'))
+        .map(|(_, started)| started)
+        .filter(|started| !started.is_empty())
 }
 
 fn group_alive(pgid: Pid) -> bool {
@@ -112,15 +135,14 @@ async fn terminate_group(pgid: Pid, grace: Duration) {
     }
 }
 
-async fn command_line_of(pid: Pid) -> Option<String> {
+async fn start_time_of(pid: Pid) -> Option<String> {
     let out = Command::new("ps")
-        .args(["-o", "command=", "-p", &pid.as_raw().to_string()])
+        .args(["-o", "lstart=", "-p", &pid.as_raw().to_string()])
         .output()
         .await
         .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !text.is_empty()).then_some(text)
 }
 
 #[async_trait]
@@ -195,7 +217,10 @@ impl SandboxBackend for LocalBackend {
             self.remove_workdir(instance);
             return Err(BackendError::Start("the child has no pipes".to_owned()));
         };
-        let backend_ref = format!("local:{pid}");
+        let started = start_time_of(Pid::from_raw(i32::try_from(pid).unwrap_or(0)))
+            .await
+            .unwrap_or_default();
+        let backend_ref = format!("local:{pid}@{started}");
         self.held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -255,9 +280,7 @@ impl SandboxBackend for LocalBackend {
                 continue;
             }
             if let Some(pgid) = pgid_of(backend_ref)
-                && let Some(line) = command_line_of(pgid).await
-                && line.contains(SUBCOMMAND)
-                && line.contains(&instance.to_string())
+                && self.is_ours(pgid, backend_ref).await
             {
                 terminate_group(pgid, grace).await;
             }

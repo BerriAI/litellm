@@ -564,7 +564,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let key = OperationKey {
             request_id: f.request_id,
             attempt_index: attempt,
-            part_index: 0,
+            part_index: f.part(),
             slot: Slot::PRIMARY,
         };
         let mut plan = self.plan(
@@ -613,7 +613,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let key = OperationKey {
             request_id: f.request_id,
             attempt_index: attempt,
-            part_index: 0,
+            part_index: f.part(),
             slot: Slot::PRIMARY,
         };
         let RouteDecision {
