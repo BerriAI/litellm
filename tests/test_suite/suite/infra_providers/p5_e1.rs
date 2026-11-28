@@ -16,7 +16,7 @@ use litellm_domain::usage::UsageSource;
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_providers_native::rest::{PromptAdapter, RestDeps};
 use litellm_infra_providers_native::{
-    nlp_cloud, petals, predibase, replicate, sagemaker, sap, triton,
+    nlp_cloud, oci, petals, predibase, replicate, sagemaker, sap, triton,
 };
 use litellm_ports::provider::{
     ChatProvider, CompletionProvider, CostBoundProvider, FrozenBody, Outcome, Provider,
@@ -1793,6 +1793,515 @@ async fn an_organizations_sagemaker_endpoint_must_be_an_official_runtime_host_in
         let error = sagemaker_chat(base, true, &pairs, credentials, chat_request(json!({})))
             .await
             .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, false),
+            "{base}"
+        );
+        assert!(signer.0.lock().unwrap().is_empty(), "{base}");
+    }
+}
+
+type SignedRequest = (String, String, String, Vec<u8>);
+
+#[derive(Default)]
+struct RecordingOciSigner(std::sync::Mutex<Vec<SignedRequest>>);
+
+impl litellm_ports::provider::OciSigner for RecordingOciSigner {
+    fn sign(
+        &self,
+        request: &mut http::Request<bytes::Bytes>,
+    ) -> Result<(), litellm_ports::provider::SigningError> {
+        self.0.lock().unwrap().push((
+            request.method().to_string(),
+            request.uri().path().to_owned(),
+            request
+                .headers()
+                .get("content-type")
+                .map(|value| value.to_str().unwrap().to_owned())
+                .unwrap_or_default(),
+            request.body().to_vec(),
+        ));
+        request
+            .headers_mut()
+            .insert("authorization", "OCI-TEST".parse().unwrap());
+        Ok(())
+    }
+}
+
+fn oci_signer() -> (Arc<RecordingOciSigner>, ResolvedCredentials) {
+    let signer = Arc::new(RecordingOciSigner::default());
+    let credentials = ResolvedCredentials::OciSignature(signer.clone());
+    (signer, credentials)
+}
+
+const OCI_COMPARTMENT: &str = "ocid1.compartment.oc1..aaaa";
+
+async fn oci_chat(
+    base: &str,
+    org_owned: bool,
+    model: &str,
+    pairs: &[(&str, &str)],
+    credentials: ResolvedCredentials,
+    request: chat::Request,
+) -> Result<(chat::Response, litellm_domain::usage::Usage), UpstreamError> {
+    let adapter = oci::adapter(deps());
+    let mut row = deployment_row("oci", base, model, with_provider_params(pairs));
+    if org_owned {
+        row.owner_org = Some(litellm_domain::ids::OrgId::new(ulid::Ulid::new()));
+    }
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let span = tracing::Span::none();
+    match adapter
+        .chat(call(request, &view, &credentials, &span))
+        .await?
+    {
+        Outcome::Complete(response, usage) => Ok((response, usage)),
+        Outcome::Stream(_) => panic!("a complete answer was expected"),
+    }
+}
+
+async fn oci_chat_to(
+    server: &RecordingServer,
+    model: &str,
+    extra_pairs: &[(&str, &str)],
+    request: chat::Request,
+) -> Result<(chat::Response, litellm_domain::usage::Usage), UpstreamError> {
+    let (_, credentials) = oci_signer();
+    let mut pairs = vec![("compartment_id", OCI_COMPARTMENT)];
+    pairs.extend_from_slice(extra_pairs);
+    oci_chat(
+        &server.base_url(),
+        false,
+        model,
+        &pairs,
+        credentials,
+        request,
+    )
+    .await
+}
+
+fn generic_answer(parts: Value, finish: Value, usage: Value) -> Reply {
+    Reply::json(
+        200,
+        &json!({"modelId": "m", "modelVersion": "1", "chatResponse": {
+            "apiFormat": "GENERIC", "timeCreated": "2026-01-01T00:00:00Z",
+            "choices": [{"index": 0, "message": {"role": "ASSISTANT", "content": parts}, "finishReason": finish}],
+            "usage": usage
+        }}),
+    )
+}
+
+fn oci_text(response: &chat::Response) -> Option<&str> {
+    response.choices[0]
+        .message
+        .content
+        .value()
+        .map(String::as_str)
+}
+
+#[tokio::test]
+async fn oci_signs_and_posts_a_generic_chat_and_settles_on_its_counts() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(generic_answer(
+        json!([{"type": "TEXT", "text": "fi"}, {"type": "TEXT", "text": "ne"}]),
+        json!("MAX_TOKENS"),
+        json!({"promptTokens": 7, "completionTokens": 3, "totalTokens": 10}),
+    ));
+    let (signer, credentials) = oci_signer();
+    let (response, usage) = oci_chat(
+        &server.base_url(),
+        false,
+        "meta.llama-3",
+        &[("compartment_id", OCI_COMPARTMENT)],
+        credentials,
+        chat_request(json!({
+            "max_tokens": 20, "temperature": 0.5, "top_p": 0.9, "stop": ["x"],
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]},
+                {"role": "assistant", "content": "ok"}
+            ]
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(oci_text(&response), Some("fine"));
+    assert_eq!(
+        response.choices[0]
+            .finish_reason
+            .value()
+            .map(String::as_str),
+        Some("length")
+    );
+    assert_eq!(
+        (usage.input_uncached, usage.output_text, usage.usage_source),
+        (7, 3, UsageSource::Upstream)
+    );
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/20231130/actions/chat")
+    );
+    assert_eq!(sent.header("authorization"), Some("OCI-TEST"));
+    let expected = json!({
+        "compartmentId": OCI_COMPARTMENT,
+        "servingMode": {"servingType": "ON_DEMAND", "modelId": "meta.llama-3"},
+        "chatRequest": {
+            "apiFormat": "GENERIC", "maxTokens": 20, "temperature": 0.5, "topP": 0.9, "stop": ["x"],
+            "messages": [
+                {"role": "SYSTEM", "content": [{"type": "TEXT", "text": "be brief"}]},
+                {"role": "USER", "content": [{"type": "TEXT", "text": "hi"}]},
+                {"role": "ASSISTANT", "content": [{"type": "TEXT", "text": "ok"}]}
+            ]
+        }
+    });
+    assert_eq!(sent.json(), expected);
+    let signed = signer.0.lock().unwrap();
+    assert_eq!(signed.len(), 1);
+    assert_eq!(
+        (
+            signed[0].0.as_str(),
+            signed[0].1.as_str(),
+            signed[0].2.as_str()
+        ),
+        ("POST", "/20231130/actions/chat", "application/json")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&signed[0].3).unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn oci_sends_a_cohere_model_in_the_cohere_shape() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({"modelId": "m", "modelVersion": "1", "chatResponse": {
+            "apiFormat": "COHERE", "text": "answer", "finishReason": "COMPLETE",
+            "usage": {"promptTokens": 4, "completionTokens": 2, "totalTokens": 6}
+        }}),
+    ));
+    let (response, usage) = oci_chat_to(
+        &server,
+        "cohere.command-r",
+        &[],
+        chat_request(json!({
+            "stop": ["s"],
+            "messages": [
+                {"role": "system", "content": "a"},
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "mid"},
+                {"role": "system", "content": "b"},
+                {"role": "user", "content": "last"}
+            ]
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(oci_text(&response), Some("answer"));
+    assert_eq!(
+        response.choices[0]
+            .finish_reason
+            .value()
+            .map(String::as_str),
+        Some("stop")
+    );
+    assert_eq!(
+        (usage.input_uncached, usage.output_text, usage.usage_source),
+        (4, 2, UsageSource::Upstream)
+    );
+    assert_eq!(
+        server.requests()[0].json()["chatRequest"],
+        json!({
+            "apiFormat": "COHERE", "maxTokens": 4096, "stopSequences": ["s"],
+            "message": "last", "preambleOverride": "a\nb",
+            "chatHistory": [
+                {"role": "USER", "message": "first"},
+                {"role": "CHATBOT", "message": "mid"}
+            ]
+        })
+    );
+}
+
+#[tokio::test]
+async fn oci_names_the_cap_by_model_and_honours_a_dedicated_endpoint() {
+    for (model, key) in [
+        ("openai.gpt-5", "maxCompletionTokens"),
+        ("openai.gpt-oss-120b", "maxTokens"),
+        ("xai.grok-4", "maxTokens"),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(generic_answer(
+            json!([{"type": "TEXT", "text": "x"}]),
+            json!("COMPLETE"),
+            json!({"promptTokens": 1, "completionTokens": 1, "totalTokens": 2}),
+        ));
+        oci_chat_to(&server, model, &[], chat_request(json!({"max_tokens": 5})))
+            .await
+            .unwrap();
+        let chat_request = &server.requests()[0].json()["chatRequest"];
+        assert_eq!(chat_request[key], 5, "{model}");
+        let other = if key == "maxTokens" {
+            "maxCompletionTokens"
+        } else {
+            "maxTokens"
+        };
+        assert!(chat_request.get(other).is_none(), "{model}");
+    }
+    for (pairs, expected) in [
+        (
+            vec![("serving_mode", "DEDICATED")],
+            json!({"servingType": "DEDICATED", "endpointId": "m1"}),
+        ),
+        (
+            vec![("serving_mode", "DEDICATED"), ("endpoint_id", "ocid1.ep")],
+            json!({"servingType": "DEDICATED", "endpointId": "ocid1.ep"}),
+        ),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(generic_answer(
+            json!([{"type": "TEXT", "text": "x"}]),
+            json!(null),
+            json!({"promptTokens": 1, "completionTokens": 1, "totalTokens": 2}),
+        ));
+        oci_chat_to(&server, "m1", &pairs, chat_request(json!({})))
+            .await
+            .unwrap();
+        let sent = server.requests()[0].json();
+        assert_eq!(sent["servingMode"], expected);
+        assert_eq!(sent["chatRequest"]["maxTokens"], 4096);
+    }
+}
+
+#[tokio::test]
+async fn oci_fails_closed_on_answers_it_cannot_read() {
+    let usage = json!({"promptTokens": 1, "completionTokens": 1, "totalTokens": 2});
+    let text = json!([{"type": "TEXT", "text": "x"}]);
+    let two_choices = json!({"modelId": "m", "chatResponse": {"choices": [
+        {"index": 0, "message": {"content": [{"type": "TEXT", "text": "a"}]}},
+        {"index": 1, "message": {"content": [{"type": "TEXT", "text": "b"}]}}
+    ], "usage": usage}});
+    let with_tool_calls = json!({"modelId": "m", "chatResponse": {"choices": [
+        {"index": 0, "message": {"content": [{"type": "TEXT", "text": "a"}],
+            "toolCalls": [{"id": "1", "type": "FUNCTION", "name": "f", "arguments": "{}"}]},
+         "finishReason": "COMPLETE"}
+    ], "usage": usage}});
+    let no_message =
+        json!({"modelId": "m", "chatResponse": {"choices": [{"index": 0}], "usage": usage}});
+    let cohere_tools = json!({"modelId": "m", "chatResponse": {"text": "t", "toolCalls": [{"name": "f", "parameters": {}}]}});
+    let cohere_without_text = json!({"modelId": "m", "chatResponse": {"finishReason": "COMPLETE"}});
+    let errored = json!({"error": "boom", "chatResponse": {"text": "t"}});
+    for (model, reply) in [
+        (
+            "m",
+            generic_answer(
+                json!([{"type": "IMAGE", "imageUrl": {"url": "u"}}]),
+                json!("COMPLETE"),
+                usage.clone(),
+            ),
+        ),
+        (
+            "m",
+            generic_answer(json!([{"type": "TEXT"}]), json!("COMPLETE"), usage.clone()),
+        ),
+        (
+            "m",
+            generic_answer(json!(null), json!("COMPLETE"), usage.clone()),
+        ),
+        (
+            "m",
+            generic_answer(text.clone(), json!("TOOL_CALLS"), usage.clone()),
+        ),
+        (
+            "m",
+            generic_answer(text.clone(), json!("ERROR"), usage.clone()),
+        ),
+        ("m", Reply::json(200, &two_choices)),
+        ("m", Reply::json(200, &with_tool_calls)),
+        ("m", Reply::json(200, &no_message)),
+        ("m", Reply::json(200, &json!({"modelId": "m"}))),
+        ("m", Reply::json(200, &json!([]))),
+        ("cohere.x", Reply::json(200, &cohere_tools)),
+        ("cohere.x", Reply::json(200, &cohere_without_text)),
+        ("cohere.x", Reply::json(200, &errored)),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(reply);
+        let error = oci_chat_to(&server, model, &[], chat_request(json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{model}"
+        );
+    }
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(429, &json!({"code": "TooManyRequests"})));
+    let error = oci_chat_to(&server, "m", &[], chat_request(json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::RateLimited, true)
+    );
+}
+
+#[tokio::test]
+async fn oci_refuses_before_sending_what_it_cannot_express_or_is_not_configured_for() {
+    for (case, model, request) in [
+        (
+            "tools",
+            "m",
+            chat_request(json!({"tools": [{"type": "function", "function": {"name": "f"}}]})),
+        ),
+        ("n", "m", chat_request(json!({"n": 2}))),
+        ("seed", "m", chat_request(json!({"seed": 1}))),
+        ("stream", "m", chat_request(json!({"stream": true}))),
+        ("zero cap", "m", chat_request(json!({"max_tokens": 0}))),
+        (
+            "tool role",
+            "m",
+            chat_request(
+                json!({"messages": [{"role": "tool", "tool_call_id": "c", "content": "t"}]}),
+            ),
+        ),
+        (
+            "image",
+            "m",
+            chat_request(json!({"messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+            ]}]})),
+        ),
+        (
+            "cohere without a user message",
+            "cohere.x",
+            chat_request(json!({"messages": [{"role": "system", "content": "s"}]})),
+        ),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        refused(&oci_chat_to(&server, model, &[], request).await.unwrap_err());
+        assert!(server.requests().is_empty(), "{case}");
+    }
+    for pairs in [
+        vec![],
+        vec![("compartment_id", "")],
+        vec![
+            ("compartment_id", OCI_COMPARTMENT),
+            ("serving_mode", "OTHER"),
+        ],
+        vec![
+            ("compartment_id", OCI_COMPARTMENT),
+            ("serving_mode", "DEDICATED"),
+            ("endpoint_id", ""),
+        ],
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        let (_, credentials) = oci_signer();
+        let error = oci_chat(
+            &server.base_url(),
+            false,
+            "m",
+            &pairs,
+            credentials,
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, false),
+            "{pairs:?}"
+        );
+        assert!(server.requests().is_empty());
+    }
+    assert!(oci::adapter(deps()).ports().completions.is_none());
+}
+
+#[tokio::test]
+async fn oci_only_sends_under_an_oci_identity() {
+    let server = RecordingServer::start().await.unwrap();
+    let (_, aws) = signer();
+    for credentials in [
+        ResolvedCredentials::None,
+        ResolvedCredentials::Header {
+            name: http::HeaderName::from_static("authorization"),
+            value: SecretValue::new("Bearer x"),
+        },
+        aws,
+    ] {
+        let error = oci_chat(
+            &server.base_url(),
+            false,
+            "m",
+            &[("compartment_id", OCI_COMPARTMENT)],
+            credentials,
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((error.class, error.sent), (UpstreamErrorClass::Auth, false));
+    }
+    assert!(server.requests().is_empty());
+    assert!(
+        oci::adapter(deps())
+            .credentials_for(&SecretValue::new(KEY))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_organizations_oci_endpoint_must_be_an_official_inference_host_in_its_region() {
+    let official = "inference.generativeai.us-ashburn-1.oci.oraclecloud.com";
+    for (base, region) in [
+        (format!("http://{official}"), None),
+        (format!("https://{official}:8443"), None),
+        (format!("https://user@{official}"), None),
+        (format!("https://{official}"), Some("us-phoenix-1")),
+        (format!("https://{official}.evil.test"), None),
+        (format!("https://evil.test/{official}"), None),
+        (
+            "https://inference.generativeai.oci.oraclecloud.com".to_owned(),
+            None,
+        ),
+        (
+            "https://inference.generativeai.a.b.oci.oraclecloud.com".to_owned(),
+            None,
+        ),
+        (
+            "https://inference.generativeai.9-bad.oci.oraclecloud.com".to_owned(),
+            None,
+        ),
+        (
+            "https://generativeai.us-ashburn-1.oci.oraclecloud.com".to_owned(),
+            None,
+        ),
+        (
+            "https://inference.generativeai.us-ashburn-1.oci.oraclecloud.org".to_owned(),
+            None,
+        ),
+        (
+            "https://inference.generativeai.us-ashburn-1.oraclecloud.com".to_owned(),
+            None,
+        ),
+        ("https://127.0.0.1".to_owned(), Some("us-ashburn-1")),
+    ] {
+        let (signer, credentials) = oci_signer();
+        let mut pairs = vec![("compartment_id", OCI_COMPARTMENT)];
+        pairs.extend(region.map(|r| ("region", r)));
+        let error = oci_chat(
+            &base,
+            true,
+            "m",
+            &pairs,
+            credentials,
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             (error.class, error.sent),
             (UpstreamErrorClass::Server, false),

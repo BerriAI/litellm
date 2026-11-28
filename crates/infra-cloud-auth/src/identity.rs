@@ -17,6 +17,7 @@ use crate::aws::{AwsAuth, AwsAuthConfig};
 use crate::azure::AzureAuth;
 use crate::client_credentials::{ClientCredentialsAuth, DatabricksM2mAuth};
 use crate::gdch::GdchAuth;
+use crate::oci::OciAuth;
 use crate::token_http::TokenEgress;
 
 const CAPACITY: u64 = 1024;
@@ -31,6 +32,7 @@ pub struct CloudIdentities {
     gdch: Cache<[u8; 32], Arc<GdchAuth>>,
     databricks: Cache<[u8; 32], Arc<DatabricksM2mAuth>>,
     client_credentials: Cache<[u8; 32], Arc<ClientCredentialsAuth>>,
+    oci: Cache<[u8; 32], Arc<OciAuth>>,
 }
 
 impl Default for CloudIdentities {
@@ -89,6 +91,7 @@ impl CloudIdentities {
             gdch: cache(),
             databricks: cache(),
             client_credentials: cache(),
+            oci: cache(),
         }
     }
 
@@ -158,6 +161,22 @@ impl CloudIdentities {
                     client_secret.clone(),
                 )
                 .map(Arc::new)
+            })
+            .map_err(|error| (*error).clone())
+    }
+
+    /// The OCI API key signer of `tenancy`, `user` and `fingerprint`.
+    pub fn oci(
+        &self,
+        tenancy: &str,
+        user: &str,
+        fingerprint: &str,
+        private_key: &SecretValue,
+    ) -> Result<Arc<OciAuth>, CloudAuthError> {
+        let key = digest(&[tenancy, user, fingerprint, private_key.expose()]);
+        self.oci
+            .try_get_with(key, || {
+                OciAuth::new(tenancy, user, fingerprint, private_key).map(Arc::new)
             })
             .map_err(|error| (*error).clone())
     }

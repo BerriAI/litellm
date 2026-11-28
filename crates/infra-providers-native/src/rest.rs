@@ -216,8 +216,8 @@ impl Rest {
         self.send_signed(attempt, request, None, max_bytes).await
     }
 
-    /// `send`, with the request signed by the call's AWS credentials when `signing` is given. AWS
-    /// credentials without a `signing` scope are refused, so a signature is never made for a host the
+    /// `send`, with the request signed by the call's AWS or OCI credentials when `signing` is given.
+    /// AWS and OCI credentials without a `signing` scope are refused, so a signature is never made for a host the
     /// adapter did not scope.
     pub async fn send_signed(
         &self,
@@ -237,11 +237,12 @@ impl Rest {
                 HeaderValue::from_str(&value).map_err(|_| refused(UpstreamErrorClass::Server))?,
             );
         }
-        let signer = match (&signing, attempt.credentials) {
-            (Some(_), ResolvedCredentials::AwsSigV4(signer)) => Some(signer),
+        let (signer, oci) = match (&signing, attempt.credentials) {
+            (Some(_), ResolvedCredentials::AwsSigV4(signer)) => (Some(signer), None),
+            (Some(_), ResolvedCredentials::OciSignature(signer)) => (None, Some(signer)),
             _ => {
                 authorize(&mut headers, attempt.credentials)?;
-                None
+                (None, None)
             }
         };
         let mut outgoing = http::Request::builder()
@@ -259,6 +260,12 @@ impl Rest {
                     tracing::error!(%error, "native_request_signing_failed");
                     refused(UpstreamErrorClass::Auth)
                 })?;
+        }
+        if let Some(signer) = oci {
+            signer.sign(&mut outgoing).map_err(|error| {
+                tracing::error!(%error, "native_request_signing_failed");
+                refused(UpstreamErrorClass::Auth)
+            })?;
         }
         let transport = Transport::new(
             self.deps.http.clone(),
