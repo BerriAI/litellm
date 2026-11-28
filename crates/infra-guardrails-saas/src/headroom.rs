@@ -10,8 +10,8 @@
 //! (https://docs.headroomlabs.ai/docs/proxy, read 2026-11-21). The token goes in `Authorization:
 //! Bearer` when the instance has one (a loopback deployment needs none). Not implemented: the
 //! `ccr` mode and the `/v1/retrieve/{hash}` retrieve tool the reference implementation injects
-//! (the retrieve endpoint is not documented, and adding a tool definition to a request is not
-//! something guardrail edits can do), session mode and gateway mode. Unverified: how a text sent
+//! (deferred: needs response-side agentic loop, and the retrieve endpoint is not documented),
+//! session mode and gateway mode. Unverified: how a text sent
 //! as a user message is treated by the default mode, the error body, the rate limits and
 //! billing (none at the service).
 
