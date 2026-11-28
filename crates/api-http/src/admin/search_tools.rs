@@ -10,10 +10,10 @@ use axum::response::Response;
 use axum::routing::{delete, get};
 use http::StatusCode;
 use litellm_app::inference::search::{
-    CreateSearchTool, Grantee, SearchToolError, SearchToolFlows, SearchToolSettings,
-    StoredSearchTool,
+    AllowanceError, CreateSearchTool, Grantee, PolicyHolder, SearchAllowanceFlows, SearchToolError,
+    SearchToolFlows, SearchToolSettings, StoredSearchTool,
 };
-use litellm_domain::ids::{CredentialId, GrantId, OrgId, ProjectId, SearchToolId, TeamId};
+use litellm_domain::ids::{CredentialId, GrantId, OrgId, ProjectId, SearchToolId, TeamId, UserId};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -289,5 +289,144 @@ async fn revoke<Au: AdminAuthority, S: SearchToolFlows>(
     let id: SearchToolId = path_id(&id)?;
     let grant_id: GrantId = path_id(&grant_id)?;
     st.service.revoke_grant(&caller.actor, id, grant_id).await?;
+    Ok(no_content())
+}
+
+impl From<AllowanceError> for AdminError {
+    fn from(error: AllowanceError) -> AdminError {
+        match error {
+            AllowanceError::NotFound => AdminError::not_found(),
+            AllowanceError::Forbidden => AdminError::forbidden(),
+            AllowanceError::Invalid => {
+                AdminError::bad_request("a tool name is not valid, or too many are listed")
+            }
+            AllowanceError::Conflict => AdminError::version_conflict(),
+            AllowanceError::Unavailable => AdminError::unavailable(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllowanceBody {
+    search_tools: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DenyBody {
+    deny_by_default: bool,
+}
+
+/// The search tools a team, a project or a user lists, and the organization switch that makes
+/// every layer list its tools.
+pub fn allowances_router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: SearchAllowanceFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/teams/{id}/search-tools",
+            get(read_allowance::<Au, S, TeamId>).put(set_allowance::<Au, S, TeamId>),
+        )
+        .route(
+            "/admin/v1/projects/{id}/search-tools",
+            get(read_allowance::<Au, S, ProjectId>).put(set_allowance::<Au, S, ProjectId>),
+        )
+        .route(
+            "/admin/v1/users/{id}/search-tools",
+            get(read_allowance::<Au, S, UserId>).put(set_allowance::<Au, S, UserId>),
+        )
+        .route(
+            "/admin/v1/organizations/{id}/search-tool-deny-by-default",
+            get(read_deny::<Au, S>).put(set_deny::<Au, S>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+trait HolderId: std::str::FromStr + Send + 'static {
+    fn holder(self) -> PolicyHolder;
+}
+
+impl HolderId for TeamId {
+    fn holder(self) -> PolicyHolder {
+        PolicyHolder::Team(self)
+    }
+}
+
+impl HolderId for ProjectId {
+    fn holder(self) -> PolicyHolder {
+        PolicyHolder::Project(self)
+    }
+}
+
+impl HolderId for UserId {
+    fn holder(self) -> PolicyHolder {
+        PolicyHolder::User(self)
+    }
+}
+
+async fn read_allowance<Au, S, H>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: SearchAllowanceFlows,
+    H: HolderId,
+{
+    let id: H = path_id(&id)?;
+    let names = st.service.get(&caller.actor, id.holder()).await?;
+    Ok(ok(&json!({"search_tools": names})))
+}
+
+async fn set_allowance<Au, S, H>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: SearchAllowanceFlows,
+    H: HolderId,
+{
+    let id: H = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: AllowanceBody = json_body(&parts.headers, body).await?;
+    st.service
+        .set(&caller.actor, id.holder(), body.search_tools)
+        .await?;
+    Ok(no_content())
+}
+
+async fn read_deny<Au: AdminAuthority, S: SearchAllowanceFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let org: OrgId = path_id(&id)?;
+    let value = st.service.deny_by_default(&caller.actor, org).await?;
+    Ok(ok(&json!({"deny_by_default": value})))
+}
+
+async fn set_deny<Au: AdminAuthority, S: SearchAllowanceFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let org: OrgId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: DenyBody = json_body(&parts.headers, body).await?;
+    st.service
+        .set_deny_by_default(&caller.actor, org, body.deny_by_default)
+        .await?;
     Ok(no_content())
 }

@@ -265,3 +265,49 @@ async fn a_virtual_key_reaches_the_search_routes_and_sees_only_registered_tools(
     let reply = send(port, &post_request("/v1/search", Some(&key), &[], body)).await;
     assert_eq!(reply.status, 400, "{}", reply.body);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn search_allowance_routes_need_the_admin_and_hide_unknown_entities() {
+    let fx = Fixture::new("server_p9_search_allowance");
+    let server = fx.spawn("server_p9_search_allowance", &with_master_key(&fx), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let bearer = format!("Bearer {MASTER}");
+    let json_auth = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/admin/v1/bootstrap",
+        &json_auth,
+        &serde_json::json!({"email": ADMIN_EMAIL, "password": "initial-admin-password"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let unknown = ulid::Ulid::new();
+    let paths = [
+        format!("/admin/v1/teams/{unknown}/search-tools"),
+        format!("/admin/v1/projects/{unknown}/search-tools"),
+        format!("/admin/v1/users/{unknown}/search-tools"),
+        format!("/admin/v1/organizations/{unknown}/search-tool-deny-by-default"),
+    ];
+    let put_body = [
+        r#"{"search_tools":["web"]}"#,
+        r#"{"search_tools":["web"]}"#,
+        r#"{"search_tools":["web"]}"#,
+        r#"{"deny_by_default":true}"#,
+    ];
+    for (path, body) in paths.iter().zip(put_body) {
+        let (status, reply) = http(&server, "GET", path, &[], "").await;
+        assert_eq!(status, 401, "{path}: {reply}");
+        let (status, reply) = http(&server, "PUT", path, &[], body).await;
+        assert_eq!(status, 401, "{path}: {reply}");
+        let (status, reply) = http(&server, "GET", path, &json_auth, "").await;
+        assert_eq!(status, 404, "{path}: {reply}");
+        let (status, reply) = http(&server, "PUT", path, &json_auth, body).await;
+        assert_eq!(status, 404, "{path}: {reply}");
+    }
+}

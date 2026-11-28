@@ -29,9 +29,12 @@ use litellm_domain::keys::{KeyFormatError, RotationPolicy, parse_key, render_key
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::limits::LimitPolicy;
-use litellm_domain::platform::limits::{MAX_BOUND_POLICIES, MAX_BOUND_PROMPTS};
+use litellm_domain::platform::limits::{
+    MAX_ALLOWED_SEARCH_TOOLS, MAX_BOUND_POLICIES, MAX_BOUND_PROMPTS,
+};
 use litellm_domain::platform::policy::wire::valid_policy_name;
 use litellm_domain::platform::prompt::template::valid_name as valid_prompt_name;
+use litellm_domain::platform::search::valid_name as valid_search_tool_name;
 use litellm_domain::state::api_key::BlockReason;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, principal_id};
@@ -77,6 +80,8 @@ pub struct KeyRequest {
     pub allowed_models: Vec<String>,
     /// The prompts the key may reference; empty = none (fail closed).
     pub allowed_prompts: Vec<String>,
+    /// The search tools the key may use; empty = every tool unless the organization requires each layer to list its tools.
+    pub allowed_search_tools: Vec<String>,
     /// The policies attached directly to the key (§8.23.2); attaching any needs `scoped_policies`.
     pub policies: Vec<String>,
     pub allowed_tags: Vec<String>,
@@ -242,6 +247,7 @@ where
             scopes,
             allowed_models: req.allowed_models,
             allowed_prompts: req.allowed_prompts,
+            allowed_search_tools: req.allowed_search_tools,
             policies: req.policies,
             allowed_tags: req.allowed_tags,
             default_tags: req.default_tags,
@@ -731,6 +737,16 @@ fn validate_request(req: &KeyRequest, now: Timestamp) -> Result<(), KeyError> {
             .any(|name| !valid_prompt_name(name))
     {
         return invalid("`allowed_prompts` holds too many or invalid prompt names".to_owned());
+    }
+    if req.allowed_search_tools.len() > MAX_ALLOWED_SEARCH_TOOLS
+        || req
+            .allowed_search_tools
+            .iter()
+            .any(|name| !valid_search_tool_name(name))
+    {
+        return invalid(
+            "`allowed_search_tools` holds too many or invalid search tool names".to_owned(),
+        );
     }
     if req.policies.len() > MAX_BOUND_POLICIES
         || req.policies.iter().any(|name| !valid_policy_name(name))

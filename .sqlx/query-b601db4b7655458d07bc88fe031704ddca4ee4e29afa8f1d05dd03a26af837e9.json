@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE projects SET allowed_search_tools = $2, version = version + 1, updated_at = now()\n                      WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b601db4b7655458d07bc88fe031704ddca4ee4e29afa8f1d05dd03a26af837e9"
+}

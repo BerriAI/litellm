@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE teams SET allowed_search_tools = $2, version = version + 1, updated_at = now()\n                      WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e969459492243f0f7a659de07c5b6dda80c136ffa6e313a483c398afd1397b26"
+}

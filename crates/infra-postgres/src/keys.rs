@@ -469,7 +469,7 @@ async fn insert_successor(
         "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, project_id, state,
                                owner_user_id, owner_service_account_id, bound_role, name,
                                key_hash, key_prefix, issued_at, scopes, allowed_models,
-                               allowed_prompts, policies, allowed_tags, default_tags,
+                               allowed_prompts, allowed_search_tools, policies, allowed_tags, default_tags,
                                end_user_sources, priority_class, kind,
                                origin, expires_at, predecessor_key_id, claim_expires_at,
                                rotation_interval_s, next_rotation_at, allowed_cidrs,
@@ -478,7 +478,7 @@ async fn insert_successor(
                 CASE WHEN $4::bigint IS NULL THEN 'pending_claim' ELSE 'active' END,
                 owner_user_id, owner_service_account_id, bound_role, name, $2, $3,
                 timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
-                scopes, allowed_models, allowed_prompts, policies, allowed_tags, default_tags,
+                scopes, allowed_models, allowed_prompts, allowed_search_tools, policies, allowed_tags, default_tags,
                 end_user_sources, priority_class, kind, origin, expires_at, id,
                 timestamptz 'epoch' + $5::bigint * interval '1 microsecond', rotation_interval_s,
                 timestamptz 'epoch' + $4::bigint * interval '1 microsecond'
@@ -746,12 +746,13 @@ impl KeyRepo for PgKeyRepo {
             "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, project_id, state,
                                    owner_user_id, owner_service_account_id, bound_role, name,
                                    key_hash, key_prefix, issued_at, scopes, allowed_models,
-                                   allowed_prompts, policies, allowed_tags, default_tags,
+                                   allowed_prompts, allowed_search_tools, policies, allowed_tags,
+                                   default_tags,
                                    limit_policy, expires_at, rotation_interval_s,
                                    next_rotation_at, allowed_cidrs, allowed_routes)
              VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
-                     $12, $13, $14, $15, $16, $17, $18,
+                     $12, $13, $14, $23, $15, $16, $17, $18,
                      timestamptz 'epoch' + $19::bigint * interval '1 microsecond', $20,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond'
                        + $20::bigint * interval '1 second',
@@ -777,7 +778,8 @@ impl KeyRepo for PgKeyRepo {
             k.expires_at.map(ts_to_micros),
             interval,
             allowed_cidrs.as_deref(),
-            k.allowed_routes.as_deref()
+            k.allowed_routes.as_deref(),
+            &k.allowed_search_tools
         )
         .execute(&mut *tx)
         .await

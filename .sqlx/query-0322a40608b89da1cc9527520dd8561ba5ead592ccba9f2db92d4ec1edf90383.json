@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE users SET allowed_search_tools = $2, version = version + 1, updated_at = now()\n                      WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0322a40608b89da1cc9527520dd8561ba5ead592ccba9f2db92d4ec1edf90383"
+}

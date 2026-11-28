@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT details FROM audit_log WHERE action = 'search_tools.deny_by_default_set' ORDER BY at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "details",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "042f8804f5bbf44013ff5a043bc523712fd5a52523cf3b943b2bfd21790a8bee"
+}

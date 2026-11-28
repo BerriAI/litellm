@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE organizations SET search_tool_deny_by_default = $2, version = version + 1,\n                    updated_at = now()\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "37c391fe30d982424725b68b168cc08aa387552cca06840e3bf784f77b591afe"
+}
