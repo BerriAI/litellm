@@ -3788,6 +3788,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
+ "hmac 0.12.1",
  "http",
  "im",
  "ipnet",
@@ -4434,6 +4435,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-sandbox-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "jiff",
+ "litellm-domain",
+ "litellm-infra-http",
+ "litellm-ports",
+ "litellm-util",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "ulid",
+ "url",
+]
+
+[[package]]
 name = "litellm-infra-secrets"
 version = "0.1.0"
 dependencies = [
@@ -4556,6 +4575,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-sandbox-runner"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "der 0.7.10",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "litellm-domain",
+ "litellm-ports",
+ "litellm-util",
+ "nix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "ulid",
+ "uuid",
+ "x509-cert",
+]
+
+[[package]]
 name = "litellm-server"
 version = "0.1.0"
 dependencies = [
@@ -4664,12 +4716,14 @@ dependencies = [
  "litellm-infra-providers-native",
  "litellm-infra-providers-openai",
  "litellm-infra-redis",
+ "litellm-infra-sandbox-client",
  "litellm-infra-secrets",
  "litellm-infra-telemetry",
  "litellm-infra-tokenizer",
  "litellm-license-signer",
  "litellm-ports",
  "litellm-protocol",
+ "litellm-sandbox-runner",
  "litellm-util",
  "opentelemetry-proto",
  "p256 0.13.2",
@@ -4715,6 +4769,7 @@ dependencies = [
 name = "litellm-util"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm 0.10.3",
  "aws-smithy-eventstream",
  "aws-smithy-types",
  "base64 0.22.1",

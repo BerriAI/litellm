@@ -23,6 +23,7 @@ ed25519-dalek.workspace = true
 pem-rfc7468.workspace = true
 veil.workspace = true
 zeroize.workspace = true
+aes-gcm.workspace = true
 fancy-regex.workspace = true
 bytes.workspace = true
 futures-util.workspace = true

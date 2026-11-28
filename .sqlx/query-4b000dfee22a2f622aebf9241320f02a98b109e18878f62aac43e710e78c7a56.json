@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT holder AS \"holder!\", (expires_at < now()) AS \"expired!\"\n                 FROM sandbox.leases WHERE instance_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "holder!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "expired!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "4b000dfee22a2f622aebf9241320f02a98b109e18878f62aac43e710e78c7a56"
+}

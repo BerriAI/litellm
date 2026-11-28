@@ -2404,6 +2404,8 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - **proxy 模式**（`/mcp/proxy`）：只暴露 `search_tools`、`get_tool_schema`、`call_tool`；工具以不透明 id（`HMAC(状态密钥, server_id ∥ tool 原名)` 截断）引用，不暴露 server 名。`call_tool` 先按 schema 校验参数再走 §8.10.8。
 - 设置读写替代旧 `/get|update/mcp_semantic_filter_settings`、`mcp_tool_search_settings`：管理资源 `mcp-settings`（§8.10 管理 API 表）。
 
+**实现期裁定（E-T24b-1）**：虚拟工具服务在 `app::mcp::features`，目录与调用经 `ToolCatalog`、`ToolInvoker` 两个端口，后者由 `ToolCallPipeline` 实现，所以授权只在管道里决定。proxy 的不透明 id 用对客户端可见的前缀名（目录条目不带原名），密钥环里最新的签发、全部可解析。`core_tools` 由调用方以谓词传入。语义打分、设置读写路由随 Task 24 落地后接入。
+
 #### 8.10.12 网关作为 OAuth 授权服务器与受保护资源
 
 网关在 MCP 授权中同时扮演三种角色：① 受保护资源（RFC 9728，客户端用网关颁发的凭证访问 `/mcp`）；② 授权服务器（为 MCP 客户端签发网关会话 token，并在授权过程中按 server 收集上游授权）；③ 上游授权的中继或桥（per-server relay、bridge 信封）。旧系统主要实现在 `discoverable_endpoints.py`（16 万字节）、`gateway_dcr_flow.py`、`bridge_token_flow.py`、`byok_oauth_endpoints.py`、`id_jag_grant.py`、`idp_token_exchange.py`。
@@ -2503,6 +2505,8 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 **故障处理**：runner 不可达 → 工具调用 `isError` + 告警；实例进程退出 → runner 标记实例失败，下次 `ensure` 重建，进行中的调用以上游断连结算（§8.10.16）；runner 重启 → 实例注册表在 PG，runner 启动时对账后端实际存在的实例，孤儿实例回收。
 
+**实现期裁定（E-T33-1 至 E-T36-1）**：ensure 的请求体携带解析后的 stdio spec，runner 用同一个 `validate_spec` 再验；请求令牌的声明由 `domain::sandbox::token::RequestClaims` 唯一定义，`jti` 对所有路由单次使用；一次性信封是 RSA-OAEP 包裹的 AES-256-GCM 数据密钥，AAD 绑定实例键摘要，信封内的名字必须恰好等于 spec 中非 literal 环境项的名字；配额与插入在同一事务内由 advisory lock 串行化；`local` 后端拒绝 `image`、只在运营者的 `command_dirs` 里解析 `package` 命令，从不下载包；Docker 与 Kubernetes 后端当前只生成加固清单，真实创建属 live 欠账（G18、G19）；`Purpose` 增加 `Harness` 与 `CodeExec`，runner 在 P9 的对应工作负载落地前对它们返回 400 `purpose_unsupported`。
+
 #### 8.10.14 OpenAPI → MCP
 
 - `mcp_openapi_specs`：`id`、`owner_org`、来源（`url` 或上传内容）、规范化后的规格（JSONB，压缩）、`content_hash`、`fetched_at`、`base_url_override`。URL 来源只在创建与显式刷新时由选主任务下载（§8.16 "外部配置同步"），经 `UrlPolicy`，大小上限（默认 10 MiB），YAML 用安全解析（禁止别名展开超过节点上限，对等旧 `_OpenAPISafeLoader`）。请求热路径不读取远程规格。
@@ -2539,6 +2543,8 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - 请求 `tools` 中 `{"type":"mcp","server_url":"litellm_proxy"}`（全部可见 server）或 `"litellm_proxy/mcp/<name>"`（单个 server），以及指向本网关 `/mcp/<name>` 的绝对 URL，由网关展开为函数工具（名称编码同 §8.10.6），并按 `require_approval` 决定是否自动执行（旧 `litellm/responses/mcp/tool_precheck.py`）。
 - 执行循环：模型返回工具调用 → 网关按 §8.10.8 执行（principal 为原请求 principal）→ 结果追加 → 再次调用模型，直到无工具调用或达到最大轮数（引导配置，默认 10）。每一轮模型调用是一个独立 attempt 序列（`part_index` 递增），每个工具调用一个 operation；流式响应在轮次之间输出工具调用与结果事件（旧 `mcp_streaming_iterator.py`），最终 usage 为各轮之和，并在响应中按轮给出明细（旧 `round_billing.py`）。
 - 任何一轮失败按该轮的结算依据处理，已完成轮次的费用不回滚。
+
+**实现期裁定（E-T37-1）**：展开与循环在 `app::mcp::bridge`，模型一轮是 `RoundModel` 端口。一轮里只要有客户端函数或需批准的调用，整轮交回客户端，网关不执行其中任何一个；不在展开集合也不是客户端函数的调用名得到 `error: unknown tool`。
 
 #### 8.10.18 可观测性与诊断
 

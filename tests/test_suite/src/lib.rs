@@ -22,6 +22,7 @@ pub mod process;
 pub mod recording_server;
 pub mod redis;
 pub mod replay;
+pub mod runner_harness;
 pub mod sdk;
 pub mod sequencer_bench;
 pub mod server;
