@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT owner_org, managed_by, version FROM prompts\n          WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "managed_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "0f96a456b1a8c04bc67655616d915df7a28b17f7f6230fec010d9b06ba1f6f84"
+}

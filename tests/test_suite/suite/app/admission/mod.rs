@@ -15,17 +15,21 @@ use jiff::Timestamp;
 use litellm_app::UlidGen;
 use litellm_app::admission::backlog::{BacklogBlocked, BacklogConfig, BacklogGuard};
 use litellm_app::admission::degrade::LocalLimiter;
-use litellm_app::admission::{AdmissionFailure, AdmissionShape, RateLimitRejection};
+use litellm_app::admission::{
+    AdmissionFailure, AdmissionShape, RateLimitRejection, SettleError, ToolCallPlan,
+};
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::admission::priority::PtuShareExceeded;
+use litellm_domain::authz::{Caller, KeyScope};
 use litellm_domain::billing::{BillingEvent, SettlementBasis};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::meter::{Meter, OutputUnit, TokenKind};
 use litellm_domain::error::DomainError;
-use litellm_domain::ids::{DeploymentId, InstanceId, OperationId, OrgId, UserId};
+use litellm_domain::ids::{DeploymentId, InstanceId, McpServerId, OperationId, OrgId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{Enforce, LimitScope, RateLimits, ScopeKind};
 use litellm_domain::money::{Money, Quantity};
+use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::Usage;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::ids::to_uuid;
@@ -36,6 +40,7 @@ use litellm_ports::end_users::EndUserError;
 use litellm_ports::jobs::JobError;
 use litellm_ports::limits::{AdmitOutcome, AdmitRequest, LimitKind, PriorityCheck, ScopeRequest};
 use litellm_test_suite::pg::terminate_own_backends;
+use litellm_test_suite::spans::SpanCapture;
 use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
 use rust_decimal::Decimal;
 use sqlx::PgPool;
@@ -916,6 +921,676 @@ async fn d_p4_unlicensed_priority_reservation_falls_back_to_fair_share() {
         for t in held {
             s.service.abandon(t).await;
         }
+        s.close().await;
+    })
+    .await;
+}
+
+fn tool_limits_setup(rpm: Option<i32>, max_concurrent: Option<i32>) -> e2e::Setup {
+    e2e::Setup {
+        team_policy: Some(e2e::policy(
+            None,
+            Some(e2e::rates(Some(100), Some(1_000), Some(5))),
+        )),
+        mcp: e2e::McpSetup {
+            rpm,
+            max_concurrent,
+        },
+        ..e2e::Setup::default()
+    }
+}
+
+fn rate_limited(failure: AdmissionFailure) -> RateLimitRejection {
+    match failure {
+        AdmissionFailure::RateLimited(rejection) => *rejection,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// §8.10.8 step 4: a tool call counts a request and takes a permit on the principal's scopes and
+/// on the server's own scope, and no token anywhere; the server's cap rejects on the server's
+/// scope and the rejection leaves the principal's counters as the held call left them.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn tool_call_checks_principal_and_server_rpm_and_concurrency_without_tpm() {
+    bounded(async {
+        let s = e2e::Stack::open("adm_tool_limits", tool_limits_setup(Some(2), Some(1))).await;
+        let p = s.principal().await;
+        let held = s
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL, s.tool_plan(None))
+            .await
+            .unwrap();
+        assert!(held.operations().is_empty());
+        assert_eq!(s.counters(&s.team_scope()).await, (1, 0, 1));
+        assert_eq!(s.counters(&s.server_scope()).await, (1, 0, 1));
+
+        let blocked = rate_limited(
+            s.service
+                .admit_tool(&p, AdmissionShape::TOOL_CALL, s.tool_plan(None))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(blocked.scope, s.server_scope());
+        assert_eq!(blocked.kind, LimitKind::Concurrency);
+        assert_eq!(s.counters(&s.team_scope()).await, (1, 0, 1));
+
+        s.service.settle(held, Vec::new(), 0).await.unwrap();
+        s.counters_become(&s.server_scope(), (1, 0, 0)).await;
+        s.counters_become(&s.team_scope(), (1, 0, 0)).await;
+        let second = s
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL, s.tool_plan(None))
+            .await
+            .unwrap();
+        s.service.settle(second, Vec::new(), 0).await.unwrap();
+        s.counters_become(&s.server_scope(), (2, 0, 0)).await;
+
+        let over_rpm = rate_limited(
+            s.service
+                .admit_tool(&p, AdmissionShape::TOOL_CALL, s.tool_plan(None))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(over_rpm.scope, s.server_scope());
+        assert_eq!(over_rpm.kind, LimitKind::Requests);
+        s.close().await;
+    })
+    .await;
+}
+
+/// The server's cap does not depend on how many gateway instances there are: two services over
+/// one Redis share its permits, the third concurrent call is refused by whichever asks, and a
+/// permit given back is taken by the other instance.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn server_concurrency_cap_is_global_across_two_admission_instances() {
+    bounded(async {
+        let s = e2e::Stack::open("adm_tool_global_cap", tool_limits_setup(None, Some(2))).await;
+        let p = s.principal().await;
+        let other = s.service_with(s.cfg);
+        let a = s
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL, s.tool_plan(None))
+            .await
+            .unwrap();
+        let b = other
+            .admit_tool(&p, AdmissionShape::TOOL_CALL, s.tool_plan(None))
+            .await
+            .unwrap();
+        assert_eq!(s.permits(&s.server_scope()).await.len(), 2);
+        for service in [&s.service, &other] {
+            let refused = rate_limited(
+                service
+                    .admit_tool(&p, AdmissionShape::TOOL_CALL, s.tool_plan(None))
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(refused.scope, s.server_scope());
+            assert_eq!(refused.kind, LimitKind::Concurrency);
+        }
+        other.settle(b, Vec::new(), 0).await.unwrap();
+        s.counters_become(&s.server_scope(), (2, 0, 1)).await;
+        let again = s
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL, s.tool_plan(None))
+            .await
+            .unwrap();
+        s.service.settle(a, Vec::new(), 0).await.unwrap();
+        s.service.settle(again, Vec::new(), 0).await.unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
+/// §8.2: with Redis gone a permit is always refused, and a rate limit without a permit follows
+/// `fail_open`: refused when closed, judged on this instance's counters when open.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn tool_call_fails_closed_when_redis_is_down() {
+    bounded(async {
+        let permit = e2e::Stack::open(
+            "adm_tool_redis_down_permit",
+            e2e::Setup {
+                redis: e2e::RedisChoice::Unreachable,
+                fail_open: true,
+                ..tool_limits_setup(None, Some(1))
+            },
+        )
+        .await;
+        let p = permit.principal().await;
+        let refused = permit
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL, permit.tool_plan(None))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, AdmissionFailure::ConcurrencyUnavailable);
+        permit.close().await;
+
+        let rate_only = e2e::Stack::open(
+            "adm_tool_redis_down_rate",
+            e2e::Setup {
+                redis: e2e::RedisChoice::Unreachable,
+                team_policy: None,
+                ..tool_limits_setup(Some(5), None)
+            },
+        )
+        .await;
+        let p = rate_only.principal().await;
+        let refused = rate_only
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL, rate_only.tool_plan(None))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, AdmissionFailure::RateLimiterUnavailable);
+        let open = rate_only.service_with(litellm_app::admission::AdmissionConfig {
+            fail_open: true,
+            ..rate_only.cfg
+        });
+        let admitted = open
+            .admit_tool(&p, AdmissionShape::TOOL_CALL, rate_only.tool_plan(None))
+            .await
+            .unwrap();
+        open.settle(admitted, Vec::new(), 0).await.unwrap();
+        rate_only.close().await;
+    })
+    .await;
+}
+
+/// §8.10.16: a priced call reserves its bound in one admission transaction, on the team's and the
+/// key's budgets.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn priced_call_reserves_in_one_pg_transaction_across_principal_budgets() {
+    bounded(async {
+        let s = e2e::Stack::open(
+            "adm_tool_reserve",
+            e2e::Setup {
+                team_policy: Some(e2e::policy(Some(monthly("10.00")), None)),
+                key_policy: Some(e2e::policy(Some(monthly("5.00")), None)),
+                ..e2e::Setup::default()
+            },
+        )
+        .await;
+        let cap = SpanCapture::install();
+        let p = s.principal().await;
+        let plan = s.tool_plan(Some("0.25"));
+        let key = plan.ops[0].key;
+        let ticket = s
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, plan)
+            .await
+            .unwrap();
+        assert_eq!(cap.closed("billing.admit_txn").len(), 1);
+        let op = ticket.operation(&key).unwrap();
+        assert_eq!(s.state(op).await, "reserved");
+        let reserved: Vec<(String, Option<String>, Decimal)> = sqlx::query!(
+            "SELECT scope_kind, resource_kind, reserved FROM budget_accounts
+              WHERE reserved > 0 ORDER BY scope_kind, resource_kind NULLS FIRST"
+        )
+        .fetch_all(&s.fx.h.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.scope_kind, r.resource_kind, r.reserved))
+        .collect();
+        let quarter = Decimal::new(25, 2);
+        assert_eq!(
+            reserved,
+            vec![
+                ("key".to_owned(), None, quarter),
+                ("team".to_owned(), None, quarter),
+            ]
+        );
+        s.service.abandon(ticket).await;
+        s.close().await;
+    })
+    .await;
+}
+
+fn server_budget_policy(server: McpServerId, hard: &str) -> litellm_domain::limits::LimitPolicy {
+    litellm_domain::limits::LimitPolicy {
+        resource_budgets: BTreeMap::from([(ResourceRef::McpServer(server), monthly(hard))]),
+        ..litellm_domain::limits::LimitPolicy::default()
+    }
+}
+
+async fn reserved_by_resource(s: &e2e::Stack) -> Vec<(String, Option<String>, Decimal)> {
+    sqlx::query!(
+        "SELECT scope_kind, resource_kind, reserved FROM budget_accounts
+          WHERE reserved > 0 ORDER BY scope_kind, resource_kind NULLS FIRST"
+    )
+    .fetch_all(&s.fx.h.pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| (r.scope_kind, r.resource_kind, r.reserved))
+    .collect()
+}
+
+/// A budget on `(mcp_server, id)` is counted by the tool calls of that server (P2 ledger contract,
+/// design §8.10.8): the second call that would pass the hard limit is refused with a 402.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn hard_budget_by_mcp_server_denies_402() {
+    bounded(async {
+        let mut s = e2e::Stack::open("adm_tool_server_budget", e2e::Setup::default()).await;
+        s.set_team(&server_budget_policy(s.server, "0.30"), None)
+            .await;
+        let p = s.principal().await;
+        let first = s
+            .service
+            .admit_tool(
+                &p,
+                AdmissionShape::TOOL_CALL_BILLED,
+                s.tool_plan(Some("0.25")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reserved_by_resource(&s).await,
+            vec![(
+                "team".to_owned(),
+                Some("mcp_server".to_owned()),
+                Decimal::new(25, 2)
+            )]
+        );
+        let refused = s
+            .service
+            .admit_tool(
+                &p,
+                AdmissionShape::TOOL_CALL_BILLED,
+                s.tool_plan(Some("0.25")),
+            )
+            .await
+            .unwrap_err();
+        let AdmissionFailure::BudgetExceeded { scope } = &refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(scope.resource, Some(ResourceRef::McpServer(s.server)));
+        assert_eq!(
+            s.operations().await,
+            1,
+            "the refused call left no operation"
+        );
+        s.service.abandon(first).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// The budget of one server never counts the calls of another: a reservation on a second server
+/// takes nothing from the first server's account and is not held to its limit.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_server_budget_reserves_only_its_own_servers_calls() {
+    bounded(async {
+        let mut s = e2e::Stack::open("adm_tool_server_budget_cross", e2e::Setup::default()).await;
+        let other = McpServerId::new(Ulid::new());
+        let other_tool = litellm_domain::ids::McpToolId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO mcp_servers (id, name, transport, url, auth)
+             VALUES ($1, 'e2e_tools_other', 'http', 'https://mcp.example.test/other',
+                     '{\"kind\":\"none\"}'::jsonb)",
+            to_uuid(other.ulid())
+        )
+        .execute(&s.fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO mcp_tools (id, server_id, tool_name) VALUES ($1, $2, 'echo_other')",
+            to_uuid(other_tool.ulid()),
+            to_uuid(other.ulid())
+        )
+        .execute(&s.fx.h.pool)
+        .await
+        .unwrap();
+        s.set_team(&server_budget_policy(s.server, "0.30"), None)
+            .await;
+        let p = s.principal().await;
+        let plan_on_other = || ToolCallPlan {
+            server: other,
+            tool: other_tool,
+            ops: vec![litellm_app::admission::PlannedOp {
+                resource: ResourceRef::McpTool(other_tool),
+                ..s.tool_op("0.25")
+            }],
+            ..s.tool_plan(Some("0.25"))
+        };
+        let mine = s
+            .service
+            .admit_tool(
+                &p,
+                AdmissionShape::TOOL_CALL_BILLED,
+                s.tool_plan(Some("0.25")),
+            )
+            .await
+            .unwrap();
+        let on_other = [
+            s.service
+                .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, plan_on_other())
+                .await
+                .unwrap(),
+            s.service
+                .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, plan_on_other())
+                .await
+                .unwrap(),
+        ];
+        assert_eq!(
+            reserved_by_resource(&s).await,
+            vec![(
+                "team".to_owned(),
+                Some("mcp_server".to_owned()),
+                Decimal::new(25, 2)
+            )],
+            "only the first server's account holds a reservation, and only for its own call"
+        );
+        s.service.abandon(mine).await;
+        for ticket in on_other {
+            s.service.abandon(ticket).await;
+        }
+        s.close().await;
+    })
+    .await;
+}
+
+/// §8.10.8 step 5: a call with no price and no hard budget never reaches PostgreSQL, so it is
+/// admitted while the database is down. A priced call is not.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unpriced_call_without_budget_skips_pg() {
+    bounded(async {
+        let s = e2e::Stack::open("adm_tool_skip_pg", e2e::Setup::default()).await;
+        let cap = SpanCapture::install();
+        let p = s.principal().await;
+        let ticket = s
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, s.tool_plan(None))
+            .await
+            .unwrap();
+        assert!(ticket.operations().is_empty());
+        assert!(cap.closed("billing.admit_txn").is_empty());
+        assert_eq!(s.operations().await, 0);
+        s.service.settle(ticket, Vec::new(), 0).await.unwrap();
+
+        let (quick, repo) = s.quick_repo().await;
+        let degraded = s.service_on(&repo);
+        let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
+        let ticket = degraded
+            .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, s.tool_plan(None))
+            .await
+            .unwrap();
+        degraded.settle(ticket, Vec::new(), 0).await.unwrap();
+        let priced = degraded
+            .admit_tool(
+                &p,
+                AdmissionShape::TOOL_CALL_BILLED,
+                s.tool_plan(Some("0.25")),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(priced, AdmissionFailure::PersistenceUnavailable);
+        closed.reopen().await.unwrap();
+        quick.close().await.unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
+/// An unpriced call under a hard budget is still admitted in the ledger: its zero-bound operation
+/// is what makes the budget judge it.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unpriced_call_under_a_hard_budget_is_admitted_in_the_ledger() {
+    bounded(async {
+        let s = e2e::Stack::open(
+            "adm_tool_unpriced_budget",
+            e2e::Setup {
+                team_policy: Some(e2e::policy(Some(monthly("10.00")), None)),
+                ..e2e::Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let mut plan = s.tool_plan(None);
+        plan.ops = vec![s.tool_op("0")];
+        let ticket = s
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, plan)
+            .await
+            .unwrap();
+        assert_eq!(ticket.operations().len(), 1);
+        assert_eq!(s.in_state("reserved").await, 1);
+        s.service.abandon(ticket).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// A plan that contradicts the contract is refused before anything is granted: a priced call on a
+/// shape that creates no operation, a priced call without its operation, and an operation that is
+/// not a price contract on the call's tool.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn contradicting_tool_plans_are_invalid() {
+    bounded(async {
+        let s = e2e::Stack::open("adm_tool_bad_plan", tool_limits_setup(None, Some(1))).await;
+        let p = s.principal().await;
+        let unbilled = s.tool_plan(Some("0.25"));
+        let no_op = ToolCallPlan {
+            ops: Vec::new(),
+            ..s.tool_plan(Some("0.25"))
+        };
+        let mut metered = s.tool_plan(Some("0.25"));
+        metered.ops[0].contract = litellm_domain::billing::SettlementContract::Metered;
+        let mut elsewhere = s.tool_plan(Some("0.25"));
+        elsewhere.ops[0].resource =
+            ResourceRef::McpTool(litellm_domain::ids::McpToolId::new(Ulid::new()));
+        for (shape, plan) in [
+            (AdmissionShape::TOOL_CALL, unbilled),
+            (AdmissionShape::TOOL_CALL_BILLED, no_op),
+            (AdmissionShape::TOOL_CALL_BILLED, metered),
+            (AdmissionShape::TOOL_CALL_BILLED, elsewhere),
+        ] {
+            let failure = s.service.admit_tool(&p, shape, plan).await.unwrap_err();
+            assert_eq!(failure.code(), "invalid_plan", "{failure:?}");
+        }
+        assert_eq!(s.counters(&s.server_scope()).await, (0, 0, 0));
+        s.close().await;
+    })
+    .await;
+}
+
+/// §8.10.16: every outcome after dispatch settles the price as `Authoritative`: a success, a
+/// tool error, a guardrail abort during the call, and a timeout or a downstream cancel whose
+/// usage is unknown. A zero settlement of a dispatched call is refused.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn tool_price_settles_authoritative_for_every_dispatched_outcome() {
+    bounded(async {
+        let s = e2e::Stack::open("adm_tool_outcomes", e2e::Setup::default()).await;
+        let p = s.principal().await;
+        let authoritative = BillingEvent::Settle {
+            basis: SettlementBasis::Authoritative,
+        };
+        let unknown = BillingEvent::Settle {
+            basis: SettlementBasis::Unknown,
+        };
+        for (outcome, event) in [
+            ("success", authoritative),
+            ("tool_error", authoritative),
+            ("during_abort", authoritative),
+            ("timeout", unknown),
+            ("downstream_cancel", unknown),
+        ] {
+            let plan = s.tool_plan(Some("0.25"));
+            let key = plan.ops[0].key;
+            let mut ticket = s
+                .service
+                .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, plan)
+                .await
+                .unwrap();
+            s.service.dispatch(&mut ticket, &[key]).await.unwrap();
+            let op = ticket.operation(&key).unwrap();
+            s.service
+                .settle(ticket, vec![s.tool_item(op, "0.25", event)], 0)
+                .await
+                .unwrap();
+            assert_eq!(s.state(op).await, "settled", "{outcome}");
+            assert_eq!(
+                s.basis(op).await.as_deref(),
+                Some(SettlementBasis::Authoritative.name()),
+                "{outcome}"
+            );
+        }
+        assert_eq!(s.in_state("uncertain").await, 0);
+
+        let plan = s.tool_plan(Some("0.25"));
+        let key = plan.ops[0].key;
+        let mut ticket = s
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut ticket, &[key]).await.unwrap();
+        let op = ticket.operation(&key).unwrap();
+        let zero = BillingEvent::Settle {
+            basis: SettlementBasis::ProvenZero,
+        };
+        let refused = s
+            .service
+            .settle(ticket, vec![s.tool_item(op, "0", zero)], 0)
+            .await;
+        assert!(
+            matches!(refused, Err(SettleError::Failed(_))),
+            "{refused:?}"
+        );
+        assert_eq!(s.state(op).await, "dispatched");
+        s.close().await;
+    })
+    .await;
+}
+
+/// §8.10.8 step 6: a call refused before dispatch settles `ProvenZero` at zero, its reservation
+/// released and its budget untouched.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn pre_dispatch_failure_settles_proven_zero() {
+    bounded(async {
+        let s = e2e::Stack::open(
+            "adm_tool_pre_dispatch",
+            e2e::Setup {
+                team_policy: Some(e2e::policy(Some(monthly("10.00")), None)),
+                ..e2e::Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.tool_plan(Some("0.25"));
+        let key = plan.ops[0].key;
+        let ticket = s
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, plan)
+            .await
+            .unwrap();
+        let op = ticket.operation(&key).unwrap();
+        s.service
+            .settle(
+                ticket,
+                vec![s.tool_item(op, "0", BillingEvent::CacheHitSettle)],
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(s.state(op).await, "settled");
+        assert_eq!(
+            s.basis(op).await.as_deref(),
+            Some(SettlementBasis::ProvenZero.name())
+        );
+        let account =
+            sqlx::query!("SELECT settled, reserved FROM budget_accounts WHERE scope_kind = 'team'")
+                .fetch_one(&s.fx.h.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            (account.settled, account.reserved),
+            (Decimal::ZERO, Decimal::ZERO)
+        );
+        s.close().await;
+    })
+    .await;
+}
+
+/// §8.10.16: a gateway that dies after dispatch leaves a price-contract operation that recovery
+/// settles at its price, `Authoritative`, instead of making it uncertain.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn crash_after_dispatch_settles_price_contract_without_uncertain() {
+    bounded(async {
+        let s = e2e::Stack::open("adm_tool_crash", e2e::Setup::default()).await;
+        let p = s.principal().await;
+        let plan = s.tool_plan(Some("0.25"));
+        let key = plan.ops[0].key;
+        let mut ticket = s
+            .service
+            .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut ticket, &[key]).await.unwrap();
+        let op = ticket.operation(&key).unwrap();
+        s.recover_request(key.request_id).await;
+        assert_eq!(s.state(op).await, "settled");
+        assert_eq!(
+            s.basis(op).await.as_deref(),
+            Some(SettlementBasis::Authoritative.name())
+        );
+        assert_eq!(s.in_state("uncertain").await, 0);
+        s.service.abandon(ticket).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// Only an active server of the caller's organization or a global one runs a tool, whatever the
+/// caller asks for: an unknown server, another organization's private one and a disabled one are
+/// `Forbidden`, and so is a key that holds no `mcp` scope. Nothing is counted for any of them.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn tool_call_needs_the_mcp_scope_and_a_server_the_caller_may_run() {
+    bounded(async {
+        let s = e2e::Stack::open("adm_tool_forbidden", tool_limits_setup(None, Some(1))).await;
+        let p = s.principal().await;
+        for server in [
+            McpServerId::new(Ulid::new()),
+            s.foreign_server,
+            s.disabled_server,
+        ] {
+            let plan = ToolCallPlan {
+                server,
+                ..s.tool_plan(None)
+            };
+            let failure = s
+                .service
+                .admit_tool(&p, AdmissionShape::TOOL_CALL, plan)
+                .await
+                .unwrap_err();
+            assert_eq!(failure, AdmissionFailure::Forbidden, "{server}");
+        }
+        let mut inference_only = (*p).clone();
+        if let Caller::Key { scopes, .. } = &mut inference_only.subject.caller {
+            scopes.remove(&KeyScope::Mcp);
+        }
+        let failure = s
+            .service
+            .admit_tool(
+                &inference_only,
+                AdmissionShape::TOOL_CALL,
+                s.tool_plan(None),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure, AdmissionFailure::Forbidden);
+        assert_eq!(s.counters(&s.server_scope()).await, (0, 0, 0));
         s.close().await;
     })
     .await;

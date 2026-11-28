@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workflow_runs\n                SET next_seq = next_seq + 1, status = COALESCE($2, status), updated_at = now()\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "618e78992a7ec23efc5ef1f925188081615c581bfc7dcab1f3ed04699d6bb113"
+}

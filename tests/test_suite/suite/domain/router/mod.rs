@@ -3,6 +3,7 @@ mod commit;
 mod continuation;
 mod continuity;
 mod p4_params;
+mod p5_extra_endpoints;
 pub(crate) mod policy;
 mod retry;
 mod select;

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE blobs SET data = (SELECT data FROM blobs WHERE blob_id = $2) WHERE blob_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d5faefb9565ed7bdc7ec1ce06efd70487aee9b5fac1975331ecf9eee4e1376ee"
+}

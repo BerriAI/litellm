@@ -12,11 +12,12 @@
 //! ([`BearerAuthentication`], implemented by `bearer::TokenAuth`) sit between the virtual key and
 //! the webhook: a credential in their format is theirs alone to judge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use http::HeaderName;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::authz::{AuthMethod, Caller, KeyScope};
@@ -47,8 +48,8 @@ use sha2::{Digest, Sha256};
 
 use super::directory::{IdentityDirectory, LoadedProvider};
 use crate::auth::{
-    AdminCaller, AuthError, Authenticator, Credentials, KeyNetwork, Principal, RequestContext,
-    Selected, Selection,
+    AdminCaller, ApiCredentials, AuthError, Authenticator, Credentials, KeyNetwork, Principal,
+    RequestContext, Selected, Selection,
 };
 use crate::config::SnapshotHandle;
 use crate::secrets::CredentialService;
@@ -76,6 +77,25 @@ pub trait ApiAuthentication: Send + Sync {
         creds: Option<&Credentials>,
         ctx: &RequestContext,
     ) -> impl Future<Output = Result<Actor, AuthError>> + Send;
+
+    /// The principal of an MCP request. A key needs the `mcp` scope and no other: an inference
+    /// key cannot use MCP and an MCP key cannot infer. No gateway credential is
+    /// `Unauthenticated`.
+    fn authenticate_mcp(
+        &self,
+        creds: &ApiCredentials,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send;
+}
+
+/// An authenticated MCP caller: who it is, the credential the caller meant for the upstream
+/// (OAuth delegation only) and the header names the authentication layer consumed as gateway
+/// credentials, the only source of what is never forwarded upstream.
+#[derive(Debug, Clone)]
+pub struct McpAuthenticated {
+    pub principal: Arc<Principal>,
+    pub upstream_credential: Option<SecretValue>,
+    pub consumed: HashSet<HeaderName>,
 }
 
 /// Authentication methods that select an existing entity instead of presenting a virtual key.
@@ -296,20 +316,27 @@ impl<
             && self.external.webhook_mode() == Some(WebhookMode::FallbackAfterKeys)
     }
 
-    async fn inference_principal(
+    async fn principal_for(
         &self,
         creds: Option<&Credentials>,
         ctx: &RequestContext,
+        required: KeyScope,
     ) -> Result<Arc<Principal>, AuthError> {
         match self.route(creds, ctx, false).await? {
-            Route::Selected(selection) => self.keys.select_inference(&selection).await,
-            Route::Keys(creds) => match self.keys.authenticate_key(creds, ctx.client_ip).await {
-                Err(failure) if self.falls_back(&failure) => {
-                    let selection = self.ask_webhook(creds, ctx).await?;
-                    self.keys.select_inference(&selection).await
+            Route::Selected(selection) => self.keys.select_for(&selection, required).await,
+            Route::Keys(creds) => {
+                match self
+                    .keys
+                    .authenticate_key_for(creds, ctx.client_ip, required)
+                    .await
+                {
+                    Err(failure) if self.falls_back(&failure) => {
+                        let selection = self.ask_webhook(creds, ctx).await?;
+                        self.keys.select_for(&selection, required).await
+                    }
+                    other => other,
                 }
-                other => other,
-            },
+            }
         }
     }
 
@@ -399,7 +426,7 @@ impl<
         creds: Option<&Credentials>,
         ctx: &RequestContext,
     ) -> Result<Arc<Principal>, AuthError> {
-        let principal = self.inference_principal(creds, ctx).await?;
+        let principal = self.principal_for(creds, ctx, KeyScope::Inference).await?;
         self.admit(
             ctx,
             Some(principal.org),
@@ -425,6 +452,28 @@ impl<
         .await?;
         Ok(caller.actor)
     }
+
+    async fn authenticate_mcp(
+        &self,
+        creds: &ApiCredentials,
+        ctx: &RequestContext,
+    ) -> Result<McpAuthenticated, AuthError> {
+        let principal = self
+            .principal_for(creds.gateway.as_ref(), ctx, KeyScope::Mcp)
+            .await?;
+        self.admit(
+            ctx,
+            Some(principal.org),
+            &principal.network,
+            &principal.subject.caller,
+        )
+        .await?;
+        Ok(McpAuthenticated {
+            principal,
+            upstream_credential: creds.upstream.clone(),
+            consumed: creds.consumed.clone(),
+        })
+    }
 }
 
 /// One authenticator, shared by the inference pipeline and the management API.
@@ -443,6 +492,14 @@ impl<A: ApiAuthentication> ApiAuthentication for Arc<A> {
         ctx: &RequestContext,
     ) -> impl Future<Output = Result<Actor, AuthError>> + Send {
         (**self).authenticate_admin(creds, ctx)
+    }
+
+    fn authenticate_mcp(
+        &self,
+        creds: &ApiCredentials,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send {
+        (**self).authenticate_mcp(creds, ctx)
     }
 }
 

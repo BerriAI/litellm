@@ -2,10 +2,15 @@
 //! public routes `/auth/v1/*`, `/onboarding/*` and `/scim/v2/*` (plan Task 28) over PostgreSQL
 //! and Redis, driven in process through `tower::ServiceExt::oneshot`.
 
+mod admin_agents;
 mod admin_diagnostics;
 mod admin_identity;
 mod admin_invitations;
 pub(crate) mod admin_license;
+mod admin_policies;
+mod admin_prompts;
+mod admin_sandbox;
+mod admin_search_tools;
 mod admin_scim;
 mod auth_v1;
 mod extract;

@@ -129,6 +129,7 @@ impl Env {
                 },
             )
             .await
+            .map(|completed| completed.assertion)
     }
 
     async fn minted(&self, mint: Mint) -> Result<VerifiedAssertion, IdpError> {

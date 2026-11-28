@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE skills SET visibility = 'public'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "4d86da4b6fe57e0603703711b15076c5f1a1e97c9a9ee13f11e8ba464b821cc7"
+}

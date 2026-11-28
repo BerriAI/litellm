@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM sandbox_profiles WHERE owner_org = $1 AND deleted_at IS NULL\n          ORDER BY id FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bf2d43db0eb9fb6349473e7cdf8f5ef0d1d1fe3c3d95d2a8f72540729a679a72"
+}

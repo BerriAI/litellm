@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_user_credentials (id, user_id, org_id, server_id, kind, ciphertext, dek_wrapped)\n         VALUES ($1, $2, $3, $4, 'api_key', decode('01', 'hex'), decode('02', 'hex'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e01bcc568639f254905ce7ea68cc667e25bfa25fb77be309d87bf2ad6320e114"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_resources\n                    SET metadata = metadata\n                        || jsonb_build_object('stop_bound', $2::text, 'observed_usage', $3::jsonb)\n                  WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "41cdffc267ab8865ae68ba21a3ac4db6b75541225e9d7eeccc47251630d41661"
+}

@@ -243,7 +243,10 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
         | Protocol::Speech
         | Protocol::Moderations
         | Protocol::Rerank
-        | Protocol::Ocr => (
+        | Protocol::Ocr
+        | Protocol::Decisions
+        | Protocol::Extraction
+        | Protocol::AssistantsRuns => (
             None,
             json!({
                 "error": fields.object(json!({
@@ -321,6 +324,14 @@ impl ErrorFields {
                 message: blocked.message(),
                 guardrail: None,
             },
+            AppError::Platform(error) if error.status() < 500 => ErrorFields {
+                kind: "invalid_request_error",
+                messages_kind: "invalid_request_error",
+                code: error.code().to_owned(),
+                message: error.to_string(),
+                guardrail: None,
+            },
+            AppError::Platform(error) => ErrorFields::server(error.code(), &error.to_string()),
             AppError::GuardrailUnavailable { .. } => ErrorFields::server(
                 GuardrailUnavailable::CODE,
                 "the guardrail check is temporarily unavailable",

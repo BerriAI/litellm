@@ -779,3 +779,46 @@ async fn refusals_never_carry_the_token() {
     })
     .await;
 }
+
+#[test]
+fn jws_implementation_lives_only_in_util() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
+    let forbidden = [
+        "verify_strict(",
+        "from_sec1_bytes(",
+        "pkcs1v15::VerifyingKey",
+        "rsplit_once('.')",
+        "jsonwebtoken",
+    ];
+    for krate in [
+        "infra-identity",
+        "infra-mcp",
+        "sandbox-runner",
+        "infra-sandbox-client",
+    ] {
+        let dir = root.join(krate);
+        if !dir.exists() {
+            continue;
+        }
+        let mut stack = vec![dir.clone()];
+        while let Some(path) = stack.pop() {
+            for entry in std::fs::read_dir(&path).unwrap() {
+                let path = entry.unwrap().path();
+                let in_src_or_manifest = path.is_dir()
+                    || path.extension().is_some_and(|e| e == "rs" || e == "toml");
+                if path.is_dir() {
+                    stack.push(path);
+                } else if in_src_or_manifest {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for needle in forbidden {
+                        assert!(
+                            !text.contains(needle),
+                            "{} holds `{needle}`: JWS parsing, signing and verification live in util::jws",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE budget_accounts SET hard_limit = $1 WHERE hard_limit IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Numeric"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2dcbaa096889131dbea2825cfb05cb720c255a2c1ada76f64b154c74b8f7c0e4"
+}

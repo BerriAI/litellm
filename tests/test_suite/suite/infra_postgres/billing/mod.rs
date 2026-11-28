@@ -228,6 +228,7 @@ impl Ledger {
             deployment: None,
             provider: Some("openai".to_owned()),
             captured_model: None,
+            server: None,
             contract: SettlementContract::Metered,
             charge,
             bound: UpperBound {

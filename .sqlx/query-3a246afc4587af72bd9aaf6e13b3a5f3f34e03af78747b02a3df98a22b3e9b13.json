@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE skills SET embedding = $3, embedding_model = $4\n              WHERE id = $1 AND version = $2 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Float4Array",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3a246afc4587af72bd9aaf6e13b3a5f3f34e03af78747b02a3df98a22b3e9b13"
+}

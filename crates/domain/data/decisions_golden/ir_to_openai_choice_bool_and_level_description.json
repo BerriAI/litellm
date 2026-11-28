@@ -1,0 +1,39 @@
+// ref: litellm/llms/openai/decisions/transformation.py:72-96,135-154 (OpenAI -> IR -> OpenAI keeps boolean values and level descriptions)
+{
+  "from": "openai",
+  "input": {
+    "input": "ticket",
+    "safety_identifier": "user-1",
+    "questions": [
+      {
+        "type": "choice",
+        "name": "ok",
+        "instructions": "Fine?",
+        "choices": [{"value": true, "description": "yes"}, {"value": false}]
+      },
+      {
+        "type": "score",
+        "instructions": "How good?",
+        "levels": [{"label": "low", "description": "bad"}, {"label": "high"}]
+      }
+    ]
+  },
+  "expected": {
+    "model": "gpt-x",
+    "input": "ticket",
+    "questions": [
+      {
+        "type": "choice",
+        "name": "ok",
+        "instructions": "Fine?",
+        "choices": [{"value": true, "description": "yes"}, {"value": false}]
+      },
+      {
+        "type": "score",
+        "instructions": "How good?",
+        "levels": [{"label": "low", "description": "bad"}, {"label": "high"}]
+      }
+    ],
+    "safety_identifier": "user-1"
+  }
+}

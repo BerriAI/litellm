@@ -14,7 +14,7 @@ use litellm_app::admission::backlog::{BacklogBlocked, BacklogConfig, BacklogGuar
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{
     AdmissionConfig, AdmissionFailure, AdmissionParts, AdmissionService, AdmissionShape, CallPlan,
-    PlannedOp, SettleError, SettleRetry,
+    PlannedOp, SettleError, SettleRetry, ToolCallPlan,
 };
 use litellm_app::auth::{AuthConfig, KeyAdmission, Principal};
 use litellm_app::end_users::EndUserCache;
@@ -31,8 +31,8 @@ use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{
-    CatalogVersionId, DeploymentId, GuardrailId, InstanceId, ModelGroupId, OperationId, OrgId,
-    RequestId, ResponseId,
+    CatalogVersionId, DeploymentId, GuardrailId, InstanceId, McpServerId, McpToolId, ModelGroupId,
+    OperationId, OrgId, RequestId, ResponseId,
 };
 use litellm_domain::limits::{
     Budget, BudgetPeriod, Enforce, LimitPolicy, LimitScope, RATE_LIMIT_MAX, RateLimits, ScopeKind,
@@ -83,7 +83,7 @@ const BOUND: &str = "0.05";
 /// The configuration deadline of the test authenticator (`AuthConfig::default`).
 const DEADLINE: Duration = Duration::from_secs(120);
 
-type Service = AdmissionService<
+pub(in crate::app) type Service = AdmissionService<
     PgBillingRepo,
     RedisLimiter,
     PgEndUserRepo,
@@ -130,6 +130,14 @@ pub(crate) struct Setup {
     pub(crate) tags: Vec<(String, Option<LimitPolicy>)>,
     /// Whether a license grants `priority_reservation` (a real signed license is imported).
     pub(crate) licensed: bool,
+    pub(crate) mcp: McpSetup,
+}
+
+/// The limits of the one global MCP server every stack carries.
+#[derive(Clone, Default)]
+pub(crate) struct McpSetup {
+    pub(crate) rpm: Option<i32>,
+    pub(crate) max_concurrent: Option<i32>,
 }
 
 impl Default for Setup {
@@ -156,6 +164,7 @@ impl Default for Setup {
             team_allowed_tags: Vec::new(),
             tags: Vec::new(),
             licensed: true,
+            mcp: McpSetup::default(),
         }
     }
 }
@@ -229,6 +238,10 @@ pub(crate) struct Stack {
     pub(in crate::app) price: PriceVersion,
     pub(in crate::app) group: ModelGroupId,
     pub(in crate::app) deployment: DeploymentId,
+    pub(in crate::app) server: McpServerId,
+    pub(in crate::app) tool: McpToolId,
+    pub(in crate::app) foreign_server: McpServerId,
+    pub(in crate::app) disabled_server: McpServerId,
     pub(crate) key: Issued,
     pub(in crate::app) shutdown: CancellationToken,
 }
@@ -309,14 +322,61 @@ impl Stack {
             .await
             .unwrap();
         }
+        let server = McpServerId::new(Ulid::new());
+        let tool = McpToolId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO mcp_servers (id, name, transport, url, auth, rpm, max_concurrent_requests)
+             VALUES ($1, 'e2e_tools', 'http', 'https://mcp.example.test/rpc',
+                     '{\"kind\":\"none\"}'::jsonb, $2, $3)",
+            to_uuid(server.ulid()),
+            s.mcp.rpm,
+            s.mcp.max_concurrent
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO mcp_tools (id, server_id, tool_name) VALUES ($1, $2, 'echo')",
+            to_uuid(tool.ulid()),
+            to_uuid(server.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let other_org = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO organizations (id, name) VALUES ($1, 'e2e-other')",
+            to_uuid(other_org)
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let foreign_server = McpServerId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO mcp_servers (id, owner_org, name, transport, url, auth)
+             VALUES ($1, $2, 'e2e_private', 'http', 'https://mcp.example.test/private',
+                     '{\"kind\":\"none\"}'::jsonb)",
+            to_uuid(foreign_server.ulid()),
+            to_uuid(other_org)
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let disabled_server = McpServerId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO mcp_servers (id, name, transport, url, auth, approval_status)
+             VALUES ($1, 'e2e_disabled', 'http', 'https://mcp.example.test/off',
+                     '{\"kind\":\"none\"}'::jsonb, 'disabled')",
+            to_uuid(disabled_server.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let mut key_request = request(fx.team, OwnerRef::User(fx.owner));
+        key_request.scopes.insert(KeyScope::Mcp);
         let key = fx
             .keys
-            .create(
-                &fx.member,
-                request(fx.team, OwnerRef::User(fx.owner)),
-                "k-1",
-                &body("k-1"),
-            )
+            .create(&fx.member, key_request, "k-1", &body("k-1"))
             .await
             .unwrap();
         sqlx::query!(
@@ -426,6 +486,10 @@ impl Stack {
             price,
             group,
             deployment: deployments[0],
+            server,
+            tool,
+            foreign_server,
+            disabled_server,
             key,
             shutdown,
         }
@@ -442,6 +506,46 @@ impl Stack {
             &self.fx,
             &self.gate,
             cfg,
+        )
+    }
+
+    /// A ledger whose pools give up acquiring after one second, so a closed database shows within
+    /// the case.
+    pub(in crate::app) async fn quick_repo(&self) -> (PgPools, PgBillingRepo) {
+        let quick = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(self.fx.h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(1),
+            analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
+            application_name: self.app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+            Arc::new(UlidGen),
+        );
+        (quick, repo)
+    }
+
+    /// Another service over `repo`.
+    pub(in crate::app) fn service_on(&self, repo: &PgBillingRepo) -> Service {
+        service_over(
+            repo,
+            &self.limiter,
+            &self.end_users,
+            &self.backlog,
+            &self.running,
+            &self.fx,
+            &self.gate,
+            self.cfg,
         )
     }
 
@@ -551,6 +655,66 @@ impl Stack {
             n: 1,
             ops: vec![self.op(request, 0, 0, BOUND)],
         }
+    }
+
+    pub(in crate::app) fn server_scope(&self) -> LimitScope {
+        LimitScope::owner(ScopeKind::McpServer, self.server.to_string())
+    }
+
+    /// A call of the stack's tool: priced at `price` with one price-contract operation bounded by
+    /// it, or unpriced with none.
+    pub(in crate::app) fn tool_plan(&self, price: Option<&str>) -> ToolCallPlan {
+        ToolCallPlan {
+            server: self.server,
+            tool: self.tool,
+            tags: Vec::new(),
+            end_user: RequestIdentities {
+                header: None,
+                body_user: None,
+                anthropic_user_id: None,
+                safety_identifier: None,
+            },
+            price: price.map(money),
+            ops: price.map(|price| self.tool_op(price)).into_iter().collect(),
+        }
+    }
+
+    /// The price-contract operation of a new request on the stack's tool, bounded by `bound`.
+    pub(in crate::app) fn tool_op(&self, bound: &str) -> PlannedOp {
+        PlannedOp {
+            resource: ResourceRef::McpTool(self.tool),
+            contract: SettlementContract::PriceContract,
+            ..self.op(RequestId::from_ulid(Ulid::new()), 0, 0, bound)
+        }
+    }
+
+    /// The settlement of a tool call's `op` at `total` on `event`.
+    pub(in crate::app) fn tool_item(
+        &self,
+        op: OperationId,
+        total: &str,
+        event: BillingEvent,
+    ) -> SettleItem {
+        SettleItem {
+            event,
+            usage_detail: UsageDetail::Tool {
+                mcp_server: self.server,
+                tool: self.tool,
+                calls: 1,
+            },
+            ..self.item(op, total)
+        }
+    }
+
+    /// The settlement basis the ledger recorded for `op`.
+    pub(in crate::app) async fn basis(&self, op: OperationId) -> Option<String> {
+        sqlx::query_scalar!(
+            "SELECT settlement_basis FROM spend_events WHERE operation_id = $1",
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap()
     }
 
     /// An `Authoritative` settlement of `op` at `total` (zero metered usage: no contract overage).
@@ -3596,7 +3760,7 @@ impl Stack {
         self.publish().await;
     }
 
-    async fn publish(&mut self) {
+    pub(in crate::app) async fn publish(&mut self) {
         let mut tx = self.fx.h.pool.begin().await.unwrap();
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
         tx.commit().await.unwrap();

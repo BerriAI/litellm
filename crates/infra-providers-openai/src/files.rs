@@ -2,12 +2,12 @@
 //! `GET /files/{id}/content`.
 
 use litellm_infra_providers_core::form::read_parts;
+use litellm_infra_providers_core::services::wire::file_fields;
 use litellm_ports::provider::{
     Created, DeleteOutcome, DeploymentView, FilesProvider, ProviderFuture, ProviderResourceRef,
     ResolvedCredentials, Upload,
 };
 use litellm_protocol::files;
-use serde_json::{Map, Value};
 
 use crate::families::{Ctx, MAX_UPLOAD_BYTES, OpenAiFamilies, Spec, created};
 use litellm_domain::router::UpstreamErrorClass;
@@ -15,23 +15,6 @@ use litellm_infra_providers_core::exchange::refused;
 use litellm_ports::provider::{Call, UpstreamError};
 
 const FILE_FIELD: &str = "file";
-
-/// The text fields of a file upload; `expires_after` is sent as its two bracketed fields.
-fn text_fields(request: &files::CreateRequest) -> Result<Value, UpstreamError> {
-    let Value::Object(mut fields) =
-        serde_json::to_value(request).map_err(|_| refused(UpstreamErrorClass::Server))?
-    else {
-        return Err(refused(UpstreamErrorClass::Server));
-    };
-    if let Some(Value::Object(expiry)) = fields.remove("expires_after") {
-        let bracketed: Map<String, Value> = expiry
-            .into_iter()
-            .map(|(name, value)| (format!("expires_after[{name}]"), value))
-            .collect();
-        fields.extend(bracketed);
-    }
-    Ok(Value::Object(fields))
-}
 
 impl FilesProvider for OpenAiFamilies {
     fn create_on<'a>(
@@ -45,7 +28,7 @@ impl FilesProvider for OpenAiFamilies {
             if parts.len() != 1 {
                 return Err(refused(UpstreamErrorClass::BadRequest));
             }
-            let spec = self.multipart(&["files"], &text_fields(&fields)?, &parts)?;
+            let spec = self.multipart(&["files"], &file_fields(&fields)?, &parts)?;
             let file: files::File = self.json(&ctx, spec).await?;
             Ok(created(&file.id.clone(), file))
         })

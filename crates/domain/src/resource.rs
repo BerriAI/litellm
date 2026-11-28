@@ -129,4 +129,5 @@ pub enum TargetRef {
     VectorStore(VectorStoreId),
     Passthrough(PassthroughEndpointId),
     Guardrail(GuardrailId),
+    Agent(AgentId),
 }

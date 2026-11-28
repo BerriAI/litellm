@@ -1,0 +1,96 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO memories (id, org_id, team_id, user_id, key, value_ciphertext,\n                                     dek_team_id, metadata, created_by_user_id)\n               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n               RETURNING id, org_id, team_id, user_id, key, value_ciphertext, dek_team_id,\n                         metadata, created_by_user_id,\n                         (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                         (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\",\n                         version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "key",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "value_ciphertext",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 6,
+        "name": "dek_team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "metadata",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 8,
+        "name": "created_by_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 9,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 10,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 11,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Uuid",
+        "Jsonb",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "f60eb2d63f3fa6298efce46c6c37316859d4bcbcc62a8d56ba5140150c6e3077"
+}

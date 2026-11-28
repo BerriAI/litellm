@@ -1,6 +1,7 @@
 //! The lightweight gate (§4.2 step 1a) and the limiter step shared with admission: Redis, or the
 //! degraded per-instance counters while it is unavailable (§8.2 Redis failure rules, D34).
 
+use litellm_domain::authz::Action;
 use litellm_domain::limits::RateLimits;
 use litellm_ports::billing::{AdmissionAlert, BillingRepo};
 use litellm_ports::clock::{Clock, IdGen};
@@ -43,7 +44,7 @@ where
         shape: AdmissionShape,
         precheck_only: bool,
     ) -> Result<(), AdmissionFailure> {
-        self.ready(p)?;
+        self.ready(p, &Action::Inference)?;
         let scopes: Vec<ScopeRequest> = p
             .facts
             .key

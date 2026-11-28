@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO prompts (id, owner_org, name, source_kind) VALUES ($1, $2, $3, 'inline')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "55afc2bc4b00d23554459a07128aadc0a4b0da2b22bb9b51c30e1f7bcd0c52fb"
+}

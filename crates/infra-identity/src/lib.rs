@@ -8,7 +8,6 @@
 mod hibp;
 mod http_bridge;
 mod introspection;
-mod jwks;
 mod jwks_cache;
 mod jwt;
 mod oidc;

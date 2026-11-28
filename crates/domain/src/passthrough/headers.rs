@@ -126,7 +126,9 @@ fn connection_tokens(headers: &[(String, String)]) -> BTreeSet<String> {
         .collect()
 }
 
-fn client_floor(name: &str) -> bool {
+/// A lower-case header name that never crosses the gateway: inbound credentials, the client floor,
+/// hop-by-hop headers and `x-forwarded-*` or `proxy-*` names.
+pub fn client_floor(name: &str) -> bool {
     INBOUND_CREDENTIAL_HEADERS.contains(&name)
         || CLIENT_FLOOR.contains(&name)
         || HOP_BY_HOP.contains(&name)

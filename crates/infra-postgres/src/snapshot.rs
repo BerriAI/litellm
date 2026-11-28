@@ -16,18 +16,22 @@ use litellm_domain::admission::tags::validate_tag_name;
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TagId, TeamId, UserId,
+    CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, RouterProfileId, TagId,
+    TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::router::policy::{
     DeploymentParams, Endpoint, RoutingPolicy, validate_deployment_tags, validate_upstream_model,
 };
+use litellm_domain::smart_routing::profile::{
+    RouterKind, RouterProfileConfig, ValidateCtx, validate as validate_profile,
+};
 use litellm_ports::catalog::DocKind;
 use litellm_ports::config::{
     ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, GrantRow, Grantee,
     GroupSettings, ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, ProjectRow,
-    RevisionVector, SnapshotError, SnapshotSource, TagRow, TeamRow,
+    RevisionVector, RouterProfileRow, SnapshotError, SnapshotSource, TagRow, TeamRow,
 };
 use litellm_ports::secrets::{KekId, KekState, SealedRecord};
 use litellm_ports::telemetry::{NoopPlatformMetrics, PlatformMetrics};
@@ -43,6 +47,7 @@ use crate::guardrails::fetch_guardrails;
 use crate::ids::{from_uuid, to_uuid};
 use crate::kek::kek_state;
 use crate::listener::PgConfigSubscription;
+use crate::policies::fetch_policies;
 use crate::pools::PgPools;
 use crate::revision;
 
@@ -279,7 +284,13 @@ async fn load_entities(
     let mut projects = fetch_projects(conn, &uuids).await?;
     let mut tags = fetch_tags(conn, &uuids).await?;
     let mut grants = fetch_grants(conn, &uuids).await?;
+    let mut mcp = crate::mcp::fetch_mcp(conn, want_global, org_ids).await?;
     let mut guardrails = fetch_guardrails(conn, want_global, &uuids).await?;
+    let mut policies = fetch_policies(conn, want_global, &uuids).await?;
+    let (g_profiles, mut o_profiles) = partition(
+        fetch_router_profiles(conn, want_global, &uuids).await?,
+        |r| r.owner_org,
+    );
     let (g_groups, mut o_groups) = partition(fetch_groups(conn, want_global, &uuids).await?, |r| {
         r.owner_org
     });
@@ -301,7 +312,10 @@ async fn load_entities(
             kek: fetch_kek(conn).await?,
             overrides_revision,
             price_overrides,
+            mcp: mcp.global,
             guardrails: guardrails.global,
+            policies: policies.global,
+            router_profiles: g_profiles,
         })
     } else {
         None
@@ -317,7 +331,10 @@ async fn load_entities(
             projects: projects.remove(id).unwrap_or_default(),
             tags: tags.remove(id).unwrap_or_default(),
             grants: grants.remove(id).unwrap_or_default(),
+            mcp: mcp.orgs.remove(id).unwrap_or_default(),
             guardrails: guardrails.orgs.remove(id).unwrap_or_default(),
+            policies: policies.orgs.remove(id).unwrap_or_default(),
+            router_profiles: o_profiles.remove(id).unwrap_or_default(),
         });
         out.insert(*id, config);
     }
@@ -330,8 +347,8 @@ async fn fetch_orgs(
 ) -> Result<BTreeMap<OrgId, OrgRow>, SnapshotError> {
     let rows = sqlx::query!(
         "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, \
-         end_user_cap, end_user_default_policy, blocked_end_users, logging_policy, is_system \
-         FROM organizations \
+         end_user_cap, end_user_default_policy, blocked_end_users, logging_policy, \
+         request_log_retention_days, search_tool_deny_by_default, is_system FROM organizations \
          WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
         ids
     )
@@ -356,6 +373,11 @@ async fn fetch_orgs(
             )?,
             blocked_end_users: r.blocked_end_users.into_iter().collect(),
             logging_policy: logging_policy("organizations", r.id, r.logging_policy)?,
+            request_log_retention_days: r
+                .request_log_retention_days
+                .map(|days| unsigned("organizations", r.id, "request_log_retention_days", days))
+                .transpose()?,
+            search_tool_deny_by_default: r.search_tool_deny_by_default,
             is_system: r.is_system,
         };
         out.insert(row.id, row);
@@ -422,9 +444,9 @@ async fn fetch_teams(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<TeamRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, name, limit_policy, version, allowed_models, model_aliases, blocked, \
-         allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
-         store_policy, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+        "SELECT id, org_id, name, limit_policy, version, allowed_models, allowed_prompts, allowed_search_tools, policies, \
+         model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
+         store_policy, body_retention_days, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
     .fetch_all(conn)
@@ -440,6 +462,9 @@ async fn fetch_teams(
             limit_policy: policy("teams", r.id, "limit_policy", r.limit_policy)?,
             version: version("teams", r.id, r.version)?,
             allowed_models: r.allowed_models,
+            allowed_prompts: r.allowed_prompts,
+            allowed_search_tools: r.allowed_search_tools,
+            policies: r.policies,
             model_aliases: team_aliases(r.id, r.model_aliases)?,
             blocked: r.blocked,
             allowed_tags: tag_names("teams", r.id, "allowed_tags", r.allowed_tags)?,
@@ -453,6 +478,10 @@ async fn fetch_teams(
                 .map(|value| json("teams", r.id, "store_policy", value))
                 .transpose()?
                 .unwrap_or_default(),
+            body_retention_days: r
+                .body_retention_days
+                .map(|days| unsigned("teams", r.id, "body_retention_days", days))
+                .transpose()?,
             is_system: r.is_system,
         });
     }
@@ -464,7 +493,8 @@ async fn fetch_projects(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<ProjectRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, team_id, name, limit_policy, allowed_models, priority_class, version \
+        "SELECT id, org_id, team_id, name, limit_policy, allowed_models, allowed_prompts, allowed_search_tools, policies, \
+         priority_class, version \
          FROM projects WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
@@ -479,6 +509,9 @@ async fn fetch_projects(
             name: r.name,
             limit_policy: policy("projects", r.id, "limit_policy", r.limit_policy)?,
             allowed_models: r.allowed_models,
+            allowed_prompts: r.allowed_prompts,
+            allowed_search_tools: r.allowed_search_tools,
+            policies: r.policies,
             priority_class: r.priority_class,
             version: version("projects", r.id, r.version)?,
         });
@@ -565,8 +598,8 @@ async fn fetch_groups(
 ) -> Result<Vec<ModelGroupRow>, SnapshotError> {
     let rows = sqlx::query_as!(
         GroupRecord,
-        "SELECT id, owner_org, name, version, aliases, admission, kind, routing_policy, \
-         cache_policy, wildcard FROM model_groups \
+        "SELECT id, owner_org, name, version, aliases, admission, kind, router_profile_id, \
+         routing_policy, cache_policy, wildcard FROM model_groups \
          WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
          ORDER BY id",
         want_global,
@@ -586,6 +619,7 @@ struct GroupRecord {
     aliases: Vec<String>,
     admission: serde_json::Value,
     kind: String,
+    router_profile_id: Option<Uuid>,
     routing_policy: serde_json::Value,
     cache_policy: serde_json::Value,
     wildcard: Option<serde_json::Value>,
@@ -611,6 +645,9 @@ fn group_row(r: GroupRecord) -> Result<ModelGroupRow, SnapshotError> {
         name: r.name,
         aliases: r.aliases,
         kind,
+        router_profile_id: r
+            .router_profile_id
+            .map(|id| RouterProfileId::new(from_uuid(id))),
         settings,
     })
 }
@@ -643,6 +680,79 @@ fn group_settings(r: &GroupRecord) -> Result<GroupSettings, SnapshotError> {
 fn group_kind(table: &'static str, id: Uuid, kind: &str) -> Result<ModelGroupKind, SnapshotError> {
     kind.parse::<ModelGroupKind>()
         .map_err(|e| decode(table, from_uuid(id), format!("kind: {e}")))
+}
+
+async fn fetch_router_profiles(
+    conn: &mut PgConnection,
+    want_global: bool,
+    org_ids: &[Uuid],
+) -> Result<Vec<RouterProfileRow>, SnapshotError> {
+    let rows = sqlx::query!(
+        "SELECT id, owner_org, name, kind, config, default_target, tags, version \
+         FROM router_profiles \
+         WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
+         ORDER BY id",
+        want_global,
+        org_ids
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(db)?;
+    rows.into_iter()
+        .map(|r| {
+            let kind = r
+                .kind
+                .parse::<RouterKind>()
+                .map_err(|e| decode(PROFILES, from_uuid(r.id), format!("kind: {e}")))?;
+            let config = isolate_failed(
+                "router_profile",
+                profile_config(r.id, kind, r.config, r.default_target.as_deref()),
+            );
+            Ok(RouterProfileRow {
+                id: RouterProfileId::new(from_uuid(r.id)),
+                owner_org: r.owner_org.map(org_id),
+                name: r.name,
+                kind,
+                config,
+                default_target: r.default_target,
+                tags: r.tags,
+                version: version(PROFILES, r.id, r.version)?,
+            })
+        })
+        .collect()
+}
+
+const PROFILES: &str = "router_profiles";
+
+fn profile_config(
+    id: Uuid,
+    kind: RouterKind,
+    config: serde_json::Value,
+    default_target: Option<&str>,
+) -> Result<RouterProfileConfig, SnapshotError> {
+    let config = RouterProfileConfig::from_stored(kind, config).map_err(|issue| {
+        decode(
+            PROFILES,
+            from_uuid(id),
+            format!("config.{}: {}", issue.path, issue.code.name()),
+        )
+    })?;
+    let ctx = ValidateCtx {
+        default_target,
+        groups: None,
+    };
+    validate_profile(&config, &ctx).map_err(|issues| {
+        let listed: Vec<String> = issues
+            .iter()
+            .map(|issue| format!("{}: {}", issue.path, issue.code.name()))
+            .collect();
+        decode(
+            PROFILES,
+            from_uuid(id),
+            format!("config: {}", listed.join(", ")),
+        )
+    })?;
+    Ok(config)
 }
 
 /// Entry failure isolation (E-T9-1): ERROR `config_entry_isolated` with the entry `kind`. A

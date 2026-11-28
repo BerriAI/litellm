@@ -17,6 +17,7 @@ base_url_override = "deployment"
 chat = "/chat/completions"
 messages = "/anthropic/v1/messages"
 models = "/models"
+search = "/v1/tools/search"
 
 [auth]
 kind = "header"
@@ -78,6 +79,12 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "none"
 file_input = "unbounded"
+
+# D4 = https://api-docs.deepseek.com/guides/search (checked 2026-11-11, doc, not recorded): one query per call,
+# billed per request and only when the answer carries results. Search routing belongs to P9.
+[services.search]
+units = "queries"
+native = "deepseek_search"
 
 # DeepSeek forwards `image_url` parts to its vision models (https://api-docs.deepseek.com/guides/vision).
 [capabilities]

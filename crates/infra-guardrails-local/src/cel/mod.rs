@@ -5,6 +5,7 @@
 
 mod alert_filter;
 mod functions;
+mod policy;
 mod pool;
 
 use std::collections::{BTreeMap, HashMap};
@@ -37,6 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use functions::{Library, RANGE_GUARD, register};
 pub use alert_filter::CelAlertFilter;
+pub use policy::{ParseRefused, Parsed, PolicyCelConfig, PolicyCelRunner};
 pub use pool::{EvalPool, PoolConfig, PoolError, PoolStats};
 
 const NAME: &str = "cel_rule";

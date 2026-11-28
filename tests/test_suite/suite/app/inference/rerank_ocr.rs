@@ -24,7 +24,9 @@ use litellm_domain::cost::bound::{BoundUnit, unit_upper_bound};
 use litellm_domain::money::Quantity;
 use litellm_domain::usage::{ServiceUnit, UsageSource};
 use litellm_infra_http::{HttpClients, HttpConfig, HttpDocumentFetcher, UrlPolicy};
-use litellm_ports::media::{DocumentFetcher, FetchError, FetchedDocument, MediaBody, bound_inputs};
+use litellm_ports::media::{
+    DocumentFetcher, FetchError, FetchScope, FetchedDocument, MediaBody, bound_inputs,
+};
 use litellm_protocol::ocr;
 use serde_json::{Value, json};
 use url::Url;
@@ -373,13 +375,16 @@ async fn ocr_url_document_goes_through_url_policy() {
         "http://[::1]/doc.pdf".to_owned(),
         "http://localhost/doc.pdf".to_owned(),
     ] {
-        let error = public.resolve(&by_url(&url)).await.unwrap_err();
+        let error = public
+            .resolve(FetchScope::Platform, &by_url(&url))
+            .await
+            .unwrap_err();
         assert!(reason(error).contains("may not be fetched"), "{url}");
     }
 
     let allowed = documents(loopback());
     let resolved = allowed
-        .resolve(&by_url(&server.url("/doc.pdf")))
+        .resolve(FetchScope::Platform, &by_url(&server.url("/doc.pdf")))
         .await
         .unwrap();
     let body: Value = serde_json::from_slice(&resolved).unwrap();
@@ -396,7 +401,7 @@ async fn ocr_url_document_goes_through_url_policy() {
     assert_eq!(body["model"], "ocr", "the rest of the request is kept");
 
     let untyped = allowed
-        .resolve(&by_url(&server.url("/untyped.pdf")))
+        .resolve(FetchScope::Platform, &by_url(&server.url("/untyped.pdf")))
         .await
         .unwrap();
     let body: Value = serde_json::from_slice(&untyped).unwrap();
@@ -410,7 +415,7 @@ async fn ocr_url_document_goes_through_url_policy() {
 
     for path in ["/liar.pdf", "/page.html"] {
         let error = allowed
-            .resolve(&by_url(&server.url(path)))
+            .resolve(FetchScope::Platform, &by_url(&server.url(path)))
             .await
             .unwrap_err();
         assert!(
@@ -419,12 +424,12 @@ async fn ocr_url_document_goes_through_url_policy() {
         );
     }
     let error = allowed
-        .resolve(&by_url(&server.url("/missing")))
+        .resolve(FetchScope::Platform, &by_url(&server.url("/missing")))
         .await
         .unwrap_err();
     assert!(reason(error).contains("could not be fetched"));
     let error = allowed
-        .resolve(&by_url(&server.url("/hop")))
+        .resolve(FetchScope::Platform, &by_url(&server.url("/hop")))
         .await
         .unwrap_err();
     assert!(
@@ -452,6 +457,7 @@ impl StubFetcher {
 impl DocumentFetcher for StubFetcher {
     fn fetch<'a>(
         &'a self,
+        _: FetchScope,
         _: &'a Url,
         max_bytes: u64,
     ) -> BoxFuture<'a, Result<FetchedDocument, FetchError>> {
@@ -467,7 +473,7 @@ async fn ocr_document_resolution_refuses_what_it_must_not_fetch() {
     let documents = OcrDocuments::new(Arc::clone(&fetcher) as Arc<dyn DocumentFetcher>);
 
     let error = documents
-        .resolve(&by_url("https://example.com/big.pdf"))
+        .resolve(FetchScope::Platform, &by_url("https://example.com/big.pdf"))
         .await
         .unwrap_err();
     assert!(
@@ -483,7 +489,10 @@ async fn ocr_document_resolution_refuses_what_it_must_not_fetch() {
     let inline = by_url(&data_url("application/pdf", &pdf(1, 1)));
     let calls = fetcher.calls.load(Ordering::SeqCst);
     assert_eq!(
-        &documents.resolve(&inline).await.unwrap()[..],
+        &documents
+            .resolve(FetchScope::Platform, &inline)
+            .await
+            .unwrap()[..],
         &inline[..],
         "an inline document is not fetched"
     );
@@ -497,7 +506,7 @@ async fn ocr_document_resolution_refuses_what_it_must_not_fetch() {
         r#"{"model":"ocr","document":{"type":"document_url","document_url":"https://example.com/a.pdf"},"model":"other"}"#.to_owned(),
         "[]".to_owned(),
     ] {
-        assert!(matches!(documents.resolve(body.as_bytes()).await, Err(AppError::InvalidRequest { .. })), "{body}");
+        assert!(matches!(documents.resolve(FetchScope::Platform, body.as_bytes()).await, Err(AppError::InvalidRequest { .. })), "{body}");
     }
     assert_eq!(
         fetcher.calls.load(Ordering::SeqCst),
@@ -511,7 +520,7 @@ async fn ocr_document_resolution_refuses_what_it_must_not_fetch() {
     }));
     let documents = OcrDocuments::new(Arc::clone(&served) as Arc<dyn DocumentFetcher>);
     let resolved = documents
-        .resolve(&by_url("https://example.com/a.pdf"))
+        .resolve(FetchScope::Platform, &by_url("https://example.com/a.pdf"))
         .await
         .unwrap();
     let body: Value = serde_json::from_slice(&resolved).unwrap();
@@ -532,7 +541,10 @@ async fn a_fetched_document_reaches_the_upstream_inline_and_not_by_the_clients_a
         let mut rig = Rig::open("ocr_fetched", Setup::default()).await;
         media_group(&mut rig, "ocr", OCR_MODEL, 1).await;
         let url = server.url("/doc.pdf");
-        let resolved = documents(loopback()).resolve(&by_url(&url)).await.unwrap();
+        let resolved = documents(loopback())
+            .resolve(FetchScope::Platform, &by_url(&url))
+            .await
+            .unwrap();
         let mut inbound = rig.inbound(json!({}), &[]);
         inbound.body = resolved;
         complete(rig.pipeline::<OcrEndpoint>().run(inbound).await.unwrap());
@@ -550,4 +562,46 @@ async fn a_fetched_document_reaches_the_upstream_inline_and_not_by_the_clients_a
         rig.close().await;
     })
     .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn token_metered_rerank_without_a_billed_figure_settles_at_the_admission_bound() {
+    use litellm_domain::cost::meter::{InputUnit, Meter, TokenKind};
+    bounded(async {
+        let mut rig = Rig::open("rerank_tokens_at_bound", Setup::default()).await;
+        media_group(&mut rig, "rr", RERANK_MODEL, 1).await;
+        let meter = Meter::Input(InputUnit::Token(TokenKind::Text));
+        locked(&rig.stub_media.bound_units).insert(meter, Quantity::from_u64(4096));
+        let body = json!({ "model": "rr", "query": "q", "documents": vec!["x".repeat(100); 2] });
+        complete(run::<RerankEndpoint>(&rig, body).await.unwrap());
+
+        let usage = usage_of(&written(&rig)[0]);
+        assert_eq!(usage.input_uncached, 4096);
+        assert_eq!(usage.usage_source, UsageSource::Estimated);
+        assert!(usage.service.is_empty());
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_organizations_ocr_document_never_reaches_an_address_the_platform_allows() {
+    let server = serve().await;
+    let allowed = documents(loopback());
+    let org = FetchScope::Org(litellm_domain::ids::OrgId::new(ulid::Ulid::new()));
+    for url in [
+        server.url("/doc.pdf"),
+        "http://169.254.169.254/latest/meta-data".to_owned(),
+    ] {
+        let error = allowed.resolve(org, &by_url(&url)).await.unwrap_err();
+        assert!(reason(error).contains("may not be fetched"), "{url}");
+    }
+    assert!(
+        allowed
+            .resolve(FetchScope::Platform, &by_url(&server.url("/doc.pdf")))
+            .await
+            .is_ok(),
+        "the platform scope uses its allowlist"
+    );
 }

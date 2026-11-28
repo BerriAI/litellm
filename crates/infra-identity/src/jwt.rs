@@ -1,5 +1,5 @@
 //! API JWT verification (design §8.21.8, plan Task 23): the claim rules on top of the shared
-//! compact-JWS verification in [`crate::jwks`] and the JWK Set cache in [`crate::jwks_cache`].
+//! compact-JWS verification in [`litellm_util::jws`] and the JWK Set cache in [`crate::jwks_cache`].
 //!
 //! The header is judged before any key is looked up: an algorithm off the allow list (`none`, the
 //! HMAC family, anything unknown) and a missing `kid` end the verification without a fetch. Then
@@ -21,7 +21,7 @@ use litellm_util::secret::SecretValue;
 use serde_json::{Map, Value};
 
 use crate::http_bridge::Bridge;
-use crate::jwks::{Jws, JwsError, unverified_payload};
+use litellm_util::jws::{Jws, JwsError, unverified_payload};
 use crate::jwks_cache::{CachePolicy, JwksCache, KeysError};
 
 const MAX_SUBJECT_CHARS: usize = 255;

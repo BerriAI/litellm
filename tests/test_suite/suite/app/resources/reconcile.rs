@@ -1,13 +1,13 @@
 use std::time::Duration;
 
-use litellm_app::resources::ResourcesConfig;
+use litellm_app::resources::{Deleters, ResourcesConfig};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::UserId;
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
 use litellm_ports::resources::ResourceRepo;
 use ulid::Ulid;
 
-use super::{LEAK, World, world, world_with};
+use super::{LEAK, World, service_of, world, world_with};
 use crate::support::{bounded, capture_logs};
 
 async fn backdate_bindings(w: &World, id: &str, attempts: i32) {
@@ -625,6 +625,65 @@ async fn a_provider_delete_that_keeps_failing_orphans_the_resource_and_only_then
         );
         assert_eq!(deks(&w, owner.team).await, 0);
         r.close().await;
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_resource_of_a_kind_without_a_deleter_is_orphaned_with_an_alert_after_the_timeout() {
+    bounded(async {
+        let w = world("res_no_deleter", 1).await;
+        let owner = w.owner().await;
+        let made = w.create(&owner, MinBindings::All, "n").await.unwrap();
+        let id = made.record.id.clone();
+        w.kind.fail_delete_on(w.deployments[0]);
+        w.svc.delete(id.as_str(), &owner).await.unwrap();
+        assert_eq!(w.row(&id).await.state, ResourceState::Deleting);
+
+        let bare = service_of(&w.rig, Deleters::default(), ResourcesConfig::default());
+        let (logs, _guard) = capture_logs();
+        let report = bare.reconcile_pass().await.unwrap();
+        assert_eq!((report.orphaned, report.pending), (0, 1), "{report:?}");
+        assert_eq!(w.row(&id).await.state, ResourceState::Deleting);
+        assert!(
+            !logs
+                .text()
+                .contains("managed_resource_orphaned_without_deleter")
+        );
+
+        sqlx::query!(
+            "UPDATE managed_resources SET deleted_at = now() - interval '2 hours' WHERE id = $1",
+            id.as_str()
+        )
+        .execute(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        let report = bare.reconcile_pass().await.unwrap();
+        assert_eq!((report.orphaned, report.pending), (1, 0), "{report:?}");
+        assert_eq!(w.row(&id).await.state, ResourceState::Orphaned);
+        assert!(
+            logs.text()
+                .contains("managed_resource_orphaned_without_deleter"),
+            "the alert is logged"
+        );
+
+        let report = bare.reconcile_pass().await.unwrap();
+        assert_eq!(
+            (report.orphaned, report.pending),
+            (0, 1),
+            "an orphan is not orphaned again: {report:?}"
+        );
+
+        w.kind.heal_delete_on(w.deployments[0]);
+        backdate_bindings(&w, id.as_str(), 24).await;
+        let report = w.svc.reconcile_pass().await.unwrap();
+        assert_eq!(
+            report.deleted, 1,
+            "a deleter that appears later deletes the orphan: {report:?}"
+        );
+        assert_eq!(w.row(&id).await.state, ResourceState::Deleted);
         w.close().await;
     })
     .await;

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO credentials (id, owner_org, name, credential_kind, ciphertext, wrapped_dek, kek_id)\n         VALUES ($1, $2, $3, 'api_key', '\\x00', '\\x00', 'kek')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6d0583a2df95ca37fc1a491e721c9154f94c2f7ba0ab6f0191d02ae28265d34d"
+}

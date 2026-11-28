@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO skills (id, owner_org, name, team_id, owner_principal, display_title,\n                                 description, instructions, archive_blob_id, archive_sha256,\n                                 archive_size)\n             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11\n              WHERE (SELECT count(*) FROM skills WHERE owner_org = $2 AND deleted_at IS NULL) < $12\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "505eed1d6479ef2547af9016e0f8992388b0b5450219587914a2fecab2b2b371"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sandbox_profiles SET deleted_at = now(), updated_at = now(), version = version + 1\n          WHERE id = ANY($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b76ab9317ba092c073bcd5ac403534274f8337e6722ac06e265a7da4cfe3de4a"
+}

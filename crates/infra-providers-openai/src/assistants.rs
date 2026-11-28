@@ -4,13 +4,15 @@
 
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
-use litellm_infra_providers_core::exchange::refused;
+use litellm_infra_providers_core::events::Parsed;
+use litellm_infra_providers_core::exchange::{malformed, refused};
 use litellm_ports::provider::{
-    AssistantsProvider, Call, CancelAck, Created, DeleteOutcome, DeploymentView, JobPoll,
-    JobTerminal, ProviderFuture, ProviderJobRef, ProviderResourceRef, ResolvedCredentials,
-    upstream_model_of,
+    AssistantsProvider, Call, CallResult, CancelAck, Created, DeleteOutcome, DeploymentView,
+    JobPoll, JobTerminal, Outcome, ProviderFuture, ProviderJobRef, ProviderResourceRef,
+    ResolvedCredentials, UpstreamError, upstream_model_of,
 };
 use litellm_protocol::assistants::{self, RunStage};
+use serde_json::Value;
 
 use crate::families::{Ctx, OpenAiFamilies, Spec, created, nested_ref, split_ref};
 use crate::usage::{requested, run};
@@ -19,6 +21,44 @@ const ASSISTANTS: &str = "assistants";
 const THREADS: &str = "threads";
 const MESSAGES: &str = "messages";
 const RUNS: &str = "runs";
+
+/// One event of a streamed run. The event that ends the run (finished, failed, cancelled,
+/// expired or stopped for tool outputs) carries its usage, `requested` when the provider reports
+/// none; an `error` event is an in-band upstream failure.
+fn run_event(
+    event: Option<&str>,
+    data: &str,
+) -> Result<Parsed<assistants::RunEvent>, UpstreamError> {
+    let name = event.ok_or_else(malformed)?;
+    let data: Value = serde_json::from_str(data).map_err(|_| malformed())?;
+    if name == "error" {
+        let code = data
+            .pointer("/error/code")
+            .or_else(|| data.get("code"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        return Err(UpstreamError {
+            class: UpstreamErrorClass::Server,
+            status: None,
+            provider_code: code,
+            retry_after: None,
+            sent: true,
+        });
+    }
+    let chunk = assistants::RunEvent {
+        event: name.to_owned(),
+        data,
+    };
+    let terminal = chunk.run().and_then(|ended| match ended.stage() {
+        RunStage::Active | RunStage::Unknown => None,
+        RunStage::RequiresAction
+        | RunStage::Completed
+        | RunStage::Failed
+        | RunStage::Cancelled
+        | RunStage::Expired => Some(ended.usage.value().map_or_else(requested, run)),
+    });
+    Ok(Parsed::Event { chunk, terminal })
+}
 
 fn phase(run: assistants::Run) -> JobPoll<assistants::Run> {
     match run.stage() {
@@ -210,6 +250,51 @@ impl AssistantsProvider for OpenAiFamilies {
             let spec = Spec::post(&[THREADS, thread.expose(), RUNS]).json(&request)?;
             let started: assistants::Run = self.json(&ctx, spec).await?;
             Ok(nested_ref(thread.expose(), &started.id))
+        })
+    }
+
+    fn stream_run<'a>(
+        &'a self,
+        thread: &'a ProviderResourceRef,
+        call: Call<'a, assistants::CreateRunRequest>,
+    ) -> CallResult<'a, assistants::Run, assistants::RunEvent> {
+        Box::pin(async move {
+            let ctx = Ctx::of(&call);
+            let mut request = call.request;
+            request.stream = Some(true);
+            if request.model.is_some() {
+                request.model =
+                    Some(upstream_model_of(ctx.d.row, ctx.d.captured_model).into_owned());
+            }
+            let spec = Spec::post(&[THREADS, thread.expose(), RUNS]).json(&request)?;
+            Ok(Outcome::Stream(
+                self.sse_named(&ctx, spec, run_event).await?,
+            ))
+        })
+    }
+
+    fn stream_tool_outputs<'a>(
+        &'a self,
+        thread: &'a ProviderResourceRef,
+        job: &'a ProviderJobRef,
+        call: Call<'a, assistants::SubmitToolOutputsRequest>,
+    ) -> CallResult<'a, assistants::Run, assistants::RunEvent> {
+        Box::pin(async move {
+            let ctx = Ctx::of(&call);
+            let mut request = call.request;
+            request.stream = Some(true);
+            let (_, run_id) = split_ref(job)?;
+            let spec = Spec::post(&[
+                THREADS,
+                thread.expose(),
+                RUNS,
+                run_id,
+                "submit_tool_outputs",
+            ])
+            .json(&request)?;
+            Ok(Outcome::Stream(
+                self.sse_named(&ctx, spec, run_event).await?,
+            ))
         })
     }
 

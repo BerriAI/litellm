@@ -10,8 +10,8 @@ use crate::billing::{
 };
 use crate::cost::version::PriceVersion;
 use crate::ids::{
-    ApiKeyId, EndUserId, EventId, IntegrationId, OperationId, OrgId, ProjectId, RequestId, TeamId,
-    UserId,
+    AgentId, ApiKeyId, EndUserId, EventId, IntegrationId, OperationId, OrgId, ProjectId, RequestId,
+    TeamId, UserId,
 };
 use crate::money::Money;
 use crate::resource::ResourceRef;
@@ -67,6 +67,13 @@ pub struct UsageEvent {
     /// The event a `spend_adjustment` adds to; its `price_version.overrides` is the revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjusts_event_id: Option<EventId>,
+    /// The agent key that acted, the agent called and the agent billed (design §8.23.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_actor_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_target_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_billing_id: Option<AgentId>,
     /// What the request asked of the destinations that receive this event; `None` when it asked
     /// nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,4 +199,18 @@ pub struct Timeline {
 pub enum ErrorClass {
     Upstream(UpstreamErrorClass),
     Cancelled,
+}
+
+/// Which agents a call is attributed to: the agent whose key made it, the agent it called, and
+/// the agent that is billed (the actor when there is one, else the target).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentAttribution {
+    pub actor: Option<AgentId>,
+    pub target: Option<AgentId>,
+}
+
+impl AgentAttribution {
+    pub fn billing(&self) -> Option<AgentId> {
+        self.actor.or(self.target)
+    }
 }

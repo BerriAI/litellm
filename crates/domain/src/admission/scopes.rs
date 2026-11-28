@@ -97,6 +97,21 @@ pub fn owned_resource_scopes(
     Ok(expand_scopes(p, served))
 }
 
+/// The scopes of the principal's own entities, with no resource scope: what a call that names no
+/// model group is admitted against. The first blocked or expired entity rejects.
+pub fn principal_scopes(p: &PrincipalFacts) -> Result<Vec<EffectiveScope>, ScopeRejection> {
+    ensure_entities_usable(p)?;
+    Ok(p.entities()
+        .filter_map(|entity| {
+            own_scope(
+                &entity.scope,
+                entity.policy.as_ref()?,
+                entity.policy_version,
+            )
+        })
+        .collect())
+}
+
 /// The budgets the chain keeps on `resource` itself (§8.18.8: an attached operation counts
 /// against its own resource): the per-resource scopes only, without rates and without the
 /// entities' own scopes.
@@ -143,6 +158,19 @@ fn expand_scopes(p: &PrincipalFacts, served: ModelGroupId) -> Vec<EffectiveScope
     scopes
 }
 
+fn own_scope(
+    scope: &LimitScope,
+    policy: &LimitPolicy,
+    policy_version: u64,
+) -> Option<EffectiveScope> {
+    (policy.budget.is_some() || policy.rate.is_some()).then(|| EffectiveScope {
+        scope: scope.clone(),
+        budget: policy.budget,
+        rate: policy.rate,
+        policy_version,
+    })
+}
+
 /// The scopes one entity's `policy` contributes for `resource`: its own scope when the policy
 /// has a budget or a rate, followed by its scope on `resource` when the policy carries a budget
 /// or rate for it.
@@ -152,15 +180,9 @@ pub fn entity_scopes(
     policy_version: u64,
     resource: ResourceRef,
 ) -> Vec<EffectiveScope> {
-    let mut scopes = Vec::new();
-    if policy.budget.is_some() || policy.rate.is_some() {
-        scopes.push(EffectiveScope {
-            scope: scope.clone(),
-            budget: policy.budget,
-            rate: policy.rate,
-            policy_version,
-        });
-    }
+    let mut scopes: Vec<EffectiveScope> = own_scope(scope, policy, policy_version)
+        .into_iter()
+        .collect();
     let budget = policy.resource_budgets.get(&resource).copied();
     let rate = policy.resource_rates.get(&resource).copied();
     if budget.is_some() || rate.is_some() {

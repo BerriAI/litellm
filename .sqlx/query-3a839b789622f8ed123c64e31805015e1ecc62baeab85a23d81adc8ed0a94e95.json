@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO async_jobs (job_id, internal_id, kind, operation_id, team_id, owner_user_id,\n                owner_service_account_id, deployment_id, provider_job_ref, state, provider_status,\n                deadline_at, finalized_at)\n         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'finished', $10,\n                timestamptz 'epoch' + $11::bigint * interval '1 microsecond', now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3a839b789622f8ed123c64e31805015e1ecc62baeab85a23d81adc8ed0a94e95"
+}

@@ -195,7 +195,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
   - `skills`（`embedding real[]`）、`blobs`（分块 `chunk_no`，`sealed_by_team`，每块 ≤ 8 MiB 的 CHECK）；
   - `memories`（`CHECK (num_nonnulls(team_id, user_id) >= 1)`，唯一 `(org_id, key)`，索引 `(org_id, key text_pattern_ops)`，`value_ciphertext bytea`，`dek_team_id uuid`）；
   - `workflow_runs`（含 `next_seq bigint`）、`workflow_events`（唯一 `(run_id, sequence_number)`）、`workflow_messages`；
-  - `search_tools`（`credential_id`、`params jsonb` 只放非敏感部分；Task 0 核对 P5 Task 1 是否已建，已建则本任务不重复）；`free_quota_counters` 属 P5 Task 1，不在本任务；
+  - `search_tools`（名称在存活行中按 `(owner_org, name) NULLS NOT DISTINCT` 唯一，用户裁定 E-P9T1-1；`credential_id`、`params jsonb` 只放非敏感部分；Task 0 核对 P5 Task 1 是否已建，已建则本任务不重复）；`free_quota_counters` 属 P5 Task 1，不在本任务；
   - `claude_code_plugins`、`subscription_accounts`、`ui_plugins`（`url` 的 origin 与 console 同源由用例层拒绝，不进 DDL）；
   - 加列：`organizations.public_skills_index boolean NOT NULL DEFAULT false`、`organizations.skill_search_embedding_model text NULL`（skills 与 agents 的实例内语义搜索共用，D12）、`teams/api_keys/users/projects` 的 `policies text[]`、`allowed_prompts text[]`、`allowed_plugins text[]`、`allowed_search_tools text[]`、`allowed_harnesses text[]`（默认空数组，语义"空为不受限"按设计 §6.1 的 allowed_* 约定）；`grants` 增加 `search_tool_id`、`claude_code_plugin_id`、`prompt_id`、`skill_id` 可空外键，CHECK 改为 `num_nonnulls(...) = 1` 包含全部资源列（原地改 `CREATE TABLE grants`，不用块内 `ALTER`，与 P7 D6 按并集合并）；`deployments.subscription_account_id uuid NULL`；`model_groups.public boolean NOT NULL DEFAULT false`；**保留期输入列**（P0 控制方裁定，Task 4 `RetentionSource` 真实实现的数据源）：`organizations.request_log_retention_days integer NULL CHECK (request_log_retention_days >= 0)`、`teams.body_retention_days integer NULL CHECK (body_retention_days >= 0)`（NULL 取平台默认，0 为不保留；设计 §8.26.4 只命名了 `body_retention_days`，组织级列名 `request_log_retention_days` 是本计划定名，Step 1 先核对设计 §8.26.2 与 `schema.sql` 确认缺失才加，P10 的 `RetentionPolicy` 消费这两列而不重复定义）；`grants` 的 `UNIQUE NULLS NOT DISTINCT` 同步扩展为包含全部资源列（`model_group_id`、`mcp_server_id` 等 P7 列加本任务的四列）与 `(org_id, team_id, project_id)`，否则同一资源可被重复授权。
 - [ ] **Step 1: 修改 `scripts/schema.sql`**（原处修改，不用块内 `ALTER`，只加表、加列、加约束，不改写行），`xtask db-reset dev`，`xtask sqlx-prepare`。
@@ -332,6 +332,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**（真实 PG）：`app::prompts::put_appends_and_patch_edits_in_place_with_before_after_hash_in_audit`、`seed_managed_prompt_modification_is_409`、`org_private_prompt_is_invisible_to_other_orgs`（跨租户）、`global_prompt_visible_only_with_grant`、`member_reads_content_viewer_reads_metadata_only`、`allowed_prompts_filters_list_and_hides_unauthorized_reference_as_404`、`write_requires_platform_admin_for_global_and_org_admin_for_private`、`invalid_template_is_rejected_at_write`、`delete_is_soft_and_hides_every_version`、`test_endpoint_bills_the_caller_and_forces_stream`、`stale_if_match_is_rejected`、`prompt_content_is_not_written_to_logs_or_audit_details`（审计只含 hash）。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::prompts:: infra_postgres::prompts:: api_http::prompts::`，含 `sqlx-prepare --check`。
 - [ ] **Step 5: 提交** `feat(prompts): prompt registry, versions and admin api`。
+- **实现回写（E-P9T7）**：`prompts/test` 渲染并返回流式 chat 请求，不执行上游调用（`SubCallRunner::chat` 拒绝流式，管理 actor 无数据面主体），执行与计费登记为 Task 54、55 债务；授权矩阵不改，Member 与 Viewer 的读待用户裁定；`allowed_prompts` 以 `AllowedPrompts` 值传入，key、team 列接入与 `Gate::check_write(ScopedPrompts)` 随 Task 8 的接入；API 只写 inline 与 dotprompt 两类。详见设计 §8.23.1 实现回写。
 
 ### Task 8: 请求路径展开：`PromptExpander` 在 `freeze` 中先于模型解析（§8.23.1 请求路径，§4.2 第 2 步，D4、E-8、OD-12）
 
@@ -384,6 +385,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`app::policy::org_private_attachment_never_matches_another_org`（跨租户）、`global_attachment_with_scope_orgs_applies_only_to_listed_orgs`、`request_uuid_policy_requires_policy_test_permission`（普通 key 带 `policy_<uuid>` 被拒，防止绕过 production 策略）、`deleted_guardrail_in_snapshot_fails_closed_503_with_alert`（改坏版本：静默跳过必须失败）、`org_policy_cannot_reference_another_orgs_guardrail`、`production_resolution_adds_no_pg_round_trip`、`draft_lru_miss_does_one_pg_read_then_hits`、`direct_attachment_unlicensed_is_403_license_required`、`applied_policy_headers_match_resolver_output`、`preview_equals_actual_for_equal_inputs`、`policy_snapshot_updates_on_config_revision_notify`、`key_policy_list_cannot_name_another_orgs_policy`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::policy:: infra_postgres::policies::`，P8 `guardrails::resolver::` 回归。
 - [ ] **Step 5: 提交** `feat(policy): policy repository, snapshot shard and real policy source`。
+- **实现回写（E-P9T11）**：`PolicySource::attachments` 改返回 `Result<_, PolicyFailure>`，`ResolveCtx` 增 `PolicyFacts`，`PolicyAttachment` 增 `via`，`PolicyResolver::collect` 取快照与 `ResolveCtx`，`Principal` 增 `policies` 与 `key_alias`，key 创建增 `policies` 与 `scoped_policies` 门控，team、project、user 的直接挂载写入与门控归 Task 13，CEL 运行器生产实现与 `route` 变量归 Task 54。详见设计 §8.23.2 实现回写。
 
 ### Task 12: `PipelineExecutor`：把 pipeline 步骤接到 guardrail 管道（§8.23.2 pipeline 执行器，§8.6，§8.20.2）
 
@@ -397,6 +399,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**（P8 的 `FakeGuardrailVendor` 只作驱动对端）：`step_error_follows_on_error_which_defaults_to_on_fail`、`fail_open_step_error_is_counted_and_never_silent`、`pipeline_managed_guardrail_is_not_also_run_standalone`（改坏版本：重复执行必须失败）、`pass_data_forwards_masked_text_to_the_next_step`、`skip_result_follows_next`、`block_without_original_error_is_400_guardrail_pipeline_error_with_step_results`、`post_call_pipeline_on_a_stream_waits_for_the_full_response_by_default`、`modify_response_after_first_content_event_ends_with_a_protocol_error_event`（不是干净关闭）、`secret_split_across_chunks_is_blocked_in_buffered_mode`、`tool_arguments_and_nested_content_reach_pipeline_steps`、`pipeline_inspects_the_same_positions_as_a_standalone_guardrail`（防绕过：同一输入两条路径得到相同判决）、`pipeline_step_timeout_is_a_step_error_not_a_hang`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::policy::pipeline::` 与 P8 `guardrails::` 回归。
 - [ ] **Step 5: 提交** `feat(policy): pipeline executor over guardrail steps with streaming rules`。
+- **实现回写（E-P9T12）**：执行器与 `PipelinePlugin` 在 `app::policy::pipeline`，`PipelineBlocked` 下沉 domain，`RejectDetail` 增 `PipelineBlocked`，modify_response 经 P8 的 ContentFilter 呈现表达，计价 guardrail 不能做步骤（登记债务），两个需要缓冲流式装配的用例（`secret_split_across_chunks_is_blocked_in_buffered_mode`、`modify_response_after_first_content_event_ends_with_a_protocol_error_event`）随 P8 Task 70 的流式装配交付。详见设计 §8.23.2 实现回写。
 
 ### Task 13: 策略管理 API：策略、版本、附件、resolve、estimate-impact、test-pipeline（§8.23.2 写入校验与失败处理，§8.23.26 policies 行）
 
@@ -410,6 +413,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`policy_inheritance_cycle_is_422`、`add_unknown_guardrail_is_422_remove_unknown_is_warning`、`production_promotion_demotes_the_previous_production_in_one_transaction`（并发两次提升只有一个成功）、`draft_to_production_is_rejected`、`seed_policy_modification_is_409`、`org_admin_cannot_write_global_policy_or_global_attachment`、`estimate_impact_never_counts_other_orgs_requests`（跨租户）、`attachment_with_foreign_org_scope_is_422`、`unlicensed_direct_attachment_write_follows_the_gate_matrix`（扩大与新增 403，收窄与删除成功，P6 门控矩阵）、`test_pipeline_runs_without_billing_a_real_call`、`stale_if_match_is_rejected`、`policy_changes_bump_the_org_config_revision_in_the_same_transaction`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::policy::admin:: api_http::policies::`，`sqlx-prepare --check`。
 - [ ] **Step 5: 提交** `feat(policy): policy and attachment admin api with write-time validation`。
+- **实现回写（E-P9T13）**：并发提升被串行化而非"只有一个成功"；五条路由、seed 409（`policies.managed_by`）、附件的 production 前置检查与路由级测试已补完，`PipelineDryRun` 生产实现随 Task 54，详见设计 §8.23.2 实现回写。
 
 ### Task 13b: `policy-templates`：内置模板、enrich、suggest 与 test（§8.23.2 模板与辅助接口，E-7）
 
@@ -423,6 +427,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`domain::policy_templates::builtin_set_has_18_templates_and_ids_are_unique`、`list_and_lookup_use_the_same_data`（旧系统不一致的缺陷，改坏版本：列表走远程必须失败）、`prompt_texts_equal_the_design_verbatim`（对设计原文做字节比较）、`app::policy::templates::llm_output_is_treated_as_data_capped_at_100_names_and_deduplicated_case_insensitively`、`suggest_drops_template_ids_the_model_invented`、`suggest_without_tools_capability_is_400`、`enrich_failure_returns_empty_with_warnings`、`enrich_budget_denial_surfaces_in_warnings_and_is_billed_to_nothing_extra`、`enrich_and_suggest_bill_the_callers_team_with_policy_template_assist_origin`、`remote_refresh_failure_falls_back_to_builtin_and_offline_never_fetches`、`remote_refresh_to_private_range_is_refused`、`test_endpoint_priority_blocked_over_masked_over_error_over_unsupported_over_passed`、`brand_name_cannot_break_out_of_the_discovery_prompt_into_other_instructions`（注入边界：品牌名只作为数据代入）。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [ ] **Step 5: 提交** `feat(policy): builtin policy templates with enrich, suggest and test`。
+- **实现回写（E-P9T13b）**：`AssistModel` 与 `DefinitionTester` 生产实现、SSE 形态、远程刷新未交付，详见设计 §8.23.2 实现回写。
 
 ### Task 14: `domain::decisions`：IR、SystemOne 与 Decisions 双向桥接与 golden（§7.5.4、§8.23.3，P4 OD-3，D6）
 
@@ -436,6 +441,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**（golden 夹具逐分支取自参考源映射函数，夹具首行写参考源文件与行号，两个方向各一组）：`decisions::systemone_to_ir_golden_per_question_kind`、`decisions::ir_to_openai_golden_per_question_kind`、`openai_to_ir_to_systemone_roundtrip_preserves_caller_keys_and_order`、`question_count_bounds_1_to_128`、`extraction_accepts_only_data_url_images_and_at_most_4`、`extraction_unknown_top_level_key_is_error_unless_drop_params`、`refusal_maps_in_both_directions`、`box_question_geometry_is_preserved`、`bridge_never_invents_answers_for_unanswered_questions`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现，纯函数。** [ ] **Step 4: 过滤测试** `domain::decisions::`。
 - [ ] **Step 5: 提交** `feat(domain): decisions ir with systemone and openai bridges`。
+- **实现回写（E-P9T14）**：IR 只保留 `Predicate`（`Noul` 与 `Predicate` 同一题型），`IrRefusal` 为 `IrAnswer::Refusal`；`bridge` 内联在 `mod.rs`；SystemOne 形态问题顺序按名字排序（`Value` 的对象键序）；`call.py` 的运行时裁剪随 Task 15，详见设计 §8.23.3 实现回写。
 
 ### Task 15: Decisions 与 extraction 端点、provider 端口与透传路由（§8.23.3 新设计，A.2 Decisions 三条）
 
@@ -449,6 +455,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**（`StubDecisions` 类型化桩，E-LIVE-1 窄例外，用例给定 usage 只验证结算与控制流）：`app::platform::decisions::extraction_is_open_to_any_key_with_a_valid_key`、`stream_true_is_400_streaming_not_supported`、`systemone_request_is_bridged_when_the_target_speaks_decisions`、`answers_keep_caller_key_names_and_order_through_the_pipeline`、`remote_image_fetch_goes_through_url_policy_and_size_limit`（私网与重定向被拒，无网关内回环读取）、`billing_counts_llm_tokens_and_images`、`hard_budget_denies_before_any_upstream_call`、`model_listing_exposes_mode_decisions_and_alias_evaluation_with_supported_endpoints`、`three_systemone_passthrough_routes_are_registered_and_use_the_passthrough_header_policy`、`decision_body_content_is_not_logged_when_content_policy_is_none`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::platform::decisions:: api_http::decisions::`。
 - [ ] **Step 5: 提交** `feat(inference): decisions, systemone and extraction endpoints`。
+- **实现回写（E-P9T15）**：`Protocol` 为 `Decisions` 与 `Extraction` 两个变体（OpenAI 与 SystemOne 形态共用一个 provider 能力）；远程图片由边缘在认证之后经 `DocumentFetcher` 取回内联，客户端地址不发往上游；三条 systemone 透传路由顺延到 15c；详见设计 §8.23.3 实现回写。
 
 ### Task 15b: decisions provider 适配器 A（openai、azure、azure_ai、openrouter、fireworks_ai、perplexity、databricks、hosted_vllm、lm_studio、ollama，§8.23.3 provider 表）
 
@@ -462,6 +469,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：每个 provider 一组 `providers::decisions_a::<provider>::{request_is_built_in_the_declared_wire_form, usage_is_taken_from_upstream_report_or_flagged_estimated, auth_header_comes_from_the_declared_credential_only}`，由 `FakeDecisionsUpstream` 回放参考源示例形态的响应（只验证本仓请求构造与错误分类），另有 `decisions_a::unsupported_response_shape_is_a_typed_error_not_a_panic`、`decisions_a::provider_error_status_is_classified_for_retry_and_fallback`。live：`live::decisions_a::<provider>`，缺凭证 skip 并登记。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `providers::decisions_a::`。
 - [ ] **Step 5: 提交** `feat(providers): decisions capability for openai-family providers`。
+- **实现回写（E-P9T15b）**：本批交付共享线形、OpenAI、Azure、fireworks_ai（compat spec 引擎新增 decisions 服务）与 ollama（native）适配器；azure_ai、openrouter、perplexity、databricks、hosted_vllm、lm_studio 为 deferred（依赖 P5 对应批次提供适配器面，落地后只补各自路径、认证与 `caps`，不在 15b 内另建 HTTP 管线），详见设计 §8.23.3 实现回写。
 
 ### Task 15c: decisions provider 适配器 B 与 extraction（typesafe、nace、strands_decider、laya、bespoke、eu_jev、cloudflare 的 decisions 与 extraction，§8.23.3）
 
@@ -471,9 +479,10 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 **Interfaces:**
 - Consumes: Task 15、15b 的测试支架；cloudflare 是唯一 extraction provider（设计 §8.23.3）。
 - Produces: 六个 decisions provider 与 cloudflare 的 `dec` 加 `extr` 能力；其余同 Task 15b。
-- [ ] **Step 1: 写失败测试**：同 Task 15b 三条逐 provider 用例，另加 `decisions_b::cloudflare_extraction_builds_the_declared_request_and_maps_fields_by_kind`、`decisions_b::non_cloudflare_provider_rejects_extraction_with_a_typed_capability_error`、`decisions_b::laya_bespoke_eu_jev_passthrough_and_adapter_share_one_credential_source`。
+- [ ] **Step 1: 写失败测试**：同 Task 15b 三条逐 provider 用例，另加 `decisions_b::cloudflare_extraction_builds_the_declared_request_and_maps_fields_by_kind`、`decisions_b::non_cloudflare_provider_rejects_extraction_with_a_typed_capability_error`、`decisions_b::laya_bespoke_eu_jev_passthrough_and_adapter_share_one_credential_source`、`decisions_b::three_systemone_passthrough_routes_are_registered_and_use_the_passthrough_header_policy`（自 Task 15 顺延，E-P9T15）。
 - [ ] **Step 2 至 Step 4**：同 Task 15b。
 - [ ] **Step 5: 提交** `feat(providers): decisions and extraction for native providers`。
+- **实现回写（E-P9T15c 第一批）**：交付 eu_jev、nace、laya、bespoke、cloudflare 的 compat spec（decisions，cloudflare 另含 extraction），spec 引擎新增 extraction 服务、`models` 清单、`[services.decisions.images]` 与 native 钩子 `model_segments`、`request_model`，三条 systemone 透传路由（`Handler::{Bespoke, EuJev, Laya}`，只开 `POST /{p}/v1/systemone`），用例 `three_systemone_passthrough_routes_are_registered_and_use_the_passthrough_header_policy`、`laya_bespoke_eu_jev_passthrough_and_adapter_share_one_credential_source`、cloudflare extraction 与非 cloudflare 能力错误用例都在 `infra_providers::decisions_b`（透传路由用例在 `domain::passthrough::provider`）。typesafe 在第二批交付（部署参数 opt-in 与 image->asset 重写），strands_decider 记为 deferred（ARN 装不进 `Endpoint::Url`，依赖 P5 aws 批次的裁定），详见设计 §8.23.3 实现回写。
 
 ---
 
@@ -517,6 +526,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`same_key_in_two_orgs_neither_conflicts_nor_leaks_existence_via_409`、`value_is_ciphertext_at_rest`（直接读行，字节中不含明文）、`user_row_decrypts_with_the_recorded_dek_team_even_after_the_keys_team_changed`、`member_reads_own_rows_and_own_team_rows_only`、`team_admin_reads_team_and_org_admin_reads_org`、`cannot_create_a_row_for_another_user_or_a_foreign_team_403`、`key_prefix_with_like_metacharacters_is_matched_literally`、`search_matches_key_and_id_never_the_value`、`page_size_above_500_is_rejected_or_clamped_per_the_admin_convention`、`put_is_upsert_and_bumps_version`、`delete_of_a_foreign_row_is_404`、`memory_values_never_reach_logs_or_audit_details`、`memory_endpoints_add_no_hook_to_the_inference_pipeline`（源码扫描：`app::inference` 不引用 memory）。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [ ] **Step 5: 提交** `feat(memory): tenant scoped encrypted key value memory`。
+- **实现回写（Task 18）**：设计 §8.23.5 末尾已写入与代码一致的实现回写。实际落点：`crates/api-http/src/memory.rs`（路由放在 crate 根，不在 `inference/` 下）、`crates/app/src/platform/memory/{mod.rs, service.rs}`、`crates/infra-postgres/src/memories.rs`、`crates/ports/src/platform.rs`（`MemoryRepo`）；`principal_id` 与 `holds_role` 上移到 `app::platform`，skills 与 memory 共用。测试在 `suite/app/platform/memory.rs` 与 `suite/api_http/memory_routes.rs`，仓储行为（LIKE 转义、唯一约束、排序、分页）都经服务测试覆盖，没有单独的 `suite/infra_postgres/memories.rs`。偏差：响应无 `updated_by`，value 与 metadata 与 key 有上限，`page_size` 越界返回 400。
 
 ### Task 19: Workflows（§8.23.14 新设计）
 
@@ -530,6 +540,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`concurrent_event_inserts_get_dense_monotonic_sequences_without_409`（64 并发）、`event_kinds_drive_status_as_mapped_and_completed_is_patch_only`、`event_insert_and_status_update_are_one_transaction`（故障注入在状态更新前，事件也不留）、`write_without_workflows_write_scope_is_403`、`reads_are_scoped_to_principal_then_team_admin_then_platform_viewer`、`foreign_run_is_404`、`key_rotation_keeps_run_access`、`limit_defaults_and_caps_are_enforced`、`oversized_event_body_is_rejected_by_the_inbound_limit`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [ ] **Step 5: 提交** `feat(workflows): run state store with dense event sequences`。
+- 实现期裁定（回写设计 §8.23.14）：序号从 1 起，事件序号取 `next_seq`，消息序号同锁下 `MAX+1`；写 = `workflows:write` scope 且主体为 platform_admin、org_admin 或 ServiceAccount；读限调用者组织内（所有者、TeamAdmin 的 team、org_admin、platform_viewer）；字段上限 256 字符、1 MiB，请求体上限 2 MiB；只审计 run 的创建与修改；新增 `domain::platform::workflow`（`RunStatus`、`event_status`）承载纯规则，路由文件为 `crates/api-http/src/workflows.rs`。
 
 ---
 
@@ -547,6 +558,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`domain::sandbox_profile::derive_can_only_tighten_every_resource_and_the_egress_set`（逐项改坏版本：放宽一项必须失败）、`derive_cannot_change_image_or_lower_price`、`image_without_digest_is_rejected`、`egress_allowlist_with_metadata_or_cluster_range_is_rejected_even_for_platform_admin`、`harness_precheck_matrix_matches_the_reference_runtime`（tool_loop resume 被拒）、`session_state_has_no_resurrection_from_terminated_or_lost`；`app::sandbox::profiles::org_admin_cannot_register_an_image`、`global_profile_is_usable_by_an_org_only_with_a_grant`、`price_change_publishes_a_new_override_revision_in_the_same_transaction`、`admitted_session_keeps_the_price_it_was_admitted_with`（准入后改价不影响已准入会话）、`unpriced_profile_prices_to_zero_and_is_metered`、`sandbox_tool_backend_credentials_are_never_returned_by_the_api`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `domain::sandbox_profile:: app::sandbox::profiles::`。
 - [ ] **Step 5: 提交** `feat(sandbox): profiles with tighten-only derivation, harness matrix and override prices`。
+- 实现回写（E-P9T20，已完成）：设计 §8.23.6 末尾"实现回写（E-P9T20）"为准。偏离与裁定：`grants` 新增 `sandbox_profile_id`，`harness_sessions.status` 改为 `creating/ready/running/idle/terminated/lost/expired`；`EgressTarget` 与内网判定取自 `domain::mcp::stdio` 与 `domain::net`（P7 Task 5 没有 `domain::sandbox::EgressTarget`）；CIDR 只收 IPv4 且前缀不小于 8；价格以覆盖价条目 `sandbox_profile/<id>` 发布，未配置按 0；镜像与 backend 的变更只能由 platform_admin 做；tool 的 `config` 为允许清单；路由在 `api-http::admin::sandbox`，服务端装配属于 Task 54。
 
 ### Task 21: 网关侧 harness 会话服务：会话 key、状态与回收（§8.23.6 服务身份与回调凭证、会话状态与 resume、失败处理，D13）
 
@@ -651,7 +663,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 
 **Interfaces:**
 - Consumes: Task 2、27；Task 5 的 `SubCallRunner`；`infra_http::UrlPolicy`；`credentials`（`databricks_oauth` 种类已在 DDL）。
-- Produces（新增）：`/admin/v1/agents`（CRUD、`identity`、`kill-switch`、`make-public`、`discover`）、`/admin/v1/verified-subjects`、数据面 `GET /v1/agents`（`health_check` 与 `?query=` 语义搜索）；`kill_switch` 的 secret 引用 credential 而不内联；动作：只调用 webhook，返回 200（2xx）、502（其他状态）、400（未配置），出站经 `UrlPolicy`、10 s 超时、不跟随重定向、响应体截断 2000 字符、结果写审计，可选 `disable_on_fire`（默认 false，为真时同事务置 `enabled = false`）；`make-public` 只允许全局 agent 且需 `platform_admin`，只把 `visibility` 置为 `public`；`discover` 需 `platform_admin` 或 `org_admin`（组织私有），出站经 `UrlPolicy`，`backend_url` 指向内网须 platform_admin 显式放行（与 UI 插件同一规则，D15）；语义搜索与 skills 同法（实例内 `similarity::top_k`，写入 embedding 归 `SubCallParent::system`，查询 embedding 计入调用者）；API 读取时 `static_headers` 的值与 credential 引用一律遮蔽。
+- Produces（新增）：`/admin/v1/agents`（CRUD、`identity`、`kill-switch`、`make-public`、`discover`）、`/admin/v1/verified-subjects`、数据面 `GET /v1/agents`（`health_check` 与 `?query=` 语义搜索）；`kill_switch` 的 secret 引用 credential 而不内联；动作：只调用 webhook，返回 200（2xx）、502（其他状态）、400（未配置），出站经 `UrlPolicy`、10 s 超时、不跟随重定向、响应体截断 2000 字符、结果写审计，可选 `disable_on_fire`（默认 false，为真时同事务置 `enabled = false`）；`make-public` 只允许全局 agent 且需 `platform_admin`，只把 `visibility` 置为 `public`；`discover` 需 `platform_admin` 或 `org_admin`（组织私有），出站经 `UrlPolicy`，`backend_url` 指向内网须 platform_admin 显式放行（与 UI 插件同一规则，D15）；语义搜索与 skills 同法（实例内 `similarity::top_k`，agent 文本的 embedding 归所有者的 system team、查询 embedding 计入调用者；agent 向量只在实例内按 agent id、版本与模型缓存，不持久化，搜索时补嵌入，用户裁定）；`static_headers` 与 kill switch 一起用所有者 system team 的数据密钥封存在 `agents.secrets`（`secrets_team` 记团队），`POST /admin/v1/agents` 支持 `Idempotency-Key`；API 读取时 `static_headers` 的值与 credential 引用一律遮蔽。
 - [ ] **Step 1: 写失败测试**：`kill_switch_to_a_private_range_or_metadata_address_is_refused`、`kill_switch_does_not_follow_redirects`、`kill_switch_response_is_truncated_to_2000_chars_and_audited`、`kill_switch_default_leaves_the_agent_enabled`、`disable_on_fire_disables_in_the_same_transaction`、`make_public_requires_platform_admin_and_a_global_agent`、`org_private_agent_never_appears_in_public_listings`、`discover_by_org_admin_is_limited_to_org_private_and_url_policy`、`static_header_values_and_credential_refs_are_masked_on_read`、`foreign_org_agent_is_404`、`agent_search_ranks_by_cosine_over_visible_agents_only`、`agent_name_is_unique_per_owner_org`、`agent_grants_and_access_group_membership_roundtrip`、`agent_secrets_never_reach_logs_or_audit_details`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [ ] **Step 5: 提交** `feat(agents): agent registry with kill switch, discovery and semantic search`。
@@ -682,6 +694,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**（`FakeA2aAgent` 按 A2A JSON-RPC 与 SSE 线协议实现 `message/send`、`message/stream`、`tasks/*`，只验证本仓请求构造与错误分类）：`card_url_to_a_metadata_address_or_private_range_is_refused`、`redirect_to_an_internal_host_is_not_followed`、`dns_rebinding_between_card_fetch_and_call_is_refused`、`localhost_card_retry_goes_through_the_url_policy`、`oversized_card_response_or_sse_event_is_refused`、`sse_event_over_the_cap_ends_the_stream_with_an_error_event`、`foundry_card_path_is_tried_after_the_standard_paths`、`default_timeout_is_6000s_and_per_agent_override_applies`、`databricks_token_is_cached_until_60s_before_expiry`、`concurrent_token_fetches_for_one_key_collapse_to_one_request`、`outbound_requests_never_carry_the_callers_authorization_or_cookies`、`token_and_static_header_secrets_never_appear_in_logs_or_debug`。live：`live::a2a::{langgraph, bedrock_agentcore, databricks}`，缺凭证 skip 并登记。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `infra_a2a::client::`。
 - [ ] **Step 5: 提交** `feat(a2a): a2a client with ssrf safe card fetch and databricks oauth`。
+- 实现回写（E-P9T29）：不新建 `databricks_oauth.rs`（用已有 `infra_cloud_auth::DatabricksM2mAuth`），不新建 `fake_a2a_agent.rs`（复用 `RecordingServer`），新增 `ports::a2a` 与 `domain::platform::agent::card::rpc_endpoint`，详见设计 8.23.7。
 
 ### Task 30: A2A 服务端：路由、JSON-RPC、`model=a2a/<agent>` 入口、准入与计费（§8.23.7 服务端与计费）
 
@@ -695,6 +708,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`well_known_card_url_points_at_the_gateway_for_both_card_versions`、`message_send_is_denied_for_an_agent_outside_the_key_and_team_intersection`、`agent_authorization_failure_to_load_the_snapshot_is_503_never_allow`、`admission_reserves_cost_per_query_and_hard_budget_denies_before_dispatch`、`estimated_usage_is_flagged_contract_estimated`、`settlement_total_equals_the_sum_of_events_for_a_bridged_agent`、`message_stream_follows_the_commit_point_rules_and_ends_with_an_error_event_after_commit`、`client_disconnect_cancels_the_upstream_stream_and_settles_partial_evidence`、`push_notification_url_must_be_https_and_is_checked_per_connection`、`tasks_forwarding_has_a_60s_timeout`、`model_a2a_route_enters_the_same_agent_path`、`agent_guardrails_apply_to_agent_requests`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::agents::call:: api_http::a2a::`。
 - [ ] **Step 5: 提交** `feat(a2a): a2a server routes, json-rpc and agent routing`。
+- 实现回写（E-P9T30）：见设计 8.23.7。顺延：`custom_llm_provider` 桥接与 `model=a2a/<agent>`（依赖 P5 Task 40，当前 501）、agent 级 guardrails（当前 503）、Databricks OAuth 后端认证、key 与 team 的 `agent_access` 交集（待授权列）。测试按行为命名，`model_a2a_route_enters_the_same_agent_path`、`agent_guardrails_apply_to_agent_requests`、`settlement_total_equals_the_sum_of_events_for_a_bridged_agent` 随顺延项。
 
 ### Task 30b: agent session 限额与 agent 归因列（A.3.3.1 D-S1 与 max_iterations_limiter，路线图 P2 转来项，§8.23.7 计费归因，D10）
 
@@ -708,6 +722,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`session_budget_denial_is_402_session_budget_exceeded`（D-S1，改坏版本：沿用 `budget_exceeded` 必须失败）、`session_iterations_over_max_are_429_and_failed_requests_also_count`、`iteration_counters_are_isolated_per_org_for_the_same_session_id`（D-I1 跨租户）、`session_budget_account_closes_after_the_idle_ttl`、`usage_event_carries_actor_target_and_billing_agent_ids`、`non_agent_requests_without_session_add_no_session_scope`、`attribution_columns_are_null_for_non_agent_events`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::agents::session::`，P2 `app::admission::` 与 P3 `api_http::admission_http::` 回归集。
 - [ ] **Step 5: 提交** `feat(a2a): agent session budget and iteration limits with attribution columns`。
+- 实现回写（E-P9T30b）：见设计 8.23.7。顺延：会话预算账户的空闲 `session_ttl` 关闭、actor 归因（待 `Principal` 带 agent key，P9 Task 31）；`iteration_counters_are_isolated_per_org_for_the_same_session_id` 由 `infra_redis::limiter_diff::d_i1` 覆盖。
 
 
 ### Task 31: 托管 agent 身份（Entra）、`verified_subjects` 与 agent key（§8.23.7 托管身份），依赖 P6 Task 20、23 落地
@@ -735,10 +750,11 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 
 **Interfaces:**
 - Consumes: P5 Task 17 `ports::search::SearchProvider`、`protocol::search`（Perplexity 形态）与 P5 Task 4 的免费额度（依赖 P5 Task 4、17 落地，未落地则以类型化桩验证并在提交正文记顺延）；Task 1 的 `search_tools` 与 `grants.search_tool_id`；P3 `Router` 的 `weighted_random` 与重试、fallback；`CallEndpoint`（新增 `SearchEndpoint`）。
-- Produces（新增）：`POST /v1/search`、`/search`、`/v1/search/{name}`、`/search/{name}`、`GET /v1/search/tools`（只列调用者已被授权的工具）；`SearchService`：同名多个工具按 `weighted_random` 选择并复用 router 的重试与 fallback，`search_provider`、`api_key`、`api_base` 不允许调用方覆盖（出现即 400）；授权对等旧规则：key、team、user 三层的 `allowed_search_tools`，组织级开关 `search_tool_deny_by_default` 开启时每层都必须显式列出；`search` 计费单元按 provider 价格（价格目录，§8.8），`free_units` 与免费额度只用于 grounding 类 web search 计量（P5 Task 4），`/v1/search` 路由对等旧系统不套用免费额度（OD-14）；管理：`/admin/v1/search-tools`（CRUD、`test-connection`、`providers`），`params` 只放非敏感部分，凭证经 `credential_id` 引用；`test-connection` 经 provider 端口与 `UrlPolicy`，限流并有超时；写入遵循 §8.11 约定。
-- [ ] **Step 1: 写失败测试**：`caller_cannot_override_provider_api_key_or_api_base`、`deny_by_default_needs_an_explicit_grant_at_every_layer`、`grant_layers_intersect_for_key_team_and_user`、`same_name_tools_are_chosen_weighted_random_with_retry_and_fallback`、`search_tool_of_another_org_is_404`（跨租户）、`list_tools_returns_only_granted_tools`、`search_usage_counts_queries_and_bills_per_catalog_price`、`search_route_does_not_apply_the_free_quota`（改坏版本：套用必须失败，OD-14）、`hard_budget_denial_is_402_before_any_provider_call`、`provider_error_is_classified_for_retry_and_fallback`、`api_never_returns_credentials_and_params_hold_no_secret_keys`、`test_connection_is_rate_limited_and_goes_through_url_policy`、`search_query_text_is_not_logged_when_content_policy_is_none`、`search_tool_config_change_propagates_via_config_revision_without_a_reload_job`。live：`live::search::<provider>`，缺凭证 skip 并登记。
+- Produces（新增）：`POST /v1/search`、`/search`、`/v1/search/{name}`、`/search/{name}`、`GET /v1/search/tools`（只列调用者已被授权的工具）；`SearchService`：工具名在 `(owner_org, name)` 内唯一（用户裁定 E-P9T1-1，Task 1 的部分唯一索引，旧系统同名多工具的 random.choice 不再存在），`/v1/search/{name}` 按调用者的解析规则取名称：本组织私有工具先于同名且已授权的全局工具，没有同名多工具的选择步骤；重试与 fallback 沿用 router 机制，`search_provider`、`api_key`、`api_base` 不允许调用方覆盖（出现即 400）；授权对等旧规则：key、team、user 三层的 `allowed_search_tools`，组织级开关 `search_tool_deny_by_default` 开启时每层都必须显式列出；`search` 计费单元按 provider 价格（价格目录，§8.8），`free_units` 与免费额度只用于 grounding 类 web search 计量（P5 Task 4），`/v1/search` 路由对等旧系统不套用免费额度（OD-14）；管理：`/admin/v1/search-tools`（CRUD、`test-connection`、`providers`），`params` 只放非敏感部分，凭证经 `credential_id` 引用；`test-connection` 经 provider 端口与 `UrlPolicy`，限流并有超时；写入遵循 §8.11 约定。
+- [ ] **Step 1: 写失败测试**：`caller_cannot_override_provider_api_key_or_api_base`、`deny_by_default_needs_an_explicit_grant_at_every_layer`、`grant_layers_intersect_for_key_team_and_user`、`org_private_search_tool_shadows_a_granted_global_tool_of_the_same_name`、`search_tool_of_another_org_is_404`（跨租户）、`list_tools_returns_only_granted_tools`、`search_usage_counts_queries_and_bills_per_catalog_price`、`search_route_does_not_apply_the_free_quota`（改坏版本：套用必须失败，OD-14）、`hard_budget_denial_is_402_before_any_provider_call`、`provider_error_is_classified_for_retry_and_fallback`、`api_never_returns_credentials_and_params_hold_no_secret_keys`、`test_connection_is_rate_limited_and_goes_through_url_policy`、`search_query_text_is_not_logged_when_content_policy_is_none`、`search_tool_config_change_propagates_via_config_revision_without_a_reload_job`。live：`live::search::<provider>`，缺凭证 skip 并登记。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [ ] **Step 5: 提交** `feat(search): search tool routes, resources and layered grants`。
+- 实现回写（E-P9T32，第 1 部分）：见设计 8.23.9。已落地：`organizations.search_tool_deny_by_default`、`domain::platform::search`（名称、params 校验、`SearchToolAllowance`）、`ports::platform::SearchToolRepo` 与 `infra-postgres::search_tools`、`app::inference::search`（`SearchToolService` 含名称遮蔽解析）、`api_http::admin::search_tools`、`Principal.search_tools`（key、project、team、user 四层，来自 `allowed_search_tools`）、组织删除时软删除其私有 search tool。顺延（命名 D-P9T32-A）：`Protocol::Search` 管道、`POST /v1/search` 系列数据面路由与 `GET /v1/search/tools`、`SearchEndpoint`、`search` 计费单元与价格目录路径（未定价的计量单元在准入拒绝）、`test-connection`、key、team、user 的 `allowed_search_tools` 写入口与组织开关的写入口；数据面在其落地前没有路由。
 
 ### Task 33: RAG ingest：上传校验、文本提取、切块与托管 vector store 写入（§8.23.8 ingest，OD-18）
 
@@ -862,7 +878,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 
 **Interfaces:**
 - Consumes: Task 40；Task 5 的 `attached`；`domain::router::health::HealthState`（`Healthy`、`CoolingDown`、`Probing`）与 `domain::router::cooldown` 的转移函数（§8.3 FSM，Step 1 核对函数名，不另写第二套熔断）；`ports::decisions::DecisionsProvider`（Task 15，oss_classifier 的结构化 decision 调用，provider 取 jev(typesafe)、laya、bespoke、databricks，默认模型 `jev-latest`）。
-- Produces（新增）：`Classifier::classify(&self, cx: &ClassifyCtx) -> BoxFuture<ClassifyResult { tier, cause, classifier_model, classifier_cost, failure: Option<Failure> }>`；`classifier_type` 九种（heuristic、heuristic_v2、llm、capability、llm_v2、custom、heuristic_first、hybrid、oss_classifier（别名 jev））：`heuristic_first` 在本地 tier ≤ `heuristic_first_max_tier` 且至少一个信号命中时直接返回否则调 LLM，`hybrid` 在分数落在边界 `hybrid_boundary_margin` 内或无信号命中时才调 LLM；`llm`：`timeout_ms` 3000、熔断冷却 30 s、半开只放一个探测、`classifier_fallback` 取 heuristic 或 default_model、rubric 预设 legacy、agentic、chat、business、上下文取最近 3 轮与 8000 字符预算；`capability`：所需概率 `base_threshold + threshold_step × {supported 0, uncertain/unmatched 1, unsupported 2}`，可选校准，失败 fail-closed 到 `capable_tier`；`llm_v2`（Fuse）：联合预测，失败 fail-closed 到强 solver；`oss_classifier`：超时 3000 ms、熔断 30 s；子调用固定 `num_retries = 0`、不启用 fallback、`timeout = timeout_ms`、非流式、不记录消息内容，经 `attached`（`RouterClassifier`），cost 记入 `routing_decision.classifier_cost`；熔断器按 `(profile, classifier_group)` 一个，状态存 Redis（键含 org，D9），半开单探测；**分类器子调用在硬预算准入被拒绝时视为分类器失败，走同一套回退规则，不让父请求失败**（设计 §8.24.3 决定）。
+- Produces（新增）：`Classifier::classify(&self, cx: &ClassifyCtx) -> BoxFuture<ClassifyResult { tier, cause, classifier_model, classifier_cost, failure: Option<Failure> }>`；`classifier_type` 八种（heuristic、heuristic_v2、llm、capability、llm_v2、heuristic_first、hybrid、oss_classifier（别名 jev）），旧系统的 `custom`（Python 动态加载的 classifier plugin）没有对应实现，Task 38 的写入校验以 `unsupported` 拒绝，本任务不实现：`heuristic_first` 在本地 tier ≤ `heuristic_first_max_tier` 且至少一个信号命中时直接返回否则调 LLM，`hybrid` 在分数落在边界 `hybrid_boundary_margin` 内或无信号命中时才调 LLM；`llm`：`timeout_ms` 3000、熔断冷却 30 s、半开只放一个探测、`classifier_fallback` 取 heuristic 或 default_model、rubric 预设 legacy、agentic、chat、business、上下文取最近 3 轮与 8000 字符预算；`capability`：所需概率 `base_threshold + threshold_step × {supported 0, uncertain/unmatched 1, unsupported 2}`，可选校准，失败 fail-closed 到 `capable_tier`；`llm_v2`（Fuse）：联合预测，失败 fail-closed 到强 solver；`oss_classifier`：超时 3000 ms、熔断 30 s；子调用固定 `num_retries = 0`、不启用 fallback、`timeout = timeout_ms`、非流式、不记录消息内容，经 `attached`（`RouterClassifier`），cost 记入 `routing_decision.classifier_cost`；熔断器按 `(profile, classifier_group)` 一个，状态存 Redis（键含 org，D9），半开单探测；**分类器子调用在硬预算准入被拒绝时视为分类器失败，走同一套回退规则，不让父请求失败**（设计 §8.24.3 决定）。
 - [ ] **Step 1: 写失败测试**：`heuristic_first_returns_locally_only_below_the_max_tier_with_a_signal_hit`、`hybrid_calls_the_llm_only_inside_the_boundary_margin_or_without_signals`、`llm_failure_follows_classifier_fallback_heuristic_or_default_model`、`capability_failure_is_fail_closed_to_capable_tier`、`fuse_failure_is_fail_closed_to_the_strong_solver`、`breaker_opens_after_failures_cools_30s_and_half_open_lets_exactly_one_probe_through`（并发 32，改坏版本：半开放行全部必须失败）、`breaker_state_is_per_profile_and_classifier_group_and_isolated_per_org`、`classifier_subcall_never_retries_never_falls_back_and_respects_timeout_ms`、`classifier_cost_is_recorded_on_the_routing_decision`、`budget_denied_classifier_is_a_classifier_failure_and_the_parent_request_succeeds`、`classifier_prompt_never_includes_system_prompt_or_tool_results_beyond_the_context_budget`（上下文只取最近 3 轮 8000 字符，注入边界）、`classifier_output_must_parse_to_a_tier_or_it_is_a_failure_never_a_guess`、`unused_classifier_attached_slot_settles_not_invoked`、`parent_cancel_cancels_the_classifier_call`、`redis_breaker_state_failure_treats_the_breaker_as_closed_with_a_warning`（OD-15）。live：`live::smart_router::classifier_llm`，缺凭证 skip 并登记。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [ ] **Step 5: 提交** `feat(routing): complexity classifiers with attached subcalls and breakers`。
@@ -1140,6 +1156,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`unknown_p9_config_keys_exit_2_with_the_key_path_only`、`p9_jobs_register_only_on_admin_or_all_roles_and_run_on_the_leader`、`consumers_register_under_the_p8_mechanism_and_survive_leader_change`、`plugin_chain_order_is_fixed_as_specified`（改坏版本：交换 guardrail 与 compression 必须失败）、`data_plane_role_mounts_data_routes_and_not_admin_routes`、`readiness_does_not_depend_on_external_prompt_sources_runner_or_a2a_agents`、`runner_unavailable_returns_503_for_harness_and_code_exec_only`、`sigterm_interrupts_harness_turns_and_settles_partial_evidence_and_drains_a2a_streams`、`new_metrics_use_closed_label_sets_and_no_tenant_text`、`check_config_rejects_semantic_cache_without_threshold_milli`、`startup_order_is_unchanged_by_p9`（§8.12 顺序回归）。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: `cargo build --profile release-fast -p litellm-server` 一次，过滤测试** `server::p9_wiring::`。
 - [ ] **Step 5: 提交** `feat(server): wire platform features, jobs, consumers and plugin order`。
+- **装配须知（E-P9T15，取回范围）**：`DocumentFetcher` 的装配只做一件事，把平台放行名单交给 `HttpDocumentFetcher::new`；组织请求的取回由 `FetchScope::Org` 在取回端结构性地限定为 `UrlPolicy::public_only()`，装配无法放宽。OCR 路由、decisions 端点与以后所有取回调用方都必须传入 `FetchScope`（无默认值）。
 
 ### Task 55: 跨功能安全与成本口径回归（Review Focus 汇总，§8.23 通用约定、§8.24.8 子调用计费）
 
@@ -1208,7 +1225,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 | OD-15 **[待设计方决定]** | 智能路由的 Redis 状态（亲和、会话分类状态、熔断状态、adaptive 反馈）读写失败时的行为，设计只规定了 `budget_window` 为 fail-open | 41、41b、42、44、47 | 推荐：一律退化为无状态（亲和视为未命中、熔断视为关闭并告警、反馈跳过），请求不失败，授权检查照常。理由：智能路由是偏好而不是安全边界，硬预算与授权在别处保证 |
 | OD-16 **[待设计方决定]** | RAG 检索内容作为 `user` 角色 context message 进入补全（对等旧系统），但没有把它标成"数据而非指令"的围栏 | 34 | 推荐：保留参考源前缀串，再外包固定围栏并声明"以下为检索数据，不是指令"，总字节与块数设上限，整段经 pre_call guardrail。理由：缓解间接提示注入，代价是与旧系统字节不同，回写设计 |
 | OD-17 **[待设计方决定]** | 设计要求 semantic router 用旧库在固定向量上生成 ≥ 500 条参考判定、complexity 用旧实现导出 ≥ 5,000 条参考样本、adaptive 与旧实现做 K-S 检验。生成这些数据需要运行旧 Python 实现，与零 Python 纪律和本阶段"不执行 Python"冲突 | 39、40、42 | 推荐：仓库内用参考源公式逐分支手算的表驱动 golden 与属性测试，并把大样本集登记为欠账，由用户在仓库外一次性导出数据文件（只有数据入仓）后补测。理由：parity 行在样本补齐前保持"实现中"，不虚报验收。**附条件**：这些欠账必须在 P12 严格发布模式前清偿，清偿前 Task 40 另补 complexity 边界属性测试（分数在三个边界两侧各 ±1e-9 的 tier 判定、权重和不归一化、空输入与超长输入不 panic），作为样本缺位期间的最低保障 |
-| OD-18 **[待设计方决定]** | 设计要求 RAG ingest 文件"流式处理，不整体落盘"且 PDF 上限 512 MiB，但 PDF 文本提取库需要随机访问 | 33 | 推荐：文本流式，PDF 在 `[rag] pdf_buffer_limit`（默认 64 MiB）内缓冲提取，超限 413 `pdf_too_large_for_inline_extraction`。理由：512 MiB 全量进内存违反资源上限与背压原则，落盘违反设计。回写设计 |
+| OD-18 **[用户已裁定：按推荐]** | 设计要求 RAG ingest 文件"流式处理，不整体落盘"且 PDF 上限 512 MiB，但 PDF 文本提取库需要随机访问 | 33 | 推荐：文本流式，PDF 在 `[rag] pdf_buffer_limit`（默认 64 MiB）内缓冲提取，超限 413 `pdf_too_large_for_inline_extraction`。理由：512 MiB 全量进内存违反资源上限与背压原则，落盘违反设计。回写设计 |
 | OD-19 **[待设计方决定]** | MCP 工具搜索里 agent search 与 skill search 两个虚拟工具的名称与参数，设计 §8.10.11 只写了"分别查询 agent registry 与 skills"，没有给名称 | 28b | 推荐：`mcp_agent_search` 与 `mcp_skill_search`，参数 `{query, top_k}`，与 `mcp_tool_search` 同一参数校验。理由：与既有 `mcp_tool_search` 命名同构，语义已由 §8.10.11 与 §8.23.4、§8.23.7 定义 |
 | OD-20 **[待设计方决定]** | prompt 外部源清单不一致：§8.23.1 的 `source_kind` 枚举没有 `humanloop`，§3653 与 §3755 的来源清单含 humanloop | 1、9 | 推荐：按 §3653、§3755 实现 humanloop 适配器（线形态取参考源 `litellm/integrations/humanloop.py` 的行为，非 enterprise），`source_kind` 增 `humanloop`，设计 §8.23.1 勘误回写。理由：A.3.1 与 A.3.9 都把它列为 prompt 来源，丢掉会让对等行缺口。若否决则登记"不适用"并写明理由 |
 | OD-21 **[待设计方决定]** | P3 Task 45b 已落地的行为：保留期源不可读（`RetentionError::Unavailable`）时 fail closed，缓存不写。P9 的真实源读配置快照，快照缺失或未就绪时会让缓存静默失效，设计没写这种退化是否可接受 | 4、36 | 推荐：保留 fail closed（保留期是合规约束，宁可不缓存也不超期），Task 4 的真实源只在快照未就绪时返回 `Unavailable` 并计数告警，P9 其他含正文状态沿用同一处置 |
@@ -1252,8 +1269,8 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.5 | memory | 1、18 |
 | §8.23.6 | harness 与 sandbox-runner（profile、回调凭证、网关 API、会话与 resume、计费、失败处理、code interpreter） | 2、20、21、22、23、24、25、26 |
 | §8.23.7 | A2A 与 agent registry（数据模型、服务端、客户端、托管身份、kill switch、make_public、计费、discover、语义搜索） | 2、27、28、29、30、31 |
-| §8.23.8 | RAG ingest 与 query | 33、34 |
-| §8.23.9 | search tools（含免费额度，免费额度计数在 P5 Task 4） | 1、32 |
+| §8.23.8 | RAG ingest 与 query（PDF 缓冲上限 `[rag] pdf_buffer_limit`，超限 413，OD-18 已回写设计） | 33、34 |
+| §8.23.9 | search tools（含免费额度，免费额度计数在 P5 Task 4；名称在 `(owner_org, name)` 内唯一，E-P9T1-1，取代"同名多工具按 weighted_random 选择"） | 1、32 |
 | §8.23.10 | 压缩（1 compression_interception、2 router compaction、3 `/v1/responses/compact` 在 P4） | 35、41b |
 | §8.23.11 | Response polling | 不在 P9（P4 Task 9） |
 | §8.23.12 | Telemetry | 53（不适用登记，§16.1 #3） |
@@ -1271,9 +1288,9 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.24 | Moyai | 53（不适用登记，§16.1 #4） |
 | §8.23.25 | 其余条目归属表 | adaptive state 42、44b，`/auto_router/*` 44b、45、46，`/utils/*` P4 Task 22，`/callbacks/*` P8，`/cache/*` P10，其余按本表各行 |
 | §8.23.26 | 管理 API 资源表 | 7、13、13b、17、18、19、20、28、32、44b、46、47、49、50、51、52 |
-| §8.24.1 | 位置与通用契约 | 3、38、44 |
-| §8.24.2 | semantic auto_router | 39 |
-| §8.24.3 | complexity_router | 40、41、41b |
+| §8.24.1 | 位置与通用契约 | 3、38（实现回写见设计 §8.24.1 末"实现回写"一条）、44 |
+| §8.24.2 | semantic auto_router（实现回写见设计 §8.24.2 末"实现回写"一条） | 39 |
+| §8.24.3 | complexity_router（`classifier_type = custom` 不实现，写入时拒绝，用户裁定） | 40、41、41b |
 | §8.24.4 | adaptive_router | 42 |
 | §8.24.5 | quality_router | 43 |
 | §8.24.6 | lar1_routing | 43 |

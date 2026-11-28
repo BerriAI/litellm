@@ -19,10 +19,17 @@ azure_identity.workspace = true
 http.workspace = true
 bytes.workspace = true
 jiff.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 thiserror.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 moka.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, features = ["oid"] }
 litellm-util.workspace = true
+litellm-infra-http.workspace = true
+base64.workspace = true
+p256.workspace = true
+rsa.workspace = true
+litellm-ports.workspace = true
+serde.workspace = true
+url.workspace = true

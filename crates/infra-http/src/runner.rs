@@ -1,0 +1,89 @@
+//! The client of the sandbox runner (design §8.10.13): mutual TLS against a private CA, a bearer
+//! token per call, no redirects. The runner is an operator-deployed internal endpoint, so the
+//! tenant `UrlPolicy` does not apply; the CA pin and the client certificate are the trust anchors.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use litellm_util::secret::SecretValue;
+use reqwest::Method;
+use url::Url;
+
+use crate::client::ClientIdentity;
+use crate::error::{HttpError, chain_message, from_reqwest};
+
+#[derive(Debug, Clone)]
+pub struct MtlsClient {
+    inner: reqwest::Client,
+}
+
+#[derive(Debug, Clone)]
+pub struct MtlsResponse {
+    pub status: u16,
+    pub retry_after_secs: Option<u64>,
+    pub body: Bytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtlsMethod {
+    Get,
+    Post,
+    Delete,
+}
+
+impl MtlsClient {
+    pub fn new(
+        ca_pem: &[u8],
+        identity: &ClientIdentity,
+        timeout: Duration,
+    ) -> Result<MtlsClient, HttpError> {
+        let ca = reqwest::Certificate::from_pem(ca_pem)
+            .map_err(|e| HttpError::Tls(chain_message(&e.without_url())))?;
+        let inner = reqwest::Client::builder()
+            .use_rustls_tls()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(ca)
+            .identity(identity.reqwest_identity())
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| HttpError::Build(chain_message(&e.without_url())))?;
+        Ok(MtlsClient { inner })
+    }
+
+    pub async fn send(
+        &self,
+        method: MtlsMethod,
+        url: &Url,
+        bearer: &SecretValue,
+        body: Option<Vec<u8>>,
+    ) -> Result<MtlsResponse, HttpError> {
+        let method = match method {
+            MtlsMethod::Get => Method::GET,
+            MtlsMethod::Post => Method::POST,
+            MtlsMethod::Delete => Method::DELETE,
+        };
+        let mut request = self
+            .inner
+            .request(method, url.as_str())
+            .bearer_auth(bearer.expose());
+        if let Some(body) = body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
+        }
+        let response = request.send().await.map_err(from_reqwest)?;
+        let status = response.status().as_u16();
+        let retry_after_secs = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        let body = response.bytes().await.map_err(from_reqwest)?;
+        Ok(MtlsResponse {
+            status,
+            retry_after_secs,
+            body,
+        })
+    }
+}

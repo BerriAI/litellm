@@ -109,6 +109,7 @@ fn expected(from: Option<S>, e: E, c: C) -> Option<BillingOutcome> {
             applied(S::AsyncPending, R::Keep, None)
         }
         (Some(S::AsyncPending), E::AsyncCancelRequested) => applied(S::AsyncPending, R::Keep, None),
+        (Some(S::AsyncPending), E::Rebound) => applied(S::AsyncPending, R::Increase, None),
         (
             Some(S::AsyncPending),
             E::AsyncJobFinished {
@@ -156,7 +157,7 @@ fn billing_transition_table_is_exhaustive() {
     }
     // 7 froms x 33 events x 2 contracts; guards against an empty table.
     assert_eq!(froms().len() * events().len() * CONTRACTS.len(), 462);
-    assert_eq!(legal, 179);
+    assert_eq!(legal, 181);
 }
 
 #[test]

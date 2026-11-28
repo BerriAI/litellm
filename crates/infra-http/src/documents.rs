@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::header::CONTENT_TYPE;
-use litellm_ports::media::{DocumentFetcher, FetchError, FetchedDocument};
+use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope, FetchedDocument};
 use url::Url;
 
 use crate::client::{HttpClients, PoolKey, TlsProfile};
@@ -16,16 +16,22 @@ use crate::policy::UrlPolicy;
 
 const PURPOSE: &str = "document_fetch";
 
-/// Fetches documents with one policy: the address and every address its host resolves to must
+/// Fetches documents under the policy of the request's scope: an organization's is always public-only,
+/// the platform's is the configured one. The address and every address its host resolves to must
 /// pass it, a redirect is an answer and not followed, and the read stops at the byte limit.
 pub struct HttpDocumentFetcher {
     clients: Arc<HttpClients>,
-    policy: UrlPolicy,
+    platform: UrlPolicy,
+    org: UrlPolicy,
 }
 
 impl HttpDocumentFetcher {
     pub fn new(clients: Arc<HttpClients>, policy: UrlPolicy) -> HttpDocumentFetcher {
-        HttpDocumentFetcher { clients, policy }
+        HttpDocumentFetcher {
+            clients,
+            platform: policy,
+            org: UrlPolicy::public_only(),
+        }
     }
 }
 
@@ -40,13 +46,16 @@ fn refusal(error: &HttpError) -> FetchError {
 impl DocumentFetcher for HttpDocumentFetcher {
     fn fetch<'a>(
         &'a self,
+        scope: FetchScope,
         url: &'a Url,
         max_bytes: u64,
     ) -> BoxFuture<'a, Result<FetchedDocument, FetchError>> {
         Box::pin(async move {
-            self.policy
-                .check_url(url)
-                .map_err(|_| FetchError::Refused)?;
+            let policy = match scope {
+                FetchScope::Org(_) => &self.org,
+                FetchScope::Platform => &self.platform,
+            };
+            policy.check_url(url).map_err(|_| FetchError::Refused)?;
             let origin = PoolKey::origin_of(url).ok_or(FetchError::Refused)?;
             let client = self
                 .clients
@@ -57,7 +66,7 @@ impl DocumentFetcher for HttpDocumentFetcher {
                         tls: TlsProfile::Default,
                         credential: None,
                     },
-                    self.policy.clone(),
+                    policy.clone(),
                 )
                 .map_err(|error| refusal(&error))?;
             let request = http::Request::builder()

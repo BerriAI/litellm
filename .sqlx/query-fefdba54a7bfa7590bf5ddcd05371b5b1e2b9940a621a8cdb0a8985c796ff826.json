@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO access_group_members (id, access_group_id, model_group_id, mcp_server_id)\n                 VALUES ($1, $2, $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fefdba54a7bfa7590bf5ddcd05371b5b1e2b9940a621a8cdb0a8985c796ff826"
+}

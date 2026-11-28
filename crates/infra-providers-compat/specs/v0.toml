@@ -1,0 +1,56 @@
+# v0 (plan P5 Task 28, batch C5). Evidence: reference litellm/llms/v0 (pre-rewrite gateway), which lists the request fields model, messages, stream, tools and tool_choice. The vendor page https://v0.app/docs/api/model could not be read on 2026-11-14 (404) and https://v0.app/docs/v0-model-api documents the platform API, not the chat endpoint, so nothing is vendor checked.
+# No output cap field is accepted, so the cap is never sent and a hard budget refuses the request.
+schema_version = 1
+id = "v0"
+display_name = "v0"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.v0.dev/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# Streamed usage is not documented: estimated until recorded.
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+supported = ["stream", "tools", "tool_choice"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

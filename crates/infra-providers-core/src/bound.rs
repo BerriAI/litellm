@@ -5,25 +5,31 @@ use std::sync::Arc;
 
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, Unboundable, UpperBound, apply_estimate_margin, output_cap, price_upper_bound,
-    token_bound_usage,
+    BoundInputs, BoundUnit, Unboundable, UpperBound, apply_estimate_margin, image_service_unit,
+    output_cap, price_upper_bound, token_bound_usage, unit_upper_bound,
 };
-use litellm_domain::cost::catalog::Capabilities as CatalogCapabilities;
+use litellm_domain::cost::catalog::{Capabilities as CatalogCapabilities, CatalogEntry};
+use litellm_domain::cost::price::Prices;
 use litellm_domain::cost::version::PriceVersion;
-use litellm_domain::usage::{ServiceTier, Usage};
+use litellm_domain::usage::{ServiceTier, ServiceUnit, Usage};
 use litellm_ports::clock::Clock;
+use litellm_ports::media::{MediaBody, bound_inputs};
 use litellm_ports::provider::{
     Capabilities, CostBoundProvider, DeploymentView, FrozenBody, FrozenRequest, PriceLookup,
     Provider, ProviderId,
 };
-use litellm_protocol::responses;
+use litellm_protocol::{rerank, responses};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::decisions::IMAGE_TOKENS_BOUND;
+use crate::native_services::SERVICE_IMPLS;
 use crate::params::ParamTarget;
+use crate::services::{json_bytes, ocr_annotated};
 use crate::spec::{
     CatalogCap, CostBoundSpec, DefaultOutputCap, FileInput, ImageInput, InputSource, ServerTools,
-    SpecProtocol, ToolSchemaOverhead, ValidatedSpec, model_of,
+    ServiceSpec, ServiceUnits, SpecProtocol, SpecService, ToolSchemaOverhead, ValidatedSpec,
+    model_of,
 };
 
 const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
@@ -44,7 +50,6 @@ const REASONING_CAPABILITY: &str = "reasoning";
 /// Content part types that carry a file or PDF in any of the OpenAI and Anthropic shapes.
 const FILE_PARTS: [&str; 3] = ["file", "document", "input_file"];
 const REASONING_OFF: &str = "none";
-
 pub struct SpecCostBound {
     spec: Arc<ValidatedSpec>,
     prices: Arc<dyn PriceLookup>,
@@ -153,6 +158,215 @@ impl SpecCostBound {
             .into_iter()
             .find_map(|name| body.cap(name))
     }
+}
+
+impl SpecCostBound {
+    /// §8.18.3 A table: a service request is bounded in the unit its spec declares, at the
+    /// request's own facts. A service the spec serves natively has no evidence to bound it by,
+    /// and a declared unit with no bound rule fails closed.
+    fn service_bound(
+        &self,
+        service: SpecService,
+        d: &DeploymentView<'_>,
+        req: &FrozenRequest,
+        price: &PriceVersion,
+    ) -> Result<UpperBound, Unboundable> {
+        let no_evidence = fail(service.name(), "no_evidence");
+        let declared = self.spec.spec().services.get(&service).ok_or(no_evidence)?;
+        let FrozenBody::Media(body) = &req.body else {
+            return Err(fail(service.name(), "protocol_not_served"));
+        };
+        let request_bounded = declared.native.as_deref().is_none_or(|id| {
+            SERVICE_IMPLS
+                .get(id)
+                .is_some_and(|native| native.bounded_by_request())
+        });
+        if !request_bounded {
+            return Err(no_evidence);
+        }
+        let entry = self
+            .prices
+            .model(price, &self.id(), &model_of(d))
+            .ok_or(fail("cost", "price_missing"))?;
+        let prices = &entry.lowered.prices;
+        let usage = match service {
+            SpecService::Rerank
+            | SpecService::Moderations
+            | SpecService::Ocr
+            | SpecService::Decisions
+            | SpecService::Extraction => {
+                self.text_service_usage(service, declared, body, req, &entry)?
+            }
+            _ => media_service_usage(service, declared.units, body, prices)?,
+        };
+        let ctx = PricingContext {
+            at: self.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        price_upper_bound(prices, &entry.lowered.adjustments, &usage, &ctx)
+    }
+
+    /// The units a rerank, moderation or OCR request is bounded in: tokens at the request's input
+    /// bound, search units and queries by the request's documents, pages by the document and the
+    /// pages it lists. A request that asks for annotations also bounds the annotated pages.
+    fn text_service_usage(
+        &self,
+        service: SpecService,
+        declared: &ServiceSpec,
+        body: &MediaBody,
+        req: &FrozenRequest,
+        entry: &CatalogEntry,
+    ) -> Result<Usage, Unboundable> {
+        let mut inputs = bound_inputs(body);
+        let mut usage = Usage {
+            requests: 1,
+            ..Usage::estimated()
+        };
+        match (service, declared.units) {
+            (SpecService::Moderations | SpecService::Rerank, ServiceUnits::Tokens) => {
+                usage.input_uncached =
+                    self.input(&self.spec.spec().cost_bound, req, &entry.capabilities)?;
+            }
+            (SpecService::Rerank, ServiceUnits::SearchUnits) => {
+                if let (Some(chunk_tokens), MediaBody::Rerank(request)) =
+                    (declared.chunk_tokens, body)
+                {
+                    inputs.rerank_documents = Some(rerank_billed_documents(request, chunk_tokens)?);
+                }
+                add_bound(
+                    &mut usage,
+                    &inputs,
+                    ServiceUnit::RerankSearchUnits,
+                    BoundUnit::RerankSearchUnits,
+                )?;
+            }
+            (SpecService::Rerank, ServiceUnits::Queries) => {
+                add_bound(
+                    &mut usage,
+                    &inputs,
+                    ServiceUnit::RerankQueries,
+                    BoundUnit::RerankQueries,
+                )?;
+            }
+            (SpecService::Decisions, ServiceUnits::Tokens) => {
+                let MediaBody::Decisions(call) = body else {
+                    return Err(fail(service.name(), "protocol_not_served"));
+                };
+                usage.input_uncached =
+                    self.input(&self.spec.spec().cost_bound, req, &entry.capabilities)?;
+                usage.image_in = image_tokens(call.request.input.images().len());
+                usage.output_text = call.request.output_token_bound();
+            }
+            (SpecService::Extraction, ServiceUnits::Tokens) => {
+                let MediaBody::Extraction(call) = body else {
+                    return Err(fail(service.name(), "protocol_not_served"));
+                };
+                usage.input_uncached =
+                    self.input(&self.spec.spec().cost_bound, req, &entry.capabilities)?;
+                usage.image_in = image_tokens(call.request.images.len());
+                usage.output_text = call.request.output_token_bound();
+            }
+            (SpecService::Ocr, ServiceUnits::Pages) => {
+                add_bound(
+                    &mut usage,
+                    &inputs,
+                    ServiceUnit::OcrPages,
+                    BoundUnit::OcrPages,
+                )?;
+                if matches!(body, MediaBody::Ocr(call) if ocr_annotated(&call.request)) {
+                    add_bound(
+                        &mut usage,
+                        &inputs,
+                        ServiceUnit::OcrAnnotationPages,
+                        BoundUnit::OcrAnnotationPages,
+                    )?;
+                }
+            }
+            _ => return Err(fail(service.name(), "units_not_bounded")),
+        }
+        Ok(usage)
+    }
+}
+
+/// The documents a rerank is billed as when the upstream splits a document into chunks of
+/// `chunk_tokens` that also carry the query: bytes bound tokens from above, so the count is too.
+pub fn rerank_billed_documents(
+    request: &rerank::Request,
+    chunk_tokens: u64,
+) -> Result<u64, Unboundable> {
+    const UNIT: &str = "rerank_search_units";
+    let query_bytes = u64::try_from(request.query.len()).unwrap_or(u64::MAX);
+    let capacity = chunk_tokens
+        .checked_sub(query_bytes)
+        .filter(|capacity| *capacity > 0)
+        .ok_or(fail(UNIT, "query_exceeds_chunk"))?;
+    request.documents.iter().try_fold(0u64, |total, document| {
+        total
+            .checked_add(json_bytes(document).div_ceil(capacity).max(1))
+            .ok_or(fail(UNIT, "overflow"))
+    })
+}
+
+fn image_tokens(count: usize) -> u64 {
+    u64::try_from(count)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(IMAGE_TOKENS_BOUND)
+}
+
+fn add_bound(
+    usage: &mut Usage,
+    inputs: &BoundInputs,
+    unit: ServiceUnit,
+    bound: BoundUnit,
+) -> Result<(), Unboundable> {
+    usage.service.insert(unit, unit_upper_bound(bound, inputs)?);
+    Ok(())
+}
+
+fn media_service_usage(
+    service: SpecService,
+    units: ServiceUnits,
+    body: &MediaBody,
+    prices: &Prices,
+) -> Result<Usage, Unboundable> {
+    let (fixed, bound_unit) = match (service, units) {
+        (
+            SpecService::ImagesGenerate | SpecService::ImagesEdit | SpecService::ImagesVariation,
+            ServiceUnits::Pixels,
+        ) => (Some(ServiceUnit::ImageOutPixels), BoundUnit::ImageOutPixels),
+        (
+            SpecService::ImagesGenerate | SpecService::ImagesEdit | SpecService::ImagesVariation,
+            ServiceUnits::Count,
+        ) => (None, BoundUnit::ImageCount),
+        (SpecService::AudioTranscription, ServiceUnits::Seconds) => {
+            (Some(ServiceUnit::AudioInSeconds), BoundUnit::AudioInSeconds)
+        }
+        (SpecService::AudioSpeech, ServiceUnits::Characters) => {
+            (Some(ServiceUnit::TtsCharacters), BoundUnit::TtsCharacters)
+        }
+        _ => return Err(fail(service.name(), "units_not_bounded")),
+    };
+    let mut inputs = bound_inputs(body);
+    inputs.image_n = inputs.image_n.map(|n| n.max(1));
+    let unit = match fixed {
+        Some(unit) => unit,
+        None => image_service_unit(prices, &inputs)?,
+    };
+    let mut usage = Usage {
+        requests: 1,
+        ..Usage::estimated()
+    };
+    add_bound(&mut usage, &inputs, unit, bound_unit)?;
+    if matches!(body, MediaBody::ImageEdit(_) | MediaBody::ImageVariation(_)) {
+        add_bound(
+            &mut usage,
+            &inputs,
+            ServiceUnit::ImageInCount,
+            BoundUnit::ImageInCount,
+        )?;
+    }
+    Ok(usage)
 }
 
 /// The upstream-only switches hooks write: `thinking.type` other than `disabled` (DeepSeek) and
@@ -417,6 +631,9 @@ impl CostBoundProvider for SpecCostBound {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        if let Some(service) = SpecService::of(req.protocol()) {
+            return self.service_bound(service, d, req, price);
+        }
         let cb = &self.spec.spec().cost_bound;
         let entry = self
             .prices

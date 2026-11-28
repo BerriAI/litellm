@@ -235,6 +235,10 @@ pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
         AppError::Routing(e) => routing(e),
         AppError::Upstream(e) => upstream(e.class),
         AppError::Plugin(e) => plugin(e),
+        AppError::Platform(e) => (
+            StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            e.code(),
+        ),
         AppError::PluginAborted => (StatusCode::SERVICE_UNAVAILABLE, "plugin_aborted"),
         AppError::SettlementUnavailable => {
             (StatusCode::SERVICE_UNAVAILABLE, "settlement_unavailable")
@@ -599,6 +603,7 @@ fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duration> {
         }
         AppError::Upstream(u) => u.retry_after,
         AppError::GuardrailUnavailable { retry_after, .. } => *retry_after,
+        AppError::Platform(e) => e.retry_after(),
         AppError::EdgeRateLimited { retry_after: None } => return None,
         AppError::EdgeRateLimited { retry_after } => *retry_after,
         _ => None,

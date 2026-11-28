@@ -781,3 +781,100 @@ async fn assertion_end_beyond_the_replay_window_is_refused() {
     let ttl = case_keys(&t).await[0].1;
     assert!((1..=7 * 24 * 3_600_000).contains(&ttl), "pttl {ttl}");
 }
+
+#[tokio::test]
+async fn peek_reads_without_consuming_and_take_still_consumes() {
+    let t = TestRedis::new("sessions_flow_peek").unwrap();
+    let (store, _) = flows(&t).await;
+    let ttl = Duration::from_secs(30);
+    assert_eq!(
+        store.peek(FlowKind::OAuthFlow, "flow-1").await.unwrap(),
+        None
+    );
+
+    store
+        .put(FlowKind::OAuthFlow, "flow-1", b"record", ttl)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            store.peek(FlowKind::OAuthFlow, "flow-1").await.unwrap(),
+            Some(b"record".to_vec())
+        );
+    }
+    assert_eq!(
+        store.take(FlowKind::OAuthFlow, "flow-1").await.unwrap(),
+        Some(b"record".to_vec())
+    );
+    assert_eq!(
+        store.peek(FlowKind::OAuthFlow, "flow-1").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.take(FlowKind::OAuthFlow, "flow-1").await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn peek_honours_expiry_and_failure_is_an_error() {
+    let t = TestRedis::new("sessions_flow_peek_ttl").unwrap();
+    let (store, client) = flows(&t).await;
+    store
+        .put(
+            FlowKind::McpCache,
+            "meta",
+            b"doc",
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(store.peek(FlowKind::McpCache, "meta").await.unwrap(), None);
+
+    let id = client.connection_id().await.unwrap();
+    kill_client(&t, id).await.unwrap();
+    assert_eq!(
+        store.peek(FlowKind::McpCache, "meta").await,
+        Err(SessionStoreError::Unavailable)
+    );
+}
+
+#[tokio::test]
+async fn every_flow_kind_has_its_own_key_space() {
+    let t = TestRedis::new("sessions_flow_kinds").unwrap();
+    let (store, _) = flows(&t).await;
+    let kinds = [
+        FlowKind::Oidc,
+        FlowKind::SamlRequest,
+        FlowKind::LoginCode,
+        FlowKind::OidcDebug,
+        FlowKind::McpUpstreamState,
+        FlowKind::OAuthFlow,
+        FlowKind::OAuthCode,
+        FlowKind::DeviceCode,
+        FlowKind::ByokCode,
+        FlowKind::McpDraft,
+        FlowKind::McpCache,
+    ];
+    for (n, kind) in kinds.iter().enumerate() {
+        store
+            .put(*kind, "same-id", &[n as u8], Duration::from_secs(30))
+            .await
+            .unwrap();
+    }
+    for (n, kind) in kinds.iter().enumerate() {
+        assert_eq!(
+            store.peek(*kind, "same-id").await.unwrap(),
+            Some(vec![n as u8]),
+            "{kind:?}"
+        );
+    }
+    for (n, kind) in kinds.iter().enumerate() {
+        assert_eq!(
+            store.take(*kind, "same-id").await.unwrap(),
+            Some(vec![n as u8]),
+            "{kind:?}"
+        );
+    }
+}

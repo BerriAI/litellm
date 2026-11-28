@@ -1909,3 +1909,37 @@ fn a_response_without_a_status_code_or_with_oversized_attributes_is_rejected() {
         "value_too_long"
     );
 }
+
+#[test]
+fn every_signed_authn_request_verifies_with_the_sp_certificate() {
+    use rsa::pkcs8::DecodePublicKey;
+    use rsa::signature::Verifier;
+    let acs: url::Url = ACS.parse().unwrap();
+    let signed = config_with(&[rsa_key()], json!({"authn_requests_signed": true}));
+    let keys = sp_keys(rsa_key(), None);
+    let spki = bergshamra_keys::loader::load_x509_cert_der(&rsa_key().cert_der)
+        .unwrap()
+        .to_spki_der()
+        .unwrap();
+    let verifier = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(
+        rsa::RsaPublicKey::from_public_key_der(&spki).unwrap(),
+    );
+    for _ in 0..2 {
+        let (_, url) = BergshamraSamlVerifier::new()
+            .authn_request(&signed, Some(&keys), &acs)
+            .unwrap();
+        let (signed_part, signature_part) =
+            url.query().unwrap().rsplit_once("&Signature=").unwrap();
+        let signature = STANDARD
+            .decode(
+                url::form_urlencoded::parse(format!("s={signature_part}").as_bytes())
+                    .next()
+                    .unwrap()
+                    .1
+                    .as_ref(),
+            )
+            .unwrap();
+        let sig = rsa::pkcs1v15::Signature::try_from(signature.as_slice()).unwrap();
+        assert!(verifier.verify(signed_part.as_bytes(), &sig).is_ok());
+    }
+}

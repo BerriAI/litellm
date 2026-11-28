@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sandbox_tools SET deleted_at = now(), updated_at = now(), version = version + 1\n          WHERE deleted_at IS NULL AND (owner_org = $1 OR profile_id = ANY($2))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5a477f4bfc0a85c3ef6d258280f030db91c582de2381129ccdd8d717fd03da2e"
+}

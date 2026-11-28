@@ -36,6 +36,8 @@ const OWNED_BY: &str = "litellm";
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct XLitellm {
     pub mode: Option<String>,
+    /// The endpoint paths the catalog lists for the model; empty when it lists none.
+    pub supported_endpoints: Vec<String>,
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub input_cost_per_mtok: Option<Decimal>,
@@ -144,7 +146,7 @@ impl<D: DiscoveryRepo> Models<D> {
         let (exact, wildcard): (Vec<_>, Vec<_>) = groups
             .iter()
             .filter_map(|group| Some((*group, group.settings.as_ref()?)))
-            .partition(|(group, _)| group.kind == ModelGroupKind::Exact);
+            .partition(|(group, _)| group.kind != ModelGroupKind::Wildcard);
         let exact_models = exact.iter().map(|(group, _)| {
             let deployments = group_deployments(&snapshot, p, group.id);
             view.model(&group.name, deployments.first(), None)
@@ -275,6 +277,7 @@ impl View<'_> {
 fn unpriced() -> XLitellm {
     XLitellm {
         mode: None,
+        supported_endpoints: Vec::new(),
         max_input_tokens: None,
         max_output_tokens: None,
         input_cost_per_mtok: None,
@@ -310,6 +313,7 @@ fn x_litellm(entry: &CatalogEntry) -> XLitellm {
     let facts = &entry.capabilities;
     XLitellm {
         mode: facts.mode.clone(),
+        supported_endpoints: facts.supported_endpoints.clone(),
         max_input_tokens: facts.max_input_tokens,
         max_output_tokens: facts.max_output_tokens,
         input_cost_per_mtok: per_mtok(entry, Meter::Input(InputUnit::Token(TokenKind::Text))),

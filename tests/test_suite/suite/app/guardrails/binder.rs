@@ -26,6 +26,7 @@ use litellm_app::guardrails::stream::StreamLimits;
 use litellm_app::guardrails::verdicts::VerdictSink;
 use litellm_app::inference::ResponseBody;
 use litellm_app::plugins::PluginRejection;
+use litellm_app::policy::{DraftCache, PolicyResolver, SnapshotPolicySource};
 use litellm_app::{OsRandom, SystemClock};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
@@ -36,7 +37,10 @@ use litellm_domain::guardrails::mounts::MountSource;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId};
 use litellm_domain::integrations::IntegrationScope;
+use litellm_domain::platform::policy::block::StepResult;
+use litellm_domain::platform::policy::condition::NoCel;
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
+use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_infra_postgres::revision::bump;
 use litellm_infra_redis::{KeySpace, RedisRoutePins};
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
@@ -45,14 +49,16 @@ use litellm_ports::config::ConfigScope;
 use litellm_ports::egress::{Egress, EgressError, EgressProvider};
 use litellm_ports::guardrail::{
     Capabilities, GuardrailCx, GuardrailDriver, GuardrailVerdict, GuardrailVerdictWriter, Metering,
-    ModeSet, ModelCallError, ModelCallReply, ModelCallRequest, ResolvedGuardrail, RoutePins,
-    VerdictWriteError,
+    ModeSet, ModelCallError, ModelCallReply, ModelCallRequest, PolicySource, ResolvedGuardrail,
+    RoutePins, VerdictWriteError,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::telemetry::{DeliveryOutcome, NoopServiceMetrics, ServiceMetrics};
 use litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider;
 use litellm_test_suite::faults::{Fault, FaultProxy};
-use litellm_test_suite::tenant::{GroupPolicy, GuardrailFixture, InstanceSpec};
+use litellm_test_suite::tenant::{
+    AttachmentSpec, GroupPolicy, GuardrailFixture, InstanceSpec, PolicyFixture, PolicySpec,
+};
 use serde_json::{Value, json};
 use ulid::Ulid;
 use url::Url;
@@ -260,7 +266,16 @@ pub(super) fn wire(
 
 fn wire_with(
     rig: &Rig,
+    drivers: (StaticGuardrailRegistry, Arc<dyn EgressProvider>),
+    models: (Arc<dyn RequestModelsFactory>, Option<VerdictSink>),
+) -> (Arc<SnapshotGuardrailBinder>, Arc<RedisRoutePins>) {
+    wire_policies(rig, drivers, Arc::new(NoPolicySource), models)
+}
+
+fn wire_policies(
+    rig: &Rig,
     (registry, egress): (StaticGuardrailRegistry, Arc<dyn EgressProvider>),
+    policies: Arc<dyn PolicySource>,
     (models, sink): (Arc<dyn RequestModelsFactory>, Option<VerdictSink>),
 ) -> (Arc<SnapshotGuardrailBinder>, Arc<RedisRoutePins>) {
     let runner = GuardrailRunner::new(
@@ -273,7 +288,7 @@ fn wire_with(
     let resolver = GuardrailResolver::new(
         rig.svc.snapshot.clone(),
         Arc::clone(&rig.stack.gate),
-        Arc::new(NoPolicySource),
+        policies,
         Arc::new(AnyDriver),
         Arc::new(OsRandom),
     );
@@ -1577,6 +1592,187 @@ async fn guardrails_not_mounted_for_the_transcription_mode_neither_hold_nor_refu
         };
         assert!(!check.inspects(&cx).await);
         assert!(check.allow(&cx, "something bad").await);
+        rig.close().await;
+    })
+    .await;
+}
+
+async fn pipeline_world(rig: &mut Rig, name: &str, step: Value) -> Arc<AtomicU64> {
+    let calls = Arc::new(AtomicU64::new(0));
+    let (home, _proxy) = serving(rig, &format!("home-{name}"), true).await;
+    let driver = RouteDriver {
+        name: "pipeline_probe",
+        target: home,
+        marker: Some("never-in-a-request"),
+        calls: Arc::clone(&calls),
+    };
+    pipeline_with(rig, step, Arc::new(driver)).await;
+    calls
+}
+
+async fn pipeline_with(rig: &mut Rig, step: Value, driver: Arc<dyn GuardrailDriver>) {
+    let org = rig.stack.fx.org;
+    GuardrailFixture::instance(
+        rig.pg(),
+        &InstanceSpec::new("pipeline-probe", "pipeline_probe", Some(org)),
+    )
+    .await
+    .unwrap();
+    PolicyFixture::policy(
+        rig.pg(),
+        &PolicySpec {
+            pipeline: Some(json!({ "mode": "pre_call", "steps": [step] })),
+            ..PolicySpec::production("pipeline-pol", Some(org), &["pipeline-probe"])
+        },
+    )
+    .await
+    .unwrap();
+    PolicyFixture::attach(rig.pg(), &AttachmentSpec::new("pipeline-pol", Some(org)))
+        .await
+        .unwrap();
+    publish_all(rig).await;
+    let registry = StaticGuardrailRegistry::new()
+        .register(&["pipeline_probe"], driver)
+        .unwrap();
+    let source = SnapshotPolicySource::new(
+        rig.svc.snapshot.clone(),
+        PolicyResolver::new(
+            PgPolicyRepo::new(&rig.stack.fx.h.pools),
+            Arc::new(NoCel),
+            Arc::clone(&rig.stack.gate),
+            DraftCache {
+                capacity: 16,
+                ttl: Duration::from_secs(30),
+            },
+        ),
+    );
+    wire_policies(
+        rig,
+        (registry, Arc::new(LoopbackEgressProvider::new())),
+        Arc::new(source),
+        (Arc::new(NoModelCalls), None),
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn pipeline_managed_guardrail_is_not_also_run_standalone() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_managed", Setup::default()).await;
+        let calls = pipeline_world(
+            &mut rig,
+            "managed",
+            json!({ "guardrail": "pipeline-probe" }),
+        )
+        .await;
+
+        let outcome = rig.call(body("home-managed", "hi", None), &[]).await;
+        assert!(reached_upstream(&outcome), "{outcome:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the guardrail ran in the pipeline only"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_pipeline_block_reaches_the_client_as_guardrail_pipeline_error() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_block", Setup::default()).await;
+        let _calls = pipeline_world(
+            &mut rig,
+            "block",
+            json!({ "guardrail": "pipeline-probe", "on_pass": "block" }),
+        )
+        .await;
+
+        let outcome = rig.call(body("home-block", "hi", None), &[]).await;
+        let Err(AppError::GuardrailPipelineBlocked(blocked)) = outcome else {
+            panic!("expected a pipeline block, got {outcome:?}");
+        };
+        assert_eq!(blocked.policy, "pipeline-pol");
+        assert_eq!(
+            blocked
+                .step_results
+                .iter()
+                .map(|s| (s.step.as_str(), s.result))
+                .collect::<Vec<_>>(),
+            [("pipeline-probe", StepResult::Allow)]
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+struct PaidProbe;
+
+impl GuardrailDriver for PaidProbe {
+    fn name(&self) -> &'static str {
+        "pipeline_probe"
+    }
+
+    fn supported_modes(&self) -> ModeSet {
+        ModeSet::of(&[Mode::PreCall])
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
+        Some(Metering {
+            provider: "paid".to_owned(),
+            model: "check".to_owned(),
+            units: Vec::new(),
+            in_spend: false,
+            free_on_failure: true,
+        })
+    }
+
+    fn check<'a>(
+        &'a self,
+        _cx: &'a GuardrailCx<'a>,
+    ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+        Box::pin(async { Ok(Verdict::Allow) })
+    }
+
+    fn validate<'a>(
+        &'a self,
+        _cfg: &'a ResolvedGuardrail,
+    ) -> BoxFuture<'a, Result<(), ConfigError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_guardrail_that_costs_money_cannot_be_a_pipeline_step() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_paid", Setup::default()).await;
+        let (_home, proxy) = serving(&rig, "home-paid", true).await;
+        pipeline_with(
+            &mut rig,
+            json!({ "guardrail": "pipeline-probe" }),
+            Arc::new(PaidProbe),
+        )
+        .await;
+
+        let outcome = rig.call(body("home-paid", "hi", None), &[]).await;
+        let Err(AppError::GuardrailBind(error)) = outcome else {
+            panic!("expected a bind refusal, got {outcome:?}");
+        };
+        assert_eq!(
+            (error.status(), error.code()),
+            (503, "guardrail_unavailable")
+        );
+        assert!(
+            proxy.captured_requests().is_empty(),
+            "nothing reached the upstream"
+        );
         rig.close().await;
     })
     .await;

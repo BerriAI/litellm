@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO access_groups (id, name) VALUES ($1, 'group')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "66633bc0b5190dbc1932b5dca7ea8ba4967f4cc5cc0ce7bb8e93bda4faa24654"
+}

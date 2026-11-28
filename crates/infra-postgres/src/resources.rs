@@ -554,6 +554,13 @@ impl ResourceRepo for PgResourceRepo {
                 .execute(&mut *tx)
                 .await
                 .map_err(db)?;
+                sqlx::query!(
+                    "DELETE FROM batch_input_lines WHERE file_id = $1",
+                    id.as_str()
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
             }
             tx.commit().await.map_err(db)?;
             Ok(true)
@@ -886,6 +893,40 @@ impl ResourceRepo for PgResourceRepo {
                     })
                 })
                 .collect()
+        })
+    }
+
+    fn put_batch_input<'a>(
+        &'a self,
+        id: &'a ManagedId,
+        lines: SealedBytes,
+    ) -> BoxFuture<'a, Result<(), ResourceStoreError>> {
+        Box::pin(async move {
+            sqlx::query!(
+                "INSERT INTO batch_input_lines (file_id, lines_enc) VALUES ($1, $2)",
+                id.as_str(),
+                lines.as_slice()
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+            Ok(())
+        })
+    }
+
+    fn batch_input_of<'a>(
+        &'a self,
+        id: &'a ManagedId,
+    ) -> BoxFuture<'a, Result<Option<SealedBytes>, ResourceStoreError>> {
+        Box::pin(async move {
+            let kept = sqlx::query_scalar!(
+                "SELECT lines_enc FROM batch_input_lines WHERE file_id = $1",
+                id.as_str()
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+            Ok(kept.map(SealedBytes::new))
         })
     }
 

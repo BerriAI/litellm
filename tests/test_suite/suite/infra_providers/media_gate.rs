@@ -79,6 +79,7 @@ fn compat_deps() -> CompatDeps {
         prices: Arc::new(NoPrices),
         clock: Arc::new(EpochClock),
         estimate_margin_permille: 100,
+        ids: Arc::new(litellm_app::UlidGen),
     }
 }
 
@@ -249,7 +250,9 @@ fn bedrock() -> BedrockAdapter {
         prices: Arc::new(NoPrices),
         clock: Arc::new(EpochClock),
         ids: Arc::new(Ulids),
+        estimate_margin_permille: 0,
     })
+    .unwrap()
 }
 
 const BEDROCK_CLAUDE: &str = "anthropic.claude-3-5-sonnet-20241022-v2:0";

@@ -12,11 +12,17 @@
 //! Usage comes from the Converse `metadata` event and from Anthropic's `message_start` and
 //! `message_delta` events; a stream that ends without it is an error, never an estimate.
 
+mod batches;
 mod bound;
 mod converse;
 mod count_tokens;
 pub mod event_stream;
+mod files;
+mod images;
 mod invoke;
+mod rerank;
+mod responses;
+mod s3;
 pub mod sigv4;
 mod transport;
 
@@ -29,18 +35,25 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::UsageSource;
 use litellm_infra_cloud_auth::aws::AwsAuth;
 use litellm_infra_http::{HttpClients, UrlPolicy};
+pub use litellm_infra_providers_core::adapter::BuildError;
+use litellm_infra_providers_core::adapter::CompatAdapter;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, ChatProvider, CountTokensProvider, DeploymentView,
-    MessagesProvider, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider, ProviderId,
-    ProviderPorts, ResolvedCredentials, UpstreamError, signature_family,
+    BatchesProvider, Call, CallResult, Capabilities, ChatProvider, CountTokensProvider,
+    DeploymentView, FamilyPorts, FilesProvider, ImagesProvider, MessagesProvider, ParamMatrix,
+    PriceLookup, Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider,
+    ResolvedCredentials, ResponsesProvider, UpstreamError, signature_family, upstream_model_of,
 };
 use litellm_protocol::{chat, messages};
 use litellm_util::secret::SecretValue;
 
 use crate::sigv4::SigV4Signer;
 
-pub use crate::transport::{MAX_RESPONSE_BYTES, PARAM_REGION, SERVICE};
+pub use crate::batches::PARAM_ROLE_ARN;
+pub use crate::batches::control_url as control_url_of;
+pub use crate::s3::PARAM_S3_BUCKET;
+pub use crate::s3::object_url as s3_object_url;
+pub use crate::transport::{MAX_RESPONSE_BYTES, PARAM_REGION, SERVICE, agent_runtime_url};
 
 pub const PROVIDER_ID: &str = "bedrock";
 /// The public tokenizer that estimates the input of a model Bedrock cannot count (D33).
@@ -65,16 +78,20 @@ pub struct BedrockDeps {
     pub prices: Arc<dyn PriceLookup>,
     pub clock: Arc<dyn Clock>,
     pub ids: Arc<dyn IdGen>,
+    /// `cost_bound.estimate_margin_permille` of the shared engine that serves Responses.
+    pub estimate_margin_permille: u32,
 }
 
 #[derive(Clone)]
 pub struct BedrockAdapter {
     pub(crate) deps: BedrockDeps,
+    pub(crate) responses: Arc<CompatAdapter>,
 }
 
 impl BedrockAdapter {
-    pub fn new(deps: BedrockDeps) -> BedrockAdapter {
-        BedrockAdapter { deps }
+    pub fn new(deps: BedrockDeps) -> Result<BedrockAdapter, BuildError> {
+        let responses = Arc::new(responses::build(&deps)?);
+        Ok(BedrockAdapter { deps, responses })
     }
 
     /// Every port the adapter serves natively: chat, messages (Claude on InvokeModel) and token
@@ -84,12 +101,18 @@ impl BedrockAdapter {
         ProviderPorts {
             chat: Some(Arc::clone(&adapter) as Arc<dyn ChatProvider>),
             messages: Some(Arc::clone(&adapter) as Arc<dyn MessagesProvider>),
-            responses: None,
+            responses: Some(Arc::clone(&adapter) as Arc<dyn ResponsesProvider>),
             completions: None,
             embeddings: None,
             count_tokens: Some(Arc::clone(&adapter) as Arc<dyn CountTokensProvider>),
             models: None,
-            families: litellm_ports::provider::FamilyPorts::default(),
+            families: FamilyPorts {
+                images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
+                files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
+                batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
+                rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
+                ..FamilyPorts::default()
+            },
             bound: adapter,
         }
     }
@@ -232,6 +255,45 @@ pub(crate) const INVOKE_SUPPORTED: [&str; 12] = [
     "output_config",
 ];
 
+/// The endpoints beyond chat, messages and token counting a model serves: rerank for the Amazon and
+/// Cohere rerank models, images for Titan Image Generator and Nova Canvas, Responses for the OpenAI
+/// models of the runtime endpoint. Any other model serves none of them.
+pub fn family_protocols(model: &str) -> ProtocolSet {
+    if rerank::serves(model) {
+        ProtocolSet::EMPTY.with(Protocol::Rerank)
+    } else if images::serves(model) {
+        [Protocol::ImageGeneration, Protocol::ImageEdit]
+            .into_iter()
+            .collect()
+    } else if responses::serves(model) {
+        ProtocolSet::EMPTY.with(Protocol::Responses)
+    } else {
+        ProtocolSet::EMPTY
+    }
+}
+
+fn family_usage_source(protocol: Protocol) -> UsageSource {
+    match protocol {
+        Protocol::Rerank | Protocol::ImageGeneration | Protocol::ImageEdit => {
+            UsageSource::Estimated
+        }
+        _ => UsageSource::Upstream,
+    }
+}
+
+/// The names of the fields a request sets, with its unknown ones.
+pub(crate) fn set_names<'a>(
+    fields: &[(&str, bool)],
+    extra: impl Iterator<Item = &'a String>,
+) -> Vec<String> {
+    fields
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(name, _)| (*name).to_owned())
+        .chain(extra.cloned())
+        .collect()
+}
+
 impl Provider for BedrockAdapter {
     fn credentials_for(
         &self,
@@ -246,25 +308,32 @@ impl Provider for BedrockAdapter {
 
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
         let claude = is_claude(d);
-        let native = if claude {
+        let chat = if claude {
             ProtocolSet::EMPTY
                 .with(Protocol::Chat)
                 .with(Protocol::Messages)
         } else {
             ProtocolSet::EMPTY.with(Protocol::Chat)
         };
+        let family = family_protocols(&upstream_model_of(d.row, d.captured_model));
+        let native = family.iter().fold(chat, ProtocolSet::with);
+        let responses =
+            family.contains(Protocol::Responses) && d.row.protocol.as_deref() == Some("responses");
+        let supported = if responses {
+            self.responses.capabilities(d).params.supported
+        } else {
+            chat_supported(claude)
+                .into_iter()
+                .chain(INVOKE_SUPPORTED)
+                .map(str::to_owned)
+                .collect()
+        };
         Capabilities {
             native,
-            params: ParamMatrix {
-                supported: chat_supported(claude)
-                    .into_iter()
-                    .chain(INVOKE_SUPPORTED)
-                    .map(str::to_owned)
-                    .collect(),
-            },
+            params: ParamMatrix { supported },
             usage_source: native
                 .iter()
-                .map(|protocol| (protocol, UsageSource::Upstream))
+                .map(|protocol| (protocol, family_usage_source(protocol)))
                 .collect(),
             max_batch: None,
             tokenizer: Some(TOKENIZER),
@@ -305,6 +374,6 @@ impl CountTokensProvider for BedrockAdapter {
     }
 }
 
-pub fn all(deps: BedrockDeps) -> Vec<ProviderPorts> {
-    vec![BedrockAdapter::new(deps).ports()]
+pub fn all(deps: BedrockDeps) -> Result<Vec<ProviderPorts>, BuildError> {
+    Ok(vec![BedrockAdapter::new(deps)?.ports()])
 }

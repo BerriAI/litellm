@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.toolset_id, t.server_id, t.tool_name FROM mcp_toolset_tools t\n           JOIN mcp_servers s ON s.id = t.server_id AND s.deleted_at IS NULL\n          WHERE t.toolset_id = ANY($1) ORDER BY t.toolset_id, t.server_id, t.tool_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "toolset_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "server_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "tool_name",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d7add4d7a3048378e978b2c1188767edaf7b9a36da22cca69d842f4542cd9dd4"
+}

@@ -7,6 +7,8 @@ use serde_json::{Map, Value};
 
 use super::verdict::Verdict;
 use crate::ids::{GuardrailId, ModelGroupId};
+use crate::platform::limits::MAX_REQUEST_POLICIES;
+use crate::platform::policy::wire::valid_policy_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MountSource {
@@ -228,11 +230,31 @@ pub struct RequestedGuardrail {
 pub struct RequestGuardrails {
     pub fields: RequestGuardrailFields,
     pub requested: Vec<RequestedGuardrail>,
+    /// The policy names and `policy_<uuid>` versions the request names (§8.23.2).
+    pub policies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the `guardrails` field of the request is malformed")]
+#[error("the `guardrails` or `policies` field of the request is malformed")]
 pub struct MalformedGuardrails;
+
+fn policy_entries(value: Option<Value>) -> Result<Vec<String>, MalformedGuardrails> {
+    let entries = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(entries)) => entries,
+        Some(entry) => vec![entry],
+    };
+    if entries.len() > MAX_REQUEST_POLICIES {
+        return Err(MalformedGuardrails);
+    }
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            Value::String(name) if valid_policy_name(&name) => Ok(name),
+            _ => Err(MalformedGuardrails),
+        })
+        .collect()
+}
 
 fn meaningful(value: &Value) -> bool {
     match value {
@@ -275,12 +297,13 @@ fn requested_entry(
 
 impl RequestGuardrails {
     /// Removes `guardrails`, `policies`, `disable_global_guardrails` and
-    /// `opted_out_global_guardrails` from a request body. `policies` is only noted: the policy
-    /// engine reads it (§8.23), and the two opt-out fields carry no meaning from a request
+    /// `opted_out_global_guardrails` from a request body. The policy names are kept for the
+    /// policy engine (§8.23), and the two opt-out fields carry no meaning from a request
     /// (§8.20.3), so only their presence is kept for the modification permission.
     pub fn take_from(
         body: &mut Map<String, Value>,
     ) -> Result<RequestGuardrails, MalformedGuardrails> {
+        let policies = policy_entries(body.remove("policies"))?;
         let named = body.remove("guardrails");
         let mut requested = Vec::new();
         match named {
@@ -296,11 +319,12 @@ impl RequestGuardrails {
         Ok(RequestGuardrails {
             fields: RequestGuardrailFields {
                 guardrails: !requested.is_empty(),
-                policies: present("policies"),
+                policies: !policies.is_empty(),
                 disable_global_guardrails: present("disable_global_guardrails"),
                 opted_out_global_guardrails: present("opted_out_global_guardrails"),
             },
             requested,
+            policies,
         })
     }
 }

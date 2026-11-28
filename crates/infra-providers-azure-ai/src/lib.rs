@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Azure AI Foundry provider adapter (design §7.3.8 #3). A deployment's model picks the wire
 //! shape: Claude models speak Anthropic Messages (and the free `count_tokens`) under `/anthropic`,
-//! every other model speaks the OpenAI chat and embeddings shape under `/models`. Each shape is
+//! every other model speaks the OpenAI chat and embeddings shape under `/models`. The model family also picks the endpoints beyond chat: Responses, gpt-image images, Cohere rerank and Mistral OCR (`family_protocols`), anything else is refused. Each shape is
 //! the compat adapter of its own spec, so request matrix, parsing, usage, cost bound and the client
 //! media gate are the shared engine's. This crate adds addressing, the credential forms and the
 //! Azure AD host pin. A protocol of the other shape is not native: the pipeline bridges it.
@@ -25,10 +25,12 @@ use litellm_infra_providers_core::azure_hosts::{COGNITIVE_SERVICES_SCOPE, ad_hos
 use litellm_infra_providers_core::quirks::QuirkRegistry;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ChatProvider, CostBoundProvider, CountTokensProvider,
-    DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest, MessagesProvider, Provider,
-    ProviderId, ProviderPorts, ResolvedCredentials, UpstreamError, upstream_model_of,
+    DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest, ImageStreamEvent,
+    ImagesProvider, MessagesProvider, OcrProvider, Protocol, ProtocolSet, Provider, ProviderId,
+    ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider, UnaryResult, Upload,
+    UpstreamError, upstream_model_of,
 };
-use litellm_protocol::{chat, embeddings, messages};
+use litellm_protocol::{chat, embeddings, images, messages, ocr, rerank, responses};
 use litellm_util::secret::SecretValue;
 use url::Url;
 
@@ -36,6 +38,17 @@ pub const PROVIDER_ID: &str = "azure_ai";
 pub const DEFAULT_API_VERSION: &str = "2024-05-01-preview";
 const CHAT_SPEC: &str = include_str!("../specs/azure_ai.toml");
 const CLAUDE_SPEC: &str = include_str!("../specs/azure_ai_claude.toml");
+const SERVICES_SPEC: &str = include_str!("../specs/azure_ai_services.toml");
+const COMPLETION_TOKENS_SPEC: &str = include_str!("../specs/azure_ai_max_completion_tokens.toml");
+const COHERE_EMBED_PREFIX: &str = "cohere-embed";
+pub const COHERE_EMBED_MAX_BATCH: u32 = 96;
+pub const DEFAULT_IMAGES_API_VERSION: &str = "2025-04-01-preview";
+pub const DEFAULT_RESPONSES_API_VERSION: &str = "preview";
+const IMAGES_VERSION_KEY: &str = "images_api_version";
+const RESPONSES_VERSION_KEY: &str = "responses_api_version";
+const GPT_IMAGE_PREFIX: &str = "gpt-image";
+const COHERE_RERANK_PREFIX: &str = "cohere-rerank";
+const MISTRAL_OCR_PREFIX: &str = "mistral-document-ai";
 const VERSION_KEY: &str = "api_version";
 const API_VERSION_PARAM: &str = "api-version";
 const API_KEY_HEADER: &str = "api-key";
@@ -66,6 +79,68 @@ pub fn shape_of(model: &str) -> Shape {
 
 fn shape_of_deployment(d: &DeploymentView<'_>) -> Shape {
     shape_of(&upstream_model_of(d.row, d.captured_model))
+}
+
+/// Whether a model takes `max_completion_tokens` instead of `max_tokens`: the o-series and the gpt
+/// families from gpt-5 on, so a later name of those families gets the current behavior.
+pub fn takes_max_completion_tokens(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let digits = |rest: &str| {
+        rest.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+    };
+    let o_series = model
+        .strip_prefix('o')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    let new_gpt = model
+        .strip_prefix("gpt-")
+        .and_then(|rest| digits(rest).parse::<u32>().ok())
+        .is_some_and(|major| major >= 5);
+    o_series || new_gpt
+}
+
+fn takes_max_completion_tokens_deployment(d: &DeploymentView<'_>) -> bool {
+    takes_max_completion_tokens(&upstream_model_of(d.row, d.captured_model))
+}
+
+fn is_cohere_embed(model: &str) -> bool {
+    model.to_ascii_lowercase().starts_with(COHERE_EMBED_PREFIX)
+}
+
+fn sold_by_azure(model: &str) -> bool {
+    let o_series = model
+        .strip_prefix('o')
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_digit());
+    (model.starts_with("gpt-") && !model.starts_with("gpt-oss"))
+        || o_series
+        || model.starts_with("codex")
+        || model.starts_with("computer-use")
+}
+
+/// The endpoints beyond chat, messages and embeddings that a model family serves. gpt-image takes
+/// the Azure OpenAI image wire, Cohere rerank and Mistral document models their provider
+/// routes, and Responses is for the models Azure sells. Any other family serves none of them.
+pub fn family_protocols(model: &str) -> ProtocolSet {
+    let model = model.to_ascii_lowercase();
+    if model.starts_with(GPT_IMAGE_PREFIX) {
+        [Protocol::ImageGeneration, Protocol::ImageEdit]
+            .into_iter()
+            .collect()
+    } else if model.starts_with(COHERE_RERANK_PREFIX) {
+        ProtocolSet::EMPTY.with(Protocol::Rerank)
+    } else if model.starts_with(MISTRAL_OCR_PREFIX) {
+        ProtocolSet::EMPTY.with(Protocol::Ocr)
+    } else if sold_by_azure(&model) {
+        ProtocolSet::EMPTY.with(Protocol::Responses)
+    } else {
+        ProtocolSet::EMPTY
+    }
+}
+
+fn family_of_deployment(d: &DeploymentView<'_>) -> ProtocolSet {
+    family_protocols(&upstream_model_of(d.row, d.captured_model))
 }
 
 /// Neither spec names a hook: the shared engine's media gate and parameter matrix are all they need.
@@ -172,6 +247,62 @@ pub fn claude_base(d: &DeploymentView<'_>) -> Url {
     url
 }
 
+fn valid_deployment_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The resource root without the `/models` or `/anthropic` route and without a query.
+pub fn resource_base(d: &DeploymentView<'_>) -> Url {
+    let mut url = d.base_url.clone();
+    let path = url.path().trim_end_matches('/');
+    let root = [MODELS_ROUTE, ANTHROPIC_ROUTE]
+        .iter()
+        .find_map(|route| path.strip_suffix(route))
+        .unwrap_or(path)
+        .to_owned();
+    url.set_path(&root);
+    url.set_query(None);
+    url
+}
+
+fn versioned(mut url: Url, path: &str, version: &str) -> Url {
+    let root = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&format!("{root}{path}"));
+    url.query_pairs_mut()
+        .append_pair(API_VERSION_PARAM, version);
+    url
+}
+
+/// The base URL of Responses: `{resource}/openai/v1` with its `api-version`.
+pub fn responses_base(d: &DeploymentView<'_>) -> Url {
+    let version = d
+        .provider_params
+        .get(RESPONSES_VERSION_KEY)
+        .map_or(DEFAULT_RESPONSES_API_VERSION, String::as_str);
+    versioned(resource_base(d), "/openai/v1", version)
+}
+
+/// The base URL of gpt-image calls: below the deployment, `{resource}/openai/deployments/{model}`.
+pub fn images_base(d: &DeploymentView<'_>) -> Result<Url, UpstreamError> {
+    let model = upstream_model_of(d.row, d.captured_model);
+    if !valid_deployment_name(&model) {
+        tracing::error!(deployment = %d.row.id, "azure_ai_deployment_name_invalid");
+        return Err(refused(UpstreamErrorClass::Server));
+    }
+    let version = d
+        .provider_params
+        .get(IMAGES_VERSION_KEY)
+        .map_or(DEFAULT_IMAGES_API_VERSION, String::as_str);
+    Ok(versioned(
+        resource_base(d),
+        &format!("/openai/deployments/{model}"),
+        version,
+    ))
+}
+
 macro_rules! retarget {
     ($call:ident, $base:expr, $mapped:expr, $adapter:expr, $method:ident) => {{
         let Call {
@@ -218,9 +349,20 @@ macro_rules! guard {
     };
 }
 
+macro_rules! guard_family {
+    ($call:ident, $protocol:expr) => {
+        if !family_of_deployment($call.deployment).contains($protocol) {
+            return Err(refused(UpstreamErrorClass::BadRequest));
+        }
+        pin_token_host($call.deployment, $call.credentials)?;
+    };
+}
+
 pub struct AzureAiAdapter {
     chat: Arc<CompatAdapter>,
+    chat_completion_tokens: Arc<CompatAdapter>,
     claude: Arc<CompatAdapter>,
+    services: Arc<CompatAdapter>,
     host: OnceLock<Arc<AzureAuth>>,
 }
 
@@ -228,7 +370,14 @@ impl AzureAiAdapter {
     pub fn new(deps: &CompatDeps) -> Result<AzureAiAdapter, BuildError> {
         Ok(AzureAiAdapter {
             chat: Arc::new(build_builtin(CHAT_SPEC, &[], deps, &NO_QUIRKS)?),
+            chat_completion_tokens: Arc::new(build_builtin(
+                COMPLETION_TOKENS_SPEC,
+                &[],
+                deps,
+                &NO_QUIRKS,
+            )?),
             claude: Arc::new(build_builtin(CLAUDE_SPEC, &[], deps, &NO_QUIRKS)?),
+            services: Arc::new(build_builtin(SERVICES_SPEC, &[], deps, &NO_QUIRKS)?),
             host: OnceLock::new(),
         })
     }
@@ -265,18 +414,26 @@ impl AzureAiAdapter {
         ProviderPorts {
             chat: Some(Arc::clone(&adapter) as Arc<dyn ChatProvider>),
             messages: Some(Arc::clone(&adapter) as Arc<dyn MessagesProvider>),
-            responses: None,
+            responses: Some(Arc::clone(&adapter) as Arc<dyn ResponsesProvider>),
             completions: None,
             embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: Some(Arc::clone(&adapter) as Arc<dyn CountTokensProvider>),
             models: None,
-            families: FamilyPorts::default(),
+            families: FamilyPorts {
+                images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
+                rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
+                ocr: Some(Arc::clone(&adapter) as Arc<dyn OcrProvider>),
+                ..FamilyPorts::default()
+            },
             bound: adapter,
         }
     }
 
     fn inner(&self, d: &DeploymentView<'_>) -> &CompatAdapter {
         match shape_of_deployment(d) {
+            Shape::Chat if takes_max_completion_tokens_deployment(d) => {
+                &self.chat_completion_tokens
+            }
             Shape::Chat => &self.chat,
             Shape::Messages => &self.claude,
         }
@@ -317,7 +474,49 @@ impl Provider for AzureAiAdapter {
     }
 
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
-        self.inner(d).capabilities(d)
+        let own = self.inner(d).capabilities(d);
+        let own = if is_cohere_embed(&upstream_model_of(d.row, d.captured_model)) {
+            Capabilities {
+                max_batch: Some(own.max_batch.map_or(COHERE_EMBED_MAX_BATCH, |batch| {
+                    batch.min(COHERE_EMBED_MAX_BATCH)
+                })),
+                ..own
+            }
+        } else {
+            own
+        };
+        let family = family_of_deployment(d);
+        if family.is_empty() {
+            return own;
+        }
+        let extra = self.services.capabilities(d);
+        let served: ProtocolSet = extra
+            .native
+            .iter()
+            .filter(|p| family.contains(*p))
+            .collect();
+        let params = if d.row.protocol.as_deref() == Some("responses")
+            && served.contains(Protocol::Responses)
+        {
+            extra.params
+        } else {
+            own.params
+        };
+        Capabilities {
+            native: served.iter().fold(own.native, ProtocolSet::with),
+            usage_source: own
+                .usage_source
+                .into_iter()
+                .chain(
+                    extra
+                        .usage_source
+                        .into_iter()
+                        .filter(|(p, _)| served.contains(*p)),
+                )
+                .collect(),
+            params,
+            ..own
+        }
     }
 
     fn proven_zero_statuses(&self, d: &DeploymentView<'_>) -> BTreeSet<u16> {
@@ -334,7 +533,8 @@ impl ChatProvider for AzureAiAdapter {
             guard!(call, Shape::Chat);
             let base = chat_base(call.deployment);
             let mapped = chat_credentials(&base, call.credentials);
-            retarget!(call, base, mapped, self.chat, chat)
+            let adapter = self.inner(call.deployment);
+            retarget!(call, base, mapped, adapter, chat)
         })
     }
 }
@@ -388,7 +588,79 @@ impl CostBoundProvider for AzureAiAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        if family_of_deployment(d).contains(req.protocol()) {
+            return self.services.bound(d, req, price);
+        }
         self.inner(d).bound(d, req, price)
+    }
+}
+
+impl ResponsesProvider for AzureAiAdapter {
+    fn responses<'a>(
+        &'a self,
+        call: Call<'a, responses::Request>,
+    ) -> CallResult<'a, responses::Response, responses::StreamEvent> {
+        Box::pin(async move {
+            guard_family!(call, Protocol::Responses);
+            let base = responses_base(call.deployment);
+            let mapped = chat_credentials(&base, call.credentials);
+            retarget!(call, base, mapped, self.services, responses)
+        })
+    }
+}
+
+impl ImagesProvider for AzureAiAdapter {
+    fn generate<'a>(
+        &'a self,
+        call: Call<'a, images::GenerateRequest>,
+    ) -> CallResult<'a, images::Response, ImageStreamEvent> {
+        Box::pin(async move {
+            guard_family!(call, Protocol::ImageGeneration);
+            let base = images_base(call.deployment)?;
+            let mapped = chat_credentials(&base, call.credentials);
+            retarget!(call, base, mapped, self.services, generate)
+        })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        call: Call<'a, Upload<images::EditRequest>>,
+    ) -> CallResult<'a, images::Response, ImageStreamEvent> {
+        Box::pin(async move {
+            guard_family!(call, Protocol::ImageEdit);
+            let base = images_base(call.deployment)?;
+            let mapped = chat_credentials(&base, call.credentials);
+            retarget!(call, base, mapped, self.services, edit)
+        })
+    }
+
+    fn variation<'a>(
+        &'a self,
+        _call: Call<'a, Upload<images::VariationRequest>>,
+    ) -> UnaryResult<'a, images::Response> {
+        Box::pin(async move { Err(refused(UpstreamErrorClass::BadRequest)) })
+    }
+}
+
+impl RerankProvider for AzureAiAdapter {
+    fn rerank<'a>(&'a self, call: Call<'a, rerank::Request>) -> UnaryResult<'a, rerank::Response> {
+        Box::pin(async move {
+            guard_family!(call, Protocol::Rerank);
+            let base = resource_base(call.deployment);
+            let mapped = chat_credentials(&base, call.credentials);
+            retarget!(call, base, mapped, self.services, rerank)
+        })
+    }
+}
+
+impl OcrProvider for AzureAiAdapter {
+    fn ocr<'a>(&'a self, call: Call<'a, ocr::Request>) -> UnaryResult<'a, ocr::Response> {
+        Box::pin(async move {
+            guard_family!(call, Protocol::Ocr);
+            let base = resource_base(call.deployment);
+            let mapped = chat_credentials(&base, call.credentials);
+            retarget!(call, base, mapped, self.services, ocr)
+        })
     }
 }
 

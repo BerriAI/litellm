@@ -14,6 +14,7 @@ use crate::bridge::BridgeError;
 use crate::guardrails::errors::PipelineBlocked;
 use crate::guardrails::resolver::GuardrailBindError;
 use crate::guardrails::view::GuardrailProtocolUnsupported;
+use crate::platform::error::PlatformError;
 use crate::plugins::PluginRejection;
 use crate::router::RouterError;
 
@@ -56,6 +57,8 @@ pub enum AppError {
     Upstream(#[from] UpstreamError),
     #[error(transparent)]
     Plugin(#[from] PluginRejection),
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
     /// The request cannot be bridged to the target protocol (a client error).
     #[error(transparent)]
     Bridge(#[from] BridgeError),
@@ -123,6 +126,7 @@ impl AppError {
     pub fn is_client_fault(&self) -> bool {
         match self {
             AppError::GuardrailBind(error) => error.status() < 500,
+            AppError::Platform(error) => error.status() < 500,
             AppError::Control(_)
             | AppError::InvalidRequest { .. }
             | AppError::ModelNotFound
@@ -243,6 +247,7 @@ impl AppError {
             AppError::GuardrailModificationForbidden => MODIFICATION_FORBIDDEN_MESSAGE.to_owned(),
             AppError::GuardrailProtocolUnsupported(e) => e.to_string(),
             AppError::GuardrailBind(error) if error.status() < 500 => error.to_string(),
+            AppError::Platform(error) => error.to_string(),
             AppError::GuardrailBind(_) => GUARDRAIL_UNAVAILABLE_MESSAGE.to_owned(),
             AppError::Control(_)
             | AppError::Admission(_)

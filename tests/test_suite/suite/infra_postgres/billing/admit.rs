@@ -601,6 +601,75 @@ async fn resource_budgets_reserve_and_settle_only_their_own_operations() {
 }
 
 #[tokio::test]
+async fn a_server_budget_counts_the_calls_of_its_server_and_no_other_operation() {
+    bounded(async {
+        let l = Ledger::open("billing_server_budget", 2).await;
+        let (server, other) = (
+            litellm_domain::ids::McpServerId::new(Ulid::new()),
+            litellm_domain::ids::McpServerId::new(Ulid::new()),
+        );
+        let on_server = l
+            .scope(ScopeKind::Key)
+            .with_resource(ResourceRef::McpServer(server));
+        let budget = BudgetScope {
+            scope: on_server.clone(),
+            budget: monthly("10.00"),
+            policy_version: 1,
+        };
+        let mut batch = l.batch(vec![budget], "0.50");
+        let tool_call = |l: &Ledger,
+                         batch: &litellm_ports::billing::AdmissionBatch,
+                         slot: u16,
+                         on: litellm_domain::ids::McpServerId,
+                         bound| {
+            let mut op = l.op(batch.request_id, 0, bound, ChargePolicy::Billable);
+            op.key.slot = Slot(slot);
+            op.role = OperationRole::Attached(AttachedRole::GuardrailPre);
+            op.resource = ResourceRef::McpTool(litellm_domain::ids::McpToolId::new(Ulid::new()));
+            op.server = Some(on);
+            op
+        };
+        let mine = tool_call(&l, &batch, 1, server, "0.10");
+        let theirs = tool_call(&l, &batch, 2, other, "0.20");
+        batch.ops.push(mine);
+        batch.ops.push(theirs);
+        let admitted = l.repo.admit(batch).await.unwrap();
+        assert_eq!(
+            l.resource_account(&on_server).await,
+            (dec("0.10"), dec("0")),
+            "the model call and the other server's call are not on this server's budget"
+        );
+        assert_eq!(l.count(Table::Reservations).await, 1);
+        let ids = [admitted.ops[1].id];
+        let lease = l
+            .repo
+            .dispatch(&ids, InstanceId::new(Ulid::new()))
+            .await
+            .unwrap()
+            .lease;
+        l.repo
+            .settle(SettlementBatch {
+                effects: Vec::new(),
+                release: Vec::new(),
+                lease: Some(lease),
+                items: vec![settlement(
+                    &l,
+                    ids[0],
+                    money("0.05"),
+                    SettlementBasis::Authoritative,
+                )],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            l.resource_account(&on_server).await,
+            (dec("0"), dec("0.05"))
+        );
+        l.close().await;
+    })
+    .await;
+}
+#[tokio::test]
 async fn invalid_batches_are_rejected_without_writes() {
     bounded(async {
         let l = Ledger::open("billing_invalid_batches", 2).await;

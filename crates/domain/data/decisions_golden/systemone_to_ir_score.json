@@ -1,0 +1,26 @@
+// ref: litellm/llms/base_llm/decisions/transformation.py:99-107 (ScoreQuestion -> DecisionsIRScoreQuestion)
+{
+  "input": {
+    "state": "ticket",
+    "questions": {
+      "quality": {"type": "score", "criteria": ["poor", "fair", "good"]}
+    }
+  },
+  "expected": {
+    "state": "ticket",
+    "images": [],
+    "questions": [
+      {
+        "kind": "score",
+        "name": "quality",
+        "instructions": null,
+        "levels": [
+          {"label": "poor", "description": null},
+          {"label": "fair", "description": null},
+          {"label": "good", "description": null}
+        ],
+        "extra": {}
+      }
+    ]
+  }
+}

@@ -4,6 +4,20 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ipnet::IpNet;
+use url::{Host, Url};
+
+/// True when the URL host is an internal address literal or `localhost` (`*.localhost` resolves to
+/// loopback, RFC 6761). Other names are not resolved here; connect-time policy enforces them.
+pub fn is_internal_host_literal(url: &Url) -> bool {
+    url.host().is_some_and(|host| match host {
+        Host::Ipv4(ip) => is_internal_ip(IpAddr::V4(ip)),
+        Host::Ipv6(ip) => is_internal_ip(IpAddr::V6(ip)),
+        Host::Domain(name) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
+    })
+}
 
 /// True for addresses an outbound request must never reach on a tenant's behalf: unspecified and
 /// "this network" (0.0.0.0/8), loopback, RFC1918 private, link-local (incl. the 169.254.169.254

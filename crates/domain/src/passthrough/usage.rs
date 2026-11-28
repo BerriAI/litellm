@@ -28,12 +28,15 @@ pub enum Handler {
     Anthropic,
     Assembly,
     AzureSpeech,
+    Bespoke,
     Cohere,
     ComprehendMedical,
     Cursor,
     DeepgramListen,
+    EuJev,
     FalAi,
     Gemini,
+    Laya,
     Openai,
     Tinyfish,
     Transcribe,
@@ -45,12 +48,15 @@ persisted_names!(Handler, name, {
     Anthropic => "anthropic",
     Assembly => "assembly",
     AzureSpeech => "azure_speech",
+    Bespoke => "bespoke",
     Cohere => "cohere",
     ComprehendMedical => "comprehend_medical",
     Cursor => "cursor",
     DeepgramListen => "deepgram_listen",
+    EuJev => "eu_jev",
     FalAi => "fal_ai",
     Gemini => "gemini",
+    Laya => "laya",
     Openai => "openai",
     Tinyfish => "tinyfish",
     Transcribe => "transcribe",
@@ -59,16 +65,19 @@ persisted_names!(Handler, name, {
 });
 
 impl Handler {
-    pub const ALL: [Handler; 14] = [
+    pub const ALL: [Handler; 17] = [
         Handler::Anthropic,
         Handler::Assembly,
         Handler::AzureSpeech,
+        Handler::Bespoke,
         Handler::Cohere,
         Handler::ComprehendMedical,
         Handler::Cursor,
         Handler::DeepgramListen,
+        Handler::EuJev,
         Handler::FalAi,
         Handler::Gemini,
+        Handler::Laya,
         Handler::Openai,
         Handler::Tinyfish,
         Handler::Transcribe,
@@ -82,12 +91,15 @@ impl Handler {
             Handler::Anthropic => "anthropic",
             Handler::Assembly => "assemblyai",
             Handler::AzureSpeech => "azure_speech",
+            Handler::Bespoke => "bespoke",
             Handler::Cohere => "cohere",
             Handler::ComprehendMedical => "comprehendmedical",
             Handler::Cursor => "cursor",
             Handler::DeepgramListen => "deepgram",
+            Handler::EuJev => "eu_jev",
             Handler::FalAi => "fal_ai",
             Handler::Gemini => "gemini",
+            Handler::Laya => "laya",
             Handler::Openai => "openai",
             Handler::Tinyfish => "tinyfish",
             Handler::Transcribe => "transcribe",
@@ -290,6 +302,11 @@ pub trait UsageParser: Send + Sync {
         None
     }
 
+    /// The model the request names, `None` when the route has none or the request is not readable.
+    fn request_model(&self, _ex: &Exchange<'_>) -> Option<String> {
+        None
+    }
+
     /// Whether a request is the creation of a provider batch: a POST to the batch collection
     /// itself. Known before the response, so the batch can be admitted before it is sent.
     fn batch_request(&self, _method: HttpMethod, _path: &str) -> bool {
@@ -314,12 +331,15 @@ pub fn parser(handler: Handler) -> &'static dyn UsageParser {
         Handler::Anthropic => &token::Anthropic,
         Handler::Assembly => &unit::Assembly,
         Handler::AzureSpeech => &unit::AzureSpeech,
+        Handler::Bespoke => &token::SystemOne(Handler::Bespoke),
         Handler::Cohere => &token::Cohere,
         Handler::ComprehendMedical => &unit::ComprehendMedical,
         Handler::Cursor => &unit::Cursor,
         Handler::DeepgramListen => &unit::DeepgramListen,
+        Handler::EuJev => &token::SystemOne(Handler::EuJev),
         Handler::FalAi => &unit::FalAi,
         Handler::Gemini => &token::Gemini,
+        Handler::Laya => &token::SystemOne(Handler::Laya),
         Handler::Openai => &token::Openai,
         Handler::Tinyfish => &unit::Tinyfish,
         Handler::Transcribe => &unit::Transcribe,

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM access_group_members\n          WHERE agent_id IN (SELECT id FROM agents WHERE owner_org = $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ebf582d5092734773e29d69065d1c04e1c40905b1348f4aa01b5ecde0c90a4e4"
+}

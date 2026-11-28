@@ -4,40 +4,99 @@
 //! `Unauthenticated`. A present but malformed header (another scheme, an empty token, a value
 //! that is not visible ASCII) is `Unauthenticated` as well.
 
-use http::header::AUTHORIZATION;
-use http::{HeaderMap, HeaderValue};
-use litellm_app::auth::{AuthError, Credentials};
-use litellm_domain::passthrough::headers::{X_API_KEY, X_GOOG_API_KEY, X_LITELLM_API_KEY};
+use http::header::{AUTHORIZATION, COOKIE};
+use http::{HeaderMap, HeaderName, HeaderValue};
+use litellm_app::auth::{ApiCredentials, AuthError, CredentialMode, Credentials};
+use litellm_domain::passthrough::headers::{
+    AUTHORIZATION as AUTHORIZATION_NAME, INBOUND_CREDENTIAL_HEADERS, X_API_KEY, X_GOOG_API_KEY,
+    X_LITELLM_API_KEY,
+};
 use litellm_util::secret::SecretValue;
 
 /// The presented credentials, `Authorization` first; `None` when no key header is sent.
 pub fn credentials(headers: &HeaderMap) -> Result<Option<Credentials>, AuthError> {
-    let bearer = headers
+    credentials_for(headers, CredentialMode::Standard).map(|read| read.gateway)
+}
+
+/// The credential headers of a request read for `mode`. In [`CredentialMode::OAuthDelegate`] a
+/// request with `x-litellm-api-key` carries the gateway credential there and the upstream's in
+/// `Authorization`. Without it `Authorization` is the gateway credential and nothing is meant
+/// for the upstream, so a gateway key is never forwarded as an upstream credential.
+pub fn credentials_for(
+    headers: &HeaderMap,
+    mode: CredentialMode,
+) -> Result<ApiCredentials, AuthError> {
+    match mode {
+        CredentialMode::OAuthDelegate if headers.contains_key(X_LITELLM_API_KEY) => {
+            let gateway = read_gateway(headers, &[X_API_KEY, X_LITELLM_API_KEY, X_GOOG_API_KEY])?;
+            Ok(ApiCredentials {
+                upstream: upstream_bearer(headers)?,
+                ..gateway
+            })
+        }
+        CredentialMode::OAuthDelegate => read_gateway(headers, &INBOUND_CREDENTIAL_HEADERS),
+        CredentialMode::Standard => {
+            let mut read = read_gateway(headers, &INBOUND_CREDENTIAL_HEADERS)?;
+            read.consumed.insert(COOKIE);
+            Ok(read)
+        }
+    }
+}
+
+fn read_gateway(headers: &HeaderMap, names: &[&str]) -> Result<ApiCredentials, AuthError> {
+    let presented = names
+        .iter()
+        .map(|name| named_credentials(headers, name))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let mut all = presented.iter();
+    let gateway = match all.next() {
+        None => None,
+        Some((_, first)) if all.any(|(_, other)| other.token() != first.token()) => {
+            return Err(AuthError::Unauthenticated);
+        }
+        Some((_, first)) => Some(first.clone()),
+    };
+    Ok(ApiCredentials {
+        gateway,
+        upstream: None,
+        consumed: presented.into_iter().map(|(name, _)| name).collect(),
+    })
+}
+
+fn named_credentials(
+    headers: &HeaderMap,
+    name: &str,
+) -> Result<Vec<(HeaderName, Credentials)>, AuthError> {
+    let header = HeaderName::from_bytes(name.as_bytes()).map_err(|_| AuthError::Unauthenticated)?;
+    headers
+        .get_all(&header)
+        .iter()
+        .map(|value| {
+            let creds = match name {
+                AUTHORIZATION_NAME => bearer_token(value).map(Credentials::Bearer),
+                X_API_KEY => plain_token(value).map(Credentials::XApiKey),
+                X_LITELLM_API_KEY => plain_token(value).map(Credentials::XLitellmApiKey),
+                _ => plain_token(value).map(Credentials::XGoogApiKey),
+            };
+            creds.map(|creds| (header.clone(), creds))
+        })
+        .collect()
+}
+
+fn upstream_bearer(headers: &HeaderMap) -> Result<Option<SecretValue>, AuthError> {
+    let tokens = headers
         .get_all(AUTHORIZATION)
         .iter()
-        .map(|v| bearer_token(v).map(Credentials::Bearer));
-    let api_key = headers
-        .get_all(X_API_KEY)
-        .iter()
-        .map(|v| plain_token(v).map(Credentials::XApiKey));
-    let litellm_key = headers
-        .get_all(X_LITELLM_API_KEY)
-        .iter()
-        .map(|v| plain_token(v).map(Credentials::XLitellmApiKey));
-    let goog_key = headers
-        .get_all(X_GOOG_API_KEY)
-        .iter()
-        .map(|v| plain_token(v).map(Credentials::XGoogApiKey));
-    let presented = bearer
-        .chain(api_key)
-        .chain(litellm_key)
-        .chain(goog_key)
+        .map(bearer_token)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut all = presented.into_iter();
+    let mut all = tokens.into_iter();
     let Some(first) = all.next() else {
         return Ok(None);
     };
-    if all.any(|other| other.token() != first.token()) {
+    if all.any(|other| other != first) {
         return Err(AuthError::Unauthenticated);
     }
     Ok(Some(first))

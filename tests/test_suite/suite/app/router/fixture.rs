@@ -22,10 +22,14 @@ use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFac
 use litellm_domain::authz::{AuthMethod, Caller, KeyScope, Subject};
 use litellm_domain::cost::bound::Unboundable;
 use litellm_domain::cost::catalog::{CatalogDocument, parse_document};
+use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    CatalogVersionId, CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TeamId,
+    CatalogVersionId, CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId,
+    RouterProfileId, TeamId, UserId,
 };
 use litellm_domain::limits::{LimitScope, ScopeKind};
+use litellm_domain::platform::prompt::allowance::PromptAllowance;
+use litellm_domain::platform::search::SearchToolAllowance;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::affinity::AffinityKey;
 use litellm_domain::router::health::HealthState;
@@ -40,9 +44,9 @@ use litellm_ports::catalog::{
 };
 use litellm_ports::clock::{Clock, RandomDraw};
 use litellm_ports::config::{
-    ConfigScope, ConfigSnapshotData, ConfigSubscription, DeploymentRow, GlobalConfig, GrantRow,
-    Grantee, GroupSettings, ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, RevisionVector,
-    SnapshotError, SnapshotSource, SubscriptionEvent,
+    ConfigScope, ConfigSnapshotData, ConfigSubscription, CredentialRow, DeploymentRow,
+    GlobalConfig, GrantRow, Grantee, GroupSettings, McpConfig, ModelGroupRow, OrgConfig, OrgRow,
+    PartialSnapshotData, RevisionVector, SnapshotError, SnapshotSource, SubscriptionEvent,
 };
 use litellm_ports::health::{
     CooldownOpened, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
@@ -51,7 +55,7 @@ use litellm_ports::provider::{
     Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, ParamMatrix, Protocol,
     ProtocolSet, Provider, ProviderId, ProviderPorts, ProviderRegistry,
 };
-use litellm_ports::secrets::KekState;
+use litellm_ports::secrets::{KekId, KekState, SealedRecord};
 use litellm_test_suite::redis::TestRedis;
 use ulid::Ulid;
 use url::Url;
@@ -349,12 +353,17 @@ pub(crate) struct World {
     pub(crate) deployments: Vec<DeploymentRow>,
     pub(crate) org_groups: Vec<ModelGroupRow>,
     pub(crate) org_deployments: Vec<DeploymentRow>,
+    pub(crate) credentials: Vec<CredentialRow>,
+    pub(crate) org_credentials: Vec<CredentialRow>,
+    pub(crate) user: Option<UserId>,
     pub(crate) grants: Vec<GrantRow>,
     pub(crate) catalog: Option<Vec<u8>>,
     pub(crate) providers: Vec<(&'static str, Vec<Protocol>)>,
     pub(crate) draws: Vec<u64>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) kek: Option<KekState>,
+    pub(crate) mcp_global: McpConfig,
+    pub(crate) mcp_org: McpConfig,
 }
 
 impl World {
@@ -369,6 +378,9 @@ impl World {
             deployments: Vec::new(),
             org_groups: Vec::new(),
             org_deployments: Vec::new(),
+            credentials: Vec::new(),
+            org_credentials: Vec::new(),
+            user: None,
             grants: Vec::new(),
             catalog: None,
             providers: vec![
@@ -378,6 +390,8 @@ impl World {
             draws: vec![0],
             clock: Arc::new(SystemClock),
             kek: None,
+            mcp_global: McpConfig::default(),
+            mcp_org: McpConfig::default(),
         }
     }
 
@@ -394,6 +408,7 @@ impl World {
             version: 1,
             aliases: Vec::new(),
             kind,
+            router_profile_id: None,
             settings,
         }
     }
@@ -417,6 +432,22 @@ impl World {
         let mut group_settings = settings(RoutingPolicy::default());
         group_settings.wildcard = Some(wildcard);
         let row = World::row(None, name, ModelGroupKind::Wildcard, Some(group_settings));
+        let id = row.id;
+        self.groups.push(row);
+        self.grant(id, Grantee::Org(self.org));
+        id
+    }
+
+    /// A global smart router group granted to the caller's organization.
+    pub(crate) fn smart_router_group(&mut self, name: &str, aliases: &[&str]) -> ModelGroupId {
+        let mut row = World::row(
+            None,
+            name,
+            ModelGroupKind::SmartRouter,
+            Some(settings(RoutingPolicy::default())),
+        );
+        row.router_profile_id = Some(RouterProfileId::new(Ulid::new()));
+        row.aliases = aliases.iter().map(|alias| (*alias).to_owned()).collect();
         let id = row.id;
         self.groups.push(row);
         self.grant(id, Grantee::Org(self.org));
@@ -499,6 +530,13 @@ impl World {
     }
 
     /// Publishes the rows and builds the router over a fresh Redis prefix.
+    pub(crate) fn stored_credential(&mut self) -> CredentialId {
+        let row = credential_row(None, None);
+        let id = row.id;
+        self.credentials.push(row);
+        id
+    }
+
     pub(crate) async fn start(self, case: &str) -> Fx {
         let redis = TestRedis::new(case).unwrap();
         let store = Arc::new(FlakyStore {
@@ -574,28 +612,36 @@ impl World {
                 end_user_default_policy: None,
                 blocked_end_users: Default::default(),
                 logging_policy: None,
+                request_log_retention_days: None,
+                search_tool_deny_by_default: false,
                 is_system: false,
             },
             teams: Vec::new(),
             model_groups: self.org_groups.clone(),
             deployments: self.org_deployments.clone(),
-            credentials: Vec::new(),
+            credentials: self.org_credentials.clone(),
             projects: Vec::new(),
             tags: Vec::new(),
             grants: self.grants.clone(),
+            mcp: self.mcp_org.clone(),
             guardrails: Default::default(),
+            policies: Default::default(),
+            router_profiles: Vec::new(),
         };
         let data = ConfigSnapshotData {
             revisions: RevisionVector::default(),
             global: GlobalConfig {
                 model_groups: self.groups.clone(),
                 deployments: self.deployments.clone(),
-                credentials: Vec::new(),
+                credentials: self.credentials.clone(),
                 active_catalog,
                 kek: self.kek.clone(),
                 overrides_revision: 0,
                 price_overrides: None,
+                mcp: self.mcp_global.clone(),
                 guardrails: Default::default(),
+                policies: Default::default(),
+                router_profiles: Vec::new(),
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };
@@ -625,11 +671,15 @@ impl World {
             org: self.org,
             team: self.team,
             project: self.project,
-            user: None,
+            user: self.user,
             service_account: None,
             membership: None,
             scopes: BTreeSet::from([KeyScope::Inference]),
             key_admission: KeyAdmission::default(),
+            prompts: PromptAllowance::default(),
+            search_tools: SearchToolAllowance::deny_all(),
+            policies: Vec::new(),
+            key_alias: None,
             network: KeyNetwork::default(),
             facts: PrincipalFacts {
                 key: None,
@@ -804,6 +854,28 @@ impl Fx {
 
 pub(crate) fn credential() -> CredentialId {
     CredentialId::new(Ulid::new())
+}
+
+/// A stored credential row owned by `owner_org` and, when set, by one user of it.
+pub(crate) fn credential_row(
+    owner_org: Option<OrgId>,
+    owner_user: Option<UserId>,
+) -> CredentialRow {
+    CredentialRow {
+        id: credential(),
+        owner_org,
+        owner_user_id: owner_user,
+        name: "credential".to_owned(),
+        kind: CredentialKind::OauthDevice,
+        allowed_provider: None,
+        allowed_origins: Vec::new(),
+        sealed: SealedRecord {
+            kek_id: KekId("k1".to_owned()),
+            wrapped_dek: Vec::new(),
+            ciphertext: Vec::new(),
+        },
+        version: 1,
+    }
 }
 
 /// A request budget that ends `ms` from now on the system clock.

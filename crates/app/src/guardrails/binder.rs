@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::controls::RequestControls;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::block::{GuardrailBlocked, GuardrailRef};
@@ -29,7 +30,7 @@ use litellm_domain::integrations::IntegrationScope;
 use litellm_ports::config::{GuardrailConfigRow, ModelGroupRow};
 use litellm_ports::guardrail::{
     GuardrailVerdict, MAX_TOKEN_CHARS, Metering, ModelCallError, ModelCallReply, ModelCallRequest,
-    ModelCaller, PiiVault, ResolveCtx, ResolvedGuardrail, RoutePins,
+    ModelCaller, PiiVault, PolicyFacts, ResolveCtx, ResolvedGuardrail, RoutePins,
 };
 use litellm_ports::provider::Protocol;
 use serde_json::{Map, Value};
@@ -37,7 +38,7 @@ use url::Url;
 
 use super::plugin::{GuardrailPlugin, GuardrailPluginSpec};
 use super::resolver::{
-    Disclosure, GuardrailBindError, GuardrailResolver, ResolveRequest, ResolveStage,
+    AppliedPolicy, Disclosure, GuardrailBindError, GuardrailResolver, ResolveRequest, ResolveStage,
     ResolvedGuardrails,
 };
 use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels, RunCtx};
@@ -48,6 +49,7 @@ use super::verdicts::{VerdictRecorder, VerdictSink};
 use crate::auth::Principal;
 use crate::error::AppError;
 use crate::plugins::{PluginBinding, PluginMode};
+use crate::policy::pipeline::{PipelineExecutor, PipelinePlugin};
 use crate::session::{TranscriptionCheck, TranscriptionCx};
 use tokio_util::sync::CancellationToken;
 
@@ -109,6 +111,8 @@ pub struct MeteredGuardrail<'a> {
 pub struct BoundGuardrails {
     pub bindings: Vec<PluginBinding>,
     pub set: FrozenGuardrailSet,
+    /// The policies that apply to the request, in application order.
+    pub policies: Vec<AppliedPolicy>,
     plugins: Vec<Bound>,
     pinned: Option<ModelGroupId>,
     session: Option<SessionPin>,
@@ -138,6 +142,7 @@ impl BoundGuardrails {
         BoundGuardrails {
             bindings: Vec::new(),
             set: FrozenGuardrailSet::default(),
+            policies: Vec::new(),
             plugins: Vec::new(),
             pinned: None,
             session: None,
@@ -376,6 +381,15 @@ impl SnapshotGuardrailBinder {
             key: ctx.principal.key,
             model_group: Some(ctx.group.id),
             tags: ctx.controls.tags.clone(),
+            policy: PolicyFacts {
+                key_alias: ctx.principal.key_alias.clone(),
+                model: ctx.caller.model.map(str::to_owned),
+                route: None,
+                metadata: ctx.controls.metadata.clone().unwrap_or_default(),
+                direct: ctx.principal.policies.clone(),
+                requested: ctx.controls.guardrails.policies.clone(),
+                may_test: may_test_policies(ctx.principal),
+            },
         };
         self.resolver
             .resolve(&ResolveRequest {
@@ -404,6 +418,19 @@ impl SnapshotGuardrailBinder {
 }
 
 const REQUEST_PATH_MODES: [Mode; 3] = [Mode::PreCall, Mode::DuringCall, Mode::PostCall];
+
+/// Whether the caller holds `policy:test`, which naming a policy version by id needs (§8.23.2).
+fn may_test_policies(principal: &Principal) -> bool {
+    let target = Target {
+        org: Some(principal.org),
+        ..Target::default()
+    };
+    authorize(
+        &principal.subject,
+        &Action::Test(AdminResource::Policies),
+        &target,
+    ) == Decision::Allow
+}
 
 pub(super) fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String, Value>>) -> Value {
     let mut params = match &row.params {
@@ -527,6 +554,51 @@ pub(super) fn instance_of(
 }
 
 impl SnapshotGuardrailBinder {
+    /// One plugin per policy pipeline, over the guardrails its steps name. Those guardrails run in
+    /// the pipeline and nowhere else, and a guardrail that costs money cannot be a step: its checks
+    /// settle as attached operations of their own, which a pipeline step does not have.
+    fn pipeline_plugins(
+        &self,
+        resolved: &ResolvedGuardrails,
+        plugins: &[Bound],
+    ) -> Result<Vec<Arc<PipelinePlugin>>, GuardrailBindError> {
+        let managed = |bound: &Bound| resolved.managed.contains(&bound.plugin.guardrail());
+        if let Some(paid) = plugins
+            .iter()
+            .find(|bound| managed(bound) && bound.metering.is_some())
+        {
+            let guardrail = paid.plugin.guardrail();
+            tracing::error!(
+                event = "pipeline_step_guardrail_metered",
+                %guardrail,
+                "a guardrail that costs money cannot be a pipeline step"
+            );
+            return Err(GuardrailBindError::InvalidInstance { guardrail });
+        }
+        Ok(resolved
+            .pipelines
+            .iter()
+            .map(|plan| {
+                let steps = plan
+                    .guardrails
+                    .iter()
+                    .filter_map(|(name, id)| {
+                        plugins
+                            .iter()
+                            .find(|bound| bound.plugin.guardrail() == *id)
+                            .map(|bound| (name.clone(), Arc::clone(&bound.plugin)))
+                    })
+                    .collect();
+                Arc::new(PipelinePlugin::new(
+                    plan.policy.clone(),
+                    plan.pipeline.clone(),
+                    steps,
+                    PipelineExecutor::new(self.runner.metrics()),
+                ))
+            })
+            .collect())
+    }
+
     fn plugin_for(
         &self,
         ctx: &BindCtx<'_>,
@@ -653,7 +725,9 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
         Box::pin(async move {
             let resolved = self.resolve(ctx).await?;
             if resolved.set.members().is_empty() {
-                return Ok(BoundGuardrails::none());
+                let mut bound = BoundGuardrails::none();
+                bound.policies = resolved.policies;
+                return Ok(bound);
             }
             let models = self.models.for_request(ctx.principal, ctx.request_id);
             let vault = PiiVault::default();
@@ -687,14 +761,18 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                 .verdicts
                 .as_ref()
                 .map(|sink| sink.recorder(ctx.request_id, ctx.principal.org, ctx.principal.team));
+            let pipelines = self.pipeline_plugins(&resolved, &plugins)?;
             Ok(BoundGuardrails {
                 stream,
                 recorder,
                 bindings: plugins
                     .iter()
+                    .filter(|bound| !resolved.managed.contains(&bound.plugin.guardrail()))
                     .map(|bound| bound.plugin.binding(PluginMode::Blocking))
+                    .chain(pipelines.iter().map(PipelinePlugin::binding))
                     .collect(),
                 set: resolved.set,
+                policies: resolved.policies,
                 plugins,
                 pinned,
                 session,
@@ -724,6 +802,11 @@ impl SnapshotGuardrailBinder {
             key: cx.principal.key,
             model_group: Some(cx.model),
             tags: Vec::new(),
+            policy: PolicyFacts {
+                key_alias: cx.principal.key_alias.clone(),
+                direct: cx.principal.policies.clone(),
+                ..PolicyFacts::default()
+            },
         };
         let resolved = self
             .resolver

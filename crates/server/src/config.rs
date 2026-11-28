@@ -46,6 +46,7 @@ use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
 use litellm_domain::ids::OrgId;
 use litellm_domain::integrations::IntegrationKind;
 use litellm_domain::keys::RotationPolicy;
+use litellm_domain::platform::limits::{DEFAULT_PDF_BUFFER_BYTES, DEFAULT_PDF_EXTRACTIONS};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
@@ -54,6 +55,7 @@ use litellm_infra_postgres::billing::BillingConfig;
 use litellm_infra_postgres::durability::Durability;
 use litellm_infra_postgres::partitions::DEFAULT_LOCK_TIMEOUT;
 use litellm_infra_postgres::pools::{self, PoolSizes, PoolsConfig};
+use litellm_infra_prompt_sources::EngineLimits;
 use litellm_infra_redis::{RedisConfig, RedisMode, check_url as check_redis_url};
 use litellm_infra_secrets::{
     AwsSecretsConfig, AzureSecretsConfig, CyberArkConfig, GcpSecretsConfig, KekConfig,
@@ -235,6 +237,12 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) cache: CacheSection,
     #[serde(default)]
+    pub(crate) retention: PlatformRetentionSection,
+    #[serde(default)]
+    pub(crate) rag: RagSection,
+    #[serde(default)]
+    pub(crate) prompts: PromptsSection,
+    #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
     pub(crate) guardrails: GuardrailsSection,
@@ -254,6 +262,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) identity: IdentitySection,
     #[serde(default)]
     pub(crate) providers: ProvidersSection,
+    #[serde(default)]
+    pub(crate) oauth: OauthSection,
     #[serde(default)]
     pub(crate) responses: ResponsesSection,
     #[serde(default)]
@@ -349,6 +359,8 @@ impl BootstrapConfig {
         self.session.check(self.server.public_base_url())?;
         self.license.check()?;
         self.uploads.body_limits()?;
+        self.rag.check()?;
+        self.prompts.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -1980,10 +1992,40 @@ fn de_capabilities<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<Capabilit
 
 /// `[providers]`: settings of the provider adapters that belong to the process, not to a
 /// deployment.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct ProvidersSection {
     pub(crate) anthropic: AnthropicSection,
+    /// Refresh the model lists of the deployments whose spec declares `remote_model_info`.
+    pub(crate) model_info_refresh: bool,
+}
+
+impl Default for ProvidersSection {
+    fn default() -> Self {
+        ProvidersSection {
+            anthropic: AnthropicSection::default(),
+            model_info_refresh: true,
+        }
+    }
+}
+
+/// `[oauth]` (plan P5 Task 16): the leader-elected refresh of provider OAuth access tokens.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct OauthSection {
+    /// Run the refresh job on this instance (it still runs only where it is elected).
+    pub(crate) refresh: bool,
+    /// Where a GitHub token is exchanged for a Copilot token; GitHub.com when unset.
+    pub(crate) copilot_token_url: Option<Url>,
+}
+
+impl Default for OauthSection {
+    fn default() -> Self {
+        OauthSection {
+            refresh: true,
+            copilot_token_url: None,
+        }
+    }
 }
 
 /// `[providers.anthropic]` (plan Task 35): the `anthropic-beta` values the gateway may send. An
@@ -2283,6 +2325,171 @@ impl Default for CacheSection {
     }
 }
 
+/// `[retention]` (plan P9 Task 4, design §8.26.4): the retention an organization or team that sets
+/// none gets, in days. `0` keeps nothing.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct PlatformRetentionSection {
+    pub(crate) request_log_days: u32,
+    pub(crate) body_days: u32,
+}
+
+impl Default for PlatformRetentionSection {
+    fn default() -> Self {
+        PlatformRetentionSection {
+            request_log_days: 30,
+            body_days: 7,
+        }
+    }
+}
+
+/// `[prompts]` (plan P9 Task 54, design §8.23.1): the bounds of one template render.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct PromptsSection {
+    pub(crate) max_instructions: u64,
+    pub(crate) max_output_bytes: usize,
+}
+
+impl Default for PromptsSection {
+    fn default() -> Self {
+        let limits = EngineLimits::default();
+        PromptsSection {
+            max_instructions: limits.max_instructions,
+            max_output_bytes: limits.max_output_bytes,
+        }
+    }
+}
+
+impl PromptsSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "prompts.max_instructions",
+            self.max_instructions,
+            MIN_PROMPT_INSTRUCTIONS,
+            MAX_PROMPT_INSTRUCTIONS,
+        )?;
+        within(
+            "prompts.max_output_bytes",
+            self.max_output_bytes,
+            MIN_PROMPT_OUTPUT_BYTES,
+            MAX_PROMPT_OUTPUT_BYTES,
+        )
+    }
+
+    pub(crate) fn engine_limits(&self) -> EngineLimits {
+        EngineLimits {
+            max_instructions: self.max_instructions,
+            max_output_bytes: self.max_output_bytes,
+        }
+    }
+}
+
+const MIN_PROMPT_INSTRUCTIONS: u64 = 1_000;
+const MAX_PROMPT_INSTRUCTIONS: u64 = 10_000_000;
+const MIN_PROMPT_OUTPUT_BYTES: usize = 1024;
+const MAX_PROMPT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// `[rag]` (plan P9 Task 54, design §8.23.8): how PDF text is extracted for a RAG ingest.
+/// `pdf_worker_path` names the `litellm-pdf-worker` program; with it a parse runs in a child that
+/// is killed when the time is up, without it the parse runs in a thread of the gateway that
+/// cannot be interrupted, so only the concurrency limits bound a hostile document.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RagSection {
+    pub(crate) pdf_buffer_limit: u64,
+    pub(crate) pdf_max_concurrent: usize,
+    pub(crate) pdf_max_concurrent_per_org: usize,
+    #[serde(deserialize_with = "de_empty_path")]
+    pub(crate) pdf_worker_path: Option<PathBuf>,
+    pub(crate) pdf_worker_memory_mib: u64,
+    pub(crate) pdf_worker_cpu_seconds: u64,
+}
+
+impl Default for RagSection {
+    fn default() -> Self {
+        RagSection {
+            pdf_buffer_limit: DEFAULT_PDF_BUFFER_BYTES,
+            pdf_max_concurrent: DEFAULT_PDF_EXTRACTIONS,
+            pdf_max_concurrent_per_org: 1,
+            pdf_worker_path: None,
+            pdf_worker_memory_mib: 1024,
+            pdf_worker_cpu_seconds: 30,
+        }
+    }
+}
+
+impl RagSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "rag.pdf_buffer_limit",
+            self.pdf_buffer_limit,
+            MIN_PDF_BUFFER_BYTES,
+            MAX_PDF_BUFFER_BYTES,
+        )?;
+        within(
+            "rag.pdf_max_concurrent",
+            self.pdf_max_concurrent,
+            1,
+            MAX_PDF_CONCURRENT,
+        )?;
+        within(
+            "rag.pdf_max_concurrent_per_org",
+            self.pdf_max_concurrent_per_org,
+            1,
+            self.pdf_max_concurrent,
+        )?;
+        within(
+            "rag.pdf_worker_memory_mib",
+            self.pdf_worker_memory_mib,
+            MIN_PDF_WORKER_MEMORY_MIB,
+            MAX_PDF_WORKER_MEMORY_MIB,
+        )?;
+        within(
+            "rag.pdf_worker_cpu_seconds",
+            self.pdf_worker_cpu_seconds,
+            1,
+            MAX_PDF_WORKER_CPU_SECONDS,
+        )?;
+        match &self.pdf_worker_path {
+            Some(path) if !path.is_file() => Err(invalid(
+                "rag.pdf_worker_path",
+                "is not a file; build `litellm-pdf-worker` and name it, or leave the key empty",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn isolation(&self) -> &'static str {
+        match self.pdf_worker_path {
+            Some(_) => "worker_process",
+            None => "in_process",
+        }
+    }
+}
+
+const MIN_PDF_BUFFER_BYTES: u64 = 1024 * 1024;
+const MAX_PDF_BUFFER_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PDF_CONCURRENT: usize = 64;
+const MIN_PDF_WORKER_MEMORY_MIB: u64 = 64;
+const MAX_PDF_WORKER_MEMORY_MIB: u64 = 16 * 1024;
+const MAX_PDF_WORKER_CPU_SECONDS: u64 = 600;
+
+fn within<T: PartialOrd + fmt::Display + Copy>(
+    key: &str,
+    value: T,
+    min: T,
+    max: T,
+) -> Result<(), ConfigError> {
+    if value < min || value > max {
+        return Err(invalid(
+            key,
+            format_args!("must be between {min} and {max}"),
+        ));
+    }
+    Ok(())
+}
+
 /// `[telemetry]`: the dedicated metrics port (plan Task 32, D2, D30).
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -2565,6 +2772,7 @@ const MAX_SESSION_MINUTES: u64 = 24 * 60;
 const MAX_RESOURCE_CACHE_SECONDS: u64 = 3600;
 const MAX_RECONCILE_MINUTES: u64 = 24 * 60;
 const MAX_POLL_LEASE_MINUTES: u64 = 60;
+const MAX_RUN_INPUT_TTL_SECONDS: u64 = 24 * 3600;
 const ACL_CACHE_TTL: Duration = Duration::from_secs(30);
 
 fn bounded<'de, D, T>(d: D, max: T, name: &'static str) -> Result<T, D::Error>
@@ -2724,6 +2932,8 @@ pub(crate) struct ResourcesSection {
     cache_ttl_seconds: u64,
     #[serde(deserialize_with = "de_reconcile_minutes")]
     reconcile_interval_minutes: u64,
+    #[serde(deserialize_with = "de_no_deleter_minutes")]
+    no_deleter_timeout_minutes: u64,
     /// The price of one GB of vector store storage for one day, as a decimal string. Without it
     /// the storage meter has no rate and charges nothing (it logs each resource it could not
     /// charge).
@@ -2736,6 +2946,7 @@ impl Default for ResourcesSection {
         ResourcesSection {
             cache_ttl_seconds: 30,
             reconcile_interval_minutes: 5,
+            no_deleter_timeout_minutes: 60,
             vector_store_gb_day_price: None,
         }
     }
@@ -2759,6 +2970,10 @@ fn de_reconcile_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error
     bounded(d, MAX_RECONCILE_MINUTES, "reconcile_interval_minutes")
 }
 
+fn de_no_deleter_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, MAX_RECONCILE_MINUTES, "no_deleter_timeout_minutes")
+}
+
 impl ResourcesSection {
     pub(crate) fn vector_store_gb_day_price(&self) -> Option<Decimal> {
         self.vector_store_gb_day_price
@@ -2769,6 +2984,9 @@ impl ResourcesSection {
             cache_ttl: Duration::from_secs(self.cache_ttl_seconds),
             reconcile_interval: Duration::from_secs(
                 self.reconcile_interval_minutes.saturating_mul(60),
+            ),
+            no_deleter_timeout: Duration::from_secs(
+                self.no_deleter_timeout_minutes.saturating_mul(60),
             ),
             ..ResourcesConfig::default()
         }
@@ -2781,12 +2999,17 @@ impl ResourcesSection {
 pub(crate) struct JobsSection {
     #[serde(deserialize_with = "de_poll_lease_minutes")]
     poll_lease_minutes: u64,
+    /// How long an assistants run that stopped for tool outputs waits for them, in seconds (1 to
+    /// 86400), unless the provider expires the run first.
+    #[serde(deserialize_with = "de_run_input_ttl")]
+    assistants_run_input_ttl: u64,
 }
 
 impl Default for JobsSection {
     fn default() -> Self {
         JobsSection {
             poll_lease_minutes: 2,
+            assistants_run_input_ttl: JobsConfig::default().assistants_run_input_ttl.as_secs(),
         }
     }
 }
@@ -2795,10 +3018,15 @@ fn de_poll_lease_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Erro
     bounded(d, MAX_POLL_LEASE_MINUTES, "poll_lease_minutes")
 }
 
+fn de_run_input_ttl<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, MAX_RUN_INPUT_TTL_SECONDS, "assistants_run_input_ttl")
+}
+
 impl JobsSection {
     pub(crate) fn jobs_config(&self) -> JobsConfig {
         JobsConfig {
             poll_lease: Duration::from_secs(self.poll_lease_minutes.saturating_mul(60)),
+            assistants_run_input_ttl: Duration::from_secs(self.assistants_run_input_ttl),
             ..JobsConfig::default()
         }
     }

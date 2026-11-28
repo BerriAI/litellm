@@ -82,6 +82,7 @@ fn bedrock_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> BedrockDeps {
         prices: Arc::clone(&deps.prices),
         clock: Arc::clone(&deps.clock),
         ids: Arc::clone(&ollama.ids),
+        estimate_margin_permille: deps.estimate_margin_permille,
     }
 }
 
@@ -129,7 +130,7 @@ pub(crate) fn build(
         litellm_infra_providers_anthropic::all(anthropic_deps(deps, &anthropic_betas), skills),
         litellm_infra_providers_openai::all(deps, openai)?,
         litellm_infra_providers_google::all(google.clone(), google_native),
-        litellm_infra_providers_aws::all(bedrock),
+        litellm_infra_providers_aws::all(bedrock)?,
         litellm_infra_providers_azure_ai::all(deps)?,
         litellm_infra_providers_compat::all(deps, specs)?,
     ]

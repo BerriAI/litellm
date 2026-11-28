@@ -1,0 +1,1091 @@
+//! Serving A2A requests (plan P9 Task 30, design §8.23.7) over the rig's real ledger, PostgreSQL,
+//! Redis and the real A2A client with its URL policy.
+//!
+//! D2 exception: the agent is a local server that records what it receives and answers what the
+//! test says, and the credential an agent refers to comes from a typed `PassthroughCredentials`
+//! stand-in that returns a fixed header. The registry lookup, authorization, header composition,
+//! admission, dispatch, streaming and settlement run for real.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use axum::Router;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use litellm_app::admission::AdmissionFailure;
+use litellm_app::agents::{
+    AgentBody, AgentCallConfig, AgentCallParts, AgentCaller, AgentRequest, AgentResponse,
+};
+use litellm_app::auth::Principal;
+use litellm_app::error::AppError;
+use litellm_domain::billing::{BillingEvent, SettlementBasis};
+use litellm_domain::ids::{AgentId, CredentialId, GrantId, OrgId, RequestId, UserId};
+use litellm_domain::limits::{Budget, BudgetPeriod};
+use litellm_domain::money::{Money, UnitPrice};
+use litellm_domain::platform::agent::price::AgentPrice;
+use litellm_domain::platform::agent::record::{Agent, AgentSpec, CardVersion};
+use litellm_domain::resource::TargetRef;
+use litellm_domain::usage::UsageSource;
+use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
+use litellm_infra_a2a::{A2aLimits, HttpA2aClient};
+use litellm_infra_http::{HttpClients, HttpConfig};
+use litellm_ports::billing::SettleItem;
+use litellm_ports::config::Grantee;
+use litellm_ports::idempotency::IdempotencyKey;
+use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
+use litellm_ports::platform::{AgentGrant, AgentRepo, AgentRepoError, AgentScope, Created};
+use litellm_ports::provider::ResolvedCredentials;
+use litellm_ports::tenancy::AuditEntry;
+use litellm_test_suite::recording_server::{RecordingServer, Reply};
+use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
+
+use super::service::{
+    Env, Repo, audit_entry, credential, env_with, insert_direct, principal, spec,
+};
+use crate::app::admission::e2e::{Setup, policy};
+use crate::support::bounded;
+
+const AGENT_SECRET: &str = "agent-held-credential-91c4";
+const CLIENT_SECRET: &str = "client-presented-token-5d20";
+const GATEWAY: &str = "https://gw.example.com/a2a/planner";
+
+pub(super) fn dec(text: &str) -> Decimal {
+    text.parse().unwrap()
+}
+
+struct Creds {
+    owners: Mutex<Vec<Option<OrgId>>>,
+}
+
+impl PassthroughCredentials for Creds {
+    fn resolve<'a>(
+        &'a self,
+        owner: Option<OrgId>,
+        _: CredentialId,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>> {
+        self.owners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(owner);
+        Box::pin(std::future::ready(Ok(ResolvedCredentials::Header {
+            name: axum::http::HeaderName::from_static("x-agent-key"),
+            value: SecretValue::new(AGENT_SECRET),
+        })))
+    }
+}
+
+pub(super) struct World {
+    pub(super) env: Env,
+    pub(super) server: RecordingServer,
+    pub(super) caller: AgentCaller<Repo>,
+    pub(super) principal: Arc<Principal>,
+    creds: Arc<Creds>,
+}
+
+fn client(limits: A2aLimits) -> Arc<HttpA2aClient> {
+    let clients = Arc::new(HttpClients::new(HttpConfig::default()).unwrap());
+    Arc::new(HttpA2aClient::new(
+        clients,
+        vec!["127.0.0.0/8".parse().unwrap()],
+        limits,
+    ))
+}
+
+fn parts_of(
+    env: &Env,
+    limits: A2aLimits,
+    forward_timeout: Duration,
+) -> (AgentCallParts<Repo>, Arc<Creds>) {
+    let creds = Arc::new(Creds {
+        owners: Mutex::new(Vec::new()),
+    });
+    let services = env.rig.services();
+    let parts = AgentCallParts {
+        repo: Arc::new(env.repo.clone()),
+        client: client(limits),
+        credentials: Arc::clone(&creds) as Arc<dyn PassthroughCredentials>,
+        admission: Arc::clone(&services.admission),
+        snapshot: services.snapshot.clone(),
+        tasks: services.tasks.clone(),
+        cfg: AgentCallConfig {
+            settle_retries: 2,
+            forward_timeout,
+        },
+    };
+    (parts, creds)
+}
+
+async fn world(case: &str) -> World {
+    world_with(
+        case,
+        Setup::default(),
+        A2aLimits::default(),
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+pub(super) async fn world_with(
+    case: &str,
+    setup: Setup,
+    limits: A2aLimits,
+    forward_timeout: Duration,
+) -> World {
+    let env = env_with(case, setup).await;
+    let server = RecordingServer::start().await.unwrap();
+    let (parts, creds) = parts_of(&env, limits, forward_timeout);
+    let caller = AgentCaller::new(parts);
+    let principal = principal(&env).await;
+    World {
+        env,
+        server,
+        caller,
+        principal,
+        creds,
+    }
+}
+
+impl World {
+    pub(super) fn spec_of(&self, name: &str) -> AgentSpec {
+        let url = format!("{}/", self.server.base_url());
+        AgentSpec {
+            backend_url: Some(url.clone()),
+            card_version: CardVersion::V0_3,
+            card: json!({"name": name, "url": url, "protocolVersion": "0.3"}),
+            ..spec(None, name)
+        }
+    }
+
+    async fn grant(&self, agent: AgentId) {
+        self.env
+            .repo
+            .grant(
+                &audit_entry(),
+                GrantId::new(Ulid::new()),
+                agent,
+                Grantee::Org(self.env.org),
+                self.env.rig.stack.fx.owner,
+            )
+            .await
+            .unwrap();
+    }
+
+    pub(super) async fn add(&self, spec: AgentSpec) -> AgentId {
+        let id = insert_direct(&self.env, &spec).await;
+        self.grant(id).await;
+        id
+    }
+
+    pub(super) async fn call(
+        &self,
+        agent: &str,
+        body: &Value,
+        headers: &[(&str, &str)],
+    ) -> Result<AgentResponse, AppError> {
+        self.caller
+            .call(
+                &self.principal,
+                agent,
+                request(body, headers, CancellationToken::new()),
+            )
+            .await
+    }
+
+    pub(super) fn settled(&self) -> Vec<SettleItem> {
+        self.env
+            .rig
+            .settled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) async fn settled_count(&self, count: usize) -> Vec<SettleItem> {
+        for _ in 0..500 {
+            let items = self.settled();
+            if items.len() >= count {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the call did not settle");
+    }
+
+    pub(super) async fn close(self) {
+        self.env.rig.close().await;
+    }
+}
+
+pub(super) fn request(
+    body: &Value,
+    headers: &[(&str, &str)],
+    cancel: CancellationToken,
+) -> AgentRequest {
+    AgentRequest {
+        headers: headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        body: Bytes::from(body.to_string()),
+        gateway_url: GATEWAY.to_owned(),
+        request_id: RequestId::from_ulid(Ulid::new()),
+        cancel,
+    }
+}
+
+pub(super) fn rpc(method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+}
+
+pub(super) fn message(method: &str) -> Value {
+    rpc(
+        method,
+        json!({"message": {"role": "user", "messageId": "m1", "parts": [{"kind": "text", "text": "hello agent"}]}}),
+    )
+}
+
+pub(super) fn answer() -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "message", "messageId": "a1", "role": "agent",
+        "parts": [{"kind": "text", "text": "hello caller"}]}})
+}
+
+pub(super) fn flat(price: &str) -> AgentPrice {
+    AgentPrice {
+        cost_per_query: Some(UnitPrice::new(dec(price)).unwrap()),
+        ..AgentPrice::default()
+    }
+}
+
+pub(super) fn json_body(response: AgentResponse) -> (u16, Value) {
+    match response.body {
+        AgentBody::Json { status, value } => (status, value),
+        AgentBody::Sse(_) => panic!("an event stream where a JSON answer was expected"),
+    }
+}
+
+async fn frames(response: AgentResponse) -> Vec<Value> {
+    let AgentBody::Sse(mut stream) = response.body else {
+        panic!("a JSON answer where an event stream was expected");
+    };
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        let payload = text.strip_prefix("data: ").unwrap().trim_end();
+        out.push(serde_json::from_str(payload).unwrap());
+    }
+    out
+}
+
+pub(super) fn basis(item: &SettleItem) -> Option<SettlementBasis> {
+    match &item.event {
+        BillingEvent::Settle { basis } => Some(*basis),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn message_send_goes_to_the_agent_and_is_billed_at_its_flat_price_as_contract_estimated() {
+    bounded(async {
+        let w = world("a2a_send").await;
+        let mut v03 = w.spec_of("planner");
+        v03.price = Some(flat("0.25"));
+        let planner = w.add(v03).await;
+        let mut v10 = w.spec_of("modern");
+        v10.card_version = CardVersion::V1_0;
+        w.add(v10).await;
+        w.server.queue(Reply::json(200, &answer()));
+
+        let body = message("message/send");
+        let (status, value) = json_body(w.call("planner", &body, &[]).await.unwrap());
+        assert_eq!((status, &value), (200, &answer()));
+        let seen = w.server.requests();
+        assert_eq!(seen.len(), 1, "one request, no card fetch");
+        assert_eq!(seen[0].json()["method"], "message/send");
+        assert_eq!(seen[0].json()["params"], body["params"]);
+
+        let items = w.settled();
+        assert_eq!(items.len(), 1);
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::ContractEstimated));
+        assert_eq!(items[0].cost.total, Money::new(dec("0.25")));
+        match &items[0].usage_detail {
+            UsageDetail::Service {
+                family,
+                target,
+                usage,
+                ..
+            } => {
+                assert_eq!(*family, EndpointFamily::A2a);
+                assert_eq!(*target, TargetRef::Agent(planner));
+                assert_eq!(usage.usage_source, UsageSource::Estimated);
+                assert_eq!(usage.requests, 1);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        w.server.queue(Reply::json(200, &answer()));
+        w.call("modern", &message("message/send"), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            w.server.requests()[1].json()["method"],
+            "SendMessage",
+            "an agent that speaks 1.0 is called with the 1.0 method name"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_error_answer_from_the_agent_is_returned_and_bills_nothing() {
+    bounded(async {
+        let w = world("a2a_error_answer").await;
+        let mut priced = w.spec_of("planner");
+        priced.price = Some(flat("0.25"));
+        w.add(priced).await;
+        let refusal = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": "task not found"}});
+        w.server.queue(Reply::json(200, &refusal));
+        let (status, value) = json_body(w.call("planner", &message("message/send"), &[]).await.unwrap());
+        assert_eq!((status, value), (200, refusal));
+        let items = w.settled();
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::ProvenZero));
+        assert_eq!(items[0].cost.total, Money::ZERO);
+
+        w.server.queue(Reply::json(500, &json!({})));
+        let (status, _) = json_body(w.call("planner", &message("message/send"), &[]).await.unwrap());
+        assert_eq!(status, 502);
+        let items = w.settled();
+        assert_eq!(basis(&items[1]), Some(SettlementBasis::ProvenZero));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_agent_the_caller_cannot_reach_is_not_found_and_never_called() {
+    bounded(async {
+        let w = world("a2a_reach").await;
+        let granted = w.add(w.spec_of("granted")).await;
+        let ungranted = insert_direct(&w.env, &w.spec_of("ungranted")).await;
+        let mut off = w.spec_of("disabled");
+        off.enabled = false;
+        let disabled = w.add(off).await;
+
+        for (key, expected_ok) in [
+            ("granted".to_owned(), true),
+            (granted.to_string(), true),
+            ("ungranted".to_owned(), false),
+            (ungranted.to_string(), false),
+            ("disabled".to_owned(), false),
+            (disabled.to_string(), false),
+            (AgentId::new(Ulid::new()).to_string(), false),
+            ("no-such-agent".to_owned(), false),
+        ] {
+            let result = w.call(&key, &message("message/send"), &[]).await;
+            match (expected_ok, result) {
+                (true, Ok(_)) => {}
+                (false, Err(AppError::NotFound)) => {}
+                (_, other) => panic!("{key}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            w.server.requests().len(),
+            2,
+            "only the granted agent was called"
+        );
+        for key in ["ungranted", "disabled"] {
+            let card = w.caller.card(&w.principal, key, GATEWAY, &[]).await;
+            assert!(matches!(card, Err(AppError::NotFound)), "{key}");
+        }
+        w.close().await;
+    })
+    .await;
+}
+
+struct Down;
+
+fn down() -> AgentRepoError {
+    AgentRepoError::Db("down".to_owned())
+}
+
+impl AgentRepo for Down {
+    async fn create(
+        &self,
+        _: &AuditEntry,
+        _: AgentId,
+        _: &AgentSpec,
+        _: Option<UserId>,
+        _: Option<&IdempotencyKey>,
+    ) -> Result<Created, AgentRepoError> {
+        Err(down())
+    }
+    async fn get(&self, _: AgentId) -> Result<Option<Agent>, AgentRepoError> {
+        Err(down())
+    }
+    async fn list_all(&self) -> Result<Vec<Agent>, AgentRepoError> {
+        Err(down())
+    }
+    async fn list_visible(&self, _: AgentScope) -> Result<Vec<Agent>, AgentRepoError> {
+        Err(down())
+    }
+    async fn update(
+        &self,
+        _: &AuditEntry,
+        _: AgentId,
+        _: u64,
+        _: &AgentSpec,
+    ) -> Result<u64, AgentRepoError> {
+        Err(down())
+    }
+    async fn make_public(&self, _: &AuditEntry, _: AgentId, _: u64) -> Result<u64, AgentRepoError> {
+        Err(down())
+    }
+    async fn delete(&self, _: &AuditEntry, _: AgentId) -> Result<(), AgentRepoError> {
+        Err(down())
+    }
+    async fn record_kill_switch(
+        &self,
+        _: &AuditEntry,
+        _: AgentId,
+        _: &Value,
+        _: bool,
+    ) -> Result<(), AgentRepoError> {
+        Err(down())
+    }
+    async fn grant(
+        &self,
+        _: &AuditEntry,
+        _: GrantId,
+        _: AgentId,
+        _: Grantee,
+        _: UserId,
+    ) -> Result<(), AgentRepoError> {
+        Err(down())
+    }
+    async fn revoke_grant(
+        &self,
+        _: &AuditEntry,
+        _: AgentId,
+        _: GrantId,
+    ) -> Result<(), AgentRepoError> {
+        Err(down())
+    }
+    async fn grants(&self, _: AgentId) -> Result<Vec<AgentGrant>, AgentRepoError> {
+        Err(down())
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_registry_that_cannot_answer_is_a_503_and_nothing_is_sent() {
+    bounded(async {
+        let w = world("a2a_registry_down").await;
+        let id = w.add(w.spec_of("planner")).await;
+        let (parts, _) = parts_of(&w.env, A2aLimits::default(), Duration::from_secs(60));
+        let blind = AgentCaller::new(AgentCallParts {
+            repo: Arc::new(Down),
+            client: parts.client,
+            credentials: parts.credentials,
+            admission: parts.admission,
+            snapshot: parts.snapshot,
+            tasks: parts.tasks,
+            cfg: parts.cfg,
+        });
+        let request = request(&message("message/send"), &[], CancellationToken::new());
+        let result = blind.call(&w.principal, &id.to_string(), request).await;
+        assert!(
+            matches!(
+                result,
+                Err(AppError::Admission(
+                    AdmissionFailure::PersistenceUnavailable
+                ))
+            ),
+            "{result:?}"
+        );
+        let card = blind.card(&w.principal, "planner", GATEWAY, &[]).await;
+        assert!(matches!(
+            card,
+            Err(AppError::Admission(
+                AdmissionFailure::PersistenceUnavailable
+            ))
+        ));
+        assert!(w.server.requests().is_empty());
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_hard_budget_denies_before_dispatch_and_an_unbounded_token_price_is_refused() {
+    bounded(async {
+        let budget = Budget {
+            hard_limit: Some(Money::new(dec("5"))),
+            soft_limit: None,
+            period: BudgetPeriod::Month,
+        };
+        let setup = Setup {
+            team_policy: Some(policy(Some(budget), None)),
+            ..Setup::default()
+        };
+        let w = world_with(
+            "a2a_budget",
+            setup,
+            A2aLimits::default(),
+            Duration::from_secs(60),
+        )
+        .await;
+        let mut dear = w.spec_of("dear");
+        dear.price = Some(flat("6"));
+        w.add(dear).await;
+        let mut metered = w.spec_of("metered");
+        metered.price = metered_price();
+        w.add(metered).await;
+        let mut capped = w.spec_of("capped");
+        capped.price = metered_price();
+        capped.limit_policy = Some(json!({"max_output_tokens": 1000}));
+        w.add(capped).await;
+
+        let denied = w
+            .call("dear", &message("message/send"), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                denied,
+                AppError::Admission(AdmissionFailure::BudgetExceeded { .. })
+            ),
+            "{denied:?}"
+        );
+        let unbounded = w
+            .call("metered", &message("message/send"), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                unbounded,
+                AppError::Admission(AdmissionFailure::Unboundable(_))
+            ),
+            "{unbounded:?}"
+        );
+        assert!(w.server.requests().is_empty(), "nothing was dispatched");
+
+        w.server.queue(Reply::json(200, &answer()));
+        let (status, _) = json_body(
+            w.call("capped", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        let items = w.settled();
+        let capped_bound = Money::new(dec("0.001"));
+        assert!(items.last().unwrap().cost.total.amount() <= capped_bound.amount());
+        w.close().await;
+    })
+    .await;
+}
+
+fn metered_price() -> Option<AgentPrice> {
+    Some(AgentPrice {
+        output_cost_per_token: Some(UnitPrice::new(dec("0.000001")).unwrap()),
+        ..AgentPrice::default()
+    })
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn client_headers_never_reach_the_agent_and_its_own_credential_wins() {
+    bounded(async {
+        let w = world("a2a_headers").await;
+        let mut headed = w.spec_of("planner");
+        headed.credential_id = Some(credential(&w.env, None, AGENT_SECRET).await);
+        headed.static_headers = [
+            ("x-static".to_owned(), "static-value".to_owned()),
+            ("x-agent-key".to_owned(), "static-loses".to_owned()),
+        ]
+        .into();
+        headed.passthrough_headers = vec!["x-forward-me".to_owned()];
+        w.add(headed).await;
+        w.server.queue(Reply::json(200, &answer()));
+        let bearer = format!("Bearer {CLIENT_SECRET}");
+        let headers = [
+            ("authorization", bearer.as_str()),
+            ("cookie", "session=client-cookie"),
+            ("x-litellm-spoof", "1"),
+            ("x-litellm-user-id", "spoofed-user"),
+            ("x-forward-me", "yes"),
+            ("x-not-declared", "nope"),
+        ];
+        w.call("planner", &message("message/send"), &headers)
+            .await
+            .unwrap();
+
+        let seen = &w.server.requests()[0];
+        assert_eq!(seen.header("x-agent-key"), Some(AGENT_SECRET));
+        assert_eq!(seen.header("x-static"), Some("static-value"));
+        assert_eq!(seen.header("x-forward-me"), Some("yes"));
+        for name in [
+            "authorization",
+            "cookie",
+            "x-litellm-spoof",
+            "x-not-declared",
+        ] {
+            assert_eq!(seen.header(name), None, "{name}");
+        }
+        assert_ne!(seen.header("x-litellm-user-id"), Some("spoofed-user"));
+        assert!(seen.header("x-litellm-team-id").is_some());
+        let text = format!("{:?}", seen.headers);
+        assert!(
+            !text.contains(CLIENT_SECRET) && !text.contains("static-loses"),
+            "{text}"
+        );
+        assert_eq!(
+            *w.creds.owners.lock().unwrap(),
+            vec![None],
+            "a global agent resolves its credential as the platform's"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn message_stream_relays_events_and_settles_when_the_stream_has_ended() {
+    bounded(async {
+        let w = world("a2a_stream").await;
+        let mut priced = w.spec_of("planner");
+        priced.price = Some(flat("0.5"));
+        w.add(priced).await;
+        let first =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
+        let last =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "status-update", "final": true}})
+                .to_string();
+        w.server.queue(Reply::sse(&[&first, &last]));
+        let response = w
+            .call("planner", &message("message/stream"), &[])
+            .await
+            .unwrap();
+        let events = frames(response).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["result"]["id"], "t1");
+        let items = w.settled();
+        assert_eq!(items.len(), 1, "the stream ended after the settlement ran");
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::ContractEstimated));
+        assert_eq!(items[0].cost.total, Money::new(dec("0.5")));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_error_after_the_first_event_ends_the_stream_with_an_error_event_and_partial_evidence() {
+    bounded(async {
+        let limits = A2aLimits {
+            sse_event_bytes: 200,
+            ..A2aLimits::default()
+        };
+        let w = world_with(
+            "a2a_stream_cut",
+            Setup::default(),
+            limits,
+            Duration::from_secs(60),
+        )
+        .await;
+        let mut priced = w.spec_of("planner");
+        priced.price = Some(flat("0.5"));
+        w.add(priced).await;
+        let small =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
+        let huge =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"text": "x".repeat(400)}}).to_string();
+        w.server.queue(Reply::sse(&[&small, &huge]));
+        let response = w
+            .call("planner", &message("message/stream"), &[])
+            .await
+            .unwrap();
+        let events = frames(response).await;
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0]["result"]["id"], "t1");
+        assert_eq!(events[1]["error"]["code"], -32603);
+        let items = w.settled();
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::PartialEvidence));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_that_fails_before_its_first_event_is_an_error_response_and_bills_nothing() {
+    bounded(async {
+        let w = world("a2a_stream_refused").await;
+        let mut priced = w.spec_of("planner");
+        priced.price = Some(flat("0.5"));
+        w.add(priced).await;
+        w.server.queue(Reply::json(500, &json!({})));
+        let (status, value) = json_body(
+            w.call("planner", &message("message/stream"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 502);
+        assert_eq!(value["error"]["code"], -32603);
+        let items = w.settled();
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::ProvenZero));
+        assert_eq!(items[0].cost.total, Money::ZERO);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_client_that_leaves_mid_stream_settles_partial_evidence() {
+    bounded(async {
+        let w = world("a2a_stream_gone").await;
+        let mut priced = w.spec_of("planner");
+        priced.price = Some(flat("0.5"));
+        w.add(priced).await;
+        let event =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
+        w.server.queue(Reply::sse(&[&event, &event, &event]));
+        let response = w
+            .call("planner", &message("message/stream"), &[])
+            .await
+            .unwrap();
+        let AgentBody::Sse(mut stream) = response.body else {
+            panic!("an event stream was expected");
+        };
+        assert!(stream.next().await.is_some());
+        drop(stream);
+        let items = w.settled_count(1).await;
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::PartialEvidence));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn forwarded_methods_are_not_billed_and_push_urls_must_be_https_and_public() {
+    bounded(async {
+        let w = world("a2a_push").await;
+        let mut priced = w.spec_of("planner");
+        priced.price = Some(flat("0.5"));
+        w.add(priced).await;
+        let set = |url: &str| {
+            rpc(
+                "tasks/pushNotificationConfig/set",
+                json!({"taskId": "t1", "pushNotificationConfig": {"url": url}}),
+            )
+        };
+        for url in [
+            "http://hooks.example.com/x",
+            "https://127.0.0.1/x",
+            "https://169.254.169.254/x",
+            "not a url",
+        ] {
+            let (status, value) = json_body(w.call("planner", &set(url), &[]).await.unwrap());
+            assert_eq!(
+                (status, value["error"]["code"].clone()),
+                (400, json!(-32602)),
+                "{url}"
+            );
+        }
+        assert!(
+            w.server.requests().is_empty(),
+            "no refused url reached the agent"
+        );
+
+        w.server.queue(Reply::json(
+            200,
+            &json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ));
+        let (status, _) = json_body(
+            w.call("planner", &set("https://hooks.example.com/x"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(
+            w.server.requests()[0].json()["method"],
+            "tasks/pushNotificationConfig/set"
+        );
+        assert!(w.settled().is_empty(), "a forwarded method is not billed");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_forwarded_method_that_outlasts_the_forward_timeout_is_a_504() {
+    bounded(async {
+        assert_eq!(
+            AgentCallConfig::default().forward_timeout,
+            Duration::from_secs(60)
+        );
+        let w = world_with(
+            "a2a_forward_timeout",
+            Setup::default(),
+            A2aLimits::default(),
+            Duration::from_millis(300),
+        )
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slow = tokio::spawn(async move {
+            let app = Router::new().fallback(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                "late"
+            });
+            if let Err(error) = axum::serve(listener, app).await {
+                eprintln!("slow agent stopped: {error}");
+            }
+        });
+        let mut slow_agent = w.spec_of("slow");
+        let url = format!("http://{addr}/");
+        slow_agent.backend_url = Some(url.clone());
+        slow_agent.card = json!({"name": "slow", "url": url});
+        w.add(slow_agent).await;
+        let started = std::time::Instant::now();
+        let (status, value) = json_body(
+            w.call("slow", &rpc("tasks/get", json!({"id": "t1"})), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 504);
+        assert_eq!(value["error"]["code"], -32603);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        slow.abort();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_extended_card_is_served_with_the_gateway_address_and_no_backend_address() {
+    bounded(async {
+        let w = world("a2a_extended_card").await;
+        w.add(w.spec_of("planner")).await;
+        let extended = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "name": "planner", "url": "http://backend.internal/",
+            "additionalInterfaces": [{"url": "http://backend.internal/alt", "transport": "JSONRPC"}],
+            "skills": []}});
+        w.server.queue(Reply::json(200, &extended));
+        let (status, value) = json_body(
+            w.call("planner", &rpc("agent/getAuthenticatedExtendedCard", json!({})), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(value["result"]["url"], GATEWAY);
+        assert!(!value.to_string().contains("backend.internal"), "{value}");
+        let card = w.caller.card(&w.principal, "planner", GATEWAY, &[]).await.unwrap();
+        assert_eq!(card["url"], GATEWAY);
+        assert!(!card.to_string().contains(&w.server.base_url()), "{card}");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn agents_the_gateway_cannot_serve_faithfully_are_refused_before_any_call() {
+    bounded(async {
+        let w = world("a2a_refused").await;
+        let mut bridged = w.spec_of("bridged");
+        bridged.backend_kind = "langgraph".to_owned();
+        w.add(bridged).await;
+        let mut guarded = w.spec_of("guarded");
+        guarded.guardrails = vec!["pii".to_owned()];
+        w.add(guarded).await;
+        let mut traced = w.spec_of("traced");
+        traced.require_trace_id = true;
+        w.add(traced).await;
+
+        for (name, status) in [("bridged", 501), ("guarded", 503), ("traced", 400)] {
+            let (got, value) =
+                json_body(w.call(name, &message("message/send"), &[]).await.unwrap());
+            assert_eq!(got, status, "{name}");
+            assert!(value["error"]["code"].is_i64());
+        }
+        assert!(w.server.requests().is_empty());
+        w.server.queue(Reply::json(200, &answer()));
+        let (status, _) = json_body(
+            w.call(
+                "traced",
+                &message("message/send"),
+                &[("x-litellm-trace-id", "trace-1")],
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(
+            w.server.requests()[0].header("x-litellm-trace-id"),
+            Some("trace-1")
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn malformed_json_rpc_requests_are_refused_with_the_rpc_error_codes() {
+    bounded(async {
+        let w = world("a2a_malformed").await;
+        w.add(w.spec_of("planner")).await;
+        let cases = [
+            (
+                json!({"jsonrpc": "1.0", "id": 4, "method": "message/send", "params": {}}),
+                -32600,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 4, "method": "no/such", "params": {}}),
+                -32601,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 4, "method": "message/send", "params": []}),
+                -32602,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 4, "method": "message/send", "params": {}}),
+                -32602,
+            ),
+        ];
+        for (body, code) in cases {
+            let (status, value) = json_body(w.call("planner", &body, &[]).await.unwrap());
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(value["error"]["code"], code, "{body}");
+            assert_eq!(value["id"], 4);
+        }
+        let not_json = AgentRequest {
+            body: Bytes::from_static(b"{"),
+            ..request(&Value::Null, &[], CancellationToken::new())
+        };
+        let response = w
+            .caller
+            .call(&w.principal, "planner", not_json)
+            .await
+            .unwrap();
+        assert_eq!(json_body(response).0, 400);
+        assert!(w.server.requests().is_empty());
+        w.close().await;
+    })
+    .await;
+}
+
+async fn slow_agent(w: &World, name: &str) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let app = Router::new().fallback(|| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            "late"
+        });
+        if let Err(error) = axum::serve(listener, app).await {
+            eprintln!("slow agent stopped: {error}");
+        }
+    });
+    let mut agent = w.spec_of(name);
+    let url = format!("http://{addr}/");
+    agent.backend_url = Some(url.clone());
+    agent.card = json!({"name": name, "url": url});
+    agent.price = Some(flat("0.5"));
+    w.add(agent).await;
+    task
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_client_that_leaves_while_the_stream_opens_settles_partial_evidence_not_unsent() {
+    bounded(async {
+        let w = world("a2a_stream_open_cancel").await;
+        let slow = slow_agent(&w, "slow").await;
+        let cancel = CancellationToken::new();
+        let later = cancel.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            later.cancel();
+        });
+        let request = request(&message("message/stream"), &[], cancel);
+        let response = w.caller.call(&w.principal, "slow", request).await.unwrap();
+        assert_eq!(json_body(response).0, 499);
+        let items = w.settled_count(1).await;
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::PartialEvidence));
+        assert!(
+            items[0].cost.total != Money::ZERO,
+            "the request may have reached the agent"
+        );
+        canceller.abort();
+        slow.abort();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_relayed_resubscribe_stream_holds_a_concurrency_permit_until_it_ends() {
+    bounded(async {
+        let rate = litellm_domain::limits::RateLimits {
+            max_concurrency: Some(1),
+            ..crate::app::admission::e2e::rates(None, None, Some(1))
+        };
+        let setup = Setup {
+            key_policy: Some(policy(None, Some(rate))),
+            ..Setup::default()
+        };
+        let w = world_with(
+            "a2a_resubscribe_permit",
+            setup,
+            A2aLimits::default(),
+            Duration::from_secs(60),
+        )
+        .await;
+        w.add(w.spec_of("planner")).await;
+        let event =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
+        w.server.queue(Reply::sse(&[&event, &event]));
+        let resubscribe = rpc("tasks/resubscribe", json!({"id": "t1"}));
+        let first = w.call("planner", &resubscribe, &[]).await.unwrap();
+        let AgentBody::Sse(mut stream) = first.body else {
+            panic!("an event stream was expected");
+        };
+        assert!(stream.next().await.is_some());
+        let refused = w.call("planner", &resubscribe, &[]).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                AppError::Admission(AdmissionFailure::RateLimited(_))
+            ),
+            "{refused:?}"
+        );
+        while stream.next().await.is_some() {}
+        drop(stream);
+        w.server.queue(Reply::sse(&[&event]));
+        let again = w.call("planner", &resubscribe, &[]).await;
+        assert!(
+            again.is_ok(),
+            "the permit came back when the stream ended: {again:?}"
+        );
+        assert!(w.settled().is_empty(), "a resubscribe is not billed");
+        w.close().await;
+    })
+    .await;
+}

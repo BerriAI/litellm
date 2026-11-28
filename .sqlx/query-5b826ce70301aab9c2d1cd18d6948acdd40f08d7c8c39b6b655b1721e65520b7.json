@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sandbox_profiles\n                  SET backend = $2, image = $3, cpu = $4, memory_mib = $5, disk_mib = $6, pids = $7,\n                      max_session_seconds = $8, max_turn_seconds = $9, egress_policy = $10,\n                      allowed_harnesses = $11, price_per_second = $12, price_per_session = $13,\n                      version = version + 1, updated_at = now()\n                WHERE id = $1\n            RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Numeric",
+        "Int8",
+        "Int8",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Jsonb",
+        "TextArray",
+        "Numeric",
+        "Numeric"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5b826ce70301aab9c2d1cd18d6948acdd40f08d7c8c39b6b655b1721e65520b7"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE search_tools SET deleted_at = now(), updated_at = now(),\n                    version = version + 1\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "804d64cd9362e8c896770e4d02db0a83d41fffd15d0f29c9ad9b52ddfeb39122"
+}

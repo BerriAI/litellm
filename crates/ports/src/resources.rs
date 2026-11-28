@@ -249,6 +249,20 @@ pub trait ResourceRepo: Send + Sync {
         id: &'a ManagedId,
     ) -> BoxFuture<'a, Result<Vec<GroupBound>, ResourceStoreError>>;
 
+    /// Keeps the sealed lines of the batch input file `id`, once.
+    fn put_batch_input<'a>(
+        &'a self,
+        id: &'a ManagedId,
+        lines: SealedBytes,
+    ) -> BoxFuture<'a, Result<(), ResourceStoreError>>;
+
+    /// The sealed lines kept for the batch input file `id`; `None` when none were kept or the
+    /// file is being deleted.
+    fn batch_input_of<'a>(
+        &'a self,
+        id: &'a ManagedId,
+    ) -> BoxFuture<'a, Result<Option<SealedBytes>, ResourceStoreError>>;
+
     /// The bytes the owner's `creating` and `active` resources of `kind` hold.
     fn stored_bytes<'a>(
         &'a self,

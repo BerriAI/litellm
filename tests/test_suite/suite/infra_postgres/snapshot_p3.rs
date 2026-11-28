@@ -217,6 +217,7 @@ async fn group_and_deployment_policies_roundtrip() {
                 version: 1,
                 aliases: Vec::new(),
                 kind: ModelGroupKind::Wildcard,
+                router_profile_id: None,
                 settings: Some(GroupSettings {
                     admission: GroupAdmission::default(),
                     routing: policy.routing.clone(),

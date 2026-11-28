@@ -427,6 +427,8 @@ impl AdminRig {
             name: "ci".to_owned(),
             scopes: BTreeSet::from([KeyScope::Inference]),
             allowed_models: Vec::new(),
+            allowed_prompts: Vec::new(),
+            policies: Vec::new(),
             allowed_tags: Vec::new(),
             default_tags: Vec::new(),
             limit_policy: None,

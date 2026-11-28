@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM blobs WHERE blob_id = $1 AND chunk_no = 2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ed16ddd763747a2cd5874a0efe3531b33f097f82da32040990f928794b8041ea"
+}

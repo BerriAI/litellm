@@ -1,0 +1,48 @@
+# TypeSafe (plan P9 Task 15c, design §8.23.3): a decisions-only provider on the SystemOne wire. Evidence: reference litellm/llms/typesafe/decisions/transformation.py and litellm/llms/base_llm/decisions/transformation.py (pre-rewrite gateway), no vendor documentation was read.
+# The reference opens images, assets and box questions with the request header typesafe-danger-zone-images. Here a caller's header never widens what is sent upstream under the deployment's credential, so the opt-in is the deployment parameter danger_zone_images (the long-context limit header is not modelled). A messages input is sent as a state with its png and jpeg images as assets.
+schema_version = 1
+id = "typesafe"
+display_name = "TypeSafe"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.typesafe.ai"
+base_url_override = "deployment"
+
+[endpoint.paths]
+decisions = "/v1/systemone"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.decisions]
+units = "tokens"
+native = "typesafe_decisions"
+
+[services.decisions.images]
+requires_param = "danger_zone_images"
+assets = true
+media_types = ["image/png", "image/jpeg", "image/jpg"]

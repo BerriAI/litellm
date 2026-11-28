@@ -64,6 +64,10 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use url::Url;
 
+mod p5_s5a;
+mod p5_s5b;
+mod p5_s5c;
+
 const GEMINI_MODEL: &str = "gemini-2.5-flash";
 const CLAUDE_MODEL: &str = "claude-haiku-4-5";
 const EMBED_MODEL: &str = "text-embedding-005";
@@ -241,6 +245,8 @@ fn bearer() -> ResolvedCredentials {
 
 #[derive(Clone)]
 struct Captured {
+    method: String,
+    raw: String,
     path: String,
     query: Option<String>,
     headers: HeaderMap,
@@ -280,17 +286,34 @@ struct Upstream {
     task: tokio::task::JoinHandle<()>,
 }
 
+struct Route {
+    method: &'static str,
+    path: String,
+    query: Option<&'static str>,
+    reply: Reply,
+}
+
 struct Shared {
     seen: Arc<Mutex<Vec<Captured>>>,
     reply: Reply,
+    routes: Vec<Route>,
 }
 
 impl Upstream {
     async fn start(reply: Reply) -> Upstream {
+        Upstream::serve(reply, Vec::new()).await
+    }
+
+    async fn routed(routes: Vec<Route>) -> Upstream {
+        Upstream::serve(Reply::json(404, &json!({"error": {"code": 404}})), routes).await
+    }
+
+    async fn serve(reply: Reply, routes: Vec<Route>) -> Upstream {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new(Shared {
             seen: Arc::clone(&seen),
             reply,
+            routes,
         });
         let app = Router::new().fallback(handle).with_state(shared);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -328,22 +351,52 @@ impl Drop for Upstream {
 async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response<Body> {
     let (parts, body) = request.into_parts();
     let bytes = axum::body::to_bytes(body, 1 << 24).await.unwrap();
+    let port = parts
+        .headers
+        .get("host")
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.rsplit(':').next())
+        .unwrap_or_default()
+        .to_owned();
+    let (parts_method, parts_path, parts_query) = (
+        parts.method.to_string(),
+        parts.uri.path().to_owned(),
+        parts.uri.query().map(str::to_owned),
+    );
     shared
         .seen
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(Captured {
-            path: parts.uri.path().to_owned(),
-            query: parts.uri.query().map(str::to_owned),
+            method: parts_method.clone(),
+            raw: String::from_utf8_lossy(&bytes).into_owned(),
+            path: parts_path.clone(),
+            query: parts_query.clone(),
             headers: parts.headers,
             body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         });
-    let reply = &shared.reply;
+    let reply = if shared.routes.is_empty() {
+        &shared.reply
+    } else {
+        shared
+            .routes
+            .iter()
+            .find(|route| {
+                route.method == parts_method
+                    && route.path == parts_path
+                    && route.query.is_none_or(|wanted| {
+                        parts_query
+                            .as_deref()
+                            .is_some_and(|actual| actual.contains(wanted))
+                    })
+            })
+            .map_or(&shared.reply, |route| &route.reply)
+    };
     let mut response = Response::builder()
         .status(reply.status)
         .header("content-type", reply.content_type);
     for (name, value) in &reply.headers {
-        response = response.header(*name, *value);
+        response = response.header(*name, value.replace("{port}", &port));
     }
     response.body(Body::from(reply.body.clone())).unwrap()
 }

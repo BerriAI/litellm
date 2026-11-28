@@ -16,6 +16,7 @@ rust_decimal.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
 serde_json_path.workspace = true
+serde_yaml.workspace = true
 serde_path_to_error.workspace = true
 ulid.workspace = true
 url.workspace = true

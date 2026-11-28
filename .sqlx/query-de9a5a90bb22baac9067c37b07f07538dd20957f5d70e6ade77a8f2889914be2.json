@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO idempotency_keys\n                   (principal_id, key, request_sha256, completed, resource_id, expires_at)\n                 VALUES ($1, $2, $3, true, $4, clock_timestamp() + interval '24 hours')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de9a5a90bb22baac9067c37b07f07538dd20957f5d70e6ade77a8f2889914be2"
+}

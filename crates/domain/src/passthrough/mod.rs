@@ -3,5 +3,6 @@
 
 pub mod acl;
 pub mod headers;
+pub mod provider;
 pub mod route;
 pub mod usage;

@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO prompt_versions\n               (id, prompt_id, environment, version_no, template, content_hash, origin,\n                created_by_user_id)\n             VALUES ($1, $2, $3, 1, $4, $5, 'api', $6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e0ddcae8465a0142820f09979025a5e150e40a914d2f65fe89ae76c802c3b382"
+}

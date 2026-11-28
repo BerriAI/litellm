@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_permissions (id, subject_kind, subject_id, servers, toolsets, tool_block)\n             VALUES ($1, $2, $3, $4, $5, $6)\n             ON CONFLICT (subject_kind, subject_id) DO UPDATE\n                SET servers = EXCLUDED.servers, toolsets = EXCLUDED.toolsets,\n                    tool_block = EXCLUDED.tool_block, version = mcp_permissions.version + 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "UuidArray",
+        "UuidArray",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9e958797b4873a1799de6cfd8568f8e5d21b16c519e9481c13a3a81b76e187f3"
+}

@@ -45,6 +45,7 @@ use super::continuity::unwrap_request;
 use super::controls::{
     CallPolicy, bypass, cache_controls, call_policy, control_context, keyed_controls,
 };
+use super::prompt::ExpandedPrompt;
 use super::services::PipelineServices;
 use super::settle::{Admitted, OwnedPricing, llm_detail, settle_with_retries, tokens_of};
 use super::{
@@ -112,10 +113,11 @@ pub(super) struct Frozen<E: CallEndpoint> {
     /// The guardrails bound to the request; the ones whose `pre_call` check is an attached
     /// operation run from here once the request is admitted.
     pub(super) guardrails: Arc<BoundGuardrails>,
-    /// The operation of the calling request, for a call the gateway makes for it.
-    pub(super) parent: Option<OperationKey>,
+    /// Set for a call the gateway makes for another request: whose operation it belongs to, the
+    /// origin its usage is booked under and whether it is limited to one attempt.
+    pub(super) internal: Option<InternalCall>,
     /// The `Capability` controls the request used, for the usage event (§8.4.1.4).
-    pub(super) controls_used: Vec<String>,
+    pub(super) controls_used: Vec<Value>,
     /// What the request asked of the destinations that receive its events, once the policy and the
     /// licence allow it.
     pub(super) event_controls: EventControls,
@@ -138,6 +140,13 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) meta: Option<PreparedMeta>,
 }
 
+impl<E: CallEndpoint> Frozen<E> {
+    /// Whether the call may be tried once only (a call the gateway makes for another request).
+    pub(super) fn single_attempt(&self) -> bool {
+        self.internal.is_some_and(|call| call.single_attempt)
+    }
+}
+
 /// The group a request was routed to: its row, settings, resolution, fallbacks and the controls
 /// it used.
 type RouteTarget = (
@@ -145,7 +154,7 @@ type RouteTarget = (
     GroupSettings,
     ResolvedModel,
     RequestFallbacks,
-    Vec<String>,
+    Vec<Value>,
 );
 
 /// Tokens and cost of the parts of a fan-out that were billed although the call failed.
@@ -215,6 +224,7 @@ pub(super) fn plugin_error(error: crate::plugins::PluginRejection) -> AppError {
                 cause: unavailable.cause,
                 retry_after: unavailable.retry_after,
             },
+            RejectDetail::PipelineBlocked(blocked) => AppError::GuardrailPipelineBlocked(blocked),
         },
         other => AppError::Plugin(other),
     }
@@ -248,9 +258,20 @@ pub(super) type FreezeOrigin<'a> = (
     &'a CancellationToken,
     ClientHeaders,
     Option<TraceRef>,
-    Option<OperationKey>,
+    Option<InternalCall>,
     &'a [(String, String)],
 );
+
+/// A call the gateway makes for another request (a guardrail, a classifier, an embedding, a
+/// judge). It skips authentication only: the gate, admission, hard budgets and rate limits apply
+/// as to any call, and its usage is booked under `origin` as a child of `parent`. With
+/// `single_attempt` the call is tried once, on the group asked for: no retry and no fallback.
+#[derive(Debug, Clone, Copy)]
+pub struct InternalCall {
+    pub parent: Option<OperationKey>,
+    pub origin: UsageOrigin,
+    pub single_attempt: bool,
+}
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     pub fn new(svc: Arc<PipelineServices<A>>) -> CallPipeline<E, A> {
@@ -376,7 +397,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         principal: Arc<Principal>,
         inbound: Inbound,
         request: E::Req,
-        parent: OperationKey,
+        call: InternalCall,
     ) -> Result<CallResponse<E>, AppError> {
         let started = Instant::now();
         let span = tracing::info_span!("request", request_id = %inbound.request_id);
@@ -388,7 +409,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 Some(request),
                 started,
                 &mut seen,
-                Some(parent),
+                Some(call),
             )
             .instrument(span)
             .await;
@@ -403,7 +424,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         staged: Option<E::Req>,
         started: Instant,
         seen: &mut Observed,
-        parent: Option<OperationKey>,
+        internal: Option<InternalCall>,
     ) -> Result<CallResponse<E>, AppError> {
         let svc = &*self.svc;
         let (mut body, controls) = self.parse_body(&inbound)?;
@@ -422,7 +443,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     &inbound.cancel,
                     inbound.client_headers(),
                     inbound.trace,
-                    parent,
+                    internal,
                     inbound.headers.as_slice(),
                 ),
                 started,
@@ -454,7 +475,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .ok_or_else(|| invalid("the request body must be a JSON object"))?;
         let litellm = object.remove("litellm");
         let guardrails = RequestGuardrails::take_from(object)
-            .map_err(|_| invalid("the guardrails field of the request is malformed"))?;
+            .map_err(|_| invalid("the guardrails or policies field of the request is malformed"))?;
         let mut controls = parse_controls(&inbound.headers, litellm.as_ref())
             .map_err(|error| self.control_refused(error))?;
         controls.guardrails = guardrails;
@@ -489,9 +510,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     ) -> Result<(Frozen<E>, ModelGroupRow), AppError> {
         let svc = &*self.svc;
         let snapshot = svc.snapshot.load();
+        let mut expanded = None;
         let mut req: E::Req = match source {
-            Source::Json(body) => serde_json::from_value(body)
-                .map_err(|_| invalid("the request does not match the endpoint's schema"))?,
+            Source::Json(mut body) => {
+                expanded = svc
+                    .prompts
+                    .expand(&principal, E::PROTOCOL, &mut body)
+                    .await?;
+                serde_json::from_value(body)
+                    .map_err(|_| invalid("the request does not match the endpoint's schema"))?
+            }
             Source::Typed(request) => request,
         };
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
@@ -507,6 +535,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .settings
             .clone()
             .ok_or(AppError::ModelUnavailable { group: row.id })?;
+        if row.kind == ModelGroupKind::SmartRouter {
+            return Err(AppError::ModelUnavailable { group: row.id });
+        }
         check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
         let (fallbacks, controls_used) =
             self.judge_controls(&snapshot, &principal, &row, &controls)?;
@@ -601,7 +632,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let frozen = Frozen {
             attached,
             guardrails: Arc::new(guardrails),
-            parent: origin.4,
+            internal: origin.4,
             spent: Arc::default(),
             meta,
             client_headers: origin.2,
@@ -643,7 +674,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             dropped,
             bound,
             unboundable,
-            controls_used,
+            controls_used: controls_used
+                .into_iter()
+                .chain(expanded.iter().map(ExpandedPrompt::control))
+                .collect(),
             event_controls,
             deadline,
             chain: Arc::new(chain),
@@ -685,7 +719,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         principal: &Principal,
         row: &ModelGroupRow,
         controls: &RequestControls,
-    ) -> Result<(RequestFallbacks, Vec<String>), AppError> {
+    ) -> Result<(RequestFallbacks, Vec<Value>), AppError> {
         let svc = &*self.svc;
         let ctx = control_context(
             snapshot,
@@ -699,7 +733,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let controls_used = used
             .iter()
             .filter(|control| matches!(control.rule, ControlRule::Capability(_)))
-            .map(|control| control.field.path().to_owned())
+            .map(|control| Value::String(control.field.path().to_owned()))
             .collect();
         let resolve = |names: &[String]| -> Result<Vec<ModelGroupId>, AppError> {
             names
@@ -939,7 +973,7 @@ pub(crate) fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppErro
 }
 
 /// A wildcard group with `catalog_only` serves a model only when the catalog prices it (§8.4.2.2).
-pub(super) fn check_wildcard(
+pub(crate) fn check_wildcard(
     snapshot: &Snapshot,
     p: &Principal,
     row: &ModelGroupRow,
@@ -1156,12 +1190,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ops: vec![PlannedOp {
                 key,
                 role: OperationRole::Primary,
-                parent: f.parent,
-                origin: if f.parent.is_some() {
-                    UsageOrigin::System
-                } else {
-                    UsageOrigin::User
-                },
+                parent: f.internal.and_then(|call| call.parent),
+                origin: f.internal.map_or(UsageOrigin::User, |call| call.origin),
                 resource: ResourceRef::ModelGroup(group),
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
@@ -1492,6 +1522,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             deployment,
             fallback,
             dropped_params: f.dropped.clone(),
+            policies: f.guardrails.policies.clone(),
             response_cost: Some(Money::ZERO),
             ratelimit: ticket.headers().clone(),
         }
@@ -1579,6 +1610,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             timeline: None,
             error: None,
             payload: None,
+            agent: None,
         }
     }
 }

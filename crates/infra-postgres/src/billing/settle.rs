@@ -232,7 +232,8 @@ pub(super) fn prepare(b: SettlementBatch) -> Result<Prepared, BillingError> {
         SettleEffect::SaveResponse { op, .. }
         | SettleEffect::ActivateResource { op, .. }
         | SettleEffect::ReleaseEnqueued { op }
-        | SettleEffect::FinishAsyncJob { op, .. } => !b.items.iter().any(|item| item.op == *op),
+        | SettleEffect::FinishAsyncJob { op, .. }
+        | SettleEffect::RecordStreamedRun { op, .. } => !b.items.iter().any(|item| item.op == *op),
         SettleEffect::RecordConversation(_) => false,
         SettleEffect::SuspendAsyncJob { .. } => true,
     }) {
@@ -1504,6 +1505,9 @@ fn usage_event(a: &Applied, s: &Settlement) -> Result<UsageEvent, DbError> {
         error: s.meta.error,
         adjusts_event_id: None,
         controls: EventControls::from_stored(r.event_controls.clone()),
+        agent_actor_id: s.meta.agent.and_then(|agent| agent.actor),
+        agent_target_id: s.meta.agent.and_then(|agent| agent.target),
+        agent_billing_id: s.meta.agent.and_then(|agent| agent.billing()),
     })
 }
 
@@ -1555,6 +1559,9 @@ struct TransitionColumns {
     credential_sources: Vec<Option<String>>,
     routing_decisions: Vec<Option<Value>>,
     free_units: Vec<i64>,
+    agent_actors: Vec<Option<Uuid>>,
+    agent_targets: Vec<Option<Uuid>>,
+    agent_billings: Vec<Option<Uuid>>,
     rz_ids: Vec<Uuid>,
     rz_ops: Vec<Uuid>,
     rz_decisions: Vec<String>,
@@ -1617,6 +1624,13 @@ impl TransitionColumns {
                 c.credential_sources.push(s.meta.credential_source.clone());
                 c.routing_decisions.push(s.meta.routing_decision.clone());
                 c.free_units.push(a.free_units);
+                let agent = s.meta.agent.unwrap_or_default();
+                c.agent_actors
+                    .push(agent.actor.map(|id| to_uuid(id.ulid())));
+                c.agent_targets
+                    .push(agent.target.map(|id| to_uuid(id.ulid())));
+                c.agent_billings
+                    .push(agent.billing().map(|id| to_uuid(id.ulid())));
             }
             if let Some(r) = &a.resolution {
                 c.rz_ids.push(to_uuid(idgen.ulid()));
@@ -1706,7 +1720,7 @@ async fn write_transitions(
                 catalog_version_id, overrides_revision, cost, price_missing, detail,
                 cost_breakdown, evidence, requested_group_id, served_group_id, cache_hit,
                 mock, controls_used, credential_source, routing_decision, free_units,
-                event_controls)
+                event_controls, agent_actor_id, agent_target_id, agent_billing_id)
              SELECT u.event_at, u.event_id, u.id, u.request_id, u.attempt_index, u.part_index,
                     u.slot, u.role, u.attached_role, u.origin, u.parent_operation_id,
                     e.parent_request_id, u.org_id, u.team_id, u.project_id, u.key_id, u.user_id,
@@ -1715,14 +1729,16 @@ async fn write_transitions(
                     u.catalog_version_id, u.overrides_revision, u.settled_amount,
                     e.price_missing, e.detail, e.cost_breakdown, u.evidence, e.requested_group,
                     e.served_group, e.cache_hit, e.mock, e.controls_used,
-                    e.credential_source, e.routing_decision, e.free_units, u.event_controls
+                    e.credential_source, e.routing_decision, e.free_units, u.event_controls,
+                    e.agent_actor_id, e.agent_target_id, e.agent_billing_id
                FROM upd u
                JOIN unnest($14::uuid[], $15::uuid[], $16::bool[], $17::jsonb[], $18::jsonb[],
                            $19::text[], $48::uuid[], $49::uuid[], $50::bool[], $51::bool[], $52::jsonb[],
-                           $53::text[], $54::jsonb[], $55::int8[])
+                           $53::text[], $54::jsonb[], $55::int8[], $56::uuid[], $57::uuid[], $58::uuid[])
                     AS e(id, parent_request_id, price_missing, detail, cost_breakdown, status,
                          requested_group, served_group, cache_hit, mock, controls_used,
-                         credential_source, routing_decision, free_units)
+                         credential_source, routing_decision, free_units, agent_actor_id,
+                         agent_target_id, agent_billing_id)
                  ON e.id = u.id
              RETURNING event_id),
            ru AS (
@@ -1840,7 +1856,10 @@ async fn write_transitions(
         &c.controls_used,
         &c.credential_sources as &[Option<String>],
         &c.routing_decisions as &[Option<Value>],
-        &c.free_units
+        &c.free_units,
+        &c.agent_actors as &[Option<Uuid>],
+        &c.agent_targets as &[Option<Uuid>],
+        &c.agent_billings as &[Option<Uuid>]
     )
     .fetch_one(&mut **tx)
     .await

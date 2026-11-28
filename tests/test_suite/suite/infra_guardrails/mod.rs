@@ -17,4 +17,5 @@ mod saas_s4;
 mod saas_s5;
 mod saas_s6;
 mod saas_s7;
+mod policy_cel;
 mod vendor_http;

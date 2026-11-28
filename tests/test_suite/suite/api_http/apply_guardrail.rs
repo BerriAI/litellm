@@ -11,12 +11,12 @@ use axum::http::{Request, StatusCode, header};
 use futures_util::future::BoxFuture;
 use litellm_api_http::apply_guardrail::{ApplyGuardrailApi, router};
 use litellm_api_http::client_ip::TrustedProxies;
-use litellm_app::auth::{AuthError, Credentials, Principal, RequestContext};
+use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
 use litellm_app::error::AppError;
 use litellm_app::guardrails::apply::{
     ApplyOutcome, ApplyRequest, ApplyVerdict, GuardrailApply, InputType,
 };
-use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::identity::api_auth::{ApiAuthentication, McpAuthenticated};
 use litellm_app::integrations::Actor;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::guardrails::Mode;
@@ -49,6 +49,14 @@ impl ApiAuthentication for KeyAuth {
         _creds: Option<&Credentials>,
         _ctx: &RequestContext,
     ) -> Result<Actor, AuthError> {
+        Err(AuthError::Unauthenticated)
+    }
+
+    async fn authenticate_mcp(
+        &self,
+        _: &ApiCredentials,
+        _: &RequestContext,
+    ) -> Result<McpAuthenticated, AuthError> {
         Err(AuthError::Unauthenticated)
     }
 }

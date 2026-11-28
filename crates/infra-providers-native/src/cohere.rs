@@ -9,6 +9,8 @@
 //! inline `data:` or https only. Embeddings take at most 96 texts per call (`max_batch`). Every
 //! request goes through `Transport` (§8.14).
 
+mod rerank;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -156,7 +158,10 @@ impl CohereAdapter {
             embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: None,
             models: None,
-            families: litellm_ports::provider::FamilyPorts::default(),
+            families: litellm_ports::provider::FamilyPorts {
+                rerank: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::RerankProvider>),
+                ..litellm_ports::provider::FamilyPorts::default()
+            },
             bound: adapter,
         }
     }
@@ -1510,6 +1515,9 @@ impl CostBoundProvider for CohereAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        if let FrozenBody::Media(body) = &req.body {
+            return self.rerank_bound(d, body, price);
+        }
         let model = upstream_model_of(d.row, d.captured_model);
         let entry = self
             .deps

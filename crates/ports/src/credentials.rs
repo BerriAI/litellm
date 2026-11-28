@@ -1,11 +1,15 @@
 //! Credential persistence contract (design §8.13).
 
 use std::future::Future;
+use std::time::Duration;
 
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{CredentialId, UserId};
+use litellm_util::secret::SecretValue;
+use url::Url;
 
-use crate::config::ConfigScope;
+use crate::config::{ConfigScope, CredentialRow};
+use crate::jobs::{JobError, LeaderLease};
 use crate::secrets::SealedRecord;
 
 /// A credential to store, already sealed: the repository never sees plaintext.
@@ -70,4 +74,132 @@ pub trait CredentialRepo: Send + Sync {
         owner: &CredentialOwner,
         sealed: &SealedRecord,
     ) -> impl Future<Output = Result<u64, CredentialRepoError>> + Send;
+}
+
+/// How the refresh token of an `oauth_device` credential is turned into an access token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OauthFlow {
+    /// RFC 6749 section 6 against the credential's token endpoint.
+    Standard,
+    /// The credential holds a GitHub token that is exchanged for a short-lived Copilot token.
+    GithubCopilot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OauthExchangeRequest {
+    pub flow: OauthFlow,
+    pub token_endpoint: Url,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+    pub refresh_token: SecretValue,
+}
+
+/// An access token and, when the provider rotated it, the refresh token that replaces the one
+/// used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OauthExchange {
+    pub access_token: SecretValue,
+    pub expires_at: Option<jiff::Timestamp>,
+    pub rotated_refresh_token: Option<SecretValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OauthExchangeError {
+    /// The provider refused the refresh token: it is revoked, expired or already rotated.
+    #[error("the provider refused the refresh token")]
+    InvalidGrant,
+    #[error("token exchange failed: {0}")]
+    Unavailable(String),
+}
+
+pub trait OauthExchanger: Send + Sync {
+    fn exchange(
+        &self,
+        request: &OauthExchangeRequest,
+    ) -> impl Future<Output = Result<OauthExchange, OauthExchangeError>> + Send;
+}
+
+/// A sealed access token with the lifetime the store still keeps it for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOauthToken {
+    pub sealed: Vec<u8>,
+    pub ttl_left: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OauthTokenStoreError {
+    #[error("the token store is unavailable")]
+    Unavailable,
+    #[error("token store failure: {0}")]
+    Backend(String),
+}
+
+/// Access tokens by credential version. Values are ciphertext; the store never sees a token.
+pub trait OauthTokenStore: Send + Sync {
+    fn get(
+        &self,
+        id: CredentialId,
+        version: u64,
+    ) -> impl Future<Output = Result<Option<StoredOauthToken>, OauthTokenStoreError>> + Send;
+
+    fn put(
+        &self,
+        id: CredentialId,
+        version: u64,
+        sealed: &[u8],
+        ttl: Duration,
+    ) -> impl Future<Output = Result<(), OauthTokenStoreError>> + Send;
+
+    fn delete(
+        &self,
+        id: CredentialId,
+        version: u64,
+    ) -> impl Future<Output = Result<(), OauthTokenStoreError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OauthRepoError {
+    #[error(transparent)]
+    Fenced(JobError),
+    /// The credential changed or is gone since it was read.
+    #[error("credential version conflict")]
+    VersionConflict,
+    #[error("credential is not sealed under the active kek")]
+    StaleKek,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// What the provider OAuth refresh job reads and writes, every write fenced by the lease.
+pub trait OauthCredentialRepo: Send + Sync {
+    /// `Fenced` when `lease` is no longer the job's current epoch; checked before a refresh token
+    /// is spent, because the exchange cannot be undone.
+    fn ensure_leader(
+        &self,
+        lease: &LeaderLease,
+    ) -> impl Future<Output = Result<(), OauthRepoError>> + Send;
+
+    /// The `oauth_device` credentials that are not waiting for re-authorization.
+    fn refreshable(
+        &self,
+    ) -> impl Future<Output = Result<Vec<CredentialRow>, OauthRepoError>> + Send;
+
+    /// Replaces the sealed payload of `id` when it is still at `expected_version`; returns the
+    /// new version.
+    fn rotate(
+        &self,
+        lease: &LeaderLease,
+        id: CredentialId,
+        expected_version: u64,
+        sealed: &SealedRecord,
+    ) -> impl Future<Output = Result<u64, OauthRepoError>> + Send;
+
+    /// Sets `reauth_required` on `id` when it is still at `expected_version`; `false` when the
+    /// credential changed in the meantime.
+    fn require_reauth(
+        &self,
+        lease: &LeaderLease,
+        id: CredentialId,
+        expected_version: u64,
+    ) -> impl Future<Output = Result<bool, OauthRepoError>> + Send;
 }

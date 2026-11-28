@@ -35,7 +35,16 @@ path = "bin/bench_sequencer.rs"
 name = "billing_probe"
 path = "bin/billing_probe.rs"
 
+[[bin]]
+name = "stdio_mcp_fixture"
+path = "bin/stdio_mcp_fixture.rs"
+
 [dependencies]
+litellm-sandbox-runner.workspace = true
+litellm-infra-sandbox-client.workspace = true
+rsa.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 hmac.workspace = true
@@ -94,7 +103,6 @@ litellm-infra-integrations-finops.workspace = true
 litellm-infra-alerting.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
-rcgen.workspace = true
 parquet.workspace = true
 arrow-array.workspace = true
 litellm-infra-guardrails-core.workspace = true
@@ -102,6 +110,11 @@ litellm-infra-guardrails-local.workspace = true
 litellm-infra-guardrails-saas.workspace = true
 litellm-infra-guardrails-cloud.workspace = true
 litellm-infra-identity.workspace = true
+litellm-infra-mcp.workspace = true
+litellm-infra-documents.workspace = true
+litellm-infra-prompt-sources.workspace = true
+litellm-infra-a2a.workspace = true
+rmcp.workspace = true
 argon2.workspace = true
 litellm-license-signer.workspace = true
 ed25519-dalek.workspace = true

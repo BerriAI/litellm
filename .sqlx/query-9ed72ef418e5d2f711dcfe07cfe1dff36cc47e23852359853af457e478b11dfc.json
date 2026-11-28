@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM teams\n                WHERE deleted_at IS NULL AND cardinality(policies) > 0\n                  AND ($1::boolean OR org_id = ANY($2))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9ed72ef418e5d2f711dcfe07cfe1dff36cc47e23852359853af457e478b11dfc"
+}

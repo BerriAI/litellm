@@ -27,12 +27,22 @@ fn with_cx<T>(
     ids: &IdRestore,
     run: impl FnOnce(&ReplyCx<'_>) -> T,
 ) -> T {
+    with_reasoning(true, policy, ids, run)
+}
+
+fn with_reasoning<T>(
+    reasoning_requested: bool,
+    policy: UnsupportedPolicy,
+    ids: &IdRestore,
+    run: impl FnOnce(&ReplyCx<'_>) -> T,
+) -> T {
     let table = EffortTable::default();
     let bridge = cx(&table, ModelCaps::default(), policy);
     run(&ReplyCx {
         bridge: &bridge,
         ids,
         created: CREATED,
+        reasoning_requested,
     })
 }
 
@@ -352,6 +362,84 @@ fn b8_parts_thought_and_function_call_map_without_a_signature() {
     assert!(!out.to_string().contains("thoughtSignature"));
     assert!(!out.to_string().contains("c2ln"));
     assert!(has(&report, "reasoning.signature", Fidelity::Lossy));
+}
+
+#[test]
+fn b8_thought_parts_leave_only_when_the_request_asked_for_reasoning() {
+    let dst = || {
+        messages_with(
+            json!([
+                {"type": "thinking", "thinking": "plan", "signature": "c2ln"},
+                {"type": "text", "text": "calling"},
+                {"type": "tool_use", "id": "toolu_9", "name": "get_weather", "input": {"city": "a"}}
+            ]),
+            "tool_use",
+        )
+    };
+    let (resp, _) =
+        with_reasoning(false, Reject, &none(), |cx| b8::from_messages(dst(), cx)).unwrap();
+    let out = to_json(&resp);
+    let parts = &out["candidates"][0]["content"]["parts"];
+    assert_eq!(parts[0], json!({"text": "calling"}));
+    assert_eq!(parts[1]["functionCall"]["name"], json!("get_weather"));
+    assert!(!out.to_string().contains("plan"));
+    assert!(!out.to_string().contains("thought"));
+    let (resp, _) =
+        with_reasoning(true, Reject, &none(), |cx| b8::from_messages(dst(), cx)).unwrap();
+    assert_eq!(
+        to_json(&resp)["candidates"][0]["content"]["parts"][0],
+        json!({"text": "plan", "thought": true})
+    );
+}
+
+#[tokio::test]
+async fn b8_streamed_thoughts_leave_only_when_the_request_asked_for_reasoning() {
+    let chunks = || {
+        feed::<chat::Chunk>(vec![
+            json!({"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "think"}, "finish_reason": null}]}),
+            json!({"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{"index": 0, "delta": {"content": "answer"}, "finish_reason": null}]}),
+            json!({"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        ])
+    };
+    let silent = with_reasoning(false, Reject, &none(), |cx| {
+        collect(b8::stream_from_chat(chunks(), cx))
+    })
+    .await;
+    assert!(silent.fault.is_none());
+    let text = serde_json::to_string(&silent.events).unwrap();
+    assert!(text.contains("answer"), "{text}");
+    assert!(!text.contains("think"), "{text}");
+    assert!(!text.contains("thought"), "{text}");
+    let loud = with_reasoning(true, Reject, &none(), |cx| {
+        collect(b8::stream_from_chat(chunks(), cx))
+    })
+    .await;
+    let text = serde_json::to_string(&loud.events).unwrap();
+    assert!(
+        text.contains(r#"{"text":"think","thought":true}"#),
+        "{text}"
+    );
+}
+
+#[test]
+fn b8_the_request_asks_for_thoughts_only_with_include_thoughts_true() {
+    let asks = |config: Value| {
+        let src: gc::Request = parse(json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": config
+        }));
+        b8::asks_for_thoughts(&src)
+    };
+    assert!(asks(json!({"thinkingConfig": {"includeThoughts": true}})));
+    assert!(!asks(json!({"thinkingConfig": {"includeThoughts": false}})));
+    assert!(!asks(json!({"thinkingConfig": {"thinkingBudget": 100}})));
+    assert!(!asks(json!({"temperature": 0.5})));
+    let bare: gc::Request =
+        parse(json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}));
+    assert!(!b8::asks_for_thoughts(&bare));
 }
 
 #[test]

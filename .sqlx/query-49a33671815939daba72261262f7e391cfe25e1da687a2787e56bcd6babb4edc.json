@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO billing_backlog (org_id, deployment_id, uncertain_count)\n             VALUES ($1, NULL, 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "49a33671815939daba72261262f7e391cfe25e1da687a2787e56bcd6babb4edc"
+}

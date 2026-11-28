@@ -1,0 +1,43 @@
+# NACE (plan P9 Task 15c, design §8.23.3): a decisions-only provider on the SystemOne wire. Evidence: reference litellm/llms/nace/decisions/transformation.py and litellm/llms/base_llm/decisions/transformation.py (pre-rewrite gateway), no vendor documentation was read, so the cost bound is the catalog context window in and the questions out.
+# The path is the base class default; a deployment base ending in /v1 is read as the server root.
+schema_version = 1
+id = "nace"
+display_name = "NACE"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://console.nace.ai"
+base_url_override = "deployment"
+
+[endpoint.paths]
+decisions = "/v1/systemone"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.decisions]
+units = "tokens"
+

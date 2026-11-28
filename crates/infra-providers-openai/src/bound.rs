@@ -8,6 +8,7 @@ use litellm_domain::cost::bound::{
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::usage::{ServiceUnit, Usage};
+use litellm_infra_providers_core::decisions::IMAGE_TOKENS_BOUND;
 use litellm_ports::media::{MediaBody, bound_inputs};
 use litellm_ports::provider::{
     CostBoundProvider, DeploymentView, FrozenBody, FrozenRequest, Provider, upstream_model_of,
@@ -64,7 +65,22 @@ impl CostBoundProvider for OpenAiFamilies {
                     &self.pricing(price),
                 );
             }
-            MediaBody::Rerank(_) | MediaBody::Ocr(_) => {
+            MediaBody::Decisions(call) => {
+                usage.input_uncached = req
+                    .input_tokens
+                    .ok_or(fail("input_tokens", "missing_input"))?;
+                usage.image_in = u64::try_from(call.request.input.images().len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(IMAGE_TOKENS_BOUND);
+                usage.output_text = call.request.output_token_bound();
+                return price_upper_bound(
+                    prices,
+                    &entry.lowered.adjustments,
+                    &usage,
+                    &self.pricing(price),
+                );
+            }
+            MediaBody::Rerank(_) | MediaBody::Ocr(_) | MediaBody::Extraction(_) => {
                 return Err(fail("cost", "protocol_not_served"));
             }
         };

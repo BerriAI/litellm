@@ -293,3 +293,38 @@ async fn ocr_route_takes_an_inline_document_and_refuses_a_stored_file() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_ocr_document_is_fetched_for_the_callers_organization_only() {
+    use litellm_ports::media::{DocumentFetcher, FetchScope};
+    bounded(async {
+        let mut site = Site::open("media_http_ocr_scope", Setup::default(), 100).await;
+        media_group(&mut site.rig, "ocr", OCR_MODEL, 1).await;
+        let fetcher = Arc::new(super::decisions::ScopeFetcher::default());
+        let uploads = Arc::new(MediaUploads::new(
+            Arc::new(MultipartUploadParser),
+            BodyLimits::default(),
+        ));
+        let documents = Arc::new(OcrDocuments::new(
+            Arc::clone(&fetcher) as Arc<dyn DocumentFetcher>
+        ));
+        let app = attach(site.app.clone(), uploads, documents);
+        let key = site.key().to_owned();
+        let body = json!({ "model": "ocr", "document": {
+            "type": "document_url", "document_url": "https://example.com/a.png" } });
+        let (status, _, bytes) = send(&app, json_post("/v1/ocr", Some(&key), &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            *fetcher.scopes.lock().unwrap(),
+            [FetchScope::Org(site.rig.org())]
+        );
+        site.close().await;
+    })
+    .await;
+}

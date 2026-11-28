@@ -576,7 +576,7 @@ fn top_k(extra: &Extra) -> Result<Option<u64>, UpstreamError> {
 }
 
 /// The Messages request a Chat request stands for.
-fn request(
+pub(crate) fn request(
     req: &chat::Request,
     model: String,
     d: &DeploymentView<'_>,
@@ -668,7 +668,7 @@ fn wire_usage(usage: &wire::Usage) -> chat::Usage {
     }
 }
 
-fn response_of(response: wire::Response, created: u64) -> chat::Response {
+pub(crate) fn response_of(response: wire::Response, created: u64) -> chat::Response {
     let usage = response.usage.value().map(wire_usage);
     let finish = finish_reason(response.stop_reason.value().map(String::as_str));
     let mut text = String::new();

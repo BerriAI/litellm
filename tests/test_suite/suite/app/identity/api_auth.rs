@@ -3,17 +3,21 @@
 //! oauth2-proxy identity headers only ever select an existing entity, whose rows alone decide
 //! what it may do. The webhook peer is a real local HTTP server speaking the signed protocol.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use jiff::{SignedDuration, Timestamp};
+use litellm_api_http::auth::credentials_for;
 use litellm_api_http::client_ip::{TrustedProxies, request_context};
 use litellm_app::UlidGen;
 use litellm_app::admin::keys::OwnerRef;
-use litellm_app::auth::{AuthConfig, AuthError, Credentials, Principal, RequestContext};
+use litellm_app::auth::{
+    ApiCredentials, AuthConfig, AuthError, CredentialMode, Credentials, Principal, RequestContext,
+    Selected, Selection,
+};
 use litellm_app::identity::api_auth::{
     ApiAuthentication, ApiAuthenticator, BearerAuthentication, ExternalAuthentication,
     IdentityAuth, NoBearerAuth, NoExternalAuth,
@@ -3066,4 +3070,476 @@ async fn email_verified_as_text_is_honored_only_when_it_says_true() {
         rig.stop().await;
     })
     .await;
+}
+
+fn mcp_ctx() -> RequestContext {
+    RequestContext {
+        route: "/mcp".to_owned(),
+        ..ctx([203, 0, 113, 9])
+    }
+}
+
+fn header_map(pairs: &[(&str, &str)]) -> http::HeaderMap {
+    pairs
+        .iter()
+        .map(|(name, value)| {
+            (
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                http::HeaderValue::from_str(value).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn names(read: &ApiCredentials) -> Vec<&str> {
+    let mut names: Vec<&str> = read.consumed.iter().map(http::HeaderName::as_str).collect();
+    names.sort_unstable();
+    names
+}
+
+fn gateway_only(token: &SecretValue) -> ApiCredentials {
+    ApiCredentials {
+        gateway: Some(Credentials::Bearer(token.clone())),
+        upstream: None,
+        consumed: HashSet::new(),
+    }
+}
+
+async fn scoped_key(fx: &Fx, idem: &str, scopes: &[KeyScope]) -> (ApiKeyId, SecretValue) {
+    let mut req = request(fx.team, OwnerRef::User(fx.owner));
+    req.scopes = scopes.iter().copied().collect();
+    let issued = fx
+        .keys
+        .create(&fx.member, req, idem, &body(idem))
+        .await
+        .unwrap();
+    (issued.key, issued.secret)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn mcp_key_needs_mcp_scope_and_inference_only_key_is_forbidden() {
+    bounded(async {
+        let fx = fixture("api_auth_mcp_scope").await;
+        let (inference_key, inference_secret) =
+            scoped_key(&fx, "inf", &[KeyScope::Inference]).await;
+        let (mcp_key, mcp_secret) = scoped_key(&fx, "mcp", &[KeyScope::Mcp]).await;
+        let run = start(&fx, "api_auth_mcp_scope", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let here = mcp_ctx();
+
+        assert_eq!(
+            api.authenticate_mcp(&gateway_only(&inference_secret), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Forbidden)
+        );
+        let allowed = api
+            .authenticate_mcp(&gateway_only(&mcp_secret), &here)
+            .await
+            .unwrap();
+        assert_eq!(allowed.principal.key, Some(mcp_key));
+        assert_ne!(Some(inference_key), allowed.principal.key);
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn inference_key_without_mcp_scope_cannot_use_mcp_and_mcp_key_cannot_infer() {
+    bounded(async {
+        let fx = fixture("api_auth_mcp_both_ways").await;
+        let (_, inference_only) = scoped_key(&fx, "inf", &[KeyScope::Inference]).await;
+        let (_, mcp_only) = scoped_key(&fx, "mcp", &[KeyScope::Mcp]).await;
+        let (both_key, both) = scoped_key(&fx, "both", &[KeyScope::Inference, KeyScope::Mcp]).await;
+        let run = start(&fx, "api_auth_mcp_both_ways", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let here = mcp_ctx();
+        let infer = |secret: &SecretValue| {
+            let creds = Credentials::Bearer(secret.clone());
+            let api = &api;
+            let here = &here;
+            async move {
+                api.authenticate_inference(Some(&creds), here)
+                    .await
+                    .map(|p| p.key)
+            }
+        };
+        let use_mcp = |secret: &SecretValue| {
+            let creds = gateway_only(secret);
+            let api = &api;
+            let here = &here;
+            async move {
+                api.authenticate_mcp(&creds, here)
+                    .await
+                    .map(|a| a.principal.key)
+            }
+        };
+
+        // Each key is used for its own purpose first so that the principal is cached when the
+        // other purpose is tried.
+        assert!(infer(&inference_only).await.is_ok());
+        assert_eq!(use_mcp(&inference_only).await, Err(AuthError::Forbidden));
+        assert!(use_mcp(&mcp_only).await.is_ok());
+        assert_eq!(infer(&mcp_only).await, Err(AuthError::Forbidden));
+        assert_eq!(infer(&both).await, Ok(Some(both_key)));
+        assert_eq!(use_mcp(&both).await, Ok(Some(both_key)));
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn scope_denied_key_is_not_cached() {
+    bounded(async {
+        let fx = fixture("api_auth_mcp_not_cached").await;
+        let (key, secret) = scoped_key(&fx, "inf", &[KeyScope::Inference]).await;
+        let run = start(&fx, "api_auth_mcp_not_cached", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let here = mcp_ctx();
+
+        assert_eq!(
+            api.authenticate_mcp(&gateway_only(&secret), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Forbidden)
+        );
+        sqlx::query!(
+            "UPDATE api_keys SET scopes = ARRAY['inference', 'mcp'] WHERE id = $1",
+            to_uuid(key.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let granted = api
+            .authenticate_mcp(&gateway_only(&secret), &here)
+            .await
+            .unwrap();
+        assert!(granted.principal.scopes.contains(&KeyScope::Mcp));
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn entity_selected_by_an_external_method_needs_the_mcp_scope_too() {
+    bounded(async {
+        let fx = fixture("api_auth_mcp_selected").await;
+        let (inference_key, _) = scoped_key(&fx, "inf", &[KeyScope::Inference]).await;
+        let (mcp_key, _) = scoped_key(&fx, "mcp", &[KeyScope::Mcp]).await;
+        let (owner, team) = (fx.owner, fx.team);
+        let rig = Rig::new(
+            fx,
+            "api_auth_mcp_selected",
+            json!({}),
+            vec![
+                (
+                    "cred-inference-key",
+                    Reply::Signed(allow_key(inference_key)),
+                ),
+                ("cred-mcp-key", Reply::Signed(allow_key(mcp_key))),
+                ("cred-user", Reply::Signed(allow_user(owner, team, 30))),
+            ],
+        )
+        .await;
+        let here = mcp_ctx();
+        let via = |token: &str| {
+            let creds = gateway_only(&SecretValue::new(token));
+            let api = &rig.api;
+            let here = &here;
+            async move {
+                api.authenticate_mcp(&creds, here)
+                    .await
+                    .map(|a| a.principal.key)
+            }
+        };
+
+        assert_eq!(via("cred-inference-key").await, Err(AuthError::Forbidden));
+        assert_eq!(via("cred-mcp-key").await, Ok(Some(mcp_key)));
+        assert_eq!(via("cred-user").await, Err(AuthError::Forbidden));
+        assert!(rig.inference("cred-user").await.is_ok());
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn authenticate_mcp_carries_the_upstream_credential_and_the_consumed_headers() {
+    bounded(async {
+        let fx = fixture("api_auth_mcp_carry").await;
+        let (_, secret) = scoped_key(&fx, "mcp", &[KeyScope::Mcp]).await;
+        let run = start(&fx, "api_auth_mcp_carry", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let token = secret.expose().to_owned();
+        let upstream = "upstream-token";
+        let headers = header_map(&[
+            ("x-litellm-api-key", token.as_str()),
+            ("authorization", &format!("Bearer {upstream}")),
+        ]);
+        let read = credentials_for(&headers, CredentialMode::OAuthDelegate).unwrap();
+
+        let authenticated = api.authenticate_mcp(&read, &mcp_ctx()).await.unwrap();
+        assert_eq!(
+            authenticated
+                .upstream_credential
+                .as_ref()
+                .map(SecretValue::expose),
+            Some(upstream)
+        );
+        assert_eq!(authenticated.consumed, read.consumed);
+        assert_eq!(
+            api.authenticate_mcp(
+                &ApiCredentials {
+                    gateway: None,
+                    upstream: None,
+                    consumed: HashSet::new()
+                },
+                &mcp_ctx()
+            )
+            .await
+            .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[test]
+fn standard_mode_credentials_for_equals_legacy_credentials() {
+    let read = |pairs: &[(&str, &str)]| {
+        credentials_for(&header_map(pairs), CredentialMode::Standard)
+            .map(|r| (r.gateway, r.upstream))
+    };
+    let token = SecretValue::new("sk-token");
+    assert_eq!(read(&[]), Ok((None, None)));
+    assert_eq!(
+        read(&[("authorization", "Bearer sk-token")]),
+        Ok((Some(Credentials::Bearer(token.clone())), None))
+    );
+    assert_eq!(
+        read(&[("x-api-key", "sk-token")]),
+        Ok((Some(Credentials::XApiKey(token.clone())), None))
+    );
+    assert_eq!(
+        read(&[("x-litellm-api-key", "sk-token")]),
+        Ok((Some(Credentials::XLitellmApiKey(token.clone())), None))
+    );
+    assert_eq!(
+        read(&[("x-goog-api-key", "sk-token")]),
+        Ok((Some(Credentials::XGoogApiKey(token.clone())), None))
+    );
+    assert_eq!(
+        read(&[
+            ("x-litellm-api-key", "sk-token"),
+            ("authorization", "bearer sk-token"),
+            ("x-api-key", "sk-token"),
+        ]),
+        Ok((Some(Credentials::Bearer(token)), None))
+    );
+    for malformed in [
+        ("authorization", "Basic c2stdG9rZW4="),
+        ("authorization", "Bearer "),
+        ("x-api-key", "  "),
+    ] {
+        assert_eq!(read(&[malformed]), Err(AuthError::Unauthenticated));
+    }
+}
+
+#[test]
+fn standard_mode_still_rejects_conflicting_key_headers() {
+    for pair in [
+        [("authorization", "Bearer one"), ("x-api-key", "two")],
+        [("x-api-key", "one"), ("x-litellm-api-key", "two")],
+        [("authorization", "Bearer one"), ("x-goog-api-key", "two")],
+    ] {
+        assert_eq!(
+            credentials_for(&header_map(&pair), CredentialMode::Standard).map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "{pair:?}"
+        );
+    }
+}
+
+#[test]
+fn oauth_delegate_returns_gateway_key_and_upstream_authorization_separately() {
+    let headers = header_map(&[
+        ("x-litellm-api-key", "sk-gateway"),
+        ("authorization", "Bearer upstream-token"),
+    ]);
+    let read = credentials_for(&headers, CredentialMode::OAuthDelegate).unwrap();
+    assert_eq!(
+        read.gateway,
+        Some(Credentials::XLitellmApiKey(SecretValue::new("sk-gateway")))
+    );
+    assert_eq!(
+        read.upstream.as_ref().map(SecretValue::expose),
+        Some("upstream-token")
+    );
+
+    let mirrored = header_map(&[
+        ("x-litellm-api-key", "sk-gateway"),
+        ("x-api-key", "sk-gateway"),
+        ("authorization", "Bearer upstream-token"),
+    ]);
+    assert!(credentials_for(&mirrored, CredentialMode::OAuthDelegate).is_ok());
+    for conflicting in [
+        header_map(&[
+            ("x-litellm-api-key", "sk-gateway"),
+            ("x-api-key", "sk-other"),
+            ("authorization", "Bearer upstream-token"),
+        ]),
+        header_map(&[
+            ("x-litellm-api-key", "sk-gateway"),
+            ("authorization", "Basic dXNlcjpwdw=="),
+        ]),
+    ] {
+        assert_eq!(
+            credentials_for(&conflicting, CredentialMode::OAuthDelegate).map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+    }
+}
+
+#[test]
+fn oauth_delegate_without_litellm_key_never_treats_authorization_as_upstream() {
+    let read = credentials_for(
+        &header_map(&[("authorization", "Bearer sk-gateway")]),
+        CredentialMode::OAuthDelegate,
+    )
+    .unwrap();
+    assert_eq!(
+        read.gateway,
+        Some(Credentials::Bearer(SecretValue::new("sk-gateway")))
+    );
+    assert_eq!(read.upstream, None);
+}
+
+#[test]
+fn consumed_lists_every_gateway_credential_header_in_both_modes() {
+    let all = header_map(&[
+        ("authorization", "Bearer sk-token"),
+        ("x-api-key", "sk-token"),
+        ("x-litellm-api-key", "sk-token"),
+        ("x-goog-api-key", "sk-token"),
+    ]);
+    let standard = credentials_for(&all, CredentialMode::Standard).unwrap();
+    assert_eq!(
+        names(&standard),
+        [
+            "authorization",
+            "cookie",
+            "x-api-key",
+            "x-goog-api-key",
+            "x-litellm-api-key"
+        ]
+    );
+    let only_bearer = credentials_for(
+        &header_map(&[("authorization", "Bearer sk-token")]),
+        CredentialMode::Standard,
+    )
+    .unwrap();
+    assert_eq!(names(&only_bearer), ["authorization", "cookie"]);
+
+    let delegate = credentials_for(
+        &header_map(&[
+            ("x-litellm-api-key", "sk-gateway"),
+            ("authorization", "Bearer upstream"),
+        ]),
+        CredentialMode::OAuthDelegate,
+    )
+    .unwrap();
+    assert_eq!(names(&delegate), ["x-litellm-api-key"]);
+    let delegate_bearer = credentials_for(
+        &header_map(&[("authorization", "Bearer sk-gateway")]),
+        CredentialMode::OAuthDelegate,
+    )
+    .unwrap();
+    assert_eq!(names(&delegate_bearer), ["authorization"]);
+}
+
+struct SystemBearer {
+    key: ApiKeyId,
+}
+
+impl BearerAuthentication for SystemBearer {
+    fn recognizes(&self, _: &Credentials) -> bool {
+        true
+    }
+
+    async fn select(&self, _: &Credentials) -> Result<Selection, AuthError> {
+        Ok(Selection::inference(
+            AuthMethod::System,
+            Selected::Key(self.key),
+        ))
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_system_method_selected_from_outside_is_unauthenticated_on_every_surface() {
+    bounded(async {
+        let fx = fixture("api_auth_system_method").await;
+        let issued = fx.issue("k-1").await;
+        let run = start(&fx, "api_auth_system_method", AuthConfig::default()).await;
+        let plain = ApiAuthenticator::new(run.authenticator());
+        let creds = Credentials::Bearer(issued.secret.clone());
+        let control = plain
+            .authenticate_inference(Some(&creds), &ctx([203, 0, 113, 9]))
+            .await
+            .unwrap();
+        assert_eq!(control.via, AuthMethod::VirtualKey);
+        let api = ApiAuthenticator::new(run.authenticator())
+            .with_bearer(SystemBearer { key: issued.key });
+        let creds = bearer("an-opaque-token");
+        assert_eq!(
+            api.authenticate_inference(Some(&creds), &ctx([203, 0, 113, 9]))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(
+            api.authenticate_admin(Some(&creds), &ctx([203, 0, 113, 9]))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[test]
+fn auth_method_system_appears_only_where_the_gateway_builds_or_matches_it() {
+    let root = litellm_test_suite::workspace_root();
+    let allowed = [
+        "crates/domain/src/authz.rs",
+        "crates/app/src/auth/mod.rs",
+        "crates/app/src/mcp/authz.rs",
+        "crates/app/src/mcp/server_credentials.rs",
+    ];
+    let mut stack = vec![root.join("crates")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                let relative = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                assert!(
+                    !source.contains("AuthMethod::System") || allowed.contains(&relative.as_str()),
+                    "{relative}"
+                );
+            }
+        }
+    }
 }

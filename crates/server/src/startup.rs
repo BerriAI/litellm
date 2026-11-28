@@ -29,7 +29,8 @@ use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
 use litellm_app::alerting::{AlertSidecar, DbFailure};
 use litellm_app::auth::Authenticator;
 use litellm_app::billing::{ExpiredOpHook, RecoveryLoop};
-use litellm_app::cache::{ResponseCache, RetentionNotRecorded};
+use litellm_app::cache::ResponseCache;
+use litellm_app::cache::retention::{RetentionDefaults, SnapshotRetention};
 use litellm_app::catalog::CatalogRefreshJob;
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::seed::{SeedError, SeedImporter};
@@ -45,9 +46,10 @@ use litellm_app::integrations::{
     ContentRecorder, PayloadStore, PolicyEventControls, SnapshotPolicies,
 };
 use litellm_app::jobs::{
-    ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
-    JobScheduler, KeyLifecycle, ModelDiscovery, PartitionMaintenance, PriceBackfill, ProbeServices,
-    PtuAccrual, partitions_ahead,
+    ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DynJob,
+    IdempotencyCleanup, JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery,
+    ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PriceBackfill,
+    ProbeServices, PtuAccrual, partitions_ahead,
 };
 use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
@@ -64,7 +66,7 @@ use litellm_app::router::Router as CallRouter;
 use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, DeploymentStateSource};
 use litellm_app::router::health::HealthView;
 use litellm_app::secrets::kek::KekRewrapJob;
-use litellm_app::secrets::{CredentialService, PlaintextCache, TeamSealer};
+use litellm_app::secrets::{CredentialService, OauthTokenVault, PlaintextCache, TeamSealer};
 use litellm_app::session_summary::SessionSummaries;
 use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
@@ -74,14 +76,18 @@ use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
+use litellm_infra_cloud_auth::device_flow::{
+    COPILOT_TOKEN_URL, CopilotTokenExchange, OauthTokenExchange,
+};
+use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
-use litellm_infra_http::{HttpClients, SystemResolver};
+use litellm_infra_http::{Egress, HttpClients, SystemResolver};
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
-use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::credentials::{PgCredentialRepo, PgOauthCredentialRepo};
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::error::PoolError;
@@ -111,7 +117,7 @@ use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
     KeySpace, RedisCache, RedisClient, RedisEventWake, RedisHealthStore, RedisLimiter, RedisMode,
-    RedisSessionSummaries, RedisStatus,
+    RedisOauthTokens, RedisSessionSummaries, RedisStatus,
 };
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
@@ -158,6 +164,7 @@ use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
+use crate::p9_wiring;
 use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
 
@@ -428,6 +435,15 @@ async fn start(
         xff_hops = proxies.xff_hops,
         "bootstrap configuration loaded"
     );
+    tracing::info!(
+        pdf_isolation = cfg.rag.isolation(),
+        pdf_buffer_limit_bytes = cfg.rag.pdf_buffer_limit,
+        pdf_max_concurrent = cfg.rag.pdf_max_concurrent,
+        pdf_max_concurrent_per_org = cfg.rag.pdf_max_concurrent_per_org,
+        pdf_worker_memory_mib = cfg.rag.pdf_worker_memory_mib,
+        pdf_worker_cpu_seconds = cfg.rag.pdf_worker_cpu_seconds,
+        "pdf_extraction_configured"
+    );
     report_legacy_otel_variables();
     life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;
@@ -522,6 +538,14 @@ async fn start(
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
     let providers = provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
+    model_info_loop(
+        cfg,
+        role,
+        &snapshot,
+        &providers,
+        Arc::clone(&metrics),
+        life.tasks(),
+    );
     let team_sealer = Arc::new(TeamSealer::new(
         Arc::clone(&secrets.keyring),
         PgTeamDekRepo::new(&pools),
@@ -546,6 +570,8 @@ async fn start(
             health: Arc::clone(&health_store) as Arc<dyn HealthStore>,
             instance,
             ops: p8_core.ops(),
+            redis: redis.clone(),
+            keys: keys.clone(),
         },
     )?;
     for job in identity.jobs(&pools)? {
@@ -636,6 +662,14 @@ async fn start(
         None => None,
     };
     p8.start(role, life.tasks()).await;
+    let admin_routes = p9_wiring::admin_routes(p9_wiring::AdminParts {
+        identity: &identity,
+        pools: &pools,
+        credentials: &credential_service,
+        resolver: &secrets.resolver,
+        snapshot: &snapshot,
+        prompt_limits: cfg.prompts.engine_limits(),
+    });
     let loops = Loops {
         heartbeat,
         snapshot,
@@ -654,7 +688,10 @@ async fn start(
             role,
             readiness.handle.clone(),
             serving,
-            identity.surfaces().merge(p8.surfaces()),
+            identity
+                .surfaces()
+                .merge(p8.surfaces())
+                .merge(admin_routes),
         )
         .await?,
     );
@@ -865,6 +902,7 @@ fn provider_services(
         prices: Arc::clone(&prices),
         clock: Arc::clone(&clock),
         estimate_margin_permille: cfg.cost_bound.estimate_margin_permille,
+        ids: Arc::new(UlidGen),
     };
     let sockets: Arc<dyn SocketDialer> = Arc::new(
         HttpSocketDialer::new(
@@ -940,6 +978,8 @@ struct UpstreamJobs<'a> {
     health: Arc<dyn HealthStore>,
     instance: InstanceId,
     ops: Arc<dyn OpsAlertWriter>,
+    redis: RedisClient,
+    keys: KeySpace,
 }
 
 fn tokenizers(cfg: &BootstrapConfig) -> Result<Tokenizers, StartupError> {
@@ -1035,7 +1075,13 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::clone(&team_sealer),
             snapshot.clone(),
             Arc::clone(&clock),
-            Arc::new(RetentionNotRecorded),
+            Arc::new(SnapshotRetention::new(
+                snapshot.clone(),
+                RetentionDefaults {
+                    request_log_days: cfg.retention.request_log_days,
+                    body_days: cfg.retention.body_days,
+                },
+            )),
         ),
         cfg.cache.lookup_timeout,
     );
@@ -1085,7 +1131,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     ));
     let event_controls = Arc::new(PolicyEventControls::from_logging(
         Arc::new(SnapshotPolicies::new(snapshot.clone())),
-        gate,
+        Arc::clone(&gate),
         &cfg.logging,
     ));
     let tasks = TaskTracker::new();
@@ -1134,6 +1180,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
         guardrails: p8.guardrails(),
+        prompts: p9_wiring::prompt_expander(pools, gate, cfg.prompts.engine_limits()),
         attached: Arc::new(GuardrailAttached::new(
             Arc::clone(&clock),
             cfg.guardrails.output_chars_per_token,
@@ -1771,7 +1818,7 @@ fn scheduler(
         store: PgKekStore::new(pools),
         deks: PgWrappedDekRepo::new(pools),
         registry,
-        envelope: keyring,
+        envelope: Arc::clone(&keyring),
         ttl: cfg.heartbeat.ttl,
         batch: REWRAP_BATCH,
         blocked_alerts: Some(Arc::clone(&upstream.ops)),
@@ -1841,7 +1888,12 @@ fn scheduler(
         health,
         instance,
         ops: _,
+        redis,
+        keys,
     } = upstream;
+    if cfg.oauth.refresh {
+        jobs.register(oauth_refresh_job(boot, pools, &redis, &keys, keyring)?);
+    }
     jobs.register(Box::new(ModelDiscovery {
         snapshot: snapshot.clone(),
         providers: Arc::clone(&providers.registry),
@@ -1891,6 +1943,70 @@ fn billing_loops(
         stop.clone(),
     ));
     Some(guard)
+}
+
+/// The provider OAuth token refresh: leader-elected, the only user of refresh tokens.
+fn oauth_refresh_job(
+    boot: &Bootstrap,
+    pools: &PgPools,
+    redis: &RedisClient,
+    keys: &KeySpace,
+    keyring: Arc<KeyRing>,
+) -> Result<Box<dyn DynJob>, StartupError> {
+    let cfg = &boot.loaded.config;
+    let egress = TokenEgress::new(
+        boot.http.clone(),
+        cfg.http.global_url_policy(),
+        Egress::Direct,
+    );
+    let copilot_url = match &cfg.oauth.copilot_token_url {
+        Some(url) => url.clone(),
+        None => {
+            COPILOT_TOKEN_URL
+                .parse()
+                .map_err(fail(SCHEDULER, Exit::Config, "config_invalid"))?
+        }
+    };
+    let copilot = CopilotTokenExchange::new(egress.clone(), copilot_url).map_err(fail(
+        SCHEDULER,
+        Exit::Config,
+        "config_invalid",
+    ))?;
+    let vault = OauthTokenVault::new(
+        RedisOauthTokens::new(redis.clone(), keys.clone()),
+        Arc::clone(&keyring),
+    );
+    Ok(Box::new(OauthRefreshJob::new(
+        PgOauthCredentialRepo::new(pools),
+        OauthTokenExchange::new(egress, copilot),
+        vault,
+        keyring,
+        PgKekStore::new(pools),
+        SystemClock,
+    )))
+}
+
+/// The upstream model info refresh (a local loop of every instance that serves requests, D35).
+fn model_info_loop(
+    cfg: &BootstrapConfig,
+    role: Role,
+    snapshot: &SnapshotHandle,
+    providers: &ProviderServices,
+    metrics: Arc<MetricsRegistry>,
+    tasks: Tasks<'_>,
+) {
+    if !cfg.providers.model_info_refresh || !matches!(role, Role::All | Role::DataPlane) {
+        return;
+    }
+    let Tasks { stop, set } = tasks;
+    let refresh = ModelInfoRefresh {
+        snapshot: snapshot.clone(),
+        providers: Arc::clone(&providers.registry),
+        credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
+        cache: Arc::new(ModelInfoCache::default()),
+        metrics,
+    };
+    set.spawn(refresh.run(MODEL_INFO_PERIOD, stop.clone()));
 }
 
 /// Inputs of the per-instance loops.

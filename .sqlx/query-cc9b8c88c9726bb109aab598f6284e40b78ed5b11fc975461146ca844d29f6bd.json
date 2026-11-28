@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_stdio_specs (id, name, version, spec, created_by_user_id)\n         VALUES ($1, $2, 1, '{}', $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cc9b8c88c9726bb109aab598f6284e40b78ed5b11fc975461146ca844d29f6bd"
+}

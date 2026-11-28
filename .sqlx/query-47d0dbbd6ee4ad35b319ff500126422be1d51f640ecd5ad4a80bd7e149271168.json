@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM grants WHERE id = $1 AND agent_id = $2\n               RETURNING COALESCE(org_id, (SELECT t.org_id FROM teams t WHERE t.id = team_id),\n                                  (SELECT p.org_id FROM projects p WHERE p.id = project_id))\n                         AS \"org!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "47d0dbbd6ee4ad35b319ff500126422be1d51f640ecd5ad4a80bd7e149271168"
+}

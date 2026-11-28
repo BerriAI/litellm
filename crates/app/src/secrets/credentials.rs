@@ -1,6 +1,7 @@
 //! Credential use cases: validate, envelope-encrypt, store and open (design §8.13, §7.3.5).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use litellm_domain::credential::{
     CredentialError, CredentialKind, CredentialPayload, credential_aad, parse_payload,
@@ -9,9 +10,11 @@ use litellm_domain::credential::{
 use litellm_domain::ids::{CredentialId, UserId};
 use litellm_ports::config::{ConfigScope, CredentialRow};
 use litellm_ports::credentials::{
-    CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
+    CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential, OauthTokenStore,
+    OauthTokenStoreError,
 };
-use litellm_ports::secrets::{Envelope, EnvelopeError, KekId};
+use litellm_ports::secrets::{Envelope, EnvelopeError, KekId, SealedRecord};
+use litellm_util::secret::SecretValue;
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
@@ -158,4 +161,101 @@ fn validate(
 ) -> Result<(), CredentialServiceError> {
     let payload = parse_payload(kind, payload_json).map_err(CredentialServiceError::Validation)?;
     validate_scope(&payload, scope, owner_user).map_err(CredentialServiceError::Validation)
+}
+
+/// How long before expiry a provider access token is renewed.
+pub const OAUTH_REFRESH_WINDOW: Duration = Duration::from_secs(300);
+
+/// How long an access token of `lifetime` is kept: until the refresh window opens, or half its
+/// life when it is shorter than two windows.
+pub fn oauth_token_ttl(lifetime: Duration) -> Duration {
+    if lifetime > OAUTH_REFRESH_WINDOW * 2 {
+        lifetime - OAUTH_REFRESH_WINDOW
+    } else {
+        lifetime / 2
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OauthTokenError {
+    /// No token of this credential version is stored; the refresh job fills it in.
+    #[error("no access token is stored for the credential")]
+    NotStored,
+    #[error(transparent)]
+    Store(#[from] OauthTokenStoreError),
+    #[error("access token encryption failed: {0}")]
+    Envelope(#[from] EnvelopeError),
+    #[error("the stored access token is not text")]
+    Corrupt,
+}
+
+/// Access tokens of `oauth_device` credentials in the token store, sealed under the data key of
+/// the credential that owns them and bound to its id and version.
+pub struct OauthTokenVault<S: OauthTokenStore, E: Envelope> {
+    store: S,
+    envelope: E,
+}
+
+impl<S: OauthTokenStore, E: Envelope> OauthTokenVault<S, E> {
+    pub fn new(store: S, envelope: E) -> Self {
+        Self { store, envelope }
+    }
+
+    fn aad(id: CredentialId, version: u64) -> Vec<u8> {
+        format!("oauth_token:{id}:{version}").into_bytes()
+    }
+
+    pub async fn put(
+        &self,
+        id: CredentialId,
+        version: u64,
+        owner_key: &SealedRecord,
+        token: &SecretValue,
+        ttl: Duration,
+    ) -> Result<(), OauthTokenError> {
+        let dek = self
+            .envelope
+            .unwrap_data_key(&owner_key.kek_id, &owner_key.wrapped_dek)?;
+        let sealed = self.envelope.seal_with_data_key(
+            &dek,
+            &Self::aad(id, version),
+            token.expose().as_bytes(),
+        )?;
+        Ok(self.store.put(id, version, &sealed, ttl).await?)
+    }
+
+    /// The stored token of `row`, never fetched from the provider on this path.
+    pub async fn load(&self, row: &CredentialRow) -> Result<SecretValue, OauthTokenError> {
+        let stored = self
+            .store
+            .get(row.id, row.version)
+            .await?
+            .ok_or(OauthTokenError::NotStored)?;
+        let dek = self
+            .envelope
+            .unwrap_data_key(&row.sealed.kek_id, &row.sealed.wrapped_dek)?;
+        let opened = self.envelope.open_with_data_key(
+            &dek,
+            &Self::aad(row.id, row.version),
+            &stored.sealed,
+        )?;
+        String::from_utf8(opened.to_vec())
+            .map(SecretValue::new)
+            .map_err(|_| OauthTokenError::Corrupt)
+    }
+
+    /// Whether the refresh job must fetch a token for `row` now: none is stored or the stored
+    /// one has less than `window` left.
+    pub async fn due(
+        &self,
+        row: &CredentialRow,
+        window: Duration,
+    ) -> Result<bool, OauthTokenError> {
+        let stored = self.store.get(row.id, row.version).await?;
+        Ok(stored.is_none_or(|token| token.ttl_left <= window))
+    }
+
+    pub async fn remove(&self, id: CredentialId, version: u64) -> Result<(), OauthTokenError> {
+        Ok(self.store.delete(id, version).await?)
+    }
 }

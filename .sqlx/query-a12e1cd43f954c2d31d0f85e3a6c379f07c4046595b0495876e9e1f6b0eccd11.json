@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE policies SET status = $2,\n                    published_at = CASE WHEN $2 = 'published' AND published_at IS NULL\n                                        THEN now() ELSE published_at END,\n                    production_at = CASE WHEN $2 = 'production' THEN now() ELSE production_at END,\n                    version = version + 1, updated_at = now()\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a12e1cd43f954c2d31d0f85e3a6c379f07c4046595b0495876e9e1f6b0eccd11"
+}

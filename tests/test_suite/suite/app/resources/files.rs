@@ -7,6 +7,7 @@
 //! storage meter and the activation transaction run for real.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,25 +18,28 @@ use futures_util::{StreamExt, stream};
 use http::{HeaderMap, HeaderValue, header};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
+use litellm_app::jobs::batches::{BatchesConfig, BatchesEndpoint, BatchesService};
 use litellm_app::resources::files::{FileUpload, FilesConfig, FilesEndpoint, FilesService};
 use litellm_app::resources::{
     BindingTarget, Deleters, ManagedResourceService, ResourceEndpoint, ResourcesConfig,
 };
 use litellm_app::uploads::BodyStream;
 use litellm_domain::admission::models::ModelGroupKind;
-use litellm_domain::ids::DeploymentId;
+use litellm_domain::ids::{DeploymentId, RequestId};
 use litellm_domain::jobs::bounds::{BatchEndpoint, GroupBound};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
+use litellm_domain::usage::Usage;
 use litellm_infra_http::multipart::MultipartUploadParser;
 use litellm_ports::provider::{
-    Call, Capabilities, Created, DeleteOutcome, DeploymentView, FamilyPorts, FilesProvider,
-    ParamMatrix, ProtocolSet, Provider, ProviderFuture, ProviderId, ProviderPorts,
-    ProviderRegistry, ProviderResourceRef, ResolvedCredentials, Upload, UpstreamError,
+    BatchesProvider, Call, CancelAck, Capabilities, Created, DeleteOutcome, DeploymentView,
+    FamilyPorts, FilesProvider, JobPoll, ParamMatrix, ProtocolSet, Provider, ProviderFuture,
+    ProviderId, ProviderJobRef, ProviderPorts, ProviderRegistry, ProviderResourceRef,
+    ResolvedCredentials, Upload, UpstreamError,
 };
 use litellm_ports::resources::{Finish, ResourceRepo};
-use litellm_protocol::{Nullable, files};
+use litellm_protocol::{Nullable, batches, files};
 use litellm_test_suite::stubs::StubBound;
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::json;
@@ -101,10 +105,22 @@ pub(super) struct UploadFiles {
     pub(super) deleted: Mutex<Vec<(DeploymentId, String)>>,
     pub(super) contents: Mutex<BTreeMap<String, Vec<u8>>>,
     pub(super) reads: Mutex<Vec<(DeploymentId, String)>>,
+    inline: bool,
+    submitted: Mutex<Vec<(String, Vec<u8>)>>,
+    plain_submits: AtomicUsize,
 }
 
 impl UploadFiles {
     pub(super) fn new(id: &'static str) -> Arc<UploadFiles> {
+        UploadFiles::with_inline(id, false)
+    }
+
+    /// A provider whose batches take their requests inline.
+    fn inline(id: &'static str) -> Arc<UploadFiles> {
+        UploadFiles::with_inline(id, true)
+    }
+
+    fn with_inline(id: &'static str, inline: bool) -> Arc<UploadFiles> {
         Arc::new(UploadFiles {
             id,
             stored: Mutex::new(Vec::new()),
@@ -113,6 +129,9 @@ impl UploadFiles {
             deleted: Mutex::new(Vec::new()),
             contents: Mutex::new(BTreeMap::new()),
             reads: Mutex::new(Vec::new()),
+            inline,
+            submitted: Mutex::new(Vec::new()),
+            plain_submits: AtomicUsize::new(0),
         })
     }
 
@@ -127,6 +146,9 @@ impl UploadFiles {
             models: None,
             families: FamilyPorts {
                 files: Some(Arc::clone(self) as Arc<dyn FilesProvider>),
+                batches: self
+                    .inline
+                    .then(|| Arc::clone(self) as Arc<dyn BatchesProvider>),
                 ..FamilyPorts::default()
             },
             bound: Arc::new(StubBound { id: self.id }),
@@ -257,6 +279,57 @@ impl FilesProvider for UploadFiles {
     }
 }
 
+impl BatchesProvider for UploadFiles {
+    fn takes_stored_lines(&self) -> bool {
+        self.inline
+    }
+
+    fn submit<'a>(
+        &'a self,
+        _: Call<'a, batches::CreateRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef> {
+        self.plain_submits.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Err(connection_lost())))
+    }
+
+    fn submit_stored<'a>(
+        &'a self,
+        call: Call<'a, batches::CreateRequest>,
+        lines: &'a [u8],
+    ) -> ProviderFuture<'a, ProviderJobRef> {
+        locked(&self.submitted).push((call.request.input_file_id.clone(), lines.to_vec()));
+        Box::pin(std::future::ready(Ok(ProviderJobRef::new("prov-job"))))
+    }
+
+    fn poll<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, JobPoll<batches::Batch>> {
+        Box::pin(std::future::ready(Err(connection_lost())))
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, CancelAck> {
+        Box::pin(std::future::ready(Ok(CancelAck::Accepted)))
+    }
+
+    fn finalize<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderJobRef,
+        _: &'a batches::Batch,
+    ) -> ProviderFuture<'a, Usage> {
+        Box::pin(std::future::ready(Err(connection_lost())))
+    }
+}
+
 enum Part<'a> {
     Text(&'a str, &'a str),
     File(&'a str, &'a str, &'a [u8]),
@@ -331,6 +404,8 @@ struct F {
     w: World,
     files: Arc<FilesService>,
     stubs: Vec<Arc<UploadFiles>>,
+    registry: Arc<ProviderRegistry>,
+    resources: Arc<ManagedResourceService>,
 }
 
 impl F {
@@ -347,7 +422,7 @@ impl F {
                 .unwrap(),
         );
         let endpoint = Arc::new(FilesEndpoint::new(
-            registry,
+            Arc::clone(&registry),
             Arc::clone(&w.rig.svc.credentials),
             Timeouts::default(),
             Duration::from_secs(60),
@@ -358,14 +433,48 @@ impl F {
             ResourcesConfig::default(),
         ));
         let files = Arc::new(FilesService::new(
-            resources,
+            Arc::clone(&resources),
             endpoint,
             Arc::new(MultipartUploadParser),
             w.rig.svc.snapshot.clone(),
             Arc::clone(&w.rig.svc.clock),
             cfg,
         ));
-        F { w, files, stubs }
+        F {
+            w,
+            files,
+            stubs,
+            registry,
+            resources,
+        }
+    }
+
+    fn batches(&self) -> BatchesService {
+        BatchesService::new(
+            Arc::clone(&self.w.rig.svc.jobs),
+            Arc::new(BatchesEndpoint::new(
+                Arc::clone(&self.registry),
+                Timeouts::default(),
+                Duration::from_secs(60),
+            )),
+            Arc::clone(&self.resources),
+            Arc::clone(&self.w.rig.resources_repo) as Arc<dyn ResourceRepo>,
+            self.w.rig.svc.snapshot.clone(),
+            Arc::clone(&self.w.rig.svc.clock),
+            BatchesConfig::default(),
+        )
+    }
+
+    async fn kept_lines(&self, id: &str) -> Option<Vec<u8>> {
+        let id = ManagedId::parse(id).unwrap();
+        let sealed = self
+            .w
+            .rig
+            .resources_repo
+            .batch_input_of(&id)
+            .await
+            .unwrap()?;
+        Some(sealed.into_vec())
     }
 
     fn main(&self) -> &Arc<UploadFiles> {
@@ -1394,6 +1503,215 @@ async fn concurrent_upload_and_delete_neither_leak_nor_double_count() {
                 "round {round}: everything was given back"
             );
         }
+        f.close().await;
+    })
+    .await;
+}
+
+fn batch_request(file: &str) -> batches::CreateRequest {
+    serde_json::from_value(json!({
+        "input_file_id": file,
+        "endpoint": "/v1/chat/completions",
+        "completion_window": "24h"
+    }))
+    .unwrap()
+}
+
+impl F {
+    async fn open_inline(case: &str, deployments: usize) -> F {
+        let w = world(case, deployments).await;
+        F::assemble(
+            w,
+            vec![
+                UploadFiles::inline(STUB_RESPONSES),
+                UploadFiles::new(OTHER_PROVIDER),
+            ],
+            FilesConfig::default(),
+        )
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_inline_upstream_gets_the_validated_lines_that_were_kept_sealed_and_go_with_the_file() {
+    bounded(async {
+        let f = F::open_inline("files_inline_lines", 1).await;
+        let owner = f.w.owner().await;
+        let lines: Vec<String> = (0..3)
+            .map(|n| batch_line(&format!("c{n}"), MODEL))
+            .collect();
+        let raw = format!("{}\n", lines.join("\n\n"));
+        let stored = f
+            .put(
+                &owner,
+                upload_body("batch", "input.jsonl", "application/jsonl", raw.as_bytes()),
+            )
+            .await
+            .unwrap();
+        let sealed = f.kept_lines(&stored.id).await.expect("the lines were kept");
+        assert!(
+            !String::from_utf8_lossy(&sealed).contains("custom_id"),
+            "the kept lines are not readable without the team key"
+        );
+        f.batches()
+            .create(
+                &owner,
+                RequestId::from_ulid(Ulid::new()),
+                batch_request(&stored.id),
+            )
+            .await
+            .unwrap();
+        let submitted = locked(&f.main().submitted).clone();
+        assert_eq!(submitted.len(), 1);
+        let expected: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        assert_eq!(String::from_utf8(submitted[0].1.clone()).unwrap(), expected);
+        assert!(
+            submitted[0].0.starts_with("prov-"),
+            "the binding's own reference, not the client's file id"
+        );
+        assert_ne!(submitted[0].0, stored.id);
+        assert_eq!(f.main().plain_submits.load(Ordering::SeqCst), 0);
+        f.files.delete(&stored.id, &owner).await.unwrap();
+        assert!(f.kept_lines(&stored.id).await.is_none());
+        f.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn lines_are_kept_only_for_a_batch_file_with_a_target_that_takes_them_inline() {
+    bounded(async {
+        let plain = F::open("files_no_inline", 1, FilesConfig::default()).await;
+        let owner = plain.w.owner().await;
+        let stored = plain
+            .put(&owner, batch_file(&[batch_line("c1", MODEL)]))
+            .await
+            .unwrap();
+        assert!(plain.kept_lines(&stored.id).await.is_none());
+        plain.close().await;
+
+        let inline = F::open_inline("files_inline_purpose", 1).await;
+        let owner = inline.w.owner().await;
+        let stored = inline.put(&owner, text_file(b"plain notes")).await.unwrap();
+        assert!(inline.kept_lines(&stored.id).await.is_none());
+        inline.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_inline_batch_serves_the_one_model_group_its_deployment_belongs_to() {
+    bounded(async {
+        let mut f = F::open_inline("files_inline_groups", 1).await;
+        let second =
+            f.w.rig
+                .group("res-model-2", ModelGroupKind::Exact, GroupPolicy::default())
+                .await;
+        f.w.rig
+            .deployment(second, STUB_RESPONSES, closed_base(), PRICED)
+            .await;
+        f.w.rig.publish().await;
+        let owner = f.w.owner().await;
+        let lines = [batch_line("c1", MODEL), batch_line("c2", "res-model-2")];
+        let body = multipart(&[
+            Part::Text("purpose", "batch"),
+            Part::Text("target_model_names", "res-model,res-model-2"),
+            Part::File(
+                "input.jsonl",
+                "application/jsonl",
+                lines.join("\n").as_bytes(),
+            ),
+        ]);
+        let stored = f.put(&owner, body).await.unwrap();
+        let error = f
+            .batches()
+            .create(
+                &owner,
+                RequestId::from_ulid(Ulid::new()),
+                batch_request(&stored.id),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_invalid(&error), "{error:?}");
+        assert!(locked(&f.main().submitted).is_empty());
+        f.close().await;
+    })
+    .await;
+}
+
+fn invalid_reason(error: AppError) -> String {
+    match error {
+        AppError::InvalidRequest { reason } => reason,
+        other => panic!("expected a 400, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_inline_upstream_refuses_the_whole_file_naming_the_line_with_a_custom_id_it_cannot_take()
+{
+    bounded(async {
+        let f = F::open_inline("files_inline_custom_id", 1).await;
+        let owner = f.w.owner().await;
+        let longest = "a".repeat(64);
+        let ok = vec![
+            batch_line("c1", MODEL),
+            batch_line(&longest, MODEL),
+            batch_line("Mixed_case-9", MODEL),
+        ];
+        let stored = f.put(&owner, batch_file(&ok)).await.unwrap();
+        assert!(f.kept_lines(&stored.id).await.is_some());
+        let held = f.held(&owner).await;
+        let too_long = "a".repeat(65);
+        let cases = [
+            ("space", "bad id", 3),
+            ("dot", "a.b", 3),
+            ("slash", "a/b", 3),
+            ("non-ascii", "caf\u{e9}", 3),
+            ("empty", "", 3),
+            ("65 characters", too_long.as_str(), 3),
+        ];
+        for (name, id, number) in cases {
+            let lines = vec![
+                batch_line("c1", MODEL),
+                String::new(),
+                batch_line(id, MODEL),
+                batch_line("c4", MODEL),
+            ];
+            let error = f.put(&owner, batch_file(&lines)).await.unwrap_err();
+            let reason = invalid_reason(error);
+            assert!(
+                reason.starts_with(&format!("line {number}:")),
+                "{name}: {reason}"
+            );
+            assert_eq!(f.held(&owner).await, held, "{name}: nothing more is held");
+        }
+        let listed = f
+            .files
+            .list(&owner, None, 100, Some("batch"))
+            .await
+            .unwrap();
+        assert_eq!(listed.data.len(), 1, "only the valid file was stored");
+        f.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_upstream_that_takes_files_as_they_are_keeps_every_custom_id() {
+    bounded(async {
+        let f = F::open("files_plain_custom_id", 1, FilesConfig::default()).await;
+        let owner = f.w.owner().await;
+        let lines = vec![
+            batch_line("bad id", MODEL),
+            batch_line(&"a".repeat(200), MODEL),
+            batch_line("", MODEL),
+        ];
+        let stored = f.put(&owner, batch_file(&lines)).await.unwrap();
+        assert_eq!(f.row(&stored.id).await.state, ResourceState::Active);
         f.close().await;
     })
     .await;

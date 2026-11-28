@@ -1,0 +1,27 @@
+// ref: litellm/llms/base_llm/decisions/transformation.py:82-87,114-121 (NoulQuestion -> DecisionsIRPredicateQuestion)
+{
+  "input": {
+    "state": "ticket",
+    "questions": {
+      "urgent": {
+        "type": "noul",
+        "instructions": "Is it urgent?",
+        "criteria": {"true": "outage", "false": null},
+        "x_hint": 1
+      }
+    }
+  },
+  "expected": {
+    "state": "ticket",
+    "images": [],
+    "questions": [
+      {
+        "kind": "predicate",
+        "name": "urgent",
+        "instructions": "Is it urgent?",
+        "criteria": [[true, "outage"], [false, null]],
+        "extra": {"x_hint": 1}
+      }
+    ]
+  }
+}

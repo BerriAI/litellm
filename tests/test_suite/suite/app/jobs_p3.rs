@@ -1189,6 +1189,19 @@ impl BillingRepo for LedgerDown {
         self.inner.rebound(op, new_bound, lease).await
     }
 
+    async fn continue_async_job(
+        &self,
+        op: OperationId,
+        job: litellm_domain::managed::ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: std::time::Duration,
+    ) -> Result<u64, ledger::AdmitError> {
+        self.inner
+            .continue_async_job(op, job, phase, deadline_at, first_poll_in)
+            .await
+    }
+
     async fn accept_async(
         &self,
         op: OperationId,
@@ -1205,6 +1218,19 @@ impl BillingRepo for LedgerDown {
         sealed: litellm_ports::responses::SealedBytes,
     ) -> Result<(), ledger::BillingError> {
         self.inner.record_provider_job(op, lease, sealed).await
+    }
+
+    async fn accept_stopped_run(
+        &self,
+        op: OperationId,
+        run: litellm_ports::async_jobs::StreamedRun,
+        abandon_at: jiff::Timestamp,
+        observed_usage: Option<serde_json::Value>,
+        lease: ledger::Lease,
+    ) -> Result<litellm_domain::managed::ManagedId, ledger::BillingError> {
+        self.inner
+            .accept_stopped_run(op, run, abandon_at, observed_usage, lease)
+            .await
     }
 
     async fn suspend_async_job(

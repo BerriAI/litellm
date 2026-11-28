@@ -401,6 +401,41 @@ pub struct UpperBound {
     pub price_version: PriceVersion,
 }
 
+impl UpperBound {
+    /// The bound of two phases of one operation: amounts and units add. Bounds priced under
+    /// different versions do not add, because their amounts are not comparable.
+    pub fn checked_plus(&self, other: &UpperBound) -> Result<UpperBound, Unboundable> {
+        if self.price_version != other.price_version {
+            return Err(Unboundable {
+                unit: "cost",
+                reason: "price_version_mismatch",
+            });
+        }
+        let overflow = |_| Unboundable {
+            unit: "cost",
+            reason: OVERFLOW,
+        };
+        let units = other
+            .units
+            .iter()
+            .try_fold(self.units.clone(), |mut sum, (meter, quantity)| {
+                let current = sum.get(meter).map_or(Decimal::ZERO, Quantity::value);
+                let total = current
+                    .checked_add(quantity.value())
+                    .ok_or(MoneyError::Overflow)
+                    .and_then(Quantity::new)?;
+                sum.insert(meter.clone(), total);
+                Ok::<_, MoneyError>(sum)
+            })
+            .map_err(overflow)?;
+        Ok(UpperBound {
+            amount: self.amount.checked_add(other.amount).map_err(overflow)?,
+            units,
+            price_version: self.price_version,
+        })
+    }
+}
+
 type Setter = fn(&mut Usage, u64);
 
 const INPUT_GROUP: [Setter; 4] = [

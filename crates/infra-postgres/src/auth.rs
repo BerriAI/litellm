@@ -172,6 +172,8 @@ macro_rules! key_record {
                 active: r.user_status.as_deref() == Some("active"),
                 platform_role: r.user_role.as_deref().map(role).transpose()?,
                 memberships: memberships(conn, user, r.org_id).await?,
+                policies: r.user_policies.unwrap_or_default(),
+                allowed_search_tools: r.user_allowed_search_tools.unwrap_or_default(),
             },
             (None, Some(sa)) => OwnerRecord::ServiceAccount {
                 id: ServiceAccountId::new(from_uuid(sa)),
@@ -195,6 +197,10 @@ macro_rules! key_record {
                 state: key_state(&r.state, &r.block_reasons).map_err(persistence)?,
                 scopes,
                 allowed_models: r.allowed_models,
+                allowed_prompts: r.allowed_prompts,
+                allowed_search_tools: r.allowed_search_tools,
+                policies: r.policies,
+                name: r.key_name,
                 allowed_tags: r.allowed_tags,
                 default_tags: r.default_tags,
                 end_user_sources: end_user_sources(r.end_user_sources.as_deref())?,
@@ -226,7 +232,8 @@ async fn lookup(
         conn,
         r#"SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,
                   k.key_hash AS "key_hash!", k.state,
-                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,
+                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_prompts, k.allowed_search_tools, k.policies,
+                  k.name AS "key_name?", k.allowed_tags, k.default_tags,
                   k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
                   r.logging_policy,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
@@ -236,7 +243,7 @@ async fn lookup(
                   (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)
                       AS "scope_live!",
                   t.blocked AS "team_blocked!",
-                  u.status AS "user_status?", u.platform_role AS "user_role?",
+                  u.status AS "user_status?", u.platform_role AS "user_role?", u.policies AS "user_policies?", u.allowed_search_tools AS "user_allowed_search_tools?",
                   sa.status AS "sa_status?"
              FROM api_keys k
              JOIN api_keys r ON r.id = k.lineage_root_id
@@ -259,7 +266,8 @@ async fn lookup_id(
         conn,
         r#"SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,
                   k.key_hash AS "key_hash!", k.state,
-                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,
+                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_prompts, k.allowed_search_tools, k.policies,
+                  k.name AS "key_name?", k.allowed_tags, k.default_tags,
                   k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
                   r.logging_policy,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
@@ -269,7 +277,7 @@ async fn lookup_id(
                   (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)
                       AS "scope_live!",
                   t.blocked AS "team_blocked!",
-                  u.status AS "user_status?", u.platform_role AS "user_role?",
+                  u.status AS "user_status?", u.platform_role AS "user_role?", u.policies AS "user_policies?", u.allowed_search_tools AS "user_allowed_search_tools?",
                   sa.status AS "sa_status?"
              FROM api_keys k
              JOIN api_keys r ON r.id = k.lineage_root_id
@@ -290,7 +298,7 @@ async fn external_user(
 ) -> Result<Option<ExternalUser>, AuthRepoError> {
     let user = to_uuid(id.ulid());
     let Some(u) = sqlx::query!(
-        "SELECT email, status, platform_role FROM users WHERE id = $1 AND deleted_at IS NULL",
+        "SELECT email, status, platform_role, policies, allowed_search_tools FROM users WHERE id = $1 AND deleted_at IS NULL",
         user
     )
     .fetch_optional(&mut *conn)
@@ -327,6 +335,8 @@ async fn external_user(
         email: u.email,
         active: u.status == "active",
         platform_role: u.platform_role.as_deref().map(role).transpose()?,
+        policies: u.policies,
+        allowed_search_tools: u.allowed_search_tools,
         memberships,
     }))
 }

@@ -19,7 +19,7 @@ use litellm_infra_postgres::async_jobs::PgAsyncJobRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::async_jobs::{
     Advance, AsyncJobRepo, CancelRequest, ClaimedJob, JobStoreError, LastError, NewAsyncJob,
-    NewDerivedResource, Write,
+    NewDerivedResource, StreamedRun, Write,
 };
 use litellm_ports::billing::{
     BillingError, BillingRepo, Lease, SettleEffect, SettleOutcome, SettlementBatch, Suspension,
@@ -927,6 +927,195 @@ async fn late_evidence_finishes_a_timed_out_job() {
         assert_eq!(job_state(&l, &job.id).await, "finished");
         let resources = litellm_infra_postgres::resources::PgResourceRepo::new(&l.pools);
         assert!(resources.get(&output_id).await.unwrap().is_some());
+        l.close().await;
+    })
+    .await;
+}
+
+fn streamed(l: &Ledger, deployment: DeploymentId, status: &str) -> StreamedRun {
+    StreamedRun {
+        job: new_job(l, deployment),
+        provider_status: status.to_owned(),
+    }
+}
+
+fn settle_streamed(
+    l: &Ledger,
+    op: OperationId,
+    lease: Option<Lease>,
+    run: &StreamedRun,
+) -> SettlementBatch {
+    SettlementBatch {
+        lease,
+        items: vec![settlement(
+            l,
+            op,
+            money("3"),
+            SettlementBasis::Authoritative,
+        )],
+        release: Vec::new(),
+        effects: vec![SettleEffect::RecordStreamedRun {
+            op,
+            run: Box::new(run.clone()),
+        }],
+    }
+}
+
+async fn jobs_stored(l: &Ledger) -> i64 {
+    sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM async_jobs"#)
+        .fetch_one(&l.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_streamed_run_is_recorded_finished_in_the_settlement_and_is_never_polled() {
+    bounded(async {
+        let (l, repo) = open("jobs_streamed_record").await;
+        let deployment = l.deployment().await;
+        let (op, lease) = dispatched(&l).await;
+        let run = streamed(&l, deployment, "completed");
+        let settled = l
+            .repo
+            .settle(settle_streamed(&l, op, Some(lease), &run))
+            .await
+            .unwrap();
+        assert!(matches!(
+            settled.items[0].outcome,
+            SettleOutcome::Applied { .. }
+        ));
+        assert_eq!(l.state(op).await, "settled");
+        assert_eq!(job_state(&l, &run.job.job).await, "finished");
+        let row = repo.get(&run.job.job).await.unwrap().unwrap();
+        assert_eq!(row.operation, op);
+        assert_eq!(row.provider_status.as_deref(), Some("completed"));
+        assert_eq!(row.next_poll_at, None);
+        assert_eq!(
+            l.resources_row(&run.job.job).await,
+            ("active".to_owned(), "batch".to_owned())
+        );
+        let claimed = repo
+            .claim(InstanceId::new(Ulid::new()), 8, Duration::from_secs(120))
+            .await
+            .unwrap();
+        assert!(claimed.is_empty(), "a recorded run is never polled");
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn settling_a_streamed_run_twice_writes_one_job() {
+    bounded(async {
+        let (l, _repo) = open("jobs_streamed_twice").await;
+        let deployment = l.deployment().await;
+        let (op, lease) = dispatched(&l).await;
+        let run = streamed(&l, deployment, "completed");
+        l.repo
+            .settle(settle_streamed(&l, op, Some(lease), &run))
+            .await
+            .unwrap();
+        let again = streamed(&l, deployment, "completed");
+        l.repo
+            .settle(settle_streamed(&l, op, Some(lease), &again))
+            .await
+            .unwrap();
+        assert_eq!(jobs_stored(&l).await, 1);
+        assert_eq!(job_state(&l, &run.job.job).await, "finished");
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_cancelled_operation_records_no_streamed_run() {
+    bounded(async {
+        let (l, _repo) = open("jobs_streamed_cancelled").await;
+        let deployment = l.deployment().await;
+        let batch = l.batch(vec![l.budget(ScopeKind::Key, monthly("100"))], "5");
+        let op = l.repo.admit(batch).await.unwrap().ops[0].id;
+        l.repo.abort_before_dispatch(&[op]).await.unwrap();
+        let run = streamed(&l, deployment, "completed");
+        l.repo
+            .apply_effects(vec![SettleEffect::RecordStreamedRun {
+                op,
+                run: Box::new(run),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(jobs_stored(&l).await, 0);
+        assert_eq!(resource_count(&l).await, 0);
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_failed_settlement_takes_the_streamed_run_back() {
+    bounded(async {
+        let (l, _repo) = open("jobs_streamed_rollback").await;
+        let deployment = l.deployment().await;
+        let (op, lease) = dispatched(&l).await;
+        let stale = Lease {
+            generation: lease.generation + 1,
+            ..lease
+        };
+        let run = streamed(&l, deployment, "completed");
+        let refused = l
+            .repo
+            .settle(settle_streamed(&l, op, Some(stale), &run))
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(jobs_stored(&l).await, 0);
+        assert_eq!(resource_count(&l).await, 0);
+        assert_eq!(l.state(op).await, "dispatched");
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_streamed_run_that_stops_for_input_hands_its_operation_over_and_waits() {
+    bounded(async {
+        let (l, repo) = open("jobs_streamed_stop").await;
+        let deployment = l.deployment().await;
+        let (op, lease) = dispatched(&l).await;
+        let run = streamed(&l, deployment, "requires_action");
+        let observed = json!({ "prompt_tokens": 10, "completion_tokens": 4 });
+        let id = l
+            .repo
+            .accept_stopped_run(op, run.clone(), later(1), Some(observed.clone()), lease)
+            .await
+            .unwrap();
+        assert_eq!(id, run.job.job);
+        assert_eq!(l.state(op).await, "async_pending");
+        let row = repo.get(&id).await.unwrap().unwrap();
+        assert_eq!(row.state, JS::AwaitingInput);
+        assert_eq!(row.provider_status.as_deref(), Some("requires_action"));
+        assert_eq!(row.metadata["stop_bound"], "5");
+        assert_eq!(row.metadata["observed_usage"], observed);
+        assert_eq!(l.reserved(ScopeKind::Key).await, super::dec("5"));
+        let claimed = repo
+            .claim(InstanceId::new(Ulid::new()), 8, Duration::from_secs(120))
+            .await
+            .unwrap();
+        assert!(
+            claimed.is_empty(),
+            "a waiting run is not due before its end"
+        );
+
+        let again = l
+            .repo
+            .accept_stopped_run(op, run, later(1), Some(observed), lease)
+            .await
+            .unwrap();
+        assert_eq!(again, id);
+        assert_eq!(jobs_stored(&l).await, 1);
         l.close().await;
     })
     .await;

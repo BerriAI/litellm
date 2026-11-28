@@ -4,6 +4,8 @@
 use futures_util::future::BoxFuture;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::controls::MockControls;
+use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::meter::{InputUnit, Meter, TokenKind};
 use litellm_domain::ids::ModelGroupId;
 use litellm_domain::money::Quantity;
 use litellm_domain::usage::detail::EndpointFamily;
@@ -11,6 +13,7 @@ use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_ports::media::MediaBody;
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Outcome, Protocol, ProviderPorts};
 use litellm_protocol::rerank::{Request, Response};
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 
 use super::embeddings::Never;
@@ -102,6 +105,32 @@ impl CallEndpoint for RerankEndpoint {
 
     fn prefix_messages(_: &Request) -> Vec<Vec<u8>> {
         Vec::new()
+    }
+
+    fn settles_at_bound(usage: &Usage) -> bool {
+        usage.usage_source == UsageSource::Estimated
+            && usage.prompt_total().is_ok_and(|total| total == 0)
+    }
+
+    fn at_bound(usage: Usage, bound: &UpperBound) -> Usage {
+        let quantity = bound
+            .units
+            .get(&Meter::Input(InputUnit::Token(TokenKind::Text)))
+            .and_then(|quantity| quantity.value().ceil().to_u64());
+        let Some(tokens) = quantity else {
+            return usage;
+        };
+        tracing::info!(
+            event = "rerank_tokens_settled_at_upper_bound",
+            tokens,
+            "the upstream billed no input tokens"
+        );
+        Usage {
+            input_uncached: tokens,
+            service: std::collections::BTreeMap::new(),
+            usage_source: UsageSource::Estimated,
+            ..usage
+        }
     }
 
     fn estimate_text(req: &Request) -> String {

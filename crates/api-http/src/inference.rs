@@ -22,6 +22,7 @@ use futures_util::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use litellm_app::auth::{AuthError, Principal};
 use litellm_app::error::AppError;
+use litellm_app::guardrails::resolver::policy_header_values;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::count_tokens::{CountTokens, Counted};
 use litellm_app::inference::models::ModelListing;
@@ -247,6 +248,7 @@ pub fn router<A: ApiAuthentication + 'static>(
         .merge(crate::responses::routes::<A>())
         .merge(crate::files::routes::<A>())
         .merge(crate::media::routes::<A>())
+        .merge(crate::decisions::routes::<A>())
         .merge(crate::jobs::routes::<A>())
         .merge(crate::jobs::service_routes::<A>())
         .merge(crate::jobs::run_routes::<A>())
@@ -255,6 +257,10 @@ pub fn router<A: ApiAuthentication + 'static>(
         .merge(inference_health::<A>())
         .merge(crate::session_summary::routes::<A>())
         .with_state(Arc::clone(&http))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&http),
+            crate::skills_local::intercept::<A>,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             http,
             crate::passthrough::intercept::<A>,
@@ -1164,6 +1170,10 @@ fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
             "x-litellm-dropped-params",
             &source.dropped_params.join(","),
         );
+    }
+    if let Some((applied, sources)) = policy_header_values(&source.policies) {
+        set(&mut headers, "x-litellm-applied-policies", &applied);
+        set(&mut headers, "x-litellm-policy-sources", &sources);
     }
     if let Some(cost) = &source.response_cost {
         set(

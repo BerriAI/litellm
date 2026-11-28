@@ -1,0 +1,84 @@
+# Azure AI Foundry, the endpoints that depend on the model family (design section 7.4.2 E-P5T20-3,
+# live register 37). Responses and images follow the Azure OpenAI wire (Z1 = https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses,
+# Z2 = https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/dall-e, checked 2026-11-12, doc, not
+# recorded): Responses at `/openai/v1/responses`, gpt-image at `/openai/deployments/{deployment}/images/...`.
+# Rerank and OCR paths come from third-party documents only (Cohere `/providers/cohere/v2/rerank`,
+# Mistral `/providers/mistral/azure/ocr`) and are registered as pending. The adapter composes the base URL
+# of every call and refuses a model outside the family each endpoint is declared for.
+schema_version = 1
+id = "azure_ai"
+display_name = "Azure AI Foundry (family endpoints)"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://resource-name.services.ai.azure.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+responses = "/responses"
+image_generations = "/images/generations"
+image_edits = "/images/edits"
+rerank = "/providers/cohere/v2/rerank"
+ocr = "/providers/mistral/azure/ocr"
+
+[auth]
+kind = "header"
+header = "api-key"
+format = "{key}"
+
+[protocols.responses]
+stream = true
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = [
+  "max_output_tokens", "instructions", "previous_response_id", "tools", "tool_choice",
+  "parallel_tool_calls", "temperature", "top_p", "stream", "store", "reasoning", "text", "include",
+  "truncation", "user",
+]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[[errors.rules]]
+status = 400
+body_contains = "content_filter"
+class = "ContentPolicy"
+
+[settlement]
+proven_zero = [400]
+
+# The Azure text for the Responses output cap was not read (as for azure), so it counts as not enforced.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+vision = true
+tools = true
+reasoning = true
+
+[services.images_generate]
+units = "count"
+
+[services.images_edit]
+units = "count"
+
+# The billed unit of rerank on Foundry is not stated by a Microsoft page. Cohere v2 reports
+# `meta.billed_units.search_units`, a response without it settles at the admission bound.
+[services.rerank]
+units = "search_units"
+
+[services.ocr]
+units = "pages"

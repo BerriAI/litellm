@@ -14,10 +14,12 @@ use litellm_domain::jobs::JobKind;
 use litellm_ports::async_jobs::{JobMetrics, PollOutcome};
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::{
-    Metrics, RequestLabels, RequestOutcome, RoutingEvent, ScrapeSource, ServiceMetrics,
-    StatusClass, Surface,
+    LoopMetrics, LoopName, Metrics, RequestLabels, RequestOutcome, RoutingEvent, ScrapeSource,
+    ServiceMetrics, StatusClass, Surface,
 };
-use prometheus::{CounterVec, Encoder, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder};
+use prometheus::{
+    CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder,
+};
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::mapping::{MappingError, PrometheusConfig, RESERVED_FAMILY_PREFIXES, TenantCounter};
@@ -77,6 +79,8 @@ pub struct MetricsRegistry {
     pub(crate) service: ServiceFamilies,
     pub(crate) platform: PlatformFamilies,
     job_polls: CounterVec,
+    loop_last_success: GaugeVec,
+    loop_failures: CounterVec,
     started: Instant,
     last_negative_cost_warning: AtomicU64,
 }
@@ -104,6 +108,18 @@ fn counter(
     let counter = CounterVec::new(Opts::new(name, help), labels)?;
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
+}
+
+fn loop_gauge(registry: &Registry) -> Result<GaugeVec, prometheus::Error> {
+    let gauge = GaugeVec::new(
+        Opts::new(
+            "litellm_background_loop_last_success_timestamp_seconds",
+            "Unix time of the last successful pass of the per-instance background loops.",
+        ),
+        &["loop"],
+    )?;
+    registry.register(Box::new(gauge.clone()))?;
+    Ok(gauge)
 }
 
 fn histogram(
@@ -138,6 +154,9 @@ fn protocol_label(protocol: Protocol) -> &'static str {
         Protocol::Moderations => "moderations",
         Protocol::Rerank => "rerank",
         Protocol::Ocr => "ocr",
+        Protocol::Decisions => "decisions",
+        Protocol::Extraction => "extraction",
+        Protocol::AssistantsRuns => "assistants_runs",
     }
 }
 
@@ -291,6 +310,13 @@ impl MetricsRegistry {
                 "Polls of asynchronous provider jobs by kind and outcome.",
                 &POLL_LABELS,
             )?,
+            loop_last_success: loop_gauge(&registry)?,
+            loop_failures: counter(
+                &registry,
+                "litellm_background_loop_failures_total",
+                "Failed passes of the per-instance background loops.",
+                &["loop"],
+            )?,
             registry,
             org_whitelist,
             started: Instant::now(),
@@ -404,6 +430,19 @@ impl MetricsRegistry {
         histogram
             .with_label_values(labels)
             .observe(seconds.as_secs_f64());
+    }
+}
+
+impl LoopMetrics for MetricsRegistry {
+    fn success(&self, name: LoopName, at: jiff::Timestamp) {
+        let seconds = at.as_millisecond() as f64 / 1000.0;
+        self.loop_last_success
+            .with_label_values(&[name.label()])
+            .set(seconds);
+    }
+
+    fn failure(&self, name: LoopName) {
+        self.loop_failures.with_label_values(&[name.label()]).inc();
     }
 }
 

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::azure::{self, Target};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
@@ -16,13 +17,14 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::UsageSource;
 use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
 use litellm_infra_providers_core::deadline::stream_by;
-use litellm_infra_providers_core::events::{Parsed, sse_items};
+use litellm_infra_providers_core::events::{Parsed, sse_items, sse_named_items};
 use litellm_infra_providers_core::exchange::{
     after_send, body_of, build_request, open_stream, parse_json, refused,
 };
 use litellm_infra_providers_core::form::{FilePart, Form};
 use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::decisions::DecisionsProvider;
 use litellm_ports::provider::{
     AssistantsProvider, AudioProvider, BatchesProvider, Call, CancelAck, Capabilities,
     ContainersProvider, Created, DeleteOutcome, DeploymentView, EvalsProvider, FamilyPorts,
@@ -105,6 +107,7 @@ impl OpenAiFamilies {
                 images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
                 audio: Some(Arc::clone(&adapter) as Arc<dyn AudioProvider>),
                 moderations: Some(Arc::clone(&adapter) as Arc<dyn ModerationsProvider>),
+                decisions: Some(Arc::clone(&adapter) as Arc<dyn DecisionsProvider>),
                 video: Some(Arc::clone(&adapter) as Arc<dyn VideoProvider>),
                 realtime: Some(Arc::clone(&adapter) as Arc<dyn RealtimeProvider>),
                 files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
@@ -135,6 +138,7 @@ impl Provider for OpenAiFamilies {
             Protocol::Translation,
             Protocol::Speech,
             Protocol::Moderations,
+            Protocol::Decisions,
         ]
         .into_iter()
         .collect();
@@ -159,10 +163,10 @@ impl Provider for OpenAiFamilies {
 }
 
 /// What one call needs besides its request.
-#[derive(Clone, Copy)]
 pub(crate) struct Ctx<'a> {
     pub d: &'a DeploymentView<'a>,
     pub credentials: &'a ResolvedCredentials,
+    pub client_version: Option<String>,
     pub route: PodRoute<'a>,
     pub timeouts: Timeouts,
     pub budget: Instant,
@@ -173,6 +177,7 @@ impl<'a> Ctx<'a> {
         Ctx {
             d: call.deployment,
             credentials: call.credentials,
+            client_version: call.client_headers.api_version.clone(),
             route: PodRoute::of(call),
             timeouts: call.timeouts,
             budget: call.request_budget,
@@ -185,6 +190,7 @@ impl<'a> Ctx<'a> {
         Ctx {
             d,
             credentials,
+            client_version: None,
             route: PodRoute {
                 session: None,
                 attempt_index: 0,
@@ -208,6 +214,7 @@ pub(crate) struct Spec {
     method: Method,
     segments: Vec<String>,
     query: Vec<(&'static str, String)>,
+    model_scoped: bool,
     payload: Payload,
     accept: &'static str,
 }
@@ -218,6 +225,7 @@ impl Spec {
             method,
             segments: segments.iter().map(|s| (*s).to_owned()).collect(),
             query: Vec::new(),
+            model_scoped: false,
             payload: Payload::Empty,
             accept: JSON,
         }
@@ -263,6 +271,11 @@ impl Spec {
         self
     }
 
+    pub fn model_scoped(mut self) -> Spec {
+        self.model_scoped = true;
+        self
+    }
+
     pub fn any_content(mut self) -> Spec {
         self.accept = "*/*";
         self
@@ -288,13 +301,26 @@ impl OpenAiFamilies {
     }
 
     fn url(&self, ctx: &Ctx<'_>, spec: &Spec) -> Result<Url, UpstreamError> {
-        let mut url = self.root(ctx.d)?;
+        let deployment_scoped = self.flavor == Flavor::Azure && spec.model_scoped;
+        let mut url = if deployment_scoped {
+            let mut url = azure::base_url(
+                ctx.d,
+                Target::Deployment,
+                ctx.credentials,
+                ctx.client_version.as_deref(),
+            )?;
+            url.set_fragment(None);
+            url
+        } else {
+            self.root(ctx.d)?
+        };
         url.path_segments_mut()
             .map_err(|()| refused(UpstreamErrorClass::Server))?
             .extend(&spec.segments);
         {
             let mut query = url.query_pairs_mut();
             if self.flavor == Flavor::Azure
+                && !deployment_scoped
                 && let Some(version) = ctx.d.provider_params.get(API_VERSION_PARAM)
             {
                 query.append_pair(API_VERSION_QUERY, version);
@@ -314,6 +340,10 @@ impl OpenAiFamilies {
         url: &mut Url,
         credentials: &ResolvedCredentials,
     ) -> Result<(), UpstreamError> {
+        if matches!(credentials, ResolvedCredentials::AzureAd(_)) && !azure::ad_host_allowed(url) {
+            tracing::error!("azure_ad_token_host_refused");
+            return Err(refused(UpstreamErrorClass::Server));
+        }
         match credentials {
             ResolvedCredentials::Header { name, value } => {
                 let mut value = HeaderValue::from_str(value.expose())
@@ -331,6 +361,7 @@ impl OpenAiFamilies {
                 url.query_pairs_mut().append_pair(name, value.expose());
             }
             ResolvedCredentials::AwsSigV4(_)
+            | ResolvedCredentials::OciSignature(_)
             | ResolvedCredentials::GcpToken(_)
             | ResolvedCredentials::None => return Err(refused(UpstreamErrorClass::Auth)),
         }
@@ -484,10 +515,24 @@ impl OpenAiFamilies {
         })
         .boxed())
     }
+
+    /// [`OpenAiFamilies::sse`] for a stream whose events carry a name the parser reads.
+    pub(crate) async fn sse_named<C: Send + 'static>(
+        &self,
+        ctx: &Ctx<'_>,
+        spec: Spec,
+        parse: fn(Option<&str>, &str) -> Result<Parsed<C>, UpstreamError>,
+    ) -> Result<BoxStream<'static, Result<StreamItem<C>, UpstreamError>>, UpstreamError> {
+        let (response, first_by) = self.open(ctx, spec.events()).await?;
+        let events = sse_named_items(response, parse);
+        Ok(stream_by(events, first_by, ctx.timeouts.idle, |item| {
+            matches!(item, StreamItem::Event(_))
+        })
+        .boxed())
+    }
 }
 
-/// The largest multipart request body an adapter assembles (OpenAI's file size limit).
-pub(crate) const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) use litellm_infra_providers_core::form::MAX_UPLOAD_BYTES;
 
 impl OpenAiFamilies {
     /// A multipart request: `fields` as text fields, then the file parts.

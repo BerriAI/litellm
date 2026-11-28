@@ -11,10 +11,10 @@ use axum::http::{StatusCode, header};
 use litellm_api_http::passthrough::attach;
 use litellm_ports::passthrough::{EndpointAuth, PassthroughRepo};
 
-use super::inference::{Site, request};
+use super::inference::{Site, request, with_headers};
 use super::send;
 use crate::app::admission::e2e::Setup;
-use crate::app::passthrough::{Capture, Reply, Wiring, draft, wire};
+use crate::app::passthrough::{Capture, Reply, Wiring, credential, draft, equip, wire};
 use crate::support::bounded;
 
 struct Fixture {
@@ -241,6 +241,113 @@ async fn organization_routes_never_answer_an_unauthenticated_request() {
             1,
             "the organization route never reached the global target"
         );
+        s.site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn provider_route_needs_a_key_and_never_takes_a_path_the_router_serves() {
+    bounded(async {
+        let mut s = open("http_pt_provider", 100).await;
+        let group = s
+            .site
+            .rig
+            .group(
+                "ptp-claude",
+                litellm_domain::admission::models::ModelGroupKind::Exact,
+                litellm_test_suite::tenant::GroupPolicy::default(),
+            )
+            .await;
+        let cred = credential(&s.site.rig, None).await;
+        let dep = s
+            .site
+            .rig
+            .deployment(
+                group,
+                "anthropic",
+                url::Url::parse(&s.capture.url()).unwrap(),
+                "claude-x",
+            )
+            .await;
+        equip(&s.site.rig, dep, Some(cred), 1).await;
+        s.site.rig.publish().await;
+        let key = s.site.key().to_owned();
+        let messages =
+            r#"{"model":"ptp-claude","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+        let json = [("content-type", "application/json")];
+
+        for key in [None, Some("sk-not-a-key")] {
+            let (status, _, _) = send(
+                &s.app,
+                with_headers(
+                    request("POST", "/anthropic/v1/messages", key, Body::from(messages)),
+                    &json,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{key:?}");
+        }
+        assert!(s.capture.seen().is_empty());
+
+        let (status, _, _) = send(
+            &s.app,
+            with_headers(
+                request(
+                    "POST",
+                    "/anthropic/v1/messages",
+                    Some(&key),
+                    Body::from(messages),
+                ),
+                &[
+                    ("content-type", "application/json"),
+                    ("anthropic-version", "2023-06-01"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = s.capture.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].target, "/v1/messages");
+        assert_eq!(seen[0].header("anthropic-version"), vec!["2023-06-01"]);
+        assert!(seen[0].header("authorization").is_empty());
+
+        let (status, _, _) = send(
+            &s.app,
+            with_headers(
+                request(
+                    "POST",
+                    "/anthropic/v1/messages",
+                    Some(&key),
+                    Body::from(r#"{"messages":[]}"#),
+                ),
+                &json,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "no model, no route");
+
+        let (status, _, _) = send(
+            &s.app,
+            with_headers(
+                request(
+                    "POST",
+                    "/openai/deployments/no-such-model/chat/completions",
+                    Some(&key),
+                    Body::from(r#"{"messages":[{"role":"user","content":"hi"}]}"#),
+                ),
+                &json,
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the router serves its own pattern, the model is the path's"
+        );
+        assert_eq!(s.capture.seen().len(), 1);
         s.site.close().await;
     })
     .await;

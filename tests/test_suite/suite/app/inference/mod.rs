@@ -14,12 +14,14 @@ mod mock_stream;
 mod p8_events;
 mod moderations;
 mod pipeline;
+mod prompt;
 mod rerank_ocr;
+mod search;
 mod services;
 mod session_summary;
 mod utils;
 
 pub(crate) mod rig;
 mod spans;
-mod stream;
+pub(crate) mod stream;
 pub(crate) mod success;

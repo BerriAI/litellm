@@ -100,6 +100,7 @@ fn async_job_table_is_exhaustive() {
         &[
             JS::Submitting,
             JS::Running,
+            JS::AwaitingInput,
             JS::Cancelling,
             JS::Finalizing,
             JS::Finished,
@@ -111,6 +112,8 @@ fn async_job_table_is_exhaustive() {
             JE::ProviderAccepted,
             JE::SubmitFailed,
             JE::PollRunning,
+            JE::InputRequired,
+            JE::InputProvided,
             JE::CancelRequested {
                 provider_terminal: false,
             },
@@ -129,6 +132,22 @@ fn async_job_table_is_exhaustive() {
             (JS::Submitting, JE::ProviderAccepted) => Some(JS::Running),
             (JS::Submitting, JE::SubmitFailed) => Some(JS::FailedToSubmit),
             (JS::Running, JE::PollRunning) => Some(JS::Running),
+            (JS::Running, JE::InputRequired) => Some(JS::AwaitingInput),
+            (JS::AwaitingInput, JE::InputProvided) => Some(JS::Running),
+            (JS::AwaitingInput, JE::PollTerminal) => Some(JS::Finalizing),
+            (JS::AwaitingInput, JE::DeadlinePassed) => Some(JS::TimedOut),
+            (
+                JS::AwaitingInput,
+                JE::CancelRequested {
+                    provider_terminal: false,
+                },
+            ) => Some(JS::Cancelling),
+            (
+                JS::AwaitingInput,
+                JE::CancelRequested {
+                    provider_terminal: true,
+                },
+            ) => Some(JS::Finalizing),
             (
                 JS::Running,
                 JE::CancelRequested {
@@ -354,6 +373,7 @@ fn names_and_serde_are_stable() {
     let js: Vec<_> = [
         JS::Submitting,
         JS::Running,
+        JS::AwaitingInput,
         JS::Cancelling,
         JS::Finalizing,
         JS::Finished,
@@ -369,6 +389,7 @@ fn names_and_serde_are_stable() {
         [
             "submitting",
             "running",
+            "awaiting_input",
             "cancelling",
             "finalizing",
             "finished",
@@ -381,6 +402,8 @@ fn names_and_serde_are_stable() {
         JE::ProviderAccepted,
         JE::SubmitFailed,
         JE::PollRunning,
+        JE::InputRequired,
+        JE::InputProvided,
         JE::CancelRequested {
             provider_terminal: true,
         },
@@ -400,6 +423,8 @@ fn names_and_serde_are_stable() {
             "provider_accepted",
             "submit_failed",
             "poll_running",
+            "input_required",
+            "input_provided",
             "cancel_requested",
             "poll_terminal",
             "finalize_ok",

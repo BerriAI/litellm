@@ -37,9 +37,12 @@ use ulid::Ulid;
 
 use crate::support::{LogBuf, bounded};
 
+mod a2a_routes;
 mod admission_http;
 mod alerting;
 mod apply_guardrail;
+mod agents_list_routes;
+mod decisions;
 mod error;
 mod guardrail_errors;
 mod guardrail_lists;
@@ -47,15 +50,19 @@ mod guardrails;
 mod inference;
 mod integrations;
 mod ops;
+mod platform_errors;
 mod session_summary;
+mod skills_routes;
 mod files_routes;
 mod gemini_routes;
 mod media_routes;
+mod memory_routes;
 mod passthrough_routes;
 mod passthrough_ws_routes;
 mod realtime_routes;
 mod resources_routes;
 mod responses_routes;
+mod workflows_routes;
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
 

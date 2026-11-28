@@ -22,12 +22,13 @@ pub mod bootstrap;
 mod cache;
 pub use cache::{FailureThrottle, LOCAL_SCOPES_CAP};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use http::HeaderName;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
@@ -48,6 +49,8 @@ use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
+use litellm_domain::platform::prompt::allowance::PromptAllowance;
+use litellm_domain::platform::search::SearchToolAllowance;
 use litellm_domain::ratelimit::{LimitCheck, RetryAfter};
 use litellm_domain::state::api_key::ApiKeyState;
 use litellm_ports::auth::{
@@ -102,6 +105,16 @@ pub struct Principal {
     pub network: KeyNetwork,
     pub facts: PrincipalFacts,
     pub subject: Subject,
+    /// The prompts the principal may reference: a prompt must be listed by its key, its project and
+    /// its team, and a layer that lists none allows none (§8.23.1).
+    pub prompts: PromptAllowance,
+    /// The search tools the principal may use: its key, project, team and user each narrow the
+    /// set, and the organization may require every layer to list a tool (§8.23.9).
+    pub search_tools: SearchToolAllowance,
+    /// The policies attached directly to the principal's key, project, team and user (§8.23.2).
+    pub policies: Vec<String>,
+    /// The key's alias, which a policy attachment may match (§8.23.2); none without a key.
+    pub key_alias: Option<String>,
     /// The configuration snapshot the facts were taken from.
     pub snapshot_generation: u64,
 }
@@ -250,6 +263,24 @@ impl Credentials {
     }
 }
 
+/// How the gateway reads the credential headers of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialMode {
+    Standard,
+    /// `x-litellm-api-key` is the gateway credential and `Authorization` belongs to the upstream.
+    OAuthDelegate,
+}
+
+/// What the credential headers of a request carry: the gateway credential, the credential meant
+/// for the upstream (only in [`CredentialMode::OAuthDelegate`]), and every header name the
+/// authentication layer consumed as a gateway credential, which must never be forwarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiCredentials {
+    pub gateway: Option<Credentials>,
+    pub upstream: Option<SecretValue>,
+    pub consumed: HashSet<HeaderName>,
+}
+
 /// Where a request came from, resolved once at the HTTP edge (D4, R-5).
 #[derive(Clone, PartialEq, Eq)]
 pub struct RequestContext {
@@ -388,6 +419,19 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         creds: &Credentials,
         source_ip: IpAddr,
     ) -> Result<Arc<Principal>, AuthError> {
+        self.authenticate_key_for(creds, source_ip, KeyScope::Inference)
+            .await
+    }
+
+    /// The principal of a request that needs `required`; a key without that scope is
+    /// `Forbidden` and never cached. The cache holds the principal itself, so the scope is
+    /// judged after the lookup, on a hit as on a miss.
+    pub async fn authenticate_key_for(
+        &self,
+        creds: &Credentials,
+        source_ip: IpAddr,
+        required: KeyScope,
+    ) -> Result<Arc<Principal>, AuthError> {
         self.check_refused(AuthFailureScope::Ip(source_ip)).await?;
         let parsed = self.parse(creds.token(), source_ip).await?;
         let now = self.clock.now();
@@ -396,15 +440,15 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         }
         self.check_negative(&parsed, source_ip).await?;
         if let Some(principal) = self.cache.get(&parsed.hash, now).await {
-            return inference_allowed(principal, &parsed, source_ip);
+            return scope_allowed(principal, &parsed, source_ip, required);
         }
         self.check_refused(AuthFailureScope::KeyPrefix(parsed.prefix))
             .await?;
         let epoch = self.cache.epoch();
         let record = self.lookup(&parsed, source_ip).await?;
         self.check_usable(&record, now, &parsed, source_ip).await?;
-        if !record.key.scopes.contains(&KeyScope::Inference) {
-            tracing::info!(event = "auth_rejected", reason = "no_inference_scope", prefix = %parsed.prefix, ip = %source_ip);
+        if !record.key.scopes.contains(&required) {
+            tracing::info!(event = "auth_rejected", reason = "missing_scope", scope = ?required, prefix = %parsed.prefix, ip = %source_ip);
             return Err(AuthError::Forbidden);
         }
         let snap = self.snapshot.load();
@@ -440,12 +484,15 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         Ok(key_caller(&record))
     }
 
-    /// The principal of an inference request whose entity an external method selected. An entity
-    /// that is gone, inactive, expired, blocked or without a membership covering its team is
-    /// `Unauthenticated`: the method named it, but it cannot act.
-    pub(crate) async fn select_inference(
+    /// The principal of a request that needs `required`, whose entity an external method
+    /// selected. An entity that is gone, inactive, expired, blocked or without a membership
+    /// covering its team is `Unauthenticated`: the method named it, but it cannot act. A selected
+    /// key needs `required` among its own scopes. A caller without a key gets the scopes its
+    /// method granted, and only an inference request may rely on the method's default.
+    pub(crate) async fn select_for(
         &self,
         selection: &Selection,
+        required: KeyScope,
     ) -> Result<Arc<Principal>, AuthError> {
         let now = self.clock.now();
         if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
@@ -454,8 +501,8 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         let snap = self.snapshot.load();
         let principal = match self.resolve(selection, &snap, now).await? {
             Resolved::Key(record) => {
-                if !record.key.scopes.contains(&KeyScope::Inference) {
-                    tracing::info!(event = "auth_rejected", reason = "no_inference_scope", method = ?selection.method);
+                if !record.key.scopes.contains(&required) {
+                    tracing::info!(event = "auth_rejected", reason = "missing_scope", scope = ?required, method = ?selection.method);
                     return Err(AuthError::Forbidden);
                 }
                 Principal {
@@ -464,6 +511,10 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                 }
             }
             Resolved::Keyless { org, team, owner } => {
+                if required != KeyScope::Inference && !selection.scopes.contains(&required) {
+                    tracing::info!(event = "auth_rejected", reason = "missing_scope", scope = ?required, method = ?selection.method);
+                    return Err(AuthError::Forbidden);
+                }
                 assemble_keyless(selection, org, team, &owner, &snap)?
             }
         };
@@ -506,6 +557,13 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         snap: &Snapshot,
         now: Timestamp,
     ) -> Result<Resolved, AuthError> {
+        if selection.method == AuthMethod::System {
+            tracing::warn!(
+                event = "auth_rejected",
+                reason = "system_method_from_outside"
+            );
+            return Err(AuthError::Unauthenticated);
+        }
         match &selection.entity {
             Selected::Key(id) => {
                 let record = self
@@ -583,6 +641,8 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                         active: true,
                         platform_role: found.platform_role,
                         memberships: Vec::new(),
+                        policies: found.policies,
+                        allowed_search_tools: found.allowed_search_tools,
                     },
                 })
             }
@@ -802,17 +862,18 @@ fn unusable(record: &PrincipalRecord, now: Timestamp) -> Option<(&'static str, A
     Some((reason, AuthError::Unauthenticated))
 }
 
-/// A cached principal, re-checked for the `inference` scope (only such principals are cached,
-/// so this guards the invariant rather than a reachable case).
-fn inference_allowed(
+/// A cached principal, judged for the scope the request needs: it was cached by a request
+/// that needed another scope, so this is a reachable case.
+fn scope_allowed(
     principal: Arc<Principal>,
     parsed: &ParsedKey,
     ip: IpAddr,
+    required: KeyScope,
 ) -> Result<Arc<Principal>, AuthError> {
-    if principal.scopes.contains(&KeyScope::Inference) {
+    if principal.scopes.contains(&required) {
         Ok(principal)
     } else {
-        tracing::info!(event = "auth_rejected", reason = "no_inference_scope", prefix = %parsed.prefix, ip = %ip);
+        tracing::info!(event = "auth_rejected", reason = "missing_scope", scope = ?required, prefix = %parsed.prefix, ip = %ip);
         Err(AuthError::Forbidden)
     }
 }
@@ -950,6 +1011,36 @@ fn owner_audit_id(owner: &OwnerRecord) -> String {
     }
 }
 
+/// The owner user.s search tool layer; a ServiceAccount has no user layer to narrow with.
+fn owner_user_search_tools(owner: &OwnerRecord) -> Option<Vec<String>> {
+    match owner {
+        OwnerRecord::User {
+            allowed_search_tools,
+            ..
+        } => Some(allowed_search_tools.clone()),
+        OwnerRecord::ServiceAccount { .. } => None,
+    }
+}
+
+/// The policy names attached to the owner user; a ServiceAccount has none.
+fn owner_policies(owner: &OwnerRecord) -> &[String] {
+    match owner {
+        OwnerRecord::User { policies, .. } => policies,
+        OwnerRecord::ServiceAccount { .. } => &[],
+    }
+}
+
+/// The policy names of every layer, each once, in the order of the layers.
+fn direct_policies<'a>(layers: impl IntoIterator<Item = &'a [String]>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    layers
+        .into_iter()
+        .flatten()
+        .filter(|name| seen.insert(name.as_str()))
+        .cloned()
+        .collect()
+}
+
 /// The principal of a usable `record`, with the limits of its organization, team and project
 /// from `snap`. An entity the database has but the snapshot does not yet is `NotReady`: the
 /// snapshot is behind (a reload is on its way).
@@ -1017,6 +1108,25 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         network: key_network(key),
         facts,
         subject: admin_subject(record),
+        prompts: PromptAllowance::from_layers(
+            std::iter::once(key.allowed_prompts.clone())
+                .chain(project.map(|p| p.allowed_prompts.clone()))
+                .chain(std::iter::once(team.allowed_prompts.clone())),
+        ),
+        search_tools: SearchToolAllowance::from_layers(
+            std::iter::once(key.allowed_search_tools.clone())
+                .chain(project.map(|p| p.allowed_search_tools.clone()))
+                .chain(std::iter::once(team.allowed_search_tools.clone()))
+                .chain(owner_user_search_tools(&record.owner)),
+            org.org.search_tool_deny_by_default,
+        ),
+        policies: direct_policies([
+            key.policies.as_slice(),
+            project.map_or(&[][..], |p| p.policies.as_slice()),
+            team.policies.as_slice(),
+            owner_policies(&record.owner),
+        ]),
+        key_alias: key.name.clone(),
         snapshot_generation: snap.generation,
     })
 }
@@ -1067,6 +1177,76 @@ fn assemble_keyless(
         network: KeyNetwork::default(),
         facts,
         subject,
+        prompts: PromptAllowance::from_layers([team.allowed_prompts.clone()]),
+        search_tools: SearchToolAllowance::from_layers(
+            std::iter::once(team.allowed_search_tools.clone())
+                .chain(owner_user_search_tools(owner)),
+            org.org.search_tool_deny_by_default,
+        ),
+        policies: direct_policies([team.policies.as_slice(), owner_policies(owner)]),
+        key_alias: None,
+        snapshot_generation: snap.generation,
+    })
+}
+
+/// The principal of the gateway acting for itself (§8.23): the system team of `org`, or, with no
+/// organization, of the platform system organization. It holds the `inference` scope only, no roles
+/// and no key; its budgets, rate limits and audit are those of that team. Only gateway code
+/// builds it: `AuthMethod::System` is refused wherever a method is chosen from outside.
+pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal, AuthError> {
+    let config = match org {
+        Some(id) => snap.orgs.get(&id),
+        None => snap.orgs.values().find(|config| config.org.is_system),
+    }
+    .ok_or(AuthError::NotReady)?;
+    let team = config
+        .teams
+        .iter()
+        .find(|team| team.is_system)
+        .ok_or(AuthError::NotReady)?;
+    if team.blocked {
+        return Err(AuthError::Forbidden);
+    }
+    let models = ModelNames::new(snap, config, team.id, None);
+    let facts = principal_facts(
+        None,
+        &PrincipalScope {
+            org: config,
+            team,
+            project: None,
+            membership: None,
+        },
+        &models,
+    );
+    let scopes = BTreeSet::from([KeyScope::Inference]);
+    Ok(Principal {
+        key: None,
+        via: AuthMethod::System,
+        org: config.org.id,
+        team: team.id,
+        project: None,
+        user: None,
+        service_account: None,
+        membership: None,
+        scopes: scopes.clone(),
+        key_admission: KeyAdmission::default(),
+        prompts: PromptAllowance::from_layers([team.allowed_prompts.clone()]),
+        search_tools: SearchToolAllowance::from_layers(
+            [team.allowed_search_tools.clone()],
+            config.org.search_tool_deny_by_default,
+        ),
+        policies: direct_policies([team.policies.as_slice()]),
+        key_alias: None,
+        network: KeyNetwork::default(),
+        facts,
+        subject: Subject {
+            caller: Caller::External {
+                user: None,
+                method: AuthMethod::System,
+                scopes,
+            },
+            grants: Vec::new(),
+        },
         snapshot_generation: snap.generation,
     })
 }
@@ -1101,6 +1281,8 @@ fn member_of(
             active: true,
             platform_role: found.platform_role,
             memberships,
+            policies: found.policies,
+            allowed_search_tools: found.allowed_search_tools,
         },
     })
 }

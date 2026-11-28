@@ -418,3 +418,175 @@ fn ensure_one_slot(keys: &[String]) -> Result<(), RedisError> {
         _ => Ok(()),
     }
 }
+
+/// One entry of a Redis stream: its id and its field-value pairs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StreamEntry {
+    pub id: String,
+    pub fields: Vec<(String, Vec<u8>)>,
+}
+
+impl fmt::Debug for StreamEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamEntry")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn text(value: &Value) -> Option<String> {
+    match value {
+        Value::BulkString(bytes) => String::from_utf8(bytes.clone()).ok(),
+        Value::SimpleString(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn parse_entry(value: &Value) -> Option<StreamEntry> {
+    let Value::Array(parts) = value else {
+        return None;
+    };
+    let [id, Value::Array(flat)] = parts.as_slice() else {
+        return None;
+    };
+    let fields = flat
+        .chunks(2)
+        .map(|pair| match pair {
+            [name, Value::BulkString(bytes)] => Some((text(name)?, bytes.clone())),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(StreamEntry {
+        id: text(id)?,
+        fields,
+    })
+}
+
+fn parse_entries(value: &Value) -> Result<Vec<StreamEntry>, RedisError> {
+    let Value::Array(items) = value else {
+        return Err(RedisError::Command("unexpected reply".to_owned()));
+    };
+    items
+        .iter()
+        .map(|item| {
+            parse_entry(item).ok_or_else(|| RedisError::Command("unexpected reply".to_owned()))
+        })
+        .collect()
+}
+
+fn parse_xread(value: &Value) -> Result<Vec<StreamEntry>, RedisError> {
+    match value {
+        Value::Nil => Ok(Vec::new()),
+        Value::Array(streams) => match streams.as_slice() {
+            [Value::Array(stream)] => match stream.as_slice() {
+                [_, entries] => parse_entries(entries),
+                _ => Err(RedisError::Command("unexpected reply".to_owned())),
+            },
+            _ => Err(RedisError::Command("unexpected reply".to_owned())),
+        },
+        _ => Err(RedisError::Command("unexpected reply".to_owned())),
+    }
+}
+
+impl RedisClient {
+    /// `XRANGE key (after + COUNT count`: the entries strictly after `after`.
+    pub async fn xrange_after(
+        &self,
+        key: &str,
+        after: &str,
+        count: usize,
+    ) -> Result<Vec<StreamEntry>, RedisError> {
+        self.xrange(key, &format!("({after}"), "+", count).await
+    }
+
+    /// `XRANGE key - + COUNT count`: the oldest entries of the stream.
+    pub async fn xrange_from_start(
+        &self,
+        key: &str,
+        count: usize,
+    ) -> Result<Vec<StreamEntry>, RedisError> {
+        self.xrange(key, "-", "+", count).await
+    }
+
+    /// The entry with exactly this id, if it is still in the stream.
+    pub async fn xrange_one(&self, key: &str, id: &str) -> Result<Option<StreamEntry>, RedisError> {
+        Ok(self.xrange(key, id, id, 1).await?.into_iter().next())
+    }
+
+    async fn xrange(
+        &self,
+        key: &str,
+        start: &str,
+        end: &str,
+        count: usize,
+    ) -> Result<Vec<StreamEntry>, RedisError> {
+        let (mut connection, generation) = self.connection()?;
+        let reply: RedisResult<Value> = redis::cmd("XRANGE")
+            .arg(key)
+            .arg(start)
+            .arg(end)
+            .arg("COUNT")
+            .arg(count)
+            .query_async(&mut connection)
+            .await;
+        parse_entries(&reply.map_err(|error| self.fail(&error, generation))?)
+    }
+
+    /// A connection of its own for blocking reads: a blocked command would stall every other
+    /// command multiplexed onto the shared connection.
+    pub async fn blocking_reader(&self) -> Result<BlockingReader, RedisError> {
+        let shared = &self.inner.shared;
+        let opened = tokio::time::timeout(shared.config.connect_timeout, shared.connect())
+            .await
+            .map_err(|_| RedisError::Timeout)?;
+        let connection = opened.map_err(|error| {
+            if error.is_io_error() || error.is_connection_refusal() {
+                RedisError::Down
+            } else {
+                RedisError::Command(category(&error).to_owned())
+            }
+        })?;
+        Ok(BlockingReader {
+            connection,
+            max_block: shared.config.response_timeout / 2,
+        })
+    }
+}
+
+/// A dedicated connection for `XREAD BLOCK`.
+pub struct BlockingReader {
+    connection: Connection,
+    max_block: Duration,
+}
+
+impl BlockingReader {
+    /// `XREAD COUNT count BLOCK block STREAMS key after`: waits for entries after `after`. The
+    /// wait is capped below the response timeout; an empty result means nothing arrived.
+    pub async fn xread_block(
+        &mut self,
+        key: &str,
+        after: &str,
+        block: Duration,
+        count: usize,
+    ) -> Result<Vec<StreamEntry>, RedisError> {
+        let block = block.min(self.max_block);
+        let reply: RedisResult<Value> = redis::cmd("XREAD")
+            .arg("COUNT")
+            .arg(count)
+            .arg("BLOCK")
+            .arg(u64::try_from(block.as_millis()).unwrap_or(u64::MAX))
+            .arg("STREAMS")
+            .arg(key)
+            .arg(after)
+            .query_async(&mut self.connection)
+            .await;
+        match reply {
+            Ok(value) => parse_xread(&value),
+            Err(error) if error.is_timeout() => Err(RedisError::Timeout),
+            Err(error) if error.is_io_error() || error.is_connection_dropped() => {
+                Err(RedisError::Down)
+            }
+            Err(error) => Err(RedisError::Command(category(&error).to_owned())),
+        }
+    }
+}

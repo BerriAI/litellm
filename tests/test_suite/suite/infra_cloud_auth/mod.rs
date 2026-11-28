@@ -3,6 +3,9 @@ mod azure;
 mod cache;
 mod gcp;
 mod identity;
+mod p5_device_flow;
+mod p5_oci;
+mod p5_token_providers;
 mod rds;
 
 use std::time::SystemTime;

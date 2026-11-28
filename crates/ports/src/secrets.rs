@@ -6,7 +6,7 @@ use std::time::Duration;
 use std::{fmt, future::Future};
 
 use litellm_domain::UnknownVariant;
-use litellm_domain::ids::{CredentialId, TeamId};
+use litellm_domain::ids::{CredentialId, OrgId, TeamId};
 use litellm_domain::key_storage::BackendSettings;
 use litellm_domain::secret_ref::SecretRef;
 use litellm_util::secret::SecretValue;
@@ -177,6 +177,8 @@ pub enum SubkeyPurpose {
     BridgeEnvelope,
     UiPluginToken,
     Onboarding,
+    McpContinuation,
+    McpProxyToolId,
 }
 
 impl SubkeyPurpose {
@@ -187,6 +189,8 @@ impl SubkeyPurpose {
             Self::BridgeEnvelope => "bridge_envelope",
             Self::UiPluginToken => "ui_plugin_token",
             Self::Onboarding => "onboarding",
+            Self::McpContinuation => "mcp_continuation",
+            Self::McpProxyToolId => "mcp_proxy_tool_id",
         }
     }
 }
@@ -260,6 +264,20 @@ pub trait Envelope: Send + Sync {
         aad: &[u8],
         sealed: &[u8],
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError>;
+    /// A fresh random row key and its wrapping under the data key `parent`, bound to `aad`, so a
+    /// row key is only recoverable through the key that wraps it.
+    fn new_row_key(
+        &self,
+        parent: &Self::DataKey,
+        aad: &[u8],
+    ) -> Result<(Self::DataKey, Vec<u8>), EnvelopeError>;
+    /// The row key wrapped by [`Envelope::new_row_key`] under `parent` with the same `aad`.
+    fn unwrap_row_key(
+        &self,
+        parent: &Self::DataKey,
+        aad: &[u8],
+        wrapped: &[u8],
+    ) -> Result<Self::DataKey, EnvelopeError>;
 }
 
 /// A data key as stored: wrapped by the KEK `kek_id`.
@@ -312,6 +330,95 @@ pub trait TeamDekRepo: Send + Sync {
     ) -> impl Future<Output = Result<StoredTeamDek, TeamDekError>> + Send
     where
         W: FnOnce() -> Result<SealedDek, EnvelopeError> + Send;
+}
+
+/// An organization's stored data key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOrgDek {
+    pub kek_id: KekId,
+    pub wrapped_dek: Vec<u8>,
+    pub version: u64,
+}
+
+/// Why an organization data key could not be read or created.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OrgDekError {
+    /// The key to create is not wrapped by the active KEK of `kek_state`; nothing was written.
+    #[error("org data key is not wrapped by the active kek")]
+    StaleKek,
+    /// The organization is deleted (or its key was shredded): it gets no new data key.
+    #[error("organization is deleted, no data key is created for it")]
+    OrgDeleted,
+    #[error("org data key could not be created: {0}")]
+    Envelope(#[from] EnvelopeError),
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// The `org_deks` rows: one data key per organization, wrapped by a KEK. It wraps the per-row keys of
+/// per-user MCP credentials; deleting the organization deletes the row (crypto-shred).
+pub trait OrgDekRepo: Send + Sync {
+    fn get(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<Option<StoredOrgDek>, OrgDekError>> + Send;
+
+    /// The data key of `org`. When the organization has none, `wrap` creates one wrapped by `kek`,
+    /// which must be the active KEK (checked under the `FOR SHARE` lock on `kek_state`); a key a
+    /// concurrent caller stored first wins and is the one returned.
+    fn get_or_create<W>(
+        &self,
+        org: OrgId,
+        kek: &KekId,
+        wrap: W,
+    ) -> impl Future<Output = Result<StoredOrgDek, OrgDekError>> + Send
+    where
+        W: FnOnce() -> Result<SealedDek, EnvelopeError> + Send;
+}
+
+/// A row sealed under its own key, which an organization data key wraps. Rotating the KEK
+/// rewraps only the organization key, so these bytes never change.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UserSealed {
+    pub ciphertext: Vec<u8>,
+    pub dek_wrapped: Vec<u8>,
+}
+
+impl std::fmt::Debug for UserSealed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserSealed(..)")
+    }
+}
+
+/// Why a row could not be sealed or opened under an organization key. No variant carries key
+/// material or plaintext.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OrgSealError {
+    /// The configuration snapshot knows no active KEK, so an organization key cannot be created.
+    #[error("no active kek is known")]
+    NoActiveKek,
+    #[error("organization data key unavailable: {0}")]
+    Dek(#[from] OrgDekError),
+    #[error("organization data key cannot be used: {0}")]
+    Envelope(#[from] EnvelopeError),
+}
+
+/// Seals rows under the data key of their organization; an organization's rows are only ever
+/// sealed and opened with that organization's key.
+pub trait OrgRowSealer: Send + Sync {
+    fn seal(
+        &self,
+        org: OrgId,
+        aad: &[u8],
+        plain: &[u8],
+    ) -> impl Future<Output = Result<UserSealed, OrgSealError>> + Send;
+
+    fn open(
+        &self,
+        org: OrgId,
+        aad: &[u8],
+        sealed: &UserSealed,
+    ) -> impl Future<Output = Result<zeroize::Zeroizing<Vec<u8>>, OrgSealError>> + Send;
 }
 
 /// A borrowed or shared envelope is an envelope, so one key ring can serve several users.
@@ -374,6 +481,23 @@ macro_rules! envelope_through_pointer {
                 sealed: &[u8],
             ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError> {
                 (**self).open_with_data_key(dek, aad, sealed)
+            }
+
+            fn new_row_key(
+                &self,
+                parent: &Self::DataKey,
+                aad: &[u8],
+            ) -> Result<(Self::DataKey, Vec<u8>), EnvelopeError> {
+                (**self).new_row_key(parent, aad)
+            }
+
+            fn unwrap_row_key(
+                &self,
+                parent: &Self::DataKey,
+                aad: &[u8],
+                wrapped: &[u8],
+            ) -> Result<Self::DataKey, EnvelopeError> {
+                (**self).unwrap_row_key(parent, aad, wrapped)
             }
         }
     };
@@ -469,6 +593,7 @@ pub trait KekStore: Send + Sync {
 pub enum DekRowId {
     Credential(CredentialId),
     TeamDek(TeamId),
+    OrgDek(OrgId),
 }
 
 /// The wrapped data key of one row, as read.

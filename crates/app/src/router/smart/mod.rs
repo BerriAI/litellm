@@ -1,0 +1,42 @@
+//! Smart routing in the application layer (design §8.24).
+
+pub mod embeddings_job;
+pub mod semantic;
+
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use litellm_protocol::embeddings;
+use serde_json::json;
+
+use crate::identity::api_auth::ApiAuthentication;
+use crate::subcall::{EmbedReply, SubCallError, SubCallOpts, SubCallParent, SubCallRunner};
+
+/// How the router embeds text: as a child of `parent`, so the call is admitted, limited and
+/// billed like any other.
+pub trait Embedder: Send + Sync {
+    fn embed<'a>(
+        &'a self,
+        parent: &'a SubCallParent,
+        model: &'a str,
+        texts: Vec<String>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<EmbedReply, SubCallError>>;
+}
+
+impl<A: ApiAuthentication + 'static> Embedder for SubCallRunner<A> {
+    fn embed<'a>(
+        &'a self,
+        parent: &'a SubCallParent,
+        model: &'a str,
+        texts: Vec<String>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<EmbedReply, SubCallError>> {
+        Box::pin(async move {
+            let request: embeddings::Request =
+                serde_json::from_value(json!({ "model": model, "input": texts }))
+                    .map_err(|_| SubCallError::Internal("rejected"))?;
+            SubCallRunner::embed(self, parent, request, SubCallOpts { timeout }).await
+        })
+    }
+}

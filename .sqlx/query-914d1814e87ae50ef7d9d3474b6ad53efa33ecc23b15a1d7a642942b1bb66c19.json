@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE prompts SET managed_by = 'seed' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "914d1814e87ae50ef7d9d3474b6ad53efa33ecc23b15a1d7a642942b1bb66c19"
+}

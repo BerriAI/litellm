@@ -50,6 +50,7 @@ const REWRAP: JobName = JobName("kek_rewrap");
 const TTL: Duration = Duration::from_secs(60);
 const CREDENTIALS: usize = 20;
 const TEAM_DEKS: usize = 3;
+const ORG_DEKS: usize = 2;
 
 fn k1() -> KekId {
     KekId("k1".to_owned())
@@ -190,7 +191,7 @@ impl Env {
         (stale, self.lease().await)
     }
 
-    /// `kek_state` at k1, 20 credentials and 3 team DEKs all wrapped by k1.
+    /// `kek_state` at k1, 20 credentials, 3 team DEKs and 2 org DEKs all wrapped by k1.
     async fn seed(&self) -> Vec<CredentialId> {
         self.store.initialize(&k1()).await.unwrap();
         let mut ids = Vec::new();
@@ -234,6 +235,29 @@ impl Env {
             sqlx::query!(
                 "INSERT INTO team_deks (team_id, wrapped_dek, kek_id) VALUES ($1, $2, $3)",
                 to_uuid(team),
+                wrapped,
+                k1().0
+            )
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+        for n in 0..ORG_DEKS {
+            let org_dek_org = if n == 0 { org } else { Ulid::new() };
+            if n > 0 {
+                sqlx::query!(
+                    "INSERT INTO organizations (id, name) VALUES ($1, $2)",
+                    to_uuid(org_dek_org),
+                    format!("kek-org-{n}")
+                )
+                .execute(&self.pool)
+                .await
+                .unwrap();
+            }
+            let wrapped = ring.seal(&k1(), b"org-dek", b"").unwrap().wrapped_dek;
+            sqlx::query!(
+                "INSERT INTO org_deks (org_id, wrapped_dek, kek_id) VALUES ($1, $2, $3)",
+                to_uuid(org_dek_org),
                 wrapped,
                 k1().0
             )
@@ -286,11 +310,12 @@ impl Env {
         read_credentials(&self.pool).await
     }
 
-    /// The KEK id of every wrapped data key (credentials and team DEKs).
+    /// The KEK id of every wrapped data key (credentials, team DEKs and org DEKs).
     async fn kek_ids(&self) -> Vec<String> {
         sqlx::query_scalar!(
             "SELECT kek_id AS \"kek_id!\" FROM credentials \
-             UNION ALL SELECT kek_id AS \"kek_id!\" FROM team_deks"
+             UNION ALL SELECT kek_id AS \"kek_id!\" FROM team_deks \
+             UNION ALL SELECT kek_id AS \"kek_id!\" FROM org_deks"
         )
         .fetch_all(&self.pool)
         .await
@@ -299,7 +324,7 @@ impl Env {
 
     async fn assert_all_wrapped_by(&self, kek: &KekId) {
         let ids = self.kek_ids().await;
-        assert_eq!(ids.len(), CREDENTIALS + TEAM_DEKS);
+        assert_eq!(ids.len(), CREDENTIALS + TEAM_DEKS + ORG_DEKS);
         assert!(ids.iter().all(|id| *id == kek.0), "kek ids: {ids:?}");
     }
 
@@ -317,6 +342,15 @@ impl Env {
         for team in teams {
             // Rewrapping into the same KEK succeeds only when the DEK unwraps.
             ring.rewrap(&KekId(team.kek_id), &team.wrapped_dek, kek)
+                .unwrap();
+        }
+        let orgs = sqlx::query!("SELECT kek_id, wrapped_dek FROM org_deks")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap();
+        assert_eq!(orgs.len(), ORG_DEKS);
+        for org in orgs {
+            ring.rewrap(&KekId(org.kek_id), &org.wrapped_dek, kek)
                 .unwrap();
         }
     }
@@ -578,7 +612,7 @@ async fn rewrap_cas_skips_rows_updated_concurrently() {
         let revision_before = e.global_revision().await;
 
         let batch = e.deks.next_batch(&lease, &k2(), 500).await.unwrap();
-        assert_eq!(batch.len(), CREDENTIALS + TEAM_DEKS);
+        assert_eq!(batch.len(), CREDENTIALS + TEAM_DEKS + ORG_DEKS);
         // A payload update (sealed under the active KEK, D42) lands between reading the batch
         // and replacing its rows.
         let updated = ids[3];
@@ -691,6 +725,79 @@ async fn finish_waits_for_rows_written_under_an_old_kek() {
         assert_eq!(
             e.store.state().await.unwrap().phase,
             RewrapPhase::Rewrapping
+        );
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn kek_rewrap_covers_org_deks() {
+    bounded(async {
+        let e = env("kek_rotation_org_deks").await;
+        e.seed().await;
+        e.heartbeat(&[k1(), k2()], true, Duration::ZERO).await;
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+        e.job(500).run_once(&lease).await.unwrap();
+        let org_keks = sqlx::query_scalar!("SELECT kek_id FROM org_deks")
+            .fetch_all(&e.pool)
+            .await
+            .unwrap();
+        assert_eq!(org_keks, vec![k2().0; ORG_DEKS]);
+        e.assert_ring_opens_everything(&e.material.ring(&[k2()]), &k2())
+            .await;
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn kek_retirement_waits_for_org_deks() {
+    bounded(async {
+        let e = env("kek_rotation_org_finish_guard").await;
+        e.seed().await;
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+        assert_eq!(
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            activated(&k2())
+        );
+        let ring = e.material.ring(&[k1(), k2()]);
+        let batch = e.deks.next_batch(&lease, &k2(), 500).await.unwrap();
+        let (org_rows, others): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .partition(|row| matches!(row.id, DekRowId::OrgDek(_)));
+        assert_eq!(org_rows.len(), ORG_DEKS);
+        for row in &others {
+            let rewrapped = ring.rewrap(&row.kek_id, &row.wrapped_dek, &k2()).unwrap();
+            assert!(
+                e.deks
+                    .replace(&lease, row, &k2(), &rewrapped)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            e.store.finish(&lease).await.unwrap(),
+            FinishOutcome::DeksRemaining
+        );
+        for row in &org_rows {
+            let rewrapped = ring.rewrap(&row.kek_id, &row.wrapped_dek, &k2()).unwrap();
+            assert!(
+                e.deks
+                    .replace(&lease, row, &k2(), &rewrapped)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            e.store.finish(&lease).await.unwrap(),
+            FinishOutcome::Completed
         );
         e.lock.release(&lease).await.unwrap();
         e.close().await;

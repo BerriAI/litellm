@@ -186,6 +186,8 @@ pub enum PolicyError {
     NoOrigins,
     #[error("`provisioned` is not an endpoint")]
     ExtraEndpoint,
+    #[error("extra endpoint {0:?} has no price")]
+    ExtraEndpointUnpriced(EndpointFamily),
     #[error("params_remove entries must not be empty")]
     EmptyParam,
     #[error(
@@ -252,6 +254,7 @@ pub fn validate_upstream_model(
         && match kind {
             ModelGroupKind::Wildcard => placeholders == 1,
             ModelGroupKind::Exact => placeholders == 0,
+            ModelGroupKind::SmartRouter => false,
         };
     if valid {
         Ok(())
@@ -440,6 +443,21 @@ pub struct DeploymentParams {
     pub agent_max_cost: Option<Decimal>,
     /// How a failed asynchronous job is settled; a video deployment must declare it.
     pub failed_job_billing: Option<FailedJobBilling>,
+}
+
+/// Every extra endpoint of `params` must be priced (§7.3.3): `priced` says whether the catalog or an
+/// override gives the family a price.
+pub fn check_extra_endpoints(
+    params: &DeploymentParams,
+    priced: &dyn Fn(EndpointFamily) -> bool,
+) -> Result<(), PolicyError> {
+    params
+        .extra_endpoints
+        .iter()
+        .find(|family| !priced(**family))
+        .map_or(Ok(()), |family| {
+            Err(PolicyError::ExtraEndpointUnpriced(*family))
+        })
 }
 
 /// Settlement of an async job whose upstream run failed (§8.18.4).

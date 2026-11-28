@@ -15,6 +15,7 @@ use litellm_domain::ids::EventId;
 use litellm_domain::integrations::{
     BatchPolicy, DeliveryError, IntegrationEvent, IntegrationKind, IntegrationScope,
 };
+use litellm_infra_cloud_auth::aws::encode_s3_key;
 use litellm_infra_integrations_core::DriverDeps;
 use litellm_infra_integrations_core::destination::config_failure;
 use litellm_ports::integration::{ConfigError, DeliveryCx, IntegrationDriver};
@@ -306,7 +307,7 @@ fn request(config: &S3Config, object: &Object) -> Result<Request<Bytes>, Deliver
         "{}/{}/{}",
         config.endpoint.origin().ascii_serialization(),
         config.bucket,
-        object.key
+        encode_s3_key(&object.key)
     );
     let mut builder = Request::builder()
         .method(Method::PUT)

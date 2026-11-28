@@ -172,6 +172,18 @@ pub fn warnings(routes: &[PassthroughRoute]) -> Vec<RouteWarning> {
         .collect()
 }
 
+/// The most specific built-in route that serves `method` `path`.
+pub fn builtin_winner<'a>(
+    routes: &'a [PassthroughRoute],
+    method: HttpMethod,
+    path: &str,
+) -> Option<&'a PassthroughRoute> {
+    routes
+        .iter()
+        .filter(|r| r.builtin && r.matches(method, path))
+        .max_by_key(|r| r.rank())
+}
+
 /// The route that serves `method` `path`. A built-in route holding the same path for an
 /// overlapping method beats the registry entry. A registry entry inside a built-in wildcard
 /// prefix beats that wildcard unless `builtin_first`. Otherwise the more specific route wins, and
@@ -182,10 +194,7 @@ pub fn resolve(
     path: &str,
     builtin_first: bool,
 ) -> Resolution {
-    let builtin = routes
-        .iter()
-        .filter(|r| r.builtin && r.matches(method, path))
-        .max_by_key(|r| r.rank());
+    let builtin = builtin_winner(routes, method, path);
     let configured = routes
         .iter()
         .enumerate()

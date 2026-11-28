@@ -38,6 +38,8 @@ use super::azure_ai::{
     loopback, parsed, unused_target, with_provider_params,
 };
 
+mod p5_s6;
+
 const MODEL: &str = "command-a-03-2025";
 const EMBED_MODEL: &str = "embed-english-v3.0";
 

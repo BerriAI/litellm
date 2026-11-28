@@ -12,6 +12,9 @@ CREATE TABLE organizations (
   blocked_end_users text[] NOT NULL DEFAULT '{}',   -- P8：这些外部 end_user id 在准入时按 blocked 处理（设计 §8.20.11 blocked_user_list）
   allowed_cidrs cidr[], auth_policy jsonb NOT NULL DEFAULT '{}',   -- P6：allowed_cidrs 为 NULL = 未配置该层
   logging_policy jsonb,   -- P8：NULL = 不覆盖上层的日志策略（§8.19.8）
+  public_skills_index boolean NOT NULL DEFAULT false, skill_search_embedding_model text,   -- P9（§8.23.4、§8.23.7）
+  search_tool_deny_by_default boolean NOT NULL DEFAULT false,   -- P9 Task 32：true = key、project、team、user 每层都必须显式列出 search tool（§8.23.9）
+  request_log_retention_days integer CHECK (request_log_retention_days >= 0),   -- P9：NULL 取平台默认，0 为不保留
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -27,6 +30,9 @@ CREATE TABLE teams (
   allow_request_modification boolean NOT NULL DEFAULT false,   -- P8 H-T39-2：false = 请求体不得带 guardrails 等字段（fail closed）
   disable_global_guardrails boolean NOT NULL DEFAULT false, opted_out_global_guardrails uuid[] NOT NULL DEFAULT '{}',   -- P8 H-T39-2：默认不退出任何全局 guardrail
   managed_by_provider_id uuid, scim_detached_at timestamptz,   -- P6；外键在身份块（identity_providers 晚于本表创建）
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：allowed_prompts 空 = 不得引用任何 prompt（fail closed），allowed_plugins 空 = 不受限
+  allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
+  body_retention_days integer CHECK (body_retention_days >= 0),   -- P9：NULL 取平台默认，0 为不保留
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   UNIQUE (id, org_id) -- 复合外键目标（PF10）：账本行的 team 必须属于其 org
@@ -42,6 +48,8 @@ CREATE TABLE users (
   password_hash text, password_changed_at timestamptz, managed_by_provider_id uuid,   -- P6；外键在身份块
   platform_role_granted_by_provider_id uuid,   -- P6；外键在身份块；仅 IdP 角色同步授予的平台角色有值
   display_name text CHECK (display_name IS NULL OR char_length(display_name) BETWEEN 1 AND 128),   -- P6 Task 24；SSO webhook 返回的显示名
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：allowed_prompts 空 = 不得引用任何 prompt（fail closed），allowed_plugins 空 = 不受限
+  allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   CHECK (platform_role_granted_by_provider_id IS NULL OR platform_role IS NOT NULL)
@@ -50,6 +58,8 @@ CREATE UNIQUE INDEX users_email_live ON users (lower(email)) WHERE deleted_at IS
 CREATE TABLE projects (
   id uuid PRIMARY KEY, org_id uuid NOT NULL, team_id uuid NOT NULL, name text NOT NULL, limit_policy jsonb,
   allowed_models text[] NOT NULL DEFAULT '{}', priority_class text,
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：allowed_prompts 空 = 不得引用任何 prompt（fail closed），allowed_plugins 空 = 不受限
+  allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id), UNIQUE (id, team_id)
@@ -127,6 +137,9 @@ CREATE TABLE api_keys (
   allowed_passthrough_routes text[], denied_passthrough_routes text[],   -- P4 passthrough_route_acl（Task 24）
   logging_policy jsonb,   -- P8（§8.19.8）
   disable_global_guardrails boolean NOT NULL DEFAULT false,   -- P8 H-T39-2
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：allowed_prompts 空 = 不得引用任何 prompt（fail closed），allowed_plugins 空 = 不受限
+  allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
+  agent_id uuid,   -- P9：agent key（actor agent，§8.23.7）；外键在 agents 之后补加
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   CHECK ((state = 'blocked') = (cardinality(block_reasons) > 0)),
@@ -159,7 +172,7 @@ CREATE TABLE credentials (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), owner_user_id uuid REFERENCES users (id), name text NOT NULL,
   credential_kind text NOT NULL CHECK (credential_kind IN ('api_key','aws','gcp_service_account','azure_client_secret',
     'azure_api_key','oauth_device','oauth_client_credentials','ibm_iam','oci_api_key','gdch_service_account',
-    'workload_identity','integration_secret','tls_client','databricks_oauth','identity_secret','saml_sp_keypair')),
+    'workload_identity','integration_secret','tls_client','databricks_oauth','identity_secret','saml_sp_keypair','oauth_private_key')),
   allowed_provider text, allowed_origins text[] NOT NULL DEFAULT '{}',
   ciphertext bytea NOT NULL, wrapped_dek bytea NOT NULL, kek_id text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
@@ -171,15 +184,74 @@ CREATE TABLE credentials (
 );
 CREATE UNIQUE INDEX credentials_owner_name ON credentials (owner_org, name) NULLS NOT DISTINCT;
 CREATE INDEX credentials_kek ON credentials (kek_id);
+-- P9 agent registry（§8.23.7）：grants、access_group_members 与 api_keys.agent_id 引用它，故位于其前
+CREATE TABLE agents (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  card jsonb NOT NULL, card_version text NOT NULL CHECK (card_version IN ('0.3','1.0')),
+  backend_kind text NOT NULL CHECK (backend_kind <> ''), backend_url text, credential_id uuid REFERENCES credentials (id),
+  passthrough_headers text[] NOT NULL DEFAULT '{}',   -- static_headers and the kill switch are sealed together in secrets (§8.23.7)
+  secrets bytea, secrets_team uuid REFERENCES teams (id),
+  enabled boolean NOT NULL DEFAULT true, execution_mode text NOT NULL DEFAULT 'autonomous' CHECK (execution_mode IN ('autonomous','delegated')),
+  price jsonb, require_trace_id boolean NOT NULL DEFAULT false, guardrails text[] NOT NULL DEFAULT '{}', limit_policy jsonb,
+  visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','public')), public boolean NOT NULL DEFAULT false,
+  identity_managed boolean NOT NULL DEFAULT false, created_by_user_id uuid REFERENCES users (id),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  CHECK (public = (visibility = 'public')), CHECK (visibility <> 'public' OR owner_org IS NULL),
+  CHECK ((secrets IS NULL) = (secrets_team IS NULL))
+);
+CREATE UNIQUE INDEX agents_owner_name_live ON agents (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE agent_identities (
+  agent_id uuid PRIMARY KEY REFERENCES agents (id) ON DELETE CASCADE, active boolean NOT NULL DEFAULT true,
+  provider text NOT NULL, issuer text NOT NULL, tenant_id text NOT NULL, client_id text NOT NULL, service_principal_id text,
+  required_roles text[] NOT NULL DEFAULT '{}', required_scopes text[] NOT NULL DEFAULT '{user_impersonation}',
+  revision bigint NOT NULL DEFAULT 1 CHECK (revision >= 1), last_authenticated_at timestamptz,
+  UNIQUE (provider, tenant_id, client_id), UNIQUE (issuer, service_principal_id)
+);
+CREATE TABLE retired_agent_identities (
+  id uuid PRIMARY KEY, agent_id uuid REFERENCES agents (id) ON DELETE SET NULL,
+  provider text NOT NULL, issuer text NOT NULL, tenant_id text NOT NULL, client_id text NOT NULL,
+  UNIQUE (provider, tenant_id, client_id)
+);
+CREATE TABLE retired_agents (original_agent_id uuid PRIMARY KEY, retired_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE verified_subjects (
+  id uuid PRIMARY KEY, issuer text NOT NULL, tenant_id text NOT NULL, oid text NOT NULL,
+  kind text NOT NULL DEFAULT 'human' CHECK (kind <> ''), user_id uuid REFERENCES users (id) ON DELETE CASCADE,
+  verified_via text NOT NULL DEFAULT 'sso_interactive', verified_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (issuer, tenant_id, oid)
+);
+CREATE INDEX verified_subjects_user ON verified_subjects (user_id);
+ALTER TABLE api_keys ADD FOREIGN KEY (agent_id) REFERENCES agents (id);
+CREATE TABLE subscription_accounts (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  provider text NOT NULL CHECK (provider <> ''), account_id text NOT NULL CHECK (account_id <> ''), label text,
+  monthly_fee numeric NOT NULL CHECK (monthly_fee >= 0), currency text NOT NULL DEFAULT 'USD' CHECK (currency ~ '^[A-Z]{3}$'),
+  billing_period_start date NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX subscription_accounts_owner_name_live ON subscription_accounts (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX subscription_accounts_owner_account_live ON subscription_accounts (owner_org, provider, account_id) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE router_profiles (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  kind text NOT NULL CHECK (kind IN ('semantic','complexity','adaptive','quality')), config jsonb NOT NULL,
+  default_target text, tags text[] NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX router_profiles_owner_name_live ON router_profiles (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE TABLE model_groups (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL,
   aliases text[] NOT NULL DEFAULT '{}', admission jsonb NOT NULL DEFAULT '{}',   -- D14：domain GroupAdmission
   -- P3 D26、D27：通配 group（§8.4.2.2）；三个 jsonb 只经 domain RoutingPolicy、CachePolicy、WildcardPolicy 读写
-  kind text NOT NULL DEFAULT 'exact' CHECK (kind IN ('exact','wildcard')),
+  kind text NOT NULL DEFAULT 'exact' CHECK (kind IN ('exact','wildcard','smart_router')),
+  router_profile_id uuid REFERENCES router_profiles (id),   -- P9（§8.24.1）
   routing_policy jsonb NOT NULL DEFAULT '{}', cache_policy jsonb NOT NULL DEFAULT '{}', wildcard jsonb,
+  public boolean NOT NULL DEFAULT false, routing_preferences jsonb,   -- P9（§8.23.17、§8.24.5）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
-  CHECK ((kind = 'wildcard') = (wildcard IS NOT NULL))
+  CHECK ((kind = 'wildcard') = (wildcard IS NOT NULL)),
+  CHECK ((kind = 'smart_router') = (router_profile_id IS NOT NULL))
 );
 -- 软删除（R4）：名称只在未删除的行中唯一
 CREATE UNIQUE INDEX model_groups_owner_name ON model_groups (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
@@ -192,6 +264,8 @@ CREATE TABLE deployments (
   -- P3 D26、D27：endpoint 只经 domain Endpoint、params 只经 DeploymentParams 读写；通配 group 下 upstream_model 含 {capture}
   upstream_model text NOT NULL, protocol text, weight integer NOT NULL DEFAULT 1 CHECK (weight >= 0),
   region text, tags text[] NOT NULL DEFAULT '{}', params jsonb NOT NULL DEFAULT '{}',
+  lar1_type text,   -- P9（§8.24.6）
+  subscription_account_id uuid REFERENCES subscription_accounts (id),   -- P9（§8.23.20）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -201,13 +275,316 @@ CREATE TABLE discovered_models (
   first_seen_at timestamptz NOT NULL DEFAULT now(), last_seen_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (deployment_id, model_id)
 );
+-- P9 sandbox profile、code interpreter 工具与 harness 会话（§8.23.6）；执行体与后端凭证只在 sandbox-runner
+CREATE TABLE sandbox_profiles (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  parent_profile_id uuid REFERENCES sandbox_profiles (id), backend text NOT NULL CHECK (backend <> ''),
+  image text CHECK (image ~ '^sha256:[0-9a-f]{64}$'), cpu numeric CHECK (cpu > 0), memory_mib bigint CHECK (memory_mib > 0),
+  disk_mib bigint CHECK (disk_mib > 0), pids integer CHECK (pids > 0),
+  max_session_seconds integer NOT NULL CHECK (max_session_seconds > 0), max_turn_seconds integer NOT NULL CHECK (max_turn_seconds > 0),
+  egress_policy jsonb NOT NULL DEFAULT '{"mode":"deny_all_except_gateway"}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
+  price_per_second numeric CHECK (price_per_second >= 0), price_per_session numeric CHECK (price_per_session >= 0),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX sandbox_profiles_owner_name_live ON sandbox_profiles (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE sandbox_tools (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  backend text NOT NULL CHECK (backend <> ''), profile_id uuid NOT NULL REFERENCES sandbox_profiles (id), config jsonb NOT NULL DEFAULT '{}',
+  enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX sandbox_tools_owner_name_live ON sandbox_tools (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE harness_sessions (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid NOT NULL, owner_principal text NOT NULL,
+  parent_key_id uuid REFERENCES api_keys (id), session_key_id uuid REFERENCES api_keys (id), harness text NOT NULL CHECK (harness <> ''),
+  profile_id uuid NOT NULL REFERENCES sandbox_profiles (id), model_group_id uuid REFERENCES model_groups (id),
+  status text NOT NULL CHECK (status IN ('creating','ready','running','idle','terminated','lost','expired')),
+  native_session_id text, runner_id text, workspace_ref text,
+  created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, last_turn_at timestamptz,
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id)
+);
+CREATE INDEX harness_sessions_team ON harness_sessions (team_id, status);
+-- P9 智能路由、provider 预算路由与影子评估（§8.24）
+CREATE TABLE router_profile_embeddings (
+  profile_id uuid NOT NULL REFERENCES router_profiles (id), version bigint NOT NULL CHECK (version >= 1),
+  utterance_idx integer NOT NULL CHECK (utterance_idx >= 0), route_name text NOT NULL, vector real[] NOT NULL CHECK (cardinality(vector) > 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (profile_id, version, utterance_idx)
+);
+CREATE TABLE adaptive_router_cells (
+  router_profile_id uuid NOT NULL REFERENCES router_profiles (id), request_type text NOT NULL CHECK (request_type IN
+    ('code_generation','code_understanding','technical_design','analytical_reasoning','writing','factual_lookup','general')),
+  model_group_id uuid NOT NULL REFERENCES model_groups (id),
+  alpha_delta double precision NOT NULL DEFAULT 0, beta_delta double precision NOT NULL DEFAULT 0,
+  total_samples bigint NOT NULL DEFAULT 0 CHECK (total_samples >= 0), updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (router_profile_id, request_type, model_group_id)
+);
+CREATE TABLE adaptive_router_sessions (
+  router_profile_id uuid NOT NULL REFERENCES router_profiles (id), org_id uuid NOT NULL REFERENCES organizations (id),
+  session_hash text NOT NULL CHECK (char_length(session_hash) <= 256), model_group_id uuid NOT NULL REFERENCES model_groups (id),
+  classified_type text NOT NULL,
+  misalignment_count integer NOT NULL DEFAULT 0, stagnation_count integer NOT NULL DEFAULT 0, disengagement_count integer NOT NULL DEFAULT 0,
+  satisfaction_count integer NOT NULL DEFAULT 0, failure_count integer NOT NULL DEFAULT 0, loop_count integer NOT NULL DEFAULT 0,
+  exhaustion_count integer NOT NULL DEFAULT 0, turn_count integer NOT NULL DEFAULT 0, last_processed_turn integer NOT NULL DEFAULT -1,
+  clean_credit_awarded boolean NOT NULL DEFAULT false, terminal_status integer, last_activity_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (router_profile_id, org_id, session_hash, model_group_id)
+);
+CREATE INDEX adaptive_router_sessions_activity ON adaptive_router_sessions (last_activity_at);
+CREATE TABLE smart_router_session_rollups (
+  router_group_id uuid NOT NULL REFERENCES model_groups (id), principal_kind text NOT NULL CHECK (principal_kind IN ('api_key','user')),
+  principal_id uuid NOT NULL, session_hash text NOT NULL CHECK (char_length(session_hash) <= 256),
+  org_id uuid NOT NULL REFERENCES organizations (id), router_type text NOT NULL,
+  first_turn_at timestamptz NOT NULL, last_turn_at timestamptz NOT NULL, last_group text NOT NULL, models jsonb NOT NULL DEFAULT '{}',
+  turns integer NOT NULL DEFAULT 0, unordered_turns integer NOT NULL DEFAULT 0, covered_turns integer NOT NULL DEFAULT 0,
+  cache_hits integer NOT NULL DEFAULT 0, same_turns integer NOT NULL DEFAULT 0, same_hits integer NOT NULL DEFAULT 0,
+  first_visit_turns integer NOT NULL DEFAULT 0, first_visit_hits integer NOT NULL DEFAULT 0,
+  return_turns integer NOT NULL DEFAULT 0, return_hits integer NOT NULL DEFAULT 0,
+  return_expired_misses integer NOT NULL DEFAULT 0, return_within_ttl_misses integer NOT NULL DEFAULT 0,
+  ttl_5m_turns integer NOT NULL DEFAULT 0, ttl_1h_turns integer NOT NULL DEFAULT 0, total_tokens bigint NOT NULL DEFAULT 0,
+  cost numeric NOT NULL DEFAULT 0, saved_cost numeric NOT NULL DEFAULT 0,
+  estimated_turns integer NOT NULL DEFAULT 0, estimated_actual_cost numeric NOT NULL DEFAULT 0, estimated_saved_cost numeric NOT NULL DEFAULT 0,
+  estimated_baseline_models jsonb NOT NULL DEFAULT '{}', classifier_cost numeric NOT NULL DEFAULT 0,
+  classifier_cost_recorded_turns integer NOT NULL DEFAULT 0, tier_turns jsonb NOT NULL DEFAULT '{}', baseline_models jsonb NOT NULL DEFAULT '{}',
+  PRIMARY KEY (router_group_id, principal_kind, principal_id, session_hash)
+);
+CREATE INDEX smart_router_session_rollups_last_turn ON smart_router_session_rollups (last_turn_at);
+CREATE TABLE smart_router_daily_rollups (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, day date NOT NULL, principal_id uuid NOT NULL, user_id uuid,
+  router_group_id uuid NOT NULL REFERENCES model_groups (id), org_id uuid NOT NULL REFERENCES organizations (id), router_type text NOT NULL,
+  turns integer NOT NULL DEFAULT 0, total_tokens bigint NOT NULL DEFAULT 0, token_recorded_turns integer NOT NULL DEFAULT 0,
+  cost numeric NOT NULL DEFAULT 0, saved_cost numeric NOT NULL DEFAULT 0,
+  estimated_turns integer NOT NULL DEFAULT 0, estimated_actual_cost numeric NOT NULL DEFAULT 0, estimated_saved_cost numeric NOT NULL DEFAULT 0,
+  classifier_cost numeric NOT NULL DEFAULT 0, classifier_cost_recorded_turns integer NOT NULL DEFAULT 0,
+  UNIQUE NULLS NOT DISTINCT (day, principal_id, user_id, router_group_id)
+);
+CREATE TABLE autorouter_baseline_comparisons (
+  scope text PRIMARY KEY, team_id uuid NOT NULL REFERENCES teams (id), key_id uuid, session_hash text NOT NULL CHECK (char_length(session_hash) <= 256),
+  router_group_id uuid NOT NULL REFERENCES model_groups (id), initial_equivalent boolean NOT NULL,
+  revision bigint NOT NULL DEFAULT 0, published_revision bigint NOT NULL DEFAULT 0, history text, attempted_at timestamptz,
+  retired boolean NOT NULL DEFAULT false, updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX autorouter_baseline_comparisons_updated ON autorouter_baseline_comparisons (updated_at);
+CREATE TABLE autorouter_baseline_observations (
+  request_id uuid PRIMARY KEY, scope text NOT NULL, team_id uuid NOT NULL REFERENCES teams (id), started_at timestamptz NOT NULL,
+  revision bigint NOT NULL, data text NOT NULL, publication text, conflicted boolean NOT NULL DEFAULT false
+);
+CREATE INDEX autorouter_baseline_observations_order ON autorouter_baseline_observations (scope, started_at, request_id);
+CREATE TABLE shadow_eval_jobs (
+  id uuid PRIMARY KEY, group_id uuid NOT NULL, owner_org uuid REFERENCES organizations (id),
+  target_type text NOT NULL CHECK (target_type IN ('key','team','user')), target_id uuid NOT NULL,
+  router_group_ids uuid[] NOT NULL CHECK (cardinality(router_group_ids) BETWEEN 1 AND 4), models text[] NOT NULL DEFAULT '{}',
+  direction text NOT NULL CHECK (direction IN ('forward','reverse')), baseline_model text, judge_model text NOT NULL,
+  shadow_percentage numeric NOT NULL CHECK (shadow_percentage >= 0.1 AND shadow_percentage <= 100),
+  max_turns integer NOT NULL DEFAULT 10000 CHECK (max_turns > 0), max_budget numeric CHECK (max_budget > 0),
+  created_at timestamptz NOT NULL DEFAULT now(), created_by_user_id uuid REFERENCES users (id), ends_at timestamptz NOT NULL,
+  stopped_at timestamptz, stopped_by_user_id uuid REFERENCES users (id),
+  CHECK ((direction = 'reverse') = (baseline_model IS NOT NULL))
+);
+CREATE UNIQUE INDEX shadow_eval_jobs_one_active_leg ON shadow_eval_jobs (target_type, target_id, direction) WHERE stopped_at IS NULL;
+CREATE INDEX shadow_eval_jobs_group ON shadow_eval_jobs (group_id);
+CREATE TABLE shadow_eval_attempts (
+  id uuid PRIMARY KEY, job_id uuid NOT NULL REFERENCES shadow_eval_jobs (id), request_id uuid NOT NULL,
+  outcome text NOT NULL CHECK (outcome IN ('real','shadow','tie','error')), router_group_id uuid REFERENCES model_groups (id),
+  tier text, real_model text, shadow_model text, confidence double precision CHECK (confidence >= 0 AND confidence <= 1),
+  judge_cost numeric NOT NULL DEFAULT 0, shadow_cost numeric NOT NULL DEFAULT 0, real_cost numeric,
+  real_classifier_cost numeric NOT NULL DEFAULT 0, shadow_classifier_cost numeric NOT NULL DEFAULT 0,
+  real_cache_hit boolean NOT NULL DEFAULT false, error text, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX shadow_eval_attempts_job ON shadow_eval_attempts (job_id);
+CREATE TABLE shadow_eval_funnel (
+  job_id uuid PRIMARY KEY REFERENCES shadow_eval_jobs (id), not_sampled bigint NOT NULL DEFAULT 0 CHECK (not_sampled >= 0),
+  unjudgeable bigint NOT NULL DEFAULT 0 CHECK (unjudgeable >= 0), shed bigint NOT NULL DEFAULT 0 CHECK (shed >= 0),
+  withheld bigint NOT NULL DEFAULT 0 CHECK (withheld >= 0)
+);
+CREATE TABLE provider_budgets (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), provider text NOT NULL CHECK (provider <> ''),
+  budget_limit numeric CHECK (budget_limit > 0), time_period text NOT NULL CHECK (time_period ~ '^[0-9]+(s|m|h|d|mo)$'),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  UNIQUE NULLS NOT DISTINCT (owner_org, provider)
+);
 -- 授权（D19）：P2 只有 model_group 资源列；后续阶段随资源表扩展资源列与 CHECK
+-- MCP 核心表（§8.10.4；P7）：grants 的资源列需要它们，故位于 grants 之前
+CREATE TABLE mcp_stdio_specs (
+  id uuid PRIMARY KEY, name text NOT NULL CHECK (name ~ '^[a-z0-9_]+$'), version integer NOT NULL CHECK (version >= 1),
+  spec jsonb NOT NULL, created_by_user_id uuid NOT NULL REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (name, version)
+);
+CREATE TABLE mcp_openapi_specs (
+  id uuid PRIMARY KEY, name text NOT NULL, source_url text, content text NOT NULL, content_sha256 bytea NOT NULL CHECK (octet_length(content_sha256) = 32),
+  fetched_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+);
+CREATE TABLE mcp_servers (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id),
+  name text NOT NULL CHECK (name ~ '^[a-z0-9_]+$'), alias text CHECK (alias ~ '^[a-z0-9_]+$'), short_prefix text CHECK (short_prefix ~ '^[a-z0-9_]+$'),
+  description text, instructions text, mcp_info jsonb NOT NULL DEFAULT '{}',
+  transport text NOT NULL CHECK (transport IN ('http','sse','stdio','openapi')), url text,
+  protocol_version text NOT NULL DEFAULT 'auto',
+  stdio_spec_id uuid REFERENCES mcp_stdio_specs (id), openapi_spec_id uuid REFERENCES mcp_openapi_specs (id),
+  auth jsonb NOT NULL, credential_id uuid REFERENCES credentials (id), oauth_client_id uuid,   -- oauth_client_id 外键在 mcp_oauth_clients 之后（循环引用）
+  static_headers jsonb NOT NULL DEFAULT '{}', forward_headers text[] NOT NULL DEFAULT '{}',
+  allowed_tools text[] NOT NULL DEFAULT '{}', disallowed_tools text[] NOT NULL DEFAULT '{}', allowed_params jsonb NOT NULL DEFAULT '{}',
+  tool_display_names jsonb NOT NULL DEFAULT '{}', tool_descriptions jsonb NOT NULL DEFAULT '{}',
+  disabled_capabilities text[] NOT NULL DEFAULT '{}' CHECK (disabled_capabilities <@ ARRAY['prompts','resources']::text[]),
+  allow_sampling boolean NOT NULL DEFAULT false, allow_elicitation boolean NOT NULL DEFAULT false,
+  sampling_default_model_group_id uuid REFERENCES model_groups (id),
+  timeout_ms integer NOT NULL DEFAULT 60000 CHECK (timeout_ms > 0), max_concurrent_requests integer CHECK (max_concurrent_requests > 0), rpm integer CHECK (rpm > 0),
+  visibility text NOT NULL DEFAULT 'granted' CHECK (visibility IN ('granted','all_keys')),
+  network_exposure text NOT NULL DEFAULT 'public' CHECK (network_exposure IN ('public','internal_only')),
+  byok jsonb NOT NULL DEFAULT '{}',
+  approval_status text NOT NULL DEFAULT 'active' CHECK (approval_status IN ('active','pending_review','rejected','disabled')),
+  submitted_by_user_id uuid REFERENCES users (id), submitted_at timestamptz, reviewed_by_user_id uuid REFERENCES users (id), reviewed_at timestamptz, review_notes text,
+  public_listing boolean NOT NULL DEFAULT false, source_url text,
+  variables jsonb NOT NULL DEFAULT '[]', allow_caller_credential_override boolean NOT NULL DEFAULT false, retry_read_only boolean NOT NULL DEFAULT false,
+  core_tools text[] NOT NULL DEFAULT '{}', token_validation jsonb, identity_binding jsonb,
+  discovery_mode text CHECK (discovery_mode IN ('per_server','aggregate')), dcr_mode text CHECK (dcr_mode IN ('bridge','upstream','ephemeral','none')),
+  config_version bigint NOT NULL DEFAULT 1 CHECK (config_version >= 1), version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  created_by_user_id uuid REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
+  updated_by_user_id uuid REFERENCES users (id), updated_at timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz,
+  CHECK (transport <> 'stdio' OR owner_org IS NULL),
+  CHECK (transport NOT IN ('http','sse') OR url IS NOT NULL), CHECK ((transport = 'stdio') = (stdio_spec_id IS NOT NULL)),
+  CHECK ((transport = 'openapi') = (openapi_spec_id IS NOT NULL))
+);
+CREATE UNIQUE INDEX mcp_servers_owner_name_live ON mcp_servers (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX mcp_servers_short_prefix_live ON mcp_servers (short_prefix) WHERE deleted_at IS NULL AND short_prefix IS NOT NULL;
+CREATE TABLE mcp_toolsets (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL, description text,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  UNIQUE NULLS NOT DISTINCT (owner_org, name)
+);
+CREATE TABLE access_groups (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL, description text,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  UNIQUE NULLS NOT DISTINCT (owner_org, name)
+);
+-- P9 平台资源表（§8.23）：grants 的资源列需要它们，故位于 grants 之前。名称只在存活行中唯一（R4）
+CREATE TABLE blobs (
+  blob_id uuid NOT NULL, chunk_no integer NOT NULL CHECK (chunk_no >= 0),
+  data bytea NOT NULL CHECK (octet_length(data) <= 8388608), sealed_by_team uuid NOT NULL REFERENCES teams (id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (blob_id, chunk_no)
+);
+CREATE TABLE prompts (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  source_kind text NOT NULL CHECK (source_kind IN ('inline','dotprompt','gitlab','bitbucket','generic_api','arize_phoenix','langfuse','humanloop')),
+  source_config jsonb NOT NULL DEFAULT '{}', credential_id uuid REFERENCES credentials (id), tracked_refs text[] NOT NULL DEFAULT '{}',
+  description text, managed_by text CHECK (managed_by IN ('seed')),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX prompts_owner_name_live ON prompts (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE prompt_versions (
+  id uuid PRIMARY KEY, prompt_id uuid NOT NULL REFERENCES prompts (id), environment text NOT NULL DEFAULT 'development' CHECK (environment <> ''),
+  version_no integer NOT NULL CHECK (version_no >= 1), template jsonb NOT NULL,
+  content_hash text NOT NULL CHECK (content_hash ~ '^[0-9a-f]{64}$'), source_ref text, source_commit text,
+  origin text NOT NULL CHECK (origin IN ('api','sync','on_demand')), created_by_user_id uuid REFERENCES users (id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (prompt_id, environment, version_no)
+);
+CREATE TABLE policies (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  version_no integer NOT NULL CHECK (version_no >= 1), status text NOT NULL CHECK (status IN ('draft','published','production')),
+  parent_version_id uuid REFERENCES policies (id), inherit_policy_name text, description text,
+  managed_by text CHECK (managed_by IN ('seed')),   -- P9：配置文件 seed 导入的策略不可经 API 修改
+  guardrails_add text[] NOT NULL DEFAULT '{}', guardrails_remove text[] NOT NULL DEFAULT '{}',
+  condition jsonb, pipeline jsonb, published_at timestamptz, production_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  UNIQUE NULLS NOT DISTINCT (owner_org, name, version_no)
+);
+CREATE UNIQUE INDEX policies_one_production ON policies (owner_org, name) NULLS NOT DISTINCT WHERE status = 'production';
+CREATE TABLE policy_attachments (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), policy_name text NOT NULL CHECK (policy_name <> ''),
+  is_global boolean NOT NULL DEFAULT false, team_patterns text[] NOT NULL DEFAULT '{}', key_patterns text[] NOT NULL DEFAULT '{}',
+  model_patterns text[] NOT NULL DEFAULT '{}', tags text[] NOT NULL DEFAULT '{}', priority integer, is_default boolean NOT NULL DEFAULT false,
+  scope_orgs uuid[] NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  CHECK (owner_org IS NULL OR cardinality(scope_orgs) = 0)
+);
+CREATE TABLE skills (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  team_id uuid REFERENCES teams (id), owner_principal text, display_title text, description text, instructions text,
+  visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','public')),
+  latest_version text, archive_blob_id uuid, archive_sha256 text CHECK (archive_sha256 ~ '^[0-9a-f]{64}$'),
+  archive_size bigint CHECK (archive_size >= 0), metadata jsonb NOT NULL DEFAULT '{}', embedding real[], embedding_model text,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  CHECK ((archive_blob_id IS NULL) = (archive_sha256 IS NULL) AND (archive_blob_id IS NULL) = (archive_size IS NULL))
+);
+CREATE UNIQUE INDEX skills_owner_name_live ON skills (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE search_tools (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  provider text NOT NULL CHECK (provider <> ''), credential_id uuid REFERENCES credentials (id),
+  params jsonb NOT NULL DEFAULT '{}', info jsonb NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX search_tools_owner_name_live ON search_tools (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE claude_code_plugins (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name ~ '^[a-z0-9]+(-[a-z0-9]+)*$'),
+  plugin_version text, description text, manifest jsonb NOT NULL, enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX claude_code_plugins_owner_name_live ON claude_code_plugins (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE ui_plugins (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  display_name text, url text NOT NULL CHECK (url <> ''), credential_id uuid REFERENCES credentials (id), enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX ui_plugins_owner_name_live ON ui_plugins (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE memories (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid, user_id uuid REFERENCES users (id),
+  key text NOT NULL CHECK (key <> ''), value_ciphertext bytea NOT NULL, dek_team_id uuid NOT NULL REFERENCES teams (id),
+  metadata jsonb NOT NULL DEFAULT '{}', created_by_user_id uuid REFERENCES users (id),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  CHECK (num_nonnulls(team_id, user_id) >= 1),
+  UNIQUE (org_id, key)
+);
+CREATE INDEX memories_org_key_prefix ON memories (org_id, key text_pattern_ops);
+CREATE TABLE workflow_runs (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid NOT NULL, owner_principal text NOT NULL,
+  session_id text NOT NULL, workflow_type text NOT NULL CHECK (workflow_type <> ''), status text NOT NULL DEFAULT 'pending' CHECK (status <> ''),
+  input jsonb, output jsonb, metadata jsonb, next_seq bigint NOT NULL DEFAULT 1 CHECK (next_seq >= 1),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  UNIQUE (org_id, session_id)
+);
+CREATE INDEX workflow_runs_type_status ON workflow_runs (org_id, workflow_type, status);
+CREATE TABLE workflow_events (
+  id uuid PRIMARY KEY, run_id uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
+  event_type text NOT NULL CHECK (event_type <> ''), step_name text NOT NULL, sequence_number bigint NOT NULL CHECK (sequence_number >= 1),
+  data jsonb, created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (run_id, sequence_number)
+);
+CREATE TABLE workflow_messages (
+  id uuid PRIMARY KEY, run_id uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
+  role text NOT NULL CHECK (role <> ''), content text NOT NULL, sequence_number bigint NOT NULL CHECK (sequence_number >= 1),
+  session_id text, created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (run_id, sequence_number)
+);
 CREATE TABLE grants (
   id uuid PRIMARY KEY, model_group_id uuid REFERENCES model_groups (id),
+  mcp_server_id uuid REFERENCES mcp_servers (id), mcp_toolset_id uuid REFERENCES mcp_toolsets (id), access_group_id uuid REFERENCES access_groups (id),
+  search_tool_id uuid REFERENCES search_tools (id), claude_code_plugin_id uuid REFERENCES claude_code_plugins (id),
+  prompt_id uuid REFERENCES prompts (id), skill_id uuid REFERENCES skills (id), agent_id uuid REFERENCES agents (id),
+  sandbox_profile_id uuid REFERENCES sandbox_profiles (id),
   org_id uuid REFERENCES organizations (id), team_id uuid REFERENCES teams (id), project_id uuid REFERENCES projects (id),
   created_by_user_id uuid NOT NULL REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
-  CHECK (num_nonnulls(model_group_id) = 1), CHECK (num_nonnulls(org_id, team_id, project_id) = 1),
-  UNIQUE NULLS NOT DISTINCT (model_group_id, org_id, team_id, project_id)
+  CHECK (num_nonnulls(model_group_id, mcp_server_id, mcp_toolset_id, access_group_id, search_tool_id, claude_code_plugin_id, prompt_id, skill_id,
+    agent_id, sandbox_profile_id) = 1),
+  CHECK (num_nonnulls(org_id, team_id, project_id) = 1),
+  UNIQUE NULLS NOT DISTINCT (model_group_id, mcp_server_id, mcp_toolset_id, access_group_id, search_tool_id, claude_code_plugin_id, prompt_id, skill_id,
+    agent_id, sandbox_profile_id, org_id, team_id, project_id)
 );
 CREATE TABLE audit_log (
   id uuid PRIMARY KEY, at timestamptz NOT NULL DEFAULT clock_timestamp(), actor_kind text NOT NULL CHECK (actor_kind IN ('user','key','master_key','system')),
@@ -259,6 +636,7 @@ CREATE TABLE provider_spec_attestations (
   spec_id text NOT NULL, spec_hash bytea NOT NULL CHECK (octet_length(spec_hash) = 32),
   attested_by uuid NOT NULL REFERENCES users (id), contract_evidence jsonb NOT NULL,
   attested_at timestamptz NOT NULL DEFAULT now(),
+  breach_flagged_at timestamptz,
   PRIMARY KEY (spec_id, spec_hash)
 );
 -- P5 Task 4：免费额度计数（§6.4 search_free_requests、§8.23.9），只在结算事务内扣减
@@ -270,7 +648,8 @@ CREATE TABLE free_quota_counters (
 CREATE TABLE price_override_versions (
   revision bigint PRIMARY KEY CHECK (revision >= 0), content jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
-INSERT INTO price_override_versions (revision, content) VALUES (0, '{}');
+-- P5 Task 18 (E-P5T18-5): xAI image generation output rates from https://docs.x.ai/docs/models, fetched 2026-11-11, pending live verification (live register section 32). The catalog rows carry only input_cost_per_image.
+INSERT INTO price_override_versions (revision, content) VALUES (0, '{"model_price_overrides": {"xai/grok-imagine-image": {"output_cost_per_image": 0.02}, "xai/grok-imagine-image-2.0": {"output_cost_per_image": 0.04}}}');
 -- 补价重算进度（§8.4.2.3，P3 D26）：已处理到的覆盖价版本
 CREATE TABLE price_backfill_state (
   id smallint PRIMARY KEY CHECK (id = 1), overrides_revision bigint NOT NULL DEFAULT 0,
@@ -309,7 +688,7 @@ CREATE TABLE billing_operations (
   event_controls jsonb,                      -- P8 Task 16b：请求的 no-log、禁用目的地与脱敏旗标，准入时写入，NULL 表示请求没有提出；读不出按 no-log 处理（fail closed）
   charge_policy text NOT NULL CHECK (charge_policy IN ('billable','metered_only')),
   origin text NOT NULL CHECK (origin IN ('user','router_classifier','router_embedding','compaction','shadow_eval','judge',
-    'harness','rag_subcall','estimator','probe','system')),
+    'harness','rag_subcall','estimator','probe','policy_template_assist','system')),
   settlement_contract text NOT NULL CHECK (settlement_contract IN ('metered','price_contract')),
   state text NOT NULL CHECK (state IN ('reserved','dispatched','async_pending','uncertain','settled','cancelled')),
   settlement_basis text CHECK (settlement_basis IN ('authoritative','proven_zero','contract_estimated','partial_evidence','unknown')),
@@ -426,6 +805,8 @@ CREATE TABLE spend_events (
   requested_group_id uuid, served_group_id uuid, cache_hit boolean NOT NULL DEFAULT false,
   mock boolean NOT NULL DEFAULT false, routing_decision jsonb,
   free_units bigint NOT NULL DEFAULT 0 CHECK (free_units >= 0),
+  agent_actor_id uuid, agent_target_id uuid, agent_billing_id uuid,   -- P9（§8.23.7）：agent 归因，写入点在 P9 Task 30
+  baseline_cost numeric, saved_spend numeric,   -- P9（§8.24.7）：仅展示，不进预算；NULL = 不估计
   CHECK ((kind = 'spend_adjustment') = (adjusts_event_id IS NOT NULL)),
   PRIMARY KEY (event_at, event_id)
 ) PARTITION BY RANGE (event_at);
@@ -945,7 +1326,7 @@ CREATE TABLE async_jobs (
   owner_user_id uuid REFERENCES users (id), owner_service_account_id uuid REFERENCES service_accounts (id),
   deployment_id uuid NOT NULL REFERENCES deployments (id),
   provider_job_ref bytea,                                   -- team DEK 加密；提交被拒的作业没有
-  state text NOT NULL CHECK (state IN ('submitting','running','cancelling','finalizing','finished','failed_to_submit','timed_out','lost')),
+  state text NOT NULL CHECK (state IN ('submitting','running','awaiting_input','cancelling','finalizing','finished','failed_to_submit','timed_out','lost')),
   provider_status text,
   next_poll_at timestamptz, poll_owner uuid, poll_generation bigint NOT NULL DEFAULT 0 CHECK (poll_generation >= 0), poll_lease_until timestamptz,
   deadline_at timestamptz NOT NULL, cancel_requested_at timestamptz, last_error text,
@@ -954,7 +1335,7 @@ CREATE TABLE async_jobs (
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
   CHECK (provider_job_ref IS NOT NULL OR state IN ('submitting','failed_to_submit'))
 );
-CREATE INDEX async_jobs_next_poll ON async_jobs (next_poll_at) WHERE state IN ('running','cancelling','finalizing','timed_out');
+CREATE INDEX async_jobs_next_poll ON async_jobs (next_poll_at) WHERE state IN ('running','awaiting_input','cancelling','finalizing','timed_out');
 CREATE TABLE enqueued_token_reservations (
   operation_id uuid NOT NULL, scope_kind text NOT NULL CHECK (scope_kind IN ('key','team')), scope_id text NOT NULL,
   tokens bigint NOT NULL CHECK (tokens >= 0), created_at timestamptz NOT NULL DEFAULT now(), released_at timestamptz,
@@ -968,6 +1349,10 @@ CREATE TABLE batch_input_bounds (
   output_token_bound bigint NOT NULL CHECK (output_token_bound >= 0), image_units_bound bigint NOT NULL DEFAULT 0 CHECK (image_units_bound >= 0),
   computed_with text NOT NULL,
   PRIMARY KEY (file_id, endpoint, model_group_id)
+);
+-- 上游把 batch 请求内联（anthropic）时网关自己保存的输入行（§8.18.6.4，E-P5T23-1）：团队 DEK 加密，文件进入 deleting 时删除
+CREATE TABLE batch_input_lines (
+  file_id text PRIMARY KEY REFERENCES managed_resources (id), lines_enc bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- 配置定义的透传端点（§8.18.9）。org_id 为 NULL 表示全局端点
@@ -1005,5 +1390,153 @@ CREATE TABLE key_storage_orgs (
   enabled_by text NOT NULL, enabled_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX key_storage_orgs_target ON key_storage_orgs (target_id);
+-- MCP 与 OAuth 授权服务器（§8.10；P7）
+CREATE TABLE mcp_server_health (
+  server_id uuid PRIMARY KEY REFERENCES mcp_servers (id) ON DELETE CASCADE,
+  status text NOT NULL CHECK (status IN ('healthy','reachable','unhealthy','unknown')), checked_at timestamptz NOT NULL,
+  error_class text CHECK (error_class IN ('timeout','unreachable','upstream_error','auth_required','internal')), checked_by_instance text
+);
+CREATE TABLE mcp_pinned_catalogs (
+  server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE, tool_name text NOT NULL, description text, input_schema jsonb NOT NULL,
+  pinned_by_user_id uuid REFERENCES users (id), pinned_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (server_id, tool_name)
+);
+CREATE TABLE mcp_tools (
+  id uuid PRIMARY KEY, server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE, tool_name text NOT NULL,
+  first_seen_at timestamptz NOT NULL DEFAULT now(), last_seen_at timestamptz NOT NULL DEFAULT now(), last_description_hash text,
+  UNIQUE (server_id, tool_name)
+);
+CREATE TABLE mcp_toolset_tools (
+  toolset_id uuid NOT NULL REFERENCES mcp_toolsets (id) ON DELETE CASCADE, server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE,
+  tool_name text NOT NULL, PRIMARY KEY (toolset_id, server_id, tool_name)
+);
+CREATE TABLE mcp_permissions (
+  id uuid PRIMARY KEY,
+  subject_kind text NOT NULL CHECK (subject_kind IN ('org','team','project','key','user','end_user','agent')), subject_id uuid NOT NULL,
+  servers uuid[] NOT NULL DEFAULT '{}', access_groups uuid[] NOT NULL DEFAULT '{}', toolsets uuid[] NOT NULL DEFAULT '{}',
+  tool_allow jsonb NOT NULL DEFAULT '{}', tool_block jsonb NOT NULL DEFAULT '[]', tool_search_enabled boolean,
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (subject_kind, subject_id)
+);
+-- 全局一行加每组织覆盖一行；设计 §8.11.8 的单表 settings 属 P10，P10 可并入
+CREATE TABLE mcp_settings (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), value jsonb NOT NULL DEFAULT '{}',
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE NULLS NOT DISTINCT (owner_org)
+);
+-- client_secret 与 registration_access_token 封装在 credentials 行（kind oauth_client_credentials），沿用信封加密与 KEK 重包
+CREATE TABLE mcp_oauth_clients (
+  id uuid PRIMARY KEY, server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE, issuer text NOT NULL, client_id text NOT NULL,
+  credential_id uuid REFERENCES credentials (id), redirect_uris text[] NOT NULL DEFAULT '{}', expires_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (server_id, issuer)
+);
+ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_oauth_client_fk FOREIGN KEY (oauth_client_id) REFERENCES mcp_oauth_clients (id);
+CREATE TABLE org_deks (
+  org_id uuid PRIMARY KEY REFERENCES organizations (id), wrapped_dek bytea NOT NULL, kek_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+);
+CREATE INDEX org_deks_kek ON org_deks (kek_id);
+-- 每行 DEK 加密明文得 ciphertext，该行 DEK 被 org DEK 包裹得 dek_wrapped；AAD 绑定 (user_id, server_id, kind, version)
+CREATE TABLE mcp_user_credentials (
+  id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES users (id), org_id uuid NOT NULL REFERENCES organizations (id),
+  server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE, kind text NOT NULL CHECK (kind IN ('api_key','oauth')),
+  ciphertext bytea NOT NULL, dek_wrapped bytea NOT NULL, expires_at timestamptz, scopes text[] NOT NULL DEFAULT '{}',
+  issuer text, subject text, binding_proof bytea,
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, server_id, kind)
+);
+CREATE INDEX mcp_user_credentials_org ON mcp_user_credentials (org_id);
+CREATE TABLE mcp_user_variables (
+  id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES users (id), org_id uuid NOT NULL REFERENCES organizations (id),
+  server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE, ciphertext bytea NOT NULL, dek_wrapped bytea NOT NULL,
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, server_id)
+);
+CREATE INDEX mcp_user_variables_org ON mcp_user_variables (org_id);
+CREATE TABLE mcp_sso_assertions (
+  id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES users (id), org_id uuid NOT NULL REFERENCES organizations (id),
+  idp_id uuid NOT NULL REFERENCES identity_providers (id), ciphertext bytea NOT NULL, dek_wrapped bytea NOT NULL,
+  expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, idp_id)
+);
+CREATE INDEX mcp_sso_assertions_org ON mcp_sso_assertions (org_id);
+CREATE INDEX mcp_sso_assertions_expiry ON mcp_sso_assertions (expires_at);
+CREATE TABLE mcp_tool_prices (
+  server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE, tool_name text NOT NULL,
+  unit_price numeric NOT NULL CHECK (unit_price >= 0), updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (server_id, tool_name)
+);
+CREATE TABLE oauth_clients (
+  client_id text PRIMARY KEY CHECK (client_id <> ''), redirect_uris text[] NOT NULL CHECK (cardinality(redirect_uris) BETWEEN 1 AND 4),
+  client_name text, software_id text, created_at timestamptz NOT NULL DEFAULT now(), last_used_at timestamptz
+);
+CREATE INDEX oauth_clients_last_used ON oauth_clients (last_used_at);
+CREATE TABLE oauth_grants (
+  id uuid PRIMARY KEY, family_id uuid NOT NULL, client_id text NOT NULL REFERENCES oauth_clients (client_id),
+  user_id uuid NOT NULL REFERENCES users (id), team_id uuid REFERENCES teams (id), kind text NOT NULL CHECK (kind IN ('mcp','cli')),
+  scopes text[] NOT NULL, resource text NOT NULL,
+  refresh_token_sha256 bytea NOT NULL UNIQUE CHECK (octet_length(refresh_token_sha256) = 32), replaced_by uuid REFERENCES oauth_grants (id),
+  expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), last_used_at timestamptz, revoked_at timestamptz
+);
+CREATE INDEX oauth_grants_family ON oauth_grants (family_id);
+CREATE INDEX oauth_grants_user ON oauth_grants (user_id);
+CREATE INDEX oauth_grants_client ON oauth_grants (client_id);
+CREATE TABLE access_group_members (
+  id uuid PRIMARY KEY, access_group_id uuid NOT NULL REFERENCES access_groups (id) ON DELETE CASCADE,
+  model_group_id uuid REFERENCES model_groups (id), mcp_server_id uuid REFERENCES mcp_servers (id), agent_id uuid REFERENCES agents (id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (num_nonnulls(model_group_id, mcp_server_id, agent_id) = 1),
+  UNIQUE NULLS NOT DISTINCT (access_group_id, model_group_id, mcp_server_id, agent_id)
+);
+CREATE TABLE tools (
+  id uuid PRIMARY KEY, name text NOT NULL, kind text NOT NULL CHECK (kind IN ('mcp','function')),
+  mcp_tool_id uuid UNIQUE REFERENCES mcp_tools (id) ON DELETE CASCADE, org_id uuid REFERENCES organizations (id),
+  first_seen_at timestamptz NOT NULL DEFAULT now(), last_seen_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((kind = 'mcp') = (mcp_tool_id IS NOT NULL))
+);
+CREATE UNIQUE INDEX tools_function_name ON tools (org_id, name) NULLS NOT DISTINCT WHERE kind = 'function';
+CREATE TABLE tool_policies (
+  tool_id uuid PRIMARY KEY REFERENCES tools (id) ON DELETE CASCADE, policy text NOT NULL CHECK (policy IN ('allow','deny','require_approval')),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), updated_by_user_id uuid REFERENCES users (id), updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE tool_policy_overrides (
+  id uuid PRIMARY KEY, tool_id uuid NOT NULL REFERENCES tools (id) ON DELETE CASCADE,
+  key_id uuid REFERENCES api_keys (id), team_id uuid REFERENCES teams (id), policy text NOT NULL CHECK (policy IN ('allow','deny','require_approval')),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (num_nonnulls(key_id, team_id) = 1), UNIQUE NULLS NOT DISTINCT (tool_id, key_id, team_id)
+);
+
+-- sandbox-runner（§8.10.13；P7）：runner 自有，不引用网关业务表
+CREATE SCHEMA sandbox;
+CREATE TABLE sandbox.instances (
+  id uuid PRIMARY KEY, server_id uuid NOT NULL, org_id uuid, user_id uuid, spec_version integer NOT NULL CHECK (spec_version >= 1),
+  isolation_key text NOT NULL, env_fingerprint bytea NOT NULL CHECK (octet_length(env_fingerprint) = 32),
+  state text NOT NULL CHECK (state IN ('starting','running','failed','recycling','gone')),
+  backend text NOT NULL, backend_ref text, created_at timestamptz NOT NULL DEFAULT now(), last_used_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL, version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+);
+CREATE UNIQUE INDEX sandbox_instances_key_live ON sandbox.instances (server_id, spec_version, isolation_key, env_fingerprint) WHERE state <> 'gone';
+CREATE TABLE sandbox.leases (
+  instance_id uuid PRIMARY KEY REFERENCES sandbox.instances (id) ON DELETE CASCADE, holder text NOT NULL, expires_at timestamptz NOT NULL
+);
+CREATE VIEW sandbox.instances_view AS
+  SELECT id, server_id, org_id, user_id, spec_version, isolation_key, state, backend, created_at, last_used_at, expires_at FROM sandbox.instances;
+-- 角色由部署层创建（OD-14）；角色不存在时跳过，测试库共用一个账号
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sandbox_runner') THEN
+    GRANT USAGE ON SCHEMA sandbox TO sandbox_runner;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON sandbox.instances, sandbox.leases TO sandbox_runner;
+    REVOKE ALL ON SCHEMA public FROM sandbox_runner;
+    REVOKE ALL ON ALL TABLES IN SCHEMA public FROM sandbox_runner;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gateway') THEN
+    GRANT USAGE ON SCHEMA sandbox TO gateway;
+    GRANT SELECT ON sandbox.instances_view TO gateway;
+    REVOKE ALL ON sandbox.instances, sandbox.leases FROM gateway;
+  END IF;
+END
+$$;
 
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');

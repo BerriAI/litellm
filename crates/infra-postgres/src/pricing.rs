@@ -365,6 +365,9 @@ fn source_of(r: SourceRow) -> Result<(Uuid, Source), PricingError> {
         error: None,
         adjusts_event_id: None,
         controls: EventControls::from_stored(r.event_controls.clone()),
+        agent_actor_id: None,
+        agent_target_id: None,
+        agent_billing_id: None,
     };
     Ok((
         r.event_id,
@@ -694,6 +697,9 @@ async fn write_outbox(
                 overrides,
             },
             adjusts_event_id: Some(item.adjusts),
+            agent_actor_id: None,
+            agent_target_id: None,
+            agent_billing_id: None,
             ..source.event.clone()
         };
         event_ids.push(to_uuid(item.event_id.ulid()));
