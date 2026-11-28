@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from datetime import date
 from itertools import chain
+from threading import get_ident
 from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock
@@ -28,10 +29,12 @@ from litellm.proxy.management_endpoints.daily_activity_routes import (
     get_daily_activity_repository,
     router,
 )
+from litellm.proxy.management_helpers.utils import _response_fields
 from litellm.router import Router
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     BreakdownMetrics,
     DailySpendData,
+    DailySpendMetadata,
     KeySpendMetrics,
     MetricWithMetadata,
     SpendAnalyticsPaginatedResponse,
@@ -1955,7 +1958,8 @@ def test_user_aggregate_rejects_non_canonical_dates(
     repository.aggregated.assert_not_awaited()
 
 
-def test_buffered_user_report_preserves_legacy_trace_values_for_every_day() -> None:
+@pytest.mark.asyncio
+async def test_buffered_user_report_preserves_legacy_trace_values_without_blocking_the_loop() -> None:
     days: Final = tuple(
         DailySpendData(
             date=date(2025, 1, d),
@@ -1968,10 +1972,18 @@ def test_buffered_user_report_preserves_legacy_trace_values_for_every_day() -> N
     )
     report: Final = SpendAnalyticsPaginatedResponse(results=list(days))
     body: Final = report.model_dump_json().encode()
+    request_thread: Final = get_ident()
+
+    class TraceMetadata(DailySpendMetadata):
+        def __str__(self) -> str:
+            assert get_ident() != request_thread
+            return super().__str__()
+
     response: Final = DailyActivityJSONResponse(
-        body, tuple(len(day.model_dump_json().encode()) for day in days), report.metadata
+        body, tuple(len(day.model_dump_json().encode()) for day in days), TraceMetadata()
     )
-    assert {key: str(value) for key, value in response} == {key: str(value) for key, value in report}
+    trace: Final = await _response_fields(response)
+    assert trace == {key: str(value) for key, value in report}
 
 
 @pytest.mark.parametrize(("start_date", "end_date"), _NON_CANONICAL_DATE_RANGES)

@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -1332,9 +1332,7 @@ class DailyActivityJSONResponse(Response):
         self._day_sizes = day_sizes
         super().__init__(body)
 
-    def __iter__(self) -> Iterator[tuple[str, object]]:
-        """Legacy management spans take dict(response) and stringify each field."""
-        yield "metadata", self._metadata
+    def legacy_trace_fields(self) -> Mapping[str, str]:
         offsets: Final = accumulate((size + 1 for size in self._day_sizes), initial=len(b'{"results":['))
         fields: Final = StringIO()
         fields.write("[")
@@ -1343,7 +1341,7 @@ class DailyActivityJSONResponse(Response):
                 fields.write(", ")
             fields.write(repr(DailySpendData.model_validate_json(bytes(self.body[offset : offset + size]))))
         fields.write("]")
-        yield "results", fields.getvalue()
+        return {"metadata": str(self._metadata), "results": fields.getvalue()}
 
 
 def _encode_report_day(
