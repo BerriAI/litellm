@@ -2,6 +2,7 @@
 //! seconds at most, no redirect followed, the answer cut to 2000 characters. The agent's state is
 //! not changed here.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -9,15 +10,23 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::Method;
+use litellm_domain::credential::CredentialPayload;
 use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_domain::platform::agent::kill_switch::{
     KillAuth, KillMethod, KillOutcome, KillSwitchConfig, RESPONSE_BODY_MAX_CHARS, outcome, truncate,
 };
+use litellm_domain::secret_ref::SecretField;
+use litellm_ports::config::CredentialRow;
+use litellm_ports::credentials::CredentialRepo;
 use litellm_ports::platform::{
     AgentOutbound, NetworkScope, OutboundCall, OutboundFailure, OutboundReply,
 };
+use litellm_ports::secrets::{Envelope, SecretResolver};
 use litellm_util::secret::SecretValue;
 use url::Url;
+
+use crate::config::SnapshotHandle;
+use crate::secrets::CredentialService;
 
 pub const KILL_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CHARS_AS_BYTES: usize = RESPONSE_BODY_MAX_CHARS * 4;
@@ -190,5 +199,81 @@ pub async fn fire<O: AgentOutbound, C: AgentCredentials>(
     match outbound.send(&call).await {
         Ok(reply) => answered(config, &reply),
         Err(failure) => failed(config, failure_name(failure)),
+    }
+}
+
+/// The credentials of agents and prompts, read from the configuration snapshot (the global scope
+/// and every organization scope) and opened through the credential service. Only an `api_key`
+/// credential has a secret an agent can present; any other kind, an id the snapshot does not
+/// hold or a payload that cannot be opened is no secret.
+pub struct SnapshotAgentCredentials<R: CredentialRepo, E: Envelope, S: SecretResolver> {
+    service: Arc<CredentialService<R, E>>,
+    resolver: S,
+    snapshot: SnapshotHandle,
+}
+
+impl<R: CredentialRepo, E: Envelope, S: SecretResolver> SnapshotAgentCredentials<R, E, S> {
+    pub fn new(
+        service: Arc<CredentialService<R, E>>,
+        resolver: S,
+        snapshot: SnapshotHandle,
+    ) -> SnapshotAgentCredentials<R, E, S> {
+        SnapshotAgentCredentials {
+            service,
+            resolver,
+            snapshot,
+        }
+    }
+
+    fn row(&self, id: CredentialId) -> Option<CredentialRow> {
+        let snapshot = self.snapshot.load();
+        snapshot
+            .global
+            .credentials
+            .iter()
+            .chain(snapshot.orgs.values().flat_map(|scope| &scope.credentials))
+            .find(|row| row.id == id)
+            .cloned()
+    }
+}
+
+impl<R: CredentialRepo, E: Envelope, S: SecretResolver> AgentCredentials
+    for SnapshotAgentCredentials<R, E, S>
+{
+    fn owner(
+        &self,
+        id: CredentialId,
+    ) -> BoxFuture<'_, Result<Option<CredentialOwner>, CredentialsUnavailable>> {
+        Box::pin(async move {
+            Ok(self.row(id).map(|row| CredentialOwner {
+                org: row.owner_org,
+                user: row.owner_user_id,
+            }))
+        })
+    }
+
+    fn open_secret(
+        &self,
+        id: CredentialId,
+    ) -> BoxFuture<'_, Result<SecretValue, CredentialsUnavailable>> {
+        Box::pin(async move {
+            let row = self.row(id).ok_or(CredentialsUnavailable)?;
+            let payload = self.service.open(&row).await.map_err(|error| {
+                tracing::error!(credential = %id, %error, "an agent credential could not be opened");
+                CredentialsUnavailable
+            })?;
+            let CredentialPayload::ApiKey(payload) = payload else {
+                return Err(CredentialsUnavailable);
+            };
+            match payload.api_key {
+                SecretField::Inline(value) => Ok(value),
+                SecretField::Reference(reference) => {
+                    self.resolver.resolve(&reference).await.map_err(|error| {
+                        tracing::error!(credential = %id, %error, "an agent credential reference could not be resolved");
+                        CredentialsUnavailable
+                    })
+                }
+            }
+        })
     }
 }

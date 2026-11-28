@@ -620,6 +620,14 @@ async fn start(
         }
         None => None,
     };
+    let admin_routes = p9_wiring::admin_routes(p9_wiring::AdminParts {
+        identity: &identity,
+        pools: &pools,
+        credentials: &credential_service,
+        resolver: &secrets.resolver,
+        snapshot: &snapshot,
+        prompt_limits: cfg.prompts.engine_limits(),
+    });
     let loops = Loops {
         heartbeat,
         snapshot,
@@ -637,9 +645,7 @@ async fn start(
             role,
             readiness.handle.clone(),
             serving,
-            identity
-                .surfaces()
-                .merge(p9_wiring::admin_routes(&identity, &pools)),
+            identity.surfaces().merge(admin_routes),
         )
         .await?,
     );

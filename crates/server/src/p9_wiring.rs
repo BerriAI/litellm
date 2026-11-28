@@ -5,8 +5,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Router;
-use litellm_api_http::admin::search_tools;
+use litellm_api_http::admin::{prompts, search_tools};
 use litellm_app::UlidGen;
+use litellm_app::agents::SnapshotAgentCredentials;
+use litellm_app::config::SnapshotHandle;
 use litellm_app::inference::search::SearchToolService;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 
@@ -14,11 +16,14 @@ use futures_util::future::BoxFuture;
 use litellm_app::inference::PromptExpander;
 use litellm_app::license::RuntimeGate;
 use litellm_app::prompts::sources::PromptSourceError;
-use litellm_app::prompts::{ExternalVersions, RepoPromptExpander};
+use litellm_app::prompts::{ExternalVersions, PromptService, RepoPromptExpander};
+use litellm_app::secrets::CredentialService;
 use litellm_domain::ids::PromptId;
+use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine};
+use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::platform::PromptVersion;
 
 use crate::identity_wiring::Identity;
@@ -50,11 +55,29 @@ pub(crate) fn prompt_expander(
     ))
 }
 
+/// What the P9 management routes are assembled from.
+pub(crate) struct AdminParts<'a> {
+    pub(crate) identity: &'a Identity,
+    pub(crate) pools: &'a PgPools,
+    pub(crate) credentials: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    pub(crate) resolver: &'a Arc<Resolver>,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) prompt_limits: EngineLimits,
+}
+
 /// The P9 management routes, behind the authentication of the identity side. No provider serves
-/// the search protocol yet, so the set of providers a tool may name is empty and a create is
-/// refused as an unknown provider.
-pub(crate) fn admin_routes(identity: &Identity, pools: &PgPools) -> Router {
-    search_tools::router(
+/// the search protocol yet, so the set of providers a search tool may name is empty and a create
+/// is refused as an unknown provider.
+pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
+    let AdminParts {
+        identity,
+        pools,
+        credentials,
+        resolver,
+        snapshot,
+        prompt_limits,
+    } = parts;
+    let search = search_tools::router(
         identity.admin_auth(),
         Arc::new(SearchToolService::new(
             PgSearchToolRepo::new(pools),
@@ -62,5 +85,20 @@ pub(crate) fn admin_routes(identity: &Identity, pools: &PgPools) -> Router {
             BTreeSet::new(),
         )),
         identity.edge(),
-    )
+    );
+    let prompt_routes = prompts::router(
+        identity.admin_auth(),
+        Arc::new(PromptService::new(
+            PgPromptRepo::new(pools),
+            MiniJinjaEngine::new(prompt_limits),
+            SnapshotAgentCredentials::new(
+                Arc::clone(credentials),
+                Arc::clone(resolver),
+                snapshot.clone(),
+            ),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
+    search.merge(prompt_routes)
 }
