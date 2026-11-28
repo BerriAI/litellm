@@ -58,9 +58,3 @@ id = "llm_shield_proxy"
 reason = "no vendor wire documentation: the request body, headers and response shapes of /v1/guard/redact and /v1/guard/rehydrate(/stream) exist only in the reference implementation and a repository README that names the endpoints. The gateway side is ready (request-scoped PiiVault and the stream restore stage that reversible presidio masking uses) (litellm/proxy/guardrails/guardrail_hooks/llm_shield_proxy/llm_shield_proxy.py, read 2026-11-27)"
 source = "https://github.com/ninadphalak/LLM-Shield-Proxy"
 date = "2026-11-21"
-
-[[not_implemented]]
-id = "decision_model"
-reason = "needs a decisions call through the router (OpenAI /v1/decisions) which ModelCaller does not have (ModelCaller::embed exists since 2026-11-28, decide does not); calling the vendor directly would bypass admission and budgets. Status deferred, depends on ModelCaller::decide and its RequestCaller implementation over the decisions endpoint"
-source = "https://developers.openai.com/api/reference/resources/decisions/methods/create.md"
-date = "2026-11-21"
