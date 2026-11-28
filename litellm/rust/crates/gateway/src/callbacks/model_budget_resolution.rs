@@ -1,6 +1,6 @@
 //! Model names and precedence for a per-model budget.
 
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::{borrow::Cow, cmp::Reverse, collections::BTreeMap};
 
 use litellm_gateway_auth_core::record::ModelBudget;
 use litellm_model_catalog::{Catalog, bedrock_base_model};
@@ -57,7 +57,7 @@ fn candidates<'a>(catalog: &Catalog, registry: &'a Registry, model: &'a str) -> 
         .collect()
 }
 
-pub(super) fn latest(catalog: &Catalog, model: &str) -> Option<String> {
+fn latest(catalog: &Catalog, model: &str) -> Option<String> {
     let aliases = catalog.aliases();
     let Some((provider, name)) = model.split_once('/') else {
         return aliases.get(model).cloned();
@@ -70,6 +70,31 @@ pub(super) fn latest(catalog: &Catalog, model: &str) -> Option<String> {
     })?;
     let target = owner.strip_prefix(&prefix).unwrap_or(owner);
     (target != name).then(|| format!("{prefix}{target}"))
+}
+
+pub(super) fn resolved_entries<'a, 'm>(
+    entries: &'a Entries,
+    key: Option<&Entries>,
+    catalog: &Catalog,
+    registry: &Registry,
+    model: &'m str,
+    team: Option<&str>,
+) -> Vec<(Resolved<'a>, Vec<Cow<'m, str>>)> {
+    let mut resolved: Vec<(Resolved<'_>, Vec<Cow<'_, str>>)> = Vec::new();
+    let expanded = latest(catalog, model).filter(|expanded| expanded != model);
+    for requested in std::iter::once(Cow::Borrowed(model)).chain(expanded.map(Cow::Owned)) {
+        let Some(budget) = resolve(entries, key, catalog, registry, &requested, team) else {
+            continue;
+        };
+        if let Some((_, names)) = resolved.iter_mut().find(|(existing, _)| {
+            existing.model == budget.model && existing.duration == budget.duration
+        }) {
+            names.push(requested);
+        } else {
+            resolved.push((budget, vec![requested]));
+        }
+    }
+    resolved
 }
 
 fn matches(pattern: &str, name: &str) -> bool {
@@ -92,7 +117,7 @@ fn matches(pattern: &str, name: &str) -> bool {
     true
 }
 
-pub(super) fn resolve<'a>(
+fn resolve<'a>(
     entries: &'a Entries,
     key: Option<&Entries>,
     catalog: &Catalog,
@@ -174,6 +199,60 @@ mod tests {
         let budget = resolve(&entries, None, prices.catalog(), &registry, model, None).unwrap();
 
         assert_eq!((budget.model, budget.max), ("family", Some(1.0)));
+    }
+
+    #[rstest]
+    #[case::canonical_only(false, false)]
+    #[case::both_names(true, false)]
+    #[case::one_glob(false, true)]
+    fn catalog_alias_resolves_each_counter_once(#[case] alias_budget: bool, #[case] glob: bool) {
+        let registry = Registry::build(Vec::new(), BTreeMap::new(), Vec::new()).unwrap();
+        let prices = CostMap::bundled();
+        let model = "claude-haiku-latest";
+        let canonical = prices.catalog().aliases().get(model).unwrap();
+        let mut entries = Entries::new();
+        let policy =
+            serde_json::from_value(json!({"budget_limit": 1.0, "time_period": "1h"})).unwrap();
+        entries.insert(
+            if glob {
+                "claude-haiku*".to_owned()
+            } else {
+                canonical.clone()
+            },
+            policy,
+        );
+        if alias_budget {
+            entries.insert(
+                model.to_owned(),
+                serde_json::from_value(json!({"budget_limit": 2.0, "time_period": "1h"})).unwrap(),
+            );
+        }
+        let resolved = resolved_entries(&entries, None, prices.catalog(), &registry, model, None);
+        let actual: Vec<_> = resolved
+            .iter()
+            .map(|(entry, names)| (entry.model, names.as_slice()))
+            .collect();
+        let canonical_name = Cow::Borrowed(canonical.as_str());
+        let alias_name = Cow::Borrowed(model);
+        if glob {
+            assert_eq!(
+                actual,
+                vec![("claude-haiku*", [alias_name, canonical_name].as_slice())]
+            );
+        } else if alias_budget {
+            assert_eq!(
+                actual,
+                vec![
+                    (model, [alias_name].as_slice()),
+                    (canonical.as_str(), [canonical_name].as_slice())
+                ]
+            );
+        } else {
+            assert_eq!(
+                actual,
+                vec![(canonical.as_str(), [canonical_name].as_slice())]
+            );
+        }
     }
 
     #[rstest]

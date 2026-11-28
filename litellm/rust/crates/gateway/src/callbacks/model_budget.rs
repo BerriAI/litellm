@@ -23,7 +23,7 @@ use super::{
     Registered,
     budget_check::over_budget,
     fields,
-    model_budget_resolution::{Entries, latest, resolve},
+    model_budget_resolution::{Entries, resolved_entries},
 };
 use crate::host::{FreeModels, NativeRows};
 
@@ -230,7 +230,6 @@ impl ModelBudget {
         }
         let prices = self.prices.load();
         let catalog = prices.catalog();
-        let expanded = latest(catalog, model);
         let registry = self.router.registry();
         let team = identity.affiliation.holder.team().map(Team::id);
         let entities = entities(identity);
@@ -243,17 +242,10 @@ impl ModelBudget {
             .into_iter()
             .filter(|entity| only.is_none_or(|scope| scope == entity.scope))
         {
-            for requested in std::iter::once(model).chain(expanded.as_deref()) {
-                let key = if entity.scope == Scope::Team {
-                    key
-                } else {
-                    None
-                };
-                let Some(budget) =
-                    resolve(entity.entries, key, catalog, &registry, requested, team)
-                else {
-                    continue;
-                };
+            let key = key.filter(|_| entity.scope == Scope::Team);
+            for (budget, requested_names) in
+                resolved_entries(entity.entries, key, catalog, &registry, model, team)
+            {
                 let Some(max) = budget.max else {
                     continue;
                 };
@@ -263,22 +255,24 @@ impl ModelBudget {
                     model: budget.model,
                     duration: budget.duration,
                 };
-                let spend = self
-                    .current_spend(&counter, requested, budget.period, now, max)
-                    .await?;
-                if spend >= max {
-                    let message = format!(
-                        "Budget has been exceeded for model={}: current cost {spend}, max budget {max}",
-                        budget.model
-                    );
-                    return Ok(Some((
-                        entity.scope,
-                        requested == model,
-                        over_budget(serde_json::Map::from_iter([(
-                            "message".to_owned(),
-                            json!(message),
-                        )])),
-                    )));
+                for requested in requested_names {
+                    let spend = self
+                        .current_spend(&counter, &requested, budget.period, now, max)
+                        .await?;
+                    if spend >= max {
+                        let message = format!(
+                            "Budget has been exceeded for model={}: current cost {spend}, max budget {max}",
+                            budget.model
+                        );
+                        return Ok(Some((
+                            entity.scope,
+                            requested == model,
+                            over_budget(serde_json::Map::from_iter([(
+                                "message".to_owned(),
+                                json!(message),
+                            )])),
+                        )));
+                    }
                 }
             }
         }
@@ -367,12 +361,10 @@ impl ModelBudget {
             .map(|entity| entity.entries);
         let now = Timestamp::now();
         for entity in entities {
-            let key = if entity.scope == Scope::Team {
-                key
-            } else {
-                None
-            };
-            if let Some(budget) = resolve(entity.entries, key, catalog, &registry, &model, team) {
+            let key = key.filter(|_| entity.scope == Scope::Team);
+            for (budget, _) in
+                resolved_entries(entity.entries, key, catalog, &registry, &model, team)
+            {
                 let counter = Counter {
                     scope: entity.scope,
                     id: &entity.id,
