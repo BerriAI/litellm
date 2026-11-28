@@ -114,7 +114,6 @@ async fn standalone(
     let in_flight = InFlight::new();
     let listener = tokio::net::TcpListener::bind((settings.host.as_str(), settings.port)).await?;
     let accounting = state.start_standalone_accounting();
-    let budget_reset = state.start_standalone_budget_reset(&config);
     let live = Arc::new(Live::new(build_served(
         state,
         Some(admit),
@@ -122,6 +121,7 @@ async fn standalone(
         environment,
         &in_flight,
     )));
+    let budget_reset = live.start_standalone_budget_reset(&config);
     let poller = start_config_poller(source, &config, &live, environment, &in_flight);
     let app = alone(live.clone());
 

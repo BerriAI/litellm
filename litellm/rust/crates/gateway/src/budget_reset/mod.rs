@@ -49,7 +49,6 @@ struct Reset {
     counters: Arc<SpendCounters>,
     redis: RedisClient,
     schedule: Schedule,
-    rollover: bool,
     default_end_user_tier: Option<String>,
 }
 
@@ -60,6 +59,7 @@ pub(crate) fn start(
     auth: Arc<AuthStore>,
     counters: Arc<SpendCounters>,
     redis: RedisClient,
+    rollover: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Option<PeriodicJob> {
     let general = &config.general_settings.additional_fields;
     if general
@@ -115,7 +115,6 @@ pub(crate) fn start(
             timezone,
             wall_time,
         },
-        rollover: lite.get("budget_rollover").and_then(Setting::as_bool) == Some(true),
         default_end_user_tier: config
             .litellm_settings
             .max_end_user_budget_id
@@ -127,13 +126,14 @@ pub(crate) fn start(
         Duration::from_secs(min.saturating_add(jitter).max(1)),
         move || {
             let reset = reset.clone();
-            async move { reset.run().await }
+            let rollover = rollover();
+            async move { reset.run(rollover).await }
         },
     ))
 }
 
 impl Reset {
-    async fn run(&self) {
+    async fn run(&self, rollover: bool) {
         let lease = match Lease::acquire(&self.redis).await {
             Ok(Some(lease)) => lease,
             Ok(None) => return,
@@ -142,7 +142,7 @@ impl Reset {
                 return;
             }
         };
-        if tokio::time::timeout_at(lease.deadline(), self.sweep(&lease))
+        if tokio::time::timeout_at(lease.deadline(), self.sweep(&lease, rollover))
             .await
             .is_err()
         {
@@ -154,9 +154,9 @@ impl Reset {
         }
     }
 
-    async fn sweep(&self, lease: &Lease<'_>) {
+    async fn sweep(&self, lease: &Lease<'_>, rollover: bool) {
         let now = Timestamp::now();
-        if !self.reset_lifetimes(lease, now).await {
+        if !self.reset_lifetimes(lease, now, rollover).await {
             return;
         }
         for &owner in WindowOwner::VARIANTS {
@@ -171,7 +171,7 @@ impl Reset {
                     }
                 };
                 for row in &page {
-                    let Some(plan) = self.plan(owner, row, now).await else {
+                    let Some(plan) = self.plan(owner, row, now, rollover).await else {
                         continue;
                     };
                     if !matches!(lease.is_current().await, Ok(true)) {
@@ -200,7 +200,7 @@ impl Reset {
         }
     }
 
-    async fn reset_lifetimes(&self, lease: &Lease<'_>, now: Timestamp) -> bool {
+    async fn reset_lifetimes(&self, lease: &Lease<'_>, now: Timestamp, rollover: bool) -> bool {
         let Some(now_utc) =
             chrono::DateTime::from_timestamp(now.as_second(), now.subsec_nanosecond() as u32)
         else {
@@ -245,7 +245,7 @@ impl Reset {
                         );
                         return false;
                     }
-                    if let Err(error) = self.reset_lifetime(owner, &budget, end).await {
+                    if let Err(error) = self.reset_lifetime(owner, &budget, end, rollover).await {
                         tracing::warn!(?owner, error = %Report::new(&error), "Advancing lifetime budget failed");
                     }
                 }
@@ -259,6 +259,7 @@ impl Reset {
         owner: WindowOwner,
         budget: &LifetimeBudget,
         end: chrono::DateTime<chrono::Utc>,
+        rollover: bool,
     ) -> Result<(), litellm_db::Error> {
         let id = &budget.id;
         let (counter, auth) = match owner {
@@ -280,12 +281,7 @@ impl Reset {
             WindowOwner::Budget => {
                 let entities = self
                     .repository
-                    .advance_tier(
-                        budget,
-                        end,
-                        self.rollover,
-                        self.default_end_user_tier.as_deref(),
-                    )
+                    .advance_tier(budget, end, rollover, self.default_end_user_tier.as_deref())
                     .await?;
                 for entity in entities {
                     self.evict_tier_entity(entity).await;
@@ -312,7 +308,7 @@ impl Reset {
         });
         let effective = cap.unwrap_or(0.0) + active;
         let credit = room.map(|room| (effective - budget.spend).clamp(0.0, room));
-        let decrement = if self.rollover && cap.is_some() {
+        let decrement = if rollover && cap.is_some() {
             budget.spend.min(effective)
         } else {
             budget.spend
@@ -395,6 +391,7 @@ impl Reset {
         owner: WindowOwner,
         row: &BudgetWindows,
         now: Timestamp,
+        rollover: bool,
     ) -> Option<WindowPlan> {
         let mut limits: Vec<Value> = serde_json::from_str(row.limits.get()).ok()?;
         let mut windows = Vec::new();
@@ -418,7 +415,7 @@ impl Reset {
             fields.insert("window_start".to_owned(), Value::String(start.to_string()));
             if let Some(entity) = window_entity(owner) {
                 let counter = entity.counter(&row.id, &stored.budget_duration);
-                let spend = if self.rollover
+                let spend = if rollover
                     && let Some(cap) = stored.max_budget.filter(|cap| cap.is_finite())
                 {
                     let current = if let Some((_, staged)) = counters.get(&stored.budget_duration) {

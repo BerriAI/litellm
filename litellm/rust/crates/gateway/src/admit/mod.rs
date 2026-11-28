@@ -220,7 +220,16 @@ impl Admit {
             && matches!(
                 root_path::Settings::from_environment(&self.environment).route(request.uri.path()),
                 "/metrics" | "/metrics/"
-            )
+        )
+    }
+
+    pub(crate) fn budget_rollover(&self) -> bool {
+        self.config
+            .litellm_settings
+            .additional_fields
+            .get("budget_rollover")
+            .and_then(litellm_config::Value::as_bool)
+            == Some(true)
     }
 
     /// A caller whose model lists do not reach the model it asks for goes to Python, which

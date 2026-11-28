@@ -225,6 +225,7 @@ def proxies(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureReq
             else ""
         )
         pre_call_checks: Final = "  enable_pre_call_checks: true\n" if variant == "region" else ""
+        rollover: Final = "" if variant == "rollover-reload" else "  budget_rollover: true"
         config.write_text(
             f"""model_list:
   - model_name: metered
@@ -257,7 +258,7 @@ general_settings:
   disable_budget_reservation: false
 litellm_settings:
   enable_redis_auth_cache: {str(uses_redis).lower()}
-  budget_rollover: true
+{rollover}
 {default_end_user}
 """
         )
@@ -268,7 +269,8 @@ litellm_settings:
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             "RUST_LOG": "debug",
             "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "tests"), os.environ.get("PYTHONPATH")))),
-            "STORE_MODEL_IN_DB": "False",
+            "STORE_MODEL_IN_DB": str(variant == "rollover-reload"),
+            **({"PROXY_CONFIG_RELOAD_INTERVAL_SECONDS": "1"} if variant == "rollover-reload" else {}),
             "PROXY_BATCH_WRITE_AT": "1",
             "PROXY_BUDGET_RESCHEDULER_MIN_TIME": "2",
             "PROXY_BUDGET_RESCHEDULER_MAX_TIME": "2",
@@ -393,7 +395,7 @@ def test_standalone_advances_window_and_redis_counter_while_python_is_paused(
     assert rust[2:] == pytest.approx(python[2:])
 
 
-def _direct_lifetime_reset(proxies: Proxies, scope: str, ended: datetime) -> None:
+def _direct_lifetime_reset(proxies: Proxies, scope: str, ended: datetime, *, spend_after: int = 4) -> None:
     identity: Final = _identity(proxies.database, Case(owner=scope != "team"))
     token: Final = hashlib.sha256(identity.token.encode()).hexdigest()
     entity: Final = {"key": token, "user": identity.user, "team": identity.team}[scope]
@@ -421,7 +423,7 @@ def _direct_lifetime_reset(proxies: Proxies, scope: str, ended: datetime) -> Non
         return rows[0], proxies.redis.get(counter)
 
     expected: Final = (
-        {"spend": 4, "budget_duration": "1h", "budget_reset_at": str(ended + timedelta(hours=1))},
+        {"spend": spend_after, "budget_duration": "1h", "budget_reset_at": str(ended + timedelta(hours=1))},
         None,
     )
     assert (
@@ -437,6 +439,25 @@ def test_lifetime_reset_advances_direct_entity_budget(proxies: Proxies, scope: s
         _direct_lifetime_reset(proxies, scope, ended)
     with _paused_between_sweeps(proxies.python_pid, proxies.redis):
         _direct_lifetime_reset(proxies, scope, ended)
+
+
+@pytest.mark.parametrize("proxies", ["rollover-reload"], indirect=True)
+def test_standalone_lifetime_reset_uses_reloaded_rollover(proxies: Proxies) -> None:
+    ended: Final = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None) - timedelta(minutes=2)
+    with _paused_between_sweeps(proxies.python_pid, proxies.redis):
+        _direct_lifetime_reset(proxies, "key", ended, spend_after=0)
+        identity: Final = _identity(proxies.database, Case(owner=True, maximum=None))
+        with psycopg.connect(proxies.database) as connection:
+            connection.execute(
+                """INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES
+                    ('litellm_settings', '{"budget_rollover": true}'),
+                    ('general_settings', '{"allowed_ips": ["192.0.2.1"]}')
+                   ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value"""
+            )
+        eventually(
+            lambda: _send(proxies.rust, identity, model="reload-probe").status_code, lambda status: status == 403
+        )
+        _direct_lifetime_reset(proxies, "key", ended)
 
 
 def _shared_tier_lifetime_reset(proxies: Proxies, ended: datetime) -> None:

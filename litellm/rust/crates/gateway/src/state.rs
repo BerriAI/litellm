@@ -254,7 +254,11 @@ impl AppState {
     }
 
     /// Only the standalone entry point starts this scheduler.
-    pub fn start_standalone_budget_reset(&self, config: &Config) -> Option<PeriodicJob> {
+    pub(crate) fn start_standalone_budget_reset(
+        &self,
+        config: &Config,
+        rollover: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Option<PeriodicJob> {
         let logs = self.spend_logs.as_ref()?;
         crate::budget_reset::start(
             config,
@@ -263,6 +267,7 @@ impl AppState {
             self.auth_store.clone()?,
             logs.spend_counters().clone(),
             self.redis.coordination.clone()?,
+            rollover,
         )
     }
 
