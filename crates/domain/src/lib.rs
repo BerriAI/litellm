@@ -53,6 +53,7 @@ pub mod net;
 pub mod oauth;
 pub mod passthrough;
 pub mod platform;
+pub mod rag;
 pub mod ratelimit;
 pub mod resilience;
 pub mod resource;
