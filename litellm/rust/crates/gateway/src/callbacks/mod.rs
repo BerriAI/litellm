@@ -13,6 +13,8 @@ mod fields;
 pub mod flushing;
 pub mod hosted;
 mod logged_fields;
+pub(crate) mod model_budget;
+mod model_budget_resolution;
 pub mod model_capacity;
 pub mod parallel_request_limiter;
 pub mod payloads;
