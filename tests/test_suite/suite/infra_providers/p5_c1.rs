@@ -5405,3 +5405,219 @@ async fn azure_speech_fails_closed_on_an_empty_answer() {
         (UpstreamErrorClass::Server, true)
     );
 }
+
+struct TopazRig {
+    server: RecordingServer,
+    target: Target,
+    adapter: CompatAdapter,
+    creds: ResolvedCredentials,
+}
+
+impl TopazRig {
+    async fn new() -> TopazRig {
+        let server = RecordingServer::start().await.unwrap();
+        let adapter = adapter(spec_text("topaz"));
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        TopazRig {
+            target: Target::new("topaz", &server.base_url(), "Standard V2"),
+            server,
+            adapter,
+            creds,
+        }
+    }
+
+    async fn vary(&self, extra: Value) -> Result<(images::Response, Usage), UpstreamError> {
+        let mut fields = json!({"model": "client"});
+        fields
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let upload = Upload {
+            fields: serde_json::from_value::<images::VariationRequest>(fields).unwrap(),
+            files: vec![UploadPart {
+                field: "image".to_owned(),
+                filename: Some("a.png".to_owned()),
+                content_type: Some("image/png".to_owned()),
+                body: futures_util::stream::once(std::future::ready(Ok(Bytes::from_static(
+                    b"source",
+                ))))
+                .boxed(),
+            }],
+        };
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        self.adapter
+            .variation(call(upload, &view, &self.creds, &span))
+            .await
+    }
+}
+
+const PNG_HEAD: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+#[tokio::test]
+async fn topaz_variation_posts_a_form_and_answers_the_image_as_b64_json() {
+    use base64::Engine;
+    let rig = TopazRig::new().await;
+    let image = [PNG_HEAD, b"pixels"].concat();
+    rig.server.queue(Reply::bytes("image/png", &image));
+    let (response, usage) = rig
+        .vary(json!({
+            "size": "2048x1024", "response_format": "b64_json", "n": 1,
+            "user": "u-1", "output_format": "png"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(response.data.len(), 1);
+    let encoded = response.data[0].b64_json.as_ref().unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap(),
+        image
+    );
+    assert!(response.data[0].url.is_none());
+    assert!(response.created.is_some_and(|created| created > 0));
+    assert_eq!(
+        usage
+            .service
+            .get(&ServiceUnit::ImageInCount)
+            .map(|quantity| quantity.value()),
+        Some(Decimal::ONE)
+    );
+    let sent = rig.server.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].method.as_str(), sent[0].path.as_str()),
+        ("POST", "/image/v1/enhance")
+    );
+    assert_eq!(sent[0].header("x-api-key"), Some(SECRET));
+    assert_eq!(sent[0].header("authorization"), None);
+    assert_eq!(sent[0].header("accept"), Some("*/*"));
+    assert!(
+        sent[0]
+            .header("content-type")
+            .is_some_and(|ct| ct.starts_with("multipart/form-data; boundary="))
+    );
+    let body = sent[0].text();
+    for expected in [
+        "name=\"output_width\"\r\n\r\n2048\r\n",
+        "name=\"output_height\"\r\n\r\n1024\r\n",
+        "name=\"output_format\"\r\n\r\npng\r\n",
+        "name=\"image\"; filename=\"a.png\"",
+    ] {
+        assert!(body.contains(expected), "{expected}");
+    }
+    for absent in [
+        "name=\"model\"",
+        "name=\"size\"",
+        "name=\"response_format\"",
+        "name=\"user\"",
+        "name=\"n\"",
+    ] {
+        assert!(!body.contains(absent), "{absent}");
+    }
+}
+
+#[tokio::test]
+async fn topaz_variation_sends_no_text_field_when_none_is_asked() {
+    let rig = TopazRig::new().await;
+    rig.server
+        .queue(Reply::bytes("image/jpeg", b"\xff\xd8\xff\xe0jfif"));
+    rig.vary(json!({})).await.unwrap();
+    let body = rig.server.requests()[0].text();
+    assert!(!body.contains("name=\"output_"), "{body}");
+}
+
+#[tokio::test]
+async fn topaz_variation_refuses_what_its_form_cannot_carry_before_sending() {
+    let refused = [
+        json!({"n": 2}),
+        json!({"n": 0}),
+        json!({"response_format": "url"}),
+        json!({"size": "1024"}),
+        json!({"size": "x1024"}),
+        json!({"size": "1024x"}),
+        json!({"size": "0x512"}),
+        json!({"size": "512x0"}),
+        json!({"size": "32769x512"}),
+        json!({"size": "512x32769"}),
+        json!({"size": "123456x1"}),
+        json!({"size": "+5x5"}),
+        json!({"size": "5x5x5"}),
+        json!({"size": "ax5"}),
+        json!({"output_format": "tiff"}),
+        json!({"output_format": 3}),
+        json!({"output_format": "png", "face_enhancement": true}),
+        json!({"scale": 2}),
+    ];
+    for extra in refused {
+        let rig = TopazRig::new().await;
+        let error = rig.vary(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+        assert!(rig.server.requests().is_empty(), "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn topaz_variation_accepts_the_largest_side_and_both_vendor_formats() {
+    for (extra, field) in [
+        (
+            json!({"size": "32768x1"}),
+            "name=\"output_width\"\r\n\r\n32768\r\n",
+        ),
+        (
+            json!({"size": "1x32768"}),
+            "name=\"output_height\"\r\n\r\n32768\r\n",
+        ),
+        (
+            json!({"output_format": "jpg"}),
+            "name=\"output_format\"\r\n\r\njpg\r\n",
+        ),
+        (
+            json!({"output_format": "jpeg"}),
+            "name=\"output_format\"\r\n\r\njpeg\r\n",
+        ),
+    ] {
+        let rig = TopazRig::new().await;
+        rig.server.queue(Reply::bytes("image/png", PNG_HEAD));
+        rig.vary(extra.clone()).await.unwrap();
+        assert!(rig.server.requests()[0].text().contains(field), "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn topaz_variation_fails_closed_on_an_answer_that_is_not_a_bounded_image() {
+    let oversized = [PNG_HEAD, &vec![0u8; 32 * 1024 * 1024]].concat();
+    let answers: [(&str, Vec<u8>); 4] = [
+        ("application/json", br#"{"error":"quota"}"#.to_vec()),
+        ("image/png", Vec::new()),
+        ("image/png", b"GIF89a".to_vec()),
+        ("image/png", oversized),
+    ];
+    for (kind, answer) in answers {
+        let rig = TopazRig::new().await;
+        rig.server.queue(Reply::bytes(kind, &answer));
+        let error = rig.vary(json!({})).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{kind} {}",
+            answer.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn topaz_variation_answers_exactly_the_size_limit() {
+    let rig = TopazRig::new().await;
+    let image = [PNG_HEAD, &vec![0u8; 32 * 1024 * 1024 - PNG_HEAD.len()]].concat();
+    rig.server.queue(Reply::bytes("image/png", &image));
+    let (response, _) = rig.vary(json!({})).await.unwrap();
+    assert_eq!(response.data.len(), 1);
+}

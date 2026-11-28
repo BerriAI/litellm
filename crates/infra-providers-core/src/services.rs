@@ -135,7 +135,12 @@ pub trait ServiceImpl: Send + Sync {
         Ok(None)
     }
 
-    /// The text fields of a multipart transcription, from the canonical fields.
+    /// Whether the answer is the bytes of a file, not JSON.
+    fn binary_answer(&self) -> bool {
+        false
+    }
+
+    /// The text fields of a multipart transcription or variation, from the canonical fields.
     fn form_fields(&self, fields: Value) -> Result<Value, UpstreamError> {
         Ok(fields)
     }
@@ -663,9 +668,12 @@ impl CompatAdapter {
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_str()))
                     .collect();
-                let accept = match service {
-                    SpecService::AudioSpeech => ANY_CONTENT,
-                    _ => JSON,
+                let accept = if service == SpecService::AudioSpeech
+                    || native.is_some_and(|native| native.binary_answer())
+                {
+                    ANY_CONTENT
+                } else {
+                    JSON
                 };
                 let request = ResourceRequest {
                     method: Method::POST,
@@ -959,8 +967,9 @@ impl ImagesProvider for CompatAdapter {
                 size: fields.size.clone(),
                 quality: None,
             };
-            let body = self.upload(&env, &fields, files, &IMAGE_VARIATION_FIELDS)?;
             let service = SpecService::ImagesVariation;
+            let form = self.form_fields(service, &fields)?;
+            let body = self.upload(&env, &form, files, &IMAGE_VARIATION_FIELDS)?;
             let bytes = self
                 .unary(&env, service, body, &ServiceTarget::default())
                 .await?;

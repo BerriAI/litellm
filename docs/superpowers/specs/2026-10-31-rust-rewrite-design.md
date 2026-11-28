@@ -7086,7 +7086,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 
 生成方法见 §7.3.1：四个来源的并集共 232 个名称，其中 215 个 provider 逐行列出，17 个非 provider 条目列在本节末尾。"原生端点"只列代码中存在的 provider 侧实现；JSON 中带 `bridges_to_chat_completion` 的 a2a、messages、generateContent、interactions、responses、text_completion 是网关桥接，可达性由 §7.5 矩阵推导，不在此重复。
 
-家族统计：OpenAI 兼容·纯配置 105，OpenAI 兼容·有差异 42，原生协议 18，云鉴权 16，媒体与工具类 34。
+家族统计：OpenAI 兼容·纯配置 106，OpenAI 兼容·有差异 42，原生协议 18，云鉴权 16，媒体与工具类 33。
 
 **A.1 状态列取值（P5 Task 44 回写，按"取推荐项"的常设裁定）**：`实现中`（本机请求构造与桩用例已交付，真实录制与 live 待凭证，已验收端点：无）、`未实现（理由）`（台账状态 `not_implemented`，理由必填，表示按当前证据或引擎能力不实现，与"以后会做"无关）、`推迟（理由）`（台账状态 `deferred`，理由必填，表示以后要做，目前缺一块证据或前置）、`不适用`（台账状态 `n/a`，由其他阶段承接）。`not_started` 在阶段退出时不得存在，`ledger_has_no_not_started_rows_at_phase_exit` 在台账层核对这一点，并要求 `not_implemented` 与 `deferred` 行带非空 `reason`、其他行不带；每个 `implemented` 行带 `live`（对应的 `e2e::p5_<b>_live::*` 用例名，或以 `exception: ` 开头的登记例外，P5 末全部是"等凭证"的例外，见路线图 live 验收欠账），`ledger_family_counts_match_the_design_statistics_line` 核对家族统计行与台账一致。
 
@@ -7287,7 +7287,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `text-completion-openai` | 原生协议 | tc（chat 经适配器内 prompt 渲染） | Bearer | openai 的 legacy `/v1/completions` 变体（`openai/completion/transformation.py`） | infra-providers-openai | 否 | 实现中（本机别名解析已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `tinyfish` | OpenAI 兼容·纯配置 | search | X-API-Key | `tinyfish/search/transformation.py`，GET，max_results 拒绝 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `together_ai` | OpenAI 兼容·有差异 | chat, tc, emb, rerank | Bearer | reasoning 开关、结构化输出（`together_ai/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（P3 范围 = 原生端点 ∩ Call 端点：chat、tc、emb；spec 与钩子的请求方向已在 Part A 测试，响应方向待录制；已验收端点：无） |
-| `topaz` | 媒体与工具类 | imgvar, model_info | X-API-Key | `topaz/image_variations/transformation.py` | infra-providers-media | 否 | 未实现（multipart request, X-API-Key and a /status/{id} poll, outside the engine） |
+| `topaz` | OpenAI 兼容·纯配置 | imgvar（multipart，应答是图片字节本身，不轮询；model_info 不声明） | X-API-Key | `topaz/image_variations/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `transcribe` | 媒体与工具类 | pt（AWS Transcribe） | SigV4 | 仅透传路由（`llm_passthrough_endpoints.py:2018`） | infra-providers-aws | 否 | 未开始 |
 | `triton` | 原生协议 | tc（generate/infer）, emb | Bearer（可选） | Triton `generate` 与 `infer` 两种协议（`triton/completion/transformation.py`） | infra-providers-native | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `typesafe` | 媒体与工具类 | dec | Bearer + danger-zone 头 | `typesafe/decisions/transformation.py`；同名 guardrail 另属 A.3.2 | infra-providers-media | 否 | 未开始 |
