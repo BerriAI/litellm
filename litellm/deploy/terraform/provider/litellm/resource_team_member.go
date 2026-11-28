@@ -149,10 +149,6 @@ func resourceLiteLLMTeamMemberDelete(d *schema.ResourceData, m interface{}) erro
 }
 
 func handleTeamMemberDeleteResponse(resp *http.Response) error {
-	if resp.StatusCode == http.StatusNotFound {
-		log.Printf("[WARN] Team member already removed: %s", resp.Status)
-		return nil
-	}
 	if resp.StatusCode != http.StatusBadRequest {
 		return handleResponse(resp, "deleting team member")
 	}

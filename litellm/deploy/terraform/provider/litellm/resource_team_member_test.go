@@ -70,7 +70,7 @@ var teamMemberDeleteCases = []struct {
 }{
 	{"removed", http.StatusOK, `{}`, false},
 	{"already removed from team", http.StatusBadRequest, `{"detail":{"error":"User not found in team"}}`, false},
-	{"not found", http.StatusNotFound, `{"detail":"Not Found"}`, false},
+	{"route not found", http.StatusNotFound, `{"detail":"Not Found"}`, true},
 	{"team missing", http.StatusBadRequest, `{"detail":{"error":"Team id=team-1 does not exist in db"}}`, true},
 	{"team missing with the phrase in its id", http.StatusBadRequest, `{"detail":{"error":"Team id=User not found in team does not exist in db"}}`, true},
 	{"non-JSON bad request", http.StatusBadRequest, `<html>Bad Request</html>`, true},
