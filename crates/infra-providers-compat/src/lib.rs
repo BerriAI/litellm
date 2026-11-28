@@ -174,6 +174,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("elevenlabs", include_str!("../specs/elevenlabs.toml")),
     ("azure_speech", include_str!("../specs/azure_speech.toml")),
     ("topaz", include_str!("../specs/topaz.toml")),
+    ("stability", include_str!("../specs/stability.toml")),
     (
         "black_forest_labs",
         include_str!("../specs/black_forest_labs.toml"),
