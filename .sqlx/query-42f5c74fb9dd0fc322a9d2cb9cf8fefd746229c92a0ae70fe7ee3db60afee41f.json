@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\", server_id AS \"server_id!\", org_id, user_id,\n                      spec_version AS \"spec_version!\", isolation_key AS \"isolation_key!\",\n                      env_fingerprint AS \"env_fingerprint!\", state AS \"state!\", backend_ref,\n                      (extract(epoch from last_used_at) * 1000000)::bigint AS \"used_us!\",\n                      (extract(epoch from expires_at) * 1000000)::bigint AS \"expires_us!\",\n                      version AS \"version!\"\n                 FROM sandbox.instances WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "server_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "spec_version!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "isolation_key!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "env_fingerprint!",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 7,
+        "name": "state!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "backend_ref",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "used_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 10,
+        "name": "expires_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 11,
+        "name": "version!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "42f5c74fb9dd0fc322a9d2cb9cf8fefd746229c92a0ae70fe7ee3db60afee41f"
+}

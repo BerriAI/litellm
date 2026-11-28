@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sandbox.instances\n                 (id, server_id, org_id, user_id, spec_version, isolation_key, env_fingerprint,\n                  state, backend, expires_at)\n               VALUES ($1, $2, $3, $4, $5, $6, $7, 'starting', $8,\n                       to_timestamp(($9::bigint)::double precision / 1000000.0))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Bytea",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ee6445234e80803bc77f265283379c3e9e07dd7f5eb57a6d1f6eedb90e93ae7e"
+}

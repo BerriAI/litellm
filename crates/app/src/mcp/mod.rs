@@ -1,10 +1,12 @@
 //! MCP gateway use cases (design §8.10).
 
 pub mod authz;
+pub mod bridge;
 pub mod call;
 pub mod catalog;
 pub mod credentials;
 pub mod discovery;
+pub mod features;
 pub mod server_credentials;
 
 use std::collections::{BTreeMap, HashSet};

@@ -1,0 +1,46 @@
+[package]
+name = "litellm-sandbox-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sandbox-runner"
+path = "src/main.rs"
+
+[dependencies]
+litellm-util.workspace = true
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+der.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+jiff.workspace = true
+nix = { version = "0.32", default-features = false, features = ["signal", "resource"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ulid.workspace = true
+uuid.workspace = true
+x509-cert.workspace = true

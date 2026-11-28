@@ -247,3 +247,66 @@ fn instance_state_machine_has_no_resurrection_from_gone() {
         );
     }
 }
+
+mod egress {
+    use std::net::IpAddr;
+
+    use litellm_domain::mcp::stdio::EgressTarget;
+    use litellm_domain::net::{is_internal_ip, is_never_reachable};
+    use litellm_domain::sandbox::egress::{EgressPolicy, ip_always_denied};
+
+    fn target(host: &str, port: u16) -> EgressTarget {
+        EgressTarget {
+            host: host.to_owned(),
+            port,
+        }
+    }
+
+    #[test]
+    fn egress_denylist_matches_url_policy_internal_and_metadata_set() {
+        for raw in [
+            "169.254.169.254",
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.0.9",
+            "100.100.100.200",
+            "100.64.0.1",
+            "::1",
+            "fd00:ec2::254",
+            "::ffff:10.0.0.1",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                ip_always_denied(ip),
+                "{raw} must be denied for sandbox egress"
+            );
+            assert!(is_internal_ip(ip) || is_never_reachable(ip));
+        }
+        for raw in ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+            assert!(!ip_always_denied(raw.parse().unwrap()), "{raw} is public");
+        }
+    }
+
+    #[test]
+    fn egress_policy_is_default_deny_exact_host_and_port_and_drops_denied_addresses() {
+        let policy = EgressPolicy::new(
+            &[
+                target("example.com", 443),
+                target("169.254.169.254", 80),
+                target("10.0.0.5", 443),
+            ],
+            &[target("mirror.internal.example", 8443)],
+        );
+        assert!(policy.allows("example.com", 443));
+        assert!(policy.allows("EXAMPLE.com.", 443));
+        assert!(policy.allows("mirror.internal.example", 8443));
+        assert!(!policy.allows("example.com", 80));
+        assert!(!policy.allows("example.com.evil.test", 443));
+        assert!(!policy.allows("169.254.169.254", 80));
+        assert!(!policy.allows("10.0.0.5", 443));
+        assert!(!policy.allows("93.184.216.34", 443));
+        assert!(EgressPolicy::new(&[], &[]).is_empty());
+        assert!(!EgressPolicy::new(&[], &[]).allows("example.com", 443));
+    }
+}

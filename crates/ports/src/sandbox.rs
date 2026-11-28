@@ -34,6 +34,32 @@ pub enum Purpose {
     ToolCall,
     CatalogScan,
     HealthProbe,
+    Harness,
+    CodeExec,
+}
+
+impl Purpose {
+    pub fn name(self) -> &'static str {
+        match self {
+            Purpose::ToolCall => "tool_call",
+            Purpose::CatalogScan => "catalog_scan",
+            Purpose::HealthProbe => "health_probe",
+            Purpose::Harness => "harness",
+            Purpose::CodeExec => "code_exec",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Purpose> {
+        [
+            Purpose::ToolCall,
+            Purpose::CatalogScan,
+            Purpose::HealthProbe,
+            Purpose::Harness,
+            Purpose::CodeExec,
+        ]
+        .into_iter()
+        .find(|p| p.name() == name)
+    }
 }
 
 #[derive(Debug, Clone)]

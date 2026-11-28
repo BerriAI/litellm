@@ -846,3 +846,13 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 |---|---|---|
 | sarvam chat | `LITELLM_TEST_SARVAM_API_KEY` | 页面把 `Authorization: Bearer` 与 `api-subscription-key` 并列且标后者可选，实现用后者，是否两者都被接受，`n > 1` 是否确实 400（实现在本地拒绝），`reasoning_effort` 的取值，流式 `usage`（页面没写，实现按估算），模型列表路径（页面没写，实现不声明） |
 | hyperbolic `tool_choice`、meta_llama `response_format` | 各自的密钥 | 实现只放行页面写明的取值（`auto`、`json_schema`），其余取值是否其实被上游接受，若接受可放宽 |
+
+## P7 Tasks 33 至 37 与 24b 登记（sandbox-runner、客户端、tool bridge、工具搜索）
+
+| 事项 | 说明 |
+|---|---|
+| G18 Docker 后端 | `backend::docker::container_body` 只生成加固的容器创建体，本机没有 Docker 可连，Docker Engine 客户端、`SandboxBackend` 实现与用例 `docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges`、`docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked` 未做。runner 配置选 `docker` 时启动失败。 |
+| G19 Kubernetes 后端 | `backend::kubernetes` 只生成 Pod、Secret、NetworkPolicy 清单，没有集群可连，客户端、`SandboxBackend` 实现与 `kubernetes_pod_security_context_and_network_policy_are_applied`、`kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed` 未做。Pod 清单尚未带包镜像环境变量（`package` 运行时在 K8s 上的镜像代理映射）。 |
+| runner 角色权限用例 | `sandbox_runner::runner_db_role_cannot_read_gateway_business_tables` 沿用第 46 节的 `CREATEROLE` 前提，本机不具备，未写。 |
+| e2b 与 opensandbox 后端 | P9 Task 24 的内容，本轮不涉及。 |
+| 多副本 runner 的路由 | 一个不在本进程持有、租约未过期的实例，`ensure` 返回 503 `instance_not_ready`，没有跨副本转发。 |
