@@ -40,6 +40,7 @@ pub(crate) fn key(stored: &str, is_proxy_admin: bool) -> Caller<Held> {
         },
         affiliation: Affiliation::nobody(),
         end_user: Some(()),
+        customer_hierarchy: None,
     }
 }
 
@@ -60,6 +61,7 @@ pub(crate) fn jwt(claims: Value) -> Caller<Held> {
         },
         affiliation: Affiliation::nobody(),
         end_user: Some(()),
+        customer_hierarchy: None,
     }
 }
 

@@ -201,6 +201,7 @@ mod tests {
             },
             affiliation: Affiliation::nobody(),
             end_user: None,
+            customer_hierarchy: None,
         })
     }
 
