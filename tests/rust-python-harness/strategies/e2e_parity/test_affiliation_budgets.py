@@ -1251,6 +1251,7 @@ def test_affiliation_per_model_caps(proxies: Proxies, actual_cost: float, scope:
         pytest.param("metered-alias", "metered", id="alias"),
         pytest.param("metered-alias", "metered-alias", id="alias-only-budget"),
         pytest.param("metered", "metered-family", id="access-group"),
+        pytest.param("metered-alias", "metered-family", id="alias-access-group"),
     ],
 )
 def test_affiliation_per_model_cap_resolves_budget_name(

@@ -5,7 +5,7 @@ use std::{cmp::Reverse, collections::BTreeMap};
 use litellm_gateway_auth_core::record::ModelBudget;
 use litellm_model_catalog::{Catalog, bedrock_base_model};
 use litellm_redis_store::model_budgets::Period;
-use litellm_router_core::registry::{DeploymentFilter, Registry};
+use litellm_router_core::{registry::Registry, resolve::model_access_groups};
 
 pub(super) type Entries = BTreeMap<String, ModelBudget>;
 
@@ -92,29 +92,6 @@ fn matches(pattern: &str, name: &str) -> bool {
     true
 }
 
-fn groups(registry: &Registry, model: &str, team: Option<&str>) -> Vec<String> {
-    let own = team
-        .map(|team| {
-            registry
-                .deployments(&DeploymentFilter {
-                    team_id: Some(team),
-                    ..Default::default()
-                })
-                .into_iter()
-                .filter(|deployment| {
-                    deployment.model_info.team_public_model_name.as_deref() == Some(model)
-                })
-                .collect::<Vec<_>>()
-        })
-        .filter(|own| !own.is_empty());
-    own.or_else(|| registry.group(model))
-        .into_iter()
-        .flatten()
-        .flat_map(|deployment| deployment.model_info.access_groups.clone())
-        .filter(|group| registry.group(group).is_none())
-        .collect()
-}
-
 pub(super) fn resolve<'a>(
     entries: &'a Entries,
     key: Option<&Entries>,
@@ -138,10 +115,15 @@ pub(super) fn resolve<'a>(
     if !replaces && let Some(budget) = names.iter().find_map(|name| exact(name)) {
         return Some(budget);
     }
-    let groups = groups(registry, model, team);
+    let groups = model_access_groups(registry, model, team);
     if let Some(budget) = entries
         .keys()
-        .filter(|name| !names.contains(&name.as_str()) && groups.contains(name))
+        .filter(|name| {
+            !name.contains('*')
+                && !names.contains(&name.as_str())
+                && groups.contains(*name)
+                && registry.group(name).is_none()
+        })
         .find_map(|name| exact(name))
     {
         return Some(budget);
@@ -165,7 +147,34 @@ pub(super) fn resolve<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use litellm_model_catalog::CostMap;
     use rstest::rstest;
+    use serde_json::json;
+
+    #[rstest]
+    #[case::direct("metered")]
+    #[case::alias("alias")]
+    fn resolves_a_budget_for_the_deployments_access_group(#[case] model: &str) {
+        let registry = Registry::build(
+            serde_json::from_value(json!([{
+                "model_name": "metered",
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"access_groups": ["family"]},
+            }]))
+            .unwrap(),
+            BTreeMap::from([("alias".to_owned(), "metered".to_owned())]),
+            Vec::new(),
+        )
+        .unwrap();
+        let entries = serde_json::from_value(json!({
+            "family": {"budget_limit": 1.0, "time_period": "1h"},
+        }))
+        .unwrap();
+        let prices = CostMap::bundled();
+        let budget = resolve(&entries, None, prices.catalog(), &registry, model, None).unwrap();
+
+        assert_eq!((budget.model, budget.max), ("family", Some(1.0)));
+    }
 
     #[rstest]
     #[case::a_glob_matches_multiple_pieces("a*b*c", "aa-bb-c", true)]
