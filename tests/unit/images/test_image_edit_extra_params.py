@@ -268,6 +268,28 @@ def test_image_edit_forwards_scalar_array_as_repeated_fields():
     assert b"style_a" in body and b"style_b" in body and b"style_c" in body
 
 
+@pytest.mark.parametrize("model", ["openai/dall-e-2", "recraft/recraftv3", "azure/gpt-image-2.5-flare"])
+def test_image_edit_ignores_markup_for_a_model_that_does_not_support_it(model: str) -> None:
+    captured: Final[dict[str, object]] = {}  # mutable-ok: the MockTransport callback records the request
+    client: Final = HTTPHandler(
+        client=httpx.Client(transport=httpx.MockTransport(_capture_image_edit_request(captured)))
+    )
+
+    response: Final = litellm.image_edit(
+        model=model,
+        image=PNG_BYTES,
+        prompt="add a hat",
+        markup=b"\x89PNG\r\n\x1a\nmarkup",
+        api_key="sk-test",
+        api_base="https://edit.example/v1",
+        client=client,
+    )
+
+    assert response.data
+    assert isinstance(captured["body"], bytes)
+    assert b"markup" not in captured["body"]
+
+
 @pytest.mark.asyncio
 async def test_aimage_edit_forwards_extra_body():
     """aimage_edit used to drop extra_headers/extra_query/extra_body when
@@ -451,15 +473,16 @@ async def test_aimage_edit_with_an_uploaded_file_still_reaches_openai_as_multipa
 
 
 @pytest.mark.asyncio
-async def test_aimage_edit_with_image_references_and_an_uploaded_mask_stays_multipart() -> None:
-    """guard: an uploaded mask file keeps the edit multipart, with the mask bytes in their own part."""
+@pytest.mark.parametrize("field", ["mask", "markup"])
+async def test_aimage_edit_with_image_references_and_an_uploaded_mask_or_markup_stays_multipart(field: str) -> None:
+    """guard: an uploaded mask or markup file keeps the edit multipart, with its bytes in their own part."""
     captured: Final[dict[str, object]] = {}  # mutable-ok: the MockTransport callback records the request
     client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(_capture_image_edit_request(captured)))
 
     await litellm.aimage_edit(
         image=None,
         images=[dict(reference) for reference in _IMAGE_REFERENCES],
-        mask=PNG_BYTES,
+        **{field: PNG_BYTES},
         model="openai/gpt-image-1",
         prompt="add a hat",
         api_key="sk-test",
@@ -469,4 +492,4 @@ async def test_aimage_edit_with_image_references_and_an_uploaded_mask_stays_mult
 
     content_type: Final = cast(str, captured["content_type"])
     assert content_type.startswith("multipart/form-data"), content_type
-    assert _multipart_file_parts(content_type, cast(bytes, captured["body"])) == (("mask", PNG_BYTES),)
+    assert _multipart_file_parts(content_type, cast(bytes, captured["body"])) == ((field, PNG_BYTES),)
