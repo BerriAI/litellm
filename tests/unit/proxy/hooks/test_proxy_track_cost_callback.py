@@ -21,7 +21,8 @@ from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.batch_utils import POLLED_BATCH_COST_IS_FINAL_KWARG, POLLED_BATCH_ID_KWARG
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.redact_messages import perform_redaction
-from litellm.proxy._types import ProxyException, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.collector import SpendEventConsumer
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
@@ -4460,3 +4461,27 @@ async def test_a_poll_of_an_already_charged_job_still_charges_its_own_guardrails
 
     assert await _charge_request_cost(charge_spend, dict(poll), 0.43, reservation) == charged
     assert charge_spend.calls == ((0.43, 0.43, reservation), *(() if second_call is None else (second_call,)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marked", "rows_written"), [(False, 1), (True, 0)], ids=["refused-caller", "failed-authentication"]
+)
+async def test_async_post_call_failure_hook_writes_no_row_for_a_failed_authentication(
+    marked: bool, rows_written: int
+) -> None:
+    writer: Final = _RecordingSpendWriter()
+    refusal: Final = ProxyException(
+        message="Authentication Error, Invalid API key provided.",
+        type=ProxyErrorTypes.auth_error,
+        param=None,
+        code=401,
+    )
+    if marked:
+        mark_authentication_failure(refusal)
+    await ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, writer)).async_post_call_failure_hook(
+        request_data={"metadata": dict[str, object]()},
+        original_exception=refusal,
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", request_route="/chat/completions"),
+    )
+    assert len(writer.rows) == rows_written
