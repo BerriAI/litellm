@@ -8,6 +8,7 @@ pub mod credentials;
 pub mod discovery;
 pub mod features;
 pub mod sandbox_instances;
+pub mod settings;
 pub mod server_credentials;
 pub mod stdio_specs;
 
