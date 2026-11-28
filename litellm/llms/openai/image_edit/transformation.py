@@ -145,7 +145,7 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
             "images" in image_edit_optional_request_params
             and not _has_uploaded_file(image)
             and not _has_uploaded_file(image_edit_optional_request_params.get("mask"))
-            and image_edit_optional_request_params.get("markup") is None
+            and not _has_uploaded_file(image_edit_optional_request_params.get("markup"))
         )
 
     def transform_image_edit_request(
