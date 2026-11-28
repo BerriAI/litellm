@@ -41614,6 +41614,45 @@
             "/v1/audio/speech"
         ]
     },
+    "yoob/yoob-asr-pro-v1": {
+        "input_cost_per_second": 8.333e-05,
+        "litellm_provider": "yoob",
+        "metadata": {
+            "calculation": "$0.30 per hour of audio for file transcription = $0.30 / 3600 s."
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://yoob.com/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "yoob/yoob-asr-turbo-v1": {
+        "input_cost_per_second": 4.167e-05,
+        "litellm_provider": "yoob",
+        "metadata": {
+            "calculation": "$0.15 per hour of audio for file transcription = $0.15 / 3600 s."
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://yoob.com/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "yoob/yoob-tts-1": {
+        "input_cost_per_character": 2e-05,
+        "litellm_provider": "yoob",
+        "metadata": {
+            "calculation": "$0.02 per 1K characters with quality=best (launch price until 2026-12-31); quality=fast is $0.01 per 1K characters."
+        },
+        "mode": "audio_speech",
+        "output_cost_per_character": 0.0,
+        "source": "https://yoob.com/pricing",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
     "lemonade/Qwen3-Coder-30B-A3B-Instruct-GGUF": {
         "input_cost_per_token": 0,
         "litellm_provider": "lemonade",
