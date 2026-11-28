@@ -297,7 +297,7 @@ COPY --from=liteadmin-builder /opt/liteadmin /opt/liteadmin
 
 FROM runtime-venv AS runtime-venv-fips
 
-FROM runtime-venv-${FLAVOR} AS runtime
+FROM runtime-venv-${FLAVOR} AS runtime-app
 COPY --from=builder /app/litellm/deploy/docker/docker-entrypoint.sh /app/docker-entrypoint.sh
 COPY --from=builder /app/litellm/schema.prisma /app/litellm/schema.prisma
 COPY --from=builder /app/litellm/schema.prisma /app/schema.prisma
@@ -330,16 +330,12 @@ USER 65532:65532
 
 RUN nginx -t
 
-EXPOSE 4000/tcp 4001/tcp 3000/tcp
-
-ENTRYPOINT ["/app/docker-entrypoint.sh"]
-
-FROM runtime AS final-standard
+FROM runtime-app AS runtime-standard
 
 FROM $LITELLM_FIPS_BUILD_IMAGE AS fips-scan
 RUN echo "FLAVOR=fips needs --build-context fips-scan=litellm/deploy/docker" >&2 && exit 1
 
-FROM runtime AS fips-check
+FROM runtime-app AS fips-check
 USER root
 RUN --mount=type=secret,id=cgr-token \
     HTTP_AUTH="basic:virtualapk.cgr.dev:user:$(cat /run/secrets/cgr-token)" \
@@ -357,9 +353,13 @@ COPY --from=fips-scan scan_bundled_crypto.sh fips_elf_inventory.txt /fips-scan/
 RUN chmod +x /fips-scan/scan_bundled_crypto.sh && \
     /fips-scan/scan_bundled_crypto.sh /app/.venv /opt/prisma /usr/local/bin
 
-FROM runtime AS final-fips
+FROM runtime-app AS runtime-fips
 
 # Copying its report is what makes BuildKit run the fips-check stage
 COPY --from=fips-check /fips-scan-report.txt /fips-scan-report.txt
 
-FROM final-${FLAVOR}
+FROM runtime-${FLAVOR} AS runtime
+
+EXPOSE 4000/tcp 4001/tcp 3000/tcp
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
