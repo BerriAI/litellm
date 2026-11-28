@@ -1839,13 +1839,14 @@ async def get_users(
 
         # Get total count for pagination
         total_count: Final = await _table(UserRepository(prisma_client)).count(where=where_conditions)
+        rewrite_user_name: Final = matched_user_name if total_count == 1 and len(users) == 1 else None
 
         # Convert to SCIM format
         scim_users: Final[list[SCIMUser]] = []
         for user in users:
             scim_user = await ScimTransformations.transform_litellm_user_to_scim_user(user=user)
             scim_users.append(
-                scim_user if matched_user_name is None else scim_user.model_copy(update={"userName": matched_user_name})
+                scim_user if rewrite_user_name is None else scim_user.model_copy(update={"userName": rewrite_user_name})
             )
 
         return SCIMListResponse(

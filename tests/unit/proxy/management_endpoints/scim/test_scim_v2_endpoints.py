@@ -7837,6 +7837,37 @@ async def test_get_users_matched_by_email_keeps_email_as_username(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("page_size", (1, 2))
+async def test_get_users_preserves_usernames_when_email_and_id_match_different_users(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    page_size: int,
+) -> None:
+    alias: Final = "shared@example.com"
+    id_match: Final = LiteLLM_UserTable(user_id=alias, user_email="other@example.com", teams=[])
+    email_match: Final = LiteLLM_UserTable(user_id="email-match-id", user_email=alias, teams=[])
+    matches: Final = (id_match, email_match)
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=matches[:page_size])
+    users.count = AsyncMock(return_value=len(matches))
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get(
+            "/scim/v2/Users", params={"filter": f'userName eq "{alias}"', "count": page_size}
+        )
+
+    assert response.status_code == 200, response.text
+    payload: Final = response.json()
+    assert payload["totalResults"] == 2
+    assert [(row["id"], row["userName"]) for row in payload["Resources"]] == [
+        (alias, "other@example.com"),
+        ("email-match-id", alias),
+    ][:page_size]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_filter",
     [
