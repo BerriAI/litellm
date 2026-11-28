@@ -7,6 +7,7 @@ import { credentialProviderOptions, filterCredentials } from "./credential_filte
 const PROVIDER_LABELS: Record<string, string> = {
   anthropic: "Anthropic",
   azure_ai: "Azure AI Foundry (Studio)",
+  Azure_AI_Studio: "Azure AI Foundry (Studio)",
   openai: "OpenAI",
 };
 
@@ -58,17 +59,25 @@ describe("filterCredentials", () => {
   });
 
   it("keeps only the chosen providers, dropping credentials without one", () => {
-    expect(filter("", ["azure_ai"])).toEqual(["payments-azure"]);
-    expect(filter("", ["openai"])).toEqual(["payments-openai"]);
+    expect(filter("", ["Azure AI Foundry (Studio)"])).toEqual(["payments-azure"]);
+    expect(filter("", ["OpenAI"])).toEqual(["payments-openai"]);
   });
 
   it("keeps credentials from any of several chosen providers", () => {
-    expect(filter("", ["openai", "anthropic"])).toEqual(["payments-openai", "support-anthropic"]);
+    expect(filter("", ["OpenAI", "Anthropic"])).toEqual(["payments-openai", "support-anthropic"]);
+  });
+
+  it("keeps every credential of a chosen provider however its provider is spelled", () => {
+    const mixed = [...CREDENTIALS, credential("legacy-azure", "Azure_AI_Studio")];
+
+    expect(
+      names(filterCredentials(mixed, { query: "", providers: ["Azure AI Foundry (Studio)"] }, providerLabel)),
+    ).toEqual(["payments-azure", "legacy-azure"]);
   });
 
   it("applies the query and the providers together", () => {
-    expect(filter("payments", ["openai"])).toEqual(["payments-openai"]);
-    expect(filter("support", ["openai"])).toEqual([]);
+    expect(filter("payments", ["OpenAI"])).toEqual(["payments-openai"]);
+    expect(filter("support", ["OpenAI"])).toEqual([]);
   });
 });
 
@@ -77,9 +86,17 @@ describe("credentialProviderOptions", () => {
     const withDuplicates = [...CREDENTIALS, credential("second-openai", "openai"), credential("blank", "")];
 
     expect(credentialProviderOptions(withDuplicates, providerLabel)).toEqual([
-      { value: "anthropic", label: "Anthropic" },
-      { value: "azure_ai", label: "Azure AI Foundry (Studio)" },
-      { value: "openai", label: "OpenAI" },
+      { value: "Anthropic", label: "Anthropic" },
+      { value: "Azure AI Foundry (Studio)", label: "Azure AI Foundry (Studio)" },
+      { value: "OpenAI", label: "OpenAI" },
+    ]);
+  });
+
+  it("offers one option for a provider stored under two spellings", () => {
+    const mixed = [credential("new-azure", "azure_ai"), credential("legacy-azure", "Azure_AI_Studio")];
+
+    expect(credentialProviderOptions(mixed, providerLabel)).toEqual([
+      { value: "Azure AI Foundry (Studio)", label: "Azure AI Foundry (Studio)" },
     ]);
   });
 });

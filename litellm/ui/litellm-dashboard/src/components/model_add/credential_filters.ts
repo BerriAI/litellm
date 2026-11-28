@@ -39,7 +39,8 @@ export const filterCredentials = (
 ): CredentialItem[] =>
   credentials.filter((credential) => {
     const provider = providerOf(credential);
-    const providerMatches = providers.length === 0 || (provider !== undefined && providers.includes(provider));
+    const providerMatches =
+      providers.length === 0 || (provider !== undefined && providers.includes(providerLabel(provider)));
     return providerMatches && matchesCredentialQuery(credential, query, providerLabel);
   });
 
@@ -47,7 +48,13 @@ export const credentialProviderOptions = (
   credentials: readonly CredentialItem[],
   providerLabel: ProviderLabel,
 ): CredentialProviderOption[] =>
-  Array.from(new Set(credentials.map(providerOf)))
-    .filter((provider): provider is string => provider !== undefined && provider !== "")
-    .map((provider) => ({ value: provider, label: providerLabel(provider) }))
-    .sort((a, b) => a.label.localeCompare(b.label) || a.value.localeCompare(b.value));
+  Array.from(
+    new Set(
+      credentials
+        .map(providerOf)
+        .filter((provider): provider is string => provider !== undefined && provider !== "")
+        .map(providerLabel),
+    ),
+  )
+    .sort((a, b) => a.localeCompare(b))
+    .map((label) => ({ value: label, label }));
