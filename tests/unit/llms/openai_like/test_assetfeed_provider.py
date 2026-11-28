@@ -141,6 +141,22 @@ def test_assetfeed_embedding_merges_explicit_extra_body_into_the_request():
     assert body["input_type"] == "document"
 
 
+def test_assetfeed_embedding_extra_body_cannot_replace_model_or_input():
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_EMBEDDINGS_URL).respond(200, json=_EMBEDDING_RESPONSE)
+        litellm.embedding(
+            model=f"assetfeed/{_EMBED_MODEL}",
+            input=["checked text"],
+            extra_body={"model": "other-model", "input": ["unchecked text"], "input_type": "query"},
+            api_key="assetfeed-test-key",
+        )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["model"] == _EMBED_MODEL
+    assert body["input"] == ["checked text"]
+    assert body["input_type"] == "query"
+
+
 def test_assetfeed_router_deployment_sends_the_full_model_id():
     router: Final = litellm.Router(
         model_list=[
