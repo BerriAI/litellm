@@ -4,6 +4,8 @@ config:
       litellm_params:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
+      model_info:
+        access_groups: [haiku]
     - model_name: claude-with-fallback
       litellm_params:
         model: anthropic/claude-haiku-5-5
@@ -22,14 +24,17 @@ users:
   missing: {}
   capped: {}
   structured: {}
+  group-member: {}
   unread: {}
 
 rows:
   - LiteLLM_BudgetTable: {budget_id: limited, max_budget: 10, created_by: test, updated_by: test}
   - LiteLLM_BudgetTable: {budget_id: structured, model_max_budget: {claude: 10}, created_by: test, updated_by: test}
+  - LiteLLM_BudgetTable: {budget_id: member-models, allowed_models: [haiku], created_by: test, updated_by: test}
   - LiteLLM_TeamMembership: {team_id: squad, user_id: plain, spend: 1}
   - LiteLLM_TeamMembership: {team_id: squad, user_id: capped, budget_id: limited}
   - LiteLLM_TeamMembership: {team_id: squad, user_id: structured, budget_id: structured}
+  - LiteLLM_TeamMembership: {team_id: squad, user_id: group-member, budget_id: member-models}
   - LiteLLM_TeamMembership: {team_id: squad, user_id: unread}
 
 keys:
@@ -37,6 +42,7 @@ keys:
   sk-missing: {team_id: squad, user_id: missing}
   sk-capped: {team_id: squad, user_id: capped}
   sk-structured: {team_id: squad, user_id: structured}
+  sk-group-member: {team_id: squad, user_id: group-member, models: [claude]}
   sk-unread: {team_id: squad, user_id: unread}
 
 requests:
@@ -68,6 +74,13 @@ requests:
     headers: {authorization: Bearer sk-structured}
     body: {model: claude-with-fallback, max_tokens: 16, messages: []}
     expect: rust
+
+  - name: a member's allowlist names the access group that serves the model
+    headers: {authorization: Bearer sk-group-member}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: model_access_group_budget
 
   - name: the database fails the membership query
     unavailable: membership

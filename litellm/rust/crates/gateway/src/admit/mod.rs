@@ -394,14 +394,22 @@ impl Admit {
         Ok(None)
     }
 
-    /// A key whose model list names a model access group goes to Python, which checks the
+    /// A caller whose model lists name a model access group goes to Python, which checks the
     /// budget the proxy's database may hold for that group (`_model_access_group_max_budget_check`).
     /// The gateway reads no group budget, so every group the router knows is taken as budgeted,
     /// even one that does not serve the model asked for.
     fn access_group_budget(&self, caller: &Authenticated<RustRows>) -> Option<Reason> {
         let groups = self.router.registry().access_groups();
+        let member_models = caller
+            .affiliation
+            .holder
+            .membership()
+            .map_or(&[][..], |member| {
+                member.budget_extras.allowed_models.as_slice()
+            });
         host::auth::allowed_models(caller)
             .iter()
+            .chain(member_models)
             .any(|name| groups.contains_key(name))
             .then(|| Reason::new(Refused::Credential, "model_access_group_budget"))
     }
