@@ -5642,6 +5642,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - 凭证：工具只引用 `credential_id`，必须是工具所属组织自己的 `api_key` 类凭证（全局工具只能引用平台凭证，用户个人凭证不可用），且凭证的 `allowed_provider` 为空或等于工具的 provider。`params` 与 `info` 拒绝任何名称含 key、secret、token、password、authorization、credential、bearer、cookie 的键，`api_base` 只接受不含凭据、查询与片段的 https URL，其 SSRF 防护在数据面连接时由 `UrlPolicy` 承担。provider 必须在服务注入的 search 协议 provider 集合内，空集合不注册任何工具。
 - 写入与审计、revision 与 sandbox 资源一致，组织删除时软删除其私有工具。
 - 顺延 D-P9T32-A：见计划 Task 32 的回写。
+- **实现回写（E-P9T32，第 2 部分：计费与调用核心，D-P9T32-A 的 (a)）**：搜索请求不进入模型管道。search tool 不是 model group，管道从快照解析 model group，若为 tool 合成 group 则它可作为 chat 模型被调用并带上 tool 的凭证，所以 `app::inference::search::caller::SearchCaller`（仿 `AgentCaller`）自行解析 tool（allowance 各层，私有先于全局）、为本次调用构造不落库的 `DeploymentRow`、按价格目录条目 `<provider>/search` 以 `price_upper_bound` 给 query 定价。provider 没有价格或价格按 `max_results` 分档（exa）时，在准入前以 `Unboundable{price_missing}` 拒绝，不做任何预留。query 数超过 5 或 `max_results` 超过 20 直接拒绝，不截断。调用方不能覆盖 `search_provider`、`api_key`、`api_base`，其余字段（`query` 与 `search_domain_filter` 视为文字）都过 `refuse_references`。`/v1/search` 的无名路由从 body 的 `search_tool_name` 取名，路径与 body 同时给名为 400。结算走 `settle_item_for_end`，单位 `SearchQueries`，适配器未报告 query 数时按请求所带 query 数计费，`free_quota` 为空（免费额度不适用于 `/search`，OD-14）。`SearchProvider::default_base_url` 供未写 `api_base` 的 tool 使用（兼容适配器取 spec 自带地址）。未增加 `Protocol::Search`（没有管道，13 处 match 都不需要），服务 search 的 provider 即 `FamilyPorts.search` 非空者。
 
 ---
 
