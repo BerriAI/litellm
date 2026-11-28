@@ -171,7 +171,7 @@ def node_map(collected: Sequence[CollectedNode], *, edge_opt_in: bool) -> CostPa
     assert not single, f"cost parity nodes covering other than one cell: {single}"
     edge_cells: Final = frozenset(scenario.cell_id(check) for scenario, check in _cells() if scenario.edge_host)
     deselected: Final = frozenset(node.cells[0] for node in collected if node.deselected)
-    expected_deselected: Final = frozenset() if edge_opt_in else edge_cells
+    expected_deselected: Final[frozenset[str]] = frozenset() if edge_opt_in else edge_cells
     assert deselected == expected_deselected, (
         f"deselected cells {sorted(deselected ^ expected_deselected)} differ from the edge opt-in "
         f"({'set' if edge_opt_in else 'unset'})"
