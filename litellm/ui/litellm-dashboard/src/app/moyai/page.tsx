@@ -6,7 +6,6 @@ import { useRouter } from "next/navigation";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import Navbar from "@/components/navbar";
-import { ErrorState } from "@/components/shared/ErrorState";
 import MoyaiConnected from "@/components/moyai/MoyaiConnected";
 import MoyaiLanding from "@/components/moyai/MoyaiLanding";
 import { startMoyaiQuickConnect } from "@/components/networking";
@@ -18,7 +17,7 @@ import { uiHref } from "@/utils/uiHref";
 function MoyaiPageContent() {
   const { t } = useTranslation();
   const { accessToken, userRole } = useAuthorized();
-  const { data: uiSettings, isLoading, isError, refetch } = useUISettings();
+  const { data: uiSettings, isLoading, refetch } = useUISettings();
   const router = useRouter();
 
   const parsed = useSyncExternalStore(
@@ -49,14 +48,14 @@ function MoyaiPageContent() {
   }, [connectedParams, refetch]);
 
   const moyaiUrl = (uiSettings?.values?.moyai_url as string | undefined) ?? null;
-  const hasSettings = !isLoading && uiSettings !== undefined;
-  const blocked = hasSettings && uiSettings.values?.enable_moyai_ui === false;
+  const moyaiEnabled = uiSettings !== undefined && uiSettings.values?.enable_moyai_ui !== false;
+  const blocked = !isLoading && !moyaiEnabled;
 
   useEffect(() => {
     if (blocked) router.replace(uiHref(""));
   }, [blocked, router]);
 
-  const settingsReady = parsed && hasSettings && !blocked;
+  const settingsReady = parsed && !isLoading && moyaiEnabled;
   const shouldOpenMoyai = settingsReady && !connectedParams && moyaiUrl;
   useEffect(() => {
     if (shouldOpenMoyai) {
@@ -70,9 +69,7 @@ function MoyaiPageContent() {
   };
 
   let content: React.ReactNode = null;
-  if (isError && uiSettings === undefined) {
-    content = <ErrorState title={t("adminPanel.uiSettings.errors.loadFailed")} onRetry={() => void refetch()} />;
-  } else if (settingsReady) {
+  if (settingsReady) {
     if (connectedParams) {
       content = (
         <MoyaiConnected moyaiUrl={moyaiUrl} keyAlias={connectedParams.keyAlias} models={connectedParams.models} />

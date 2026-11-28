@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen } from "@testing-library/react";
+import { screen } from "@testing-library/react";
 import { renderWithProviders as render } from "@/../tests/test-utils";
 import MoyaiPage from "./page";
 
@@ -44,7 +44,6 @@ describe("MoyaiPage", () => {
     state.isLoading = false;
     state.hasData = true;
     state.isError = false;
-    mockRefetch.mockClear();
     mockReplace.mockClear();
     vi.unstubAllGlobals();
   });
@@ -71,18 +70,26 @@ describe("MoyaiPage", () => {
     expect(mockReplace).toHaveBeenCalledWith("/mocked-ui/");
   });
 
-  it("offers a retry if the initial settings lookup fails", () => {
+  it("redirects home if the initial settings lookup fails", () => {
     state.hasData = false;
     state.isError = true;
     render(<MoyaiPage />);
 
     expect(screen.queryByTestId("moyai-landing")).not.toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent("Could not load UI settings");
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(mockRefetch).toHaveBeenCalledOnce();
+    expect(mockReplace).toHaveBeenCalledWith("/mocked-ui/");
+  });
+
+  it("keeps a cached enabled setting when a background refresh fails", () => {
+    state.values = { enable_moyai_ui: true };
+    state.isError = true;
+    render(<MoyaiPage />);
+
+    expect(screen.getByTestId("moyai-landing")).toBeInTheDocument();
+    expect(mockReplace).not.toHaveBeenCalled();
   });
 
   it("should not redirect while UI settings are loading", () => {
+    state.hasData = false;
     state.isLoading = true;
     render(<MoyaiPage />);
     expect(screen.queryByTestId("moyai-landing")).not.toBeInTheDocument();
