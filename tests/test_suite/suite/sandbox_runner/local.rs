@@ -454,3 +454,178 @@ async fn idle_ttl_and_spec_version_change_recycle_the_process_group() {
     assert_eq!(state_of(&rig, v2).await, InstanceState::Running);
     rig.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reaping_signals_a_live_leader_only_when_its_recorded_start_matches() {
+    use litellm_domain::sandbox::egress::EgressPolicy;
+    use litellm_sandbox_runner::backend::local::LocalBackend;
+    use litellm_sandbox_runner::backend::{ResolvedSpec, SandboxBackend};
+    use litellm_sandbox_runner::config::LocalConfig;
+    use litellm_test_suite::runner_harness::fixture;
+
+    let dir = litellm_test_suite::dist_dir("sbx_reap_start").unwrap();
+    let config = LocalConfig {
+        work_root: dir.join("work"),
+        command_dirs: vec![
+            std::path::Path::new(&fixture())
+                .parent()
+                .unwrap()
+                .to_owned(),
+        ],
+        helper_path: Some(fixture().into()),
+        allow_unenforced_egress: false,
+    };
+    let owner = LocalBackend::new(&config).unwrap();
+    let instance = InstanceId::new(ulid::Ulid::new());
+    let spec = ResolvedSpec {
+        spec: fixture_spec(Isolation::Shared, &[], Vec::new()),
+        egress: EgressPolicy::new(&[], &[]),
+    };
+    let started = owner.start(instance, &spec, Vec::new()).await.unwrap();
+    let pid: u32 = started
+        .backend_ref
+        .trim_start_matches("local:")
+        .split('@')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(process_alive(pid));
+
+    let restarted = LocalBackend::new(&config).unwrap();
+    let forged = format!("local:{pid}@Thu Jan  1 00:00:00 1970");
+    let reaped = restarted
+        .reap_orphans(&[(instance, forged)], Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(reaped.contains(&instance));
+    assert!(
+        process_alive(pid),
+        "a process whose start time differs is not ours and must not be signalled"
+    );
+
+    let unrecorded = format!("local:{pid}");
+    restarted
+        .reap_orphans(&[(instance, unrecorded)], Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(
+        process_alive(pid),
+        "a live leader without a recorded start time is not signalled either"
+    );
+
+    restarted
+        .reap_orphans(
+            &[(instance, started.backend_ref.clone())],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let mut gone = false;
+    for _ in 0..100 {
+        if !process_alive(pid) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the recorded start time identifies the group as ours");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reaping_kills_a_group_whose_leader_is_already_gone() {
+    use litellm_domain::sandbox::egress::EgressPolicy;
+    use litellm_sandbox_runner::backend::local::LocalBackend;
+    use litellm_sandbox_runner::backend::{ResolvedSpec, SandboxBackend};
+    use litellm_sandbox_runner::config::LocalConfig;
+    use litellm_test_suite::runner_harness::fixture;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = litellm_test_suite::dist_dir("sbx_reap_leader_gone").unwrap();
+    let config = LocalConfig {
+        work_root: dir.join("work"),
+        command_dirs: vec![
+            std::path::Path::new(&fixture())
+                .parent()
+                .unwrap()
+                .to_owned(),
+        ],
+        helper_path: Some(fixture().into()),
+        allow_unenforced_egress: false,
+    };
+    let owner = LocalBackend::new(&config).unwrap();
+    let instance = InstanceId::new(ulid::Ulid::new());
+    let spec = ResolvedSpec {
+        spec: fixture_spec(Isolation::Shared, &[], Vec::new()),
+        egress: EgressPolicy::new(&[], &[]),
+    };
+    let mut started = owner.start(instance, &spec, Vec::new()).await.unwrap();
+    let leader: u32 = started
+        .backend_ref
+        .trim_start_matches("local:")
+        .split('@')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "spawn_child", "arguments": {}}});
+    started
+        .stdin
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .unwrap();
+    started.stdin.flush().await.unwrap();
+    let mut line = String::new();
+    BufReader::new(&mut started.stdout)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    let grandchild: u32 = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(process_alive(grandchild));
+
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &leader.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let mut leader_gone = false;
+    for _ in 0..100 {
+        if !process_alive(leader) {
+            leader_gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(leader_gone);
+    assert!(
+        process_alive(grandchild),
+        "the grandchild outlives its leader"
+    );
+
+    let restarted = LocalBackend::new(&config).unwrap();
+    restarted
+        .reap_orphans(
+            &[(instance, started.backend_ref.clone())],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let mut gone = false;
+    for _ in 0..100 {
+        if !process_alive(grandchild) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        gone,
+        "a live group without its leader is still ours to reap"
+    );
+}

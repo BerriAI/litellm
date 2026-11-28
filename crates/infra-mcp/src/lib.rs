@@ -11,6 +11,7 @@ pub mod manager;
 pub mod oauth;
 pub mod ownership;
 pub mod sse;
+pub mod stdio;
 pub mod store;
 
 mod failure;
@@ -28,4 +29,5 @@ pub use http::{BackendCredential, BackendError, BackendLimits, GatewayHttpBacken
 pub use manager::{GatewaySessionConfig, GatewaySessionManager, ManagerError, ResponseRoute};
 pub use ownership::{OwnershipConfig, OwnershipLayer, OwnershipService, SessionOrigin};
 pub use sse::{LegacySseTransport, SseContext, SseError};
+pub use stdio::{RoutedConnector, StdioConnectorConfig, StdioUpstreamConnector};
 pub use store::{GatewaySessionStore, SessionStoreFault};

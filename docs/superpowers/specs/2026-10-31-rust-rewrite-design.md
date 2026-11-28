@@ -2399,7 +2399,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 #### 8.10.11 工具发现辅助：语义过滤、工具搜索、proxy 模式
 
-- **语义工具过滤**（推理请求 `pre_call` 插件，旧 `P/hooks/mcp_semantic_filter/`）：请求 `tools` 中的 MCP 工具数超过阈值时，以最后一条用户消息为查询，按 embedding 余弦相似度保留 top-K（默认 10，阈值 0.3）。embedding 模型组由设置指定，embedding 调用是推理请求的附属 operation（§8.18.8，`role = Attached(ToolFilterEmbedding)`）。工具向量按 `(tool 描述 hash, embedding 模型)` 存于 `EmbeddingIndex`（infra 实现：Redis 向量或进程内，配置选择），目录变化时增量更新。设置为全局 + 组织覆盖：`enabled`、`embedding_model_group`、`top_k`、`similarity_threshold`、`min_tools`；请求头 `x-litellm-semantic-filter: off` 可在允许时关闭。embedding 上下文超限时退回不过滤并告警（旧 `SemanticToolFilterContextWindowError`）。
+- **语义工具过滤**（推理请求 `pre_call` 插件，旧 `P/hooks/mcp_semantic_filter/`）：请求 `tools` 中的 MCP 工具数超过阈值时，以最后一条用户消息为查询，按 embedding 余弦相似度保留 top-K（默认 10，阈值 0.3）。embedding 模型组由设置指定，embedding 调用是推理请求的附属 operation（§8.18.8，`role = Attached(ToolFilterEmbedding)`）。工具向量按 `(tool 描述 hash, embedding 模型)` 存于 `EmbeddingIndex`（infra 实现：Redis 向量或进程内，配置选择），目录变化时增量更新。设置为全局 + 组织覆盖：`enabled`、`embedding_model_group`、`top_k`、`similarity_threshold`、`min_tools`；组织覆盖只能收窄（`enabled` 只能由真变假，`top_k` 更小，`similarity_threshold` 与 `min_tools` 更大，`embedding_model_group` 不可覆盖），读取时按当前平台设置夹紧，存储内容读不懂时失败关闭；请求头 `x-litellm-semantic-filter: off` 可在允许时关闭。embedding 上下文超限时退回不过滤并告警（旧 `SemanticToolFilterContextWindowError`）。
 - **工具搜索虚拟工具**（`tool_search_enabled`，主体三态覆盖）：`tools/list` 只返回 `core_tools` + `mcp_tool_search` + `mcp_tool_call`；搜索按语义（有 embedding 设置时）或关键词打分；`mcp_tool_call` 复用 §8.10.8 管道，不另行实现授权（旧 AGENTS.md 规则）。agent search 与 skill search 两个虚拟工具分别查询 §8.23 的 agent registry 与 skills。参数校验用 JSON Schema，限制嵌套深度与节点数（旧 `_validation_limit_error`）。
 - **proxy 模式**（`/mcp/proxy`）：只暴露 `search_tools`、`get_tool_schema`、`call_tool`；工具以不透明 id（`HMAC(状态密钥, server_id ∥ tool 原名)` 截断）引用，不暴露 server 名。`call_tool` 先按 schema 校验参数再走 §8.10.8。
 - 设置读写替代旧 `/get|update/mcp_semantic_filter_settings`、`mcp_tool_search_settings`：管理资源 `mcp-settings`（§8.10 管理 API 表）。
@@ -2505,7 +2505,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 **故障处理**：runner 不可达 → 工具调用 `isError` + 告警；实例进程退出 → runner 标记实例失败，下次 `ensure` 重建，进行中的调用以上游断连结算（§8.10.16）；runner 重启 → 实例注册表在 PG，runner 启动时对账后端实际存在的实例，孤儿实例回收。
 
-**实现期裁定（E-T33-1 至 E-T36-1）**：ensure 的请求体携带解析后的 stdio spec，runner 用同一个 `validate_spec` 再验；请求令牌的声明由 `domain::sandbox::token::RequestClaims` 唯一定义，`jti` 对所有路由单次使用；一次性信封是 RSA-OAEP 包裹的 AES-256-GCM 数据密钥，AAD 绑定实例键摘要，信封内的名字必须恰好等于 spec 中非 literal 环境项的名字；配额与插入在同一事务内由 advisory lock 串行化；`local` 后端拒绝 `image`、只在运营者的 `command_dirs` 里解析 `package` 命令，从不下载包；Docker 与 Kubernetes 后端当前只生成加固清单，真实创建属 live 欠账（G18、G19）；`Purpose` 增加 `Harness` 与 `CodeExec`，runner 在 P9 的对应工作负载落地前对它们返回 400 `purpose_unsupported`。
+**实现期裁定（E-T33-1 至 E-T36-6）**：ensure 的请求体携带解析后的 stdio spec，runner 用同一个 `validate_spec` 再验；请求令牌的声明由 `domain::sandbox::token::RequestClaims` 唯一定义，`jti` 对所有路由单次使用；一次性信封是 RSA-OAEP 包裹的 AES-256-GCM 数据密钥，AAD 绑定实例键摘要，信封内的名字必须恰好等于 spec 中非 literal 环境项的名字；配额与插入在同一事务内由 advisory lock 串行化；`local` 后端拒绝 `image`、只在运营者的 `command_dirs` 里解析 `package` 命令，从不下载包；Docker 与 Kubernetes 后端当前只生成加固清单，真实创建属 live 欠账（G18、G19）；`Purpose` 增加 `Harness` 与 `CodeExec`，runner 在 P9 的对应工作负载落地前对它们返回 400 `purpose_unsupported`。stdio 规格与实例的管理 API 只对 `platform_admin` 开放，规格版本不可变，强制回收只经 runner；网关侧 stdio 连接器经 runner 的 JSON 桥协议工作（每个进程一个 MCP 会话，连接器按实例键池化客户端，旧会话冲突时重建实例），没有 runner 时 `RunnerUnavailable` 且 `transport_available` 为假，per_session 实例在网关会话结束时由 `SessionEndHook` 触发回收。
 
 #### 8.10.14 OpenAPI → MCP
 

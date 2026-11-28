@@ -100,7 +100,10 @@ impl Loaded {
 
 pub(crate) fn outcome_of_connect(error: &ConnectError) -> ServerOutcome {
     match error {
-        ConnectError::Unavailable | ConnectError::Blocked => ServerOutcome::Unreachable,
+        ConnectError::Unavailable
+        | ConnectError::Blocked
+        | ConnectError::RunnerUnavailable
+        | ConnectError::RunnerBusy { .. } => ServerOutcome::Unreachable,
         ConnectError::Timeout => ServerOutcome::Timeout,
         ConnectError::AuthRejected | ConnectError::InsufficientScope { .. } => {
             ServerOutcome::AuthRequired

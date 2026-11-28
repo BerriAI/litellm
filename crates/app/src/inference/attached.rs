@@ -195,11 +195,11 @@ impl AttachedPlan {
 }
 
 /// The key of the attached operation in `slot` of an attempt.
-fn key_of(request_id: RequestId, attempt: u16, slot: Slot) -> OperationKey {
+fn key_of(request_id: RequestId, attempt: u16, part: u32, slot: Slot) -> OperationKey {
     OperationKey {
         request_id,
         attempt_index: attempt,
-        part_index: 0,
+        part_index: part,
         slot,
     }
 }
@@ -209,7 +209,12 @@ pub fn expand(plan: &AttachedPlan, main: &PlannedOp) -> Vec<PlannedOp> {
     plan.items
         .iter()
         .map(|item| PlannedOp {
-            key: key_of(main.key.request_id, main.key.attempt_index, item.slot),
+            key: key_of(
+                main.key.request_id,
+                main.key.attempt_index,
+                main.key.part_index,
+                item.slot,
+            ),
             role: OperationRole::Attached(item.role),
             parent: Some(main.key),
             origin: origin_of(item.role),
@@ -396,7 +401,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .items()
             .iter()
             .filter(|item| item.phase != Phase::Pre)
-            .map(|item| (key_of(f.request_id, attempt, item.slot), item))
+            .map(|item| (key_of(f.request_id, attempt, f.part(), item.slot), item))
             .filter(|(key, _)| ticket.operation(key).is_some())
             .collect();
         let all: Vec<OperationKey> = keys
@@ -436,7 +441,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .filter(|item| item.charge == ChargePolicy::Billable)
             .try_fold(main?, |sum, item| {
                 let at = if item.phase == Phase::Pre { 0 } else { attempt };
-                let key = key_of(f.request_id, at, item.slot);
+                let key = key_of(f.request_id, at, f.part(), item.slot);
                 ticket
                     .recorded_cost(&key)
                     .map_or(Some(sum), |cost| sum.checked_add(cost).ok())
@@ -467,7 +472,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .iter()
             .filter(|item| item.phase != Phase::Pre)
         {
-            let key = key_of(f.request_id, attempt, item.slot);
+            let key = key_of(f.request_id, attempt, f.part(), item.slot);
             if !ticket.is_dispatched(&key) {
                 continue;
             }
@@ -540,7 +545,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
         let keys: Vec<OperationKey> = pre
             .iter()
-            .map(|item| key_of(f.request_id, 0, item.slot))
+            .map(|item| key_of(f.request_id, 0, f.part(), item.slot))
             .collect();
         if let Err(error) = svc.admission.dispatch(&mut ticket, &keys).await {
             svc.admission.abandon(ticket).await;
@@ -560,7 +565,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             let mut run = svc.attached.run(&call, item).await;
             let rewrite = run.rewrite.take();
             let reject = run.reject.take();
-            let key = key_of(f.request_id, 0, item.slot);
+            let key = key_of(f.request_id, 0, f.part(), item.slot);
             match self.attached_item(&f, &ticket, key, item, run) {
                 Ok(settle) => ticket.record(settle),
                 Err(error) => {

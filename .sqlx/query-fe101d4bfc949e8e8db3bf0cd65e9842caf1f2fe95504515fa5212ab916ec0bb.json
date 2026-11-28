@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_stdio_specs SET deprecated_at = COALESCE(deprecated_at, now())\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fe101d4bfc949e8e8db3bf0cd65e9842caf1f2fe95504515fa5212ab916ec0bb"
+}

@@ -61,7 +61,7 @@ fn server_failure() -> UpstreamError {
     }
 }
 
-fn request(model: &str) -> chat::Request {
+pub(crate) fn request(model: &str) -> chat::Request {
     serde_json::from_value(chat_body(model)).unwrap()
 }
 
@@ -115,7 +115,7 @@ pub(crate) async fn parent_of(rig: &Rig, origin: UsageOrigin) -> SubCallParent {
 
 /// Waits until no operation is left reserved or dispatched: a subcall whose caller stopped
 /// waiting still runs to its settlement.
-async fn drained(rig: &Rig) {
+pub(crate) async fn drained(rig: &Rig) {
     for _ in 0..100 {
         let open = rig.stack.in_state("dispatched").await + rig.stack.in_state("reserved").await;
         if open == 0 {

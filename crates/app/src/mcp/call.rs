@@ -278,6 +278,19 @@ fn connect_refusal(error: &ConnectError) -> Refused {
             "the upstream server is unavailable",
             UpstreamErrorClass::Connection,
         ),
+        ConnectError::RunnerUnavailable => (
+            "the stdio runner is unavailable",
+            UpstreamErrorClass::Connection,
+        ),
+        ConnectError::RunnerBusy { retry_after } => {
+            return Refused {
+                text: format!(
+                    "the stdio runner is at its quota, retry after {} seconds",
+                    retry_after.as_secs().max(1)
+                ),
+                error: Some(ErrorClass::Upstream(UpstreamErrorClass::RateLimited)),
+            };
+        }
         ConnectError::AuthRejected | ConnectError::InsufficientScope { .. } => (
             "the upstream server refused the credential",
             UpstreamErrorClass::Auth,

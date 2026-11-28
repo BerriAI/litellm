@@ -13,13 +13,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::sandbox::SpecRef;
 use futures_util::Stream;
 use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName};
 use jiff::Timestamp;
 use litellm_domain::ids::{
-    AgentId, ApiKeyId, EndUserId, IdentityProviderId, InstanceId, McpServerId, McpToolId, OrgId,
-    TeamId, UserId,
+    AgentId, ApiKeyId, EndUserId, IdentityProviderId, InstanceId, McpServerId, McpStdioSpecId,
+    McpToolId, OrgId, TeamId, UserId,
 };
 use litellm_domain::mcp::ServerEvent;
 use litellm_domain::mcp::event_id::EventId;
@@ -30,12 +31,14 @@ use litellm_domain::mcp::session::{
     McpSessionRecord, OwnedSession, OwnerFp, SessionCaps, SessionId, UpstreamRef,
 };
 use litellm_domain::mcp::variable::Resolved;
+use litellm_domain::sandbox::wire::WireSpec;
 use litellm_domain::usage::event::UsageEvent;
 use litellm_util::secret::SecretValue;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::identity::IdpTokens;
+use crate::tenancy::AuditEntry;
 
 /// Why a session-store or event-bus operation failed. Never carries payloads or session ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -373,6 +376,10 @@ pub enum ConnectError {
     InsufficientScope { scope: Option<String> },
     #[error("destination refused by the egress policy")]
     Blocked,
+    #[error("the sandbox runner is unavailable")]
+    RunnerUnavailable,
+    #[error("the sandbox runner is at its quota")]
+    RunnerBusy { retry_after: Duration },
     #[error("upstream mcp protocol error: {0}")]
     Protocol(String),
 }
@@ -946,6 +953,10 @@ pub trait McpPermissionRepo: Send + Sync {
 pub enum EmbeddingIndexError {
     #[error("embedding index unavailable")]
     Unavailable,
+    #[error("an index key is `<scope>/<id>`")]
+    InvalidKey,
+    #[error("a vector is empty or holds a non-finite value")]
+    InvalidVector,
 }
 
 pub trait EmbeddingIndex: Send + Sync {
@@ -1099,6 +1110,142 @@ pub trait UpstreamTokens: Send + Sync {
     ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send;
 }
 
+/// What launching a stdio server needs, resolved for one call: the spec version, the instance
+/// isolation key (`shared`, `user:<id>` or `session:<gateway session id>`), the organization the
+/// runner accounts it to, and the resolved secret entries sealed for the runner.
+#[derive(Clone)]
+pub struct StdioLaunch {
+    pub server: McpServerId,
+    pub spec: SpecRef,
+    pub org: OrgId,
+    pub isolation_key: String,
+    pub env: Vec<(String, SecretValue)>,
+}
+
+impl fmt::Debug for StdioLaunch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StdioLaunch")
+            .field("server", &self.server)
+            .field("spec", &self.spec)
+            .field("isolation_key", &self.isolation_key)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StdioInputError {
+    #[error("a value the stdio server needs is not available")]
+    Missing,
+    #[error("a value is not allowed in a process environment")]
+    Invalid,
+    #[error("the stdio inputs could not be resolved")]
+    Unavailable,
+}
+
+/// Resolves variables, credentials and request headers into the launch of a stdio server.
+pub trait StdioInputs: Send + Sync {
+    fn resolve<'a>(
+        &'a self,
+        server: &'a McpServerDef,
+        cred: &'a ResolvedCredential,
+        ctx: &'a CallContext,
+    ) -> BoxFuture<'a, Result<StdioLaunch, StdioInputError>>;
+}
+
+/// Told when a gateway session ends, so per-session upstream state can be released.
+pub trait SessionEndHook: Send + Sync {
+    fn session_ended<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()>;
+}
+
+/// One immutable version of a stdio spec. A version is never changed, only deprecated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredStdioSpec {
+    pub id: McpStdioSpecId,
+    pub version: u32,
+    pub spec: WireSpec,
+    pub created_by: UserId,
+    pub created_at: Timestamp,
+    pub deprecated_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewStdioSpec {
+    pub id: McpStdioSpecId,
+    pub spec: WireSpec,
+    pub created_by: UserId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StdioSpecRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("another version of this spec was created at the same time")]
+    Conflict,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+pub trait StdioSpecRepo: Send + Sync {
+    /// Stores `new` as the next version of its name (the version in `new.spec` is replaced) and
+    /// audits it in the same transaction.
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        new: &NewStdioSpec,
+    ) -> impl Future<Output = Result<StoredStdioSpec, StdioSpecRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: McpStdioSpecId,
+    ) -> impl Future<Output = Result<Option<StoredStdioSpec>, StdioSpecRepoError>> + Send;
+
+    /// Every version, by name and version.
+    fn list(&self)
+    -> impl Future<Output = Result<Vec<StoredStdioSpec>, StdioSpecRepoError>> + Send;
+
+    /// Marks a version deprecated and audits it. Deprecating twice keeps the first time.
+    fn deprecate(
+        &self,
+        audit: &AuditEntry,
+        id: McpStdioSpecId,
+    ) -> impl Future<Output = Result<StoredStdioSpec, StdioSpecRepoError>> + Send;
+}
+
 const _: Option<&dyn UpstreamClient> = None;
 const _: Option<&dyn UpstreamConnector> = None;
 const _: Option<&dyn LoginCaptureSink> = None;
+
+/// One settings document and the version it was read at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMcpSettings {
+    pub value: Value,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum McpSettingsRepoError {
+    #[error("the settings changed since they were read")]
+    VersionConflict,
+    #[error("the organization does not exist")]
+    UnknownOrg,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// The platform document (`owner = None`) and the document of each organization.
+pub trait McpSettingsRepo: Send + Sync {
+    fn get(
+        &self,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Option<StoredMcpSettings>, McpSettingsRepoError>> + Send;
+
+    /// Creates the document (`expected = None`) or replaces it when its version is `expected`.
+    /// Bumps the configuration revision of the owner's scope and audits in the same transaction.
+    fn put(
+        &self,
+        audit: &AuditEntry,
+        owner: Option<OrgId>,
+        value: &Value,
+        expected: Option<u64>,
+    ) -> impl Future<Output = Result<StoredMcpSettings, McpSettingsRepoError>> + Send;
+}
