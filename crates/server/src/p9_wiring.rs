@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Router;
-use litellm_api_http::admin::{prompts, search_tools};
+use litellm_api_http::admin::{policies, prompts, sandbox, search_tools};
 use litellm_app::UlidGen;
 use litellm_app::agents::SnapshotAgentCredentials;
 use litellm_app::config::SnapshotHandle;
@@ -15,13 +15,17 @@ use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use futures_util::future::BoxFuture;
 use litellm_app::inference::PromptExpander;
 use litellm_app::license::RuntimeGate;
+use litellm_app::policy::admin::PolicyAdmin;
 use litellm_app::prompts::sources::PromptSourceError;
 use litellm_app::prompts::{ExternalVersions, PromptService, RepoPromptExpander};
+use litellm_app::sandbox::profiles::SandboxProfileService;
 use litellm_app::secrets::CredentialService;
 use litellm_domain::ids::PromptId;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::prompts::PgPromptRepo;
+use litellm_infra_postgres::sandbox_profiles::PgSandboxProfileRepo;
 use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::platform::PromptVersion;
@@ -100,5 +104,21 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         )),
         identity.edge(),
     );
-    search.merge(prompt_routes)
+    let sandbox_routes = sandbox::router(
+        identity.admin_auth(),
+        Arc::new(SandboxProfileService::new(
+            PgSandboxProfileRepo::new(pools),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
+    let policy_routes = policies::router(
+        identity.admin_auth(),
+        Arc::new(PolicyAdmin::new(PgPolicyRepo::new(pools), UlidGen)),
+        identity.edge(),
+    );
+    search
+        .merge(prompt_routes)
+        .merge(sandbox_routes)
+        .merge(policy_routes)
 }

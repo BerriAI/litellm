@@ -185,6 +185,8 @@ async fn p9_admin_routes_answer_the_platform_admin_and_refuse_everyone_else() {
         "/admin/v1/search-tools",
         "/admin/v1/search-tools/providers",
         "/admin/v1/prompts",
+        "/admin/v1/sandbox-profiles",
+        "/admin/v1/policies",
     ];
     for path in paths {
         let (status, body) = http(&server, "GET", path, &auth, "").await;
