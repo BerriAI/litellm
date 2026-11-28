@@ -11,11 +11,16 @@ from llm_translation.cost_oracle import (
     MissingUsage,
     Rates,
     UnpricedComponent,
+    UnitUsage,
     chat_usage,
+    gemini_usage,
     messages_usage,
     price,
+    price_units,
+    realtime_usage,
     responses_usage,
     same_cost,
+    unit_usage,
 )
 
 RATES: Final = Rates(input=1.0, output=10.0, cache_read=0.1, cache_creation=1.25, reasoning=20.0)
@@ -57,17 +62,68 @@ def test_reasoning_rate_equal_to_output_prices_output_without_a_reasoning_count(
     assert isinstance(priced, CostLines) and priced.total == 10 + 500
 
 
-@pytest.mark.parametrize(
-    ("usage", "component"),
-    [
-        (BilledUsage(input_tokens=100, output_tokens=1, cache_read_tokens=40), "cache_read"),
-        (BilledUsage(input_tokens=100, output_tokens=1, cache_creation_tokens=40), "cache_creation"),
-    ],
-)
-def test_cache_tokens_without_a_declared_rate_are_unpriced(usage: BilledUsage, component: str) -> None:
-    priced: Final = price(usage, Rates(input=1.0, output=10.0))
+def test_cache_reads_without_a_declared_rate_borrow_the_input_rate() -> None:
+    priced: Final = price(
+        BilledUsage(input_tokens=100, output_tokens=1, cache_read_tokens=40), Rates(input=2.0, output=10.0)
+    )
 
-    assert isinstance(priced, UnpricedComponent) and priced.component == component
+    assert isinstance(priced, CostLines) and priced.total == 100 * 2.0 + 10.0
+
+
+AUDIO_USAGE: Final = BilledUsage(
+    input_tokens=100,
+    output_tokens=50,
+    cache_read_tokens=20,
+    input_audio_tokens=30,
+    cached_audio_tokens=10,
+    output_audio_tokens=20,
+)
+
+
+def test_audio_tokens_bill_at_their_declared_audio_rates() -> None:
+    rates: Final = Rates(
+        input=1.0, output=10.0, cache_read=0.5, input_audio=4.0, output_audio=40.0, cache_read_audio=2.0
+    )
+
+    priced: Final = price(AUDIO_USAGE, rates)
+
+    assert isinstance(priced, CostLines)
+    assert (priced.fresh_input, priced.cache_read, priced.text_output) == (60 * 1.0, 10 * 0.5, 30 * 10.0)
+    assert (priced.audio_input, priced.audio_cache_read, priced.audio_output) == (20 * 4.0, 10 * 2.0, 20 * 40.0)
+
+
+def test_audio_tokens_without_declared_audio_rates_borrow_the_text_rates() -> None:
+    priced: Final = price(AUDIO_USAGE, Rates(input=1.0, output=10.0, cache_read=0.5))
+
+    assert isinstance(priced, CostLines)
+    assert (priced.audio_input, priced.audio_cache_read, priced.audio_output) == (20 * 1.0, 10 * 0.5, 20 * 10.0)
+    assert priced.total == 60 * 1.0 + 10 * 0.5 + 30 * 10.0 + 20 * 1.0 + 10 * 0.5 + 20 * 10.0
+
+
+def test_cache_writes_without_a_declared_rate_borrow_the_input_rate() -> None:
+    priced: Final = price(
+        BilledUsage(input_tokens=100, output_tokens=1, cache_creation_tokens=40), Rates(input=2.0, output=10.0)
+    )
+
+    assert isinstance(priced, CostLines) and priced.cache_creation == 40 * 2.0 and priced.fresh_input == 60 * 2.0
+
+
+@pytest.mark.parametrize(("per_prompt", "billed"), [(False, 3 * 0.5), (True, 1 * 0.5)])
+def test_grounding_bills_per_query_or_once_per_grounded_prompt(per_prompt: bool, billed: float) -> None:
+    priced: Final = price(
+        BilledUsage(input_tokens=10, output_tokens=1, grounding_requests=3),
+        Rates(input=1.0, output=1.0, grounding_request=0.5, grounding_per_prompt=per_prompt),
+    )
+
+    assert isinstance(priced, CostLines) and priced.grounding == billed
+
+
+def test_grounding_without_a_declared_rate_is_unpriced() -> None:
+    priced: Final = price(
+        BilledUsage(input_tokens=10, output_tokens=1, grounding_requests=2), Rates(input=1.0, output=1.0)
+    )
+
+    assert priced == UnpricedComponent("grounding", 2)
 
 
 def test_a_negative_rate_is_refused() -> None:
@@ -133,3 +189,65 @@ def test_impossible_usage_is_refused(
 )
 def test_same_cost_tolerates_float_noise_only(actual: float | None, expected: float, same: bool) -> None:
     assert same_cost(actual, expected) is same
+
+
+@pytest.mark.parametrize(("total", "output"), [(10 + 30, 30), (10 + 30 + 20, 30 + 20)])
+def test_gemini_thoughts_are_added_only_when_candidates_exclude_them(total: int, output: int) -> None:
+    normalized: Final = gemini_usage(
+        prompt_tokens=10,
+        candidates_tokens=30,
+        thoughts_tokens=20,
+        cached_tokens=None,
+        tool_use_prompt_tokens=None,
+        total_tokens=total,
+    )
+
+    assert isinstance(normalized, BilledUsage) and normalized.output_tokens == output
+
+
+def test_gemini_tool_use_prompt_tokens_bill_as_input() -> None:
+    normalized: Final = gemini_usage(
+        prompt_tokens=10,
+        candidates_tokens=5,
+        thoughts_tokens=None,
+        cached_tokens=None,
+        tool_use_prompt_tokens=7,
+        total_tokens=22,
+    )
+
+    assert isinstance(normalized, BilledUsage) and normalized.input_tokens == 17
+
+
+def test_units_bill_at_the_unit_rate_and_missing_counts_stay_missing() -> None:
+    usage: Final = unit_usage(3, "page")
+
+    assert isinstance(usage, UnitUsage) and price_units(usage, 0.25) == 0.75
+    assert unit_usage(None, "image") == MissingUsage("image count")
+
+
+def test_realtime_usage_whose_audio_and_cache_counts_overlap_past_the_input_is_inconsistent() -> None:
+    usage: Final = realtime_usage(
+        input_tokens=100,
+        output_tokens=10,
+        input_audio_tokens=80,
+        cached_tokens=50,
+        cached_audio_tokens=20,
+        output_audio_tokens=0,
+    )
+
+    assert isinstance(usage, InconsistentUsage)
+
+
+def test_realtime_usage_with_room_for_its_audio_and_cache_counts_bills_the_text_remainder() -> None:
+    usage: Final = realtime_usage(
+        input_tokens=100,
+        output_tokens=10,
+        input_audio_tokens=60,
+        cached_tokens=50,
+        cached_audio_tokens=10,
+        output_audio_tokens=0,
+    )
+
+    assert isinstance(usage, BilledUsage)
+    priced: Final = price(usage, Rates(input=1.0, output=10.0, cache_read=0.5))
+    assert isinstance(priced, CostLines) and priced.fresh_input == 0.0 and priced.audio_input == 50 * 1.0

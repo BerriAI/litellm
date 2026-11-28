@@ -22,9 +22,11 @@ one worker. A scenario whose traffic fails errors all three of its checks.
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -40,8 +42,10 @@ from llm_translation.cost_oracle import (
     MissingUsage,
     Normalized,
     Rates,
+    UnitUsage,
     chat_usage,
     price,
+    price_units,
     same_cost,
 )
 from llm_translation.sdk_clients import SdkClients
@@ -52,15 +56,28 @@ from models import (
     ModelInfoBody,
     ModelNewBody,
     SpendLogRow,
+    SpendLogsParams,
     TeamNewBody,
     Usage,
 )
-from proxy_client import ProxyClient
-from quota_management.spend_tracking.spend_e2e_client import SpendClient
+from proxy_client import Converged, ProxyClient, await_converged
+from quota_management.spend_tracking.spend_e2e_client import DailyActivityKeyBreakdown, SpendClient
 
 Pricing = CostPricing
 Check = CostCheck
-Endpoint = Literal["chat_completions", "messages", "responses"]
+Endpoint = Literal[
+    "chat_completions",
+    "messages",
+    "responses",
+    "embeddings",
+    "bedrock_native",
+    "google_native",
+    "rerank",
+    "images_generations",
+    "ocr",
+    "realtime",
+    "audio_transcriptions",
+]
 Streaming = Literal["stream", "nonstream"]
 
 CHECKS: Final[tuple[Check, ...]] = ("calculation", "attribution", "reconciliation")
@@ -70,9 +87,23 @@ CUSTOM_INPUT_RATE: Final = 3.1e-05
 CUSTOM_OUTPUT_RATE: Final = 7.3e-05
 CUSTOM_CACHE_READ_RATE: Final = 1.1e-05
 CUSTOM_CACHE_CREATION_RATE: Final = 4.3e-05
-CUSTOM_REASONING_RATE: Final = 1.37e-04
+CUSTOM_UNIT_RATE: Final = 0.37
 
 ROLLUP_FLOOR: Final = 1 - 1e-6
+
+
+UnitRateField = Literal["input_cost_per_query", "output_cost_per_image", "ocr_cost_per_page", "input_cost_per_second"]
+
+
+@dataclass(frozen=True, slots=True)
+class UnitRate:
+    """USD per billed unit, for a deployment priced per search, image or page."""
+
+    field: UnitRateField
+    rate: float
+
+
+DeclaredRates = Rates | UnitRate
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -81,7 +112,12 @@ class Deployment:
     the cost-map entry litellm must price this backend under, so a regional or
     routed model id that resolves to another entry is billed at the wrong rate.
     `preconfigured_name` names a deployment the gateway config already serves, which
-    the scenario calls as is instead of registering one."""
+    the scenario calls as is instead of registering one. `unit_rate_field` names the
+    cost-map and litellm_params field of a deployment billed per unit, not per token.
+    `grounding` names the grounding tool whose per-request fee the calls incur; that
+    fee always comes from the backend's cost map entry, because litellm prices built-in
+    tools from the model's cost map and not from a deployment's token override
+    (tool_call_cost_tracking.StandardBuiltInToolCostTracking._resolve_model_info)."""
 
     route: LlmRoute
     provider: Provider
@@ -92,18 +128,23 @@ class Deployment:
     model_info: ModelInfoBody = field(default_factory=ModelInfoBody)
     preconfigured_name: str | None = None
     provider_live: bool = False
+    unit_rate_field: UnitRateField | None = None
+    grounding: Literal["search", "maps"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Turn:
     """`request_id` is the id the proxy files this call's spend row under: the response
     body id on chat completions, Messages and Responses, the x-litellm-call-id on
-    routes whose body carries no id (embeddings, native passthrough)."""
+    routes whose body carries no id (embeddings, native passthrough).
+    `audit_call_ids` are the call ids of follow-up calls on the turn's resource
+    (retrieve, delete) that bill nothing but may each log a row of their own."""
 
     request_id: str
     call_id: str
     usage: Normalized
     header_cost: float | None
+    audit_call_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,11 +178,21 @@ Driver = Callable[[Clients, str, str], tuple[Sent, ...]]
 @dataclass(frozen=True, slots=True, eq=False)
 class Scenario:
     """`sources` are the baseline translation tests whose request shape and model
-    this scenario mirrors. `reasoning_split` says the surface reports a reasoning
-    subcount for this backend, so custom pricing can give reasoning its own rate.
-    `skip_reason` mirrors the skip mark of a baseline that is skipped, so the cost
-    cell stays uncovered for the same reason. `call_id_in_metadata` holds for
-    proxy-native LLM routes, whose spend rows persist
+    this scenario mirrors. `skip_reason` mirrors the skip mark of a baseline that is
+    skipped, so the cost cell stays uncovered for the same reason. `cost_header` is
+    False on routes that send no x-litellm-response-cost (native passthrough).
+    `model_group_in_row` is False on provider passthrough routes, whose logging
+    handlers forward without a router model group. `subject_route` overrides the
+    endpoint's route in the test metadata (a passthrough path on a native endpoint).
+    `key_allows_every_model` gives the key no model allow-list, for baselines whose
+    request names a model other than the registered deployment. `row_deployment` is
+    "none" where no deployment is routed (an unknown model, a generateContent
+    passthrough, whose handlers only resolve a deployment for batches), so the row
+    must carry no model_id; "registered" expects the scenario's deployment id.
+    `session_row` marks a realtime websocket session: the proxy generates its call id
+    server side and logs one row per session (RealtimeStreaming.log_messages), so the
+    session's single turn is found as the only row on the scenario's fresh key.
+    `call_id_in_metadata` holds for proxy-native LLM routes, whose spend rows persist
     the call id in `metadata.litellm_call_id` (legacy_spend_log_rows.py and
     rust_spend_log_rows.py both write it)."""
 
@@ -154,9 +205,15 @@ class Scenario:
     drive: Driver
     capabilities: tuple[Capability, ...] = ()
     variant: str = ""
-    reasoning_split: bool = False
     call_id_in_metadata: bool = True
     skip_reason: str | None = None
+    cost_header: bool = True
+    model_group_in_row: bool = True
+    subject_route: Route | None = None
+    key_allows_every_model: bool = False
+    row_deployment: Literal["registered", "none"] = "registered"
+    session_row: bool = False
+    subject_mode: Mode | None = None
 
     @property
     def id(self) -> str:
@@ -173,11 +230,11 @@ class Scenario:
     def subject(self) -> Subject:
         return Subject(
             domain=Domain.SPEND_BUDGETS,
-            route=_ROUTES[self.endpoint],
+            route=self.subject_route or _ROUTES[self.endpoint],
             providers=(self.deployment.provider,),
             models=(self.deployment.backend,),
             capabilities=self.capabilities,
-            mode=Mode.STREAM if self.streaming == "stream" else Mode.NONSTREAM,
+            mode=self.subject_mode or (Mode.STREAM if self.streaming == "stream" else Mode.NONSTREAM),
         )
 
 
@@ -186,6 +243,14 @@ _ROUTES: Final[Mapping[Endpoint, Route]] = MappingProxyType(
         "chat_completions": Route.CHAT_COMPLETIONS,
         "messages": Route.MESSAGES,
         "responses": Route.RESPONSES,
+        "embeddings": Route.EMBEDDINGS,
+        "bedrock_native": Route.PASSTHROUGH,
+        "google_native": Route.GOOGLE_GENAI,
+        "rerank": Route.RERANK,
+        "images_generations": Route.IMAGES,
+        "ocr": Route.OCR,
+        "realtime": Route.REALTIME,
+        "audio_transcriptions": Route.AUDIO,
     }
 )
 
@@ -204,7 +269,7 @@ class Attribution:
 class Observation:
     scenario: Scenario
     attribution: Attribution
-    rates: Rates
+    rates: DeclaredRates
     started: datetime
     turns: tuple[Sent, ...]
 
@@ -233,13 +298,16 @@ def scenario_of(request: pytest.FixtureRequest) -> Scenario:
     return param
 
 
-def custom_rates(*, reasoning_split: bool) -> Rates:
+def custom_rates() -> Rates:
+    """Flat per-token custom pricing has no reasoning rate of its own: litellm bills
+    reasoning at the configured output rate (llm_cost_calc/utils.py _custom_pricing_rates),
+    so the expected price does too."""
     return Rates(
         input=CUSTOM_INPUT_RATE,
         output=CUSTOM_OUTPUT_RATE,
         cache_read=CUSTOM_CACHE_READ_RATE,
         cache_creation=CUSTOM_CACHE_CREATION_RATE,
-        reasoning=CUSTOM_REASONING_RATE if reasoning_split else CUSTOM_OUTPUT_RATE,
+        reasoning=CUSTOM_OUTPUT_RATE,
     )
 
 
@@ -253,38 +321,80 @@ def cost_map_rates(entry: CostMapEntry, cost_map_key: str) -> Rates:
         cache_read=entry.cache_read_input_token_cost,
         cache_creation=entry.cache_creation_input_token_cost,
         reasoning=entry.output_cost_per_reasoning_token,
+        input_audio=entry.input_cost_per_audio_token,
+        output_audio=entry.output_cost_per_audio_token,
+        cache_read_audio=entry.cache_read_input_audio_token_cost,
     )
 
 
-def _declared_rates(proxy: ProxyClient, scenario: Scenario) -> Rates:
-    match scenario.pricing:
-        case "custom":
-            return custom_rates(reasoning_split=scenario.reasoning_split)
-        case "default":
-            key: Final = scenario.deployment.cost_map_key
-            entry: Final = proxy.model_cost_map().get(key)
-            assert entry is not None, f"{scenario.id}: the proxy's cost map has no entry {key}"
-            return cost_map_rates(entry, key)
+def _cost_map_unit_rate(entry: CostMapEntry, field: UnitRateField) -> float | None:
+    match field:
+        case "input_cost_per_query":
+            return entry.input_cost_per_query
+        case "output_cost_per_image":
+            return entry.output_cost_per_image
+        case "ocr_cost_per_page":
+            return entry.ocr_cost_per_page
+        case "input_cost_per_second":
+            return entry.input_cost_per_second
 
 
-def _priced_params(params: LiteLLMParamsBody, rates: Rates, pricing: Pricing) -> LiteLLMParamsBody:
-    match pricing:
-        case "default":
-            return params
-        case "custom":
+def _grounding_rate(entry: CostMapEntry, kind: Literal["search", "maps"], key: str) -> float:
+    rate: Final = (
+        (entry.search_context_cost_per_query or {}).get("search_context_size_medium")
+        if kind == "search"
+        else entry.google_maps_grounding_cost_per_query
+    )
+    assert rate is not None, f"cost map entry {key} declares no {kind} grounding rate"
+    return rate
+
+
+def _with_grounding(rates: Rates, entry: CostMapEntry, kind: Literal["search", "maps"] | None, key: str) -> Rates:
+    if kind is None:
+        return rates
+    return replace(
+        rates,
+        grounding_request=_grounding_rate(entry, kind, key),
+        grounding_per_prompt=(entry.web_search_billing_unit or "per_prompt") == "per_prompt",
+    )
+
+
+def _declared_rates(proxy: ProxyClient, scenario: Scenario) -> DeclaredRates:
+    unit_field: Final = scenario.deployment.unit_rate_field
+    grounding: Final = scenario.deployment.grounding
+    if scenario.pricing == "custom" and grounding is None:
+        return custom_rates() if unit_field is None else UnitRate(field=unit_field, rate=CUSTOM_UNIT_RATE)
+    key: Final = scenario.deployment.cost_map_key
+    entry: Final = proxy.model_cost_map().get(key)
+    assert entry is not None, f"{scenario.id}: the proxy's cost map has no entry {key}"
+    if scenario.pricing == "custom":
+        return _with_grounding(custom_rates(), entry, grounding, key)
+    if unit_field is None:
+        return _with_grounding(cost_map_rates(entry, key), entry, grounding, key)
+    rate: Final = _cost_map_unit_rate(entry, unit_field)
+    assert rate is not None, f"{scenario.id}: cost map entry {key} declares no {unit_field}"
+    return UnitRate(field=unit_field, rate=rate)
+
+
+def _priced_params(params: LiteLLMParamsBody, rates: DeclaredRates, pricing: Pricing) -> LiteLLMParamsBody:
+    if pricing == "default":
+        return params
+    match rates:
+        case UnitRate(field=field, rate=rate):
+            return params.model_copy(update={field: rate})
+        case Rates():
             return params.model_copy(
                 update={
                     "input_cost_per_token": rates.input,
                     "output_cost_per_token": rates.output,
                     "cache_read_input_token_cost": rates.cache_read,
                     "cache_creation_input_token_cost": rates.cache_creation,
-                    "output_cost_per_reasoning_token": rates.reasoning,
                 }
             )
 
 
 def _serving_deployment(
-    proxy: ProxyClient, resources: ResourceManager, scenario: Scenario, rates: Rates, marker: str
+    proxy: ProxyClient, resources: ResourceManager, scenario: Scenario, rates: DeclaredRates, marker: str
 ) -> tuple[str, str | None]:
     """The model name the scenario calls and the deployment id its rows must carry,
     None for a gateway-config deployment whose id the test does not own."""
@@ -319,7 +429,12 @@ def observe(clients: Clients, spend: SpendClient, resources: ResourceManager, sc
     )
     resources.defer(lambda: spend.delete_user(user_id))
     record: Final = spend.generate_key_record(
-        KeyGenerateBody(team_id=team_id, user_id=user_id, models=[model], key_alias=f"e2e-cost-{marker}")
+        KeyGenerateBody(
+            team_id=team_id,
+            user_id=user_id,
+            models=[] if scenario.key_allows_every_model else [model],
+            key_alias=f"e2e-cost-{marker}",
+        )
     )
     resources.defer(lambda: proxy.delete_key(record.key))
     assert record.token, "/key/generate answered without the key's token hash"
@@ -366,6 +481,11 @@ def chat_billed_usage(usage: Usage | None) -> Normalized:
     completion_details: Final = usage.completion_tokens_details
     cached: Final = prompt_details.cached_tokens if prompt_details else None
     written: Final = prompt_details.cache_write_tokens if prompt_details else None
+    grounded: Final = (
+        (prompt_details.web_search_requests or 0) + (prompt_details.google_maps_grounding_requests or 0)
+        if prompt_details
+        else 0
+    )
     return chat_usage(
         prompt_tokens=usage.prompt_tokens,
         completion_tokens=usage.completion_tokens,
@@ -374,6 +494,7 @@ def chat_billed_usage(usage: Usage | None) -> Normalized:
             usage.cache_creation_input_tokens if usage.cache_creation_input_tokens is not None else written
         ),
         reasoning_tokens=completion_details.reasoning_tokens if completion_details else None,
+        grounding_requests=grounded,
     )
 
 
@@ -383,6 +504,9 @@ def _settled(rows: list[SpendLogRow]) -> bool:
 
 @step("Wait for the spend log of every turn of the scenario in /spend/logs")
 def turn_rows(proxy: ProxyClient, observation: Observation) -> tuple[tuple[SpendLogRow, ...], ...]:
+    if observation.scenario.session_row:
+        assert len(observation.turns) == 1, f"{observation.scenario.id}: a realtime session is one turn"
+        return (tuple(proxy.poll_logs_for_key(observation.attribution.key, predicate=_settled)),)
     return tuple(
         tuple(proxy.poll_logs_for_request_id(turn.request_id, predicate=_settled)) for turn in observation.turns
     )
@@ -402,18 +526,42 @@ def _billed(label: str, turn: Turn) -> BilledUsage:
     return turn.usage
 
 
+def _assert_units_billed(observation: Observation, index: int, turn: Turn, rows: tuple[SpendLogRow, ...]) -> None:
+    label: Final = _label(observation, index)
+    usage: Final = turn.usage
+    rates: Final = observation.rates
+    assert isinstance(usage, UnitUsage) and isinstance(rates, UnitRate), f"{label}: {usage} against {rates}"
+    assert usage.units > 0, f"{label}: the call reports no billed {usage.unit}"
+    expected: Final = price_units(usage, rates.rate)
+    assert isinstance(expected, float), f"{label}: {usage} cannot be priced: {expected}"
+    row: Final = _only_row(label, turn, rows)
+    assert same_cost(row.spend, expected), (
+        f"{label}: spend row {row.spend} != {usage.units} {usage.unit}(s) x {rates.field} {rates.rate} = {expected}"
+    )
+    if observation.scenario.streaming == "nonstream" and observation.scenario.cost_header:
+        assert same_cost(turn.header_cost, expected), (
+            f"{label}: x-litellm-response-cost {turn.header_cost} != independent price {expected}"
+        )
+
+
 def _assert_turn_billed(observation: Observation, index: int, turn: Turn, rows: tuple[SpendLogRow, ...]) -> None:
+    if isinstance(turn.usage, UnitUsage):
+        _assert_units_billed(observation, index, turn, rows)
+        return
     label: Final = _label(observation, index)
     usage: Final = _billed(label, turn)
-    expected: Final = price(usage, observation.rates)
+    rates: Final = observation.rates
+    assert isinstance(rates, Rates), f"{label}: token usage {usage} against unit rates {rates}"
+    expected: Final = price(usage, rates)
     assert isinstance(expected, CostLines), f"{label}: usage {usage} cannot be priced: {expected}"
-    assert usage.input_tokens > 0 and usage.output_tokens > 0, f"{label}: no billable usage in {usage}"
+    assert usage.input_tokens > 0, f"{label}: no billable input in {usage}"
+    assert usage.output_tokens > 0 or observation.scenario.endpoint == "embeddings", f"{label}: no output in {usage}"
     row: Final = _only_row(label, turn, rows)
     assert same_cost(row.spend, expected.total), (
         f"{label}: spend row {row.spend} != independent price {expected.total} ({expected}) "
         f"of usage {usage} at {observation.rates}"
     )
-    if observation.scenario.streaming == "nonstream":
+    if observation.scenario.streaming == "nonstream" and observation.scenario.cost_header:
         assert same_cost(turn.header_cost, expected.total), (
             f"{label}: x-litellm-response-cost {turn.header_cost} != independent price {expected.total}"
         )
@@ -447,44 +595,67 @@ def assert_turns_billed_at_rates(observation: Observation, rows: tuple[tuple[Spe
                 _assert_rejection_billed_nothing(observation, index, sent, found)
 
 
+def _deployment_expectation(observation: Observation, row: SpendLogRow) -> Mapping[str, tuple[object, object]]:
+    """No deployment is routed: the row must name none. A registered deployment: the
+    row must name it. A gateway-config deployment whose id the test does not own: unchecked."""
+    if observation.scenario.row_deployment == "none":
+        return MappingProxyType({"model_id": (row.model_id or None, None)})
+    if observation.attribution.model_id is None:
+        return MappingProxyType({})
+    return MappingProxyType({"model_id": (row.model_id, observation.attribution.model_id)})
+
+
 def _identity(observation: Observation, row: SpendLogRow) -> Mapping[str, tuple[object, object]]:
     who: Final = observation.attribution
-    deployment_id: Final = {} if who.model_id is None else {"model_id": (row.model_id, who.model_id)}
+    deployment_id: Final = _deployment_expectation(observation, row)
+    model_group: Final = (
+        {"model_group": (row.model_group, who.model)} if observation.scenario.model_group_in_row else {}
+    )
     return MappingProxyType(
         {
             **deployment_id,
+            **model_group,
             "api_key": (row.api_key, who.token),
             "team_id": (row.team_id, who.team_id),
             "user": (row.user, who.user_id),
-            "model_group": (row.model_group, who.model),
+        }
+    )
+
+
+def _token_fields(row: SpendLogRow, usage: BilledUsage) -> Mapping[str, tuple[object, object]]:
+    extra: Final = row.metadata.additional_usage_values if row.metadata else None
+    return MappingProxyType(
+        {
+            "prompt_tokens": (row.prompt_tokens, usage.input_tokens),
+            "completion_tokens": (row.completion_tokens, usage.output_tokens),
+            "cache_read_input_tokens": (
+                (extra.cache_read_input_tokens if extra else None) or 0,
+                usage.cache_read_tokens,
+            ),
+            "cache_creation_input_tokens": (
+                (extra.cache_creation_input_tokens if extra else None) or 0,
+                usage.cache_creation_tokens,
+            ),
         }
     )
 
 
 def _assert_turn_attributed(observation: Observation, index: int, turn: Turn, rows: tuple[SpendLogRow, ...]) -> None:
+    """A unit-billed turn has no token counts of its own, so its row is joined and
+    attributed but not compared token by token."""
     label: Final = _label(observation, index)
-    usage: Final = _billed(label, turn)
     row: Final = _only_row(label, turn, rows)
-    extra: Final = row.metadata.additional_usage_values if row.metadata else None
     stored_call_id: Final = row.metadata.litellm_call_id if row.metadata else None
     call_id: Final = (
         {"litellm_call_id": (stored_call_id, turn.call_id)} if observation.scenario.call_id_in_metadata else {}
     )
+    tokens: Final = {} if isinstance(turn.usage, UnitUsage) else _token_fields(row, _billed(label, turn))
     expected: Final = {
         **_identity(observation, row),
         **call_id,
+        **tokens,
         "custom_llm_provider": (row.custom_llm_provider, observation.scenario.deployment.custom_llm_provider),
         "status": (row.status, "success"),
-        "prompt_tokens": (row.prompt_tokens, usage.input_tokens),
-        "completion_tokens": (row.completion_tokens, usage.output_tokens),
-        "cache_read_input_tokens": (
-            (extra.cache_read_input_tokens if extra else None) or 0,
-            usage.cache_read_tokens,
-        ),
-        "cache_creation_input_tokens": (
-            (extra.cache_creation_input_tokens if extra else None) or 0,
-            usage.cache_creation_tokens,
-        ),
     }
     wrong: Final = {name: pair for name, pair in expected.items() if pair[0] != pair[1]}
     assert not wrong, f"{label}: spend row fields as (stored, expected) that disagree: {wrong}"
@@ -509,17 +680,48 @@ def assert_turns_attributed(
                 _assert_turn_attributed(observation, index, sent, found)
             case Rejected():
                 _assert_rejection_attributed(observation, index, sent, found)
-    expected: Final = frozenset(turn.request_id for turn in observation.turns)
+    expected: Final = _turn_request_ids(observation, rows)
     assert len(expected) == len(observation.turns), f"{observation.scenario.id}: two turns share a request id"
     on_key: Final = proxy.poll_logs_for_key(
         observation.attribution.key,
         min_rows=len(expected),
         predicate=lambda found: frozenset(row.request_id for row in found) >= expected,
     )
-    stored: Final = sorted(row.request_id or "" for row in on_key)
-    assert stored == sorted(expected), (
-        f"{observation.scenario.id}: the key's spend rows {stored} are not exactly its turns {sorted(expected)}"
+    audits: Final = frozenset(chain.from_iterable(_audit_ids(sent) for sent in observation.turns))
+    extra: Final = tuple(row for row in on_key if row.request_id not in expected)
+    unexplained: Final = tuple(row.request_id for row in extra if row.request_id not in audits)
+    assert not unexplained, (
+        f"{observation.scenario.id}: the key holds spend rows {unexplained} that are neither its turns "
+        f"{sorted(expected)} nor their follow-up calls {sorted(audits)}"
     )
+    wrong: Final = tuple(
+        (row.request_id, row.spend, row.team_id, row.user)
+        for row in extra
+        if (row.spend, row.team_id, row.user) != (0, observation.attribution.team_id, observation.attribution.user_id)
+    )
+    assert not wrong, f"{observation.scenario.id}: follow-up rows must bill 0 to the scenario's team and user: {wrong}"
+    duplicated: Final = sorted(
+        request_id for request_id in expected if sum(row.request_id == request_id for row in on_key) != 1
+    )
+    assert not duplicated, f"{observation.scenario.id}: turns with other than one row on the key: {duplicated}"
+    repeated_audits: Final = sorted(
+        call_id for call_id in audits if sum(row.request_id == call_id for row in extra) > 1
+    )
+    assert not repeated_audits, f"{observation.scenario.id}: follow-up calls with more than one row: {repeated_audits}"
+
+
+def _turn_request_ids(observation: Observation, rows: tuple[tuple[SpendLogRow, ...], ...]) -> frozenset[str]:
+    if observation.scenario.session_row:
+        return frozenset(row.request_id or "" for row in chain.from_iterable(rows))
+    return frozenset(turn.request_id for turn in observation.turns)
+
+
+def _audit_ids(sent: Sent) -> tuple[str, ...]:
+    match sent:
+        case Turn():
+            return sent.audit_call_ids
+        case Rejected():
+            return ()
 
 
 def _rollups(spend: SpendClient, who: Attribution, total: float) -> Mapping[str, float]:
@@ -544,32 +746,65 @@ def _rollups(spend: SpendClient, who: Attribution, total: float) -> Mapping[str,
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _KeyLedger:
+    rows: tuple[SpendLogRow, ...]
+    export: DailyActivityKeyBreakdown | None
+
+
+def _key_ledger(spend: SpendClient, observation: Observation) -> _KeyLedger:
+    who: Final = observation.attribution
+    return _KeyLedger(
+        rows=tuple(spend.proxy.spend_logs(SpendLogsParams(api_key=who.key))),
+        export=spend.usage_export_row_for_key(
+            who.token,
+            start=observation.started - timedelta(days=1),
+            end=datetime.now(timezone.utc) + timedelta(days=1),
+        ),
+    )
+
+
+def _export_counts_every_row(ledger: _KeyLedger, turn_ids: frozenset[str]) -> bool:
+    return (
+        ledger.export is not None
+        and frozenset(row.request_id for row in ledger.rows) >= turn_ids
+        and ledger.export.metrics.api_requests == len(ledger.rows)
+    )
+
+
 def assert_rollups_reconcile(
     spend: SpendClient, observation: Observation, rows: tuple[tuple[SpendLogRow, ...], ...]
 ) -> None:
-    """Every downstream surface against the sum of the scenario's own rows, not against
-    the oracle, so a pricing failure in calculation cannot mask or fake this one."""
+    """Every downstream surface against the sum of the rows on the scenario's key, not
+    against the oracle, so a pricing failure in calculation cannot mask or fake this one.
+    The usage export counts one request per caller-issued spend row
+    (db_spend_update_writer api_requests), so it must count the key's turn rows plus
+    whichever zero-spend follow-up rows the proxy wrote, and both are read until they agree."""
     scenario: Final = observation.scenario
-    who: Final = observation.attribution
     billed: Final = tuple(
         _only_row(_label(observation, index), sent, found)
         for index, (sent, found) in enumerate(zip(observation.turns, rows, strict=True))
     )
     assert all(row.spend is not None for row in billed), f"{scenario.id}: a spend row carries no spend: {billed}"
-    total: Final = math.fsum(row.spend or 0.0 for row in billed)
-    export: Final = spend.poll_usage_export_row_for_key(
-        who.token,
-        start=observation.started - timedelta(days=1),
-        end=datetime.now(timezone.utc) + timedelta(days=1),
-        min_requests=len(billed),
+    turn_ids: Final = _turn_request_ids(observation, rows)
+    outcome: Final = await_converged(
+        lambda: _key_ledger(spend, observation),
+        converged=lambda ledger: _export_counts_every_row(ledger, turn_ids),
+        timeout=spend.proxy.poll_timeout,
+        interval=spend.proxy.poll_interval,
+        now=time.monotonic,
+        sleep=time.sleep,
     )
-    assert export is not None, f"{scenario.id}: /user/daily/activity/aggregated never listed key {who.token}"
-    assert export.metrics.api_requests == len(billed), (
-        f"{scenario.id}: usage export counts {export.metrics.api_requests} requests for {len(billed)} turns"
+    ledger: Final = outcome.result if isinstance(outcome, Converged) else outcome.last_result
+    assert ledger.export is not None, f"{scenario.id}: /user/daily/activity/aggregated never listed the scenario's key"
+    assert isinstance(outcome, Converged), (
+        f"{scenario.id}: usage export counts {ledger.export.metrics.api_requests} requests for the "
+        f"{len(ledger.rows)} spend rows on the key {sorted(row.request_id or '' for row in ledger.rows)}"
     )
+    total: Final = math.fsum(row.spend or 0.0 for row in ledger.rows)
     observed: Final = {
-        **_rollups(spend, who, total),
-        "/user/daily/activity/aggregated spend": export.metrics.spend,
+        **_rollups(spend, observation.attribution, total),
+        "/user/daily/activity/aggregated spend": ledger.export.metrics.spend,
     }
     drifted: Final = {surface: value for surface, value in observed.items() if not same_cost(value, total)}
     assert not drifted, f"{scenario.id}: rollups that disagree with the rows' sum {total}: {drifted}"

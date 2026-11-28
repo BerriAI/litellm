@@ -3,7 +3,7 @@ test registers it, with the cost-map entry litellm must price it under."""
 
 from __future__ import annotations
 
-from typing import Final
+from typing import Final, Literal
 
 from coverage_registry.schema import LlmRoute
 from e2e_config import unique_marker
@@ -12,9 +12,6 @@ from llm_translation.cost_parity import Deployment
 from models import CacheControlInjectionPoint, LiteLLMParamsBody, ModelInfoBody
 
 MANTLE_OUTPUT_LIMIT_TOKENS: Final = 1000
-REPORTS_REASONING_SPLIT: Final = frozenset(
-    {Provider.GEMINI, Provider.VERTEX_AI, Provider.AZURE, Provider.BEDROCK_MANTLE}
-)
 
 
 def _bedrock(model: str) -> LiteLLMParamsBody:
@@ -433,4 +430,224 @@ BEDROCK_GPT_6_1_SOL: Final = Deployment(
     cost_map_key="global.openai.gpt-6.1-sol",
     custom_llm_provider="bedrock",
     litellm_params=_bedrock("bedrock/global.openai.gpt-6.1-sol"),
+)
+BEDROCK_TITAN_EMBED: Final = Deployment(
+    route="bedrock_converse",
+    provider=Provider.BEDROCK,
+    backend="bedrock/amazon.titan-embed-text-v2:0",
+    cost_map_key="amazon.titan-embed-text-v2:0",
+    custom_llm_provider="bedrock",
+    litellm_params=_bedrock("bedrock/amazon.titan-embed-text-v2:0"),
+)
+BEDROCK_HAIKU_NATIVE_CONVERSE: Final = Deployment(
+    route="bedrock_converse",
+    provider=Provider.BEDROCK,
+    backend=f"bedrock/{HAIKU_ID}",
+    cost_map_key=HAIKU_ID,
+    custom_llm_provider="bedrock",
+    litellm_params=_bedrock(f"bedrock/{HAIKU_ID}"),
+)
+BEDROCK_HAIKU_NATIVE_INVOKE: Final = Deployment(
+    route="bedrock_invoke",
+    provider=Provider.BEDROCK,
+    backend=f"bedrock/{HAIKU_ID}",
+    cost_map_key=HAIKU_ID,
+    custom_llm_provider="bedrock",
+    litellm_params=_bedrock(f"bedrock/{HAIKU_ID}"),
+)
+BEDROCK_HAIKU_SAFETY_IDENTIFIER: Final = Deployment(
+    route="bedrock_converse",
+    provider=Provider.BEDROCK,
+    backend=f"bedrock/{HAIKU_ID}",
+    cost_map_key=HAIKU_ID,
+    custom_llm_provider="bedrock",
+    litellm_params=_bedrock(f"bedrock/{HAIKU_ID}").model_copy(
+        update={"aws_region_name": "us-east-1", "allowed_openai_params": ["safety_identifier"]}
+    ),
+)
+BEDROCK_COHERE_RERANK: Final = Deployment(
+    route="bedrock_converse",
+    provider=Provider.BEDROCK,
+    backend="bedrock/arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0",
+    cost_map_key="cohere.rerank-v3-5:0",
+    custom_llm_provider="bedrock",
+    litellm_params=_bedrock("bedrock/arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0"),
+    unit_rate_field="input_cost_per_query",
+)
+BEDROCK_STABLE_IMAGE_CORE: Final = Deployment(
+    route="bedrock_converse",
+    provider=Provider.BEDROCK,
+    backend="bedrock/stability.stable-image-core-v1:1",
+    cost_map_key="stability.stable-image-core-v1:1",
+    custom_llm_provider="bedrock",
+    litellm_params=_bedrock("bedrock/stability.stable-image-core-v1:1").model_copy(
+        update={"aws_region_name": "us-west-2"}
+    ),
+    unit_rate_field="output_cost_per_image",
+)
+FOUNDRY_MISTRAL_DOCUMENT_AI: Final = Deployment(
+    route="azure_foundry",
+    provider=Provider.AZURE_AI,
+    backend="azure_ai/mistral-document-ai-2512",
+    cost_map_key="azure_ai/mistral-document-ai-2512",
+    custom_llm_provider="azure_ai",
+    litellm_params=LiteLLMParamsBody(model="azure_ai/mistral-document-ai-2512"),
+    unit_rate_field="ocr_cost_per_page",
+)
+FOUNDRY_DOC_INTELLIGENCE_LAYOUT: Final = Deployment(
+    route="azure_foundry",
+    provider=Provider.AZURE_AI,
+    backend="azure_ai/doc-intelligence/prebuilt-layout",
+    cost_map_key="azure_ai/doc-intelligence/prebuilt-layout",
+    custom_llm_provider="azure_ai",
+    litellm_params=LiteLLMParamsBody(model="azure_ai/doc-intelligence/prebuilt-layout"),
+    unit_rate_field="ocr_cost_per_page",
+)
+VERTEX_FLASH_PASSTHROUGH: Final = Deployment(
+    route="vertex",
+    provider=Provider.VERTEX_AI,
+    backend="vertex_ai/gemini-3.8-flash",
+    cost_map_key="vertex_ai/gemini-3.8-flash",
+    custom_llm_provider="vertex_ai",
+    litellm_params=LiteLLMParamsBody(
+        model="vertex_ai/gemini-3.8-flash",
+        vertex_project="os.environ/VERTEXAI_PROJECT",
+        vertex_location="global",
+        vertex_credentials="os.environ/VERTEXAI_CREDENTIALS",
+        use_in_pass_through=True,
+    ),
+)
+GEMINI_FLASH_PROVIDER_LIVE: Final = Deployment(
+    route="gemini",
+    provider=Provider.GEMINI,
+    backend="gemini/gemini-3.8-flash",
+    cost_map_key="gemini/gemini-3.8-flash",
+    custom_llm_provider="gemini",
+    litellm_params=LiteLLMParamsBody(model="gemini/gemini-3.8-flash", api_key="os.environ/GEMINI_API_KEY"),
+    provider_live=True,
+)
+
+
+def _vertex_gemini_3_preview(grounding: Literal["search", "maps"]) -> Deployment:
+    return Deployment(
+        route="vertex",
+        provider=Provider.VERTEX_AI,
+        backend="vertex_ai/gemini-3-flash-preview",
+        cost_map_key="vertex_ai/gemini-3-flash-preview",
+        custom_llm_provider="vertex_ai",
+        litellm_params=LiteLLMParamsBody(
+            model="vertex_ai/gemini-3-flash-preview",
+            vertex_project="os.environ/VERTEXAI_PROJECT",
+            vertex_location="global",
+            vertex_credentials="os.environ/VERTEXAI_CREDENTIALS",
+        ),
+        grounding=grounding,
+    )
+
+
+VERTEX_GEMINI_3_PREVIEW_MAPS: Final = _vertex_gemini_3_preview("maps")
+VERTEX_GEMINI_3_PREVIEW_SEARCH: Final = _vertex_gemini_3_preview("search")
+VERTEX_FLASH_CREDENTIALED: Final = Deployment(
+    route="vertex",
+    provider=Provider.VERTEX_AI,
+    backend="vertex_ai/gemini-3.8-flash",
+    cost_map_key="vertex_ai/gemini-3.8-flash",
+    custom_llm_provider="vertex_ai",
+    litellm_params=LiteLLMParamsBody(
+        model="vertex_ai/gemini-3.8-flash",
+        vertex_project="os.environ/VERTEXAI_PROJECT",
+        vertex_location="global",
+        vertex_credentials="os.environ/VERTEXAI_CREDENTIALS",
+    ),
+)
+
+
+def _realtime(
+    route: LlmRoute, provider: Provider, backend: str, cost_map_key: str, provider_name: str, params: LiteLLMParamsBody
+) -> Deployment:
+    return Deployment(
+        route=route,
+        provider=provider,
+        backend=backend,
+        cost_map_key=cost_map_key,
+        custom_llm_provider=provider_name,
+        litellm_params=params,
+        model_info=ModelInfoBody(mode="realtime"),
+    )
+
+
+AZURE_GPT_REALTIME: Final = _realtime(
+    "azure_openai",
+    Provider.AZURE,
+    "azure/gpt-realtime-1.5",
+    "azure/gpt-realtime-1.5",
+    "azure",
+    LiteLLMParamsBody(
+        model="azure/gpt-realtime-1.5",
+        api_key="os.environ/AZURE_API_KEY",
+        api_version="2025-08-28",
+        realtime_protocol="GA",
+    ),
+)
+AZURE_GPT_TRANSCRIBE: Final = Deployment(
+    route="azure_openai",
+    provider=Provider.AZURE,
+    backend="azure/gpt-transcribe",
+    cost_map_key="azure/gpt-transcribe",
+    custom_llm_provider="azure",
+    litellm_params=LiteLLMParamsBody(
+        model="azure/gpt-transcribe",
+        api_base="os.environ/AZURE_API_BASE",
+        api_key="os.environ/AZURE_API_KEY",
+        api_version="v1",
+    ),
+    unit_rate_field="input_cost_per_second",
+)
+AZURE_LIVE_TRANSCRIBE: Final = Deployment(
+    route="azure_openai",
+    provider=Provider.AZURE,
+    backend="azure/gpt-live-transcribe",
+    cost_map_key="azure/gpt-live-transcribe",
+    custom_llm_provider="azure",
+    litellm_params=LiteLLMParamsBody(
+        model="azure/gpt-live-transcribe", api_base="os.environ/AZURE_API_BASE", api_key="os.environ/AZURE_API_KEY"
+    ),
+    model_info=ModelInfoBody(mode="realtime"),
+    unit_rate_field="input_cost_per_second",
+)
+GEMINI_LIVE: Final = _realtime(
+    "gemini",
+    Provider.GEMINI,
+    "gemini/gemini-3.1-flash-live-preview",
+    "gemini/gemini-3.1-flash-live-preview",
+    "gemini",
+    LiteLLMParamsBody(model="gemini/gemini-3.1-flash-live-preview", api_key="os.environ/GEMINI_API_KEY"),
+)
+VERTEX_GEMINI_LIVE: Final = _realtime(
+    "vertex",
+    Provider.VERTEX_AI,
+    "vertex_ai/gemini-3.8-live",
+    "vertex_ai/gemini-3.8-live",
+    "vertex_ai",
+    LiteLLMParamsBody(
+        model="vertex_ai/gemini-3.8-live",
+        vertex_location="us-central1",
+        vertex_credentials="os.environ/VERTEXAI_CREDENTIALS",
+    ),
+)
+BEDROCK_NOVA_SONIC: Final = _realtime(
+    "bedrock_converse",
+    Provider.BEDROCK,
+    "bedrock/amazon.nova-2-sonic-v1:0",
+    "amazon.nova-2-sonic-v1:0",
+    "bedrock",
+    _bedrock("bedrock/amazon.nova-2-sonic-v1:0"),
+)
+BEDROCK_NOVA_SONIC_UNMODED: Final = Deployment(
+    route="bedrock_converse",
+    provider=Provider.BEDROCK,
+    backend="bedrock/amazon.nova-2-sonic-v1:0",
+    cost_map_key="amazon.nova-2-sonic-v1:0",
+    custom_llm_provider="bedrock",
+    litellm_params=_bedrock("bedrock/amazon.nova-2-sonic-v1:0"),
 )

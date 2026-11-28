@@ -11,6 +11,7 @@ x-litellm-call-id and x-litellm-response-cost headers.
 from __future__ import annotations
 
 import base64
+import os
 from itertools import chain
 from collections.abc import Callable
 from pathlib import Path
@@ -26,7 +27,9 @@ from llm_translation.cost_parity import (
     Driver,
     Observation,
     Pricing,
+    Rejected,
     Scenario,
+    Sent,
     Streaming,
     Turn,
     assert_rollups_reconcile,
@@ -66,9 +69,11 @@ from llm_translation.cost_parity_backends import (
     MANTLE_OUTPUT_LIMIT_TOKENS,
     MANTLE_TERRA,
     MANTLE_TERRA_DEPLOYMENT_LIMIT,
-    REPORTS_REASONING_SPLIT,
     VERTEX_FLASH,
+    VERTEX_FLASH_CREDENTIALED,
     VERTEX_FLASH_DROP_PARAMS,
+    VERTEX_GEMINI_3_PREVIEW_MAPS,
+    VERTEX_GEMINI_3_PREVIEW_SEARCH,
 )
 from llm_translation.cost_parity_bridge import BRIDGE, QUESTIONS, STORES, system_prompt
 from llm_translation.cost_parity_bridge import CHAT_TOOL as BRIDGE_CHAT_TOOL
@@ -83,6 +88,9 @@ from models import (
     ChatToolFunction,
     ChatToolResultTurn,
     ChatTurn,
+    GeminiUrlContextTool,
+    GoogleMapsTool,
+    GoogleSearchTool,
     ImageContentPart,
     ImageUrl,
     TextContentPart,
@@ -92,12 +100,21 @@ from models import (
     Usage,
 )
 from proxy_client import ProxyClient
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from quota_management.spend_tracking.spend_e2e_client import SpendClient
 
 pytestmark = pytest.mark.e2e
 
 REGRESSION: Final = "llm_translation/test_chat_completions_regression_e2e.py"
+VERTEX_CAPABILITIES: Final = "llm_translation/test_vertex_capabilities_e2e.py::TestVertexCapabilities"
+VERTEX_CACHE_TTL: Final = "300s"
+VERTEX_COLD_ATTEMPTS: Final = 8
+VERTEX_CACHE_REJECTION: Final = "minimum token count to start explicit caching"
+URL_CONTEXT: Final = "llm_translation/test_gemini_url_context_e2e.py::TestGeminiUrlContext"
+URL_CONTEXT_TARGET: Final = "https://www.iana.org/domains/reserved"
+CUSTOM_PRICING: Final = (
+    "llm_translation/test_custom_pricing_e2e.py::TestCustomPricing::test_custom_pricing_is_billed_at_configured_rate"
+)
 PROVIDER_MATRIX: Final = "llm_translation/test_bedrock_provider_matrix_e2e.py"
 TOOL_ID_LENGTH: Final = "llm_translation/test_gemini_tool_call_id_length_e2e.py::TestGeminiToolCallIdLength"
 TOOL_ROUND_TRIP: Final = "llm_translation/test_chat_tool_round_trip_e2e.py::TestChatToolResultRoundTrip"
@@ -408,6 +425,77 @@ def _cached_prefix(marker: str, paragraphs: int) -> str:
     return " ".join(f"Reference paragraph {index} for run {marker}." for index in range(paragraphs))
 
 
+def _vertex_cache_body(model: str, prefix: str) -> ChatBody:
+    return ChatBody(
+        model=model,
+        messages=[
+            ChatMessage(
+                role="system",
+                content=[TextContentPart(text=prefix, cache_control=CacheControl(ttl=VERTEX_CACHE_TTL))],
+            ),
+            ChatMessage(role="user", content=[TextContentPart(text="Reply with one word.")]),
+        ],
+        max_tokens=SHORT_OUTPUT,
+    )
+
+
+def _vertex_cold_create(clients: Clients, key: str, model: str, prefix: str) -> Sent:
+    """One cold explicit-cache call. Vertex refuses some cold creates with its
+    minimum-token 400, which bills nothing and is kept as a rejected turn."""
+    transport: Final = clients.proxy.transport
+    sent: Final = transport.send(
+        "/chat/completions", headers=transport.bearer(key), json=_vertex_cache_body(model, prefix)
+    )
+    assert sent.call_id, f"/chat/completions answered {sent.status_code} without x-litellm-call-id"
+    if sent.status_code == 400 and VERTEX_CACHE_REJECTION in sent.body:
+        return Rejected(call_id=sent.call_id, status_code=sent.status_code)
+    assert sent.ok, f"/chat/completions to {model} answered {sent.status_code}: {sent.body[:400]}"
+    response: Final = ChatResponse.model_validate_json(sent.body)
+    assert response.id, f"/chat/completions answered without a response id: {sent.body[:400]}"
+    return Turn(
+        request_id=response.id,
+        call_id=sent.call_id,
+        usage=chat_billed_usage(response.usage),
+        header_cost=sent.response_cost,
+    )
+
+
+def _engages_explicit_cache(sent: Sent) -> bool:
+    return isinstance(sent, Turn) and cache_write_tokens(sent) > 0 and cache_read_tokens(sent) > 0
+
+
+def _vertex_explicit_cache(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
+    """Mirrors the baseline's requirements with observable counters instead of its
+    sleeps: up to VERTEX_COLD_ATTEMPTS never-seen prefixes are sent back to back until
+    one call both writes the cache and reads it, then that prefix is sent again and
+    must read the cache without writing a new one. Every attempt, refused or billed,
+    is a checked turn. A Vertex that never engages within the attempts fails setup
+    with every attempt's outcome, which is an availability finding, not a pass."""
+
+    def attempt(so_far: tuple[tuple[str, Sent], ...]) -> tuple[tuple[str, Sent], ...]:
+        if so_far and _engages_explicit_cache(so_far[-1][1]):
+            return so_far
+        assert len(so_far) < VERTEX_COLD_ATTEMPTS, (
+            f"{model}: none of {VERTEX_COLD_ATTEMPTS} cold explicit-cache calls wrote and read the cache: "
+            f"{[sent for _, sent in so_far]}"
+        )
+        prefix: Final = _vertex_cacheable_prefix(unique_marker())
+        return attempt((*so_far, (prefix, _vertex_cold_create(clients, key, model, prefix))))
+
+    attempts: Final = attempt(())
+    engaged_prefix: Final = attempts[-1][0]
+    reuse: Final = _vertex_cold_create(clients, key, model, engaged_prefix)
+    assert isinstance(reuse, Turn) and cache_read_tokens(reuse) > 0 and cache_write_tokens(reuse) == 0, (
+        f"{model}: the identical second call did not reuse the cache without a new write: {reuse}"
+    )
+    return (*(sent for _, sent in attempts), reuse)
+
+
+def _vertex_cacheable_prefix(marker: str) -> str:
+    body: Final = " ".join(f"Cacheable reference paragraph {index} for run {marker}." for index in range(600))
+    return f"{body}\nEnd of reference material {marker}."
+
+
 def _bedrock_cache_body(model: str, marker: str) -> ChatBody:
     return ChatBody(
         model=model,
@@ -456,6 +544,53 @@ def _mid_conversation_reminder(model: str, marker: str) -> ChatBody:
             ),
         ],
         max_tokens=SHORT_OUTPUT,
+    )
+
+
+def _url_context(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
+    """Gemini bills the pages URL context retrieves as tool-use prompt tokens, which
+    litellm folds into prompt_tokens, so the chat usage already carries them. The
+    baseline skips without GEMINI_API_KEY in the test process, and so does this."""
+    if not os.environ.get("GEMINI_API_KEY"):
+        pytest.skip("GEMINI_API_KEY is required for Gemini URL-context provider access")
+    body: Final = ChatBody(
+        model=model,
+        messages=[
+            ChatMessage(
+                role="user",
+                content=f"Use URL context to identify the page title at {URL_CONTEXT_TARGET}. {unique_marker()}",
+            )
+        ],
+        tools=[GeminiUrlContextTool()],
+    )
+    return (_chat_turn(clients, key, body)[0],)
+
+
+def _maps_grounding(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
+    """Both Maps tool shapes the baseline sends: widget only, then widget with a location."""
+    options: Final[tuple[dict[str, JsonValue], ...]] = (
+        {"enableWidget": True},
+        {"enableWidget": True, "latitude": 37.7749, "longitude": -122.4194, "languageCode": "en_US"},
+    )
+    return tuple(
+        _chat_turn(
+            clients,
+            key,
+            ChatBody(
+                model=model,
+                messages=[ChatMessage(role="user", content=f"What restaurants are nearby? {unique_marker()}")],
+                tools=[GoogleMapsTool(googleMaps=option)],
+            ),
+        )[0]
+        for option in options
+    )
+
+
+def _search_grounding_body(model: str) -> ChatBody:
+    return ChatBody(
+        model=model,
+        messages=[ChatMessage(role="user", content=f"What is today's weather in San Francisco? {unique_marker()}")],
+        tools=[GoogleSearchTool()],
     )
 
 
@@ -615,7 +750,6 @@ def _scenario(
         drive=drive,
         capabilities=capabilities,
         variant=variant,
-        reasoning_split=deployment.provider in REPORTS_REASONING_SPLIT,
         skip_reason=skip_reason,
     )
 
@@ -630,10 +764,22 @@ def _both(
     capabilities: tuple[Capability, ...] = (),
     variant: str = "",
     skip_reason: str | None = None,
+    custom_sources: tuple[str, ...] = (),
 ) -> tuple[Scenario, Scenario]:
+    """`custom_sources` are baselines whose shape is this scenario at custom rates only."""
     return (
         _scenario("default", deployment, capability, streaming, sources, drive, capabilities, variant, skip_reason),
-        _scenario("custom", deployment, capability, streaming, sources, drive, capabilities, variant, skip_reason),
+        _scenario(
+            "custom",
+            deployment,
+            capability,
+            streaming,
+            (*sources, *custom_sources),
+            drive,
+            capabilities,
+            variant,
+            skip_reason,
+        ),
     )
 
 
@@ -652,6 +798,7 @@ SCENARIOS: Final = (
         "nonstream",
         (f"{REGRESSION}::TestGeminiChatCompletions::test_gemini_chat_returns_content_and_logs_cost",),
         _single(_one_word_body),
+        custom_sources=(CUSTOM_PRICING,),
     ),
     *_gateway_config(
         GEMINI_FLASH_GATEWAY_CONFIG,
@@ -888,6 +1035,15 @@ SCENARIOS: Final = (
         capabilities=(Capability.PROMPT_CACHING,),
     ),
     *_both(
+        VERTEX_FLASH_CREDENTIALED,
+        "prompt_cache_5m",
+        "nonstream",
+        (f"{CACHE_CONTROL}::test_vertex_prompt_caching_reads_cache",),
+        _vertex_explicit_cache,
+        capabilities=(Capability.PROMPT_CACHING,),
+        variant="explicit_cache",
+    ),
+    *_both(
         BEDROCK_INVOKE_SONNET_5_IN_REGION,
         "mid_conversation_system",
         "nonstream",
@@ -985,6 +1141,32 @@ SCENARIOS: Final = (
         _single(_reasoning_effort_body),
         capabilities=(Capability.REASONING,),
         variant="reasoning_effort",
+    ),
+    *_both(
+        GEMINI_FLASH,
+        "web_search",
+        "nonstream",
+        (f"{URL_CONTEXT}::test_url_context_metadata_is_returned",),
+        _url_context,
+        capabilities=(Capability.WEB_SEARCH,),
+        variant="url_context",
+    ),
+    *_both(
+        VERTEX_GEMINI_3_PREVIEW_MAPS,
+        "tool_use",
+        "nonstream",
+        (f"{VERTEX_CAPABILITIES}::test_google_maps_tool_accepts_widget_and_location",),
+        _maps_grounding,
+        variant="google_maps_grounding",
+    ),
+    *_both(
+        VERTEX_GEMINI_3_PREVIEW_SEARCH,
+        "web_search",
+        "stream",
+        (f"{VERTEX_CAPABILITIES}::test_google_search_grounding_metadata_is_returned",),
+        _streamed(_search_grounding_body),
+        capabilities=(Capability.WEB_SEARCH,),
+        variant="google_search_grounding",
     ),
     *_bridge("nonstream", "test_chat_conversation_caches_the_system_prompt_on_every_continued_turn"),
     *_bridge("stream", "test_streamed_chat_conversation_caches_the_system_prompt_on_every_continued_turn"),

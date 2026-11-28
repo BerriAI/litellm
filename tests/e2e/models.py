@@ -310,6 +310,14 @@ class GeminiUrlContextTool(BaseModel, frozen=True):
     urlContext: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+class GoogleSearchTool(BaseModel, frozen=True):
+    googleSearch: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class GoogleMapsTool(BaseModel, frozen=True):
+    googleMaps: dict[str, JsonValue]
+
+
 class ToolCallFunction(BaseModel):
     name: str | None = None
     arguments: str | None = None
@@ -367,7 +375,7 @@ class ChatBody(BaseModel):
     prompt_cache_key: str | None = None
     prompt_cache_retention: str | None = None
     store: bool | None = None
-    tools: Sequence[ChatTool | McpChatTool | GeminiUrlContextTool] | None = None
+    tools: Sequence[ChatTool | McpChatTool | GeminiUrlContextTool | GoogleSearchTool | GoogleMapsTool] | None = None
     tool_choice: str | None = None
     guardrails: list[str] | None = None
     include_guardrail_response: bool | None = None
@@ -471,6 +479,8 @@ class ChatChoice(BaseModel):
 class PromptTokensDetails(BaseModel):
     cached_tokens: int | None = None
     cache_write_tokens: int | None = None
+    web_search_requests: int | None = None
+    google_maps_grounding_requests: int | None = None
 
 
 class CompletionTokensDetails(BaseModel):
@@ -1306,6 +1316,16 @@ class CostMapEntry(BaseModel):
     cache_read_input_token_cost: float | None = None
     cache_creation_input_token_cost: float | None = None
     output_cost_per_reasoning_token: float | None = None
+    input_cost_per_query: float | None = None
+    output_cost_per_image: float | None = None
+    ocr_cost_per_page: float | None = None
+    input_cost_per_second: float | None = None
+    web_search_billing_unit: str | None = None
+    input_cost_per_audio_token: float | None = None
+    output_cost_per_audio_token: float | None = None
+    cache_read_input_audio_token_cost: float | None = None
+    search_context_cost_per_query: dict[str, float] | None = None
+    google_maps_grounding_cost_per_query: float | None = None
     supports_function_calling: bool | None = None
     supports_reasoning: bool | None = None
     supports_response_schema: bool | None = None
@@ -1416,7 +1436,10 @@ class LiteLLMParamsBody(BaseModel):
     output_cost_per_token: float | None = None
     cache_read_input_token_cost: float | None = None
     cache_creation_input_token_cost: float | None = None
-    output_cost_per_reasoning_token: float | None = None
+    input_cost_per_query: float | None = None
+    output_cost_per_image: float | None = None
+    ocr_cost_per_page: float | None = None
+    input_cost_per_second: float | None = None
     input_cost_per_token_priority: float | None = None
     output_cost_per_token_priority: float | None = None
     input_cost_per_token_balanced: float | None = None

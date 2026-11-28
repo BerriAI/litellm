@@ -12,6 +12,7 @@ write count, which none of these scenarios produce.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Final
 
 import openai
@@ -42,7 +43,6 @@ from llm_translation.cost_parity_backends import (
     AZURE_NANO_RESPONSES_API_OVERRIDE,
     BEDROCK_HAIKU,
     GEMINI_FLASH,
-    REPORTS_REASONING_SPLIT,
     VERTEX_FLASH,
 )
 from llm_translation.sdk_clients import NO_PROXY_CACHE, response_header
@@ -213,25 +213,29 @@ def _stored_then_deleted(*, stream: bool) -> Driver:
     it back by the id the create returned, delete it, and see it gone. The id is
     recorded the moment the provider hands it back (the response body, or the
     stream's response.created event), before any header or usage check, and the
-    delete runs in `finally`, so no stored response outlives the scenario. Retrieve
-    and delete bill nothing, which the attribution check proves by finding only the
-    create's row on the scenario key."""
+    delete runs in `finally`, so no stored response outlives the scenario. The
+    retrieve, delete and gone-check call ids ride on the turn as follow-up calls:
+    each may log a row of its own, which attribution requires to bill 0 to the
+    scenario's team and user, and no other row may appear on the key."""
 
     def drive(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
-        client: Final = clients.sdk.openai(key)
+        responses: Final = clients.sdk.openai(key).responses
         created: Final[list[str]] = []  # mutable-ok: holds the id the provider returned so `finally` can delete it
+        followed_up: Final[list[str]] = []  # mutable-ok: follow-up call ids, known only once each call answers
         send: Final = _streamed_stored_turn if stream else _stored_turn
         try:
             turn: Final = send(clients, key, model, f"Reply with one word. {unique_marker()}", created.append)
-            retrieved: Final = client.responses.retrieve(turn.request_id)
-            assert retrieved.status == "completed", f"stored response not retrievable as completed: {retrieved!r}"
+            retrieved: Final = responses.with_raw_response.retrieve(turn.request_id)
+            followed_up.append(response_header(retrieved.headers, CALL_ID) or "")
+            assert retrieved.parse().status == "completed", f"stored response not retrievable: {retrieved.parse()!r}"
         finally:
-            for response_id in created:
-                client.responses.delete(response_id)
+            deletions: Final = tuple(responses.with_raw_response.delete(response_id) for response_id in created)
+            followed_up.extend(response_header(deleted.headers, CALL_ID) or "" for deleted in deletions)
         with pytest.raises(openai.APIStatusError) as gone:
-            client.responses.retrieve(turn.request_id)
+            responses.retrieve(turn.request_id)
         assert 400 <= gone.value.status_code < 500, f"retrieve after delete expected a 4xx: {gone.value!r}"
-        return (turn,)
+        followed_up.append(response_header(gone.value.response.headers, CALL_ID) or "")
+        return (replace(turn, audit_call_ids=tuple(call_id for call_id in followed_up if call_id)),)
 
     return drive
 
@@ -300,7 +304,6 @@ def _both(
             drive=drive,
             capabilities=capabilities,
             variant=variant,
-            reasoning_split=deployment.provider in REPORTS_REASONING_SPLIT,
         )
 
     return build("default"), build("custom")
