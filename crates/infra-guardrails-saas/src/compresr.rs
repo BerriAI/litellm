@@ -11,8 +11,8 @@
 //! (not in the reference) and its `dynamic: true` default (the vendor default is false) are not
 //! used, and `latte_v1` with `dynamic` is refused at save time (the vendor answers 422). Not
 //! implemented: the retrieve tool the reference implementation injects so the model can fetch
-//! the original (it needs a bounded way to add a tool definition to a request, which the
-//! guardrail edits do not have), the batch endpoint and the streaming endpoint. Unverified:
+//! the original (deferred: needs response-side agentic loop), the batch endpoint and the
+//! streaming endpoint. Unverified:
 //! whether unknown request fields are rejected, prices (billing is per compressed token, nothing
 //! is reported in a priced unit, so no metering is declared).
 
