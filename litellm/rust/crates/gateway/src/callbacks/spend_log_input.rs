@@ -10,12 +10,17 @@ use std::time::SystemTime;
 
 use jiff::{Timestamp, tz::TimeZone};
 use litellm_callbacks::BudgetReservation;
+use litellm_callbacks_budgets::CustomerScopeSpend;
+use litellm_callbacks_spend_log::AccountingWindow;
 use litellm_gateway_inference::{
     CallType, ServedCall,
     record::{Charged, unix},
 };
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
+use litellm_redis_store::spend_counters::SpendCounter;
 use serde::Serialize;
+
+use super::customer;
 
 /// `cache_key` of a request the proxy's cache did not see.
 const CACHE_OFF: &str = "Cache OFF";
@@ -66,6 +71,10 @@ struct Identity<'a> {
 #[derive(Serialize)]
 struct RowRequest<'a> {
     row: Row<'a>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    customer_hierarchy: Vec<CustomerScopeSpend>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    customer_windows: Vec<AccountingWindow>,
 }
 
 /// A time of the call as the row builder reads a Python `datetime`: `raw` is `isoformat()` of
@@ -108,6 +117,18 @@ struct Metadata<'a> {
     user_api_key_project_id: Option<&'a str>,
     user_api_key_project_alias: Option<&'a str>,
     user_api_key_end_user_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_org_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_org_alias: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_team_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_team_alias: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_member_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_member_alias: Option<&'a str>,
     user_api_key_request_route: &'static str,
     model_group: &'a str,
     model_info: ModelInfo<'a>,
@@ -190,6 +211,10 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
     let deployment = &served.call.deployment;
     let model = deployment.params.model.as_str();
     let charged = served.charged;
+    let hierarchy = charged.customer_hierarchy.as_deref();
+    let organization = hierarchy.map(|h| &h.organization);
+    let team = hierarchy.and_then(|h| h.team());
+    let member = hierarchy.and_then(|h| h.member.as_ref());
     let now = SystemTime::now();
     let row = Row {
         call_type: served.call_type.into(),
@@ -217,6 +242,12 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
                 .as_ref()
                 .and_then(|project| project.alias.as_deref()),
             user_api_key_end_user_id: charged.end_user_id.as_deref(),
+            user_api_key_customer_org_id: organization.map(|scope| scope.id.as_str()),
+            user_api_key_customer_org_alias: organization.and_then(|scope| scope.alias.as_deref()),
+            user_api_key_customer_team_id: team.map(|scope| scope.id.as_str()),
+            user_api_key_customer_team_alias: team.and_then(|scope| scope.alias.as_deref()),
+            user_api_key_customer_member_id: member.map(|scope| scope.id.as_str()),
+            user_api_key_customer_member_alias: member.and_then(|scope| scope.alias.as_deref()),
             user_api_key_request_route: served.route,
             model_group: &served.call.model_group,
             model_info: ModelInfo { id: &deployment.id },
@@ -267,7 +298,37 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
                     .and_then(|entry| entry.window_reset_at.as_deref())
             })
             .collect(),
-        row: RowRequest { row },
+        row: RowRequest {
+            row,
+            customer_hierarchy: hierarchy
+                .into_iter()
+                .flat_map(customer::scopes)
+                .map(|(kind, scope)| CustomerScopeSpend {
+                    counter_key: SpendCounter::customer_lifetime(
+                        kind,
+                        &scope.id,
+                        scope.budget_reset_at,
+                    ),
+                    spend: scope.spend,
+                })
+                .collect(),
+            customer_windows: hierarchy
+                .into_iter()
+                .flat_map(customer::scopes)
+                .flat_map(|(kind, scope)| {
+                    scope.budget_limits.iter().filter_map(move |budget| {
+                        let window = customer::window(kind.clone(), scope, budget)?;
+                        Some(AccountingWindow {
+                            entity_type: window.entity_type,
+                            entity_id: window.entity_id,
+                            window_start: window.window_start?,
+                            window_duration: window.window_duration?,
+                            reset_at: budget.reset_at.map(|reset| reset.to_string()),
+                        })
+                    })
+                })
+                .collect(),
+        },
     };
     serde_json::to_value(input).ok()
 }

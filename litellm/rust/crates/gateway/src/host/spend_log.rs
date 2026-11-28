@@ -17,7 +17,7 @@ use chrono::DateTime;
 use futures_util::future::{BoxFuture, join_all};
 use litellm_auth_store::{KeyDatabase, TeamDatabase, UserDatabase};
 use litellm_callbacks::{HostCall, HostFault, HostReply};
-use litellm_callbacks_budgets::RowSpend;
+use litellm_callbacks_budgets::{CustomerWindow, RowSpend};
 use litellm_callbacks_spend_log::host::{
     AccountingContext, AfterCharge, AfterWrite, BatchAccounting, EnrichKeyIdentity,
     FailedTrackingAlert, IncrementSearchFreeTier, LoggedCost,
@@ -74,8 +74,36 @@ struct AccountingRequest {
     team_id: Option<String>,
     user_id: Option<String>,
     charges: bool,
+    built: Option<BuiltAccountingRow>,
+    #[serde(default)]
+    customer_windows: Vec<AccountingWindow>,
 }
 
+#[derive(Deserialize)]
+struct BuiltAccountingRow {
+    metadata: String,
+}
+
+#[derive(Default, Deserialize)]
+struct CustomerAttribution {
+    user_api_key_customer_org_id: Option<String>,
+    user_api_key_customer_team_id: Option<String>,
+    user_api_key_customer_member_id: Option<String>,
+}
+
+impl CustomerAttribution {
+    fn entities(self) -> Vec<(String, Option<String>)> {
+        [
+            ("customer_org_id", self.user_api_key_customer_org_id),
+            ("customer_team_id", self.user_api_key_customer_team_id),
+            ("customer_member_id", self.user_api_key_customer_member_id),
+        ]
+        .into_iter()
+        .filter(|(_, id)| id.is_some())
+        .map(|(key, id)| (key.to_owned(), id))
+        .collect()
+    }
+}
 #[derive(Deserialize)]
 struct Sources {
     sources: Vec<Vec<AuthObject>>,
@@ -288,6 +316,25 @@ impl RowSpend for Rows {
                 .flatten()
         })
     }
+
+    fn customer_window<'a>(&'a self, window: &'a CustomerWindow) -> BoxFuture<'a, Option<f64>> {
+        Box::pin(async move {
+            let start = DateTime::parse_from_rfc3339(window.window_start.as_deref()?)
+                .ok()?
+                .to_utc();
+            self.spend_logs
+                .window_seed(
+                    None,
+                    &window.entity_type,
+                    &window.entity_id,
+                    window.window_duration.as_deref(),
+                    start,
+                )
+                .await
+                .ok()
+                .flatten()
+        })
+    }
 }
 
 /// Answers the spend log callback's host calls from the gateway's database and auth cache, each
@@ -374,11 +421,36 @@ impl RustSpendLogHost {
                 }))
             }
             AccountingContext::NAME => {
-                let asked: AccountingRequest = parsed(request)?;
+                let asked: AccountingRequest = parse_request(request)?;
                 let Some(rows) = self.rows.as_ref().filter(|_| asked.charges) else {
                     return Ok(json!({}));
                 };
                 let now = jiff::Timestamp::now();
+                let customer_entities = asked
+                    .built
+                    .as_ref()
+                    .and_then(|row| serde_json::from_str::<CustomerAttribution>(&row.metadata).ok())
+                    .unwrap_or_default()
+                    .entities();
+                let customer_windows = asked
+                    .customer_windows
+                    .iter()
+                    .filter_map(|window| {
+                        let scope = window.entity_type.parse().ok()?;
+                        Some(CustomerWindow {
+                            counter_key: SpendCounter::customer_window(
+                                scope,
+                                &window.entity_id,
+                                &window.window_duration,
+                                window.window_start.parse().ok()?,
+                            ),
+                            entity_type: window.entity_type.clone(),
+                            entity_id: window.entity_id.clone(),
+                            window_duration: Some(window.window_duration.clone()),
+                            window_start: Some(window.window_start.clone()),
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 let accounting = join_all(
                     [
                         (windows::Entity::Key, asked.token),
@@ -407,8 +479,11 @@ impl RustSpendLogHost {
                 .await
                 .into_iter()
                 .flatten()
+                .chain(asked.customer_windows)
                 .collect::<Vec<_>>();
-                Ok(json!({ "windows": accounting }))
+                Ok(
+                    json!({ "windows": accounting, "customer_entities": customer_entities, "customer_windows": customer_windows }),
+                )
             }
             BUDGET_WINDOWS => {
                 let asked: Entities = parse_request(request)?;

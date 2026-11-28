@@ -24,6 +24,7 @@ use crate::host::RustRows;
 
 pub(super) use body::{end_user_id, fields as body_fields, references_provider_resource};
 pub(super) use model::model;
+pub(super) use head::customer_identity;
 
 /// Why one request goes to Python: the reason the client is told, and the setting or trait behind
 /// it, which only the log names.

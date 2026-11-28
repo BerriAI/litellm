@@ -27,8 +27,8 @@ use litellm_callbacks::{
     HookInput, HookOutput, Manifest, Patch, Selection, Subscription, Verdict, typed,
 };
 use litellm_callbacks_budgets::{
-    Admission, BudgetCounterSpend, BudgetPlan, BudgetReservation, Budgets, Check, Decision,
-    PlannedCounter, PyNumber, SpendReader, decide, post_call,
+    Admission, BudgetCounterSpend, BudgetPlan, BudgetReservation, Budgets, Check, CustomerWindow,
+    Decision, PlannedCounter, PyNumber, SpendReader, decide, post_call,
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{Credential, Named, Team, record::BudgetWindow};
@@ -42,7 +42,7 @@ use litellm_router_core::Router;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
 
-use super::{Registered, budget_price, budgets, hosted, windows};
+use super::{Registered, budget_price, budgets, customer, hosted, windows};
 use crate::host::{FreeModels, RustRows};
 
 pub(crate) const NAME: &str = "budget_check";
@@ -227,6 +227,7 @@ struct Held {
 struct Window {
     start: String,
     reset_at: Option<String>,
+    customer: Option<CustomerWindow>,
 }
 
 fn held_window(
@@ -259,6 +260,7 @@ fn held_window(
         window: Some(Window {
             start,
             reset_at: window.reset_at.map(|reset| reset.to_string()),
+            customer: None,
         }),
     })
 }
@@ -266,6 +268,7 @@ fn held_window(
 /// The budgets one request's caller is checked against.
 pub struct Budgeted {
     held: Vec<Held>,
+    customers: Vec<Held>,
     reservation: Arc<Mutex<Option<Hold>>>,
     team_id: Option<String>,
 }
@@ -378,8 +381,60 @@ fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
             }),
         );
     }
+    let customers = identity
+        .customer_hierarchy
+        .as_deref()
+        .into_iter()
+        .flat_map(customer::scopes)
+        .flat_map(|(kind, scope)| {
+            let lifetime = scope.max_budget.map(|max_budget| {
+                let counter =
+                    SpendCounter::customer_lifetime(kind.clone(), &scope.id, scope.budget_reset_at);
+                Held {
+                    planned: PlannedCounter {
+                        counter_key: counter.key(),
+                        entity_type: kind.to_string(),
+                        entity_id: scope.id.clone(),
+                        spend_log_entity_id: Some(scope.id.clone()),
+                        fallback_spend: scope.spend,
+                        max_budget,
+                    },
+                    counter,
+                    fallback_spend: scope.spend,
+                    max_budget,
+                    entities: Vec::new(),
+                    window: None,
+                }
+            });
+            lifetime
+                .into_iter()
+                .chain(scope.budget_limits.iter().filter_map(move |budget| {
+                    let window = customer::window(kind.clone(), scope, budget)?;
+                    Some(Held {
+                        planned: PlannedCounter {
+                            counter_key: window.counter_key.key(),
+                            entity_type: window.entity_type.clone(),
+                            entity_id: window.entity_id.clone(),
+                            spend_log_entity_id: Some(window.entity_id.clone()),
+                            fallback_spend: 0.0,
+                            max_budget: budget.max_budget,
+                        },
+                        counter: window.counter_key.clone(),
+                        fallback_spend: 0.0,
+                        max_budget: budget.max_budget,
+                        entities: Vec::new(),
+                        window: Some(Window {
+                            start: window.window_start.clone()?,
+                            reset_at: budget.reset_at.map(|reset| reset.to_string()),
+                            customer: Some(window),
+                        }),
+                    })
+                }))
+        })
+        .collect();
     Budgeted {
         held,
+        customers,
         reservation: Default::default(),
         team_id: identity
             .affiliation
@@ -487,10 +542,58 @@ impl BudgetCheck {
         body: Option<&Map<String, Value>>,
         budgeted: &Budgeted,
     ) -> HookOutput {
-        if model.is_some_and(|model| self.free.is_free(model)) {
+        let customer_spends = join_all(budgeted.customers.iter().map(|held| async {
+            match held
+                .window
+                .as_ref()
+                .and_then(|window| window.customer.as_ref())
+            {
+                Some(window) => self.spend.current_customer_window(window).await,
+                None => {
+                    self.spend
+                        .current_customer_lifetime(&held.counter, held.fallback_spend)
+                        .await
+                }
+            }
+        }))
+        .await;
+        let customers = || budgeted.customers.iter().zip(&customer_spends);
+        if let Some((held, spend)) = customers()
+            .filter_map(|(held, spend)| {
+                spend
+                    .filter(|spend| *spend >= held.max_budget)
+                    .map(|spend| (held, spend))
+            })
+            .min_by_key(|(held, _)| held.window.is_some())
+        {
+            let message = format!(
+                "ExceededBudget: {}={} over budget. Spend={spend}, Budget={}.",
+                held.planned.entity_type, held.planned.entity_id, held.max_budget,
+            );
+            return Ok(Some(Verdict::Abort(over_budget(Map::from_iter([
+                ("message".to_owned(), Value::String(message)),
+                (
+                    "entity_type".to_owned(),
+                    Value::String(held.planned.entity_type.clone()),
+                ),
+                (
+                    "entity_id".to_owned(),
+                    Value::String(held.planned.entity_id.clone()),
+                ),
+            ])))));
+        }
+        if customer_spends.iter().any(Option::is_none) {
+            return Ok(Some(Verdict::Abort(Abort::new(
+                503,
+                "Customer budget spend could not be verified",
+            ))));
+        }
+        let free = model.is_some_and(|model| self.free.is_free(model));
+        if free && budgeted.customers.is_empty() {
             return Ok(None);
         }
-        let spends = join_all(budgeted.held.iter().map(|held| async {
+        let ordinary = budgeted.held.iter().filter(|_| !free);
+        let spends = join_all(ordinary.clone().map(|held| async {
             match &held.window {
                 Some(window) => {
                     self.spend
@@ -505,9 +608,8 @@ impl BudgetCheck {
             }
         }))
         .await;
-        let mut checks = budgeted
-            .held
-            .iter()
+        let mut checks = ordinary
+            .clone()
             .zip(spends.iter().copied())
             .flat_map(|(held, spend)| {
                 held.entities
@@ -530,7 +632,7 @@ impl BudgetCheck {
         let Some((reserve, body)) = self.reserve.as_ref().zip(body) else {
             return Ok(None);
         };
-        if budgeted.held.is_empty()
+        if (budgeted.held.is_empty() && budgeted.customers.is_empty())
             || record::read(|entries| entries.call_type) != Some(Some(CallType::AnthropicMessages))
         {
             return Ok(None);
@@ -548,10 +650,10 @@ impl BudgetCheck {
         let Some(max) = bound.max.filter(|max| max.is_finite() && *max > 0.0) else {
             return Ok(None);
         };
-        let pairs = budgeted
-            .held
-            .iter()
-            .zip(spends)
+        let pairs = customers()
+            .filter(|(held, _)| held.window.is_some())
+            .filter_map(|(held, spend)| Some((held, (*spend)?)))
+            .chain(ordinary.zip(spends))
             .filter(|(held, _)| {
                 held.max_budget > 0.0
                     && (held.window.is_some()

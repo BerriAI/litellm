@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use litellm_python_compat::repr::to_str;
 use litellm_redis_client::{Declared, Expiry, RedisBatch, commands};
 
-pub use self::keys::{NotASpendCounter, SpendCounter};
+pub use self::keys::{CustomerScope, NotASpendCounter, SpendCounter};
 pub use self::types::{LostSeed, Reading};
 use crate::{
     Error, Number, Pending, RequestRedis, Send,

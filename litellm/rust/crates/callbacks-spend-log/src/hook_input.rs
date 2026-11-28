@@ -11,7 +11,7 @@
 
 use litellm_callbacks_budgets::CustomerScopeSpend;
 use litellm_redis_store::spend_counters::SpendCounter;
-use litellm_spend_log_row::RowConfig;
+use litellm_spend_log_row::{AccountingWindow, RowConfig};
 use litellm_spend_log_writer::Retention;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::Value;
@@ -150,6 +150,7 @@ pub struct RowRequest {
     pub committed_tracked: Option<Vec<SpendCounter>>,
     /// `user_api_key_customer_hierarchy`'s scopes, settled first by the counter step.
     pub customer_hierarchy: Vec<CustomerScopeSpend>,
+    pub customer_windows: Vec<AccountingWindow>,
     /// `request_customer_cost_margin` over the row's request: the fraction its customer is
     /// surcharged, which reads the gateway's `cost_margin_config` and so is resolved by the
     /// derivation. `None` when the request runs for no customer.

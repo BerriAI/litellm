@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use litellm_callbacks::BudgetReservation;
-use litellm_gateway_auth_core::record::Label;
+use litellm_gateway_auth_core::{customer::CustomerHierarchy, record::Label};
 use serde_json::{Map, Value};
 
 use super::{AttemptRecord, CallFailure, RequestFacts, ServedDeployment, ServedMessage};
@@ -110,6 +110,7 @@ pub struct Charged {
     pub metadata: Option<Map<String, Value>>,
 
     pub end_user_max_budget: Option<f64>,
+    pub customer_hierarchy: Option<Box<CustomerHierarchy>>,
 }
 
 /// One call as it stands.

@@ -93,6 +93,8 @@ pub struct AccountingContext {
     pub end_user_id: Option<String>,
     /// The row charges a cost, so the customer and budget windows are resolved.
     pub charges: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub customer_windows: Vec<AccountingWindow>,
     /// The request carried no committed twins and charges a positive cost, so the host warms
     /// them (`warm_committed_counter_keys`) when committed spend is tracked.
     pub warm_committed: bool,

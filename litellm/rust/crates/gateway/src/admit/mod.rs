@@ -498,6 +498,28 @@ impl Admit {
         (body, Some(fields))
     }
 
+    async fn with_customer(
+        &self,
+        caller: Authenticated<RustRows>,
+        identity: &litellm_gateway_auth_core::customer::CustomerIdentity,
+    ) -> Result<Authenticated<RustRows>, Reason> {
+        let EndUsers::Store(store) = &self.end_users else {
+            return Err(Reason::new(Refused::Credential, "customer_hierarchy"));
+        };
+        let caller = store
+            .with_customer_hierarchy(Caller::clone(&caller), identity)
+            .await
+            .map_err(|_| Reason::new(Refused::Credential, "customer_hierarchy"))?;
+        if caller
+            .customer_hierarchy
+            .as_deref()
+            .is_none_or(|hierarchy| !crate::callbacks::customer::supported(hierarchy))
+        {
+            return Err(Reason::new(Refused::Credential, "customer_policy"));
+        }
+        Ok(caller.into())
+    }
+
     /// The body is read only for a request that passes every other check, and parsed once: an
     /// admitted request carries it parsed, as the [`JsonObject`] the route takes. A refused request
     /// keeps the bytes the client sent and carries nothing more. A JWT is the one caller whose
@@ -535,6 +557,10 @@ impl Admit {
         {
             return Ok(Request::from_parts(parts, body));
         }
+        let customer = match checks::customer_identity(&parts.headers) {
+            Ok(customer) => customer,
+            Err(reason) => return Err(refused(parts, body, reason)),
+        };
         let body_first = self.auth.reads_model(&parts);
         let (body, read_first) = match body_first {
             true => {
@@ -598,17 +624,28 @@ impl Admit {
             return Err(refuse(parts, body, reason));
         }
         let authenticated = match authenticated {
-            Ok(caller) => match self.with_end_user(caller, &fields).await {
-                Ok(caller) => {
-                    match Box::pin(self.budget_fallback(&caller, &fields, parts.uri.path())).await {
-                        Ok(Some(rewritten)) => fields = rewritten,
-                        Ok(None) => {}
-                         Err(reason) => return Err(refuse(parts, body, reason)),
+            Ok(caller) => {
+                let caller = match customer.as_ref() {
+                    Some(identity) => match Box::pin(self.with_customer(caller, identity)).await {
+                        Ok(caller) => caller,
+                        Err(reason) => return Err(refuse(parts, body, reason)),
+                    },
+                    None => caller,
+                };
+                match self.with_end_user(caller, &fields).await {
+                    Ok(caller) => {
+                        match Box::pin(self.budget_fallback(&caller, &fields, parts.uri.path()))
+                            .await
+                        {
+                            Ok(Some(rewritten)) => fields = rewritten,
+                            Ok(None) => {}
+                            Err(reason) => return Err(refuse(parts, body, reason)),
+                        }
+                        Some(caller)
                     }
-                    Some(caller)
+                    Err(reason) => return Err(refuse(parts, body, reason)),
                 }
-                Err(reason) => return Err(refuse(parts, body, reason)),
-            },
+            }
             Err(_) => None,
         };
         if let Some(owed) = authenticated

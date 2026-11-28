@@ -9,6 +9,7 @@
 pub mod budget_check;
 mod budget_price;
 pub(crate) mod budgets;
+pub(crate) mod customer;
 mod fields;
 pub mod flushing;
 pub mod hosted;

@@ -670,11 +670,16 @@ def _provider_response(proxies: Proxies, identity: Identity) -> None:
 
 
 def _send(
-    client: httpx.Client, identity: Identity, end_user: str | None = None, model: str = "metered"
+    client: httpx.Client,
+    identity: Identity,
+    end_user: str | None = None,
+    model: str = "metered",
+    *,
+    customer: dict[str, str] | None = None,
 ) -> httpx.Response:
     return client.post(
         "/v1/messages",
-        headers={"Authorization": f"Bearer {identity.token}", "anthropic-version": "2023-06-01"},
+        headers={"Authorization": f"Bearer {identity.token}", "anthropic-version": "2023-06-01", **(customer or {})},
         json={
             "model": model,
             "messages": [{"role": "user", "content": "Hello"}],
@@ -682,6 +687,126 @@ def _send(
             **({"metadata": {"user_id": end_user}} if end_user is not None else {}),
         },
     )
+
+
+def _customer_outcome(
+    proxies: Proxies, client: httpx.Client, actual_cost: float, budget: str, *, delegated: bool = False
+) -> tuple[int, float, float] | None:
+    window: Final = budget != "lifetime"
+    identity: Final = _identity(proxies.database, Case(owner=True))
+    org: Final = f"customer-org-{identity.user}"
+    team: Final = f"customer-team-{identity.user}"
+    member: Final = f"customer-member-{identity.user}"
+    hashed: Final = hashlib.sha256(identity.token.encode()).hexdigest()
+    start: Final = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=20)
+    saved_start: Final = start - timedelta(hours=1) if budget == "rolled-window" else start
+    saved_reset: Final = saved_start + timedelta(hours=1)
+    limits: Final = (
+        [
+            {
+                "budget_duration": "1h",
+                "max_budget": 1.0,
+                "reset_at": saved_reset.isoformat(),
+                "window_start": saved_start.isoformat(),
+            }
+        ]
+        if window
+        else []
+    )
+    with psycopg.connect(proxies.database) as connection:
+        connection.execute(
+            """INSERT INTO "LiteLLM_BudgetTable"
+               (budget_id, max_budget, budget_limits, created_by, updated_by, updated_at)
+               VALUES (%s, %s, %s, 'parity', 'parity', NOW())""",
+            (team, None if window else 1.0, Jsonb(limits)),
+        )
+        connection.execute(
+            """INSERT INTO "LiteLLM_CustomerOrganizationTable" (customer_org_id, alias, created_by, updated_by)
+               VALUES (%s, %s, 'parity', 'parity')""",
+            (org, org),
+        )
+        connection.execute(
+            """INSERT INTO "LiteLLM_CustomerTeamTable"
+               (customer_team_id, parent_org_id, alias, budget_id, created_by, updated_by)
+               VALUES (%s, %s, 'parity team', %s, 'parity', 'parity')""",
+            (team, org, team),
+        )
+        connection.execute(
+            """INSERT INTO "LiteLLM_CustomerMemberTable"
+               (customer_member_id, parent_org_id, parent_team_ids, created_by, updated_by)
+               VALUES (%s, %s, ARRAY[%s], 'parity', 'parity')""",
+            (member, org, team),
+        )
+    headers: Final = {
+        "x-litellm-customer-org-alias": org,
+        "x-litellm-customer-member-id": member,
+        "x-litellm-customer-team-id": team,
+    }
+    lifetime: Final = f"spend:customer_team:{team}:lifetime"
+    checked_counter: Final = f"spend:customer_team:{team}:window:1h@{start.isoformat()}" if window else lifetime
+    if budget == "rolled-window":
+        proxies.redis.set(f"spend:customer_team:{team}:window:1h@{saved_start.isoformat()}", 1.0)
+    _provider_response(proxies, identity)
+    admitted: Final = _send(client, identity, customer=headers)
+    if delegated:
+        assert admitted.status_code == 501, admitted.text
+        assert admitted.json()["error"]["code"] == "credential"
+        return None
+    assert admitted.status_code == 200, admitted.text
+    redis_spend: Final = eventually(
+        lambda: float(proxies.redis.get(checked_counter) or 0), lambda spend: spend == pytest.approx(actual_cost)
+    )
+    persisted: Final = eventually(
+        lambda: read_rows(
+            """SELECT o.spend AS org, t.spend AS team, m.spend AS member
+               FROM "LiteLLM_CustomerOrganizationTable" o
+               JOIN "LiteLLM_CustomerTeamTable" t ON t.parent_org_id = o.customer_org_id
+               JOIN "LiteLLM_CustomerMemberTable" m ON m.parent_org_id = o.customer_org_id
+               WHERE o.customer_org_id = %s""",
+            (org,),
+            database_url=proxies.database,
+        )[0],
+        lambda spend: spend == pytest.approx(dict.fromkeys(("org", "team", "member"), actual_cost)),
+    )
+    if window:
+        window_rows: Final = eventually(
+            lambda: read_rows(
+                """SELECT spend FROM "LiteLLM_BudgetWindowSpend"
+                   WHERE entity_type = 'customer_team' AND entity_id = %s AND window_duration = '1h'""",
+                (team,),
+                database_url=proxies.database,
+            ),
+            lambda rows: rows == [{"spend": pytest.approx(actual_cost)}],
+        )
+        assert window_rows == [{"spend": pytest.approx(actual_cost)}]
+    rows: Final = read_rows(
+        'SELECT metadata FROM "LiteLLM_SpendLogs" WHERE api_key = %s', (hashed,), database_url=proxies.database
+    )
+    assert len(rows) == 1
+    metadata: Final = rows[0]["metadata"]
+    assert isinstance(metadata, dict)
+    assert (
+        metadata["user_api_key_customer_org_id"],
+        metadata["user_api_key_customer_org_alias"],
+        metadata["user_api_key_customer_team_id"],
+        metadata["user_api_key_customer_team_alias"],
+        metadata["user_api_key_customer_member_id"],
+    ) == (org, org, team, "parity team", member)
+    proxies.redis.set(checked_counter, 1.0)
+    refused: Final = _send(client, identity, customer=headers)
+    assert refused.status_code == 422, refused.text
+    assert proxies.redis.get(checked_counter) == b"1.0"
+    return refused.status_code, redis_spend, float(persisted["team"])
+
+
+@pytest.mark.parametrize("budget", ["lifetime", "window", "rolled-window"])
+def test_customer_hierarchy_budget_and_attribution(proxies: Proxies, actual_cost: float, budget: str) -> None:
+    with _paused_between_sweeps(proxies.rust_pid, proxies.redis):
+        python: Final = _customer_outcome(proxies, proxies.python, actual_cost, budget)
+        assert python is not None
+    with _paused_between_sweeps(proxies.python_pid, proxies.redis):
+        rust: Final = _customer_outcome(proxies, proxies.rust, actual_cost, budget, delegated=budget != "lifetime")
+        assert rust == (pytest.approx(python) if budget == "lifetime" else None)
 
 
 @pytest.mark.parametrize("proxies", ["region"], indirect=True)

@@ -130,6 +130,27 @@ impl SpendReader {
             .map(Number::as_f64)
     }
 
+    pub async fn current_customer_lifetime(
+        &self,
+        counter: &SpendCounter,
+        recorded: f64,
+    ) -> Option<f64> {
+        let _locks = self.store.lock_seeds(std::slice::from_ref(counter)).await;
+        let reading = self.store.read(counter).await.ok()?;
+        if self.store.has_redis() && matches!(reading, Reading::Memory(_)) {
+            return None;
+        }
+        let spend = match reading.value() {
+            Some(spend) => spend,
+            None => self
+                .store
+                .seed(counter, Number::Float(recorded), LostSeed::Answer)
+                .await
+                .ok()?,
+        };
+        Some(recorded.max(spend.as_f64()))
+    }
+
     async fn read_cached_spend(&self, counter: &SpendCounter) -> Option<f64> {
         let read = self.store.read(counter).await.ok()?;
         read.value().map(Number::as_f64)

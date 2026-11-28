@@ -77,7 +77,7 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
                 project,
             },
         end_user,
-        customer_hierarchy: _,
+        customer_hierarchy,
     } = &**identity;
     let (key_hash, key_alias, user_id, budget, budget_reset_at, metadata) = match credential {
         Credential::MasterKey => (
@@ -124,6 +124,7 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
         budget_reset_at,
         metadata,
         end_user_max_budget: end_user.as_ref().and_then(|end_user| end_user.budget.max),
+        customer_hierarchy: customer_hierarchy.clone(),
     }
 }
 
