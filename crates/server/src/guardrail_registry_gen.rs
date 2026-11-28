@@ -170,6 +170,10 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         Arc::new(litellm_infra_guardrails_local::llm_judge::LlmAsAJudgeDriver::new()),
     )?;
     let registry = registry.register(
+        &["semantic_guard"],
+        Arc::new(litellm_infra_guardrails_local::semantic_guard::SemanticGuardDriver::new()),
+    )?;
+    let registry = registry.register(
         &["llama_guard", "llamaguard_moderations"],
         Arc::new(litellm_infra_guardrails_local::llama_guard::LlamaGuardDriver::new()),
     )?;

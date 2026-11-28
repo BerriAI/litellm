@@ -136,7 +136,7 @@ fn joined(input: &GuardrailInput) -> String {
 
 /// The turn under judgement: the last user message of a request (the texts when the call has no
 /// structured conversation), the joined texts of a response.
-fn subject(input: &GuardrailInput) -> String {
+pub(crate) fn subject(input: &GuardrailInput) -> String {
     match (input.direction, input.structured_messages.as_deref()) {
         (Direction::Request, Some(messages)) => messages
             .iter()
@@ -157,7 +157,7 @@ fn score_of(reply: &str) -> Option<f64> {
     (0.0..=100.0).contains(&score).then_some(score)
 }
 
-fn failure_of(error: ModelCallError) -> DriverFailure {
+pub(crate) fn failure_of(error: ModelCallError) -> DriverFailure {
     match error {
         ModelCallError::Rejected => DriverFailure::Error,
         ModelCallError::Unavailable | ModelCallError::Timeout => DriverFailure::Unreachable,

@@ -12,5 +12,6 @@ pub mod llama_guard;
 pub mod llm_judge;
 pub mod mcp_security;
 pub mod prompt_injection;
+pub mod semantic_guard;
 pub mod sensitive_routing;
 pub mod tool_permission;
