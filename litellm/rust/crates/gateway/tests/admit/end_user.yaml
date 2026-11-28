@@ -81,9 +81,7 @@ requests:
   - name: a key naming an end user held to a region
     headers: {authorization: Bearer sk-bare}
     body: {model: claude, max_tokens: 16, messages: [], metadata: {user_id: eu-region}}
-    expect: python
-    reason: body
-    over: allowed_model_region
+    expect: rust
 
   - name: an end user over its budget named with space the proxy strips
     headers: {authorization: Bearer sk-bare}

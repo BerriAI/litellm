@@ -1364,7 +1364,7 @@ mod tests {
     #[case::soft_budget(json!({"soft_budget": 1.0}), "soft_budget")]
     #[case::budget_duration(json!({"budget_duration": "30d"}), "budget_duration")]
     #[case::model_max_budget(json!({"model_max_budget": {"claude": 1}}), None::<&str>)]
-    #[case::model_aliases(json!({"model_id": 7}), "model_id")]
+    #[case::model_aliases(json!({"model_id": 7}), None::<&str>)]
     #[case::router_settings(json!({"router_settings": {"a": 1}}), "router_settings")]
     #[case::tpm_limit(json!({"tpm_limit": 100}), "tpm_limit")]
     #[case::rpm_limit(json!({"rpm_limit": 10}), "rpm_limit")]

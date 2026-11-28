@@ -18,7 +18,7 @@ use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::{Auth, Authenticated, Preauthenticated};
-use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, authz::ModelList};
+use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, Team, authz::ModelList};
 use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
 use litellm_redis_store::model_budgets::Scope;
 use litellm_router_core::{
@@ -233,6 +233,55 @@ impl Admit {
             None => host::auth::layers(caller).all(|layer| layer.list() == ModelList::Every),
         };
         (!allowed).then(|| Reason::new(Refused::Credential, "models"))
+    }
+
+    fn team_alias(
+        &self,
+        caller: &Authenticated<NativeRows>,
+        fields: &mut Fields,
+    ) -> Result<(), Reason> {
+        let (Some(Team::Row(team)), Some(requested)) = (
+            caller.affiliation.holder.team(),
+            fields.get("model").and_then(Value::as_str),
+        ) else {
+            return Ok(());
+        };
+        let settings = team
+            .router_settings
+            .as_ref()
+            .and_then(|settings| settings.model_group_alias.as_ref());
+        let settings_target = |model: &str| {
+            let entry = settings?.get(model)?;
+            entry
+                .get("model")
+                .unwrap_or(entry)
+                .as_str()
+                .filter(|name| !name.is_empty())
+        };
+        let model = settings_target(requested).unwrap_or(requested);
+        let registry = self.router.registry();
+        let table_target = team
+            .litellm_model_table
+            .as_ref()
+            .and_then(|table| table.model_aliases.get(model));
+        let model = match table_target {
+            Some(target) if target.starts_with(&format!("model_name_{}_", team.team_id)) => {
+                if registry.group(target).is_some() {
+                    return Err(Reason::new(Refused::Model, "team_scoped_alias"));
+                }
+                model
+            }
+            Some(target) => target,
+            None => model,
+        };
+        let model = settings_target(model).unwrap_or(model);
+        if model != requested {
+            if registry.group(model).is_none() && registry.alias_of(model).is_none() {
+                return Err(Reason::new(Refused::Model, "team_alias_target"));
+            }
+            fields.insert("model".to_owned(), Value::from(model));
+        }
+        Ok(())
     }
 
     /// Select and check the final body before inference runs any reservation or routing hooks.
@@ -513,6 +562,11 @@ impl Admit {
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
+        if let Ok(caller) = &authenticated
+            && let Err(reason) = self.team_alias(caller, &mut fields)
+        {
+            return Err(refused(parts, body, reason));
+        }
         if let Some(reason) = checks::body_fields(&self, &fields) {
             return Err(refuse(parts, body, reason));
         }

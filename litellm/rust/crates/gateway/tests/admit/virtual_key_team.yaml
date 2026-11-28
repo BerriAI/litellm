@@ -32,11 +32,12 @@ teams:
   windowed: {budget_limits: [{budget_duration: 30d, max_budget: 5}]}
   per_model: {model_max_budget: {claude: 2}, model_spend: {claude: 1}}
   router_override: {router_settings: {timeout: 3}}
+  router_alias: {router_settings: {model_group_alias: {friendly: claude}}}
 
 rows:
   - LiteLLM_BudgetTable: {budget_id: member-default, max_budget: 5, created_by: test, updated_by: test}
   - LiteLLM_BudgetTable: {budget_id: member-per-model, max_budget: 5, model_max_budget: {claude: 1}, created_by: test, updated_by: test}
-  - LiteLLM_ModelTable: {id: 7, aliases: {friendly: claude}, created_by: test, updated_by: test}
+  - LiteLLM_ModelTable: {id: 7, aliases: {friendly: claude, gone: unknown}, created_by: test, updated_by: test}
   - LiteLLM_TeamTable: {team_id: aliased, model_id: 7, created_at: "2026-11-01T00:00:00Z", updated_at: "2026-11-01T00:00:00Z"}
 
 users:
@@ -65,6 +66,7 @@ keys:
   sk-windowed: {team_id: windowed}
   sk-per-model: {team_id: per_model}
   sk-router-override: {team_id: router_override}
+  sk-router-alias: {team_id: router_alias}
   sk-aliased: {team_id: aliased}
 
 requests:
@@ -94,10 +96,20 @@ requests:
 
   - name: a key in a team that names a model alias table
     headers: {authorization: Bearer sk-aliased}
-    body: {model: claude, max_tokens: 16, messages: []}
+    body: {model: friendly, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: an alias whose team table target is missing
+    headers: {authorization: Bearer sk-aliased}
+    body: {model: gone, max_tokens: 16, messages: []}
     expect: python
-    reason: credential
-    over: model_id
+    reason: model
+    over: team_alias_target
+
+  - name: a key in a team with a saved router model group alias
+    headers: {authorization: Bearer sk-router-alias}
+    body: {model: friendly, max_tokens: 16, messages: []}
+    expect: rust
 
   - name: a key in a team that holds nothing else
     headers: {authorization: Bearer sk-plain}

@@ -230,8 +230,8 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         budget_limits: _,
         model_max_budget: _,
         model_spend: _,
-        model_id,
-        litellm_model_table,
+        model_id: _,
+        litellm_model_table: _,
         router_settings,
         blocked,
         access_group_ids,
@@ -244,8 +244,11 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         member_max_budget: _,
         member_budget_extras,
     } = team;
-    let litellm_model_table = &litellm_model_table.is_some();
-    let router_settings = &router_settings.is_some();
+    let router_settings = &router_settings.as_ref().is_some_and(|settings| {
+        let mut unsupported = settings.clone();
+        unsupported.model_group_alias = None;
+        unsupported != Default::default()
+    });
     let object_permission = &object_permission.is_some();
     let metadata = &metadata.is_some();
     carried![
@@ -259,8 +262,6 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         max_budget,
         soft_budget,
         budget_duration,
-        model_id,
-        litellm_model_table,
         router_settings,
         blocked,
         access_group_ids,

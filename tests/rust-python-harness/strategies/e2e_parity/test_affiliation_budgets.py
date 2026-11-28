@@ -207,6 +207,24 @@ def proxies(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureReq
     remove_environment: Final = () if uses_redis else tuple(name for name in os.environ if name.startswith("REDIS_"))
     with recording_service() as upstream, private_state(directory, os.environ) as state, httpx.Client() as unused:
         upstream.expected_requests = None
+        regional_models: Final = (
+            f"""  - model_name: regional
+    litellm_params:
+      model: anthropic/{MODEL}
+      api_key: regional-eu
+      api_base: {upstream.base_url}
+      region_name: eu
+  - model_name: regional
+    litellm_params:
+      model: anthropic/{MODEL}
+      api_key: regional-us
+      api_base: {upstream.base_url}
+      region_name: us
+"""
+            if variant == "region"
+            else ""
+        )
+        pre_call_checks: Final = "  enable_pre_call_checks: true\n" if variant == "region" else ""
         config.write_text(
             f"""model_list:
   - model_name: metered
@@ -228,8 +246,8 @@ def proxies(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureReq
       api_base: {upstream.base_url}
     model_info:
       id: budget-secondary-id
-router_settings:
-  model_group_alias:
+{regional_models}router_settings:
+{pre_call_checks}  model_group_alias:
     metered-alias: metered
     budget-secondary-alias: budget-secondary
   fallbacks:
@@ -664,6 +682,69 @@ def _send(
             **({"metadata": {"user_id": end_user}} if end_user is not None else {}),
         },
     )
+
+
+@pytest.mark.parametrize("proxies", ["region"], indirect=True)
+@pytest.mark.parametrize("region", ["eu", "us"])
+def test_end_user_region_selects_the_matching_deployment(proxies: Proxies, region: str) -> None:
+    identity: Final = _identity(proxies.database, Case(owner=True))
+    end_user: Final = f"regional-{identity.user}"
+    with psycopg.connect(proxies.database) as connection:
+        connection.execute(
+            'INSERT INTO "LiteLLM_EndUserTable" (user_id, allowed_model_region) VALUES (%s, %s)',
+            (end_user, region),
+        )
+    _provider_response(proxies, identity)
+    with _paused_between_sweeps(proxies.rust_pid, proxies.redis):
+        python_before: Final = len(proxies.upstream.requests)
+        python: Final = _send(proxies.python, identity, end_user, "regional")
+        assert python.status_code == 200, python.text
+        assert len(proxies.upstream.requests) == python_before + 1
+        python_deployment: Final = proxies.upstream.requests[-1].headers["x-api-key"]
+    with _paused_between_sweeps(proxies.python_pid, proxies.redis):
+        rust_before: Final = len(proxies.upstream.requests)
+        rust: Final = _send(proxies.rust, identity, end_user, "regional")
+        assert rust.status_code == 200, rust.text
+        assert len(proxies.upstream.requests) == rust_before + 1
+        rust_deployment: Final = proxies.upstream.requests[-1].headers["x-api-key"]
+    assert (python_deployment, rust_deployment) == (f"regional-{region}", f"regional-{region}")
+
+
+@pytest.mark.parametrize(
+    ("kind", "model"),
+    [("table", "friendly"), ("settings", "friendly"), ("combined", "friendly"), ("deleted", "metered")],
+)
+def test_team_aliases_route_to_the_python_target(proxies: Proxies, kind: str, model: str) -> None:
+    identity: Final = _identity(proxies.database, Case())
+    assert identity.team is not None
+    table: Final = {
+        "table": {"friendly": "metered"},
+        "combined": {"via-table": "metered"},
+        "deleted": {"metered": f"model_name_{identity.team}_deleted"},
+    }.get(kind, {})
+    settings: Final = {
+        "settings": {"model_group_alias": {"friendly": {"model": "metered", "hidden": True}}},
+        "combined": {"model_group_alias": {"friendly": "via-table"}},
+    }.get(kind, {})
+    with psycopg.connect(proxies.database) as connection:
+        model_id: Final = connection.execute(
+            """INSERT INTO "LiteLLM_ModelTable" (aliases, created_by, updated_by, updated_at)
+               VALUES (%s, 'parity', 'parity', NOW()) RETURNING id""",
+            (Jsonb(table),),
+        ).fetchone()
+        assert model_id is not None
+        connection.execute(
+            'UPDATE "LiteLLM_TeamTable" SET model_id = %s, router_settings = %s WHERE team_id = %s',
+            (model_id[0], Jsonb(settings), identity.team),
+        )
+    _provider_response(proxies, identity)
+    with _paused_between_sweeps(proxies.rust_pid, proxies.redis):
+        python: Final = _send(proxies.python, identity, model=model)
+    with _paused_between_sweeps(proxies.python_pid, proxies.redis):
+        rust: Final = _send(proxies.rust, identity, model=model)
+    assert python.status_code == 200, python.text
+    assert rust.status_code == 200, rust.text
+    assert rust.headers["x-litellm-model-id"] == python.headers["x-litellm-model-id"]
 
 
 def _model_budget_identity(

@@ -155,7 +155,7 @@ pub(crate) fn unserved_end_user(end_user: &EndUserRecord) -> Option<&'static str
         tpd_limit,
         max_parallel_requests,
         budget_duration,
-        allowed_model_region,
+        allowed_model_region: _,
         budget_extras,
     } = end_user;
     let object_permission = &object_permission.is_some();
@@ -172,7 +172,6 @@ pub(crate) fn unserved_end_user(end_user: &EndUserRecord) -> Option<&'static str
                 tpd_limit,
                 max_parallel_requests,
                 budget_duration,
-                allowed_model_region,
             ]
         })
 }
@@ -242,9 +241,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_region(json!({"allowed_model_region": "eu"}), Some(ModelRegion::Eu), Some("allowed_model_region"))]
+    #[case::a_region(json!({"allowed_model_region": "eu"}), Some(ModelRegion::Eu), None)]
     #[case::null(json!({"allowed_model_region": null}), None, None)]
-    fn an_end_users_region_is_read_but_not_enforced(
+    fn an_end_users_region_is_read_and_admitted(
         #[case] columns: Value,
         #[case] region: Option<ModelRegion>,
         #[case] field: Option<&str>,

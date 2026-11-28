@@ -76,7 +76,14 @@ impl<A: RouteAttempt> RouterHost for RustRouterHost<'_, A> {
         _ctx: &RoutingContext<'_>,
         candidates: &[Arc<Deployment>],
     ) -> Result<PreCallFacts, litellm_router_core::Error> {
-        Ok(precall::facts(self.windows, self.prompt, &self.prompt_tokens, candidates).await)
+        let mut facts =
+            precall::facts(self.windows, self.prompt, &self.prompt_tokens, candidates).await;
+        facts.allowed_model_region = self
+            .identity
+            .end_user
+            .allowed_model_region
+            .map(|region| serde_json::Value::from(<&'static str>::from(region)));
+        Ok(facts)
     }
 
     async fn allow_fallback(&self, target: &str) -> Result<bool, AttemptError> {
