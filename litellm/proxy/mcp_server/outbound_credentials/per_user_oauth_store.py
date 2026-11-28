@@ -276,13 +276,22 @@ class LazyPerUserOAuthTokenStore:
         """Drop the chain's cached entry for ``(user_id, server_id)`` after the credential row
         changes (re-auth, revoke). Builds the chain if no fetch has run yet, so a shared (Redis)
         cache entry written by another worker is dropped too; the in-process case is then a no-op
-        on an empty cache.
+        on an empty cache. Never waits on ``_local_fetches`` so re-entrant invalidation during a
+        local refresh cannot deadlock when Redis becomes available mid-fetch.
         """
         if self._uses_redis:
-            store = self._store
-            if store is not None:
-                await store.invalidate(user_id, server_id)
+            cached_store: Final = self._store
+            if cached_store is not None:
+                await cached_store.invalidate(user_id, server_id)
                 return
+
+        current_store: Final = self._store
+        if current_store is not None:
+            await current_store.invalidate(user_id, server_id)
+            if self._redis_available():
+                redis_store, _ = self._store_builder(self._server_lookup)
+                await redis_store.invalidate(user_id, server_id)
+            return
 
         store, uses_redis = await self._store_for_fetch()
         try:

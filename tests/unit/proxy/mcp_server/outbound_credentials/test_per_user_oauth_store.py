@@ -597,12 +597,13 @@ async def test_assembled_store_shares_cached_tokens_through_redis_usage_cache(
 
 
 @pytest.mark.asyncio
-async def test_cancelled_local_fetch_retains_strong_task_reference_through_gc() -> None:
+async def test_cancelled_local_fetch_still_delays_redis_switch_until_completion() -> None:
     import gc
 
     started: Final = asyncio.Event()
     release: Final = asyncio.Event()
-    redis_ready = False
+    redis_ready: Final = asyncio.Event()
+    redis_built: Final = asyncio.Event()
 
     class _LocalStore:
         async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
@@ -621,14 +622,15 @@ async def test_cancelled_local_fetch_retains_strong_task_reference_through_gc() 
             return None
 
     def _build(_lookup: object) -> tuple[_LocalStore | _RedisStore, bool]:
-        if redis_ready:
+        if redis_ready.is_set():
+            redis_built.set()
             return _RedisStore(), True
         return _LocalStore(), False
 
     store: Final = LazyPerUserOAuthTokenStore(
         lambda _sid: None,
         store_builder=_build,
-        redis_available=lambda: redis_ready,
+        redis_available=redis_ready.is_set,
     )
     caller: Final = asyncio.create_task(store.fetch("user-1", "srv-1"))
     await started.wait()
@@ -637,10 +639,52 @@ async def test_cancelled_local_fetch_retains_strong_task_reference_through_gc() 
         await caller
 
     gc.collect()
-    assert len(store._shielded_tasks) == 1
+    redis_ready.set()
+    next_caller: Final = asyncio.create_task(store.fetch("user-1", "srv-1"))
+    await asyncio.sleep(0)
+    assert not redis_built.is_set()
 
-    redis_ready = True
     release.set()
-    token: Final = await asyncio.wait_for(store.fetch("user-1", "srv-1"), timeout=2.0)
+    token: Final = await asyncio.wait_for(next_caller, timeout=2.0)
     assert token is not None and token.access_token == "redis-tok"
-    assert len(store._shielded_tasks) == 0
+
+
+@pytest.mark.asyncio
+async def test_invalidate_during_local_fetch_does_not_deadlock_when_redis_becomes_available() -> None:
+    redis_ready: Final = asyncio.Event()
+    invalidations: Final[list[tuple[str, str, str]]] = []
+    store_holder: Final[list[LazyPerUserOAuthTokenStore]] = []
+
+    class _LocalStore:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
+            redis_ready.set()
+            await store_holder[0].invalidate(user_id, server_id)
+            return None
+
+        async def invalidate(self, user_id: str, server_id: str) -> None:
+            invalidations.append(("local", user_id, server_id))
+
+    class _RedisStore:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
+            return OAuthToken(access_token="redis-tok")
+
+        async def invalidate(self, user_id: str, server_id: str) -> None:
+            invalidations.append(("redis", user_id, server_id))
+
+    def _build(_lookup: object) -> tuple[_LocalStore | _RedisStore, bool]:
+        if redis_ready.is_set():
+            return _RedisStore(), True
+        return _LocalStore(), False
+
+    store: Final = LazyPerUserOAuthTokenStore(
+        lambda _sid: None,
+        store_builder=_build,
+        redis_available=redis_ready.is_set,
+    )
+    store_holder.append(store)
+
+    result: Final = await asyncio.wait_for(store.fetch("user-1", "srv-1"), timeout=2.0)
+    assert result is None
+    assert invalidations == [("local", "user-1", "srv-1"), ("redis", "user-1", "srv-1")]
+    next_token: Final = await asyncio.wait_for(store.fetch("user-1", "srv-1"), timeout=2.0)
+    assert next_token is not None and next_token.access_token == "redis-tok"
