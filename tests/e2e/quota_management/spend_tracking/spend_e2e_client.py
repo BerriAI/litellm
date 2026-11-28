@@ -55,6 +55,7 @@ from models import (
     TeamInfoParams,
     UserDeleteBody,
     UserDeleteResponse,
+    UserInfoParams,
     UserNewBody,
     UserNewResponse,
     UserRole,
@@ -240,6 +241,14 @@ class CustomerSpendResponse(BaseModel):
     spend: float | None = None
 
 
+class UserInfoSpend(BaseModel):
+    spend: float | None = None
+
+
+class UserInfoSpendResponse(BaseModel):
+    user_info: UserInfoSpend
+
+
 def _chat_body(
     model: str,
     content: str,
@@ -392,6 +401,32 @@ class SpendClient:
     def poll_team_spend(self, team_id: str, *, minimum: float = 0.0) -> float:
         outcome: Final = await_converged(
             lambda: self.team_spend(team_id),
+            converged=lambda spend: spend > minimum,
+            timeout=self.proxy.poll_timeout,
+            interval=self.proxy.poll_interval,
+            now=time.monotonic,
+            sleep=time.sleep,
+        )
+        return outcome.result if isinstance(outcome, Converged) else outcome.last_result
+
+    @step("Read the internal user's spend from /user/info")
+    def user_spend(self, user_id: str) -> float:
+        return (
+            unwrap(
+                self.proxy.transport.get(
+                    "/user/info",
+                    headers=self.proxy.transport.master,
+                    params=UserInfoParams(user_id=user_id),
+                    response_type=UserInfoSpendResponse,
+                )
+            ).user_info.spend
+            or 0.0
+        )
+
+    @step("Wait for the internal user's spend in /user/info to reach the expected minimum")
+    def poll_user_spend(self, user_id: str, *, minimum: float = 0.0) -> float:
+        outcome: Final = await_converged(
+            lambda: self.user_spend(user_id),
             converged=lambda spend: spend > minimum,
             timeout=self.proxy.poll_timeout,
             interval=self.proxy.poll_interval,

@@ -1074,11 +1074,28 @@ class SpendLogErrorInformation(BaseModel):
     normalized_error: str | None = None
 
 
+class SpendLogCostBreakdown(BaseModel):
+    input_cost: float | None = None
+    output_cost: float | None = None
+    cache_read_cost: float | None = None
+    cache_creation_cost: float | None = None
+    reasoning_cost: float | None = None
+    total_cost: float | None = None
+
+
+class SpendLogAdditionalUsage(BaseModel):
+    cache_read_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+
+
 class SpendLogMetadata(BaseModel):
     user_api_key_alias: str | None = None
     applied_guardrails: list[str] | None = None
     guardrail_information: list[GuardrailRunRecord] | None = None
     error_information: SpendLogErrorInformation | None = None
+    litellm_call_id: str | None = None
+    cost_breakdown: SpendLogCostBreakdown | None = None
+    additional_usage_values: SpendLogAdditionalUsage | None = None
 
 
 class SpendLogRow(BaseModel):
@@ -1091,6 +1108,7 @@ class SpendLogRow(BaseModel):
     call_type: str | None = None
     custom_llm_provider: str | None = None
     model_id: str | None = None
+    model_group: str | None = None
     team_id: str | None = None
     user: str | None = None
     end_user: str | None = None
@@ -1285,6 +1303,8 @@ class CostMapEntry(BaseModel):
     input_cost_per_token: float | None = None
     output_cost_per_token: float | None = None
     cache_read_input_token_cost: float | None = None
+    cache_creation_input_token_cost: float | None = None
+    output_cost_per_reasoning_token: float | None = None
     supports_function_calling: bool | None = None
     supports_reasoning: bool | None = None
     supports_response_schema: bool | None = None
@@ -1395,6 +1415,7 @@ class LiteLLMParamsBody(BaseModel):
     output_cost_per_token: float | None = None
     cache_read_input_token_cost: float | None = None
     cache_creation_input_token_cost: float | None = None
+    output_cost_per_reasoning_token: float | None = None
     input_cost_per_token_priority: float | None = None
     output_cost_per_token_priority: float | None = None
     input_cost_per_token_balanced: float | None = None
