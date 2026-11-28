@@ -1973,7 +1973,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             if (parsed_file_object := _parse_managed_file_object(row.file_object, row.unified_file_id)) is not None
         ]
 
-    async def check_managed_file_id_access(self, data: Dict, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    async def check_managed_file_id_access(self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth) -> bool:
         retrieve_file_id = cast(Optional[str], data.get("file_id"))
         potential_file_id = _is_base64_encoded_unified_file_id(retrieve_file_id) if retrieve_file_id else False
         if potential_file_id and retrieve_file_id:
@@ -2108,12 +2108,13 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     data["file_id"] = provider_file_id
                     data.update(stored_s3_bucket_kwargs(provider_file_id))
         elif call_type == CallTypes.aimage_edit.value or call_type == CallTypes.image_edit.value:
-            image_edit_file_ids: Final = _nested_file_ids(data)
+            image_edit_request: Final = _REQUEST_FIELDS.validate_python(data)
+            image_edit_file_ids: Final = _nested_file_ids(image_edit_request)
             for image_edit_file_id in image_edit_file_ids:
                 await self.check_managed_file_id_access({"file_id": image_edit_file_id}, user_api_key_dict)
             if image_edit_file_ids:
                 return {
-                    **data,
+                    **image_edit_request,
                     "model_file_id_mapping": await self.get_model_file_id_mapping(
                         image_edit_file_ids, user_api_key_dict.parent_otel_span
                     ),
@@ -2432,7 +2433,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     ),
                 )
 
-    async def get_model_file_id_mapping(self, file_ids: Sequence[str], litellm_parent_otel_span: Span | None) -> dict:
+    async def get_model_file_id_mapping(
+        self, file_ids: Sequence[str], litellm_parent_otel_span: Span | None
+    ) -> dict[str, dict[str, str]]:
         """
         Get model-specific file IDs for a list of proxy file IDs.
         Returns a dictionary mapping litellm_proxy/ file_id -> model_id -> model_file_id
