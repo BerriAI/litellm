@@ -53,14 +53,6 @@ _KEY_SECRET_HINT: Final = (
     "\nTo keep a separate secret per key, a proxy admin can save it as a credential and name it with "
     "litellm_credential_name in the key's logging entry."
 )
-_ENV_REFERENCE_HINTS: Final[Mapping[EnvReferenceSource, str]] = MappingProxyType(
-    {
-        "key metadata": _KEY_SECRET_HINT,
-        "user metadata": _KEY_SECRET_HINT,
-        "team metadata": "\nTo keep a separate secret per team, a proxy admin can configure the callback for that "
-        "team under litellm_settings.default_team_settings in the proxy config.yaml.",
-    }
-)
 
 
 def callback_config_error(
@@ -354,7 +346,8 @@ def logging_metadata_env_reference_error(
 
 
 def _env_reference_write_error(reference: tuple[str, str], source: EnvReferenceSource) -> str:
-    return f"{callback_env_reference_error(*reference, source=source)}{_ENV_REFERENCE_HINTS[source]}"
+    error: Final = callback_env_reference_error(*reference, source=source)
+    return f"{error}" if source == "team metadata" else f"{error}{_KEY_SECRET_HINT}"
 
 
 def raise_on_logging_metadata_env_reference(metadata: object, *, source: EnvReferenceSource) -> None:

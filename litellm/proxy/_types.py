@@ -22,6 +22,7 @@ from pydantic import (
     PrivateAttr,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     ValidatorFunctionWrapHandler,
     WrapValidator,
     field_validator,
@@ -2230,15 +2231,16 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
 
     @model_validator(mode="before")
     @classmethod
-    def validate_callback_vars(cls, values):
+    def validate_callback_vars(cls, values, info: ValidationInfo):
         callback_vars: Final = values.get("callback_vars", {})
+        source: Final = info.context if isinstance(info.context, str) else "team metadata"
         for key, value in callback_vars.items():
             if key not in CALLBACK_VAR_NAMES:
                 raise ValueError(f"Invalid callback variable: {key}. Must be one of {set(CALLBACK_VAR_NAMES)}")
             if key in OTEL_DESTINATION_VARS and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string, got {type(value).__name__}")
             callback_vars[key] = str(value)
-            validate_no_callback_env_reference(key, callback_vars[key], source="key/team callback metadata")
+            validate_no_callback_env_reference(key, callback_vars[key], source=source)
             if key == "langfuse_environment":
                 validate_langfuse_environment_value(callback_vars[key])
             if key == "langfuse_span_scope":

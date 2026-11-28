@@ -33,7 +33,7 @@ def _logging_with(field: str, value: str) -> dict[str, JsonValue]:
 _REMEDIES: Final = {
     "key metadata": "litellm_credential_name",
     "user metadata": "litellm_credential_name",
-    "team metadata": "litellm_settings.default_team_settings",
+    "team metadata": "Enter the value for {field} directly.",
 }
 
 
@@ -45,7 +45,7 @@ def _assert_refused(response: httpx.Response, field: str, source: str) -> None:
     assert response.status_code == 400, response.text
     message: Final = string_value(object_value(response.json()["error"])["message"])
     assert _refusal(field, source) in message, response.text
-    assert _REMEDIES[source] in message, response.text
+    assert _REMEDIES[source].format(field=field) in message, response.text
 
 
 def _team_metadata(team: str) -> JsonValue:
@@ -74,6 +74,14 @@ def test_team_update_refuses_an_env_reference_in_logging_metadata(gateway: Gatew
         team: Final = scenario.team(metadata={"owner": "env-reference-audit"})
         refused: Final = gateway.request("POST", "/team/update", {"team_id": team, "metadata": _logging(field)})
         _assert_refused(refused, field, "team metadata")
+        callback: Final = gateway.request(
+            "POST",
+            f"/team/{team}/callback",
+            {"callback_name": "arize", "callback_vars": {**LITERAL_VARS, field: REFERENCE}},
+        )
+        assert callback.status_code == 422, callback.text
+        assert _refusal(field, "team metadata") in callback.text
+        assert _REMEDIES["team metadata"].format(field=field) in callback.text
         assert _team_metadata(team) == {"owner": "env-reference-audit"}
 
 

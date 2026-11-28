@@ -52,6 +52,11 @@ def is_callback_env_reference(value: object) -> bool:
 def callback_env_reference_error(param: str, value: object, *, source: str) -> str | None:
     if not is_callback_env_reference(value):
         return None
+    if source == "team metadata":
+        return (
+            f"Callback param '{param}' (from team metadata) contains an 'os.environ/' reference. "
+            f"Enter the value for {param} directly."
+        )
     return (
         f"Callback param '{param}' (from {source}) contains an 'os.environ/' "
         "reference. Environment references in request-supplied parameters are "

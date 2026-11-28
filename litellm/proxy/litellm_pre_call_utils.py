@@ -1494,7 +1494,7 @@ def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCall
         )
         return None
     try:
-        return AddTeamCallback.model_validate(item)
+        return AddTeamCallback.model_validate(item, context="key/team callback metadata")
     except (PydanticValidationError, ValueError) as e:
         verbose_proxy_logger.warning(
             "Ignoring invalid %s callback metadata: %s",

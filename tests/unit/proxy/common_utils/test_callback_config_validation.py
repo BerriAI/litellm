@@ -569,7 +569,7 @@ def test_an_env_reference_raises_a_400_carrying_the_error() -> None:
     [
         ("key metadata", "litellm_credential_name", "default_team_settings"),
         ("user metadata", "litellm_credential_name", "default_team_settings"),
-        ("team metadata", "default_team_settings", "litellm_credential_name"),
+        ("team metadata", "Enter the value for arize_space_id directly.", "default_team_settings"),
     ],
 )
 def test_the_rejection_names_the_writer_and_a_remedy_that_writer_can_use(
