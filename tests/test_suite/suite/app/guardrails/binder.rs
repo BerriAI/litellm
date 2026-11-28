@@ -264,7 +264,7 @@ pub(super) fn wire(
     .1
 }
 
-fn wire_with(
+pub(super) fn wire_with(
     rig: &Rig,
     drivers: (StaticGuardrailRegistry, Arc<dyn EgressProvider>),
     models: (Arc<dyn RequestModelsFactory>, Option<VerdictSink>),
@@ -325,7 +325,7 @@ pub(super) fn body(model: &str, text: &str, session: Option<&str>) -> Value {
             "messages": [{ "role": "user", "content": text }] })
 }
 
-fn reached_upstream(outcome: &Result<impl std::fmt::Debug, AppError>) -> bool {
+pub(super) fn reached_upstream(outcome: &Result<impl std::fmt::Debug, AppError>) -> bool {
     matches!(outcome, Err(AppError::Upstream(_)))
 }
 

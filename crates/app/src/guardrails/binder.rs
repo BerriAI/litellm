@@ -331,12 +331,12 @@ impl GuardrailBinder for NoGuardrails {
 
 pub struct SnapshotGuardrailBinder {
     resolver: Arc<GuardrailResolver>,
-    runner: Arc<GuardrailRunner>,
+    pub(super) runner: Arc<GuardrailRunner>,
     pins: Arc<dyn RoutePins>,
     pin_ttl: Duration,
-    models: Arc<dyn RequestModelsFactory>,
+    pub(super) models: Arc<dyn RequestModelsFactory>,
     stream_limits: StreamLimits,
-    default_timeout: Duration,
+    pub(super) default_timeout: Duration,
     verdicts: Option<VerdictSink>,
 }
 
@@ -791,25 +791,27 @@ fn source_names(sources: &[MountSource]) -> Vec<String> {
 const TRANSCRIPT_PATH: &str = "/transcript";
 
 impl SnapshotGuardrailBinder {
-    async fn transcription_members(
+    /// The guardrails mounted for a caller outside a model request: no request body, so no
+    /// requested guardrails, tags or metadata.
+    pub(super) async fn resolve_standalone(
         &self,
-        cx: &TranscriptionCx<'_>,
-    ) -> Result<(ResolvedGuardrails, FrozenGuardrailSet), GuardrailBindError> {
+        principal: &Principal,
+        model_group: Option<ModelGroupId>,
+    ) -> Result<ResolvedGuardrails, GuardrailBindError> {
         let facts = ResolveCtx {
-            org: Some(cx.principal.org),
-            team: Some(cx.principal.team),
-            project: cx.principal.project,
-            key: cx.principal.key,
-            model_group: Some(cx.model),
+            org: Some(principal.org),
+            team: Some(principal.team),
+            project: principal.project,
+            key: principal.key,
+            model_group,
             tags: Vec::new(),
             policy: PolicyFacts {
-                key_alias: cx.principal.key_alias.clone(),
-                direct: cx.principal.policies.clone(),
+                key_alias: principal.key_alias.clone(),
+                direct: principal.policies.clone(),
                 ..PolicyFacts::default()
             },
         };
-        let resolved = self
-            .resolver
+        self.resolver
             .resolve(&ResolveRequest {
                 ctx: &facts,
                 stage: ResolveStage::PreCall,
@@ -820,6 +822,15 @@ impl SnapshotGuardrailBinder {
                 fields: RequestGuardrailFields::default(),
                 requested: &[],
             })
+            .await
+    }
+
+    async fn transcription_members(
+        &self,
+        cx: &TranscriptionCx<'_>,
+    ) -> Result<(ResolvedGuardrails, FrozenGuardrailSet), GuardrailBindError> {
+        let resolved = self
+            .resolve_standalone(cx.principal, Some(cx.model))
             .await?;
         let set = resolved.set.filtered(|member| {
             resolved
