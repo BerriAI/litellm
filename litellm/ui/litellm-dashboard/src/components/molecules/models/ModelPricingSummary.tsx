@@ -3,11 +3,32 @@ import { useTranslation } from "react-i18next";
 import { ModelData, ModelInfo } from "@/components/model_dashboard/types";
 import { Badge } from "@/components/ui/badge";
 import { formatPerSecondCost } from "@/utils/dataUtils";
+import { enteredPrice, formatEnteredPerMillion, parsePricingSource } from "@/utils/pricingCurrency";
 
 type PricingFields = Pick<
   ModelData,
   "input_cost" | "output_cost" | "output_cost_per_second" | "output_cost_per_second_tiers"
-> & { model_info?: Pick<ModelInfo, "pricing_overrides"> };
+> & { model_info?: Pick<ModelInfo, "pricing_overrides" | "pricing_source"> };
+
+function EnteredCurrency({ pricingSource }: { pricingSource: unknown }) {
+  const { t } = useTranslation();
+  const source = parsePricingSource(pricingSource);
+  if (source === null) return null;
+  const input = formatEnteredPerMillion(enteredPrice(source, "input_cost_per_token"));
+  const output = formatEnteredPerMillion(enteredPrice(source, "output_cost_per_token"));
+  const prices = [
+    input === null ? null : t("modelPricingSummary.enteredInputPerMillion", { cost: input }),
+    output === null ? null : t("modelPricingSummary.enteredOutputPerMillion", { cost: output }),
+  ].filter((price): price is string => price !== null);
+  const rate = { currency: source.currency, rate: source.usd_per_currency_unit };
+  return (
+    <p className="mt-1 text-xs text-muted-foreground">
+      {prices.length > 0
+        ? t("modelPricingSummary.enteredAs", { ...rate, prices: prices.join(", ") })
+        : t("modelPricingSummary.enteredIn", rate)}
+    </p>
+  );
+}
 
 function PricingSource({ overrides }: { overrides: string[] | undefined }) {
   const { t } = useTranslation();
@@ -50,6 +71,7 @@ export function ModelPricingSummary({ model }: { model: PricingFields }) {
           {t("modelPricingSummary.outputPerSecondTier", { resolution, cost: formatPerSecondCost(cost) })}
         </p>
       ))}
+      <EnteredCurrency pricingSource={model.model_info?.pricing_source} />
       <PricingSource overrides={model.model_info?.pricing_overrides} />
     </div>
   );

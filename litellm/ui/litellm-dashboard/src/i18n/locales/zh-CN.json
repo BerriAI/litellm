@@ -19237,7 +19237,13 @@
       "litellmParamsHint": "调用 litellm.completion() 时使用的可选 LiteLLM 参数。",
       "litellmParamsDocs": "传入 litellm 支持参数的 JSON <docs>litellm.completion() 调用</docs>",
       "modelInfo": "模型信息",
-      "modelInfoHint": "可选的模型信息参数，调用 `/model/info` 接口时返回。"
+      "modelInfoHint": "可选的模型信息参数，调用 `/model/info` 接口时返回。",
+      "pricingCurrency": "价格币种",
+      "pricingCurrencyHelp": "下方价格所用的币种。保存时按你设置的汇率一次性换算为 USD。",
+      "usdPerCurrencyUnit": "每 1 {{currency}} 折合 USD",
+      "usdPerCurrencyUnitPlaceholder": "例如 1.08",
+      "usdRatePositive": "请输入大于 0 的汇率",
+      "priceInCurrency": "{{label}}（{{currency}}）"
     },
     "conditionalPublicModelName": {
       "publicNameDescription": "调用 LiteLLM 代理 API 时使用的名称",
@@ -20473,6 +20479,14 @@
       },
       "team": {
         "label": "团队"
+      },
+      "pricingCurrency": {
+        "label": "价格币种",
+        "description": "下方价格所用的币种。保存时按你设置的汇率换算为 USD。"
+      },
+      "usdPerCurrencyUnit": {
+        "label": "每 1 {{currency}} 折合 USD",
+        "placeholder": "例如 1.08"
       }
     },
     "validation": {
@@ -20483,12 +20497,14 @@
       "ptuPair": "PTU 数量和每 PTU 每小时成本必须同时设置",
       "ptuStartRequired": "设置 PTU 数量时，必须填写 PTU 生效时间",
       "ptuWindowOrder": "PTU 失效时间必须晚于生效时间",
-      "ptuPricing": "PTU 部署按预留容量计费，此成本必须为 0 或留空"
+      "ptuPricing": "PTU 部署按预留容量计费，此成本必须为 0 或留空",
+      "usdRatePositive": "请输入大于 0 的汇率"
     },
     "actions": {
       "cancel": "取消",
       "saveChanges": "保存更改"
-    }
+    },
+    "priceInCurrency": "{{label}}（{{currency}}）"
   },
   "modelInfoView": {
     "backToModels": "返回模型列表",
@@ -20628,7 +20644,11 @@
     "inputPerMillion": "输入：{{cost}} 美元/百万 Token",
     "outputPerMillion": "输出：{{cost}} 美元/百万 Token",
     "outputPerSecond": "输出：{{cost}}",
-    "outputPerSecondTier": "输出（{{resolution}}）：{{cost}}"
+    "outputPerSecondTier": "输出（{{resolution}}）：{{cost}}",
+    "enteredAs": "录入价格：{{currency}} {{prices}}，汇率为每 {{currency}} 折合 {{rate}} USD",
+    "enteredIn": "以 {{currency}} 录入，汇率为每 {{currency}} 折合 {{rate}} USD",
+    "enteredInputPerMillion": "{{cost}}/百万输入 Token",
+    "enteredOutputPerMillion": "{{cost}}/百万输出 Token"
   },
   "errorPatterns": {
     "missingApiKey": "缺少 API 密钥",

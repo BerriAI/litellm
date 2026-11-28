@@ -18458,3 +18458,92 @@ async def test_a_provider_set_after_setup_reaches_callbacks_in_both_fields(
 
     assert await provider_logs.next_providers() == ("cohere", "cohere")
     assert request_params == {"metadata": {}}
+
+
+_HELD_DEPLOYMENT_ID: Final = "currency-priced-deployment"
+_HELD_PRICES: Final = {"input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+
+
+def _routed_call_params(**request_prices: float) -> dict[str, object]:
+    return {
+        **_HELD_PRICES,
+        **request_prices,
+        "metadata": {
+            "model_info": {"id": _HELD_DEPLOYMENT_ID, **_HELD_PRICES},
+            "deployment_price_entry": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "cache_read_input_token_cost": 1e-06,
+                **_HELD_PRICES,
+            },
+        },
+    }
+
+
+def _routed_call_logging(litellm_params: dict[str, object]) -> LitellmLogging:
+    from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+
+    logging_obj: Final = LitellmLogging(
+        model="on-prem-model",
+        messages=[{"role": "user", "content": "Hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime_unit_test(2026, 1, 1, 12, 0, 0),
+        litellm_call_id="held-prices",
+        function_id="fn",
+    )
+    logging_obj.update_environment_variables(
+        model="on-prem-model", user="", optional_params={}, litellm_params=litellm_params, custom_llm_provider="openai"
+    )
+    logging_obj.set_per_call_pricing(per_call_model_info("on-prem-model", "openai", litellm_params, "chat"))
+    return logging_obj
+
+
+def test_a_routed_call_is_billed_at_the_prices_held_when_it_was_routed_after_its_deployment_is_edited(monkeypatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _HELD_DEPLOYMENT_ID,
+        {"litellm_provider": "openai", "mode": "chat", **_HELD_PRICES, "cache_read_input_token_cost": 1e-06},
+    )
+    logging_obj: Final = _routed_call_logging(_routed_call_params())
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _HELD_DEPLOYMENT_ID,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 6e-06,
+            "output_cost_per_token": 6e-06,
+            "cache_read_input_token_cost": 6e-06,
+        },
+    )
+    response: Final = ModelResponse(
+        model="on-prem-model",
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content="hi"))],
+        usage=litellm.Usage(
+            prompt_tokens=10,
+            completion_tokens=5,
+            total_tokens=15,
+            prompt_tokens_details={"cached_tokens": 4},
+        ),
+    )
+
+    cost: Final = logging_obj.response_cost_calculator(result=response)
+
+    assert cost == pytest.approx(6 * 2e-06 + 4 * 1e-06 + 5 * 4e-06)
+
+
+def test_a_request_price_override_still_outranks_the_held_deployment_prices():
+    logging_obj: Final = _routed_call_logging(_routed_call_params(input_cost_per_token=9e-06))
+
+    entry: Final = logging_obj.deployment_price_entry()
+
+    assert entry is not None
+    assert (entry["input_cost_per_token"], entry["output_cost_per_token"]) == (9e-06, 4e-06)
+
+
+def test_a_call_without_held_prices_keeps_reading_the_registered_deployment_prices(monkeypatch):
+    monkeypatch.setitem(litellm.model_cost, "usd-deployment", {"litellm_provider": "openai", **_HELD_PRICES})
+    logging_obj: Final = _routed_call_logging({**_HELD_PRICES, "metadata": {"model_info": {"id": "usd-deployment"}}})
+
+    assert logging_obj.deployment_price_entry() is None

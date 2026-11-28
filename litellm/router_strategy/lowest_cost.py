@@ -13,6 +13,7 @@ from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import require_get, subscript
+from litellm.litellm_core_utils.deployment_pricing_currency import pricing_source
 from litellm.litellm_core_utils.deployment_pricing import (
     deployment_backend_models,
     deployment_pricing_models,
@@ -31,6 +32,27 @@ def _deployment_cost_map_rates(deployment: object) -> tuple[float | None, float 
     if row is None:
         return None, None
     return _as_rate(row.get("input_cost_per_token")), _as_rate(row.get("output_cost_per_token"))
+
+
+def _currency_priced_rates(
+    deployment: object, map_rates: tuple[float | None, float | None]
+) -> tuple[float, float] | None:
+    """Input and output USD prices of a deployment whose prices carry a currency record: litellm_params, then
+    model_info, then the cost map, with 0 a price like any other. None for any other deployment, which keeps the
+    ranking it always had."""
+    view: Final = str_keyed(deployment)
+    info: Final = str_keyed(view.get("model_info"))
+    if pricing_source(info) is None:
+        return None
+    params: Final = str_keyed(view.get("litellm_params"))
+    rates: Final = tuple(
+        next(
+            (rate for rate in (_as_rate(params.get(field)), _as_rate(info.get(field)), map_rate) if rate is not None),
+            5.0,
+        )
+        for field, map_rate in zip(("input_cost_per_token", "output_cost_per_token"), map_rates, strict=True)
+    )
+    return rates[0], rates[1]
 
 
 def _cost_map() -> Mapping[str, object]:
@@ -286,14 +308,15 @@ class LowestCostLoggingHandler(CustomLogger):
             )
             deployment_view: object = _deployment
             map_input_cost, map_output_cost = _deployment_cost_map_rates(deployment_view)
+            currency_priced = _currency_priced_rates(deployment_view, (map_input_cost, map_output_cost))
 
             # check if user provided input_cost_per_token and output_cost_per_token in litellm_params
-            item_input_cost = None
-            item_output_cost = None
-            if _deployment.get("litellm_params", {}).get("input_cost_per_token", None):
+            item_input_cost = None if currency_priced is None else currency_priced[0]
+            item_output_cost = None if currency_priced is None else currency_priced[1]
+            if currency_priced is None and _deployment.get("litellm_params", {}).get("input_cost_per_token", None):
                 item_input_cost = _deployment.get("litellm_params", {}).get("input_cost_per_token")
 
-            if _deployment.get("litellm_params", {}).get("output_cost_per_token", None):
+            if currency_priced is None and _deployment.get("litellm_params", {}).get("output_cost_per_token", None):
                 item_output_cost = _deployment.get("litellm_params", {}).get("output_cost_per_token")
 
             if item_input_cost is None:

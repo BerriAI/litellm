@@ -58,8 +58,11 @@ from litellm.types.router import (
 )
 
 
-async def _passthrough_row(update_data):
-    return update_data
+def _writes_onto(stored):
+    async def write_row(build):
+        return build(stored)
+
+    return write_row
 
 
 def _kubernetes_pod_router(
@@ -329,7 +332,7 @@ async def test_model_creation_fails_closed_when_authoritative_policy_is_unavaila
 
 
 async def _write_empty_row(**kwargs):
-    return await kwargs["write_row"]({})
+    return await kwargs["write_row"](lambda current: {})
 
 
 class MockPrismaClient:
@@ -2433,7 +2436,7 @@ class TestTeamModelUpdate:
                 patch_data=patch_data,
                 user_api_key_dict=user_api_key_dict,
                 prisma_client=prisma_client,  # type: ignore,
-                write_row=_passthrough_row,
+                write_row=_writes_onto(db_model),
             )
 
             assert result.get("model_name", "").startswith("model_name_test_team_123_")
@@ -2567,12 +2570,13 @@ class TestTeamModelUpdate:
         def patch_data() -> updateDeployment:
             return updateDeployment(model_name="team-public", model_info=ModelInfo(team_id="team_123"))
 
-        async def refuse_row(update_data):
+        async def refuse_row(build):
             events.append("row")
             raise HTTPException(status_code=403, detail="slot held")
 
-        async def accept_row(update_data):
+        async def accept_row(build):
             events.append("row")
+            update_data = build(db_model)
             written.update(update_data)
             return update_data
 
@@ -2695,7 +2699,7 @@ class TestTeamModelUpdate:
                     patch_data=patch_data,
                     user_api_key_dict=user_api_key_dict,
                     prisma_client=prisma_client,  # type: ignore,
-                    write_row=_passthrough_row,
+                    write_row=_writes_onto(db_model),
                 )
             assert "403" in str(exc_info.value)
 
@@ -2956,7 +2960,7 @@ class TestTeamModelUpdate:
                 patch_data=patch_data,
                 user_api_key_dict=user_api_key_dict,
                 prisma_client=prisma_client,  # type: ignore,
-                write_row=_passthrough_row,
+                write_row=_writes_onto(db_model),
             )
 
         # team ACL must not be touched on a no-op edit
@@ -5163,7 +5167,7 @@ class TestModelInfoCostMapEchoFilter:
                 patch_data=updateDeployment(model_name="team-openai/gpt-5.6", model_info=ModelInfo(**echo)),
                 user_api_key_dict=UserAPIKeyAuth(user_id="test_user", user_role=LitellmUserRoles.PROXY_ADMIN),
                 prisma_client=MockPrismaClient(team_exists=True),
-                write_row=_passthrough_row,
+                write_row=_writes_onto(db_model),
                 llm_router=router,
             )
 
@@ -12062,3 +12066,138 @@ async def test_rename_rewrites_only_in_a_transaction_holding_every_locked_teams_
     assert len(rewrites) == 1
     advisory = [params[0] for sql, params in rewrites[0] if "pg_advisory_xact_lock" in sql]
     assert advisory == ["team-1", "team-2"]
+
+
+_EUR_ROW_ID: Final = "eur-row"
+
+
+def _stored_as_db_row(deployment: Deployment) -> Deployment:
+    dumped: Final = json.loads(json.dumps(deployment.model_dump(exclude_none=True, mode="json")))
+    return Deployment(
+        model_name=dumped["model_name"],
+        litellm_params=LiteLLM_Params(**dumped["litellm_params"]),
+        model_info=dumped["model_info"],
+    )
+
+
+def _eur_row() -> Deployment:
+    from litellm.proxy.management_endpoints.model_management_endpoints import currency_priced_deployment
+
+    return _stored_as_db_row(
+        currency_priced_deployment(
+            Deployment(
+                model_name="on-prem",
+                litellm_params=LiteLLM_Params(
+                    model="openai/on-prem-model",
+                    input_cost_per_token=2e-06,
+                    output_cost_per_token=4e-06,
+                    pricing_currency="EUR",
+                    usd_per_currency_unit="1.2",
+                ),
+                model_info=ModelInfo(id=_EUR_ROW_ID),
+            )
+        )
+    )
+
+
+def _patched_row(stored: Deployment, **patch: object) -> tuple[dict[str, object], dict[str, object]]:
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+    written: Final = update_db_model(db_model=stored, updated_patch=updateDeployment.model_validate(patch))
+    return json.loads(written["litellm_params"]), json.loads(written["model_info"])
+
+
+def test_a_new_currency_deployment_is_stored_in_usd_with_what_was_entered():
+    stored: Final = _eur_row()
+
+    assert (stored.litellm_params.input_cost_per_token, stored.litellm_params.output_cost_per_token) == (
+        2.4e-06,
+        4.8e-06,
+    )
+    assert stored.litellm_params.model_dump().get("pricing_currency") is None
+    source: Final = stored.model_info.model_dump()["pricing_source"]
+    assert (source["currency"], source["usd_per_currency_unit"]) == ("EUR", "1.2")
+    assert source["litellm_params"] == {"input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+
+
+def test_a_new_currency_deployment_with_an_unusable_rate_is_refused_with_a_400():
+    from litellm.proxy.management_endpoints.model_management_endpoints import currency_priced_deployment
+
+    with pytest.raises(ProxyException) as error:
+        currency_priced_deployment(
+            Deployment(
+                model_name="on-prem",
+                litellm_params=LiteLLM_Params(
+                    model="openai/on-prem-model",
+                    input_cost_per_token=2e-06,
+                    pricing_currency="EUR",
+                    usd_per_currency_unit="-1",
+                ),
+                model_info=ModelInfo(id=_EUR_ROW_ID),
+            )
+        )
+
+    assert str(error.value.code) == "400"
+    assert "usd_per_currency_unit" in error.value.message
+
+
+def test_an_edit_that_leaves_prices_alone_keeps_the_usd_prices_and_what_was_entered():
+    stored: Final = _eur_row()
+
+    params, info = _patched_row(stored, litellm_params={"tpm": 5})
+
+    assert (params["input_cost_per_token"], params["output_cost_per_token"], params["tpm"]) == (2.4e-06, 4.8e-06, 5)
+    assert info["pricing_source"] == stored.model_info.model_dump()["pricing_source"]
+
+
+def test_an_edit_with_the_currency_reads_prices_in_that_currency_even_when_they_equal_the_old_usd_price():
+    params, info = _patched_row(
+        _eur_row(),
+        litellm_params={"pricing_currency": "EUR", "usd_per_currency_unit": "1.2", "input_cost_per_token": 2.4e-06},
+    )
+
+    assert (params["input_cost_per_token"], params["output_cost_per_token"]) == (2.88e-06, 4.8e-06)
+    assert {"pricing_currency", "usd_per_currency_unit"}.isdisjoint(params)
+    assert info["pricing_source"]["litellm_params"]["input_cost_per_token"] == 2.4e-06
+
+
+def test_a_rate_only_edit_reconverts_every_entered_price():
+    params, info = _patched_row(_eur_row(), litellm_params={"usd_per_currency_unit": "1.5"})
+
+    assert (params["input_cost_per_token"], params["output_cost_per_token"]) == (3e-06, 6e-06)
+    assert (info["pricing_source"]["currency"], info["pricing_source"]["usd_per_currency_unit"]) == ("EUR", "1.5")
+
+
+def test_a_changed_price_without_the_currency_is_refused_with_a_400():
+    with pytest.raises(ProxyException) as error:
+        _patched_row(_eur_row(), litellm_params={"input_cost_per_token": 9e-06})
+
+    assert str(error.value.code) == "400"
+    assert "pricing_currency" in error.value.message
+
+
+def test_sending_back_the_read_response_with_a_forged_record_changes_no_price():
+    stored: Final = _eur_row()
+    read_back: Final = stored.model_dump(exclude_none=True, mode="json")
+    forged_info: Final = {
+        **read_back["model_info"],
+        "pricing_source": {**read_back["model_info"]["pricing_source"], "usd_per_currency_unit": "0.001"},
+    }
+
+    params, info = _patched_row(stored, litellm_params=read_back["litellm_params"], model_info=forged_info)
+
+    assert (params["input_cost_per_token"], params["output_cost_per_token"]) == (2.4e-06, 4.8e-06)
+    assert info["pricing_source"] == read_back["model_info"]["pricing_source"]
+
+
+def test_editing_the_price_of_a_usd_deployment_is_unchanged():
+    usd_row: Final = Deployment(
+        model_name="usd",
+        litellm_params=LiteLLM_Params(model="openai/usd-model", input_cost_per_token=2e-06),
+        model_info=ModelInfo(id="usd-row"),
+    )
+
+    params, info = _patched_row(usd_row, litellm_params={"input_cost_per_token": 3e-06})
+
+    assert params["input_cost_per_token"] == 3e-06
+    assert "pricing_source" not in info

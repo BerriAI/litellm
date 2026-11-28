@@ -75,6 +75,54 @@ describe("prepareModelAddRequest", () => {
     }
   });
 
+  describe("pricing currency", () => {
+    const pricedForm = {
+      model_mappings: [{ public_name: "claude-sonnet", litellm_model: "anthropic/claude-sonnet-4-6" }],
+      model_name: "anthropic/claude-sonnet-4-6",
+      custom_pricing: true,
+      input_cost_per_token: "1.8",
+      output_cost_per_token: "9",
+    };
+
+    it("sends EUR prices per token with the currency and its USD rate", async () => {
+      const [deployment] = (await prepareModelAddRequest(
+        { ...pricedForm, pricing_currency: "EUR", usd_per_currency_unit: "1.2" },
+        "token",
+        null,
+      ))!;
+
+      expect(deployment.litellmParamsObj.pricing_currency).toBe("EUR");
+      expect(deployment.litellmParamsObj.usd_per_currency_unit).toBe(1.2);
+      expect(deployment.litellmParamsObj.input_cost_per_token).toBeCloseTo(0.0000018, 12);
+      expect(deployment.litellmParamsObj.output_cost_per_token).toBeCloseTo(0.000009, 12);
+      expect(deployment.litellmParamsObj.cache_read_input_token_cost).toBeCloseTo(0.0000018, 12);
+    });
+
+    it("keeps a USD deployment's payload free of currency fields", async () => {
+      const [usd] = (await prepareModelAddRequest(
+        { ...pricedForm, pricing_currency: "USD", usd_per_currency_unit: "1.2" },
+        "token",
+        null,
+      ))!;
+      const [legacy] = (await prepareModelAddRequest({ ...pricedForm }, "token", null))!;
+
+      expect(usd.litellmParamsObj).toEqual(legacy.litellmParamsObj);
+      expect(usd.litellmParamsObj).not.toHaveProperty("pricing_currency");
+      expect(usd.litellmParamsObj).not.toHaveProperty("usd_per_currency_unit");
+    });
+
+    it("sends no currency when custom pricing is switched off", async () => {
+      const [deployment] = (await prepareModelAddRequest(
+        { ...pricedForm, custom_pricing: false, pricing_currency: "EUR", usd_per_currency_unit: "1.2" },
+        "token",
+        null,
+      ))!;
+
+      expect(deployment.litellmParamsObj).not.toHaveProperty("pricing_currency");
+      expect(deployment.litellmParamsObj).not.toHaveProperty("usd_per_currency_unit");
+    });
+  });
+
   it("leaves the 1 hour cache write tier unset when its field is blank", async () => {
     const formValues = {
       model_mappings: [{ public_name: "claude-sonnet", litellm_model: "anthropic/claude-sonnet-4-6" }],

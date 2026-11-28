@@ -1,0 +1,108 @@
+from typing import Final
+
+import pytest
+
+import litellm
+from litellm import Router
+from litellm.litellm_core_utils.deployment_pricing_currency import DEPLOYMENT_PRICE_ENTRY_METADATA, PRICING_SOURCE_KEY
+from litellm.router_api import ChangeSet
+from litellm.router_rust.invoke.shaping import Shaping, update_kwargs_with_deployment
+from litellm.types.router import Deployment
+
+DEPLOYMENT_ID: Final = "eur-deployment"
+SHAPING: Final = Shaping(
+    default_litellm_params={},
+    timeout=None,
+    explicit_timeout=None,
+    request_timeout=None,
+    stream_timeout=None,
+    cache_responses=False,
+)
+
+
+def _eur_entry(usd_per_eur: str = "1.2", deployment_id: str = DEPLOYMENT_ID) -> dict[str, object]:
+    return {
+        "model_name": "on-prem",
+        "litellm_params": {
+            "model": "openai/on-prem-model",
+            "api_key": "sk-test",
+            "api_base": "https://on-prem.test/v1",
+            "input_cost_per_token": 1.8e-06,
+            "output_cost_per_token": 0,
+            "tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 1e-06}],
+            "pricing_currency": "EUR",
+            "usd_per_currency_unit": usd_per_eur,
+        },
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _usd_entry() -> dict[str, object]:
+    return {
+        "model_name": "on-prem",
+        "litellm_params": {"model": "openai/on-prem-usd", "api_key": "sk-test", "input_cost_per_token": 2e-06},
+        "model_info": {"id": "usd-deployment"},
+    }
+
+
+def _served(router: Router, deployment_id: str = DEPLOYMENT_ID) -> Deployment:
+    deployment: Final = router.registry().deployment(deployment_id)
+    assert deployment is not None
+    return deployment
+
+
+def test_a_configured_currency_deployment_is_served_and_registered_in_usd():
+    router: Final = Router(model_list=[_eur_entry()])
+
+    served: Final = _served(router)
+    params: Final = served.litellm_params.model_dump(exclude_none=True)
+    assert (params["input_cost_per_token"], params["output_cost_per_token"]) == (2.16e-06, 0.0)
+    assert params["tiered_pricing"] == [{"range": [0, 1000], "input_cost_per_token": 1.2e-06}]
+    assert {"pricing_currency", "usd_per_currency_unit"}.isdisjoint(params)
+    assert served.model_info.model_dump()[PRICING_SOURCE_KEY]["currency"] == "EUR"
+    registered: Final = litellm.model_cost[DEPLOYMENT_ID]
+    assert registered["input_cost_per_token"] == 2.16e-06
+    assert PRICING_SOURCE_KEY not in registered
+
+
+def test_a_configured_currency_deployment_with_an_unusable_rate_is_refused():
+    with pytest.raises(ValueError, match="usd_per_currency_unit"):
+        Router(model_list=[_eur_entry(usd_per_eur="0")])
+
+
+def test_upserting_the_stored_form_of_a_served_currency_deployment_changes_nothing():
+    router: Final = Router(model_list=[_eur_entry()])
+    stored: Final = Deployment(**_served(router).to_json(exclude_none=True))
+
+    assert router.apply(ChangeSet(upsert=[stored])).upserted[0] is None
+    assert _served(router).litellm_params.input_cost_per_token == 2.16e-06
+
+
+def test_a_rate_change_through_upsert_reconverts_the_served_prices():
+    router: Final = Router(model_list=[_eur_entry()])
+    changed: Final = _eur_entry(usd_per_eur="1.5")
+
+    router.apply(ChangeSet(upsert=[Deployment(**changed)]))
+
+    assert _served(router).litellm_params.input_cost_per_token == pytest.approx(2.7e-06)
+    assert litellm.model_cost[DEPLOYMENT_ID]["input_cost_per_token"] == pytest.approx(2.7e-06)
+
+
+def test_a_shaped_call_keeps_its_prices_when_the_deployment_is_edited_and_a_fallback_drops_them():
+    router: Final = Router(model_list=[_eur_entry(), _usd_entry()])
+    kwargs: Final[dict[str, object]] = {"metadata": {}}
+
+    update_kwargs_with_deployment(SHAPING, _served(router).to_json(exclude_none=True), kwargs, usage=None)
+    metadata: Final = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    held: Final = metadata[DEPLOYMENT_PRICE_ENTRY_METADATA]
+    router.apply(ChangeSet(upsert=[Deployment(**_eur_entry(usd_per_eur="3.0"))]))
+
+    assert held["input_cost_per_token"] == 2.16e-06
+    assert held["tiered_pricing"] == [{"range": [0, 1000], "input_cost_per_token": 1.2e-06}]
+    assert PRICING_SOURCE_KEY not in held
+
+    update_kwargs_with_deployment(
+        SHAPING, _served(router, "usd-deployment").to_json(exclude_none=True), kwargs, usage=None
+    )
+    assert DEPLOYMENT_PRICE_ENTRY_METADATA not in metadata

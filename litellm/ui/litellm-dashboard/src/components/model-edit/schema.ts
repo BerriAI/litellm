@@ -4,6 +4,7 @@ import { z } from "zod";
 import i18n from "@/i18n/i18n";
 import type { CacheControlInjectionPoint } from "@/components/add_model/cache_control_settings";
 import { parseModelExtraParams } from "@/utils/modelEditParams";
+import { isPositiveUsdRate, PRICING_CURRENCIES } from "@/utils/pricingCurrency";
 import {
   MAX_COST_PER_PTU_PER_HOUR,
   MAX_PTU_COUNT,
@@ -21,6 +22,7 @@ const PRICING_FIELDS = [
   "cache_write_cost_1h",
 ] as const;
 export type TouchedPricingField = (typeof PRICING_FIELDS)[number];
+export type TouchedField = TouchedPricingField | "pricing_currency" | "usd_per_currency_unit";
 
 const scalar = z.union([z.string(), z.number(), z.null()]).optional();
 const textish = z.string().optional();
@@ -49,6 +51,8 @@ const modelEditShape = {
   cache_read_cost: perMillionToPerToken,
   cache_write_cost: perMillionToPerToken,
   cache_write_cost_1h: perMillionToPerToken,
+  pricing_currency: z.enum(PRICING_CURRENCIES).optional(),
+  usd_per_currency_unit: scalar,
   ptu_count: scalar,
   cost_per_ptu_per_hour: scalar,
   ptu_effective_from: z.custom<Dayjs | null>().nullish(),
@@ -79,6 +83,13 @@ export const buildModelEditSchema = (
 
     if (parseModelExtraParams(values.litellm_extra_params) === null) {
       reject("litellm_extra_params", t("modelInfoEditForm.validation.invalidJson"));
+    }
+    if (
+      values.pricing_currency !== undefined &&
+      values.pricing_currency !== "USD" &&
+      !isPositiveUsdRate(values.usd_per_currency_unit)
+    ) {
+      reject("usd_per_currency_unit", t("modelInfoEditForm.validation.usdRatePositive"));
     }
 
     // antd validates only mounted fields, and the PTU block does not render when the flag is off.

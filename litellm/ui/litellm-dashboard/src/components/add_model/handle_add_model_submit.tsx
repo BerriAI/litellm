@@ -84,6 +84,14 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
     }
     // Keep input_cost_per_second as is, no conversion needed
 
+    const currencyMarker =
+      formValues.custom_pricing === true && formValues.pricing_currency && formValues.pricing_currency !== "USD"
+        ? {
+            pricing_currency: formValues.pricing_currency,
+            usd_per_currency_unit: Number(formValues.usd_per_currency_unit),
+          }
+        : {};
+
     // Create a deployment for each mapping
     const deployments = [];
     for (const mapping of modelMappings) {
@@ -104,7 +112,13 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
           continue;
         }
         // Skip the custom_pricing and pricing_model fields as they're only used for UI control
-        if (key === "custom_pricing" || key === "pricing_model" || key === "cache_control") {
+        if (
+          key === "custom_pricing" ||
+          key === "pricing_model" ||
+          key === "cache_control" ||
+          key === "pricing_currency" ||
+          key === "usd_per_currency_unit"
+        ) {
           continue;
         }
         if (key == "model_name") {
@@ -203,7 +217,7 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
         }
       }
 
-      deployments.push({ litellmParamsObj, modelInfoObj, modelName });
+      deployments.push({ litellmParamsObj: { ...litellmParamsObj, ...currencyMarker }, modelInfoObj, modelName });
     }
 
     return deployments;

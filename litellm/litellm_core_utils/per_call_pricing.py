@@ -6,6 +6,7 @@ from typing import Final, Literal
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.deployment_pricing_currency import DEPLOYMENT_PRICE_ENTRY_METADATA
 from litellm.litellm_core_utils.ptu_pricing import zeroed_ptu_pricing
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
@@ -26,6 +27,28 @@ def _router_deployment_model_info(kwargs: Mapping[str, object]) -> Mapping[str, 
     return None
 
 
+def held_price_entry(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+    """The USD price entry the router took from the selected deployment when it shaped this call, if it took one."""
+    for metadata_key in ("litellm_metadata", "metadata"):
+        metadata = kwargs.get(metadata_key)
+        if not isinstance(metadata, Mapping):
+            continue
+        entry = _STR_MAPPING.validate_python(metadata).get(DEPLOYMENT_PRICE_ENTRY_METADATA)
+        if isinstance(entry, Mapping):
+            return _STR_MAPPING.validate_python(entry)
+    return None
+
+
+def held_price_model_info(
+    model: str, custom_llm_provider: str, kwargs: Mapping[str, object], mode: Literal["chat", "embedding"]
+) -> ModelInfo | None:
+    """The call's full price entry when the router held one for it, with the call's own price overrides applied the
+    way ``per_call_model_info`` applies them, and None for any other call."""
+    if held_price_entry(kwargs) is None:
+        return None
+    return per_call_model_info(model, custom_llm_provider, kwargs, mode)
+
+
 def per_call_model_info(
     model: str, custom_llm_provider: str, kwargs: Mapping[str, object], mode: Literal["chat", "embedding"]
 ) -> ModelInfo | None:
@@ -33,15 +56,19 @@ def per_call_model_info(
     already prices it. The cost map row for the model is overlaid with the registered deployment entry and then with
     the custom pricing fields the request itself set, so a Router call pays request overrides over deployment prices.
     The entry travels on the logging object and is never written into ``litellm.model_cost``, so the next call for the
-    same model name is priced from the cost map again."""
+    same model name is priced from the cost map again. A call the router held a price entry for always gets one, built
+    on that entry instead of the live registration, so an edit while the call runs does not change its prices."""
     deployment: Final = _router_deployment_model_info(kwargs)
-    registered: Final = litellm.model_cost.get(str(deployment["id"])) if deployment is not None else None
+    held: Final = held_price_entry(kwargs)
+    registered: Final = (
+        held if held is not None else litellm.model_cost.get(str(deployment["id"])) if deployment is not None else None
+    )
     custom: Final = {
         field: kwargs[field]
         for field in CustomPricingLiteLLMParams.model_fields
         if kwargs.get(field) is not None and (registered is None or registered.get(field) != kwargs[field])
     }
-    if not custom:
+    if not custom and held is None:
         return None
     unmapped: Final[Mapping[str, object]] = {
         "key": model,

@@ -66,6 +66,13 @@ from litellm.litellm_core_utils.access_windows import access_windows_config_erro
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, set_item, subscript, without
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.deployment_pricing_currency import (
+    PRICING_SOURCE_KEY,
+    PricingCurrencyError,
+    detached_price_entry,
+    normalize_deployment_pricing,
+    pricing_source,
+)
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     declared_provider,
@@ -607,10 +614,51 @@ def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> N
     register_deployment_in_model_cost(
         host,
         model_id=deployment.model_info.id,
-        model_info=deployment_model_cost_payload(host, deployment),
+        model_info=without(deployment_model_cost_payload(host, deployment), PRICING_SOURCE_KEY),
         model=deployment.litellm_params.model,
         custom_llm_provider=deployment.litellm_params.custom_llm_provider,
         pricing_provider=deployment.model_info.pricing_provider,
+    )
+
+
+def selected_price_entry(host: "PythonHost", deployment: Mapping[str, object]) -> Mapping[str, object] | None:
+    """The full USD price entry of a deployment whose prices carry a currency record, as registering it would write
+    it now, detached from the deployment so later edits and reloads cannot change it. None for any other deployment,
+    which keeps being priced from ``litellm.model_cost``."""
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    if pricing_source(model_info) is None:
+        return None
+    built: Final = Deployment(**deployment)  # pyright: ignore[reportArgumentType]  # a stored deployment entry
+    if classify_strategy_router_model(built.litellm_params.model) is not None:
+        return None
+    return detached_price_entry(deployment_model_cost_payload(host, built))
+
+
+def _currency_normalized(
+    model_name: str, litellm_params: Mapping[str, object], model_info: Mapping[str, object]
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    """A deployment's sections with any declared currency converted to USD (the same objects when none is), raising
+    the way the other per-deployment config checks raise."""
+    normalized: Final = normalize_deployment_pricing(litellm_params, model_info)
+    if isinstance(normalized, PricingCurrencyError):
+        raise ValueError(f"Invalid pricing for model '{model_name}': {normalized.message}")
+    return normalized.litellm_params, normalized.model_info
+
+
+def currency_normalized_deployment(deployment: Deployment) -> Deployment:
+    """``deployment`` with any declared currency converted to USD, the same object when there is nothing to convert,
+    so a deployment rebuilt from a stored USD row still compares equal to the one being served."""
+    params: Final = deployment.litellm_params.model_dump(exclude_none=True)
+    info: Final = deployment.model_info.model_dump(exclude_none=True)
+    normalized_params, normalized_info = _currency_normalized(deployment.model_name, params, info)
+    if normalized_params is params and normalized_info is info:
+        return deployment
+    return Deployment(
+        **(deployment.model_extra or {}),
+        model_name=deployment.model_name,
+        litellm_params=LiteLLM_Params.model_validate(dict(normalized_params)),
+        model_info=dict(normalized_info),
+        blocked=deployment.blocked,
     )
 
 
@@ -1248,9 +1296,16 @@ class HostRegistry(HostModelInfo):
         model: Final = build.raw[index]
         model_name: Final = model.pop("model_name")
         raw_params: Final = model.pop("litellm_params")
-        litellm_params: Final[UntypedEntry] = raw_params if isinstance(raw_params, dict) else {}  # pyright: ignore[reportAssignmentType]  # configured params
+        configured_params: Final[UntypedEntry] = raw_params if isinstance(raw_params, dict) else {}  # pyright: ignore[reportAssignmentType]  # configured params
         model_info: Final = model.pop("model_info", {})
-        info_dict: Final[UntypedEntry] = model_info if isinstance(model_info, dict) else {}  # pyright: ignore[reportAssignmentType]  # a configured model_info
+        configured_info: Final[UntypedEntry] = model_info if isinstance(model_info, dict) else {}  # pyright: ignore[reportAssignmentType]  # a configured model_info
+        priced_params, priced_info = _currency_normalized(str(model_name), configured_params, configured_info)
+        litellm_params: Final[UntypedEntry] = (  # mutable-ok: the build fills in the id and organization
+            configured_params if priced_params is configured_params else dict(priced_params)
+        )
+        info_dict: Final[UntypedEntry] = (  # mutable-ok: the build fills in the id
+            configured_info if priced_info is configured_info else dict(priced_info)
+        )
         entry: Final = _BuildEntry(
             extras=model,
             model_name=str(model_name),
@@ -1572,7 +1627,7 @@ class HostRegistry(HostModelInfo):
 
     def add_deployment(self, deployment: Deployment) -> Deployment | None:
         """Add one deployment unless its id exists (``add_deployment``), built by router-core."""
-        return self._install_deployment(deployment, replace_existing=False)
+        return self._install_deployment(currency_normalized_deployment(deployment), replace_existing=False)
 
     def _install_deployment(self, deployment: Deployment, *, replace_existing: bool) -> Deployment | None:
         build: Final = _Build(path="add", deployment=deployment, replace_existing=replace_existing)
@@ -1588,17 +1643,18 @@ class HostRegistry(HostModelInfo):
         """Add or replace one deployment (``_upsert_deployment``)."""
         model_id: Final = deployment.model_info.id or ""
         on_router: Final = self._core_get_deployment(model_id=model_id)
-        served: Final = without_model_capability_flags(deployment)
         try:
+            priced: Final = currency_normalized_deployment(deployment)
+            served: Final = without_model_capability_flags(priced)
             if (
                 on_router is not None
                 and deployment.model_name == on_router.model_name
                 and served.litellm_params == on_router.litellm_params
-                and deployment.model_info == on_router.model_info
+                and priced.model_info == on_router.model_info
             ):
                 return None
             discovered: Final = self._live_discovered_model_info(model_id)
-            self._install_deployment(deployment, replace_existing=True)
+            self._install_deployment(priced, replace_existing=True)
             if discovered is not None and on_router is not None and _same_backend(on_router, served):
                 self._discovered_model_info_cache.delete_cache(model_id)
                 self._discovered_model_info_cache.set_cache(
@@ -1608,13 +1664,13 @@ class HostRegistry(HostModelInfo):
                 withdraw_shared_capabilities(
                     self._host,
                     on_router.to_json(exclude_none=True),
-                    deployment.to_json(exclude_none=True),
+                    priced.to_json(exclude_none=True),
                     self._served_by_live_routers(),
                 )
                 if self.strategies is not None:
                     self.strategies.release(on_router, replaced=True)
             if self.strategies is not None:
-                self.strategies.upserted(deployment, on_router)
+                self.strategies.upserted(priced, on_router)
         except Exception as e:
             if not self.ignore_invalid_deployments:
                 raise
@@ -1626,7 +1682,7 @@ class HostRegistry(HostModelInfo):
             )
             return None
         else:
-            return deployment
+            return priced
 
     def _live_handle(self) -> "RouterCoreHandle | None":
         return None if self.handle_lookup is None else self.handle_lookup()

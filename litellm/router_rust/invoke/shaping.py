@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
+from litellm.litellm_core_utils.deployment_pricing_currency import DEPLOYMENT_PRICE_ENTRY_METADATA
 from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
@@ -691,6 +692,25 @@ def serves_caller_credentials(kwargs: Mapping[str, object], deployment: Mapping[
     )
 
 
+def _stamp_selected_price_entry(
+    deployment: Mapping[str, object],
+    kwargs: MutableMapping[str, object],  # mutable-ok: the request kwargs the Python router mutates in place
+    metadata: MutableMapping[str, object],  # mutable-ok: the attempt's metadata bucket, shaped in place
+) -> None:
+    """Hold the selected deployment's USD prices on this attempt when they carry a currency record, and drop any
+    entry an earlier attempt (a fallback or retry to another deployment) left behind."""
+    from litellm.router_python_host import python_host
+    from litellm.router_rust.surface.registry import selected_price_entry
+
+    for bucket in ("metadata", "litellm_metadata"):
+        held = kwargs.get(bucket)
+        if isinstance(held, MutableMapping) and DEPLOYMENT_PRICE_ENTRY_METADATA in held:
+            held.pop(DEPLOYMENT_PRICE_ENTRY_METADATA)
+    price_entry: Final = selected_price_entry(python_host, deployment)
+    if price_entry is not None:
+        metadata[DEPLOYMENT_PRICE_ENTRY_METADATA] = dict(price_entry)
+
+
 def update_kwargs_with_deployment(
     shaping: Shaping,
     deployment: Mapping[str, object],
@@ -742,6 +762,7 @@ def update_kwargs_with_deployment(
             KUBERNETES_POD_ROUTING_KEY: routing,
         }
     )
+    _stamp_selected_price_entry(deployment, kwargs, metadata)
     other_bucket: Final = "metadata" if metadata_variable_name == "litellm_metadata" else "litellm_metadata"
     other_bucket_metadata: Final = kwargs.get(other_bucket)
     if isinstance(other_bucket_metadata, Mapping) and KUBERNETES_POD_ROUTING_KEY in other_bucket_metadata:

@@ -1916,6 +1916,69 @@ describe("ModelInfoView", () => {
       expect(payload.litellm_params).toMatchObject(expectedPricing);
     });
 
+    describe("deployment priced in EUR", () => {
+      const eurPriced = {
+        ...defaultModelData,
+        litellm_params: {
+          ...defaultModelData.litellm_params,
+          input_cost_per_token: 0.0000018,
+          output_cost_per_token: 0.000009,
+          input_cost_per_second: 0.012,
+        },
+        model_info: {
+          ...defaultModelData.model_info,
+          input_cost_per_token: 0.0000018,
+          output_cost_per_token: 0.000009,
+          pricing_source: {
+            currency: "EUR",
+            usd_per_currency_unit: "1.2",
+            litellm_params: {
+              input_cost_per_token: 0.0000015,
+              output_cost_per_token: 0.0000075,
+              input_cost_per_second: 0.01,
+            },
+            model_info: {},
+            revision: "r1",
+          },
+        },
+      };
+
+      beforeEach(() => {
+        mockUseModelsInfo.mockReturnValue({ data: { data: [eurPriced] }, isLoading: false, error: null });
+      });
+
+      it("sends an edited price with the currency, its rate and every other entered price in EUR", async () => {
+        const user = userEvent.setup();
+        await enterEditMode(user);
+
+        fireEvent.change(screen.getByPlaceholderText("Enter output cost"), { target: { value: "8" } });
+        const payload = await save(user);
+
+        expect(payload.litellm_params).toMatchObject({
+          pricing_currency: "EUR",
+          usd_per_currency_unit: 1.2,
+          input_cost_per_token: 0.0000015,
+          output_cost_per_token: 0.000008,
+          input_cost_per_second: 0.01,
+        });
+        expect(payload.model_info).not.toHaveProperty("input_cost_per_token");
+        expect(payload.model_info).not.toHaveProperty("output_cost_per_token");
+      });
+
+      it("sends no currency for an edit that leaves prices, currency and rate alone", async () => {
+        const user = userEvent.setup();
+        await enterEditMode(user);
+
+        fireEvent.change(screen.getByPlaceholderText("Enter TPM"), { target: { value: "111" } });
+        const payload = await save(user);
+
+        expect(payload.litellm_params.tpm).toBe("111");
+        expect(payload.litellm_params).not.toHaveProperty("pricing_currency");
+        expect(payload.litellm_params).not.toHaveProperty("usd_per_currency_unit");
+        expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token");
+      });
+    });
+
     describe("1 hour cache write tier", () => {
       const withCacheWriteTiers = {
         ...defaultModelData,

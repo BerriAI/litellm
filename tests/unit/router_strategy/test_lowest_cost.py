@@ -403,3 +403,86 @@ async def test_cost_based_routing_prices_an_azure_deployment_through_its_base_mo
         "a cost-map priced Azure deployment must beat a $2 per token deployment, "
         "it loses only when it is scored at the $10 unmapped default"
     )
+
+
+def _priced_deployment(deployment_id: str, litellm_params: dict, model_info: dict | None = None) -> dict:
+    from litellm.litellm_core_utils.deployment_pricing_currency import (
+        DeploymentPricing,
+        normalize_deployment_pricing,
+    )
+
+    normalized = normalize_deployment_pricing(
+        {"model": f"openai/on-prem-{deployment_id}", **litellm_params}, {"id": deployment_id, **(model_info or {})}
+    )
+    assert isinstance(normalized, DeploymentPricing), normalized
+    return {
+        "model_name": "pool",
+        "litellm_params": dict(normalized.litellm_params),
+        "model_info": dict(normalized.model_info),
+    }
+
+
+async def _cheapest(*deployments: dict) -> str:
+    picked = await LowestCostLoggingHandler(router_cache=DualCache()).async_get_available_deployments(
+        model_group="pool", healthy_deployments=list(deployments)
+    )
+    assert picked is not None
+    return picked["model_info"]["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("usd_per_eur", "cheapest"), [("1.2", "usd"), ("1.0", "eur")])
+async def test_cost_routing_ranks_a_currency_priced_deployment_by_its_usd_price(usd_per_eur, cheapest):
+    eur = _priced_deployment(
+        "eur",
+        {
+            "input_cost_per_token": 1.8e-06,
+            "output_cost_per_token": 1.8e-06,
+            "pricing_currency": "EUR",
+            "usd_per_currency_unit": usd_per_eur,
+        },
+    )
+    usd = _priced_deployment("usd", {"input_cost_per_token": 2e-06, "output_cost_per_token": 1.9e-06})
+
+    assert await _cheapest(eur, usd) == cheapest
+
+
+@pytest.mark.asyncio
+async def test_cost_routing_treats_a_zero_currency_price_as_free():
+    free = _priced_deployment(
+        "free",
+        {
+            "input_cost_per_token": 0,
+            "output_cost_per_token": 0,
+            "pricing_currency": "EUR",
+            "usd_per_currency_unit": 1.2,
+        },
+    )
+    usd = _priced_deployment("usd", {"input_cost_per_token": 2e-06, "output_cost_per_token": 2e-06})
+
+    assert await _cheapest(usd, free) == "free"
+
+
+@pytest.mark.asyncio
+async def test_cost_routing_reads_currency_prices_declared_in_model_info():
+    declared_in_model_info = _priced_deployment(
+        "model-info",
+        {},
+        {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 1e-06,
+            "pricing_currency": "HUF",
+            "usd_per_currency_unit": 0.003,
+        },
+    )
+    usd = _priced_deployment("usd", {"input_cost_per_token": 2e-06, "output_cost_per_token": 2e-06})
+
+    assert await _cheapest(usd, declared_in_model_info) == "model-info"
+
+
+@pytest.mark.asyncio
+async def test_cost_routing_of_a_zero_price_without_a_currency_keeps_its_existing_ranking():
+    legacy_zero = _priced_deployment("legacy-zero", {"input_cost_per_token": 0, "output_cost_per_token": 0})
+    usd = _priced_deployment("usd", {"input_cost_per_token": 2e-06, "output_cost_per_token": 2e-06})
+
+    assert await _cheapest(legacy_zero, usd) == "usd"

@@ -28,13 +28,14 @@ const renderForm = ({
   onSubmit = vi.fn().mockResolvedValue(undefined),
   isEditing = true,
   litellmParams = { model: "gpt-4o" } as Record<string, unknown>,
+  modelInfo = {} as Record<string, unknown>,
 } = {}) =>
   render(
     <ModelInfoEditForm
       localModelData={{
         model_name: "gpt-4o",
         litellm_params: litellmParams,
-        model_info: {},
+        model_info: modelInfo,
       }}
       modelData={{ model_info: {} }}
       teamAlias={null}
@@ -116,6 +117,63 @@ describe("ModelInfoEditForm pricing fields", () => {
     expect(await screen.findByText("Enter a price of 0 or more")).toBeInTheDocument();
     expect(screen.getByPlaceholderText("Enter output cost")).toHaveAttribute("aria-invalid", "true");
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+});
+
+describe("ModelInfoEditForm pricing currency", () => {
+  const eurPriced = {
+    litellmParams: { model: "gpt-4o", input_cost_per_token: 0.0000018, output_cost_per_token: 0.000012 },
+    modelInfo: {
+      pricing_source: {
+        currency: "EUR",
+        usd_per_currency_unit: "1.2",
+        litellm_params: { input_cost_per_token: 0.0000015 },
+        model_info: {},
+        revision: "r1",
+      },
+    },
+  };
+
+  it("prefills the entered EUR prices and rate, and shows USD prices outside the record in EUR", () => {
+    renderForm(eurPriced);
+
+    expect(screen.getByLabelText("USD per 1 EUR")).toHaveValue("1.2");
+    expect(screen.getByLabelText("Input Cost (per 1M tokens) in EUR")).toHaveValue(1.5);
+    expect(screen.getByLabelText("Output Cost (per 1M tokens) in EUR")).toHaveValue(10);
+  });
+
+  it("prefills USD prices with no rate field for a deployment without a currency record", () => {
+    renderForm({ litellmParams: eurPriced.litellmParams });
+
+    expect(screen.getByLabelText("Output Cost (per 1M tokens)")).toHaveValue(12);
+    expect(screen.queryByLabelText(/USD per 1/)).not.toBeInTheDocument();
+  });
+
+  it.each(["0", "-1", "abc", ""])("refuses to save EUR prices at a rate of %j", async (rate) => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    renderForm({ onSubmit, ...eurPriced });
+
+    fireEvent.change(screen.getByLabelText("USD per 1 EUR"), { target: { value: rate } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    expect(await screen.findByText("Enter a rate above 0")).toBeInTheDocument();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("hands the submit handler the rate and marks it touched", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    renderForm({ onSubmit, ...eurPriced });
+
+    fireEvent.change(screen.getByLabelText("USD per 1 EUR"), { target: { value: "1.25" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const [values, isFieldTouched] = onSubmit.mock.calls[0];
+    expect(values).toMatchObject({ pricing_currency: "EUR", usd_per_currency_unit: "1.25", input_cost: 0.0000015 });
+    expect(isFieldTouched("usd_per_currency_unit")).toBe(true);
+    expect(isFieldTouched("pricing_currency")).toBe(false);
   });
 });
 

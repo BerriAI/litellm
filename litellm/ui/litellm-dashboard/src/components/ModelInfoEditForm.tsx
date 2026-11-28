@@ -4,6 +4,7 @@ import { CircleHelp } from "lucide-react";
 import type { Dayjs } from "dayjs";
 import type { ParseKeys, TFunction } from "i18next";
 import * as React from "react";
+import { useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { useZodForm } from "@/lib/forms/useZodForm";
 
@@ -37,11 +38,13 @@ import VectorStoreSelector from "./vector_store_management/VectorStoreSelector";
 import { formatPtuUtcDisplay } from "../utils/ptuDatetime";
 import { PTU_COUNT_FIELD, PTU_END_FIELD, PTU_RATE_FIELD, PTU_START_FIELD } from "../utils/ptuValidation";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
-import { toModelEditFormValues } from "./model-edit/mapper";
+import { PRICING_CURRENCIES, type PricingCurrency } from "@/utils/pricingCurrency";
+import { PRICE_KEYS, toModelEditFormValues } from "./model-edit/mapper";
 import {
   buildModelEditSchema,
   type ModelEditFieldName,
   type ModelEditSubmitValues,
+  type TouchedField,
   type TouchedPricingField,
 } from "./model-edit/schema";
 
@@ -71,16 +74,10 @@ const PTU_EDIT_FIELDS: PtuEditField[] = [
   { name: PTU_END_FIELD, label: "modelInfoEditForm.fields.ptuEffectiveTo.label", input: "datetime" },
 ];
 
-const COST_SOURCES: Record<TouchedPricingField, string> = {
-  input_cost: "input_cost_per_token",
-  output_cost: "output_cost_per_token",
-  cache_read_cost: "cache_read_input_token_cost",
-  cache_write_cost: "cache_creation_input_token_cost",
-  cache_write_cost_1h: "cache_creation_input_token_cost_above_1hr",
-};
+const CURRENCY_ITEMS = PRICING_CURRENCIES.map((currency) => ({ value: currency, label: currency }));
 
 const displayCost = (localModelData: any, field: TouchedPricingField, t: TFunction = i18n.t.bind(i18n)): string => {
-  const key = COST_SOURCES[field];
+  const key = PRICE_KEYS[field];
   const rate = localModelData?.litellm_params?.[key] ?? localModelData?.model_info?.[key];
   return rate != null ? (Number(rate) * 1_000_000).toFixed(4) : t("modelInfoEditForm.notSet");
 };
@@ -97,7 +94,7 @@ interface ModelInfoEditFormProps {
   showCacheControl: boolean;
   setShowCacheControl: (checked: boolean) => void;
   onCancel: () => void;
-  onSubmit: (values: ModelEditSubmitValues, isFieldTouched: (field: TouchedPricingField) => boolean) => Promise<void>;
+  onSubmit: (values: ModelEditSubmitValues, isFieldTouched: (field: TouchedField) => boolean) => Promise<void>;
   modelAccessGroups: string[] | null;
   guardrailsList: string[];
   tagsList: Record<string, Tag>;
@@ -161,7 +158,7 @@ const ChipList: React.FC<{ values: unknown; emptyLabel: string }> = ({ values, e
 function createPricingTouches() {
   let fields: ReadonlySet<string> = new Set();
   return {
-    has: (field: TouchedPricingField) => fields.has(field),
+    has: (field: TouchedField) => fields.has(field),
     mark: (field: string) => {
       if (!fields.has(field)) fields = new Set([...fields, field]);
     },
@@ -198,6 +195,9 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
   const form = useZodForm(buildModelEditSchema(ptuCostAttributionEnabled, isFieldTouched, t), {
     defaultValues: toModelEditFormValues(localModelData, isWildcardModel),
   });
+  const pricingCurrency: PricingCurrency = useWatch({ control: form.control, name: "pricing_currency" }) ?? "USD";
+  const priceLabel = (label: string) =>
+    pricingCurrency === "USD" ? label : t("modelInfoEditForm.priceInCurrency", { label, currency: pricingCurrency });
 
   const submit = (event: React.FormEvent<HTMLFormElement>) =>
     form.handleSubmit(async (values) => {
@@ -238,7 +238,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
 
   const pricingField = (name: TouchedPricingField, label: string, placeholder: string, description?: string) =>
     isEditing ? (
-      <FormField control={form.control} name={name} label={label} description={description}>
+      <FormField control={form.control} name={name} label={priceLabel(label)} description={description}>
         {({ value, onChange, ...control }) => (
           <NumericalInput
             {...control}
@@ -295,6 +295,59 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
               localModelData.litellm_model_name,
             )}
 
+            {isEditing && (
+              <>
+                <FormField
+                  control={form.control}
+                  name="pricing_currency"
+                  label={t("modelInfoEditForm.fields.pricingCurrency.label")}
+                  description={t("modelInfoEditForm.fields.pricingCurrency.description")}
+                >
+                  {({ id, value, onChange, onBlur }) => (
+                    <Select
+                      items={CURRENCY_ITEMS}
+                      value={(value as PricingCurrency | undefined) ?? "USD"}
+                      onValueChange={(currency: PricingCurrency | null) => {
+                        if (currency === null) return;
+                        markTouched("pricing_currency");
+                        onChange(currency);
+                      }}
+                    >
+                      <SelectTrigger id={id} className="w-full" onBlur={onBlur}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {CURRENCY_ITEMS.map((item) => (
+                          <SelectItem key={item.value} value={item.value}>
+                            {item.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                </FormField>
+                {pricingCurrency !== "USD" && (
+                  <FormField
+                    control={form.control}
+                    name="usd_per_currency_unit"
+                    label={t("modelInfoEditForm.fields.usdPerCurrencyUnit.label", { currency: pricingCurrency })}
+                  >
+                    {({ value, onChange, ...control }) => (
+                      <Input
+                        {...control}
+                        value={(value as string | number | null | undefined) ?? ""}
+                        inputMode="decimal"
+                        placeholder={t("modelInfoEditForm.fields.usdPerCurrencyUnit.placeholder")}
+                        onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                          markTouched("usd_per_currency_unit");
+                          onChange(event);
+                        }}
+                      />
+                    )}
+                  </FormField>
+                )}
+              </>
+            )}
             {pricingField(
               "input_cost",
               t("modelInfoEditForm.fields.inputCost.label"),

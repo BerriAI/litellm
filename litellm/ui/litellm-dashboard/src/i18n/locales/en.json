@@ -19237,7 +19237,13 @@
       "litellmParamsHint": "Optional litellm params used for making a litellm.completion() call.",
       "litellmParamsDocs": "Pass JSON of litellm supported params <docs>litellm.completion() call</docs>",
       "modelInfo": "Model Info",
-      "modelInfoHint": "Optional model info params. Returned when calling `/model/info` endpoint."
+      "modelInfoHint": "Optional model info params. Returned when calling `/model/info` endpoint.",
+      "pricingCurrency": "Price Currency",
+      "pricingCurrencyHelp": "The currency you enter the prices below in. They are converted to USD once, at the rate you set.",
+      "usdPerCurrencyUnit": "USD per 1 {{currency}}",
+      "usdPerCurrencyUnitPlaceholder": "e.g. 1.08",
+      "usdRatePositive": "Enter a rate above 0",
+      "priceInCurrency": "{{label}} in {{currency}}"
     },
     "conditionalPublicModelName": {
       "publicNameDescription": "The name you specify in your API calls to LiteLLM Proxy",
@@ -20473,6 +20479,14 @@
       },
       "team": {
         "label": "Team"
+      },
+      "pricingCurrency": {
+        "label": "Price Currency",
+        "description": "The currency you enter the prices below in. Saving converts them to USD at the rate you set."
+      },
+      "usdPerCurrencyUnit": {
+        "label": "USD per 1 {{currency}}",
+        "placeholder": "e.g. 1.08"
       }
     },
     "validation": {
@@ -20483,12 +20497,14 @@
       "ptuPair": "PTU Count and Cost per PTU / Hour must be set together",
       "ptuStartRequired": "PTU Effective From is required when PTU Count is set",
       "ptuWindowOrder": "PTU Effective To must be after PTU Effective From",
-      "ptuPricing": "A PTU deployment bills by reserved capacity, so this cost must be 0 or blank"
+      "ptuPricing": "A PTU deployment bills by reserved capacity, so this cost must be 0 or blank",
+      "usdRatePositive": "Enter a rate above 0"
     },
     "actions": {
       "cancel": "Cancel",
       "saveChanges": "Save Changes"
-    }
+    },
+    "priceInCurrency": "{{label}} in {{currency}}"
   },
   "modelInfoView": {
     "backToModels": "Back to Models",
@@ -20628,7 +20644,11 @@
     "inputPerMillion": "Input: ${{cost}}/1M tokens",
     "outputPerMillion": "Output: ${{cost}}/1M tokens",
     "outputPerSecond": "Output: {{cost}}",
-    "outputPerSecondTier": "Output ({{resolution}}): {{cost}}"
+    "outputPerSecondTier": "Output ({{resolution}}): {{cost}}",
+    "enteredAs": "Entered as {{currency}} {{prices}}, at {{rate}} USD per {{currency}}",
+    "enteredIn": "Entered in {{currency}}, at {{rate}} USD per {{currency}}",
+    "enteredInputPerMillion": "{{cost}} / 1M input",
+    "enteredOutputPerMillion": "{{cost}} / 1M output"
   },
   "errorPatterns": {
     "missingApiKey": "Missing API Key",
