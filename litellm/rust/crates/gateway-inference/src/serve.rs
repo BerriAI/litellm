@@ -185,15 +185,14 @@ impl<H: Host, E: Endpoint> Drop for ChargedIfDropped<'_, H, E> {
             return;
         };
         let gateway = self.gateway;
-        let deployment_id = held.deployment_id();
+        let deployment = held.deployment();
         let served_deployment = routing::served_deployment(
             gateway,
-            deployment_id,
+            deployment,
             self.streamed,
-            E::configured_timeout(gateway, deployment_id),
+            E::configured_timeout(gateway, &deployment.id),
         );
-        let deployment = gateway.router.registry().deployment(deployment_id);
-        let charge = held.charge(self.hooks.clone(), E::usage, served_deployment, deployment);
+        let charge = held.charge(self.hooks.clone(), E::usage, served_deployment);
         litellm_call_scope::spawn_in_call_on(&runtime, charge);
     }
 }

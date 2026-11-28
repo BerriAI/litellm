@@ -217,7 +217,6 @@ impl StreamSeen {
 /// Python's stream wrapper logs the chunks it held when its client disconnects.
 pub(crate) struct HeldStream {
     routing: Routing,
-    deployment_id: String,
     model_group: String,
     attempt: AttemptRecord,
     /// What the blocks read so far counted, `None` before the first arrived.
@@ -236,7 +235,6 @@ impl HeldStream {
         let (alive, dropped) = oneshot::channel::<()>();
         let held = Self {
             routing: Routing::served(routed),
-            deployment_id: routed.deployment_id.clone(),
             model_group: routed.model_group.clone(),
             attempt: routed.output.response.1.clone(),
             counted: None,
@@ -276,8 +274,8 @@ impl HeldStream {
         self.counted.is_some()
     }
 
-    pub(crate) fn deployment_id(&self) -> &str {
-        &self.deployment_id
+    pub(crate) fn deployment(&self) -> &Deployment {
+        &self.attempt.deployment
     }
 
     /// Tells `hooks` the call was served with this stream, once the stream is dropped: the
@@ -287,8 +285,7 @@ impl HeldStream {
         self,
         hooks: Arc<K>,
         usage: fn(Counts) -> Option<ChatCompletionsUsage>,
-        served_deployment: Option<ServedDeployment>,
-        deployment: Option<Arc<Deployment>>,
+        served_deployment: ServedDeployment,
     ) {
         let Self {
             routing,
@@ -301,8 +298,9 @@ impl HeldStream {
         } = self;
         let _ = dropped.await;
         let counts = counted.unwrap_or_default().recounted(attempt.cost.as_ref());
+        let deployment = attempt.deployment.clone();
         record::write(|entries| {
-            entries.routed(routing, served_deployment, attempt);
+            entries.routed(routing, Some(served_deployment), attempt);
             entries.stream_response = true;
         });
         let served = ServedCall {
