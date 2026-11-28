@@ -13726,3 +13726,72 @@ def test_rerank_reads_per_query_prices_from_held_deployment_prices_only(held, ex
     )
 
     assert (prompt_cost, completion_cost) == expected
+
+
+def test_rerank_cost_called_with_positional_arguments_binds_them_as_before():
+    positional = cost_per_token(
+        "rerank-v3.5",
+        0,
+        0,
+        None,
+        "cohere",
+        None,
+        None,
+        None,
+        0,
+        0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        {"search_units": 2},
+        "rerank",
+    )
+    by_keyword = cost_per_token(
+        model="rerank-v3.5",
+        custom_llm_provider="cohere",
+        rerank_billed_units={"search_units": 2},
+        call_type="rerank",
+    )
+
+    assert positional == by_keyword
+    assert by_keyword[0] > 0
+
+
+def test_completion_cost_keeps_its_positional_parameter_order():
+    import inspect
+
+    released_order = (
+        "completion_response",
+        "model",
+        "prompt",
+        "messages",
+        "completion",
+        "total_time",
+        "call_type",
+        "custom_llm_provider",
+        "region_name",
+        "size",
+        "quality",
+        "n",
+        "custom_cost_per_token",
+        "custom_cost_per_second",
+        "requested_model_info_override",
+        "optional_params",
+        "custom_pricing",
+        "base_model",
+        "standard_built_in_tools_params",
+        "litellm_model_name",
+        "router_model_id",
+        "litellm_logging_obj",
+        "pricing_provider",
+        "service_tier",
+        "data_residency",
+        "vertex_location",
+    )
+
+    bound = inspect.signature(completion_cost).bind(*released_order)
+
+    assert tuple(bound.arguments) == released_order
+    assert all(name == value for name, value in bound.arguments.items())

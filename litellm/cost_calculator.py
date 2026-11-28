@@ -489,7 +489,6 @@ def cost_per_token(
     custom_cost_per_token: CostPerToken | None = None,
     custom_cost_per_second: float | None = None,
     requested_model_info_override: ModelInfo | None = None,
-    override_priced_by_call_type: bool = False,
     ### NUMBER OF QUERIES ###
     number_of_queries: int | None = None,
     ### USAGE OBJECT ###
@@ -512,6 +511,8 @@ def cost_per_token(
     bedrock_model_info: ModelInfo | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    *,
+    override_priced_by_call_type: bool = False,
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -2172,7 +2173,6 @@ def completion_cost(
     custom_cost_per_token: CostPerToken | None = None,
     custom_cost_per_second: float | None = None,
     requested_model_info_override: ModelInfo | None = None,
-    override_priced_by_call_type: bool = False,
     optional_params: dict[str, object] | None = None,
     custom_pricing: bool | None = None,
     base_model: str | None = None,
@@ -2187,6 +2187,8 @@ def completion_cost(
     data_residency: str | None = None,  # for OpenAI regional-processing uplift (e.g. "eu", "us")
     ### VERTEX LOCATION ###
     vertex_location: str | None = None,  # for Vertex AI regional-endpoint uplift (e.g. "us-east5", "global")
+    *,
+    override_priced_by_call_type: bool = False,
 ) -> float:
     """
     Return the USD cost of a LiteLLM call.
@@ -2917,6 +2919,7 @@ def response_cost_calculator(
     custom_cost_per_token: CostPerToken | None = None,
     custom_cost_per_second: float | None = None,
     requested_model_info_override: ModelInfo | None = None,
+    *,
     override_priced_by_call_type: bool = False,
 ) -> float:
     """
