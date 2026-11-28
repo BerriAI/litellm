@@ -2,11 +2,11 @@
 //! Python behind it: the callback's hosted handler runs as a coroutine, and each host call it
 //! yields is answered by the gateway's [`HostCallHandler`] for it before the handler resumes.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    CallbackError, ErasedCallback, HookInput, HookOutput, HostReply, HostRequest, RequestState,
+    CallbackError, ErasedCallback, HookInput, HookOutput, Host, HostReply, HostRequest, RequestState,
     hosted_coroutine,
 };
 use litellm_coroutine::CoroutineState;
@@ -35,6 +35,27 @@ pub(crate) async fn turn(
                 reply,
             })) => reply.send(handler.handle(call, request).await),
             Ok(CoroutineState::Complete(output)) => return output,
+            Err(error) => return Err(CallbackError::Failed(error.to_string())),
+        }
+    }
+}
+
+pub(crate) async fn run<T, F, Fut>(
+    handler: &dyn HostCallHandler,
+    execute: F,
+) -> Result<T, CallbackError>
+where
+    T: Send + 'static,
+    F: FnOnce(Host) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    let mut body = hosted_coroutine(execute);
+    loop {
+        match body.resume().await {
+            Ok(CoroutineState::Yielded(HostRequest { call, request, reply })) => {
+                reply.send(handler.handle(call, request).await)
+            }
+            Ok(CoroutineState::Complete(output)) => return Ok(output),
             Err(error) => return Err(CallbackError::Failed(error.to_string())),
         }
     }
