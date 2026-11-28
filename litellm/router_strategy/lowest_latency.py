@@ -442,8 +442,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
         self,
         model_group: str,
         healthy_deployments: list,
-        messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        messages: Sequence[Mapping[str, object]] | None = None,
+        input: object = None,
         request_kwargs: dict | None = None,
         request_count_dict: dict | None = None,
     ):
@@ -574,11 +574,11 @@ class LowestLatencyLoggingHandler(CustomLogger):
     async def async_get_available_deployments(
         self,
         model_group: str,
-        healthy_deployments: list,
-        messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        healthy_deployments: Sequence[Mapping[str, object]],
+        messages: Sequence[Mapping[str, object]] | None = None,
+        input: object = None,
         request_kwargs: dict[str, object] | None = None,
-    ):
+    ) -> Mapping[str, object] | None:
         # get list of potential deployments
         latency_key: Final = f"{model_group}_map"
 
@@ -589,12 +589,22 @@ class LowestLatencyLoggingHandler(CustomLogger):
 
         return self._get_available_deployments(
             model_group,
-            healthy_deployments,
+            list(healthy_deployments),
             messages,
             input,
             request_kwargs,
             request_count_dict,
         )
+
+    async def async_deployment_within_limits(
+        self,
+        model_group: str,
+        deployment: Mapping[str, object],
+        messages: Sequence[Mapping[str, object]] | None,
+        input: object,
+    ) -> bool:
+        """Whether a pick among ``deployment`` alone, as a pin leaves it, would still offer it."""
+        return await self.async_get_available_deployments(model_group, [deployment], messages, input) is not None
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def get_available_deployments(

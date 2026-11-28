@@ -1744,3 +1744,36 @@ async def test_speech_clip_the_caller_hung_up_on_counts_its_request_but_not_its_
     recorded: Final = cache.get_cache(key="tts_map")[DEPLOYMENT_ID]
     assert recorded["latency_normalized"] == [pytest.approx(6.0)]
     assert sum(minute["rpm"] for minute in recorded.values() if isinstance(minute, dict)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("frozen_latency_clock")
+@pytest.mark.parametrize(
+    "embedding_input",
+    [
+        ["a caption", {"type": "image_url", "image_url": {"url": "https://example.test/cat.png"}}],
+        [[101, 2023, 102]],
+        "plain text",
+        ("a", "tuple"),
+    ],
+    ids=["media-blocks", "token-ids", "text", "tuple"],
+)
+@pytest.mark.parametrize(("rpm", "offered"), [(3, False), (4, True)], ids=["exhausted", "with-room"])
+async def test_a_pin_capacity_check_accepts_every_input_the_pick_accepts(
+    embedding_input: object, rpm: int, offered: bool
+) -> None:
+    cache: Final = DualCache()
+    cache.set_cache(key="pinned-group_map", value={"pinned": {FROZEN_NOW.strftime("%Y-%m-%d-%H-%M"): {"rpm": 3}}})
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    pinned: Final = {
+        "model_name": "pinned-group",
+        "litellm_params": {"model": "openai/fast", "rpm": rpm},
+        "model_info": {"id": "pinned"},
+    }
+
+    picked: Final = await handler.async_get_available_deployments(
+        model_group="pinned-group", healthy_deployments=[pinned], input=embedding_input
+    )
+
+    assert (picked is not None) is offered
+    assert await handler.async_deployment_within_limits("pinned-group", pinned, None, embedding_input) is offered
