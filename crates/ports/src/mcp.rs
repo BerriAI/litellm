@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::sandbox::SpecRef;
 use futures_util::Stream;
 use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName};
@@ -375,6 +376,10 @@ pub enum ConnectError {
     InsufficientScope { scope: Option<String> },
     #[error("destination refused by the egress policy")]
     Blocked,
+    #[error("the sandbox runner is unavailable")]
+    RunnerUnavailable,
+    #[error("the sandbox runner is at its quota")]
+    RunnerBusy { retry_after: Duration },
     #[error("upstream mcp protocol error: {0}")]
     Protocol(String),
 }
@@ -1101,6 +1106,53 @@ pub trait UpstreamTokens: Send + Sync {
     ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send;
 }
 
+/// What launching a stdio server needs, resolved for one call: the spec version, the instance
+/// isolation key (`shared`, `user:<id>` or `session:<gateway session id>`), the organization the
+/// runner accounts it to, and the resolved secret entries sealed for the runner.
+#[derive(Clone)]
+pub struct StdioLaunch {
+    pub server: McpServerId,
+    pub spec: SpecRef,
+    pub org: OrgId,
+    pub isolation_key: String,
+    pub env: Vec<(String, SecretValue)>,
+}
+
+impl fmt::Debug for StdioLaunch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StdioLaunch")
+            .field("server", &self.server)
+            .field("spec", &self.spec)
+            .field("isolation_key", &self.isolation_key)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StdioInputError {
+    #[error("a value the stdio server needs is not available")]
+    Missing,
+    #[error("a value is not allowed in a process environment")]
+    Invalid,
+    #[error("the stdio inputs could not be resolved")]
+    Unavailable,
+}
+
+/// Resolves variables, credentials and request headers into the launch of a stdio server.
+pub trait StdioInputs: Send + Sync {
+    fn resolve<'a>(
+        &'a self,
+        server: &'a McpServerDef,
+        cred: &'a ResolvedCredential,
+        ctx: &'a CallContext,
+    ) -> BoxFuture<'a, Result<StdioLaunch, StdioInputError>>;
+}
+
+/// Told when a gateway session ends, so per-session upstream state can be released.
+pub trait SessionEndHook: Send + Sync {
+    fn session_ended<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()>;
+}
+
 /// One immutable version of a stdio spec. A version is never changed, only deprecated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredStdioSpec {
@@ -1144,7 +1196,8 @@ pub trait StdioSpecRepo: Send + Sync {
     ) -> impl Future<Output = Result<Option<StoredStdioSpec>, StdioSpecRepoError>> + Send;
 
     /// Every version, by name and version.
-    fn list(&self) -> impl Future<Output = Result<Vec<StoredStdioSpec>, StdioSpecRepoError>> + Send;
+    fn list(&self)
+    -> impl Future<Output = Result<Vec<StoredStdioSpec>, StdioSpecRepoError>> + Send;
 
     /// Marks a version deprecated and audits it. Deprecating twice keeps the first time.
     fn deprecate(

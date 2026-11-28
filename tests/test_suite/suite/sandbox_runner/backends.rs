@@ -360,7 +360,7 @@ impl SpecResolver for FixedSpec {
     }
 }
 
-fn client_for(rig: &RunnerRig, base: &str, spec: WireSpec) -> SandboxClient {
+pub(super) fn client_for(rig: &RunnerRig, base: &str, spec: WireSpec) -> SandboxClient {
     SandboxClient::new(
         ClientConfig {
             base_url: url::Url::parse(base).unwrap(),

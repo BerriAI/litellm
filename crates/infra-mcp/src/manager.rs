@@ -20,6 +20,7 @@ use litellm_domain::mcp::session::{DownstreamTransport, McpSessionRecord, Sessio
 use litellm_domain::state::mcp_session::McpSessionState;
 use litellm_ports::mcp::{
     CapOutcome, InstanceMsg, Lease, McpEventBus, McpSessionStore, McpStoreError, ReplayError,
+    SessionEndHook,
 };
 use rmcp::model::{
     ClientJsonRpcMessage, ClientRequest, GetExtensions, InitializeRequestParams,
@@ -116,6 +117,7 @@ pub struct GatewaySessionManager<S, B> {
     channel: Arc<InstanceChannel>,
     config: GatewaySessionConfig,
     locals: RwLock<HashMap<RmcpSessionId, Arc<LocalSessionManager>>>,
+    on_end: Option<Arc<dyn SessionEndHook>>,
 }
 
 impl<S, B> GatewaySessionManager<S, B> {
@@ -149,7 +151,16 @@ where
             channel,
             config,
             locals: RwLock::new(HashMap::new()),
+            on_end: None,
         }
+    }
+
+    pub fn with_session_end(
+        mut self,
+        hook: Arc<dyn SessionEndHook>,
+    ) -> GatewaySessionManager<S, B> {
+        self.on_end = Some(hook);
+        self
     }
 
     fn new_local(&self, scope: SessionScope) -> Arc<LocalSessionManager> {
@@ -188,6 +199,9 @@ where
     pub async fn close_local(&self, sid: &SessionId) {
         let removed = self.locals.write().await.remove(sid.as_str());
         self.channel.release_session(sid);
+        if let Some(hook) = &self.on_end {
+            hook.session_ended(sid.as_str()).await;
+        }
         if let Some(local) = removed {
             let id: RmcpSessionId = sid.as_str().into();
             if let Err(error) = local.close_session(&id).await {

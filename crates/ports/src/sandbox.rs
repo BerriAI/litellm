@@ -156,3 +156,38 @@ pub trait SandboxInstanceView: Send + Sync {
         org: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<InstanceViewRow>, InstanceViewError>> + Send;
 }
+
+/// One answer of the stdio bridge: the JSON-RPC body, empty for an accepted notification, and the
+/// MCP session id the bridge assigned to an `initialize`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeResponse {
+    pub session: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// Sends JSON-RPC messages to the process behind an instance. Every call is authenticated by a
+/// request token signed for that call alone.
+pub trait BridgeTransport: Send + Sync {
+    fn post(
+        &self,
+        instance: &InstanceId,
+        session: Option<&str>,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<BridgeResponse, RunnerError>> + Send;
+
+    /// Ends the MCP session, which recycles the process of a per-session instance.
+    fn end_session(
+        &self,
+        instance: &InstanceId,
+        session: &str,
+    ) -> impl Future<Output = Result<(), RunnerError>> + Send;
+}
+
+/// Seals resolved secrets to the runner for one instance key.
+pub trait EnvelopeSealer: Send + Sync {
+    fn seal(
+        &self,
+        key: &InstanceKey,
+        entries: &[(String, SecretValue)],
+    ) -> Result<SealedEnvelope, RunnerError>;
+}
