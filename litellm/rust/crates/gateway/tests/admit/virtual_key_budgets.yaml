@@ -46,6 +46,11 @@ keys:
   sk-windows: {budget_limits: [{budget_duration: 1d, max_budget: 1.0}]}
   sk-fallbacks: {max_budget: 10.0, budget_fallbacks: {claude-haiku-5-5: [unpriced]}}
   sk-model-budget: {max_budget: 10.0, model_max_budget: {claude-haiku-5-5: {max_budget: 1.0}}}
+  sk-model-budget-rpm: {model_max_budget: {claude-haiku-5-5: {max_budget: 1.0, rpm_limit: 5}}}
+  sk-model-budget-tpm: {model_max_budget: {claude-haiku-5-5: {max_budget: 1.0, tpm_limit: 50}}}
+  sk-model-budget-shadowed:
+    model_max_budget: {claude-haiku-5-5: {max_budget: 1.0, rpm_limit: 5}}
+    metadata: {model_rpm_limit: {unpriced: 5}}
   sk-temporary: {max_budget: 10.0, metadata: {temp_budget_increase: 5.0, temp_budget_expiry: "2100-01-01"}}
   sk-throttled: {max_budget: 10.0, rpm_limit: 5, metadata: {throttle_on_budget_exceeded: true}}
 
@@ -84,6 +89,25 @@ requests:
 
   - name: a key with a per-model budget
     headers: {authorization: Bearer sk-model-budget}
+    body: {model: claude-haiku-5-5, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key with an embedded per-model RPM limit
+    headers: {authorization: Bearer sk-model-budget-rpm}
+    body: {model: claude-haiku-5-5, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: not_native
+
+  - name: a key with an embedded per-model TPM limit
+    headers: {authorization: Bearer sk-model-budget-tpm}
+    body: {model: claude-haiku-5-5, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: not_native
+
+  - name: key metadata takes precedence over embedded RPM limits
+    headers: {authorization: Bearer sk-model-budget-shadowed}
     body: {model: claude-haiku-5-5, max_tokens: 16, messages: []}
     expect: rust
 

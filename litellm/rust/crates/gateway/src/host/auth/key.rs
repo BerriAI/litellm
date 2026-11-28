@@ -403,7 +403,7 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
         checked_budget,
         aliased,
     } = classify_key_fields(key);
-    let model_max_budget = read_bag(&key.model_max_budget);
+    let model_max_budget = read_bag::<BTreeMap<String, ModelBudget>>(&key.model_max_budget);
     let budget_windows = key_budget_windows(key);
     let metadata = Metadata::read(&key.metadata);
     let unread = metadata.is_none().then_some("metadata");
@@ -414,6 +414,15 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
         .as_ref()
         .map_or_else(Map::new, |_| metadata::to_logged_json(&key.metadata));
     let metadata = metadata.unwrap_or_default();
+    let unread_model_budget = model_max_budget.as_ref().is_none_or(|budgets| {
+        budgets.values().any(|budget| match budget {
+            ModelBudget::Amount(_) => false,
+            ModelBudget::Config(config) => {
+                (metadata.model_rpm_limit.is_empty() && config.rpm_limit.is_some())
+                    || (metadata.model_tpm_limit.is_empty() && config.tpm_limit.is_some())
+            }
+        })
+    });
     let expires = key.expires.as_deref().map(expiry).transpose()?;
     let record = KeyRecord {
         token: Some(KeyHash::new(key.token.clone().ok_or("token")?)),
@@ -453,7 +462,7 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
             budget: budget
                 .or(budget_windows.as_ref().err().copied())
                 .or_else(|| key.budget_id.is_carried().then_some("budget_id"))
-                .or_else(|| model_max_budget.is_none().then_some("model_max_budget")),
+                .or(unread_model_budget.then_some("model_max_budget")),
             budget_windows: Arc::from(budget_windows.unwrap_or_default()),
             model_max_budget: Arc::new(model_max_budget.unwrap_or_default()),
             budget_fallbacks: Arc::new(key.budget_fallbacks.0.iter().cloned().collect()),
