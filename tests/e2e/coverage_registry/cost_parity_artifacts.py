@@ -182,7 +182,17 @@ def node_map(collected: Sequence[CollectedNode], *, edge_opt_in: bool) -> CostPa
     missing: Final = sorted(frozenset(wanted) ^ frozenset(nodes_by_cell))
     assert not missing, f"cells the scenarios and the collection disagree on: {missing}"
     return CostParityNodeMap(
-        schema_version=1, nodes=tuple(CostParityNode(nodeid=nodes_by_cell[cell], cell=cell) for cell in wanted)
+        schema_version=2,
+        nodes=tuple(_node(nodes_by_cell[scenario.cell_id(check)], scenario, check) for scenario, check in _cells()),
+    )
+
+
+def _node(nodeid: str, scenario: Scenario, check: Check) -> CostParityNode:
+    return CostParityNode(
+        nodeid=nodeid,
+        cell=scenario.cell_id(check),
+        execution=f"{nodeid.split('::', 1)[0]}[{scenario.id}]",
+        deferred_reason=scenario.calculation_deferred_reason if check == "calculation" else None,
     )
 
 
@@ -214,6 +224,13 @@ def sources(committed: CostParitySources) -> CostParitySources:
     cited: Final = _cited_cells()
     uninventoried: Final = sorted(frozenset(cited) - frozenset(nodeids))
     assert not uninventoried, f"scenario sources missing from the source inventory: {uninventoried}"
+    deferred: Final = frozenset(
+        chain.from_iterable(scenario.sources for scenario in SCENARIOS if scenario.calculation_deferred_reason)
+    )
+    unflagged: Final = sorted(
+        entry.nodeid for entry in committed.sources if entry.nodeid in deferred and not entry.verification_gap
+    )
+    assert not unflagged, f"sources with a deferred check but no verification_gap: {unflagged}"
     return committed.model_copy(
         update={"sources": tuple(_resolved(entry, cited.get(entry.nodeid, ())) for entry in committed.sources)}
     )
@@ -286,7 +303,8 @@ def write() -> None:
     inventory: Final = sources(_committed_sources())
     REGISTRY_FILE.write_text(registry_text())
     NODES_FILE.write_text(
-        node_map(collected_nodes(), edge_opt_in=edge_host_opted_in()).model_dump_json(indent=1) + "\n"
+        node_map(collected_nodes(), edge_opt_in=edge_host_opted_in()).model_dump_json(indent=1, exclude_none=True)
+        + "\n"
     )
     SOURCES_FILE.write_text(inventory.model_dump_json(indent=1, exclude_defaults=True) + "\n")
     COVERAGE_DOC.write_text(coverage_doc(inventory))

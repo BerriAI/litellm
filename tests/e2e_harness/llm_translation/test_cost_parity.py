@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Final, Literal
 
 import pytest
+from _pytest.mark.structures import ParameterSet
 from coverage_registry.cost_parity_artifacts import SCENARIOS
 from coverage_registry.registry import load_registry
 from coverage_registry.schema import LlmCell
@@ -50,6 +51,7 @@ from llm_translation.cost_parity import (
     assert_rollups_reconcile,
     assert_turns_attributed,
     assert_turns_billed_at_rates,
+    scenario_params,
 )
 from e2e_metadata import Provider
 from llm_translation.cost_parity_backends import BEDROCK_HAIKU, GEMINI_FLASH
@@ -973,3 +975,36 @@ def test_the_anthropic_to_invoke_replay_is_filed_under_both_providers() -> None:
     replay: Final = next(scenario for scenario in SCENARIOS if scenario.variant == "redacted_anthropic_to_invoke")
 
     assert replay.subject().providers == (Provider.ANTHROPIC, Provider.BEDROCK)
+
+
+def _skip_reasons(param: ParameterSet) -> tuple[str, ...]:
+    return tuple(str(mark.kwargs.get("reason")) for mark in param.marks if mark.name == "skip")
+
+
+def _skipped(check: Check) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        chain.from_iterable(
+            ((str(param.id), reason) for reason in _skip_reasons(param)) for param in scenario_params(SCENARIOS, check)
+        )
+    )
+
+
+def test_only_the_four_container_calculation_checks_are_deferred_with_the_missing_fee_reason() -> None:
+    containers: Final = tuple(scenario for scenario in SCENARIOS if scenario.calculation_deferred_reason)
+    source_skips: Final = frozenset(scenario.id for scenario in SCENARIOS if scenario.skip_reason)
+
+    assert sorted(scenario.variant for scenario in containers) == ["container_files"] * 4
+    assert all(
+        "code_interpreter_cost_per_session" in (scenario.calculation_deferred_reason or "") for scenario in containers
+    )
+    assert tuple(deferral for deferral in _skipped("calculation") if deferral[0] not in source_skips) == tuple(
+        (scenario.id, scenario.calculation_deferred_reason or "") for scenario in containers
+    )
+
+
+@pytest.mark.parametrize("check", ["attribution", "reconciliation"])
+def test_a_deferred_calculation_leaves_its_attribution_and_reconciliation_running(check: Check) -> None:
+    deferred: Final = frozenset(scenario.id for scenario in SCENARIOS if scenario.calculation_deferred_reason)
+
+    assert deferred
+    assert not deferred & frozenset(param_id for param_id, _ in _skipped(check))

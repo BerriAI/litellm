@@ -20,6 +20,7 @@ from coverage_registry.schema import CostParitySource, CostParitySources
 COMMITTED: Final = CostParitySources.model_validate_json(SOURCES_FILE.read_text())
 MAPPED: Final = next(entry for entry in COMMITTED.sources if entry.disposition == "mapped")
 UNMAPPED: Final = next(entry for entry in COMMITTED.sources if entry.disposition != "mapped")
+DEFERRED: Final = next(entry for entry in COMMITTED.sources if "test_containers_e2e.py" in entry.nodeid)
 
 
 def _with(*replaced: CostParitySource) -> CostParitySources:
@@ -54,6 +55,11 @@ def test_a_mapped_node_takes_its_cells_from_the_scenarios_that_cite_it() -> None
         ),
         pytest.param(
             _with(MAPPED.model_copy(update={"reason": "stale"})), "still carries a reason", id="mapped_with_a_reason"
+        ),
+        pytest.param(
+            _with(DEFERRED.model_copy(update={"verification_gap": None})),
+            "no verification_gap",
+            id="deferred_without_verification_gap",
         ),
         pytest.param(
             COMMITTED.model_copy(update={"sources": (*COMMITTED.sources, UNMAPPED)}),

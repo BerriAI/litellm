@@ -233,7 +233,9 @@ class Scenario:
     baseline's key allows only the scenario's own model. `edge_host`
     carries the baseline's provider_edge_host opt-in. `service_account_key` calls with
     a team service-account key, which belongs to the team and no user, so its rows
-    and rollups name no user."""
+    and rollups name no user. `calculation_deferred_reason` skips the calculation check
+    alone, with that reason, for a confirmed product gap the user deferred; its full
+    price assertions stay as they are, and attribution and reconciliation still run."""
 
     endpoint: Endpoint
     deployment: Deployment
@@ -257,6 +259,7 @@ class Scenario:
     edge_host: bool = False
     service_account_key: bool = False
     legs_on_key: bool = True
+    calculation_deferred_reason: str | None = None
 
     @property
     def id(self) -> str:
@@ -353,6 +356,11 @@ def scenario_params(scenarios: Sequence[Scenario], check: Check) -> tuple[Parame
                 meta(scenario.subject()),
                 *((pytest.mark.skip(reason=scenario.skip_reason),) if scenario.skip_reason else ()),
                 *((pytest.mark.provider_edge_host,) if scenario.edge_host else ()),
+                *(
+                    (pytest.mark.skip(reason=scenario.calculation_deferred_reason),)
+                    if check == "calculation" and scenario.calculation_deferred_reason
+                    else ()
+                ),
             ),
         )
         for scenario in scenarios

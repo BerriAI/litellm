@@ -76,6 +76,11 @@ CONTAINERS: Final = "llm_translation/test_containers_e2e.py::TestAzureContainerF
 CODE_INTERPRETER: Final[CodeInterpreter] = {"type": "code_interpreter", "container": {"type": "auto"}}
 CODE_INTERPRETER_PROMPT: Final = "Use python to compute 6*7 and reply with just the number."
 AZURE_PROVIDER_QUERY: Final = MappingProxyType({"custom_llm_provider": "azure"})
+SESSION_FEE_DEFERRED: Final = (
+    "deferred by the user: litellm bills the response's tokens but not the configured code_interpreter_cost_per_session "
+    "fee of azure/container for the container session it opens, since nothing sets code_interpreter_sessions; the full "
+    "price check runs again once this skip is removed with the production fix"
+)
 INSTRUCTIONS: Final = "You are a helpful assistant"
 CALL_ID: Final = "x-litellm-call-id"
 RESPONSE_COST: Final = "x-litellm-response-cost"
@@ -462,12 +467,14 @@ def _both(
     legs: tuple[Deployment, ...] = (),
     legs_on_key: bool = True,
     service_account_key: bool = False,
+    calculation_deferred_reason: str | None = None,
 ) -> tuple[Scenario, Scenario]:
     def build(pricing: Pricing) -> Scenario:
         return Scenario(
             endpoint="responses",
             legs=legs,
             legs_on_key=legs_on_key,
+            calculation_deferred_reason=calculation_deferred_reason,
             service_account_key=service_account_key,
             call_id_in_metadata=not settled,
             cost_header=not settled,
@@ -497,6 +504,7 @@ SCENARIOS: Final = (
         legs=(AZURE_NANO_CONTAINERS_DECOY,),
         legs_on_key=False,
         service_account_key=True,
+        calculation_deferred_reason=SESSION_FEE_DEFERRED,
     ),
     *_both(
         AZURE_NANO_CONTAINERS,
@@ -508,6 +516,7 @@ SCENARIOS: Final = (
         legs=(AZURE_NANO_CONTAINERS_DECOY,),
         legs_on_key=False,
         service_account_key=True,
+        calculation_deferred_reason=SESSION_FEE_DEFERRED,
     ),
     *_both(
         AZURE_NANO,
