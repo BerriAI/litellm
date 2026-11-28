@@ -22,8 +22,10 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use litellm_redis_store::{
     Error, Number,
-    spend_counters::{FLOOR_TTL, LostSeed, SpendCounter, SpendCounters},
+    spend_counters::{FLOOR_TTL, LostSeed, Reading, SpendCounter, SpendCounters},
 };
+
+use crate::CustomerWindow;
 
 /// The spend a counter's row holds, `None` when it has no row or the read failed.
 pub trait RowSpend: Send + Sync {
@@ -35,6 +37,13 @@ pub trait RowSpend: Send + Sync {
         _start: &'a str,
     ) -> BoxFuture<'a, Option<f64>> {
         self.find_spend(counter)
+    }
+
+    fn customer_window<'a>(&'a self, window: &'a CustomerWindow) -> BoxFuture<'a, Option<f64>> {
+        Box::pin(async move {
+            self.window(&window.counter_key, window.window_start.as_deref()?)
+                .await
+        })
     }
 }
 
@@ -100,6 +109,25 @@ impl SpendReader {
                 Seed::NoRow => 0.0,
             },
         }
+    }
+
+    /// Customer windows require authoritative spend, including outstanding cross-pod holds.
+    pub async fn current_customer_window(&self, window: &CustomerWindow) -> Option<f64> {
+        let counter = &window.counter_key;
+        let _locks = self.store.lock_seeds(std::slice::from_ref(counter)).await;
+        let reading = self.store.read(counter).await.ok()?;
+        if self.store.has_redis() && matches!(reading, Reading::Memory(_)) {
+            return None;
+        }
+        if let Some(spend) = reading.value() {
+            return Some(spend.as_f64());
+        }
+        let recorded = self.rows.customer_window(window).await?;
+        self.store
+            .seed(counter, Number::Float(recorded), LostSeed::Increment)
+            .await
+            .ok()
+            .map(Number::as_f64)
     }
 
     async fn read_cached_spend(&self, counter: &SpendCounter) -> Option<f64> {
@@ -483,5 +511,54 @@ mod tests {
         let reader = SpendReader::new(store, Rows::holding(&team(), Some(1.0)));
 
         assert_eq!(reader.current(&team(), 0.0, None).await, 3.0);
+    }
+
+    fn customer_window() -> CustomerWindow {
+        CustomerWindow {
+            counter_key: SpendCounter::parse(
+                "spend:customer_member:m:window:1d@2026-01-01T00:00:00+00:00",
+            )
+            .unwrap(),
+            entity_type: "customer_member".to_owned(),
+            entity_id: "m".to_owned(),
+            window_duration: Some("1d".to_owned()),
+            window_start: Some("2026-01-01T00:00:00+00:00".to_owned()),
+        }
+    }
+
+    #[rstest]
+    #[case::cold_row(None, Some(7.5), Some(7.5))]
+    #[case::warmer_than_row(Some(12.0), Some(7.5), Some(12.0))]
+    #[case::unreadable_row(None, None, None)]
+    #[tokio::test]
+    async fn reads_customer_window_spend_or_refuses_an_unreadable_balance(
+        #[case] local: Option<f64>,
+        #[case] stored: Option<f64>,
+        #[case] expected: Option<f64>,
+    ) {
+        let window = customer_window();
+        let store = Arc::new(SpendCounters::new(None));
+        if let Some(local) = local {
+            held(&store, &window.counter_key, local).await;
+        }
+        let rows = Rows::holding(&window.counter_key, stored);
+        let reader = SpendReader::new(store, rows);
+
+        assert_eq!(reader.current_customer_window(&window).await, expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_customer_window_does_not_use_local_spend_when_redis_is_unreachable(
+        #[future] server: RedisServer,
+    ) {
+        let server = server.await;
+        let store = store(&server);
+        let window = customer_window();
+        held(&store, &window.counter_key, 3.0).await;
+        server.stop().await.unwrap();
+        let reader = SpendReader::new(store, Rows::holding(&window.counter_key, Some(1.0)));
+
+        assert_eq!(reader.current_customer_window(&window).await, None);
     }
 }

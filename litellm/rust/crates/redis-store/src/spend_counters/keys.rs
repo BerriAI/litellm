@@ -1,3 +1,6 @@
+use jiff::Timestamp;
+use litellm_python_compat::{datetime::IsoDateTime, urllib::quote};
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Hash, strum::EnumString, strum::Display, strum::VariantArray,
 )]
@@ -71,6 +74,40 @@ pub enum SpendCounter {
 pub struct NotASpendCounter(pub String);
 
 impl SpendCounter {
+    /// A customer scope's independent balance for one budget window.
+    pub fn customer_window(
+        scope: CustomerScope,
+        entity_id: &str,
+        duration: &str,
+        start: Timestamp,
+    ) -> Self {
+        Self::CustomerWindow {
+            scope,
+            entity_id: quote(entity_id, ""),
+            window: format!("{duration}@{}", customer_period(start)),
+        }
+    }
+
+    /// A customer scope's spend in the active lifetime or recurring budget period.
+    pub fn customer_lifetime(
+        scope: CustomerScope,
+        entity_id: &str,
+        reset_at: Option<Timestamp>,
+    ) -> Self {
+        let period = reset_at.map_or_else(|| "lifetime".to_owned(), customer_period);
+        let id = format!("{entity_id}:{period}");
+        match scope {
+            CustomerScope::Organization => Self::CustomerOrg(id),
+            CustomerScope::Team => Self::CustomerTeam(id),
+            CustomerScope::Member => Self::CustomerMember(id),
+            CustomerScope::App => Self::App(id),
+            CustomerScope::AppOrganization => Self::AppCustomerOrg(id),
+            CustomerScope::AppMember => Self::AppCustomerMember(id),
+            CustomerScope::AppGroup => Self::AppGroup(id),
+            CustomerScope::AppGroupOrganization => Self::AppGroupCustomerOrg(id),
+        }
+    }
+
     pub fn key(&self) -> String {
         let windowed = |scope: &str, id: &str, window: &Option<String>| match window {
             Some(window) => format!("spend:{scope}:{id}:window:{window}"),
@@ -210,10 +247,54 @@ impl SpendCounter {
         })
     }
 }
+
+fn customer_period(at: Timestamp) -> String {
+    let iso = IsoDateTime::utc(at.as_microsecond()).isoformat();
+    format!("{}+00:00", iso.trim_end_matches('Z'))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SpendCounter;
     use rstest::rstest;
+
+    use super::{CustomerScope, SpendCounter};
+
+    #[rstest]
+    #[case::member(
+        "member:1/a",
+        "2026-11-01T05:30:00Z",
+        "spend:customer_member:member%3A1%2Fa:window:1mo@2026-11-01T05:30:00+00:00"
+    )]
+    #[case::fractional(
+        "member@x",
+        "2026-11-01T05:30:00.123Z",
+        "spend:customer_member:member%40x:window:1mo@2026-11-01T05:30:00.123000+00:00"
+    )]
+    fn constructs_a_customer_window_key(#[case] id: &str, #[case] start: &str, #[case] key: &str) {
+        assert_eq!(
+            SpendCounter::customer_window(CustomerScope::Member, id, "1mo", start.parse().unwrap())
+                .key(),
+            key
+        );
+    }
+
+    #[rstest]
+    #[case::lifetime(None, "spend:customer_team:team:1:lifetime")]
+    #[case::recurring(
+        Some("2026-11-01T05:30:00Z"),
+        "spend:customer_team:team:1:2026-11-01T05:30:00+00:00"
+    )]
+    fn constructs_the_customer_period_key(#[case] reset: Option<&str>, #[case] key: &str) {
+        assert_eq!(
+            SpendCounter::customer_lifetime(
+                CustomerScope::Team,
+                "team:1",
+                reset.map(|at| at.parse().unwrap())
+            )
+            .key(),
+            key
+        );
+    }
 
     #[rstest]
     #[case::member("spend:customer_member:member%3A1:window:1mo@2026-11-01T05:30:00+00:00")]
