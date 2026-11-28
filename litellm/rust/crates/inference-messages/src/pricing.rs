@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use tokio_util::codec::Decoder;
 
 use crate::Error;
-use crate::interrupted::{Output, OutputCount};
+use crate::interrupted::{Output, OutputCount, Recount};
 use crate::usage::{Metered, UsageContext, metered};
 
 /// The deployment facts main's `Logging.response_cost_calculator` prices a call with, sent by the host with the call.
@@ -178,6 +178,15 @@ impl CallPricing {
         }
     }
 
+    /// How this call counts the output of a stream that ends before its final usage, `None` when the host prices it
+    fn recount<'a>(&'a self, response_model: Option<&'a str>) -> Option<Recount<'a>> {
+        Some(Recount {
+            counter: self.pricing.output_count()?,
+            response_model,
+            request_model: &self.request_model,
+        })
+    }
+
     /// Meters a stream: its chunks pass through unchanged, except the usage events that get their cost injected when
     /// the host asked for it, and `meter` settles once the stream ends with its usage final
     pub(crate) fn metered_stream(
@@ -186,7 +195,10 @@ impl CallPricing {
         chunks: BoxStream<'static, Result<Bytes, Error>>,
     ) -> BoxStream<'static, Result<Bytes, Error>> {
         let watch = StreamWatch {
-            output: self.pricing.output_count().map(|_| Output::default()),
+            recounting: match self.pricing.output_count() {
+                Some(_) => Recounting::Kept(Output::default()),
+                None => Recounting::Off,
+            },
             pricing: self,
             meter,
             pending: BytesMut::new(),
@@ -307,6 +319,16 @@ struct StartedMessage {
     usage: Option<Map<String, Value>>,
 }
 
+/// What a stream keeps to count its output if it ends before its final usage
+enum Recounting {
+    /// The pricing counts no output, so the host prices such a stream
+    Off,
+    /// What the stream generated so far
+    Kept(Output),
+    /// A `message_delta` reported the output's usage, so nothing is kept and its count stands
+    Reported,
+}
+
 /// One stream's usage as the events go by. Like Python's `_handle_usage`, each event's usage object is merged over the
 /// ones before it, key by key
 struct StreamWatch {
@@ -320,8 +342,7 @@ struct StreamWatch {
     /// The last event of the stream's terminal region was a `message_delta`. Main re-tokenizes a stream that ended
     /// anywhere else (`_stream_was_interrupted`), which is priced here only when the pricing counts its output
     delta_last: bool,
-    /// What the stream generated so far, kept only when the pricing counts the output of an interrupted stream
-    output: Option<Output>,
+    recounting: Recounting,
     /// Any byte of the stream arrived. Main bills nothing for a stream it read nothing of
     read: bool,
     /// The stream broke or carried the provider's error, which main logs as a failure rather than prices
@@ -369,28 +390,40 @@ impl StreamWatch {
                 content_block,
             } => {
                 self.thinking |= is_thinking_block(&content_block);
-                if let Some(output) = &mut self.output {
-                    output.start_block(index, &content_block);
-                }
+                self.keep(|output, recount| output.start_block(index, &content_block, recount));
             }
             StreamEvent::ContentBlockDelta { index, delta } => {
                 self.delta_last = false;
-                match (&mut self.output, delta) {
-                    (Some(output), Some(BlockDelta::Text { text })) => output.text(&text),
-                    (Some(output), Some(BlockDelta::ToolInput { partial_json })) => {
-                        output.tool_input(index, &partial_json);
+                match delta {
+                    Some(BlockDelta::Text { text }) => {
+                        self.keep(|output, recount| output.text(&text, recount))
                     }
-                    _ => {}
+                    Some(BlockDelta::ToolInput { partial_json }) => {
+                        self.keep(|output, recount| {
+                            output.tool_input(index, &partial_json, recount)
+                        });
+                    }
+                    Some(BlockDelta::Other) | None => {}
                 }
             }
             StreamEvent::ContentBlockStop {} => self.delta_last = false,
             StreamEvent::MessageDelta { usage } => {
                 self.merge(usage);
                 self.delta_last = true;
+                if matches!(self.recounting, Recounting::Kept(_)) {
+                    self.recounting = Recounting::Reported;
+                }
             }
             StreamEvent::MessageStop {} => self.settle(),
             StreamEvent::Error {} => self.failed = true,
             StreamEvent::Other => {}
+        }
+    }
+
+    fn keep(&mut self, add: impl FnOnce(&mut Output, &Recount)) {
+        let recount = self.pricing.recount(self.response_model.as_deref());
+        if let (Recounting::Kept(output), Some(recount)) = (&mut self.recounting, recount) {
+            add(output, &recount);
         }
     }
 
@@ -411,20 +444,27 @@ impl StreamWatch {
     }
 
     /// Prices a stream that ended, read to its end or dropped, before its final usage, as main prices what it read of
-    /// it: `message_start`'s input and cache tokens, with the output it generated counted the way `Output::tokens` says
+    /// it: `message_start`'s input and cache tokens, with the output it generated counted the way `Output::tokens` says.
+    /// One whose `message_delta` already came, and was followed by more content, keeps that reported output
     fn settle_interrupted(&mut self) {
         if self.delta_last || self.failed || !self.read || self.meter.settled().is_some() {
             return;
         }
-        let (Some(output), Some(counter)) = (&self.output, self.pricing.pricing.output_count())
-        else {
-            return;
+        let output = match &self.recounting {
+            Recounting::Off => return,
+            Recounting::Reported => {
+                if let Some(priced) = self.priced(self.usage.clone()) {
+                    self.meter.settle(priced);
+                }
+                return;
+            }
+            Recounting::Kept(output) => output,
         };
-        let Some(output_tokens) = output.tokens(
-            counter,
-            self.response_model.as_deref(),
-            &self.pricing.request_model,
-        ) else {
+        let Some(output_tokens) = self
+            .pricing
+            .recount(self.response_model.as_deref())
+            .and_then(|recount| output.tokens(&recount))
+        else {
             return;
         };
         let usage = self
@@ -988,6 +1028,11 @@ mod tests {
     #[case::ended_by_its_provider_after_content(frames(&WHOLE[..4]), usize::MAX, Some((1_022e-6, Some(11))))]
     #[case::dropped_after_its_final_usage_before_message_stop(frames(&WHOLE), 5, Some((1_100e-6, None)))]
     #[case::read_to_its_end(frames(&WHOLE), usize::MAX, Some((1_100e-6, None)))]
+    #[case::more_content_after_its_final_usage_keeps_the_reported_output(
+        frames(&[STARTED, TEXT_BLOCK, HELLO, FINAL_USAGE, WORLD]),
+        usize::MAX,
+        Some((1_100e-6, None))
+    )]
     #[case::a_ping_without_usage_bills_nothing(frames(&[PING]), usize::MAX, Some((0.0, Some(0))))]
     #[case::dropped_before_anything_was_read(frames(&WHOLE), 0, None)]
     #[case::carrying_the_providers_error(frames(&[STARTED, TEXT_BLOCK, HELLO, OVERLOADED]), usize::MAX, None)]

@@ -11,10 +11,53 @@
 
 use serde_json::{Value, json};
 
+/// The most bytes of output a stream keeps for a recount. A stream that keeps more counts what it kept and drops it,
+/// keeping only the running count. It sits above the longest answer an Anthropic model generates (128k output tokens,
+/// about 512 KiB of text), so a normal stream is counted whole, as main counts it
+const RETAINED_BYTES: usize = 1 << 20;
+
 /// Counts the output text of an interrupted stream under a model, as main's `token_counter`
 /// picks a tokenizer for it. `None` when the text cannot be counted.
 pub trait OutputCount: Send + Sync {
     fn count(&self, model: &str, text: &str) -> Option<u64>;
+}
+
+/// The counter and the two models main counts an interrupted stream's output under
+pub(crate) struct Recount<'a> {
+    pub(crate) counter: &'a dyn OutputCount,
+    pub(crate) response_model: Option<&'a str>,
+    pub(crate) request_model: &'a str,
+}
+
+/// Output tokens counted under the answer's model and under the request's model
+#[derive(Default, Clone, Copy)]
+struct Counted {
+    response: u64,
+    request: u64,
+}
+
+impl Recount<'_> {
+    fn count(&self, content: &str) -> Counted {
+        if content.is_empty() {
+            return Counted::default();
+        }
+        let count = |model: &str| self.counter.count(model, content).unwrap_or(0);
+        Counted {
+            response: count(self.response_model.unwrap_or_default()),
+            request: count(self.request_model),
+        }
+    }
+}
+
+impl std::ops::Add for Counted {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            response: self.response + other.response,
+            request: self.request + other.request,
+        }
+    }
 }
 
 /// A tool call a stream began, its input as far as the stream sent it.
@@ -25,17 +68,38 @@ struct ToolCall {
     arguments: String,
 }
 
-/// The output a stream sent so far, as main assembles it.
+impl ToolCall {
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>() + self.id.len() + self.name.len() + self.arguments.len()
+    }
+
+    fn content(&self) -> String {
+        json!({
+            "function": {"arguments": self.arguments, "name": self.name},
+            "id": self.id,
+            "type": "function",
+        })
+        .to_string()
+    }
+}
+
+/// The output a stream sent so far, as main assembles it, kept up to [`RETAINED_BYTES`]. Past that, the text up to
+/// its last whitespace and every tool call are counted and dropped, and the open tool call keeps only its index. The
+/// split before whitespace matches where main's tokenizers split words, so the counts of the parts add up to the
+/// count of the whole but for a few tokens. Each tool call counted this way counts its JSON wrapper again, so the
+/// running count errs high, never low
 #[derive(Default)]
 pub(crate) struct Output {
     text: String,
     tools: Vec<ToolCall>,
+    retained: usize,
+    counted: Counted,
     /// A block began that main assembles in a way this port does not count.
     uncounted: bool,
 }
 
 impl Output {
-    pub(crate) fn start_block(&mut self, index: Option<u64>, block: &Value) {
+    pub(crate) fn start_block(&mut self, index: Option<u64>, block: &Value, recount: &Recount) {
         let field = |name: &str| {
             block
                 .get(name)
@@ -44,55 +108,84 @@ impl Output {
                 .to_owned()
         };
         match block.get("type").and_then(Value::as_str) {
-            Some("text") => self.text.push_str(&field("text")),
-            Some("tool_use") => self.tools.push(ToolCall {
-                index,
-                id: field("id"),
-                name: field("name"),
-                arguments: String::new(),
-            }),
-            _ => self.uncounted = true,
+            Some("text") => self.text(&field("text"), recount),
+            Some("tool_use") => {
+                let tool = ToolCall {
+                    index,
+                    id: field("id"),
+                    name: field("name"),
+                    arguments: String::new(),
+                };
+                self.retained += tool.size();
+                self.tools.push(tool);
+                self.bound(recount);
+            }
+            _ => {
+                *self = Self {
+                    uncounted: true,
+                    ..Self::default()
+                }
+            }
         }
     }
 
-    pub(crate) fn text(&mut self, text: &str) {
+    pub(crate) fn text(&mut self, text: &str, recount: &Recount) {
+        if self.uncounted {
+            return;
+        }
         self.text.push_str(text);
+        self.retained += text.len();
+        self.bound(recount);
     }
 
-    pub(crate) fn tool_input(&mut self, index: Option<u64>, partial_json: &str) {
+    pub(crate) fn tool_input(&mut self, index: Option<u64>, partial_json: &str, recount: &Recount) {
         if let Some(tool) = self.tools.iter_mut().rev().find(|tool| tool.index == index) {
             tool.arguments.push_str(partial_json);
+            self.retained += partial_json.len();
+            self.bound(recount);
         }
+    }
+
+    fn bound(&mut self, recount: &Recount) {
+        if self.retained <= RETAINED_BYTES {
+            return;
+        }
+        let split = self
+            .text
+            .rfind(char::is_whitespace)
+            .filter(|&at| at > 0)
+            .unwrap_or(self.text.len());
+        let text = self.text.split_off(split);
+        let head = std::mem::replace(&mut self.text, text);
+        let tools: String = self.tools.iter().map(ToolCall::content).collect();
+        self.counted = self.counted + recount.count(&head) + recount.count(&tools);
+        self.tools = self
+            .tools
+            .pop()
+            .map(|tool| ToolCall {
+                index: tool.index,
+                id: String::new(),
+                name: String::new(),
+                arguments: String::new(),
+            })
+            .into_iter()
+            .collect();
+        self.retained = self.text.len() + self.tools.iter().map(ToolCall::size).sum::<usize>();
     }
 
     fn content(&self) -> String {
-        let tools = self.tools.iter().map(|tool| {
-            json!({
-                "function": {"arguments": tool.arguments, "name": tool.name},
-                "id": tool.id,
-                "type": "function",
-            })
-            .to_string()
-        });
-        std::iter::once(self.text.clone()).chain(tools).collect()
+        std::iter::once(self.text.clone())
+            .chain(self.tools.iter().map(ToolCall::content))
+            .collect()
     }
 
     /// The output tokens main bills for this output, `None` for output it counts another way.
-    pub(crate) fn tokens(
-        &self,
-        counter: &dyn OutputCount,
-        response_model: Option<&str>,
-        request_model: &str,
-    ) -> Option<u64> {
+    pub(crate) fn tokens(&self, recount: &Recount) -> Option<u64> {
         if self.uncounted {
             return None;
         }
-        let content = self.content();
-        if content.is_empty() {
-            return Some(0);
-        }
-        let count = |model: &str| counter.count(model, &content).unwrap_or(0);
-        Some(count(response_model.unwrap_or_default()).max(count(request_model)))
+        let counted = self.counted + recount.count(&self.content());
+        Some(counted.response.max(counted.request))
     }
 }
 
@@ -116,16 +209,48 @@ mod tests {
         }
     }
 
-    fn output(blocks: &[(Option<u64>, Value)], text: &[&str], input: &[(u64, &str)]) -> Output {
+    /// Counts one token per run of characters between whitespace, so a count split inside a word
+    /// counts that word twice.
+    struct ByWord;
+
+    impl OutputCount for ByWord {
+        fn count(&self, _model: &str, text: &str) -> Option<u64> {
+            Some(text.split_whitespace().count() as u64)
+        }
+    }
+
+    fn recount<'a>(
+        counter: &'a dyn OutputCount,
+        response_model: Option<&'a str>,
+        request_model: &'a str,
+    ) -> Recount<'a> {
+        Recount {
+            counter,
+            response_model,
+            request_model,
+        }
+    }
+
+    fn output_counted_by(
+        counter: &dyn OutputCount,
+        blocks: &[(Option<u64>, Value)],
+        text: &[&str],
+        input: &[(u64, &str)],
+    ) -> Output {
+        let recount = recount(counter, Some("wide"), "wide");
         let mut output = Output::default();
         blocks
             .iter()
-            .for_each(|(index, block)| output.start_block(*index, block));
-        text.iter().for_each(|text| output.text(text));
+            .for_each(|(index, block)| output.start_block(*index, block, &recount));
+        text.iter().for_each(|text| output.text(text, &recount));
         input
             .iter()
-            .for_each(|(index, partial)| output.tool_input(Some(*index), partial));
+            .for_each(|(index, partial)| output.tool_input(Some(*index), partial, &recount));
         output
+    }
+
+    fn output(blocks: &[(Option<u64>, Value)], text: &[&str], input: &[(u64, &str)]) -> Output {
+        output_counted_by(&ByModel, blocks, text, input)
     }
 
     #[rstest]
@@ -163,7 +288,7 @@ mod tests {
         let output = output(&[], &["abcdef"], &[]);
 
         assert_eq!(
-            output.tokens(&ByModel, response_model, request_model),
+            output.tokens(&recount(&ByModel, response_model, request_model)),
             tokens
         );
     }
@@ -179,6 +304,90 @@ mod tests {
         #[case] output: Output,
         #[case] tokens: Option<u64>,
     ) {
-        assert_eq!(output.tokens(&ByModel, Some("wide"), "wide"), tokens);
+        assert_eq!(
+            output.tokens(&recount(&ByModel, Some("wide"), "wide")),
+            tokens
+        );
+    }
+
+    const WORDS: &str = "it lorem ipsum dolor sit amet, consectetur adipiscing el";
+    const ARGUMENTS: &str = "{\"path\": \"a\\b\", \"line\": 1}, ";
+
+    fn three_times_the_bound(fragment: &str) -> Vec<&str> {
+        std::iter::repeat_n(fragment, 3 * RETAINED_BYTES / fragment.len()).collect()
+    }
+
+    fn text_block() -> Vec<(Option<u64>, Value)> {
+        vec![(Some(0), json!({"type": "text", "text": ""}))]
+    }
+
+    fn tool_block() -> Vec<(Option<u64>, Value)> {
+        vec![(
+            Some(0),
+            json!({"type": "tool_use", "id": "toolu_1", "name": "edit", "input": {}}),
+        )]
+    }
+
+    /// Output past the bound is counted in parts as it goes. Text splits before whitespace, so a
+    /// count by words adds up exactly. A tool call counts its JSON wrapper once per part, so its
+    /// count errs high, by at most a thousandth
+    #[rstest]
+    #[case::text_split_between_words(
+        output_counted_by(&ByWord, &text_block(), &three_times_the_bound(WORDS), &[]),
+        &ByWord,
+        Output {
+            text: three_times_the_bound(WORDS).concat(),
+            ..Output::default()
+        },
+        0
+    )]
+    #[case::a_tool_calls_input(
+        output_counted_by(
+            &ByModel,
+            &tool_block(),
+            &[],
+            &three_times_the_bound(ARGUMENTS).into_iter().map(|partial| (0, partial)).collect::<Vec<_>>(),
+        ),
+        &ByModel,
+        Output {
+            tools: vec![ToolCall {
+                index: Some(0),
+                id: "toolu_1".into(),
+                name: "edit".into(),
+                arguments: three_times_the_bound(ARGUMENTS).concat(),
+            }],
+            ..Output::default()
+        },
+        1
+    )]
+    fn output_past_the_bound_is_kept_within_it_and_still_counted(
+        #[case] bounded: Output,
+        #[case] counter: &dyn OutputCount,
+        #[case] whole: Output,
+        #[case] excess_per_thousand: u64,
+    ) {
+        let recount = recount(counter, Some("wide"), "wide");
+        let billed = bounded.tokens(&recount).unwrap();
+        let counted = whole.tokens(&recount).unwrap();
+
+        assert!(
+            bounded.retained <= RETAINED_BYTES,
+            "kept {} bytes",
+            bounded.retained
+        );
+        assert!(
+            (counted..=counted + counted * excess_per_thousand / 1000).contains(&billed),
+            "billed {billed} for output counted whole as {counted}"
+        );
+    }
+
+    #[rstest]
+    fn a_block_counted_elsewhere_drops_what_was_kept() {
+        let recount = recount(&ByModel, Some("wide"), "wide");
+        let mut output = output(&text_block(), &[WORDS; 1000], &[]);
+
+        output.start_block(Some(1), &json!({"type": "thinking"}), &recount);
+
+        assert_eq!((output.retained, output.text.len()), (0, 0));
     }
 }
