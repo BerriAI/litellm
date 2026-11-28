@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT part_index AS \"part_index!\" FROM spend_events WHERE request_id = $1 ORDER BY part_index",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "part_index!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ba3c32a200f8505c5b775c395661699a1577407e86b01f0c126e4c6cc862b5b9"
+}

@@ -142,6 +142,11 @@ impl<E: CallEndpoint> Frozen<E> {
     pub(super) fn single_attempt(&self) -> bool {
         self.internal.is_some_and(|call| call.single_attempt)
     }
+
+    /// The `part_index` the call's own operations are booked under.
+    pub(super) fn part(&self) -> u32 {
+        self.internal.map_or(0, |call| call.part_index)
+    }
 }
 
 /// The group a request was routed to: its row, settings, resolution, fallbacks and the controls
@@ -268,6 +273,9 @@ pub struct InternalCall {
     pub parent: Option<OperationKey>,
     pub origin: UsageOrigin,
     pub single_attempt: bool,
+    /// The `part_index` of the call's operations: the round of a tool loop whose rounds share one
+    /// request id. Zero for every other call.
+    pub part_index: u32,
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
@@ -1095,7 +1103,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let first = OperationKey {
             request_id: f.request_id,
             attempt_index: 0,
-            part_index: 0,
+            part_index: f.part(),
             slot: Slot::PRIMARY,
         };
         let plan = self.plan(
@@ -1523,7 +1531,7 @@ pub(super) fn first_key<E: CallEndpoint>(f: &Frozen<E>) -> OperationKey {
     OperationKey {
         request_id: f.request_id,
         attempt_index: 0,
-        part_index: 0,
+        part_index: f.part(),
         slot: Slot::PRIMARY,
     }
 }
