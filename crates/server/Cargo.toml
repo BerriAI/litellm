@@ -40,6 +40,7 @@ litellm-infra-tokenizer.workspace = true
 litellm-infra-license.workspace = true
 litellm-infra-identity.workspace = true
 litellm-infra-prompt-sources.workspace = true
+litellm-infra-a2a.workspace = true
 futures-util.workspace = true
 clap.workspace = true
 humantime.workspace = true
