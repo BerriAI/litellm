@@ -16,6 +16,7 @@ mod mistral_batches;
 mod mistral_moderations;
 mod mistral_tts;
 mod runwayml_images;
+mod topaz_variations;
 mod xai_batches;
 mod xai_video;
 
@@ -40,6 +41,7 @@ static MISTRAL_MODERATIONS: mistral_moderations::MistralModerations =
     mistral_moderations::MistralModerations;
 static MISTRAL_TTS: mistral_tts::MistralTts = mistral_tts::MistralTts;
 static RUNWAYML_IMAGES: runwayml_images::RunwaymlImages = runwayml_images::RunwaymlImages;
+static TOPAZ_VARIATIONS: topaz_variations::TopazVariations = topaz_variations::TopazVariations;
 static XAI_BATCHES: xai_batches::XaiBatches = xai_batches::XaiBatches;
 static VOYAGE_RERANK: list_rerank::ListRerank = list_rerank::ListRerank {
     top: "top_k",
@@ -265,6 +267,7 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "mistral_moderations" => &MISTRAL_MODERATIONS,
     "mistral_tts" => &MISTRAL_TTS,
     "runwayml_images" => &RUNWAYML_IMAGES,
+    "topaz_variations" => &TOPAZ_VARIATIONS,
     "xai_batches" => &XAI_BATCHES,
     "voyage_rerank" => &VOYAGE_RERANK,
     "infinity_rerank" => &INFINITY_RERANK,

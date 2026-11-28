@@ -1,0 +1,46 @@
+# Topaz Labs image variations (plan P5 follow-up to Task 38). Evidence: litellm/llms/topaz/image_variations (reference gateway, read 2026-11-28, not recorded), no vendor page was read. POST {base}/image/v1/enhance is a multipart form of the image and the text fields output_width, output_height and output_format, authorized by X-API-Key, and the answer is the image bytes themselves, not a job, so nothing is polled. The answer becomes one b64_json image. Only n of 1, response_format b64_json (the reference passes it on as an output format, which makes no sense for url or b64_json), a size of two whole sides from 1 to 32768 and an output_format of jpeg, jpg or png are carried, every other field is refused, and the model name is not sent, as in the reference. An answer that is not a JPEG or PNG, or is over 32 MiB, fails closed. Images are metered by count.
+schema_version = 1
+id = "topaz"
+display_name = "Topaz Labs"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.topazlabs.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+image_variations = "/image/v1/enhance"
+
+[auth]
+kind = "header"
+header = "X-API-Key"
+format = "{key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.images_variation]
+units = "count"
+native = "topaz_variations"
+
+[capabilities]
+tools = false
