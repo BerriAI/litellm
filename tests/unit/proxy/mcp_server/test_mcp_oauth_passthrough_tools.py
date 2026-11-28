@@ -855,7 +855,9 @@ async def test_scope_middleware_preserves_non_http_requests():
         pytest.param("a,b", "/mcp/a,b", "/mcp/a,b", id="one-server-named-with-a-comma-keeps-its-own"),
     ],
 )
-def test_managed_reauth_metadata_follows_the_route_the_client_addressed(server_name, path, resource):
+def test_managed_reauth_metadata_follows_the_route_the_client_addressed(
+    server_name: str, path: str, resource: str
+) -> None:
     error = MCPUpstreamAuthError(401, None, server_name, managed_reauth=True)
 
     response = error.to_http_exception("https://gateway.test", path)
