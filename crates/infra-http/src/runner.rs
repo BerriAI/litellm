@@ -12,6 +12,8 @@ use url::Url;
 use crate::client::ClientIdentity;
 use crate::error::{HttpError, chain_message, from_reqwest};
 
+const SESSION_HEADER: &str = "mcp-session-id";
+
 #[derive(Debug, Clone)]
 pub struct MtlsClient {
     inner: reqwest::Client,
@@ -21,6 +23,7 @@ pub struct MtlsClient {
 pub struct MtlsResponse {
     pub status: u16,
     pub retry_after_secs: Option<u64>,
+    pub session: Option<String>,
     pub body: Bytes,
 }
 
@@ -58,6 +61,17 @@ impl MtlsClient {
         bearer: &SecretValue,
         body: Option<Vec<u8>>,
     ) -> Result<MtlsResponse, HttpError> {
+        self.send_in_session(method, url, bearer, body, None).await
+    }
+
+    pub async fn send_in_session(
+        &self,
+        method: MtlsMethod,
+        url: &Url,
+        bearer: &SecretValue,
+        body: Option<Vec<u8>>,
+        session: Option<&str>,
+    ) -> Result<MtlsResponse, HttpError> {
         let method = match method {
             MtlsMethod::Get => Method::GET,
             MtlsMethod::Post => Method::POST,
@@ -67,6 +81,9 @@ impl MtlsClient {
             .inner
             .request(method, url.as_str())
             .bearer_auth(bearer.expose());
+        if let Some(session) = session {
+            request = request.header(SESSION_HEADER, session);
+        }
         if let Some(body) = body {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -79,10 +96,16 @@ impl MtlsClient {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse().ok());
+        let session = response
+            .headers()
+            .get(SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let body = response.bytes().await.map_err(from_reqwest)?;
         Ok(MtlsResponse {
             status,
             retry_after_secs,
+            session,
             body,
         })
     }

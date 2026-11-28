@@ -2505,7 +2505,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 **故障处理**：runner 不可达 → 工具调用 `isError` + 告警；实例进程退出 → runner 标记实例失败，下次 `ensure` 重建，进行中的调用以上游断连结算（§8.10.16）；runner 重启 → 实例注册表在 PG，runner 启动时对账后端实际存在的实例，孤儿实例回收。
 
-**实现期裁定（E-T33-1 至 E-T36-1）**：ensure 的请求体携带解析后的 stdio spec，runner 用同一个 `validate_spec` 再验；请求令牌的声明由 `domain::sandbox::token::RequestClaims` 唯一定义，`jti` 对所有路由单次使用；一次性信封是 RSA-OAEP 包裹的 AES-256-GCM 数据密钥，AAD 绑定实例键摘要，信封内的名字必须恰好等于 spec 中非 literal 环境项的名字；配额与插入在同一事务内由 advisory lock 串行化；`local` 后端拒绝 `image`、只在运营者的 `command_dirs` 里解析 `package` 命令，从不下载包；Docker 与 Kubernetes 后端当前只生成加固清单，真实创建属 live 欠账（G18、G19）；`Purpose` 增加 `Harness` 与 `CodeExec`，runner 在 P9 的对应工作负载落地前对它们返回 400 `purpose_unsupported`。
+**实现期裁定（E-T33-1 至 E-T36-6）**：ensure 的请求体携带解析后的 stdio spec，runner 用同一个 `validate_spec` 再验；请求令牌的声明由 `domain::sandbox::token::RequestClaims` 唯一定义，`jti` 对所有路由单次使用；一次性信封是 RSA-OAEP 包裹的 AES-256-GCM 数据密钥，AAD 绑定实例键摘要，信封内的名字必须恰好等于 spec 中非 literal 环境项的名字；配额与插入在同一事务内由 advisory lock 串行化；`local` 后端拒绝 `image`、只在运营者的 `command_dirs` 里解析 `package` 命令，从不下载包；Docker 与 Kubernetes 后端当前只生成加固清单，真实创建属 live 欠账（G18、G19）；`Purpose` 增加 `Harness` 与 `CodeExec`，runner 在 P9 的对应工作负载落地前对它们返回 400 `purpose_unsupported`。stdio 规格与实例的管理 API 只对 `platform_admin` 开放，规格版本不可变，强制回收只经 runner；网关侧 stdio 连接器经 runner 的 JSON 桥协议工作（每个进程一个 MCP 会话，连接器按实例键池化客户端，旧会话冲突时重建实例），没有 runner 时 `RunnerUnavailable` 且 `transport_available` 为假，per_session 实例在网关会话结束时由 `SessionEndHook` 触发回收。
 
 #### 8.10.14 OpenAPI → MCP
 

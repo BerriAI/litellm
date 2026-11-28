@@ -16,8 +16,8 @@ use litellm_domain::sandbox::wire::{EnsureBody, EnsureReply, InstanceReply, Wire
 use litellm_infra_http::runner::{MtlsClient, MtlsMethod};
 use litellm_infra_http::{ClientIdentity, HttpError};
 use litellm_ports::sandbox::{
-    BridgeEndpoint, EnsureRequest, EnsureResponse, InstanceInfo, RunnerError, SandboxRunner,
-    SealedEnvelope, SpecRef,
+    BridgeEndpoint, BridgeResponse, BridgeTransport, EnsureRequest, EnsureResponse, EnvelopeSealer,
+    InstanceInfo, RunnerError, SandboxRunner, SealedEnvelope, SpecRef,
 };
 use litellm_util::envelope::seal;
 use litellm_util::jws::SigningKey;
@@ -150,9 +150,23 @@ impl SandboxClient {
         token: &SecretValue,
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, RunnerError> {
+        Ok(self
+            .send_in_session(method, path, token, body, None)
+            .await?
+            .0)
+    }
+
+    async fn send_in_session(
+        &self,
+        method: MtlsMethod,
+        path: &str,
+        token: &SecretValue,
+        body: Option<Vec<u8>>,
+        session: Option<&str>,
+    ) -> Result<(Vec<u8>, Option<String>), RunnerError> {
         let response = self
             .http
-            .send(method, &self.url(path)?, token, body)
+            .send_in_session(method, &self.url(path)?, token, body, session)
             .await
             .map_err(|e| unavailable(&e))?;
         let retry_after = response
@@ -160,8 +174,9 @@ impl SandboxClient {
             .map_or(Duration::from_secs(1), Duration::from_secs);
         let status = response.status;
         let bytes = response.body;
+        let session = response.session;
         if (200..300).contains(&status) {
-            return Ok(bytes.to_vec());
+            return Ok((bytes.to_vec(), session));
         }
         if status == 429 {
             return Err(RunnerError::QuotaExceeded { retry_after });
@@ -174,6 +189,46 @@ impl SandboxClient {
             .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_else(|| status.to_string());
         Err(RunnerError::Rejected(code))
+    }
+}
+
+impl BridgeTransport for SandboxClient {
+    async fn post(
+        &self,
+        instance: &InstanceId,
+        session: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<BridgeResponse, RunnerError> {
+        let known = self.known_of(instance)?;
+        let token = self.token(&self.claims(known.org, &known.key, "tool_call"))?;
+        let (body, session) = self
+            .send_in_session(
+                MtlsMethod::Post,
+                &format!("/v1/instances/{instance}/mcp"),
+                &token,
+                Some(body),
+                session,
+            )
+            .await?;
+        Ok(BridgeResponse { session, body })
+    }
+
+    async fn end_session(&self, instance: &InstanceId, session: &str) -> Result<(), RunnerError> {
+        let known = self.known_of(instance)?;
+        let token = self.token(&self.claims(known.org, &known.key, "tool_call"))?;
+        self.send_in_session(
+            MtlsMethod::Delete,
+            &format!("/v1/instances/{instance}/mcp"),
+            &token,
+            None,
+            Some(session),
+        )
+        .await?;
+        self.known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(instance);
+        Ok(())
     }
 }
 
@@ -283,5 +338,15 @@ impl SandboxRunner for SandboxClient {
             url: self.url(&format!("/v1/instances/{instance}/mcp"))?,
             token,
         })
+    }
+}
+
+impl EnvelopeSealer for SandboxClient {
+    fn seal(
+        &self,
+        key: &InstanceKey,
+        entries: &[(String, SecretValue)],
+    ) -> Result<SealedEnvelope, RunnerError> {
+        SandboxClient::seal(self, key, entries)
     }
 }

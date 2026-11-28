@@ -290,8 +290,10 @@ async fn stdio_spec_write_is_platform_admin_only_and_immutable_versioned() {
         .await;
         assert_eq!(listed["items"].as_array().unwrap().len(), 2);
 
+        let mut with_version = spec_body("files");
+        with_version["version"] = json!(7);
         let versioned = Req::post("/admin/v1/mcp-stdio-specs")
-            .json(&json!({"version": 7, "name": "files"}))
+            .json(&with_version)
             .send(&env.platform)
             .await;
         assert_eq!(versioned.status(), StatusCode::BAD_REQUEST);
