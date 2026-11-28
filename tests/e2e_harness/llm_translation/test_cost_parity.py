@@ -12,10 +12,11 @@ import binascii
 import json
 import struct
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from itertools import chain, product
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Literal
 
 import pytest
@@ -24,6 +25,7 @@ from coverage_registry.cost_parity_artifacts import SCENARIOS
 from coverage_registry.registry import load_registry
 from coverage_registry.schema import LlmCell
 from e2e_http import (
+    NoBody,
     AbandonedRequest,
     AuthHeaders,
     BinaryStream,
@@ -32,33 +34,65 @@ from e2e_http import (
     StreamHead,
     StreamingResponse,
     Success,
+    UnknownApiError,
 )
-from llm_translation.cost_oracle import BilledUsage, MissingUsage, Rates
+from llm_translation.cost_oracle import BilledUsage, MissingUsage, Rates, unit_usage
 from llm_translation.cost_parity import (
     CHECKS,
+    CUSTOM_INPUT_RATE,
+    CUSTOM_OUTPUT_RATE,
+    CUSTOM_UNIT_RATE,
     PRICINGS,
     Attribution,
     Check,
     Clients,
     Deployment,
+    Driver,
     Interrupted,
     Leg,
     Observation,
+    Pricing,
     Rejected,
     Scenario,
     Sent,
     Turn,
+    UnitRate,
     assert_rollups_reconcile,
     assert_turns_attributed,
     assert_turns_billed_at_rates,
+    chat_billed_usage,
+    observe,
     scenario_params,
+    turn_rows,
+    until_cache_read,
 )
 from e2e_metadata import Provider
 from llm_translation.cost_parity_backends import BEDROCK_HAIKU, GEMINI_FLASH
 from llm_translation.test_cost_parity_native_e2e import converse_stream_usage, invoke_stream_usage
 from llm_translation.test_cost_parity_responses_e2e import StoredResponses, stored_then_deleted
 from botocore.eventstream import ChecksumMismatch
-from models import KeyInfo, KeyInfoResponse, SpendLogMetadata, SpendLogRow, SpendLogs
+from lifecycle import ResourceManager
+from llm_translation.sdk_clients import SdkClients
+from models import (
+    CostMap,
+    CostMapEntry,
+    KeyGenerateBody,
+    KeyGenerateResponse,
+    KeyInfo,
+    KeyInfoResponse,
+    LiteLLMParamsBody,
+    ModelNewBody,
+    ModelNewResponse,
+    PromptTokensDetails,
+    SpendLogMetadata,
+    SpendLogRow,
+    SpendLogs,
+    TeamNewResponse,
+    UserDeleteResponse,
+    UserNewBody,
+    UserNewResponse,
+    Usage,
+)
 from proxy_client import ProxyClient
 from pydantic import BaseModel
 from quota_management.spend_tracking.spend_e2e_client import (
@@ -386,9 +420,13 @@ AUDITED: Final = Turn(
 @dataclass(frozen=True, slots=True)
 class CannedProxy:
     """A transport answering each GET with a canned body per path, serialized and parsed
-    back the way the proxy's JSON would be, so the checks run on the real clients."""
+    back the way the proxy's JSON would be, so the checks run on the real clients.
+    `writes` answers each POST path from its request body, None for a failed call,
+    and `sent` records every POST in order."""
 
     bodies: Mapping[str, BaseModel]
+    writes: Mapping[str, Callable[[BaseModel], BaseModel | None]] = MappingProxyType({})
+    sent: list[tuple[str, BaseModel]] = field(default_factory=list)  # mutable-ok: the fake's record of the writes
 
     def get[R: BaseModel](
         self, path: str, *, headers: BaseModel, params: BaseModel, response_type: type[R], timeout: float | None = None
@@ -405,7 +443,14 @@ class CannedProxy:
     def post[R: BaseModel](
         self, path: str, *, headers: BaseModel, json: BaseModel, response_type: type[R], timeout: float | None = None
     ) -> Result[R]:
-        return pytest.fail(f"the checks only read, yet sent POST {path}")
+        answer: Final = self.writes.get(path)
+        if answer is None:
+            return pytest.fail(f"the checks only read, yet sent POST {path}")
+        self.sent.append((path, json))
+        reply: Final = answer(json)
+        if reply is None:
+            return UnknownApiError(status_code=500, body=f"{path} failed")
+        return Success[R](status_code=200, data=response_type.model_validate_json(reply.model_dump_json()))
 
     def stream(self, path: str, *, headers: BaseModel, json: BaseModel) -> StreamingResponse:
         return pytest.fail(f"the checks only read, yet streamed {path}")
@@ -1008,3 +1053,454 @@ def test_a_deferred_calculation_leaves_its_attribution_and_reconciliation_runnin
 
     assert deferred
     assert not deferred & frozenset(param_id for param_id, _ in _skipped(check))
+
+
+def _registered(body: BaseModel) -> BaseModel:
+    assert isinstance(body, ModelNewBody), body
+    return ModelNewResponse(model_id=f"id-{body.model_name}")
+
+
+def _user(body: BaseModel) -> BaseModel:
+    assert isinstance(body, UserNewBody), body
+    return UserNewResponse(user_id=body.user_id or "")
+
+
+def _key(_: BaseModel) -> BaseModel:
+    return KeyGenerateResponse(key="sk-observed", token="hashed-observed")
+
+
+def _done(_: BaseModel) -> BaseModel:
+    return NoBody()
+
+
+def _users_deleted(_: BaseModel) -> BaseModel:
+    return UserDeleteResponse(1)
+
+
+def _failed(_: BaseModel) -> None:
+    return None
+
+
+def _team(_: BaseModel) -> BaseModel:
+    return TeamNewResponse(team_id="team-observed")
+
+
+LIFECYCLE_WRITES: Final[Mapping[str, Callable[[BaseModel], BaseModel | None]]] = MappingProxyType(
+    {
+        "/model/new": _registered,
+        "/team/new": _team,
+        "/user/new": _user,
+        "/key/generate": _key,
+        "/key/service-account/generate": _key,
+        "/key/delete": _done,
+        "/user/delete": _users_deleted,
+        "/team/delete": _done,
+        "/model/delete": _done,
+    }
+)
+GEMINI_ENTRY: Final = CostMapEntry(input_cost_per_token=2e-7, output_cost_per_token=8e-7)
+SDK: Final = SdkClients(base_url="http://sdk.invalid", request_timeout=1.0)
+
+
+@dataclass(frozen=True, slots=True)
+class Lifecycle:
+    sent: tuple[tuple[str, BaseModel], ...]
+    observation: Observation | None
+    error: Exception | None
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        return tuple(path for path, _ in self.sent)
+
+    def bodies(self, path: str) -> tuple[BaseModel, ...]:
+        return tuple(body for sent_path, body in self.sent if sent_path == path)
+
+
+def _answered_turn(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
+    return (TURN,)
+
+
+def _driver_that_fails(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
+    raise ConnectionError("the provider hung up")
+
+
+def _scenario(
+    deployment: Deployment,
+    *,
+    pricing: Pricing = "custom",
+    drive: Driver = _answered_turn,
+    legs: tuple[Deployment, ...] = (),
+    legs_on_key: bool = True,
+    service_account_key: bool = False,
+) -> Scenario:
+    return Scenario(
+        endpoint="chat_completions",
+        deployment=deployment,
+        capability="basic",
+        streaming="nonstream",
+        pricing=pricing,
+        sources=(),
+        drive=drive,
+        legs=legs,
+        legs_on_key=legs_on_key,
+        service_account_key=service_account_key,
+    )
+
+
+def _observe(
+    scenario: Scenario,
+    *,
+    failing: frozenset[str] = frozenset(),
+    cost_map: Mapping[str, CostMapEntry] = MappingProxyType({GEMINI_FLASH.cost_map_key: GEMINI_ENTRY}),
+) -> Lifecycle:
+    """Runs the public observe against the fake proxy, then tears its resources down the
+    way the module fixture does, whatever observe raised."""
+    fake: Final = CannedProxy(
+        bodies={"/public/litellm_model_cost_map": CostMap(dict(cost_map))},
+        writes=MappingProxyType(
+            {path: _failed if path in failing else answer for path, answer in LIFECYCLE_WRITES.items()}
+        ),
+    )
+    proxy: Final = ProxyClient(transport=fake, replicas={}, control_replicas={}, settle=lambda _written_at: None)
+    resources: Final = ResourceManager(client=proxy)
+    try:
+        observation: Final = observe(Clients(sdk=SDK, proxy=proxy), SpendClient(proxy), resources, scenario)
+    except Exception as error:  # noqa: BLE001  # the lifecycle under test records whichever step failed
+        resources.teardown()
+        return Lifecycle(sent=tuple(fake.sent), observation=None, error=error)
+    resources.teardown()
+    return Lifecycle(sent=tuple(fake.sent), observation=observation, error=None)
+
+
+CREATED: Final = ("/model/new", "/team/new", "/user/new", "/key/generate")
+TORN_DOWN: Final = ("/key/delete", "/user/delete", "/team/delete", "/model/delete")
+
+
+def test_observe_creates_a_deployment_team_user_and_key_and_tears_them_down_in_reverse() -> None:
+    run: Final = _observe(_scenario(GEMINI_FLASH))
+
+    assert run.error is None and run.observation is not None
+    assert run.paths == (*CREATED, *TORN_DOWN)
+    who: Final = run.observation.attribution
+    (registered,) = run.bodies("/model/new")
+    assert isinstance(registered, ModelNewBody)
+    assert (who.model, who.model_id, who.team_id, who.key) == (
+        registered.model_name,
+        f"id-{registered.model_name}",
+        "team-observed",
+        "sk-observed",
+    )
+    assert run.observation.turns == (TURN,)
+
+
+@pytest.mark.parametrize(
+    ("failing", "drive", "sent"),
+    [
+        pytest.param(frozenset(), _driver_that_fails, (*CREATED, *TORN_DOWN), id="driver_fails"),
+        pytest.param(
+            frozenset({"/key/generate"}),
+            _answered_turn,
+            (*CREATED, "/user/delete", "/team/delete", "/model/delete"),
+            id="key_generation_fails",
+        ),
+        pytest.param(
+            frozenset({"/user/new"}),
+            _answered_turn,
+            ("/model/new", "/team/new", "/user/new", "/team/delete", "/model/delete"),
+            id="user_creation_fails",
+        ),
+        pytest.param(frozenset({"/model/new"}), _answered_turn, ("/model/new",), id="registration_fails"),
+    ],
+)
+def test_every_resource_observe_created_is_deleted_when_a_later_step_fails(
+    failing: frozenset[str], drive: Driver, sent: tuple[str, ...]
+) -> None:
+    run: Final = _observe(_scenario(GEMINI_FLASH, drive=drive), failing=failing)
+
+    assert run.error is not None and run.observation is None
+    assert run.paths == sent
+
+
+def test_a_service_account_scenario_creates_no_user_and_attributes_none() -> None:
+    run: Final = _observe(_scenario(GEMINI_FLASH, service_account_key=True))
+
+    assert run.observation is not None and run.observation.attribution.user_id is None
+    assert run.paths == (
+        "/model/new",
+        "/team/new",
+        "/key/service-account/generate",
+        "/key/delete",
+        "/team/delete",
+        "/model/delete",
+    )
+
+
+def _key_models(run: Lifecycle) -> list[str]:
+    (body,) = run.bodies("/key/generate")
+    assert isinstance(body, KeyGenerateBody), body
+    return body.models
+
+
+@pytest.mark.parametrize("legs_on_key", [True, False])
+def test_legs_register_before_the_scenario_deployment_and_join_the_key_only_when_on_it(legs_on_key: bool) -> None:
+    run: Final = _observe(_scenario(GEMINI_FLASH, legs=(GEMINI_FLASH,), legs_on_key=legs_on_key))
+
+    assert run.observation is not None
+    leg, own = run.bodies("/model/new")
+    assert isinstance(leg, ModelNewBody) and isinstance(own, ModelNewBody)
+    assert run.observation.legs[0].model == leg.model_name
+    assert run.observation.attribution.model == own.model_name
+    assert _key_models(run) == ([own.model_name, leg.model_name] if legs_on_key else [own.model_name])
+    assert run.paths[-2:] == ("/model/delete", "/model/delete")
+
+
+def _registered_params(run: Lifecycle) -> LiteLLMParamsBody:
+    (body,) = run.bodies("/model/new")
+    assert isinstance(body, ModelNewBody), body
+    return body.litellm_params
+
+
+def test_a_custom_token_scenario_registers_the_rates_it_then_expects() -> None:
+    run: Final = _observe(_scenario(GEMINI_FLASH))
+    params: Final = _registered_params(run)
+
+    assert run.observation is not None
+    assert (params.input_cost_per_token, params.output_cost_per_token) == (CUSTOM_INPUT_RATE, CUSTOM_OUTPUT_RATE)
+    assert run.observation.rates == Rates(
+        input=CUSTOM_INPUT_RATE,
+        output=CUSTOM_OUTPUT_RATE,
+        cache_read=params.cache_read_input_token_cost,
+        cache_creation=params.cache_creation_input_token_cost,
+        reasoning=CUSTOM_OUTPUT_RATE,
+    )
+
+
+def test_a_custom_unit_scenario_registers_its_unit_rate_and_no_token_rates() -> None:
+    run: Final = _observe(_scenario(replace(GEMINI_FLASH, unit_rate_field="input_cost_per_query")))
+    params: Final = _registered_params(run)
+
+    assert run.observation is not None
+    assert (params.input_cost_per_query, params.input_cost_per_token) == (CUSTOM_UNIT_RATE, None)
+    assert run.observation.rates == UnitRate(field="input_cost_per_query", rate=CUSTOM_UNIT_RATE)
+
+
+def test_a_default_scenario_expects_the_cost_map_rates_and_registers_none_of_its_own() -> None:
+    run: Final = _observe(_scenario(GEMINI_FLASH, pricing="default"))
+
+    assert run.observation is not None
+    assert _registered_params(run).input_cost_per_token is None
+    assert run.observation.rates == Rates(input=2e-7, output=8e-7)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "cost_map", "failure"),
+    [
+        pytest.param(_scenario(GEMINI_FLASH, pricing="default"), {}, "has no entry", id="default_without_an_entry"),
+        pytest.param(
+            _scenario(replace(GEMINI_FLASH, unit_rate_field="input_cost_per_query"), pricing="default"),
+            {GEMINI_FLASH.cost_map_key: GEMINI_ENTRY},
+            "declares no input_cost_per_query",
+            id="unit_rate_undeclared",
+        ),
+        pytest.param(
+            _scenario(replace(GEMINI_FLASH, code_interpreter_fee_key="azure/container")),
+            {"azure/container": CostMapEntry()},
+            "declares no code_interpreter_cost_per_session",
+            id="session_fee_undeclared",
+        ),
+        pytest.param(
+            _scenario(replace(GEMINI_FLASH, preconfigured_name="gateway-model")),
+            {},
+            "keeps its config pricing",
+            id="custom_pricing_on_a_gateway_deployment",
+        ),
+    ],
+)
+def test_a_scenario_whose_rates_are_not_declared_fails_before_registering_anything(
+    scenario: Scenario, cost_map: Mapping[str, CostMapEntry], failure: str
+) -> None:
+    run: Final = _observe(scenario, cost_map=cost_map)
+
+    assert isinstance(run.error, AssertionError) and failure in str(run.error)
+    assert "/model/new" not in run.paths
+
+
+def test_a_gateway_config_deployment_is_called_as_is_with_no_deployment_id_to_check() -> None:
+    run: Final = _observe(_scenario(replace(GEMINI_FLASH, preconfigured_name="gateway-model"), pricing="default"))
+
+    assert run.observation is not None
+    assert (run.observation.attribution.model, run.observation.attribution.model_id) == ("gateway-model", None)
+    assert "/model/new" not in run.paths and _key_models(run) == ["gateway-model"]
+
+
+SEARCH_RATE: Final = UnitRate(field="input_cost_per_query", rate=0.002)
+SEARCHED: Final = Turn(request_id="rerank-1", call_id="call-1", usage=unit_usage(3, "search"), header_cost=0.006)
+
+
+def _unit_observation(turn: Turn) -> Observation:
+    scenario: Final = Scenario(
+        endpoint="rerank",
+        deployment=GEMINI_FLASH,
+        capability="basic",
+        streaming="nonstream",
+        pricing="custom",
+        sources=(),
+        drive=_never_driven,
+    )
+    return replace(_observation(turn, scenario=scenario), rates=SEARCH_RATE)
+
+
+def test_a_unit_billed_row_passes_at_its_units_times_the_unit_rate() -> None:
+    assert_turns_billed_at_rates(_unit_observation(SEARCHED), ((_row(SEARCHED.request_id, 0.006),),))
+
+
+@pytest.mark.parametrize(
+    ("turn", "spend", "failure"),
+    [
+        pytest.param(SEARCHED, 0.004, "search\\(s\\) x input_cost_per_query", id="row_mispriced"),
+        pytest.param(replace(SEARCHED, header_cost=0.004), 0.006, "x-litellm-response-cost", id="header_mispriced"),
+        pytest.param(replace(SEARCHED, usage=unit_usage(0, "search")), 0.0, "reports no billed search", id="no_units"),
+        pytest.param(replace(SEARCHED, usage=USAGE), 0.006, "against", id="tokens_against_a_unit_rate"),
+    ],
+)
+def test_a_unit_billed_turn_fails_on_a_wrong_price_header_or_unit_count(turn: Turn, spend: float, failure: str) -> None:
+    with pytest.raises(AssertionError, match=failure):
+        assert_turns_billed_at_rates(_unit_observation(turn), ((_row(turn.request_id, spend),),))
+
+
+def test_a_streamed_turn_is_held_to_its_row_and_not_to_a_cost_header_it_never_sends() -> None:
+    streamed: Final = Scenario(
+        endpoint="chat_completions",
+        deployment=GEMINI_FLASH,
+        capability="basic",
+        streaming="stream",
+        pricing="custom",
+        sources=(),
+        drive=_never_driven,
+    )
+
+    assert_turns_billed_at_rates(_observation(replace(TURN, header_cost=None), scenario=streamed), ((TURN_ROW,),))
+
+
+def _cache_reads(*counts: int) -> Callable[[], Turn]:
+    turns: Final = iter(
+        replace(TURN, request_id=f"chatcmpl-{index}", usage=BilledUsage(100, 20, cache_read_tokens=count))
+        for index, count in enumerate(counts)
+    )
+    return lambda: next(turns)
+
+
+def test_a_cache_read_on_the_first_send_is_one_turn() -> None:
+    assert tuple(turn.request_id for turn in until_cache_read(_cache_reads(40))) == ("chatcmpl-0",)
+
+
+def test_every_resent_turn_is_kept_until_the_cache_reads() -> None:
+    turns: Final = until_cache_read(_cache_reads(0, 0, 40))
+
+    assert tuple(turn.request_id for turn in turns) == ("chatcmpl-0", "chatcmpl-1", "chatcmpl-2")
+
+
+def test_a_cache_that_never_reads_fails_after_the_last_attempt() -> None:
+    with pytest.raises(AssertionError, match="no cache read on the last reading turn"):
+        until_cache_read(_cache_reads(0, 0, 0), attempts=3)
+
+
+@pytest.mark.parametrize(
+    ("usage", "read", "written", "grounded"),
+    [
+        pytest.param(
+            Usage(
+                prompt_tokens=100,
+                completion_tokens=10,
+                cache_read_input_tokens=40,
+                prompt_tokens_details=PromptTokensDetails(cached_tokens=30),
+            ),
+            30,
+            0,
+            0,
+            id="details_cache_read_wins",
+        ),
+        pytest.param(
+            Usage(prompt_tokens=100, completion_tokens=10, cache_read_input_tokens=40), 40, 0, 0, id="top_level_read"
+        ),
+        pytest.param(
+            Usage(
+                prompt_tokens=100,
+                completion_tokens=10,
+                cache_creation_input_tokens=20,
+                prompt_tokens_details=PromptTokensDetails(cache_write_tokens=5),
+            ),
+            0,
+            20,
+            0,
+            id="top_level_write_wins",
+        ),
+        pytest.param(
+            Usage(
+                prompt_tokens=100,
+                completion_tokens=10,
+                prompt_tokens_details=PromptTokensDetails(
+                    cache_write_tokens=5, web_search_requests=2, google_maps_grounding_requests=1
+                ),
+            ),
+            0,
+            5,
+            3,
+            id="details_write_and_grounding",
+        ),
+    ],
+)
+def test_chat_usage_reads_cache_and_grounding_counts_from_either_place_litellm_reports_them(
+    usage: Usage, read: int, written: int, grounded: int
+) -> None:
+    billed: Final = chat_billed_usage(usage)
+
+    assert isinstance(billed, BilledUsage)
+    assert (billed.cache_read_tokens, billed.cache_creation_tokens, billed.grounding_requests) == (
+        read,
+        written,
+        grounded,
+    )
+
+
+def test_chat_usage_without_a_usage_block_is_missing_not_zero() -> None:
+    assert isinstance(chat_billed_usage(None), MissingUsage)
+
+
+def test_a_cut_streams_failure_row_reconciles_like_any_billed_row() -> None:
+    assert_rollups_reconcile(SpendClient(_proxy((CUT_ROW,))), _observation(CUT), ((CUT_ROW,),))
+
+
+SESSION_SCENARIO: Final = Scenario(
+    endpoint="realtime",
+    deployment=GEMINI_FLASH,
+    capability="basic",
+    streaming="stream",
+    pricing="custom",
+    sources=(),
+    drive=_never_driven,
+    session_row=True,
+    call_id_in_metadata=False,
+    cost_header=False,
+)
+SESSION_TURN: Final = Turn(request_id="realtime-session", call_id="realtime-session", usage=USAGE, header_cost=None)
+
+
+def test_a_realtime_session_is_found_as_the_only_row_on_its_key_and_attributed_by_it() -> None:
+    session_row: Final = _row("server-generated-call-id", TOTAL)
+    observation: Final = _observation(SESSION_TURN, scenario=SESSION_SCENARIO)
+    proxy: Final = _proxy((session_row,))
+
+    rows: Final = turn_rows(proxy, observation)
+
+    assert rows == ((session_row,),)
+    assert_turns_billed_at_rates(observation, rows)
+    assert_turns_attributed(proxy, observation, rows)
+    assert_rollups_reconcile(SpendClient(proxy), observation, rows)
+
+
+def test_a_gateway_config_deployment_row_is_not_held_to_a_deployment_id() -> None:
+    gateway: Final = replace(WHO, model_id=None)
+    row: Final = _row(TURN.request_id, TOTAL, model_id="whatever-the-gateway-assigned")
+
+    assert_turns_attributed(_proxy((row,)), _observation(TURN, who=gateway), ((row,),))

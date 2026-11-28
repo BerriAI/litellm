@@ -254,3 +254,117 @@ def test_realtime_usage_with_room_for_its_audio_and_cache_counts_bills_the_text_
     assert isinstance(usage, BilledUsage)
     priced: Final = price(usage, Rates(input=1.0, output=10.0, cache_read=0.5))
     assert isinstance(priced, CostLines) and priced.fresh_input == 0.0 and priced.audio_input == 50 * 1.0
+
+
+def test_a_negative_grounding_count_is_refused_not_billed_as_none() -> None:
+    usage: Final = chat_usage(
+        prompt_tokens=10,
+        completion_tokens=5,
+        cached_tokens=None,
+        cache_creation_tokens=None,
+        reasoning_tokens=None,
+        grounding_requests=-1,
+    )
+
+    assert isinstance(usage, InconsistentUsage)
+
+
+def _realtime(**overrides: int | None) -> object:
+    counts: Final = {
+        "input_tokens": 100,
+        "output_tokens": 40,
+        "input_audio_tokens": 20,
+        "cached_tokens": 30,
+        "cached_audio_tokens": 10,
+        "output_audio_tokens": 10,
+        **overrides,
+    }
+    return realtime_usage(
+        input_tokens=counts["input_tokens"],
+        output_tokens=counts["output_tokens"],
+        input_audio_tokens=counts["input_audio_tokens"],
+        cached_tokens=counts["cached_tokens"],
+        cached_audio_tokens=counts["cached_audio_tokens"],
+        output_audio_tokens=counts["output_audio_tokens"],
+    )
+
+
+def test_consistent_realtime_usage_carries_every_audio_count() -> None:
+    usage: Final = _realtime()
+
+    assert usage == BilledUsage(
+        input_tokens=100,
+        output_tokens=40,
+        cache_read_tokens=30,
+        input_audio_tokens=20,
+        cached_audio_tokens=10,
+        output_audio_tokens=10,
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "failure"),
+    [
+        pytest.param({"input_audio_tokens": -1}, "negative audio", id="negative_input_audio"),
+        pytest.param({"output_audio_tokens": -1}, "negative audio", id="negative_output_audio"),
+        pytest.param({"cached_tokens": 5}, "cached audio", id="cached_audio_above_cached"),
+        pytest.param({"input_audio_tokens": 5}, "cached audio", id="cached_audio_above_audio_input"),
+        pytest.param({"input_audio_tokens": 120, "cached_tokens": 30}, "exceed their totals", id="audio_above_input"),
+        pytest.param({"output_audio_tokens": 50}, "exceed", id="audio_above_output"),
+    ],
+)
+def test_realtime_audio_counts_that_cannot_fit_their_totals_are_refused(
+    overrides: dict[str, int], failure: str
+) -> None:
+    usage: Final = _realtime(**overrides)
+
+    assert isinstance(usage, InconsistentUsage) and failure in usage.reason
+
+
+@pytest.mark.parametrize("missing", ["input_tokens", "output_tokens"])
+def test_realtime_usage_missing_a_total_stays_missing(missing: str) -> None:
+    assert isinstance(_realtime(**{missing: None}), MissingUsage)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "candidates"),
+    [pytest.param(None, 5, id="no_prompt_count"), pytest.param(10, None, id="no_candidates_count")],
+)
+def test_gemini_usage_missing_a_count_stays_missing(prompt: int | None, candidates: int | None) -> None:
+    usage: Final = gemini_usage(
+        prompt_tokens=prompt,
+        candidates_tokens=candidates,
+        thoughts_tokens=None,
+        cached_tokens=None,
+        tool_use_prompt_tokens=None,
+        total_tokens=15,
+    )
+
+    assert isinstance(usage, MissingUsage)
+
+
+SESSIONS: Final = BilledUsage(input_tokens=100, output_tokens=20, code_interpreter_sessions=2)
+
+
+def test_code_interpreter_sessions_bill_at_the_declared_session_fee() -> None:
+    priced: Final = price(SESSIONS, Rates(input=1.0, output=10.0, code_interpreter_session=0.5))
+
+    assert isinstance(priced, CostLines)
+    assert (priced.code_interpreter, priced.total) == (2 * 0.5, 100 * 1.0 + 20 * 10.0 + 2 * 0.5)
+
+
+def test_code_interpreter_sessions_without_a_declared_fee_are_unpriced() -> None:
+    assert price(SESSIONS, Rates(input=1.0, output=10.0)) == UnpricedComponent("code_interpreter", 2)
+
+
+def test_a_negative_session_fee_is_refused() -> None:
+    assert isinstance(price(SESSIONS, Rates(input=1.0, output=10.0, code_interpreter_session=-0.5)), InvalidRates)
+
+
+def test_a_negative_unit_count_or_rate_is_refused_and_a_zero_rate_bills_nothing() -> None:
+    pages: Final = unit_usage(3, "page")
+
+    assert isinstance(unit_usage(-1, "page"), InconsistentUsage)
+    assert isinstance(pages, UnitUsage)
+    assert isinstance(price_units(pages, -0.01), InvalidRates)
+    assert price_units(pages, 0.0) == 0.0
