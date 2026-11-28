@@ -179,10 +179,17 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
             custom_endpoint=custom_endpoint,
         )
         model = model
+        # Like the OpenAI SDK, merge `extra_body` into the request body instead of sending it as a literal key.
+        extra_body: Final = optional_params.get("extra_body")
         data: Final = {
             "model": model,
             "input": input,
-            **{k: v for k, v in optional_params.items() if k != "extra_headers" and v not in (None, "")},
+            **{
+                k: v
+                for k, v in optional_params.items()
+                if k not in ("extra_headers", "extra_body") and v not in (None, "")
+            },
+            **(extra_body if isinstance(extra_body, dict) else {}),
         }
         extra_headers: Final = _extra_headers_as_text(
             _EXTRA_HEADERS_ADAPTER.validate_python(optional_params.get("extra_headers") or {}), model, drop_params

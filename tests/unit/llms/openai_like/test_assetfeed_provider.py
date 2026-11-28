@@ -101,13 +101,14 @@ def test_assetfeed_ocr_chat_completion_sends_images_unchanged():
     assert response.choices[0].message.content == "BTC 97,450 +2.1%"
 
 
-def test_assetfeed_embedding_request_forwards_dimensions():
+def test_assetfeed_embedding_request_forwards_dimensions_and_input_type():
     with respx.mock() as upstream:
         route: Final = upstream.post(_EMBEDDINGS_URL).respond(200, json=_EMBEDDING_RESPONSE)
         response: Final = litellm.embedding(
             model=f"assetfeed/{_EMBED_MODEL}",
             input=["bitcoin etf inflows"],
             dimensions=512,
+            input_type="query",
             api_key="assetfeed-test-key",
         )
 
@@ -120,8 +121,24 @@ def test_assetfeed_embedding_request_forwards_dimensions():
         "model": _EMBED_MODEL,
         "input": ["bitcoin etf inflows"],
         "dimensions": 512,
+        "input_type": "query",
     }
     assert response.data[0]["embedding"] == [0.1, 0.2, 0.3]
+
+
+def test_assetfeed_embedding_merges_explicit_extra_body_into_the_request():
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_EMBEDDINGS_URL).respond(200, json=_EMBEDDING_RESPONSE)
+        litellm.embedding(
+            model=f"assetfeed/{_EMBED_MODEL}",
+            input=["Spot bitcoin ETFs saw net inflows this week."],
+            extra_body={"input_type": "document"},
+            api_key="assetfeed-test-key",
+        )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert "extra_body" not in body
+    assert body["input_type"] == "document"
 
 
 def test_assetfeed_router_deployment_sends_the_full_model_id():
