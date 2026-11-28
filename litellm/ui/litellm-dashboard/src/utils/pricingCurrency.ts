@@ -36,3 +36,47 @@ export const formatEnteredPerMillion = (perToken: unknown): string | null => {
   if (perToken === null || perToken === undefined || !Number.isFinite(Number(perToken))) return null;
   return (Number(perToken) * 1_000_000).toFixed(2);
 };
+
+// Mirrors _PRICE_LIKE_NAME, _NESTED_PRICES and the table settings in
+// litellm/litellm_core_utils/deployment_pricing_currency.py
+const PRICE_LIKE_KEY = /(?:^|_)cost(?:_|$)/;
+const PRICE_TABLE_KEYS = new Set([
+  "tiered_pricing",
+  "off_peak_pricing",
+  "search_context_cost_per_query",
+  "search_queries_cost_per_query",
+  "output_cost_per_video_clip",
+]);
+const UNPRICED_TABLE_KEYS = new Set(["range", "max_results_range", "hours_utc", "windows", "weekday_timezone"]);
+export const MODEL_INFO_PRICE_KEYS = new Set(["off_peak_pricing", "cost_per_ptu_per_hour"]);
+
+export const isPriceKey = (key: string): boolean => PRICE_LIKE_KEY.test(key) || PRICE_TABLE_KEYS.has(key);
+
+const inCurrency = (value: unknown, usdPerUnit: number): unknown => {
+  if (typeof value === "number") return value / usdPerUnit;
+  if (Array.isArray(value)) return value.map((entry) => inCurrency(entry, usdPerUnit));
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [
+        key,
+        UNPRICED_TABLE_KEYS.has(key) ? entry : inCurrency(entry, usdPerUnit),
+      ]),
+    );
+  }
+  return value;
+};
+
+export const pricesInSourceCurrency = (
+  section: Record<string, unknown>,
+  entered: Record<string, unknown>,
+  source: PricingSource | null,
+): Record<string, unknown> => {
+  if (source === null) return section;
+  const usdPerUnit = Number(source.usd_per_currency_unit);
+  return Object.fromEntries(
+    Object.entries(section).map(([key, value]) => [
+      key,
+      !isPriceKey(key) ? value : key in entered ? entered[key] : inCurrency(value, usdPerUnit),
+    ]),
+  );
+};

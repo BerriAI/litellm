@@ -622,16 +622,32 @@ def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> N
 
 
 def selected_price_entry(host: "PythonHost", deployment: Mapping[str, object]) -> Mapping[str, object] | None:
-    """The full USD price entry of a deployment whose prices carry a currency record, as registering it would write
-    it now, detached from the deployment so later edits and reloads cannot change it. None for any other deployment,
-    which keeps being priced from ``litellm.model_cost``."""
+    """The full USD price entry of a deployment whose prices carry a currency record: its backend model's catalog
+    entry under the prices registering it would write now, detached so later edits and reloads cannot change it.
+    None for any other deployment, which keeps being priced from ``litellm.model_cost``."""
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
     if pricing_source(model_info) is None:
         return None
     built: Final = Deployment(**deployment)  # pyright: ignore[reportArgumentType]  # a stored deployment entry
     if classify_strategy_router_model(built.litellm_params.model) is not None:
         return None
-    return detached_price_entry(deployment_model_cost_payload(host, built))
+    backend_model: Final = cost_map_backend_model(built)
+    provider: Final = built.model_info.pricing_provider or built.litellm_params.custom_llm_provider
+    catalog: Final = _selected_catalog_entry(host, backend_model, provider)
+    return detached_price_entry({**catalog, **deployment_model_cost_payload(host, built)})
+
+
+def _selected_catalog_entry(
+    host: "PythonHost", backend_model: str, custom_llm_provider: str | None
+) -> Mapping[str, object]:
+    """Every catalog field of the backend model, the unset ones included, so a catalog update while a call runs can
+    neither add nor change a rate under the call's held prices."""
+    try:
+        return _backend_model_info(host, backend_model, custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
+        return MappingProxyType(
+            {"key": backend_model, "litellm_provider": custom_llm_provider, "max_tokens": None, "mode": None}
+        )
 
 
 def _currency_normalized(

@@ -52,7 +52,7 @@ import { ModelPricingSummary } from "@/components/molecules/models/ModelPricingS
 import UpdateModelCredentialsModal from "./update_model_credentials_modal";
 import ModelInfoEditForm from "./ModelInfoEditForm";
 import type { ModelEditSubmitValues, TouchedField } from "./model-edit/schema";
-import { currencyEdit, locallyStoredPricing } from "./model-edit/currencyEdit";
+import { currencyEdit } from "./model-edit/currencyEdit";
 import { Tag } from "./tag_management/types";
 import { getDisplayModelName } from "./view_model/model_name_display";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -375,7 +375,14 @@ export default function ModelInfoView({
         storedModelInfo: modelData?.model_info ?? {},
         litellmParams: updatedLitellmParams,
         modelInfo: updatedModelInfo ?? {},
+        modelInfoEdited: values.model_info !== undefined,
       });
+      if (pricing.kind === "refused") {
+        toast.fromError(
+          t(`modelInfoView.toasts.pricing.${pricing.reason}`, { fields: pricing.keys.join(", ") }),
+        );
+        return;
+      }
       const sentModelInfo = pricing.kind === "declared" ? pricing.modelInfo : updatedModelInfo;
       // Final guard: never PATCH a redacted secret. The /model/info snapshot that
       // seeds this form masks secrets;
@@ -384,13 +391,8 @@ export default function ModelInfoView({
       const safeLitellmParams = stripMaskedSecrets(
         pricing.kind === "unchanged" ? updatedLitellmParams : pricing.litellmParams,
       );
-      const stored = locallyStoredPricing(
-        pricing,
-        { ...localModelData?.litellm_params, ...safeLitellmParams },
-        updatedModelInfo ?? {},
-      );
       const localLitellmParams = Object.fromEntries(
-        Object.entries(stored.litellmParams).filter(
+        Object.entries({ ...localModelData?.litellm_params, ...safeLitellmParams }).filter(
           ([key]) => key !== "litellm_credential_name" && !paramsToRemove.includes(key),
         ),
       );
@@ -404,6 +406,15 @@ export default function ModelInfoView({
 
       await modelPatchUpdateCall(accessToken, updateData, modelId);
 
+      if (pricing.kind === "declared") {
+        await queryClient.invalidateQueries({ queryKey: modelKeys.lists() });
+        setLocalModelData(null);
+        onModelUpdate?.(null);
+        toast.success(t("modelInfoView.toasts.updateSuccess"));
+        setIsEditing(false);
+        return;
+      }
+
       const updatedModelData = {
         ...localModelData,
         model_name: values.model_name,
@@ -412,7 +423,7 @@ export default function ModelInfoView({
           selectedCredentialName === null
             ? localLitellmParams
             : { ...localLitellmParams, litellm_credential_name: selectedCredentialName },
-        model_info: pricing.kind === "unchanged" ? updatedModelInfo : stored.modelInfo,
+        model_info: updatedModelInfo,
       };
 
       setLocalModelData(updatedModelData);

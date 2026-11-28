@@ -1605,35 +1605,60 @@ async def _locked_legacy_update_model_info_json(
     ).decode()
 
 
-async def _locked_currency_priced_update(
+def _posted_litellm_params(
+    stored: Mapping[str, object], posted: Mapping[str, object], encrypted: Mapping[str, object]
+) -> Mapping[str, object]:
+    """``POST /model/update``'s litellm_params: each posted field, with a null posted field keeping its stored value."""
+    return MappingProxyType(
+        {
+            key: stored[key] if value is None else encrypted[key]
+            for key, value in posted.items()
+            if value is not None or stored.get(key) is not None
+        }
+    )
+
+
+async def _locked_posted_update(
     table: _ProxyModelTable,
     model_id: str,
     *,
-    litellm_params: Mapping[str, object],
+    posted: Mapping[str, object],
+    encrypted: Mapping[str, object],
     model_info_json: str | None,
-    posted_params: Mapping[str, object],
-    posted_info: Mapping[str, object],
+    priced_params: Mapping[str, object],
+    priced_info: Mapping[str, object],
     opts_out: bool,
 ) -> PrismaCompatibleUpdateDBModel | None:
-    """``POST /model/update``'s currency-priced columns, merged onto the row as read under its lock so concurrent
-    edits of different entries each keep the other's. ``POST`` sends unset fields as null meaning "keep", so it
-    clears nothing."""
+    """``POST /model/update``'s columns merged onto the row as read under its lock, so an edit that lands between
+    this request's first read and its write is kept rather than written over with what was read first. ``POST``
+    sends unset fields as null meaning "keep", so it clears nothing."""
     row: Final = await table.find_unique(where={"model_id": model_id})
     if row is None:
         return None
-    current: Final = _dump_model_row(row, exclude_none=True).deployment
-    edit: Final = _currency_pricing_edit(current, posted_params, posted_info, cleared=frozenset(), opts_out=opts_out)
-    if edit is None:
-        return None
+    current: Final = _dump_model_row(row, exclude_none=True)
+    raw_params: Final[object] = current.fields.get("litellm_params")
+    stored_params: Final = (
+        _STR_OBJECT_DICT.validate_json(raw_params)
+        if isinstance(raw_params, str)
+        else _STR_OBJECT_DICT.validate_python(raw_params or {})
+    )
+    merged_params: Final = _posted_litellm_params(stored_params, posted, encrypted)
+    edit: Final = _currency_pricing_edit(
+        current.deployment, priced_params, priced_info, cleared=frozenset(), opts_out=opts_out
+    )
     stored_info: Final = (
         _STR_OBJECT_DICT.validate_json(model_info_json)
         if model_info_json is not None
-        else _STR_OBJECT_DICT.validate_python(current.model_info.model_dump(exclude_none=True))
+        else _STR_OBJECT_DICT.validate_python(current.deployment.model_info.model_dump(exclude_none=True))
     )
-    priced_params, priced_info = _priced_sections(litellm_params, stored_info, edit)
+    written_params, written_info = _priced_sections(merged_params, stored_info, edit)
     return {
-        "litellm_params": json.dumps(dict(priced_params)),
-        "model_info": _STR_OBJECT_DICT.dump_json(dict(priced_info)).decode(),
+        "litellm_params": json.dumps(dict(written_params)),
+        **(
+            {"model_info": _STR_OBJECT_DICT.dump_json(dict(written_info)).decode()}
+            if edit is not None or model_info_json is not None
+            else {}
+        ),
     }
 
 
@@ -1697,20 +1722,6 @@ def _priced_sections(
     kept_params: Final = {k: v for k, v in litellm_params.items() if k not in edit.replaced and k not in MARKER_KEYS}
     kept_info: Final = {k: v for k, v in model_info.items() if k not in edit.replaced and k != PRICING_SOURCE_KEY}
     return {**kept_params, **edit.litellm_params}, {**kept_info, **edit.model_info, **source}
-
-
-def _edits_currency_pricing(stored: Deployment, patch: updateDeployment) -> bool:
-    """Whether an edit reads or writes a currency record, so it merges onto the row under the row's lock."""
-    stored_info: Final = stored.model_info.model_dump(exclude_none=True)
-    sections: Final = (
-        patch.litellm_params.model_dump(exclude_unset=True) if patch.litellm_params else {},
-        patch.model_info.model_dump(exclude_unset=True) if patch.model_info else {},
-    )
-    return stored_info.get(PRICING_SOURCE_KEY) is not None or any(map(_sends_currency_marker, sections))
-
-
-def _sends_currency_marker(section: Mapping[str, object]) -> bool:
-    return not MARKER_KEYS.isdisjoint(section)
 
 
 def currency_priced_deployment(deployment: Deployment) -> Deployment:
@@ -2127,8 +2138,6 @@ async def patch_model(
         requested_model_name: Final = patch_data.model_name
         stored_model_name: str | None = None
 
-        merges_onto_locked_row: Final = _edits_currency_pricing(db_model, effective_patch)
-
         async def write_row(
             build: Callable[[Deployment], PrismaCompatibleUpdateDBModel],
         ) -> _ProxyModelRow | None:
@@ -2138,11 +2147,9 @@ async def patch_model(
                 effective_params=effective_params,
                 model_id=model_id,
                 member_write=member_write,
-                lock_model_row=merges_onto_locked_row,
+                lock_model_row=True,
             ) as table:
-                locked_row: Final = (
-                    await table.find_unique(where={"model_id": model_id}) if merges_onto_locked_row else None
-                )
+                locked_row: Final = await table.find_unique(where={"model_id": model_id})
                 update_data: Final = build(
                     db_model if locked_row is None else _dump_model_row(locked_row, exclude_none=True).deployment
                 )
@@ -3793,14 +3800,10 @@ async def update_model(
 
             ### MERGE WITH EXISTING DATA ###
             _mp: Final[dict[str, object]] = _without_pricing_controls(model_params.litellm_params.dict())
-            merged_dictionary: Final = {
-                key: _existing_litellm_params_dict[key] if value is None else encrypted_params[key]
-                for key, value in _mp.items()
-                if value is not None or _existing_litellm_params_dict.get(key) is not None
-            }
+            merged_dictionary: Final = _posted_litellm_params(_existing_litellm_params_dict, _mp, encrypted_params)
 
             base_update: Final[PrismaCompatibleUpdateDBModel] = {
-                "litellm_params": json.dumps(merged_dictionary),
+                "litellm_params": json.dumps(dict(merged_dictionary)),
                 "updated_by": user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             }
             renamed_update: Final[PrismaCompatibleUpdateDBModel] = (
@@ -3815,15 +3818,12 @@ async def update_model(
             _raise_if_access_groups_malformed(requested_model_info)
             posted_params: Final = model_params.litellm_params.model_dump(exclude_unset=True)
             posted_info: Final = _model_info.model_dump(exclude_unset=True)
-            edits_currency_pricing: Final = deployment.model_info.model_dump(exclude_none=True).get(
-                PRICING_SOURCE_KEY
-            ) is not None or any(map(_sends_currency_marker, (posted_params, posted_info)))
             async with _auto_router_capability_slot(
                 prisma_client,
                 effective_params=effective_params,
                 model_id=_model_id,
                 member_write=member_write,
-                lock_model_row=bool(requested_model_info) or edits_currency_pricing,
+                lock_model_row=True,
             ) as table:
                 model_info_json: Final = (
                     await _locked_legacy_update_model_info_json(
@@ -3832,18 +3832,15 @@ async def update_model(
                     if requested_model_info
                     else None
                 )
-                priced_update: Final = (
-                    await _locked_currency_priced_update(
-                        table,
-                        _model_id,
-                        litellm_params=merged_dictionary,
-                        model_info_json=model_info_json,
-                        posted_params={k: v for k, v in posted_params.items() if v is not None},
-                        posted_info={k: v for k, v in posted_info.items() if v is not None},
-                        opts_out=_opts_out_of_currency(posted_params, posted_info),
-                    )
-                    if edits_currency_pricing
-                    else None
+                priced_update: Final = await _locked_posted_update(
+                    table,
+                    _model_id,
+                    posted=_mp,
+                    encrypted=encrypted_params,
+                    model_info_json=model_info_json,
+                    priced_params={k: v for k, v in posted_params.items() if v is not None},
+                    priced_info={k: v for k, v in posted_info.items() if v is not None},
+                    opts_out=_opts_out_of_currency(posted_params, posted_info),
                 )
                 unpriced_data: Final[PrismaCompatibleUpdateDBModel] = (
                     {**renamed_update, "model_info": model_info_json} if model_info_json is not None else renamed_update

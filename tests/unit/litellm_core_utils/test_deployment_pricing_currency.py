@@ -398,3 +398,48 @@ def test_a_usd_model_info_price_sent_back_beside_a_litellm_params_currency_is_no
     assert isinstance(edit, PricingEdit)
     assert edit.model_info == {"off_peak_pricing": {"hours_utc": "00:00-06:00", "input_cost_per_token": 1.2e-06}}
     assert edit.litellm_params == {"input_cost_per_token": 3.6e-06}
+
+
+def test_a_zeroed_price_on_a_deployment_without_reserved_capacity_does_not_match_its_record():
+    stored_params, stored_info = _eur_stored()
+
+    error: Final = _refused({**stored_params, "input_cost_per_token": 0.0}, stored_info)
+
+    assert error.kind == "invalid_source"
+
+
+def test_naming_the_stored_currency_without_a_rate_keeps_the_stored_rate():
+    edit: Final = _edit(_eur_stored(), {"pricing_currency": "EUR", "input_cost_per_token": 3e-06})
+
+    assert isinstance(edit, PricingEdit)
+    assert edit.litellm_params == {"input_cost_per_token": 3.6e-06, "output_cost_per_token": 4.8e-06}
+    assert edit.source is not None and edit.source.usd_per_currency_unit == "1.2"
+
+
+def test_a_model_info_price_changed_without_a_model_info_currency_is_refused_instead_of_guessed():
+    stored: Final = _as_stored(
+        _normalized(
+            {"model": "openai/on-prem", "input_cost_per_token": 2e-06, **EUR_AT_1_2},
+            {"cost_per_ptu_per_hour": 10},
+        )
+    )
+
+    edit: Final = _edit(stored, {**EUR_AT_1_2, "input_cost_per_token": 3e-06}, {"cost_per_ptu_per_hour": 15})
+
+    assert isinstance(edit, PricingCurrencyError) and edit.kind == "currency_required"
+    assert "cost_per_ptu_per_hour" in edit.message
+
+
+def test_a_model_info_price_sent_with_a_model_info_currency_is_read_in_that_currency():
+    stored: Final = _as_stored(
+        _normalized(
+            {"model": "openai/on-prem", "input_cost_per_token": 2e-06, **EUR_AT_1_2},
+            {"cost_per_ptu_per_hour": 10},
+        )
+    )
+
+    edit: Final = _edit(stored, {}, {**EUR_AT_1_2, "cost_per_ptu_per_hour": 15})
+
+    assert isinstance(edit, PricingEdit)
+    assert edit.model_info == {"cost_per_ptu_per_hour": 18.0}
+    assert edit.litellm_params == {"input_cost_per_token": 2.4e-06}

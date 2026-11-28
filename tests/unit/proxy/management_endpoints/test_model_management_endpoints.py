@@ -3,7 +3,7 @@ import contextlib
 import inspect
 import json
 import socket
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, time, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Dict, Final, Literal, Optional
@@ -56,6 +56,17 @@ from litellm.types.router import (
     updateDeployment,
     updateLiteLLMParams,
 )
+
+
+def _with_row_lock(prisma: MagicMock) -> None:
+    """Give a mocked client the transaction and row lock every model edit now writes through."""
+
+    @contextlib.asynccontextmanager
+    async def tx(timeout: object = None) -> AsyncIterator[object]:
+        yield prisma.db
+
+    prisma.db.tx = tx
+    prisma.db.query_raw = AsyncMock(return_value=[])
 
 
 def _writes_onto(stored):
@@ -955,6 +966,7 @@ class TestModelManagementAuthChecks:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock()
+        _with_row_lock(mock_prisma)
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.llm_router", None),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
@@ -2036,6 +2048,7 @@ class TestUpdateModel:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
 
         mock_router = MagicMock()
         mock_router.registry.return_value.names.return_value = [model_id]
@@ -2088,6 +2101,7 @@ class TestUpdateModel:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
         mock_router = MagicMock()
         mock_router.registry.return_value.names.return_value = [model_id]
         team_admin = UserAPIKeyAuth(user_id="team-admin", user_role=LitellmUserRoles.INTERNAL_USER)
@@ -6024,6 +6038,7 @@ class TestPatchModelBlockedAuthGate:
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(
             return_value=updated_row
         )
+        _with_row_lock(mock_prisma)
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
@@ -6077,6 +6092,7 @@ class TestPatchModelRowDeletedBeforeWrite:
             return_value=existing_row
         )
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=None)
+        _with_row_lock(mock_prisma)
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: proxy_server module global is the endpoint's only injection point
@@ -7006,6 +7022,7 @@ class TestStrategyRouterWriteValidation:
                 create=AsyncMock(),
                 update=AsyncMock(),
                 find_many=AsyncMock(side_effect=self._find_many),
+                find_unique=AsyncMock(return_value=None),
             )
 
         async def _find_many(self, where: object = None) -> tuple[LiteLLM_ProxyModelTable, ...]:
@@ -7777,6 +7794,7 @@ class TestStrategyRouterWriteValidation:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock()
+        _with_row_lock(mock_prisma)
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
@@ -8805,6 +8823,7 @@ class TestBlockModelResponseSerialization:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
 
         admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
         app.dependency_overrides[ps.user_api_key_auth] = lambda: admin
@@ -8881,7 +8900,9 @@ class TestAccessGroupModelSync:
                 return [{"deployment_count": deployment_count}]
             if 'UPDATE "LiteLLM_AccessGroupTable"' in sql:
                 return [{"access_group_id": "ag-1"}]
-            if sql.startswith(("SELECT 1 AS locked FROM", 'SELECT team_id FROM "LiteLLM_TeamTable"')):
+            if sql.startswith(("SELECT 1 AS locked FROM", 'SELECT team_id FROM "LiteLLM_TeamTable"')) or sql.endswith(
+                "FOR UPDATE"
+            ):
                 return []
             assert sql.startswith("WITH ")
             return TestAccessGroupModelSync._ALLOWLIST_ROWS
@@ -10102,6 +10123,7 @@ class TestModelManagementActorEdges:
         prisma: Final = MagicMock()
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(prisma)
         router: Final = MagicMock()
         router.registry.return_value.names.return_value = [model_id]
         actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -10151,6 +10173,7 @@ class TestModelManagementActorEdges:
         prisma: Final = MagicMock()
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(prisma)
         router: Final = MagicMock()
         router.registry.return_value.names.return_value = [model_id]
         actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -10190,6 +10213,7 @@ class TestModelManagementActorEdges:
         prisma: Final = MagicMock()
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=None)
         prisma.db.litellm_proxymodeltable.update = AsyncMock()
+        _with_row_lock(prisma)
         router: Final = MagicMock()
         router.registry.return_value.deployment.return_value = Deployment(
             model_name="config-model",
@@ -10273,6 +10297,7 @@ class TestModelManagementActorEdges:
         prisma: Final = MagicMock()
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(prisma)
         router: Final = MagicMock()
         router.registry.return_value.names.return_value = [model_id]
         actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -10314,6 +10339,7 @@ class TestModelManagementActorEdges:
         prisma: Final = MagicMock()
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=None)
         prisma.db.litellm_proxymodeltable.update = AsyncMock()
+        _with_row_lock(prisma)
         router: Final = MagicMock()
         router.registry.return_value.deployment.return_value = Deployment(
             model_name="config-route-model",
@@ -10782,6 +10808,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
 
         with (
             patch(  # test-quality-ok: the proxy wiring under test is what this patches
@@ -10906,6 +10933,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         mock_prisma: Final = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=existing_row)
+        _with_row_lock(mock_prisma)
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(
             return_value=LiteLLM_TeamTable(
                 team_id=team_id,
@@ -11130,6 +11158,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
         admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 
         with (
@@ -11415,6 +11444,7 @@ class TestWifBoundaryReadsTheResultingDeployment:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=plain_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
         monkeypatch.setattr(
             "litellm.credential_list",
             [
@@ -11555,6 +11585,7 @@ class TestFederationGateScopesToWhatTheWriteTouches:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=existing_row)
+        _with_row_lock(mock_prisma)
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_row)
         return mock_prisma
 
@@ -12201,3 +12232,194 @@ def test_editing_the_price_of_a_usd_deployment_is_unchanged():
 
     assert params["input_cost_per_token"] == 3e-06
     assert "pricing_source" not in info
+
+
+class _RowLockedModelDb:
+    """One model row behind a real lock: ``FOR UPDATE`` holds it until the transaction ends. Reads outside a
+    transaction wait until ``readers`` requests have all read, so every edit starts from the same stored row and
+    only re-reading it under the lock can keep the other edit."""
+
+    def __init__(self, row: LiteLLM_ProxyModelTable, readers: int) -> None:
+        self.row = row
+        self.db = self
+        self.litellm_proxymodeltable = self
+        self._lock = asyncio.Lock()
+        self._readers = readers
+        self._unlocked_reads = 0
+        self._all_read = asyncio.Event()
+
+    async def find_unique(self, *, where: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        read: Final = self.row
+        self._unlocked_reads += 1
+        if self._unlocked_reads >= self._readers:
+            self._all_read.set()
+        await self._all_read.wait()
+        return read
+
+    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        self.row = self.row.model_copy(
+            update={k: json.loads(v) if k in ("litellm_params", "model_info") else v for k, v in data.items()}
+        )
+        return self.row
+
+    @contextlib.asynccontextmanager
+    async def tx(self, timeout: object = None) -> AsyncIterator["_RowLockedTransaction"]:
+        transaction: Final = _RowLockedTransaction(self)
+        try:
+            yield transaction
+        finally:
+            transaction.release()
+
+
+class _RowLockedTransaction:
+    def __init__(self, db: _RowLockedModelDb) -> None:
+        self._db = db
+        self._holds = False
+        self.litellm_proxymodeltable = self
+
+    async def query_raw(self, query: str, *args: object) -> tuple[()]:
+        if "FOR UPDATE" in query and not self._holds:
+            await self._db._lock.acquire()
+            self._holds = True
+        return ()
+
+    async def find_unique(self, *, where: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        return self._db.row
+
+    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        return await self._db.update(where=where, data=data)
+
+    def release(self) -> None:
+        if self._holds:
+            self._db._lock.release()
+            self._holds = False
+
+
+def _stored_row(deployment: Deployment) -> LiteLLM_ProxyModelTable:
+    dumped: Final = json.loads(json.dumps(deployment.model_dump(exclude_none=True, mode="json")))
+    return LiteLLM_ProxyModelTable(
+        model_id=dumped["model_info"]["id"],
+        model_name=dumped["model_name"],
+        litellm_params=dumped["litellm_params"],
+        model_info=dumped["model_info"],
+    )
+
+
+async def _race(
+    deployment: Deployment, edits: tuple[Callable[[], Awaitable[object]], ...], db: _RowLockedModelDb
+) -> LiteLLM_ProxyModelTable:
+    router: Final = Router(model_list=[deployment.model_dump(exclude_none=True, mode="json")])
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", db),  # test-quality-ok: endpoint reads proxy globals with no injection seam
+        patch("litellm.proxy.proxy_server.llm_router", router),  # test-quality-ok: endpoint reads proxy globals with no injection seam
+        patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy globals with no injection seam
+        patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy globals with no injection seam
+        patch(  # test-quality-ok: [TQ008] the route reloads the proxy-global router with no seam to inject
+            "litellm.proxy.management_endpoints.model_management_endpoints.clear_cache",
+            new=AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None)),
+        ),
+    ):
+        await asyncio.wait_for(asyncio.gather(*(edit() for edit in edits)), timeout=30)
+    return db.row
+
+
+_ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+
+def _posting(litellm_params: Mapping[str, object]) -> Callable[[], Awaitable[object]]:
+    return lambda: update_model(
+        model_params=updateDeployment(
+            litellm_params=updateLiteLLMParams(**litellm_params), model_info=ModelInfo(id=_EUR_ROW_ID)
+        ),
+        user_api_key_dict=_ADMIN,
+    )
+
+
+def _patching(model_id: str, litellm_params: Mapping[str, object]) -> Callable[[], Awaitable[object]]:
+    return lambda: patch_model(
+        model_id=model_id,
+        patch_data=updateDeployment(litellm_params=updateLiteLLMParams(**litellm_params)),
+        user_api_key_dict=_ADMIN,
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_posts_of_a_rate_and_an_unrelated_field_both_survive():
+    stored: Final = _eur_row()
+
+    row: Final = await _race(
+        stored,
+        (_posting({"tpm": 5}), _posting({"usd_per_currency_unit": "1.5"})),
+        _RowLockedModelDb(_stored_row(stored), readers=2),
+    )
+
+    assert row.litellm_params["tpm"] == 5
+    assert (row.litellm_params["input_cost_per_token"], row.litellm_params["output_cost_per_token"]) == (3e-06, 6e-06)
+    assert row.model_info["pricing_source"]["usd_per_currency_unit"] == "1.5"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_posts_of_different_entered_prices_both_survive():
+    stored: Final = _eur_row()
+
+    row: Final = await _race(
+        stored,
+        (
+            _posting({"pricing_currency": "EUR", "input_cost_per_token": 3e-06}),
+            _posting({"pricing_currency": "EUR", "output_cost_per_token": 5e-06}),
+        ),
+        _RowLockedModelDb(_stored_row(stored), readers=2),
+    )
+
+    assert row.model_info["pricing_source"]["litellm_params"] == {
+        "input_cost_per_token": 3e-06,
+        "output_cost_per_token": 5e-06,
+    }
+    assert (row.litellm_params["input_cost_per_token"], row.litellm_params["output_cost_per_token"]) == (
+        3.6e-06,
+        6e-06,
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unrelated_patch_racing_a_first_currency_keeps_the_currency_and_its_record():
+    legacy: Final = Deployment(
+        model_name="on-prem",
+        litellm_params=LiteLLM_Params(model="openai/on-prem-model", input_cost_per_token=2e-06),
+        model_info=ModelInfo(id="usd-row"),
+    )
+
+    row: Final = await _race(
+        legacy,
+        (
+            _patching("usd-row", {"tpm": 5}),
+            _patching(
+                "usd-row", {"pricing_currency": "EUR", "usd_per_currency_unit": "1.2", "input_cost_per_token": 1e-06}
+            ),
+        ),
+        _RowLockedModelDb(_stored_row(legacy), readers=2),
+    )
+
+    assert row.litellm_params["tpm"] == 5
+    assert row.litellm_params["input_cost_per_token"] == 1.2e-06
+    assert row.model_info["pricing_source"]["litellm_params"] == {"input_cost_per_token": 1e-06}
+
+
+@pytest.mark.asyncio
+async def test_a_rate_patch_racing_a_price_patch_converts_the_new_price_at_the_new_rate():
+    stored: Final = _eur_row()
+
+    row: Final = await _race(
+        stored,
+        (
+            _patching(_EUR_ROW_ID, {"usd_per_currency_unit": "1.5"}),
+            _patching(_EUR_ROW_ID, {"pricing_currency": "EUR", "input_cost_per_token": 3e-06}),
+        ),
+        _RowLockedModelDb(_stored_row(stored), readers=2),
+    )
+
+    assert (row.litellm_params["input_cost_per_token"], row.litellm_params["output_cost_per_token"]) == (
+        4.5e-06,
+        6e-06,
+    )
+    assert row.model_info["pricing_source"]["usd_per_currency_unit"] == "1.5"

@@ -1,5 +1,10 @@
 import { editableModelExtraParams } from "@/utils/modelEditParams";
-import { enteredPrice, readPricingSource, type PricingSource } from "@/utils/pricingCurrency";
+import {
+  enteredPrice,
+  pricesInSourceCurrency,
+  readPricingSource,
+  type PricingSource,
+} from "@/utils/pricingCurrency";
 import { utcIsoToPickerValue } from "@/utils/ptuDatetime";
 import type { ModelEditFormValues, TouchedPricingField } from "./schema";
 
@@ -24,6 +29,20 @@ const pricePerMillion = (localModelData: any, source: PricingSource | null, fiel
   return usd === null || source === null ? usd : usd / Number(source.usd_per_currency_unit);
 };
 
+export const displayedLitellmParams = (litellmParams: Record<string, unknown>, source: PricingSource | null) =>
+  pricesInSourceCurrency(litellmParams, source?.litellm_params ?? {}, source);
+
+export const displayedModelInfo = (modelInfo: Record<string, unknown>, source: PricingSource | null) =>
+  Object.fromEntries(
+    Object.entries(pricesInSourceCurrency(modelInfo, source?.model_info ?? {}, source)).filter(
+      ([key]) => key !== "pricing_source",
+    ),
+  );
+
+const ptuRate = (localModelData: any, source: PricingSource | null): unknown =>
+  displayedModelInfo({ cost_per_ptu_per_hour: localModelData.model_info?.cost_per_ptu_per_hour ?? null }, source)
+    .cost_per_ptu_per_hour;
+
 export const toModelEditFormValues = (localModelData: any, isWildcardModel: boolean): ModelEditFormValues => {
   const source = readPricingSource(localModelData.model_info);
   return {
@@ -42,7 +61,7 @@ export const toModelEditFormValues = (localModelData: any, isWildcardModel: bool
     pricing_currency: source?.currency ?? "USD",
     usd_per_currency_unit: source?.usd_per_currency_unit ?? null,
     ptu_count: localModelData.model_info?.ptu_count ?? null,
-    cost_per_ptu_per_hour: localModelData.model_info?.cost_per_ptu_per_hour ?? null,
+    cost_per_ptu_per_hour: ptuRate(localModelData, source) ?? null,
     ptu_effective_from: utcIsoToPickerValue(localModelData.model_info?.ptu_effective_from),
     ptu_effective_to: utcIsoToPickerValue(localModelData.model_info?.ptu_effective_to),
     cache_read_cost: pricePerMillion(localModelData, source, "cache_read_cost"),
@@ -63,7 +82,11 @@ export const toModelEditFormValues = (localModelData: any, isWildcardModel: bool
     // antd never mounted this field for a non-wildcard model, so the key must be absent, not null.
     ...(isWildcardModel ? { health_check_model: localModelData.model_info?.health_check_model } : {}),
     litellm_credential_name: localModelData.litellm_params?.litellm_credential_name ?? null,
-    litellm_extra_params: JSON.stringify(editableModelExtraParams(localModelData.litellm_params ?? {}), null, 2),
+    litellm_extra_params: JSON.stringify(
+      displayedLitellmParams(editableModelExtraParams(localModelData.litellm_params ?? {}), source),
+      null,
+      2,
+    ),
     team_id: localModelData.model_info?.team_id ?? undefined,
   };
 };

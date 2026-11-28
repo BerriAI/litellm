@@ -38,8 +38,8 @@ import VectorStoreSelector from "./vector_store_management/VectorStoreSelector";
 import { formatPtuUtcDisplay } from "../utils/ptuDatetime";
 import { PTU_COUNT_FIELD, PTU_END_FIELD, PTU_RATE_FIELD, PTU_START_FIELD } from "../utils/ptuValidation";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
-import { PRICING_CURRENCIES, type PricingCurrency } from "@/utils/pricingCurrency";
-import { PRICE_KEYS, toModelEditFormValues } from "./model-edit/mapper";
+import { PRICING_CURRENCIES, readPricingSource, type PricingCurrency } from "@/utils/pricingCurrency";
+import { displayedModelInfo, PRICE_KEYS, toModelEditFormValues } from "./model-edit/mapper";
 import {
   buildModelEditSchema,
   type ModelEditFieldName,
@@ -362,7 +362,9 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
             {ptuCostAttributionEnabled &&
               PTU_EDIT_FIELDS.map((ptuField) => (
                 <div key={ptuField.name}>
-                  <FieldLabel htmlFor={ptuField.name}>{t(ptuField.label)}</FieldLabel>
+                  <FieldLabel htmlFor={ptuField.name}>
+                    {ptuField.name === PTU_RATE_FIELD ? priceLabel(t(ptuField.label)) : t(ptuField.label)}
+                  </FieldLabel>
                   {isEditing ? (
                     <FormField control={form.control} name={ptuField.name as ModelEditFieldName}>
                       {({ value, onChange, ...control }) =>
@@ -691,7 +693,11 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
                       {...control}
                       rows={4}
                       placeholder={codeSamples.models.perModelLimitsJson}
-                      defaultValue={JSON.stringify(modelData.model_info, null, 2)}
+                      defaultValue={JSON.stringify(
+                        displayedModelInfo(modelData.model_info, readPricingSource(modelData.model_info)),
+                        null,
+                        2,
+                      )}
                     />
                   )}
                 </FormField>
@@ -706,7 +712,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
 
             <div>
               <FieldLabel>
-                {t("modelInfoEditForm.fields.litellmParams.label")}
+                {priceLabel(t("modelInfoEditForm.fields.litellmParams.label"))}
                 <DocsHint
                   text={t("modelInfoEditForm.fields.litellmParams.hint")}
                   href="https://docs.litellm.ai/docs/completion/input"

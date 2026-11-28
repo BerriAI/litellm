@@ -57,7 +57,8 @@ def per_call_model_info(
     the custom pricing fields the request itself set, so a Router call pays request overrides over deployment prices.
     The entry travels on the logging object and is never written into ``litellm.model_cost``, so the next call for the
     same model name is priced from the cost map again. A call the router held a price entry for always gets one, built
-    on that entry instead of the live registration, so an edit while the call runs does not change its prices."""
+    on that entry alone instead of the live catalog and registration, so neither an edit of the deployment nor a
+    catalog update while the call runs changes its prices."""
     deployment: Final = _router_deployment_model_info(kwargs)
     held: Final = held_price_entry(kwargs)
     registered: Final = (
@@ -81,9 +82,8 @@ def per_call_model_info(
         "mode": mode,
         "supported_openai_params": None,
     }
-    row: Final = _catalog_row(model, custom_llm_provider) or unmapped
     catalog: Final = (
-        {**row, **{key: value for key, value in registered.items() if value is not None}} if registered else row
+        {**unmapped, **held} if held is not None else _live_catalog(model, custom_llm_provider, unmapped, registered)
     )
     zeroed: Final = zeroed_ptu_pricing(deployment, custom) if deployment is not None else None
     return _MODEL_INFO.validate_python(
@@ -122,6 +122,16 @@ def _tiers_with_flat_overrides(catalog: Mapping[str, object], custom: Mapping[st
     if not overrides or not isinstance(tiers, (list, tuple)) or not tiers:
         return {}
     return {"tiered_pricing": [{**tier, **overrides} for tier in _TIERS.validate_python(tiers)]}
+
+
+def _live_catalog(
+    model: str,
+    custom_llm_provider: str,
+    unmapped: Mapping[str, object],
+    registered: Mapping[str, object] | None,
+) -> Mapping[str, object]:
+    row: Final = _catalog_row(model, custom_llm_provider) or unmapped
+    return {**row, **{key: value for key, value in registered.items() if value is not None}} if registered else row
 
 
 def _catalog_row(model: str, custom_llm_provider: str) -> ModelInfo | None:

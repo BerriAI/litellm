@@ -1,28 +1,28 @@
-import { enteredPrice, type PricingCurrency, type PricingSource } from "@/utils/pricingCurrency";
-import { PRICE_KEYS } from "./mapper";
+import {
+  isPriceKey,
+  MODEL_INFO_PRICE_KEYS,
+  type PricingCurrency,
+  type PricingSource,
+} from "@/utils/pricingCurrency";
+import { displayedLitellmParams, displayedModelInfo, PRICE_KEYS } from "./mapper";
 import type { ModelEditSubmitValues, TouchedField, TouchedPricingField } from "./schema";
 
 type Section = Record<string, unknown>;
 
 const PRICE_FIELDS = Object.keys(PRICE_KEYS) as TouchedPricingField[];
-const CURRENCY_TOUCH_FIELDS: readonly TouchedField[] = [...PRICE_FIELDS, "pricing_currency", "usd_per_currency_unit"];
-const MARKER_KEYS = ["pricing_currency", "usd_per_currency_unit"] as const;
+const MAIN_PRICE_KEYS = new Set<string>(Object.values(PRICE_KEYS));
+const PTU_RATE_KEY = "cost_per_ptu_per_hour";
+const CONTROL_KEYS = new Set(["pricing_currency", "usd_per_currency_unit", "pricing_source"]);
 
-// Mirrors _PRICE_LIKE_NAME and _NESTED_PRICES in litellm/litellm_core_utils/deployment_pricing_currency.py
-const PRICE_LIKE_KEY = /(?:^|_)cost(?:_|$)/;
-const PRICE_TABLE_KEYS = new Set(["tiered_pricing", "off_peak_pricing"]);
+export type CurrencyEditRefusal =
+  | "price_outside_pricing_fields"
+  | "entries_outside_pricing_fields"
+  | "prices_edited_with_first_currency";
 
 export type CurrencyEdit =
   | { kind: "unchanged" }
-  | { kind: "opt_out"; litellmParams: Section }
-  | {
-      kind: "declared";
-      currency: PricingCurrency;
-      rate: number;
-      source: PricingSource | null;
-      litellmParams: Section;
-      modelInfo: Section;
-    };
+  | { kind: "refused"; reason: CurrencyEditRefusal; keys: string[] }
+  | { kind: "declared"; litellmParams: Section; modelInfo: Section };
 
 interface CurrencyEditInput {
   values: ModelEditSubmitValues;
@@ -32,39 +32,47 @@ interface CurrencyEditInput {
   storedModelInfo: Section;
   litellmParams: Section;
   modelInfo: Section;
+  modelInfoEdited: boolean;
 }
 
-const sameJson = (left: unknown, right: unknown): boolean => JSON.stringify(left) === JSON.stringify(right);
+const sameJson = (left: unknown, right: unknown): boolean =>
+  JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
 
-const isPriceEntry = (key: string, record: Section): boolean =>
-  PRICE_LIKE_KEY.test(key) || PRICE_TABLE_KEYS.has(key) || key in record;
+const pick = (section: Section, keys: Iterable<string>): Section =>
+  Object.fromEntries([...keys].filter((key) => key in section).map((key) => [key, section[key]]));
 
-const withEchoesInSourceCurrency = (section: Section, stored: Section, record: Section): Section =>
+const changedPrices = (sent: Section, shown: Section, ignored: Set<string>): Section =>
   Object.fromEntries(
-    Object.entries(section).flatMap(([key, value]): [string, unknown][] => {
-      if (!isPriceEntry(key, record) || !sameJson(value, stored[key])) return [[key, value]];
-      return key in record ? [[key, record[key]]] : [];
-    }),
-  );
-
-const formPrices = (
-  values: ModelEditSubmitValues,
-  isFieldTouched: (field: TouchedField) => boolean,
-  source: PricingSource | null,
-): Section => {
-  const priceOf = (field: TouchedPricingField): unknown => {
-    if (isFieldTouched(field)) return values[field];
-    if (field === "cache_read_cost" && isFieldTouched("input_cost")) {
-      return values.cache_read_cost ?? values.input_cost ?? undefined;
-    }
-    return source === null ? undefined : (enteredPrice(source, PRICE_KEYS[field]) ?? undefined);
-  };
-  return Object.fromEntries(
-    PRICE_FIELDS.map((field): [string, unknown] => [PRICE_KEYS[field], priceOf(field)]).filter(
-      ([, price]) => price !== undefined,
+    Object.entries(sent).filter(
+      ([key, value]) =>
+        isPriceKey(key) && !ignored.has(key) && !CONTROL_KEYS.has(key) && !sameJson(value, shown[key]),
     ),
   );
+
+const withoutPrices = (section: Section): Section =>
+  Object.fromEntries(Object.entries(section).filter(([key]) => !isPriceKey(key) && !CONTROL_KEYS.has(key)));
+
+const touchedPrices = (values: ModelEditSubmitValues, isFieldTouched: (field: TouchedField) => boolean): Section => {
+  const touched: [string, unknown][] = PRICE_FIELDS.filter(isFieldTouched).map((field) => [
+    PRICE_KEYS[field],
+    values[field] ?? null,
+  ]);
+  const cacheReadFollowsInput = isFieldTouched("input_cost") && !isFieldTouched("cache_read_cost");
+  const followed: [string, unknown][] = cacheReadFollowsInput
+    ? [[PRICE_KEYS.cache_read_cost, values.cache_read_cost ?? values.input_cost ?? null]]
+    : [];
+  return Object.fromEntries([...touched, ...followed]);
 };
+
+const shownPrices = (values: ModelEditSubmitValues, recorded: string[]): Section =>
+  Object.fromEntries(
+    PRICE_FIELDS.map((field): [string, unknown] => [PRICE_KEYS[field], values[field] ?? null]).filter(
+      ([key, price]) => price !== null || recorded.includes(key),
+    ),
+  );
+
+const marker = (currency: PricingCurrency, rate: number): Section =>
+  currency === "USD" ? { pricing_currency: currency } : { pricing_currency: currency, usd_per_currency_unit: rate };
 
 export const currencyEdit = ({
   values,
@@ -74,72 +82,91 @@ export const currencyEdit = ({
   storedModelInfo,
   litellmParams,
   modelInfo,
+  modelInfoEdited,
 }: CurrencyEditInput): CurrencyEdit => {
-  const currency = values.pricing_currency ?? "USD";
-  if (!CURRENCY_TOUCH_FIELDS.some(isFieldTouched)) return { kind: "unchanged" };
-  if (currency === "USD" && source?.currency !== "USD") {
-    return source === null
-      ? { kind: "unchanged" }
-      : { kind: "opt_out", litellmParams: { ...litellmParams, pricing_currency: null } };
+  const storedCurrency: PricingCurrency = source?.currency ?? "USD";
+  const currency: PricingCurrency = values.pricing_currency ?? storedCurrency;
+  if (source === null && currency === "USD") return { kind: "unchanged" };
+  const currencyChanged = currency !== storedCurrency;
+  const declaredRate = Number(
+    currency === "USD" ? 1 : (values.usd_per_currency_unit ?? source?.usd_per_currency_unit),
+  );
+  const rateChanged =
+    currency !== "USD" && !currencyChanged && declaredRate !== Number(source?.usd_per_currency_unit);
+
+  const mainPrices = touchedPrices(values, isFieldTouched);
+  const jsonPrices = changedPrices(
+    litellmParams,
+    displayedLitellmParams(storedLitellmParams, source),
+    new Set(Object.keys(mainPrices)),
+  );
+  const shownModelInfo = modelInfoEdited ? displayedModelInfo(storedModelInfo, source) : storedModelInfo;
+  const shownPtuRate = displayedModelInfo({ [PTU_RATE_KEY]: storedModelInfo[PTU_RATE_KEY] ?? null }, source)[
+    PTU_RATE_KEY
+  ];
+  const infoPrices: Section = {
+    ...changedPrices(modelInfo, shownModelInfo, new Set([PTU_RATE_KEY])),
+    ...(sameJson(modelInfo[PTU_RATE_KEY], shownPtuRate) ? {} : { [PTU_RATE_KEY]: modelInfo[PTU_RATE_KEY] ?? null }),
+  };
+
+  const displayOnly = Object.keys(infoPrices).filter((key) => !MODEL_INFO_PRICE_KEYS.has(key));
+  if (displayOnly.length > 0) {
+    return { kind: "refused", reason: "price_outside_pricing_fields", keys: displayOnly };
   }
-  const rate = currency === "USD" ? 1 : Number(values.usd_per_currency_unit);
-  const prices = formPrices(values, isFieldTouched, source);
-  const infoInSourceCurrency = withEchoesInSourceCurrency(modelInfo, storedModelInfo, source?.model_info ?? {});
+  const editedOutsideFields = [...Object.keys(jsonPrices), ...Object.keys(infoPrices)];
+  if (source === null && editedOutsideFields.length > 0) {
+    return { kind: "refused", reason: "prices_edited_with_first_currency", keys: editedOutsideFields };
+  }
+  const sendsPrices = Object.keys(mainPrices).length + editedOutsideFields.length > 0;
+  if (!currencyChanged && !rateChanged && !sendsPrices) {
+    return { kind: "declared", litellmParams: withoutPrices(litellmParams), modelInfo: withoutPrices(modelInfo) };
+  }
+
+  const recordedParams = Object.keys(source?.litellm_params ?? {});
+  const recordedInfo = Object.keys(source?.model_info ?? {});
+  const shownInfoNow = modelInfoEdited ? modelInfo : displayedModelInfo(storedModelInfo, source);
+  const hidden = currencyChanged
+    ? [
+        ...recordedParams.filter((key) => !MAIN_PRICE_KEYS.has(key) && !(key in litellmParams)),
+        ...recordedInfo.filter((key) => key !== PTU_RATE_KEY && !(key in shownInfoNow)),
+      ]
+    : [];
+  if (hidden.length > 0) return { kind: "refused", reason: "entries_outside_pricing_fields", keys: hidden };
+
+  const resentParams: Section = currencyChanged
+    ? {
+        ...shownPrices(values, recordedParams),
+        ...pick(
+          litellmParams,
+          recordedParams.filter((key) => !MAIN_PRICE_KEYS.has(key)),
+        ),
+      }
+    : {};
+  const resentInfo: Section = currencyChanged
+    ? {
+        ...pick(shownInfoNow, recordedInfo),
+        ...(recordedInfo.includes(PTU_RATE_KEY) ? { [PTU_RATE_KEY]: modelInfo[PTU_RATE_KEY] ?? null } : {}),
+      }
+    : {};
+  const paramsPrices = { ...resentParams, ...jsonPrices, ...mainPrices };
+  const sentInfoPrices = { ...resentInfo, ...infoPrices };
+  const paramsMarker: Section =
+    currencyChanged || Object.keys(paramsPrices).length > 0
+      ? marker(currency, declaredRate)
+      : rateChanged
+        ? { usd_per_currency_unit: declaredRate }
+        : {};
   return {
     kind: "declared",
-    currency,
-    rate,
-    source,
     litellmParams: {
-      ...withEchoesInSourceCurrency(litellmParams, storedLitellmParams, source?.litellm_params ?? {}),
-      ...prices,
-      pricing_currency: currency,
-      usd_per_currency_unit: rate,
+      ...withoutPrices(litellmParams),
+      ...paramsPrices,
+      ...paramsMarker,
     },
-    modelInfo: Object.fromEntries(Object.entries(infoInSourceCurrency).filter(([key]) => !(key in prices))),
-  };
-};
-
-const inUsd = (value: unknown, rate: number): unknown => (typeof value === "number" ? value * rate : value);
-
-const enteredEntries = (section: Section, record: Section): Section =>
-  Object.fromEntries(Object.entries(section).filter(([key]) => isPriceEntry(key, record)));
-
-const withoutKeys = (section: Section, keys: readonly string[]): Section =>
-  Object.fromEntries(Object.entries(section).filter(([key]) => !keys.includes(key)));
-
-const recorded = (stored: Section, sent: Section): Section =>
-  Object.fromEntries(
-    Object.entries({ ...withoutKeys(stored, Object.keys(sent)), ...sent }).filter(([, value]) => value != null),
-  );
-
-export const locallyStoredPricing = (
-  edit: CurrencyEdit,
-  litellmParams: Section,
-  modelInfo: Section,
-): { litellmParams: Section; modelInfo: Section } => {
-  if (edit.kind === "unchanged") return { litellmParams, modelInfo };
-  if (edit.kind === "opt_out") {
-    return {
-      litellmParams: withoutKeys(litellmParams, MARKER_KEYS),
-      modelInfo: withoutKeys(modelInfo, ["pricing_source"]),
-    };
-  }
-  const paramsRecord = edit.source?.litellm_params ?? {};
-  const infoRecord = edit.source?.model_info ?? {};
-  const sentParams = enteredEntries(withoutKeys(edit.litellmParams, MARKER_KEYS), paramsRecord);
-  const sentInfo = enteredEntries(edit.modelInfo, infoRecord);
-  const toUsd = (section: Section) =>
-    Object.fromEntries(Object.entries(section).map(([key, value]) => [key, inUsd(value, edit.rate)]));
-  const pricingSource: PricingSource = {
-    currency: edit.currency,
-    usd_per_currency_unit: String(edit.rate),
-    litellm_params: recorded(paramsRecord, sentParams),
-    model_info: recorded(withoutKeys(infoRecord, Object.keys(sentParams)), sentInfo),
-    revision: edit.source?.revision ?? "",
-  };
-  return {
-    litellmParams: { ...withoutKeys(litellmParams, MARKER_KEYS), ...toUsd(sentParams) },
-    modelInfo: { ...modelInfo, ...toUsd(sentInfo), pricing_source: pricingSource },
+    modelInfo: {
+      ...withoutPrices(modelInfo),
+      ...sentInfoPrices,
+      ...(Object.keys(sentInfoPrices).length > 0 ? marker(currency, declaredRate) : {}),
+    },
   };
 };

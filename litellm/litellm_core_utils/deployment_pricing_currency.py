@@ -10,13 +10,13 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
-from enum import StrEnum
+from enum import Enum
 from types import MappingProxyType
 from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.ptu_pricing import CUSTOM_PRICING_FIELDS, PTU_ZEROED_PRICING, SEARCH_CONTEXT_SIZES
+from litellm.litellm_core_utils.ptu_pricing import CUSTOM_PRICING_FIELDS, SEARCH_CONTEXT_SIZES, zeroed_ptu_pricing
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
     CustomPricingLiteLLMParams,
@@ -33,7 +33,7 @@ MARKER_KEYS: Final = frozenset({PRICING_CURRENCY_KEY, USD_PER_CURRENCY_UNIT_KEY}
 DEPLOYMENT_PRICE_ENTRY_METADATA: Final = "deployment_price_entry"
 
 
-class PricingCurrency(StrEnum):
+class PricingCurrency(str, Enum):
     USD = "USD"
     EUR = "EUR"
     HUF = "HUF"
@@ -282,22 +282,25 @@ def _source(currency: PricingCurrency, rate: Decimal, record: _Record) -> Pricin
 
 
 def _section_marker(
-    section: Mapping[str, object], inherited: PricingCurrency | None
+    section: Mapping[str, object], inherited: tuple[PricingCurrency, Decimal] | None
 ) -> tuple[PricingCurrency, Decimal] | PricingCurrencyError | None:
     raw_currency: Final = section.get(PRICING_CURRENCY_KEY)
     raw_rate: Final = section.get(USD_PER_CURRENCY_UNIT_KEY)
     if raw_currency is None and raw_rate is None:
         return None
-    currency: Final = raw_currency if raw_currency is not None else inherited
+    currency: Final = raw_currency if raw_currency is not None else None if inherited is None else inherited[0]
     if not isinstance(currency, str) or currency not in PricingCurrency.__members__:
-        return PricingCurrencyError(
-            "unsupported_currency", f"{PRICING_CURRENCY_KEY} must be one of {', '.join(PricingCurrency)}"
-        )
+        supported: Final = ", ".join(member.value for member in PricingCurrency)
+        return PricingCurrencyError("unsupported_currency", f"{PRICING_CURRENCY_KEY} must be one of {supported}")
     declared: Final = PricingCurrency(currency)
     if raw_rate is None:
         if declared is PricingCurrency.USD:
             return declared, Decimal(1)
-        return PricingCurrencyError("invalid_rate", f"{USD_PER_CURRENCY_UNIT_KEY} is required for {declared} prices")
+        if inherited is not None and inherited[0] is declared:
+            return inherited
+        return PricingCurrencyError(
+            "invalid_rate", f"{USD_PER_CURRENCY_UNIT_KEY} is required for {declared.value} prices"
+        )
     rate: Final = _decimal(raw_rate)
     if rate is None or rate <= 0:
         return PricingCurrencyError(
@@ -312,10 +315,11 @@ def _section_marker(
 def declared_marker(
     litellm_params: Mapping[str, object],
     model_info: Mapping[str, object],
-    inherited: PricingCurrency | None = None,
+    inherited: tuple[PricingCurrency, Decimal] | None = None,
 ) -> tuple[PricingCurrency, Decimal] | PricingCurrencyError | None:
     """The currency and rate declared in either section, which must agree when both declare. ``inherited`` is the
-    stored currency an edit that sends only a new rate keeps; a new deployment has none."""
+    stored currency and rate of an edit's deployment: a new rate alone keeps the currency, and the stored currency
+    alone keeps the rate. A new deployment has none."""
     in_params: Final = _section_marker(litellm_params, inherited)
     in_info: Final = _section_marker(model_info, inherited)
     if isinstance(in_params, PricingCurrencyError):
@@ -397,13 +401,10 @@ def _effective(key: str, params: Mapping[str, object], info: Mapping[str, object
     return value if value is not None else info.get(key)
 
 
-def _zeroed_by_ptu(key: str, value: object) -> bool:
-    return key in PTU_ZEROED_PRICING and _same(value, PTU_ZEROED_PRICING[key])
-
-
 def _coherent(source: PricingSource, params: Mapping[str, object], info: Mapping[str, object]) -> bool:
     """Whether converting the record again gives exactly the USD prices it describes, wherever the API moved them and
-    whatever ``Deployment`` mirrored. Prices outside the record are plain USD prices and stay as they are."""
+    whatever ``Deployment`` mirrored, and the zeros a deployment's reserved capacity writes over it while PTU cost
+    attribution applies. Prices outside the record are plain USD prices and stay as they are."""
     rate: Final = _decimal(source.usd_per_currency_unit)
     record: Final = _Record(source.litellm_params, source.model_info)
     if rate is None or rate <= 0:
@@ -413,8 +414,10 @@ def _coherent(source: PricingSource, params: Mapping[str, object], info: Mapping
     expected: Final = _usd_sections(rate, record)
     if isinstance(expected, PricingCurrencyError):
         return False
+    zeroed: Final[Mapping[str, object]] = zeroed_ptu_pricing(info, params) or _EMPTY
     return all(
-        _same(_effective(key, params, info), value) or _zeroed_by_ptu(key, _effective(key, params, info))
+        _same(_effective(key, params, info), value)
+        or (key in zeroed and _same(_effective(key, params, info), zeroed[key]))
         for key, value in {**expected.model_info, **expected.litellm_params}.items()
     )
 
@@ -477,6 +480,11 @@ def normalize_deployment_pricing(
     return DeploymentPricing(params_out, MappingProxyType(info_out))
 
 
+def _stored_rate(source: PricingSource) -> tuple[PricingCurrency, Decimal] | None:
+    rate: Final = _decimal(source.usd_per_currency_unit)
+    return None if rate is None or rate <= 0 else (source.currency, rate)
+
+
 def _kept_record(record: _Record, dropped: frozenset[str]) -> _Record:
     return _Record(_without(record.litellm_params, dropped), _without(record.model_info, dropped))
 
@@ -499,8 +507,9 @@ def _unmarked_edit(
     if changed:
         return PricingCurrencyError(
             "currency_required",
-            f"{', '.join(changed)} changed on a deployment priced in {stored.currency}. Send {PRICING_CURRENCY_KEY} "
-            f"(and {USD_PER_CURRENCY_UNIT_KEY} unless it stays the same) with the new prices in that currency, or "
+            f"{', '.join(changed)} changed on a deployment priced in {stored.currency.value}. "
+            f"Send {PRICING_CURRENCY_KEY} "
+            f"with the new prices in that currency ({USD_PER_CURRENCY_UNIT_KEY} too if the rate changes), or "
             f"{PRICING_CURRENCY_KEY}: null to keep the prices in USD from now on",
         )
     if not cleared:
@@ -510,6 +519,25 @@ def _unmarked_edit(
     if rate is None:
         return PricingCurrencyError("invalid_source", f"the stored {USD_PER_CURRENCY_UNIT_KEY} is not a usable rate")
     return PricingEdit(cleared, _EMPTY, _EMPTY, _source(stored.currency, rate, kept) if kept.keys() else None)
+
+
+def _unmarked_model_info_changes(
+    patch_info: Mapping[str, object], stored_params: Mapping[str, object], stored_info: Mapping[str, object]
+) -> tuple[str, ...]:
+    """model_info's own prices (off-peak, PTU) an edit changes without a model_info marker. Prices ``/model/info``
+    fills in for display are read-back values, never changes."""
+    if _marks(patch_info):
+        return ()
+    return tuple(
+        sorted(
+            key
+            for key, value in patch_info.items()
+            if value is not None
+            and is_price_key(key)
+            and _not_display_derived(key)
+            and not _same(value, _effective(key, stored_params, stored_info))
+        )
+    )
 
 
 def _sent_prices(
@@ -545,9 +573,8 @@ def edited_pricing(
       needs a marker.
     - ``opts_out`` (an explicit null currency) drops the record and keeps the USD prices as they stand."""
     stored_source: Final = pricing_source(stored_info)
-    marker: Final = declared_marker(
-        patch_params, patch_info, inherited=None if stored_source is None else stored_source.currency
-    )
+    stored_marker: Final = None if stored_source is None else _stored_rate(stored_source)
+    marker: Final = declared_marker(patch_params, patch_info, inherited=stored_marker)
     if isinstance(marker, PricingCurrencyError):
         return marker
     if marker is None and stored_source is None:
@@ -557,6 +584,14 @@ def edited_pricing(
     patch: Final = _sent_prices(patch_params, patch_info)
     if isinstance(patch, PricingCurrencyError):
         return patch
+    unmarked_info: Final = _unmarked_model_info_changes(patch_info, stored_params, stored_info)
+    if unmarked_info:
+        return PricingCurrencyError(
+            "currency_required",
+            f"model_info.{', model_info.'.join(unmarked_info)} changed without {PRICING_CURRENCY_KEY} in model_info, "
+            f"so its unit is unknown. Send {PRICING_CURRENCY_KEY} and {USD_PER_CURRENCY_UNIT_KEY} in model_info with "
+            "the new value in that currency",
+        )
     every_cleared: Final = frozenset(key for key in cleared if is_price_key(key))
     if marker is None:
         if stored_source is None:
@@ -574,7 +609,7 @@ def edited_pricing(
         if missing:
             return PricingCurrencyError(
                 "missing_prices",
-                f"changing the currency to {currency} needs a new value, or null, for {', '.join(missing)}",
+                f"changing the currency to {currency.value} needs a new value, or null, for {', '.join(missing)}",
             )
     base: Final = _kept_record(stored_record, resent)
     record: Final = _Record(

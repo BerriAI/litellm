@@ -106,3 +106,96 @@ def test_a_shaped_call_keeps_its_prices_when_the_deployment_is_edited_and_a_fall
         SHAPING, _served(router, "usd-deployment").to_json(exclude_none=True), kwargs, usage=None
     )
     assert DEPLOYMENT_PRICE_ENTRY_METADATA not in metadata
+
+
+def _shaped_logging(router: Router, deployment_ids: tuple[str, ...], kwargs: dict[str, object]):
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+
+    logging_obj: Final = Logging(
+        model="on-prem-model",
+        messages=[{"role": "user", "content": "Hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, 12, 0, 0),
+        litellm_call_id="currency-priced-call",
+        function_id="fn",
+    )
+    for deployment_id in deployment_ids:
+        served = _served(router, deployment_id)
+        update_kwargs_with_deployment(SHAPING, served.to_json(exclude_none=True), kwargs, usage=None)
+        params = {**served.litellm_params.model_dump(exclude_none=True), "metadata": kwargs["metadata"]}
+        model = str(params["model"]).removeprefix("openai/")
+        logging_obj.update_environment_variables(
+            model=model, user="", optional_params={}, litellm_params=params, custom_llm_provider="openai"
+        )
+        logging_obj.set_per_call_pricing(per_call_model_info(model, "openai", params, "chat"))
+    return logging_obj
+
+
+def _billed(logging_obj, prompt_tokens: int = 10, completion_tokens: int = 5) -> float:
+    response: Final = litellm.ModelResponse(
+        model="on-prem-model",
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content="hi"))],
+        usage=litellm.Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        ),
+    )
+    return logging_obj.response_cost_calculator(result=response)
+
+
+def _huf_entry() -> dict[str, object]:
+    return {
+        "model_name": "on-prem-backup",
+        "litellm_params": {
+            "model": "openai/on-prem-backup",
+            "api_key": "sk-test",
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "pricing_currency": "HUF",
+            "usd_per_currency_unit": "0.003",
+        },
+        "model_info": {"id": "huf-deployment"},
+    }
+
+
+def test_a_fallback_attempt_is_billed_at_the_prices_of_the_deployment_it_fell_back_to():
+    router: Final = Router(model_list=[_eur_entry(), _huf_entry()])
+
+    logging_obj: Final = _shaped_logging(router, (DEPLOYMENT_ID, "huf-deployment"), {"metadata": {}})
+
+    assert _billed(logging_obj) == pytest.approx(10 * 3e-06 + 5 * 6e-06)
+
+
+def test_a_call_keeps_the_maintained_rate_it_was_routed_with_for_the_direction_its_deployment_does_not_price(
+    monkeypatch,
+):
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "sk-test",
+                    "input_cost_per_token": 1e-06,
+                    "pricing_currency": "EUR",
+                    "usd_per_currency_unit": "1.2",
+                },
+                "model_info": {"id": "eur-gpt"},
+            }
+        ]
+    )
+    kwargs: Final[dict[str, object]] = {"metadata": {}}
+    logging_obj: Final = _shaped_logging(router, ("eur-gpt",), kwargs)
+    routed_output_rate: Final = litellm.model_cost["gpt-4o"]["output_cost_per_token"]
+
+    monkeypatch.setitem(litellm.model_cost["gpt-4o"], "output_cost_per_token", routed_output_rate * 10)
+    changed_in_place()
+
+    assert _billed(logging_obj) == pytest.approx(10 * 1.2e-06 + 5 * routed_output_rate)
