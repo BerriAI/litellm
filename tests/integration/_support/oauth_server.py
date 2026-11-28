@@ -87,6 +87,13 @@ class AuthorizationServer:
             "scope": scope,
         }
 
+    def consume_refresh(self, refresh_token: str) -> tuple[bool, dict[str, str] | None]:
+        with self.lock:
+            if self.refresh_failures > 0:
+                self.refresh_failures -= 1
+                return True, None
+            return False, self.refresh_tokens.pop(refresh_token, None)
+
 
 def _pkce_matches(challenge: str, verifier: str) -> bool:
     digest: Final = hashlib.sha256(verifier.encode()).digest()
@@ -200,13 +207,7 @@ def oauth_server(
                     return _json(
                         401, {"error": "invalid_client", "error_description": "refresh client authentication failed"}
                     )
-                with server.lock:
-                    transient_failure: Final = server.refresh_failures > 0
-                    if transient_failure:
-                        server.refresh_failures -= 1
-                    known: Final = (
-                        None if transient_failure else server.refresh_tokens.pop(form.get("refresh_token", ""), None)
-                    )
+                transient_failure, known = server.consume_refresh(form.get("refresh_token", ""))
                 if transient_failure:
                     return _json(
                         500, {"error": "temporarily_unavailable", "error_description": "scripted token endpoint outage"}
