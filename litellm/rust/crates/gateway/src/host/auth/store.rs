@@ -342,9 +342,10 @@ impl AuthStore {
         if let Some(budget) = self.read(&object).await {
             return Ok(Some(budget));
         }
-        let read = self.budgets.team_member_default(budget_id);
-        let budget =
-            litellm_db::within(Some(self.lookup_deadline), async { Ok(read.await) }).await??;
+        let budget = litellm_db::within(Some(self.lookup_deadline), async {
+            Ok(Box::pin(self.budgets.team_member_default(budget_id)).await)
+        })
+        .await??;
         if let Some(budget) = &budget {
             self.write(&object, budget.clone(), None).await;
         }
