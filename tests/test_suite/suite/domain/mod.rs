@@ -47,6 +47,7 @@ mod platform;
 mod policy;
 mod policy_templates;
 mod persist;
+mod rag;
 mod ratelimit;
 mod resilience;
 mod resource;
