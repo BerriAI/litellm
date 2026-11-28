@@ -398,7 +398,7 @@ class RefreshingTokenStore:
     async def refresh_now(
         self, user_id: str, server_id: str, failed_access_token: str
     ) -> Result[OAuthToken, CredError]:
-        did_refresh = False
+        did_refresh = False  # rebind-ok: tracks whether this call already invoked the refresher
 
         async def refresh_failed_token() -> Result[OAuthToken, CredError]:
             nonlocal did_refresh
