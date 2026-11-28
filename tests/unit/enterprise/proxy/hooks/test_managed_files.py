@@ -7079,7 +7079,8 @@ async def test_same_team_can_edit_an_image_from_its_managed_file(body: Mapping[s
         call_type="aimage_edit",
     )
 
-    assert result == data
+    assert data == {"model": "gpt-image-1", "prompt": "add a hat", **body}
+    assert result == {**data, "model_file_id_mapping": {_TEAM_A_IMAGE_FILE_ID: {"gpt-image-1": "file-team-a-tree"}}}
 
 
 _TREE_IMAGE_UUID: Final = "3f9a1c2e-7b4d-4e6f-9a8b-1c2d3e4f5a60"

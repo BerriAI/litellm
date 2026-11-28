@@ -2112,9 +2112,12 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             for image_edit_file_id in image_edit_file_ids:
                 await self.check_managed_file_id_access({"file_id": image_edit_file_id}, user_api_key_dict)
             if image_edit_file_ids:
-                data["model_file_id_mapping"] = await self.get_model_file_id_mapping(
-                    image_edit_file_ids, user_api_key_dict.parent_otel_span
-                )
+                return {
+                    **data,
+                    "model_file_id_mapping": await self.get_model_file_id_mapping(
+                        image_edit_file_ids, user_api_key_dict.parent_otel_span
+                    ),
+                }
         elif call_type == CallTypes.acreate_batch.value:
             input_file_id = cast(Optional[str], data.get("input_file_id"))
             if input_file_id:
