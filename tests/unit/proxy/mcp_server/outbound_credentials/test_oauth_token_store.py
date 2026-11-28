@@ -1,6 +1,7 @@
 """Tests for the v2 OAuth token cache and refresh (CachedOAuthTokenStore, RefreshingTokenStore)."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock
@@ -13,7 +14,7 @@ from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import (
     RefreshingTokenStore,
     TokenStoreUnavailable,
 )
-from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
+from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok, Result
 from litellm.proxy.mcp_server.outbound_credentials.types import CredError
 
 
@@ -629,8 +630,14 @@ async def test_refresh_now_waiter_accepts_same_access_token_without_503() -> Non
     token: Final = OAuthToken(access_token="same-tok", refresh_token="rt-1", expires_at=9999.0)
 
     class _AlwaysWaitCoordinator:
-        async def run(self, user_id: str, server_id: str, refresh: object, reread: object) -> object:
-            return await reread()  # type: ignore[operator]
+        async def run(
+            self,
+            user_id: str,
+            server_id: str,
+            refresh: Callable[[], Awaitable[Result[OAuthToken, CredError]]],
+            reread: Callable[[], Awaitable[Result[OAuthToken, CredError]]],
+        ) -> Result[OAuthToken, CredError]:
+            return await reread()
 
     class _Pair:
         async def fetch(self, user_id: str, server_id: str) -> OAuthToken:
@@ -644,7 +651,7 @@ async def test_refresh_now_waiter_accepts_same_access_token_without_503() -> Non
         pair,
         pair,
         expiry_skew_seconds=30,
-        coordinator=_AlwaysWaitCoordinator(),  # type: ignore[arg-type]
+        coordinator=_AlwaysWaitCoordinator(),
         clock=_Clock(1000.0),
     )
 
