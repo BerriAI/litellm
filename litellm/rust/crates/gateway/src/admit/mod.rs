@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::{
     AppState, Gateway, McpServers, StoredConfig,
-    callbacks::{budgets, parallel_request_limiter, registration},
+    callbacks::{budgets, model_budget, parallel_request_limiter, registration},
     host::{self, RustHost, RustRows, auth::AuthStore},
     middleware::{body_limit, request_allowlist, root_path},
 };
@@ -231,6 +231,25 @@ impl Admit {
         (!allowed).then(|| Reason::new(Refused::Credential, "models"))
     }
 
+    fn member_budget_fallback(
+        &self,
+        caller: &Authenticated<NativeRows>,
+        fields: &Fields,
+    ) -> Option<Reason> {
+        model_budget::member_entries(&caller.affiliation.holder)?;
+        let model = fields.get("model")?.as_str()?;
+        let registry = self.router.registry();
+        let settings = self.router.settings();
+        let dynamic = &settings.dynamic;
+        let groups = [model, registry.alias_of(model).unwrap_or(model)];
+        (dynamic
+            .fallbacks
+            .lookup_groups(&groups, &dynamic.fallback_keys)
+            .is_some_and(|targets| !targets.is_empty())
+            || !dynamic.default_fallbacks.is_empty())
+        .then(|| Reason::new(Refused::Credential, "team_member_model_budget_fallback"))
+    }
+
     /// A key whose model list names a model access group goes to Python, which checks the
     /// budget the proxy's database may hold for that group (`_model_access_group_max_budget_check`).
     /// The gateway reads no group budget, so every group the router knows is taken as budgeted,
@@ -415,6 +434,7 @@ impl Admit {
             self.model_access(caller, &fields)
                 .or_else(|| self.access_group_budget(caller))
                 .or_else(|| self.unpriced_reason(caller, &fields))
+                .or_else(|| self.member_budget_fallback(caller, &fields))
                 .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
         });
         if let Some(reason) = over_its_caller {
