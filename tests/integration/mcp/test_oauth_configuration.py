@@ -665,3 +665,34 @@ def test_identity_binding_uses_the_effective_flow_on_an_unstamped_record(gateway
                 "PUT", "/v1/mcp/server", {"server_id": server_id, "oauth_identity_binding": {**binding, "mode": mode}}
             )
             assert changed.status_code == status, changed.text
+
+
+@pytest.mark.parametrize("field", ("credentials", "authorization_url", "token_url"))
+def test_enforced_binding_rolls_back_an_edit_that_changes_the_inferred_grant(
+    gateway: Gateway, field: Literal["credentials", "authorization_url", "token_url"]
+) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        client: Final = {"client_id": "integration", "client_secret": "test"}
+        token_url: Final = auth.issuer + "/token"
+        server_id: Final = register_mcp(
+            scenario,
+            peer,
+            "legacy" + uuid.uuid4().hex[:10],
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            authorization_url=auth.issuer + "/authorize" if field == "authorization_url" else None,
+            token_url=None if field == "token_url" else token_url,
+            credentials={"client_id": client["client_id"]} if field == "credentials" else client,
+            oauth_identity_binding={"mode": "enforce", "issuer": auth.issuer, "audiences": ["integration"]},
+        )
+        write_rows('UPDATE "LiteLLM_MCPServerTable" SET oauth2_flow=NULL WHERE server_id=%s', (server_id,))
+        snapshot: Final = (
+            'SELECT md5(to_jsonb(s)::text) AS row_digest FROM "LiteLLM_MCPServerTable" s WHERE server_id=%s'
+        )
+        before: Final = read_rows(snapshot, (server_id,))
+        assert len(before) == 1
+        edit: Final = {"credentials": client, "authorization_url": None, "token_url": token_url}
+        result: Final = gateway.request("PUT", "/v1/mcp/server", {"server_id": server_id, field: edit[field]})
+        assert result.status_code == 400, result.text
+        assert "oauth_identity_binding" in result.json()["detail"]
+        assert read_rows(snapshot, (server_id,)) == before
