@@ -2,7 +2,7 @@ import { z } from "zod";
 
 const bulkUserTeamFields = {
   selectedTeams: z.array(z.string()),
-  teamBudget: z.custom<number>((value) => typeof value === "number").nullable(),
+  teamBudget: z.number().nullable(),
   addToTeams: z.boolean(),
   updateAllUsers: z.boolean(),
 };
