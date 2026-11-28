@@ -95,6 +95,7 @@ pub struct Charged {
     pub key_hash: Option<String>,
     pub key_alias: Option<String>,
     pub user_id: Option<String>,
+    pub user_email: Option<String>,
     pub team: Option<Label>,
     pub org: Option<Label>,
     pub project: Option<Label>,
@@ -107,6 +108,8 @@ pub struct Charged {
     pub budget_reset_at: Option<String>,
     /// The key's `metadata` without its callback settings, `user_api_key_auth_metadata`.
     pub metadata: Option<Map<String, Value>>,
+
+    pub end_user_max_budget: Option<f64>,
 }
 
 /// One call as it stands.
