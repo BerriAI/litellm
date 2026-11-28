@@ -104,6 +104,22 @@ pub struct EmbedReply {
     pub tokens_in: u64,
 }
 
+/// One yes/no question put to a decisions model about a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredicateQuestion {
+    pub name: String,
+    pub instructions: String,
+}
+
+/// The answers to the questions of one decisions call, in the order they were asked. A question
+/// whose answer is not a probability between 0 and 1 for that same question is `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecideReply {
+    pub probabilities: Vec<Option<f64>>,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ModelCallError {
     #[error("model group unavailable")]
@@ -129,6 +145,17 @@ pub trait ModelCaller: Send + Sync {
         _group: &'a str,
         _inputs: Vec<String>,
     ) -> BoxFuture<'a, Result<EmbedReply, ModelCallError>> {
+        Box::pin(async { Err(ModelCallError::Unavailable) })
+    }
+
+    /// The answers of a decisions model to `questions` about `text`. A caller that has no
+    /// decisions route refuses.
+    fn decide<'a>(
+        &'a self,
+        _group: &'a str,
+        _text: String,
+        _questions: Vec<PredicateQuestion>,
+    ) -> BoxFuture<'a, Result<DecideReply, ModelCallError>> {
         Box::pin(async { Err(ModelCallError::Unavailable) })
     }
 }

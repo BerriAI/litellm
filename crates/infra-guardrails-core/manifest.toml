@@ -695,6 +695,22 @@ request_overridable = []
 data_categories = ["content"]
 
 [[driver]]
+id = "decision_model"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "decision_model::DecisionModelDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "tool_calls"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "DecisionModelConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
 id = "llama_guard"
 owner = "p8"
 aliases = []

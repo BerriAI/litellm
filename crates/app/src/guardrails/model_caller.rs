@@ -11,7 +11,8 @@ use litellm_domain::billing::{Slot, UsageOrigin};
 use litellm_domain::ids::RequestId;
 use litellm_ports::billing::OperationKey;
 use litellm_ports::guardrail::{
-    EmbedReply, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller,
+    DecideReply, EmbedReply, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller,
+    PredicateQuestion,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -25,6 +26,7 @@ use crate::inference::{
     CallPipeline, CallResponse, ChatEndpoint, EmbeddingsEndpoint, InternalCall, PipelineServices,
     ResponseBody,
 };
+use crate::platform::decisions::DecisionsEndpoint;
 use crate::subcall::internal_inbound;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -149,6 +151,35 @@ fn vectors_of(response: &Value, expected: usize) -> Option<Vec<Vec<f32>>> {
         .collect()
 }
 
+fn decide_request(group: &str, text: &str, questions: &[PredicateQuestion]) -> Value {
+    let questions: Vec<Value> = questions
+        .iter()
+        .map(|q| json!({ "type": "predicate", "name": q.name, "instructions": q.instructions }))
+        .collect();
+    json!({ "model": group, "input": text, "questions": questions })
+}
+
+fn probabilities_of(response: &Value, questions: &[PredicateQuestion]) -> Option<Vec<Option<f64>>> {
+    let answers = response.get("answers")?.as_array()?;
+    Some(
+        questions
+            .iter()
+            .map(|question| {
+                let answer = answers.iter().find(|answer| {
+                    answer.get("name").and_then(Value::as_str) == Some(question.name.as_str())
+                })?;
+                if answer.get("type").and_then(Value::as_str) != Some("predicate") {
+                    return None;
+                }
+                answer
+                    .get("probability")
+                    .and_then(Value::as_f64)
+                    .filter(|probability| (0.0..=1.0).contains(probability))
+            })
+            .collect(),
+    )
+}
+
 impl<A: ApiAuthentication + 'static> ModelCaller for RequestCaller<A> {
     fn call<'a>(
         &'a self,
@@ -216,6 +247,51 @@ impl<A: ApiAuthentication + 'static> ModelCaller for RequestCaller<A> {
                 .and_then(Value::as_u64)
                 .unwrap_or_default();
             Ok(EmbedReply { vectors, tokens_in })
+        })
+    }
+
+    fn decide<'a>(
+        &'a self,
+        group: &'a str,
+        text: String,
+        questions: Vec<PredicateQuestion>,
+    ) -> BoxFuture<'a, Result<DecideReply, ModelCallError>> {
+        Box::pin(async move {
+            let services = self.services.upgrade().ok_or(ModelCallError::Unavailable)?;
+            let request = serde_json::from_value(decide_request(group, &text, &questions))
+                .map_err(|_| ModelCallError::Rejected)?;
+            let pipeline = CallPipeline::<DecisionsEndpoint, A>::new(services);
+            let run = pipeline.run_internal(
+                Arc::clone(&self.principal),
+                internal_inbound("/internal/guardrail-model-call", CancellationToken::new()),
+                request,
+                InternalCall {
+                    parent: Some(self.parent),
+                    origin: UsageOrigin::System,
+                    single_attempt: true,
+                },
+            );
+            let CallResponse { body, .. } = tokio::time::timeout(CALL_TIMEOUT, run)
+                .await
+                .map_err(|_| ModelCallError::Timeout)?
+                .map_err(|error| failure(&error))?;
+            let ResponseBody::Complete(response) = body else {
+                return Err(ModelCallError::Unavailable);
+            };
+            let value = serde_json::to_value(response).map_err(|_| ModelCallError::Unavailable)?;
+            let probabilities =
+                probabilities_of(&value, &questions).ok_or(ModelCallError::Unavailable)?;
+            let count = |pointer: &str| {
+                value
+                    .pointer(pointer)
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default()
+            };
+            Ok(DecideReply {
+                probabilities,
+                tokens_in: count("/usage/input_tokens"),
+                tokens_out: count("/usage/output_tokens"),
+            })
         })
     }
 }

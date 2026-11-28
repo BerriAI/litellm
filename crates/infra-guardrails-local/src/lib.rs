@@ -7,6 +7,7 @@
 pub mod block_code;
 pub mod cel;
 pub mod content_filter;
+pub mod decision_model;
 pub mod hide_secrets;
 pub mod llama_guard;
 pub mod llm_judge;

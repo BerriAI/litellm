@@ -3,6 +3,7 @@ mod cel_rule;
 mod cloud_a;
 mod cloud_b;
 mod cloud_c;
+mod decision_model;
 mod content_filter;
 mod envelope;
 mod generic_api;
