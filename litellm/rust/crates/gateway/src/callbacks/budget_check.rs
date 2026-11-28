@@ -186,7 +186,8 @@ fn entities(identity: &Authenticated<RustRows>, counter: &SpendCounter) -> Vec<E
 }
 
 fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
-    let held = budgets::counters(identity, budgets::Settings::default())
+    let now = jiff::Timestamp::now();
+    let held = budgets::counters(identity, budgets::Settings::default(), now)
         .into_iter()
         .filter_map(|planned| {
             let counter = SpendCounter::parse(&planned.counter_key).ok()?;
