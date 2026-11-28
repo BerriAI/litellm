@@ -22,42 +22,19 @@ pub(crate) struct Metered {
 pub(crate) struct UsageContext {
     /// The request asked for `speed: fast`, which main falls back to when the usage names no speed
     pub(crate) requested_fast: bool,
-    /// The answer carries a thinking block
-    pub(crate) thinking: bool,
 }
 
 /// What main prices outside the Rust token path, so a call whose answer uses it is left `Deferred`. Each variant
 /// names both the answer that leaves a call unpriced ([`metered`]) and the request that can get such an answer
-/// ([`Unpriced::asked_by`]), so a caller that must know before the call reads the same rule
+/// ([`Unpriced::asked_by`]), so a caller that must know before the call reads the same rule. The route prices every
+/// usage it reads today, so there is none, and a new deferral does not compile until it names its request
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
-pub enum Unpriced {
-    /// Thinking text without reported counts, whose tokens main estimates with a tokenizer
-    #[strum(serialize = "thinking")]
-    Thinking,
-    /// Server web searches, which main bills from the response's citations
-    #[strum(serialize = "web_search")]
-    WebSearch,
-}
+pub enum Unpriced {}
 
 impl Unpriced {
-    /// Whether `request` can get an answer this leaves unpriced: thinking it does not turn off, or a web search
-    /// server tool among its tools
-    pub fn asked_by(self, request: &Map<String, Value>) -> bool {
-        match self {
-            Self::Thinking => request
-                .get("thinking")
-                .filter(|thinking| !thinking.is_null())
-                .is_some_and(|thinking| {
-                    thinking.get("type").and_then(Value::as_str) != Some("disabled")
-                }),
-            Self::WebSearch => request
-                .get("tools")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|tool| tool.get("type")?.as_str())
-                .any(|kind| kind.starts_with("web_search_")),
-        }
+    /// Whether `request` can get an answer this leaves unpriced
+    pub fn asked_by(self, _request: &Map<String, Value>) -> bool {
+        match self {}
     }
 }
 
@@ -79,21 +56,14 @@ pub(crate) fn metered(usage: &MessagesUsage, context: UsageContext) -> Result<Me
     let reported_thinking = iterations
         .and_then(iteration_thinking_tokens)
         .or_else(|| thinking_tokens(usage));
-    if context.thinking && reported_thinking.is_none() {
-        return Err(Unpriced::Thinking);
-    }
-    let web_search = match usage
+    let web_search = usage
         .server_tool_use
         .as_ref()
         .and_then(|used| used.web_search_requests)
-    {
-        Some(0) => Some(WebSearchUse {
-            requests: 0,
+        .map(|requests| WebSearchUse {
+            requests,
             context: None,
-        }),
-        Some(_) => return Err(Unpriced::WebSearch),
-        None => None,
-    };
+        });
     let reasoning = reported_thinking.map_or(0, |thinking| thinking.min(counts.output));
     let writes = cache_writes(
         counts.cache_creation,
@@ -240,33 +210,22 @@ mod tests {
     }
 
     #[rstest]
-    #[case::reported_thinking_counts_bill_as_reasoning(true, Some(30))]
-    #[case::thinking_text_alone_is_left_to_main(true, None)]
-    #[case::no_thinking_bills_every_output_token_as_text(false, None)]
-    fn thinking_prices_only_from_reported_counts(
-        #[case] thinking: bool,
+    #[case::reported_thinking_counts_bill_as_reasoning(Some(30), 30)]
+    #[case::thinking_without_counts_bills_as_output(None, 0)]
+    fn thinking_tokens_inside_the_output_bill_as_reasoning_only_when_reported(
         #[case] reported: Option<u64>,
+        #[case] reasoning: u64,
     ) {
         let read = usage(json!({
             "input_tokens": 10,
             "output_tokens": 100,
             "output_tokens_details": reported.map(|tokens| json!({"thinking_tokens": tokens})),
         }));
-        let metered = metered(
-            &read,
-            UsageContext {
-                thinking,
-                ..UsageContext::default()
-            },
+        let billed = metered(&read, UsageContext::default()).unwrap().usage;
+        assert_eq!(
+            (billed.reasoning, billed.output.text),
+            (reasoning, 100 - reasoning)
         );
-        match (thinking, reported) {
-            (true, None) => assert_eq!(metered, Err(Unpriced::Thinking)),
-            _ => {
-                let billed = metered.unwrap().usage;
-                assert_eq!(billed.reasoning, reported.unwrap_or(0));
-                assert_eq!(billed.output.text + billed.reasoning, 100);
-            }
-        }
     }
 
     #[rstest]
@@ -287,34 +246,27 @@ mod tests {
         #[case] fast: bool,
     ) {
         let read = usage(json!({"input_tokens": 1, "output_tokens": 1, "speed": served}));
-        let billed = metered(
-            &read,
-            UsageContext {
-                requested_fast,
-                ..UsageContext::default()
-            },
-        )
-        .unwrap()
-        .usage;
+        let billed = metered(&read, UsageContext { requested_fast })
+            .unwrap()
+            .usage;
         assert_eq!(billed.speed.is_some(), fast);
     }
 
     #[rstest]
-    #[case::no_search(json!(null), Ok(None))]
-    #[case::zero_searches_are_reported(json!({"web_search_requests": 0}), Ok(Some(0)))]
-    #[case::searches_are_left_to_main(json!({"web_search_requests": 3}), Err(Unpriced::WebSearch))]
-    fn web_search_counts_reach_the_core_only_when_nothing_was_searched(
+    #[case::no_search(json!(null), None)]
+    #[case::zero_searches(json!({"web_search_requests": 0}), Some(0))]
+    #[case::one_search(json!({"web_search_requests": 1}), Some(1))]
+    #[case::several_searches(json!({"web_search_requests": 3}), Some(3))]
+    #[case::searches_without_a_count(json!({}), None)]
+    fn reported_web_searches_reach_the_core(
         #[case] server_tool_use: serde_json::Value,
-        #[case] expected: Result<Option<u64>, Unpriced>,
+        #[case] expected: Option<u64>,
     ) {
         let read = usage(
             json!({"input_tokens": 1, "output_tokens": 1, "server_tool_use": server_tool_use}),
         );
-        let metered = metered(&read, UsageContext::default());
-        assert_eq!(
-            metered.map(|metered| metered.usage.web_search.map(|used| used.requests)),
-            expected
-        );
+        let billed = metered(&read, UsageContext::default()).unwrap().usage;
+        assert_eq!(billed.web_search.map(|used| used.requests), expected);
     }
 
     #[rstest]
@@ -331,65 +283,5 @@ mod tests {
             .cache_write;
         assert_eq!(writes.default + writes.one_hour, 600);
         assert_eq!(writes.one_hour, 200);
-    }
-
-    #[rstest]
-    #[case::thinking_turned_on(json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}), Some(Unpriced::Thinking))]
-    #[case::adaptive_thinking(json!({"thinking": {"type": "adaptive"}}), Some(Unpriced::Thinking))]
-    #[case::thinking_turned_off(json!({"thinking": {"type": "disabled"}}), None)]
-    #[case::thinking_sent_as_null(json!({"thinking": null}), None)]
-    #[case::the_web_search_server_tool(
-        json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
-        Some(Unpriced::WebSearch)
-    )]
-    #[case::a_later_web_search_version(
-        json!({"tools": [{"type": "web_search_20260209", "name": "web_search"}]}),
-        Some(Unpriced::WebSearch)
-    )]
-    #[case::a_client_tool_named_web_search(
-        json!({"tools": [{"name": "web_search", "input_schema": {"type": "object"}}]}),
-        None
-    )]
-    #[case::a_server_tool_priced_by_its_tokens(
-        json!({"tools": [{"type": "web_fetch_20250910", "name": "web_fetch"}]}),
-        None
-    )]
-    #[case::no_tools(json!({"messages": []}), None)]
-    fn a_request_names_what_can_leave_its_answer_unpriced(
-        #[case] request: serde_json::Value,
-        #[case] expected: Option<Unpriced>,
-    ) {
-        assert_eq!(unpriced(request.as_object().unwrap()), expected);
-    }
-
-    #[rstest]
-    #[case::thinking(
-        json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}),
-        json!({"input_tokens": 1, "output_tokens": 50}),
-        true
-    )]
-    #[case::web_search(
-        json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
-        json!({"input_tokens": 1, "output_tokens": 1, "server_tool_use": {"web_search_requests": 1}}),
-        false
-    )]
-    fn an_answer_left_unpriced_was_named_by_its_request(
-        #[case] request: serde_json::Value,
-        #[case] answered: serde_json::Value,
-        #[case] thinking: bool,
-    ) {
-        let left = metered(
-            &usage(answered),
-            UsageContext {
-                thinking,
-                ..UsageContext::default()
-            },
-        )
-        .err();
-
-        assert_eq!(
-            (left.is_some(), unpriced(request.as_object().unwrap())),
-            (true, left)
-        );
     }
 }
