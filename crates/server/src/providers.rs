@@ -19,6 +19,7 @@ use litellm_domain::router::policy::Endpoint;
 use litellm_domain::secret_ref::SecretField;
 use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::aws::AwsAuthConfig;
+use litellm_infra_cloud_auth::ibm_iam::IBM_IAM_ENDPOINT;
 use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::Egress;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
@@ -50,6 +51,10 @@ const DATABRICKS_ID: &str = "databricks";
 const SAP_ID: &str = "sap";
 const SAGEMAKER_ID: &str = litellm_infra_providers_native::sagemaker::PROVIDER_ID;
 const OCI_ID: &str = litellm_infra_providers_native::oci::PROVIDER_ID;
+const WATSONX_IDS: [&str; 2] = [
+    litellm_infra_providers_native::watsonx::PROVIDER_ID,
+    litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
+];
 const DEFAULT_AWS_REGION: &str = "us-east-1";
 
 /// Why the provider registry cannot be assembled.
@@ -220,6 +225,14 @@ impl Providers {
             (
                 CredentialKind::GdchServiceAccount,
                 Arc::new(GdchSource {
+                    store: Arc::clone(&store),
+                    identities: identities.clone(),
+                    egress: self.token_egress.clone(),
+                }),
+            ),
+            (
+                CredentialKind::IbmIam,
+                Arc::new(IbmIamSource {
                     store: Arc::clone(&store),
                     identities: identities.clone(),
                     egress: self.token_egress.clone(),
@@ -552,6 +565,61 @@ impl TokenSource for ClientCredentialsSource {
                 .token()
                 .await
                 .map_err(token_failed)?;
+            Ok(ResolvedCredentials::Header {
+                name: HeaderName::from_static("authorization"),
+                value: SecretValue::new(format!("Bearer {}", token.expose())),
+            })
+        })
+    }
+}
+
+/// IBM IAM: the credential's API key is exchanged for an access token at IBM's own endpoint, for
+/// the watsonx providers. A credential that names another endpoint is refused, so the key is only
+/// ever sent to IBM. The key is the credential's own for every owner, so there is no host fallback.
+struct IbmIamSource {
+    store: Arc<StoredCredentials>,
+    identities: CloudIdentities,
+    egress: TokenEgress,
+}
+
+impl TokenSource for IbmIamSource {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
+        Box::pin(async move {
+            if !WATSONX_IDS.contains(&d.provider.as_str()) {
+                return Err(refused(row));
+            }
+            let CredentialPayload::IbmIam(account) = self.store.open(row).await.map_err(failed)?
+            else {
+                return Err(refused(row));
+            };
+            if account
+                .iam_endpoint
+                .as_ref()
+                .is_some_and(|endpoint| endpoint.as_str() != IBM_IAM_ENDPOINT)
+            {
+                tracing::error!(credential = %row.id, "an ibm iam credential names an endpoint other than IBM's");
+                return Err(TokenSourceError(
+                    "an ibm iam credential names an endpoint other than IBM's",
+                ));
+            }
+            let api_key = self
+                .store
+                .secret(row, account.api_key)
+                .await
+                .map_err(failed)?;
+            let token = self
+                .identities
+                .ibm_iam(&self.egress, &api_key)
+                .token()
+                .await
+                .map_err(|error| {
+                    tracing::error!(credential = %row.id, %error, "an ibm access token cannot be obtained");
+                    TokenSourceError("an ibm access token cannot be obtained")
+                })?;
             Ok(ResolvedCredentials::Header {
                 name: HeaderName::from_static("authorization"),
                 value: SecretValue::new(format!("Bearer {}", token.expose())),

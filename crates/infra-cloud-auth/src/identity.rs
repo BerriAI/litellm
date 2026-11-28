@@ -17,6 +17,7 @@ use crate::aws::{AwsAuth, AwsAuthConfig};
 use crate::azure::AzureAuth;
 use crate::client_credentials::{ClientCredentialsAuth, DatabricksM2mAuth};
 use crate::gdch::GdchAuth;
+use crate::ibm_iam::IbmIamAuth;
 use crate::oci::OciAuth;
 use crate::token_http::TokenEgress;
 
@@ -33,6 +34,7 @@ pub struct CloudIdentities {
     databricks: Cache<[u8; 32], Arc<DatabricksM2mAuth>>,
     client_credentials: Cache<[u8; 32], Arc<ClientCredentialsAuth>>,
     oci: Cache<[u8; 32], Arc<OciAuth>>,
+    ibm_iam: Cache<[u8; 32], Arc<IbmIamAuth>>,
 }
 
 impl Default for CloudIdentities {
@@ -92,6 +94,7 @@ impl CloudIdentities {
             databricks: cache(),
             client_credentials: cache(),
             oci: cache(),
+            ibm_iam: cache(),
         }
     }
 
@@ -179,6 +182,13 @@ impl CloudIdentities {
                 OciAuth::new(tenancy, user, fingerprint, private_key).map(Arc::new)
             })
             .map_err(|error| (*error).clone())
+    }
+
+    /// The IBM IAM identity of `api_key`.
+    pub fn ibm_iam(&self, egress: &TokenEgress, api_key: &SecretValue) -> Arc<IbmIamAuth> {
+        self.ibm_iam.get_with(digest(&[api_key.expose()]), || {
+            Arc::new(IbmIamAuth::new(egress.clone(), api_key.clone()))
+        })
     }
 
     /// The OAuth client `client_id` of `endpoint`.

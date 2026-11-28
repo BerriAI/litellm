@@ -1,7 +1,7 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
 //! Providers with native, non-OpenAI-shaped APIs: ollama, cohere and the prompt-only REST providers
-//! petals, replicate, triton, nlp_cloud, predibase, oci, sagemaker and sap (design §7.3.8).
+//! petals, replicate, triton, nlp_cloud, predibase, oci, sagemaker, sap, watsonx and watsonx_text (design §7.3.8).
 
 pub mod cohere;
 pub mod nlp_cloud;
@@ -15,8 +15,9 @@ pub mod rest;
 pub mod sagemaker;
 pub mod sap;
 pub mod triton;
+pub mod watsonx;
 
-/// Every native provider: ollama, cohere, petals, replicate, triton, nlp_cloud, predibase, oci, sagemaker and sap.
+/// Every native provider: ollama, cohere, petals, replicate, triton, nlp_cloud, predibase, oci, sagemaker, sap, watsonx and watsonx_text.
 pub fn all(
     ollama: ollama::OllamaDeps,
     cohere: cohere::CohereDeps,
@@ -32,6 +33,8 @@ pub fn all(
         predibase::adapter(rest.clone()).ports(),
         oci::adapter(rest.clone()).ports(),
         sagemaker::adapter(rest.clone()).ports(),
-        sap::adapter(rest).ports(),
+        sap::adapter(rest.clone()).ports(),
+        watsonx::adapter(rest.clone()).ports(),
+        watsonx::text_adapter(rest).ports(),
     ]
 }

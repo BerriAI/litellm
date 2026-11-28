@@ -238,6 +238,8 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_native::oci::PROVIDER_ID,
         litellm_infra_providers_native::sagemaker::PROVIDER_ID,
         litellm_infra_providers_native::sap::PROVIDER_ID,
+        litellm_infra_providers_native::watsonx::PROVIDER_ID,
+        litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
     ]);
     let registered: BTreeSet<&str> = registered
         .into_iter()
@@ -301,9 +303,11 @@ fn ledger_has_no_not_started_rows_at_phase_exit() {
     let mut gone = rows;
     let row = gone
         .iter_mut()
-        .find(|row| row.status == "deferred")
+        .filter(|row| row.status == "not_implemented")
+        .nth(1)
         .unwrap();
     let id = row.id.clone();
+    row.status = "deferred".to_owned();
     row.reason = "  ".to_owned();
     assert_eq!(phase_exit_errors(&gone), [format!("{id}: has no reason")]);
 }
