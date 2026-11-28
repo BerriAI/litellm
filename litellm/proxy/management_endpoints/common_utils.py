@@ -2,7 +2,7 @@ import json
 import math
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Optional, Union
+from typing import TYPE_CHECKING, Final, Optional, Union, cast
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -62,6 +62,7 @@ from litellm.proxy._types import (  # re-exported
     UserAPIKeyAuth,
     user_api_key_has_admin_view,
 )
+from litellm.proxy.auth.route_checks import is_proxy_credential_pass_through_route
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management.teams.authz import is_team_admin
@@ -591,6 +592,21 @@ async def admin_can_invite_user(
         return False
 
 
+def _requires_premium_user(field_name: str, value: object) -> bool:
+    """
+    Granting only the built-in ``/watsonx`` and ``/langfuse`` pass-through routes needs no license,
+    because those routes are closed to every non-admin key until granted.
+    """
+    if field_name not in LiteLLM_ManagementEndpoint_MetadataFields_Premium or not value:
+        return False
+    if field_name == "allowed_passthrough_routes" and isinstance(value, list):
+        return not all(
+            isinstance(route, str) and is_proxy_credential_pass_through_route(route.rstrip("/"))
+            for route in cast("list[object]", value)
+        )
+    return True
+
+
 def set_object_metadata_field(
     object_data: Union[
         LiteLLM_TeamTable,
@@ -611,7 +627,7 @@ def set_object_metadata_field(
         field_name: Name of the metadata field to set
         value: Value to set for the field
     """
-    if field_name in LiteLLM_ManagementEndpoint_MetadataFields_Premium and value:
+    if _requires_premium_user(field_name, value):
         premium_user_check(field_name)
 
     object_data.metadata = object_data.metadata or {}
@@ -878,13 +894,12 @@ def _update_metadata_field(updated_kv: dict, field_name: str) -> None:
         updated_kv: The key-value dict being used for the update
         field_name: Name of the metadata field being updated
     """
-    if field_name in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
-        # The UI sends falsy defaults (False, [], {}) even when the user has not
-        # enabled any enterprise feature (see #20304, #30285); require a license
-        # only for a truthy value. The falsy value is still persisted below so a
-        # previously-set field can be cleared.
-        if updated_kv.get(field_name):
-            premium_user_check()
+    # The UI sends falsy defaults (False, [], {}) even when the user has not
+    # enabled any enterprise feature (see #20304, #30285); require a license
+    # only for a truthy value. The falsy value is still persisted below so a
+    # previously-set field can be cleared.
+    if _requires_premium_user(field_name, updated_kv.get(field_name)):
+        premium_user_check()
 
     if field_name in updated_kv and updated_kv[field_name] is not None:
         # remove field from updated_kv

@@ -1558,3 +1558,23 @@ def test_validate_team_model_max_budget_is_license_gated_only_when_set() -> None
             model_max_budget={"gpt-4o": BudgetConfig(max_budget=1.0, budget_duration="1d")}, premium_user=False
         )
     assert exc.value.status_code == 403
+
+
+@pytest.mark.parametrize("routes", [["/watsonx"], ["/langfuse/"], ["/watsonx", "/langfuse/api/public"]])
+def test_granting_only_proxy_credential_pass_through_routes_needs_no_license(routes, monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+    updated_kv = {"allowed_passthrough_routes": routes}
+
+    update_metadata_fields(updated_kv)
+
+    assert updated_kv == {"metadata": {"allowed_passthrough_routes": routes}}
+
+
+@pytest.mark.parametrize("routes", [["/watsonx", "/my-endpoint"], ["/watsonxyz"], ["/anthropic"], "/watsonx"])
+def test_granting_any_other_pass_through_route_still_needs_a_license(routes, monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        update_metadata_fields({"allowed_passthrough_routes": routes})
+
+    assert exc_info.value.status_code == 403, exc_info.value.detail
