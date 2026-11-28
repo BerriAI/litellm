@@ -4,8 +4,10 @@
 # refuses it with Python's error. Every other budget a key can hold still goes to Python. A budgeted
 # key is charged what the native route prices its call at, so a call the route cannot price goes to
 # Python: a model group, its fallbacks' included, with a deployment the cost map does not price.
-# Thinking and the web search server tool are priced natively. A key without a budget is charged
-# nothing either way, so its calls stay native.
+# Thinking and the web search server tool are priced natively, but a body offering web search to a
+# deployment whose row has no search price goes to Python, since the route leaves a call that
+# searched there unpriced. A key without a budget is charged nothing either way, so its calls stay
+# native.
 config:
   model_list:
     - model_name: claude-haiku-5-5
@@ -19,6 +21,12 @@ config:
     - model_name: haiku-then-unpriced
       litellm_params:
         model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+    # The bundled cost map's claude-haiku-4-5-20251001 row has token prices but no
+    # search_context_cost_per_query (checked 2026-11-28)
+    - model_name: haiku-without-a-search-price
+      litellm_params:
+        model: anthropic/claude-haiku-4-5-20251001
         api_key: provider-key
   router_settings:
     fallbacks:
@@ -148,6 +156,30 @@ requests:
   - name: a key with a max budget asking for a server tool priced by its tokens
     headers: {authorization: Bearer sk-budget}
     body: {model: claude-haiku-5-5, max_tokens: 16, messages: [], tools: [{type: web_fetch_20250910, name: web_fetch}]}
+    expect: rust
+
+  - name: a key with a max budget asking for web search from a model without a search price
+    headers: {authorization: Bearer sk-budget}
+    body: {model: haiku-without-a-search-price, max_tokens: 16, messages: [], tools: [{type: web_search_20250305, name: web_search}]}
+    expect: python
+    reason: model
+    over: unpriced model_list.litellm_params.model anthropic/claude-haiku-4-5-20251001
+
+  - name: a key whose budget resets streaming web search from a model without a search price
+    headers: {authorization: Bearer sk-reset}
+    body: {model: haiku-without-a-search-price, max_tokens: 16, messages: [], stream: true, tools: [{type: web_search_20260209, name: web_search}]}
+    expect: python
+    reason: model
+    over: unpriced model_list.litellm_params.model anthropic/claude-haiku-4-5-20251001
+
+  - name: a key with a max budget calling a model without a search price without web search
+    headers: {authorization: Bearer sk-budget}
+    body: {model: haiku-without-a-search-price, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key without a budget asking for web search from a model without a search price
+    headers: {authorization: Bearer sk-plain}
+    body: {model: haiku-without-a-search-price, max_tokens: 16, messages: [], tools: [{type: web_search_20250305, name: web_search}]}
     expect: rust
 
   - name: a key without a budget asking for the web search server tool

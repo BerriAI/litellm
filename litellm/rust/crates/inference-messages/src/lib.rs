@@ -265,13 +265,15 @@ pub fn serves(model: &str, custom_llm_provider: Option<&str>) -> bool {
         .is_some()
 }
 
-/// Whether `pricing` holds a price for a call to `model` named and identified as the route names and identifies it
-/// when it prices the answer. A call it holds none for is left `Deferred`
+/// Whether `pricing` holds a price for `request` sent to `model` named and identified as the route names and
+/// identifies it when it prices the answer. A call it holds none for is left `Deferred`. A request offering web search
+/// needs a search price too, since a row without one leaves a call that searched `Deferred`
 pub fn priced(
     pricing: &dyn Pricing,
     model: &str,
     custom_llm_provider: Option<&str>,
     identity: PricingIdentity,
+    request: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
     let Some((provider, model)) = resolve_llm_provider(model, custom_llm_provider, "messages")
         .ok()
@@ -298,6 +300,10 @@ pub fn priced(
                 prompt_tokens: 1,
                 input: one_token,
                 output: one_token,
+                web_search: usage::searches(request).then_some(litellm_cost::query::WebSearchUse {
+                    requests: 1,
+                    context: None,
+                }),
                 ..litellm_cost::query::TokenUsage::default()
             },
             service_tier: None,
@@ -308,6 +314,7 @@ pub fn priced(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use serde_json::json;
 
     #[rstest]
     #[case::anthropic_any_model("anthropic/any-model", None, true)]
@@ -356,7 +363,44 @@ mod tests {
                 &pricing,
                 model,
                 custom_llm_provider,
-                super::PricingIdentity::default()
+                super::PricingIdentity::default(),
+                &serde_json::Map::new()
+            ),
+            expected
+        );
+    }
+
+    struct PricesNoSearch;
+
+    impl super::Pricing for PricesNoSearch {
+        fn price(&self, call: &super::PricedCall) -> Option<litellm_cost::receipt::Receipt> {
+            call.usage
+                .web_search
+                .is_none()
+                .then(|| litellm_cost::receipt::Receipt::of_total(0.0))
+        }
+    }
+
+    #[rstest]
+    #[case::no_tools(json!({}), true)]
+    #[case::a_tool_the_caller_runs(json!({"tools": [{"name": "get_weather", "input_schema": {"type": "object"}}]}), true)]
+    #[case::a_server_tool_priced_by_its_tokens(json!({"tools": [{"type": "web_fetch_20250910", "name": "web_fetch"}]}), true)]
+    #[case::web_search(json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}), false)]
+    #[case::a_later_web_search_beside_other_tools(
+        json!({"tools": [{"name": "get_weather", "input_schema": {"type": "object"}}, {"type": "web_search_20260318", "name": "web_search"}]}),
+        false
+    )]
+    fn a_request_offering_web_search_is_priced_only_where_its_searches_are(
+        #[case] request: serde_json::Value,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            super::priced(
+                &PricesNoSearch,
+                "anthropic/claude-haiku-4-5",
+                None,
+                super::PricingIdentity::default(),
+                request.as_object().unwrap()
             ),
             expected
         );

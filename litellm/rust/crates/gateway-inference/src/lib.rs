@@ -104,14 +104,19 @@ impl<H: Host> Gateway<H> {
         self.cost_map.load_full()
     }
 
-    /// Whether the messages route prices a call to `deployment` over the installed cost map,
-    /// whichever region the deployment's secrets send it to. A call it does not price is left
+    /// Whether the messages route prices `request` sent to `deployment` over the installed cost
+    /// map, whichever region the deployment's secrets send it to. A call it does not price is left
     /// `Deferred`, so nothing charges its caller for it.
-    pub fn prices(&self, deployment: &litellm_router_core::Deployment) -> bool {
+    pub fn prices(
+        &self,
+        deployment: &litellm_router_core::Deployment,
+        request: &serde_json::Map<String, serde_json::Value>,
+    ) -> bool {
         pricing::priced_wherever_served(
             self.pricing.as_ref(),
             deployment,
             self.cost_map().catalog(),
+            request,
         )
     }
 

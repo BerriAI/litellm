@@ -46,6 +46,18 @@ pub fn unpriced(request: &Map<String, Value>) -> Option<Unpriced> {
         .find(|unpriced| unpriced.asked_by(request))
 }
 
+/// Whether `request` offers the web search server tool, whose searches bill at the row's search price. Any
+/// `web_search_*` version counts, so one newer than the wire types does too
+pub(crate) fn searches(request: &Map<String, Value>) -> bool {
+    request
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool.get("type")?.as_str())
+        .any(|kind| kind.starts_with("web_search_"))
+}
+
 /// The billed quantities of `usage`, or what in it main prices outside the Rust token path
 pub(crate) fn metered(usage: &MessagesUsage, context: UsageContext) -> Result<Metered, Unpriced> {
     let iterations = usage.iterations.as_deref().filter(|its| !its.is_empty());

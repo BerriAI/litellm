@@ -23,6 +23,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 const KEY: &str = "sk-budgeted";
 const PRICED: &str = "anthropic/claude-haiku-5-5";
 const UNKNOWN: &str = "anthropic/claude-unlisted-9";
+/// The bundled cost map's row for this model has token prices but no `search_context_cost_per_query`
+/// (checked 2026-11-28), so the route prices a call to it only while the call searches nothing.
+const NO_SEARCH_PRICE: &str = "anthropic/claude-haiku-4-5-20251001";
 
 /// Who answered a request: Python, over the reason `admit` gave, or the native app.
 #[derive(Debug, PartialEq)]
@@ -224,6 +227,8 @@ fn thinking() -> Value {
 #[case::with_a_max_budget_asking_for_web_search(json!({"max_budget": 10.0, "spend": 9.5}), PRICED, web_search())]
 #[case::without_a_budget_on_a_model_the_cost_map_does_not_name(json!({}), UNKNOWN, json!({}))]
 #[case::without_a_budget_asking_for_web_search(json!({}), PRICED, web_search())]
+#[case::with_a_max_budget_on_a_model_without_a_search_price(json!({"max_budget": 10.0, "spend": 9.5}), NO_SEARCH_PRICE, json!({}))]
+#[case::without_a_budget_asking_a_model_without_a_search_price_for_web_search(json!({}), NO_SEARCH_PRICE, web_search())]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_under_its_budget_is_served_natively(
     #[case] columns: Value,
@@ -241,12 +246,19 @@ async fn a_key_under_its_budget_is_served_natively(
 
 /// A budgeted key's call to a model the native route does not price would charge it nothing, so it
 /// goes to Python before anything reaches the provider, whether or not the key is over its budget.
+/// So does a call offering web search to a model whose row has no search price.
 #[rstest]
 #[case::on_a_model_the_cost_map_does_not_name(json!({"max_budget": 10.0, "spend": 9.5}), UNKNOWN, json!({}), "model")]
 #[case::over_its_budget_on_a_model_the_cost_map_does_not_name(
     json!({"max_budget": 10.0, "spend": 12.5}),
     UNKNOWN,
     json!({}),
+    "model"
+)]
+#[case::asking_a_model_without_a_search_price_for_web_search(
+    json!({"max_budget": 10.0, "spend": 9.5}),
+    NO_SEARCH_PRICE,
+    web_search(),
     "model"
 )]
 #[tokio::test(flavor = "multi_thread")]

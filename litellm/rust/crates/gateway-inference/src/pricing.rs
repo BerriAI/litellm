@@ -155,6 +155,7 @@ pub(crate) fn priced_wherever_served(
     pricing: &dyn Pricing,
     deployment: &Deployment,
     catalog: &Catalog,
+    request: &Map<String, Value>,
 ) -> bool {
     [None, Some(REGION_WITHOUT_A_ROW)]
         .into_iter()
@@ -165,6 +166,7 @@ pub(crate) fn priced_wherever_served(
                     &deployment.params.model,
                     deployment.params.custom_llm_provider.as_deref(),
                     identity,
+                    request,
                 )
             })
         })
@@ -476,13 +478,102 @@ mod tests {
                 &deployment.params.model,
                 deployment.params.custom_llm_provider.as_deref(),
                 identity,
+                &Map::new(),
             )
         });
 
         assert_eq!(
             (
-                priced_wherever_served(&pricing, &deployment, catalog),
+                priced_wherever_served(&pricing, &deployment, catalog, &Map::new()),
                 routed
+            ),
+            expected
+        );
+    }
+
+    /// A row without a search price leaves a call that searched `Deferred`, so the unpriced check
+    /// fails such a deployment for a request offering web search and passes it for any other.
+    #[rstest]
+    #[case::no_search_price_and_no_search(
+        "anthropic/claude-gateway-test",
+        "anthropic",
+        false,
+        false,
+        true
+    )]
+    #[case::no_search_price_and_a_search(
+        "anthropic/claude-gateway-test",
+        "anthropic",
+        false,
+        true,
+        false
+    )]
+    #[case::a_search_price_and_a_search(
+        "anthropic/claude-gateway-test",
+        "anthropic",
+        true,
+        true,
+        true
+    )]
+    #[case::vertex_ai_without_a_search_price(
+        "vertex_ai/claude-gateway-test",
+        "vertex_ai-anthropic_models",
+        false,
+        true,
+        false
+    )]
+    #[case::vertex_ai_with_a_search_price(
+        "vertex_ai/claude-gateway-test",
+        "vertex_ai-anthropic_models",
+        true,
+        true,
+        true
+    )]
+    #[case::azure_ai_without_a_search_price(
+        "azure_ai/claude-gateway-test",
+        "azure_ai",
+        false,
+        true,
+        false
+    )]
+    fn a_deployment_passes_the_unpriced_check_for_web_search_only_if_its_row_prices_a_search(
+        #[case] model: &str,
+        #[case] provider: &str,
+        #[case] search_price: bool,
+        #[case] searches: bool,
+        #[case] expected: bool,
+    ) {
+        let search = match search_price {
+            true => {
+                r#", "search_context_cost_per_query": {"search_context_size_low": 0.01, "search_context_size_medium": 0.01, "search_context_size_high": 0.01}"#
+            }
+            false => "",
+        };
+        let cost_map = CostMap::read(
+            format!(
+                r#"{{"{model}": {{"litellm_provider": "{provider}", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.01{search}}}}}"#
+            )
+            .as_bytes(),
+            None,
+            IntegrityLimits::UNCHECKED,
+        )
+        .unwrap();
+        let installed = Arc::new(ArcSwap::from_pointee(cost_map));
+        let pricing = CostMapPricing::new(installed.clone());
+        let tools = match searches {
+            true => json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
+            false => json!({}),
+        };
+
+        assert_eq!(
+            priced_wherever_served(
+                &pricing,
+                &deployment(
+                    json!({"model": model, "vertex_location": "us-east5"}),
+                    json!({"id": "deployment-1"})
+                ),
+                installed.load_full().catalog(),
+                tools.as_object().unwrap(),
             ),
             expected
         );
