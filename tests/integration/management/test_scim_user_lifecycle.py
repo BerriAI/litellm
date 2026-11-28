@@ -685,7 +685,7 @@ def test_okta_username_filter_finds_users_by_email_and_by_id(gateway: Gateway) -
             1,
             1,
             1,
-            [(existing, email_a)],
+            [(existing, existing)],
         ), existing_id_text
 
         scim_results, scim_text = lookup(email_b)
@@ -717,3 +717,18 @@ def test_okta_username_filter_finds_users_by_email_and_by_id(gateway: Gateway) -
             0,
             [],
         ), absent_text
+
+
+@pytest.mark.parametrize(
+    "filter_value",
+    ('emails[type eq "work"].value eq "user@example.com"', 'externalId eq "example"', ""),
+)
+def test_user_list_rejects_an_invalid_filter(gateway: Gateway, filter_value: str) -> None:
+    response: Final = gateway.request("GET", "/scim/v2/Users", params={"filter": filter_value})
+
+    assert response.status_code == 400, response.text
+    assert response.headers["content-type"] == "application/scim+json", response.headers
+    body: Final = object_value(response.json())
+    assert body["schemas"] == [SCIM_ERROR_SCHEMA], body
+    assert body["status"] == "400", body
+    assert body["scimType"] == "invalidFilter", body
