@@ -1,3 +1,4 @@
+from typing import Final
 from urllib.parse import parse_qs
 
 import httpx
@@ -114,9 +115,9 @@ def test_image_edit_posts_multipart_to_vllm_omni():
     assert b'name="seed"\r\n\r\n42' in request.content
 
 
-def test_image_edit_with_image_references_posts_a_form_vllm_omni_can_read():
+def test_image_edit_with_image_references_posts_a_form_vllm_omni_can_read() -> None:
     """regression: vLLM-Omni reads edits only as form fields, so image references must not switch it to a JSON body."""
-    captured: list[httpx.Request] = []
+    captured: Final[list[httpx.Request]] = []  # mutable-ok: the MockTransport callback records the request
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)

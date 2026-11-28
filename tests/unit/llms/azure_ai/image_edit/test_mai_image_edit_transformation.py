@@ -1,4 +1,5 @@
 import io
+from typing import Final
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs
 
@@ -103,9 +104,9 @@ class TestAzureMAIImageEdit:
             )
         assert exc_info.value.status_code == 400
 
-    def test_image_edit_with_image_references_posts_a_form_not_json(self):
+    def test_image_edit_with_image_references_posts_a_form_not_json(self) -> None:
         """regression: the MAI edit route reads form fields, so image references must not switch it to a JSON body."""
-        captured: list[httpx.Request] = []
+        captured: Final[list[httpx.Request]] = []  # mutable-ok: the MockTransport callback records the request
 
         def handler(request: httpx.Request) -> httpx.Response:
             captured.append(request)
