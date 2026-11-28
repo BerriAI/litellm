@@ -521,6 +521,7 @@ async fn start(
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
     let providers = provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
+    let search_providers = p9_wiring::search_providers(&providers.registry);
     model_info_loop(
         cfg,
         role,
@@ -627,6 +628,15 @@ async fn start(
         resolver: &secrets.resolver,
         snapshot: &snapshot,
         prompt_limits: cfg.prompts.engine_limits(),
+        search_providers: search_providers.clone(),
+    });
+    let search_routes = serving.as_ref().map(|inference| {
+        p9_wiring::search_routes(
+            &pools,
+            &inference.services,
+            &inference.edge,
+            search_providers,
+        )
     });
     let loops = Loops {
         heartbeat,
@@ -645,6 +655,7 @@ async fn start(
             role,
             readiness.handle.clone(),
             serving,
+            search_routes,
             identity.surfaces().merge(admin_routes),
         )
         .await?,
@@ -2049,6 +2060,7 @@ async fn http_listen(
     role: Role,
     readiness: ReadinessHandle,
     inference: Option<Inference>,
+    search: Option<Router>,
     identity: Router,
 ) -> Result<(CancellationToken, JoinHandle<()>), StartupError> {
     let listener = TcpListener::bind(cfg.server.listen).await.map_err(fail(
@@ -2069,7 +2081,11 @@ async fn http_listen(
             ..
         }) => {
             inbound_config.body_limit_exemption = surface.exemption();
-            surface.attach(inference_http::router(services, edge))
+            let inference = inference_http::router(services, edge);
+            surface.attach(match search {
+                Some(search) => search.merge(inference),
+                None => inference,
+            })
         }
         None => Router::new(),
     };

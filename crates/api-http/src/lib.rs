@@ -27,6 +27,7 @@ pub mod realtime;
 pub mod resources;
 mod responses;
 pub mod scim;
+pub mod search;
 pub mod session;
 pub mod skills_local;
 pub mod workflows;
