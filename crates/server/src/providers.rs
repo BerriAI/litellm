@@ -49,6 +49,7 @@ const GDC_ID: &str = "gdc";
 const DATABRICKS_ID: &str = "databricks";
 const SAP_ID: &str = "sap";
 const SAGEMAKER_ID: &str = litellm_infra_providers_native::sagemaker::PROVIDER_ID;
+const OCI_ID: &str = litellm_infra_providers_native::oci::PROVIDER_ID;
 const DEFAULT_AWS_REGION: &str = "us-east-1";
 
 /// Why the provider registry cannot be assembled.
@@ -205,6 +206,13 @@ impl Providers {
             (
                 CredentialKind::AzureClientSecret,
                 Arc::new(AzureAdSource {
+                    store: Arc::clone(&store),
+                    identities: identities.clone(),
+                }),
+            ),
+            (
+                CredentialKind::OciApiKey,
+                Arc::new(OciSource {
                     store: Arc::clone(&store),
                     identities: identities.clone(),
                 }),
@@ -409,6 +417,44 @@ impl TokenSource for AzureAdSource {
                 .azure_client_secret(&principal.tenant_id, &principal.client_id, &secret)
                 .map_err(token_failed)?;
             azure::ad_credentials(&auth).await.map_err(token_failed)
+        })
+    }
+}
+
+/// OCI: every request is signed with the credential's own API key. The key is the credential's for
+/// every owner, so there is no host fallback.
+struct OciSource {
+    store: Arc<StoredCredentials>,
+    identities: CloudIdentities,
+}
+
+impl TokenSource for OciSource {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
+        Box::pin(async move {
+            if d.provider != OCI_ID {
+                return Err(refused(row));
+            }
+            let CredentialPayload::OciApiKey(key) = self.store.open(row).await.map_err(failed)?
+            else {
+                return Err(refused(row));
+            };
+            let pem = self
+                .store
+                .secret(row, key.private_key_pem)
+                .await
+                .map_err(failed)?;
+            let auth = self
+                .identities
+                .oci(&key.tenancy_ocid, &key.user_ocid, &key.fingerprint, &pem)
+                .map_err(|error| {
+                    tracing::error!(credential = %row.id, %error, "an oci identity cannot be configured");
+                    TokenSourceError("an oci identity cannot be configured")
+                })?;
+            Ok(ResolvedCredentials::OciSignature(auth))
         })
     }
 }

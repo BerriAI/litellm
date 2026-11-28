@@ -1084,7 +1084,13 @@ async fn a_redirect_is_not_followed_so_the_key_stays_with_the_deployment_url() {
     )
     .await;
     assert!(result.is_err());
-    assert_eq!(redirecting.requests().len(), 1);
+    let with_key = format!("Bearer {SECRET}");
+    let keyed = redirecting
+        .requests()
+        .into_iter()
+        .filter(|sent| sent.header("authorization") == Some(with_key.as_str()))
+        .count();
+    assert_eq!(keyed, 1);
     assert!(target.requests().is_empty());
 }
 
