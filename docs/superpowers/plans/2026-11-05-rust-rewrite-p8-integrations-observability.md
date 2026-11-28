@@ -1134,7 +1134,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 
 - **E-T44-8（guardrail 用量写入，协调方 2026-11-26，按推荐，设计 §8.22.6 已回写）**：`guardrail_results` 与 `guardrail_rollups` 现有写入方。请求结束后由 `BoundGuardrails` 的 Drop 在后台经 `GuardrailVerdictWriter` 写 `guardrail_verdict` 行到 `event_outbox`（非事务、尽力而为，失败计入 `guardrail_verdict` / `PermanentEvent` 并 WARN，请求不受影响），`guardrail_logging` 内置消费者经 `GuardrailResultSink` 在一个事务内写结果行与 rollup，重投不重复累加。5 个变异（丢 sources、不计失败指标、重投非幂等、Drop 不写、模式写错）均由具名测试杀死。欠账：流式 guard 的结果不记录；`logging_only` 内容检查消费者未建；`guardrail_results.cost` 仍为 0。
 
-- **E-T44-9（E-T44-6 三项欠账的处理，协调方 2026-11-28，按推荐，设计 §8.22.6 与路由表已回写）**：① 创建的 `Idempotency-Key` 已做，沿用集成的做法：`GuardrailAdminRepo::create_audited` 增加 `idem` 参数并返回 `GuardrailCreateOutcome`，`idempotency_keys` 的记录在创建事务内占位（`take_slot` 与集成共用），同一请求重放返回 200 与 `idempotent-replayed: true` 且不写任何行，同一键配不同请求体返回 409 `idempotency`，空键或不可见字符的键返回 422，重放前仍要求调用者对该行有管理权限。请求摘要含 `op=guardrail.create`，不会与集成的摘要相撞，无 DDL 变更；② `guardrails:review` scope 已建：`KeyScope::GuardrailsReview` 与 `Action::ReviewGuardrail`，批准与驳回对 key 与 external 调用者要求该 scope（不再由 `admin:write` 顶替），同时仍要求 `platform_admin` 角色（scope 与角色取交集，deny by default），JWT 的 `scopes` claim 不得携带它（与 `guardrails:apply` 一致）；③ `guardrails/test` 的 CEL cost 估算 **named deferral**，依赖 Track A 的 `PolicyCelRunner`（本分支未合并），合并后在 `guardrails/test` 编译草稿 CEL 时接入，届时删除本项。
+- **E-T44-9（E-T44-6 三项欠账的处理，协调方 2026-11-28，按推荐，设计 §8.22.6 与路由表已回写）**：① 创建的 `Idempotency-Key` 已做，沿用集成的做法：`GuardrailAdminRepo::create_audited` 增加 `idem` 参数并返回 `GuardrailCreateOutcome`，`idempotency_keys` 的记录在创建事务内占位（`take_slot` 与集成共用），同一请求重放返回 200 与 `idempotent-replayed: true` 且不写任何行，同一键配不同请求体返回 409 `idempotency`，空键或不可见字符的键返回 422，重放前仍要求调用者对该行有管理权限。请求摘要含 `op=guardrail.create`，不会与集成的摘要相撞，无 DDL 变更；② `guardrails:review` scope 已建：`KeyScope::GuardrailsReview` 与 `Action::ReviewGuardrail`，批准与驳回对 key 与 external 调用者要求该 scope（不再由 `admin:write` 顶替），同时仍要求 `platform_admin` 角色（scope 与角色取交集，deny by default），JWT 的 `scopes` claim 不得携带它（与 `guardrails:apply` 一致）；③ `guardrails/test` 的 CEL cost 估算 **已由合并后的代码覆盖（协调方 2026-11-28 合并 Track A 后复核，按推荐）**：估算器是 domain 的 `check_program`（`PolicyCelRunner` 只求值策略条件，与估算无关，原依赖判断有误），`test` 先经 `check` 调驱动 `validate`，`cel_rule` 的 `validate` 已按实例 `max_cost`（上限 10^7）拒绝超限草稿，返回 422 且字段为 `program`。`api_http::guardrails` 的 `test_endpoint_refuses_a_cel_draft_over_the_cost_limit_and_runs_a_cheap_one` 钉住这一点。估算值与上限的数字不进 422 响应体（管理面错误只带固定码与字段路径，不透传驱动的 `reason`），这一点保持不做。
 
 ### Task 45: webhook guardrail 与协议族（generic_guardrail_api、deepkeep、qostodian_nexus、reco、wingback，§8.20.9）
 
@@ -1397,7 +1397,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::rewrite`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): headroom, compresr, typesafe and llm shield rewrite drivers`。
 
-- **E-T57-1（实现期裁定，已回写设计 §8.20.5 末尾）**：实现 `compresr`、`typesafe`、`headroom` 的压缩与置空（有公开厂商文档），放在 `infra-guardrails-saas`（不另建 `infra-guardrails-rewrite`）。改写只缩短不增长，所以 pre_call 阶段执行即可，冻结前执行、rebound、402 三个测试不做；向请求追加 retrieve 工具定义（headroom ccr 与 `/v1/retrieve`、`compresr_retrieve`）需要 `GuardrailEdits` 的受限追加入口、`adds_tools` 声明与冻结前改写阶段，现有管线都没有，列为 **deferred**，`only_declared_drivers_may_add_tool_definitions`、`retrieve_tool_call_roundtrips_through_the_vendor` 随之不做。`llm_shield_proxy` 不实现（没有厂商线格式文档），`llm_shield_rehydrates_stream_tokens_across_chunks` 随之不做，进入下方推迟表。测试文件用 `saas_s6.rs`。
+- **E-T57-1（实现期裁定，已回写设计 §8.20.5 末尾）**：实现 `compresr`、`typesafe`、`headroom` 的压缩与置空（有公开厂商文档），放在 `infra-guardrails-saas`（不另建 `infra-guardrails-rewrite`）。改写只缩短不增长，所以 pre_call 阶段执行即可，冻结前执行、rebound、402 三个测试不做；向请求追加 retrieve 工具定义（headroom ccr 与 `/v1/retrieve`、`compresr_retrieve`）需要 `GuardrailEdits` 的受限追加入口、`adds_tools` 声明与冻结前改写阶段，以及响应侧 agentic loop（拦截模型对 retrieve 的调用、向厂商取回原文并续跑，协调方 2026-11-28 复核后保持 named deferral），现有管线都没有，列为 **deferred: needs response-side agentic loop**，`only_declared_drivers_may_add_tool_definitions`、`retrieve_tool_call_roundtrips_through_the_vendor` 随之不做。`llm_shield_proxy` 不实现（没有厂商线格式文档），`llm_shield_rehydrates_stream_tokens_across_chunks` 随之不做，进入下方推迟表。测试文件用 `saas_s6.rs`。
 
 ### Task 58: LLM 型驱动 A（llm_as_a_judge、decision_model、llama_guard）
 
@@ -1433,6 +1433,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 5: 提交** `feat(guardrails): semantic guard and openai moderation drivers`。
 
 - **E-T59-1（实现期裁定）**：Task 59 只实现 `openai_moderation` 与企业预设 `openai_moderations`（`preset_of`，403，门控 `ent_guardrail.openai_moderation`），放在 `infra-guardrails-saas`。`semantic_guard` 不实现（要经 `ModelCaller` 调 embedding，该调用不存在），其 `semantic_*` 测试不做，进入推迟表，保留项（是否给 `ModelCaller` 增加 embedding 调用）；`moderation_call_via_deployment_goes_through_admission` 不做（引用网关 deployment 不实现）。测试文件用 `saas_s7.rs`（与 Task 60 共用）。
+- **E-T59-2（协调方 2026-11-28，合并 Track A 后，按推荐）**：`semantic_guard` 落地在 `infra-guardrails-local`（与 `llm_as_a_judge` 同样只经请求的 `ModelCaller`，无厂商端点）。`ModelCaller` 增加 `embed(group, inputs)`，默认实现失败关闭（`Unavailable`），`RequestCaller` 经 `CallPipeline::<EmbeddingsEndpoint>::run_internal` 实现，所以 embedding 同样走准入、限流、路由与计费，origin 为 `system` 的子操作。驱动配置为 `embedding_model`、`similarity_threshold`（默认 0.75）、`route_templates`（内置 `prompt_injection`、`sql_injection`，取自参考实现模板，数据在 `crates/infra-guardrails-local/data/semantic_routes/`）、`custom_routes`、`on_flagged_action = block | flag`（参考实现的 `passthrough` 不提供）。匹配规则是网关自己的（厂商无文档）：一条路由取其最接近的 utterance 的余弦相似度，达到该路由阈值才算命中，命中的路由里取最高者；utterance 与文本放在同一次 embedding 调用里，所以向量总来自实例所指的模型，不跨组缓存。向量数量不对、零向量、维度不一致、非有限值都是失败关闭。已知缺口：`RequestCaller::embed` 的管线路径没有 rig 级测试（驱动逻辑由 `infra_guardrails::semantic_guard` 覆盖），留给 Task 72 的 e2e。
 
 ### Task 60: conduct 驱动与契约测试（§8.20.10 conduct 行，路线图 conduct 契约退出条目，OD-8）
 
@@ -1957,7 +1958,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | `rubrik` | 没有厂商文档，只有 LiteLLM 页与参考实现，拦截与否靠对比应答与请求的差异推断 | https://docs.litellm.ai/docs/proxy/guardrails/rubrik（第三方） | 2026-11-21 |
 | `llm_shield_proxy` | 没有厂商线格式文档，请求体、头与响应形状只有参考实现与一个仓库 README 提到端点名，没有任何形状 | https://github.com/ninadphalak/LLM-Shield-Proxy（仓库 README，非线格式文档） | 2026-11-21 |
 | `decision_model` | 要经 Router `adecisions`（OpenAI /v1/decisions），`ModelCaller` 只有对话调用，直接调厂商端点会绕开准入与预算；状态 deferred，依赖 ModelCaller 扩展（decisions 调用） | https://developers.openai.com/api/reference/resources/decisions/methods/create.md | 2026-11-21 |
-| `semantic_guard` | 要经 `ModelCaller` 调 embedding，该调用不存在；状态 deferred，依赖 ModelCaller 扩展（embedding 调用） | https://developers.openai.com/api/reference/resources/embeddings/methods/create.md | 2026-11-21 |
+| `semantic_guard` | 已实现（2026-11-28 协调方裁定，E-T59-2），不再在本表 | https://developers.openai.com/api/reference/resources/embeddings/methods/create.md | 2026-11-21 |
 | `lakera` | 旧 `/v1/prompt_injection` 的厂商文档页全部 404，厂商标记 deprecated 并要求迁移到 `/v2/guard`，线格式只有参考实现与搜索摘要 | https://docs.lakera.ai/docs/api | 2026-11-21 |
 | `lasso` | 厂商文档在访问码登录墙后，没有公开线格式（只有第三方目录列出路径） | https://docs.lasso.security/ | 2026-11-21 |
 | `pillar` | 厂商文档在访问码登录墙后，没有 `/api/v1/protect` 的公开页 | https://docs.pillar.security/ | 2026-11-21 |
@@ -1974,7 +1975,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 
 | 项 | 状态 | 依赖 | 影响 |
 |---|---|---|---|
-| `decision_model`、`semantic_guard` 驱动 | deferred | `ModelCaller` 扩展（decisions 调用、embedding 调用），调用必须走准入与预算 | 两个驱动不在 manifest，列在 `not_implemented.toml` |
+| `decision_model` 驱动 | deferred | `ModelCaller` 增加 decisions 调用（合并 Track A 后 `DecisionsEndpoint` 已在，缺的是 `ModelCaller::decide` 与 `RequestCaller` 的实现），调用必须走准入与预算 | 驱动不在 manifest，列在 `not_implemented.toml` |
 | retrieve 工具注入（headroom `ccr` 与 `/v1/retrieve`、compresr `compresr_retrieve`） | deferred | `GuardrailEdits` 的受限 tool-append、manifest 的 `adds_tools` 声明、冻结前改写阶段与 `rebound` | Task 57 的压缩有损且不可取回，作为已知限制记录 |
 | `GuardrailTranscriptionCheck` | done（E-T61-2） | 已落地：引擎在转写完成后才发 `response.create` | 已知限制：会话必须开启 `input_audio_transcription`，无 `on_violation` 与 `end_session_after_n_fails`，编辑请求与计量型驱动拒绝 |
 | `GuardrailMcpHooks` | deferred | P7 的 `McpCallHooks` 合入本线 | MCP 三模式的端到端验收保持"实现中" |

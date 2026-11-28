@@ -34,6 +34,7 @@ use litellm_domain::ids::{OrgId, TeamId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{GatedConfig, WriteClass, classify_write};
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
+use litellm_infra_guardrails_local::cel::CelRuleDriver;
 use litellm_infra_postgres::guardrails_admin::PgGuardrailAdmin;
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_ports::egress::GuardrailRegistry;
@@ -60,6 +61,7 @@ const TEAM_A: &str = "tok-team-a";
 const VIEWER: &str = "tok-viewer";
 const PLAIN: &str = "hide-secrets";
 const LICENSED: &str = "banned_keywords";
+const CEL_RULE: &str = "cel_rule";
 const SECRET_PAYLOAD: &str = "stored-credential-plaintext-9f3a";
 
 struct TokenAuth(BTreeMap<String, Actor>);
@@ -252,6 +254,8 @@ impl Site {
                 .register(&[PLAIN], Arc::new(Probe(PLAIN)))
                 .unwrap()
                 .register(&[LICENSED], Arc::new(Probe(LICENSED)))
+                .unwrap()
+                .register(&[CEL_RULE], Arc::new(CelRuleDriver::new()))
                 .unwrap(),
         );
         let licence = Arc::new(Licence(AtomicBool::new(true)));
@@ -892,6 +896,45 @@ async fn a_licensed_driver_cannot_be_created_without_its_license() {
             .create_with(PLATFORM, None, "kw", LICENSED, json!({}))
             .await;
         assert_eq!(status, StatusCode::CREATED);
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn test_endpoint_refuses_a_cel_draft_over_the_cost_limit_and_runs_a_cheap_one() {
+    bounded(async {
+        let site = Site::open("gr_admin_trial_cel_cost").await;
+        let trial = |program: &str, max_cost: u64| {
+            json!({
+                "draft": {
+                    "owner_org": site.a.org.to_string(),
+                    "name": "cel-draft",
+                    "driver": CEL_RULE,
+                    "modes": ["pre_call"],
+                    "params": { "program": program, "max_cost": max_cost },
+                },
+                "mode": "pre_call",
+                "texts": ["has x in it"],
+            })
+        };
+        let cheap = r#"{"action": input.texts.exists(t, t.contains("x")) ? "block" : "allow"}"#;
+        let (status, body) = site
+            .post(ORG_A, "/admin/v1/guardrails/test", trial(cheap, 1_000_000))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["verdict"], "block");
+        let heavy = r#"{"action": input.texts.all(a, input.texts.all(b, re.match("x+", a + b))) ? "block" : "allow"}"#;
+        let (status, body) = site
+            .post(ORG_A, "/admin/v1/guardrails/test", trial(heavy, 10_000_000))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["field"], "program");
+        let (status, body) = site
+            .post(ORG_A, "/admin/v1/guardrails/test", trial(cheap, 1))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         site.close().await;
     })
     .await;
