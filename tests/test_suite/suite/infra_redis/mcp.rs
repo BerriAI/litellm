@@ -1286,3 +1286,47 @@ async fn org_listing_never_shows_a_session_of_another_org() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn embedding_index_upserts_by_key_and_returns_top_k_best_first_within_scope() {
+    use litellm_infra_redis::RedisEmbeddingIndex;
+    use litellm_ports::mcp::{EmbeddingIndex, EmbeddingIndexError};
+
+    let r = rig("emb_index", cfg()).await;
+    let index = RedisEmbeddingIndex::new(
+        r.client.clone(),
+        KeySpace::new(r.t.prefix()),
+        Duration::from_secs(60),
+    );
+    index.upsert("m1/a", &[1.0, 0.0]).await.unwrap();
+    index.upsert("m1/b", &[0.9, 0.1]).await.unwrap();
+    index.upsert("m1/c", &[0.0, 1.0]).await.unwrap();
+    index.upsert("m2/z", &[1.0, 0.0]).await.unwrap();
+
+    let top = index.top_k(&[1.0, 0.0], 2, "m1").await.unwrap();
+    let keys: Vec<&str> = top.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, ["m1/a", "m1/b"]);
+    assert!(top[0].1 > top[1].1);
+
+    index.upsert("m1/a", &[0.0, 1.0]).await.unwrap();
+    let top = index.top_k(&[1.0, 0.0], 1, "m1").await.unwrap();
+    assert_eq!(top[0].0, "m1/b", "an upsert replaces the vector of its key");
+
+    assert!(index.top_k(&[1.0, 0.0], 5, "empty").await.unwrap().is_empty());
+    assert!(
+        index
+            .top_k(&[1.0, 0.0, 0.0], 5, "m1")
+            .await
+            .unwrap()
+            .is_empty(),
+        "vectors of another length are not comparable"
+    );
+    assert_eq!(
+        index.upsert("no-scope", &[1.0]).await,
+        Err(EmbeddingIndexError::InvalidKey)
+    );
+    assert_eq!(
+        index.upsert("m1/x", &[f32::NAN]).await,
+        Err(EmbeddingIndexError::InvalidVector)
+    );
+}

@@ -30,6 +30,7 @@ mod logging_policy;
 mod jobs;
 mod managed;
 mod mcp;
+mod mcp_semantic;
 mod mcp_session;
 mod mcp_stdio;
 mod models;

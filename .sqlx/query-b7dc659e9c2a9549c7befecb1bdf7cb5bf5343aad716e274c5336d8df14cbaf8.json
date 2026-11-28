@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\", version AS \"version!\", spec AS \"spec!\",\n                  created_by_user_id AS \"created_by!\",\n                  (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from deprecated_at) * 1000000)::bigint AS deprecated_us\n             FROM mcp_stdio_specs WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "spec!",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 3,
+        "name": "created_by!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "deprecated_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "b7dc659e9c2a9549c7befecb1bdf7cb5bf5343aad716e274c5336d8df14cbaf8"
+}

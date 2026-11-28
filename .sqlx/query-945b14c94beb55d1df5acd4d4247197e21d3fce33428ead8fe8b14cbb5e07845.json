@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_settings (id, owner_org, value) VALUES ($1, $2, '{\"semantic_filter\": {\"top_k\": \"many\"}}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "945b14c94beb55d1df5acd4d4247197e21d3fce33428ead8fe8b14cbb5e07845"
+}

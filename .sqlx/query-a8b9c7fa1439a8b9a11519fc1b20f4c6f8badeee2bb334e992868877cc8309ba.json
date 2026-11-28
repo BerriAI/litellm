@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH next AS (\n               SELECT COALESCE(MAX(version), 0) + 1 AS v FROM mcp_stdio_specs WHERE name = $2)\n             INSERT INTO mcp_stdio_specs (id, name, version, spec, created_by_user_id)\n             SELECT $1, $2, next.v, jsonb_set($3::jsonb, '{version}', to_jsonb(next.v)), $4\n               FROM next",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a8b9c7fa1439a8b9a11519fc1b20f4c6f8badeee2bb334e992868877cc8309ba"
+}

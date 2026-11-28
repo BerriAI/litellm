@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sandbox.instances\n           (id, server_id, org_id, user_id, spec_version, isolation_key, env_fingerprint, state,\n            backend, expires_at)\n         VALUES ($1, $2, $3, $4, 1, $5, $6, 'running', 'local', now() + interval '1 hour')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ed92e352b819c7d9e998442b9a0f9acefa2159d577599990d8b1288fab8ee0e1"
+}

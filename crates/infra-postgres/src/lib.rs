@@ -31,6 +31,8 @@ pub mod listener;
 pub mod logins;
 pub mod mcp;
 pub mod mcp_credentials;
+pub mod mcp_settings;
+pub mod mcp_stdio_specs;
 pub mod memories;
 pub mod models;
 pub mod router_embeddings;
