@@ -628,6 +628,13 @@ def test_openai_gpt_4_series_aliases_retire_with_their_snapshots(path: Path, ali
     assert snapshot_dates == {_ShutdownRow.model_validate(prices[alias]).deprecation_date}
 
 
+@pytest.mark.parametrize("model", ("pplx-decider", "pplx-decider-flash"))
+def test_perplexity_decider_latest_shares_current_version_metadata(local_model_cost_map: None, model: str) -> None:
+    alias: Final = litellm.model_cost[f"perplexity/{model}-latest"]
+    version: Final = litellm.model_cost[f"perplexity/{model}-v1.3"]
+    assert alias is version
+
+
 def _sampling_flags_across_provider_twins(prices: Mapping[str, Mapping[str, object]], key: str) -> frozenset[object]:
     bare: Final = key.split("/")[-1]
     twins: Final = tuple(twin for twin in (bare, f"vertex_ai/{bare}", f"gemini/{bare}") if twin in prices)
