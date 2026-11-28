@@ -4,6 +4,7 @@ mod encoding;
 mod handler;
 mod host_answer;
 mod host_services;
+mod interrupted;
 mod pre_request;
 mod pricing;
 mod reads;
@@ -34,6 +35,7 @@ pub use host_services::{
     CacheCall, MessagesHostCall, MessagesHostServices, SafeguardsCall, Sent, SentBody,
     TransportCall,
 };
+pub use interrupted::OutputCount;
 pub use litellm_inference::Error;
 pub use pre_request::PreRequestHooks;
 pub use pricing::{PricedCall, Pricing, PricingIdentity, billable_tier, price_call};

@@ -466,6 +466,7 @@ mod tests {
             receipt: litellm_cost::receipt::Receipt::of_total(total),
             service_tier: None,
             data_residency: None,
+            recounted_output_tokens: None,
         }
     }
 

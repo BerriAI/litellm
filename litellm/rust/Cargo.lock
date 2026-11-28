@@ -4407,6 +4407,7 @@ dependencies = [
  "litellm-router-types",
  "litellm-secret-value",
  "litellm-secrets",
+ "litellm-token-counter",
  "parking_lot",
  "regex",
  "rstest",

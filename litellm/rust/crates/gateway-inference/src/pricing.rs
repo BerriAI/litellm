@@ -26,18 +26,19 @@
 //! `host/AGENTS.md` (`ExecutionFacts` and `Cost`).
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use litellm_auth::VertexParams;
 use litellm_cost::receipt::Receipt;
 use litellm_inference::Error as InferenceError;
-use litellm_inference_messages::{PricedCall, Pricing, PricingIdentity, price_call};
+use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity, price_call};
 use litellm_llms::{bedrock_mantle::messages::transformation as mantle, vertex_ai::common_utils};
 use litellm_model_catalog::wire::EntryWire;
 use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, PricingContext};
 use litellm_router_core::Deployment;
 use litellm_secrets::source::SecretSource;
+use litellm_token_counter::TokenCounter;
 use serde_json::{Map, Value};
 
 use crate::Error;
@@ -120,6 +121,47 @@ impl Pricing for CostMapPricing {
         let read = self.read();
         let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
         price_call(&lookup, call, jiff::Timestamp::now())
+    }
+
+    fn output_count(&self) -> Option<&dyn OutputCount> {
+        Some(self)
+    }
+}
+
+/// Python's bundled Hugging Face tokenizer for Anthropic models, `litellm_core_utils/tokenizers`.
+static ANTHROPIC_TOKENIZER: LazyLock<Option<TokenCounter>> = LazyLock::new(|| {
+    TokenCounter::from_json_fast(include_str!(
+        "../../../../litellm_core_utils/tokenizers/anthropic_tokenizer.json"
+    ))
+    .inspect_err(|error| tracing::error!(%error, "the Anthropic tokenizer did not load"))
+    .ok()
+});
+
+/// main's default encoding, `get_default_encoding`.
+static DEFAULT_TOKENIZER: LazyLock<Option<TokenCounter>> = LazyLock::new(|| {
+    TokenCounter::from_tiktoken("cl100k_base")
+        .inspect_err(|error| tracing::error!(%error, "the cl100k_base tokenizer did not load"))
+        .ok()
+});
+
+/// Counts as main's `token_counter` counts response text: with the Anthropic tokenizer for a model
+/// the cost map lists under the `anthropic` provider (`uses_anthropic_tokenizer`), and with
+/// `cl100k_base` for any other.
+impl OutputCount for CostMapPricing {
+    fn count(&self, model: &str, text: &str) -> Option<u64> {
+        let cost_map = self.cost_map.load();
+        let anthropic = cost_map
+            .catalog()
+            .get(model)
+            .and_then(|fields| fields.get("litellm_provider"))
+            .and_then(Value::as_str)
+            == Some("anthropic");
+        let tokenizer = match anthropic {
+            true => &ANTHROPIC_TOKENIZER,
+            false => &DEFAULT_TOKENIZER,
+        };
+        let counted = tokenizer.as_ref()?.count_text(text);
+        counted.ok().and_then(|tokens| u64::try_from(tokens).ok())
     }
 }
 
@@ -261,6 +303,31 @@ mod tests {
             },
             service_tier: None,
         }
+    }
+
+    const TEXT: &str = "The quick brown fox jumps over the lazy dog. \u{dc}n\u{ef}c\u{f8}d\u{e9} and code: `fn main() { println!(\"hi\"); }` with numbers 1234567890 and JSON {\"a\": [1, 2, 3]}.";
+    const TOOL_CALL: &str = r#"{"function":{"arguments":"{\"location\": \"Paris\"","name":"get_weather"},"id":"toolu_01","type":"function"}"#;
+
+    /// The counts are Python's `litellm.token_counter(model=model, text=text,
+    /// count_response_tokens=True)` on main at 11142e93c16, run once over the same texts. A model
+    /// the cost map lists under another provider, or none, counts on `cl100k_base`.
+    #[rstest]
+    #[case::text_on_an_anthropic_model("claude-opus-4-6", TEXT.to_owned(), 51)]
+    #[case::text_on_a_bedrock_model("us.anthropic.claude-opus-4-6-v1", TEXT.to_owned(), 52)]
+    #[case::text_on_no_model("", TEXT.to_owned(), 52)]
+    #[case::a_tool_call_on_an_anthropic_model("claude-opus-4-6", format!("{TEXT}{TOOL_CALL}"), 81)]
+    #[case::a_tool_call_on_no_model("", format!("{TEXT}{TOOL_CALL}"), 80)]
+    fn interrupted_output_is_counted_as_python_counts_it(
+        #[case] model: &str,
+        #[case] text: String,
+        #[case] tokens: u64,
+    ) {
+        let pricing = CostMapPricing::new(Arc::new(ArcSwap::from_pointee(CostMap::bundled())));
+
+        assert_eq!(
+            pricing.output_count().unwrap().count(model, &text),
+            Some(tokens)
+        );
     }
 
     /// The bundled cost map prices a Claude call at its row's own rates.

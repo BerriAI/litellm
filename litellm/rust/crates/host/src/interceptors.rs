@@ -105,6 +105,9 @@ pub struct PricedCost {
     /// The billable tier resolved from the served and requested tiers, `None` for standard pricing
     pub service_tier: Option<String>,
     pub data_residency: Option<String>,
+    /// The output tokens the route counted itself for a stream that ended before its final usage, in place of the
+    /// placeholder the stream reported
+    pub recounted_output_tokens: Option<u64>,
 }
 
 /// Where a stream's route leaves its price once the usage is final. It stays empty for a stream that ended before
@@ -327,6 +330,7 @@ mod tests {
             receipt: litellm_cost::receipt::Receipt::of_total(total),
             service_tier: None,
             data_residency: None,
+            recounted_output_tokens: None,
         }
     }
 

@@ -13,13 +13,17 @@ use futures_util::{StreamExt, stream};
 use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
-use litellm_router_core::Deployment;
+use litellm_router_core::{Deployment, RouterResponse};
 use serde_json::{Map, Value};
+use tokio::sync::oneshot;
 
 use crate::{
-    Ended, Gateway, Host, record,
+    Ended, Gateway, Host,
+    headers::Routing,
+    record::{self, AttemptRecord, ServedDeployment},
+    routing::RouteChunks,
     serve::Endpoint,
-    stream_event::Counts,
+    stream_event::{Counts, Read},
     stream_outcome::{self, Outcome},
 };
 
@@ -95,8 +99,10 @@ pub struct ServedCall {
 /// - [`failed`](Self::failed) for a call that ends on an error, a refusal by a hook included
 ///   (`post_call_failure_hook`, then the failure log)
 ///
-/// A stream the client drops before its end tells neither `succeeded` nor `failed`, so a callback
-/// that holds something for the call gives it back when its state for the request is dropped.
+/// A stream the client drops before its end tells `succeeded` with what was read of it, once any
+/// of it was read, as Python logs the chunks its stream wrapper read when its client disconnects.
+/// One dropped before anything of it was read tells neither, so a callback that holds something
+/// for the call gives it back when its state for the request is dropped.
 /// Accepted difference: an attempt a retry or a fallback answered for is not logged as a
 /// failure, since the route only hears how its call ended.
 pub trait CallHooks: Send + Sync + 'static {
@@ -205,6 +211,111 @@ impl StreamSeen {
     }
 }
 
+/// A stream `routing::call` holds while another attempt may still answer in its place, with what
+/// the hold read of it so far. The call's record keeps it until `post_call` watches the stream, so
+/// a call dropped before then is charged as served with it (`serve::ChargedIfDropped`), as
+/// Python's stream wrapper logs the chunks it held when its client disconnects.
+pub(crate) struct HeldStream {
+    routing: Routing,
+    deployment_id: String,
+    model_group: String,
+    attempt: AttemptRecord,
+    /// What the blocks read so far counted, `None` before the first arrived.
+    counted: Option<Counts>,
+    seen: StreamSeen,
+    /// Closes once the stream is dropped, by which time a meter inside it has settled.
+    dropped: oneshot::Receiver<()>,
+}
+
+impl HeldStream {
+    /// What is kept of the stream of the attempt that served `routed` while it is held, and what
+    /// the stream carries until it is dropped (`kept_alive`).
+    pub(crate) fn of<R>(
+        routed: &RouterResponse<(R, AttemptRecord)>,
+    ) -> (oneshot::Sender<()>, Self) {
+        let (alive, dropped) = oneshot::channel::<()>();
+        let held = Self {
+            routing: Routing::served(routed),
+            deployment_id: routed.deployment_id.clone(),
+            model_group: routed.model_group.clone(),
+            attempt: routed.output.response.1.clone(),
+            counted: None,
+            seen: StreamSeen::default(),
+            dropped,
+        };
+        (alive, held)
+    }
+
+    /// `chunks` carrying `alive` until they are dropped.
+    pub(crate) fn kept_alive(chunks: RouteChunks, alive: oneshot::Sender<()>) -> RouteChunks {
+        chunks
+            .map(move |block| {
+                let _alive = &alive;
+                block
+            })
+            .boxed()
+    }
+
+    pub(crate) fn see(
+        &mut self,
+        block: &SseBlock,
+        read: Read,
+        response_id: fn(&str) -> Option<String>,
+    ) {
+        let counted = self.counted.unwrap_or_default();
+        let usage = block
+            .event
+            .as_ref()
+            .and_then(|event| read(&event.data).usage);
+        self.counted = Some(usage.map_or(counted, |usage| usage.over(counted)));
+        self.seen.see(block, response_id);
+    }
+
+    /// Whether any of the stream was read, so a call dropped with it is charged.
+    pub(crate) fn read(&self) -> bool {
+        self.counted.is_some()
+    }
+
+    pub(crate) fn deployment_id(&self) -> &str {
+        &self.deployment_id
+    }
+
+    /// Tells `hooks` the call was served with this stream, once the stream is dropped: the
+    /// attempt that served it goes into the call's record, by `served_deployment`, and its counts
+    /// are what the hold read, the output its meter counted in place of the placeholder.
+    pub(crate) async fn charge<K: CallHooks>(
+        self,
+        hooks: Arc<K>,
+        usage: fn(Counts) -> Option<ChatCompletionsUsage>,
+        served_deployment: Option<ServedDeployment>,
+        deployment: Option<Arc<Deployment>>,
+    ) {
+        let Self {
+            routing,
+            model_group,
+            attempt,
+            counted,
+            seen,
+            dropped,
+            ..
+        } = self;
+        let _ = dropped.await;
+        let counts = counted.unwrap_or_default().recounted(attempt.cost.as_ref());
+        record::write(|entries| {
+            entries.routed(routing, served_deployment, attempt);
+            entries.stream_response = true;
+        });
+        let served = ServedCall {
+            model_group,
+            deployment,
+            response_id: seen.response_id.into_inner(),
+            usage: usage(counts),
+            first_event: seen.first_event.into_inner(),
+        };
+        hooks.succeeded(served).await;
+    }
+}
+
 /// Runs the post-call hooks on the `outcome` that served a call of route `E`, which `served` says
 /// served it. A complete answer tells what it counted, and a stream tells how it went once it
 /// ends, through the same `stream_outcome::watched` the router hears it from.
@@ -231,6 +342,7 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
         });
     };
     hooks.response_headers().await;
+    record::write(|entries| entries.held = None);
     let post_call = PostCall { success_log: None };
     let hooks = hooks.clone();
     let usage: fn(Counts) -> Option<ChatCompletionsUsage> = E::usage;
@@ -258,11 +370,18 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
             async move {
                 match outcome {
                     Ok(counts) => {
+                        let cost = record::read(|entries| {
+                            entries
+                                .attempt
+                                .as_ref()
+                                .and_then(|attempt| attempt.cost.clone())
+                        })
+                        .flatten();
                         let served = ServedCall {
                             model_group,
                             deployment,
                             response_id: seen.response_id.get().cloned(),
-                            usage: usage(counts),
+                            usage: usage(counts.recounted(cost.as_ref())),
                             first_event: record::read(|entries| entries.first_event)
                                 .flatten()
                                 .or_else(|| seen.first_event.get().copied()),

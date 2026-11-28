@@ -3,7 +3,7 @@
 //! model its body names goes through router-core, the hooks hear the outcome that served it, the
 //! route renders it, and a call that ends on an error is answered in the route's error format.
 
-use std::{sync::Arc, time::Duration};
+use std::{marker::PhantomData, sync::Arc, time::Duration};
 
 use axum::{
     extract::FromRequestParts,
@@ -19,7 +19,7 @@ use crate::{
     Ended, Error, Gateway, RequestId,
     error::ErrorFormat,
     headers::Routing,
-    hooks::{self, CallType, ServedBy},
+    hooks::{self, CallType, HeldStream, ServedBy},
     model_restamp::ReportedModel,
     record::{self, ErrorResponse},
     request,
@@ -76,9 +76,6 @@ pub(crate) trait Endpoint: RouteAttempt {
     /// The provider's id for a complete output's response.
     fn response_id(output: &Self::Output) -> Option<String>;
 
-    /// The provider's id for a stream's answer, when the event whose `data` this is names it.
-    fn stream_response_id(data: &str) -> Option<String>;
-
     /// Whether a call of this route with `body` runs under a deployment's stream timeout.
     fn streamed(body: &Map<String, Value>) -> bool {
         routing::streamed(body)
@@ -112,6 +109,12 @@ where
         let model = request::model(&body)?.to_owned();
         let streamed = E::streamed(&body);
         record::write(|entries| entries.stream_timeout = streamed);
+        let _charged_if_dropped = ChargedIfDropped::<H, E> {
+            gateway,
+            hooks: hooks.clone(),
+            streamed,
+            endpoint: PhantomData,
+        };
         let endpoint = build(body)?;
         let routed = routing::call(gateway, identity, E::OP, E::PATH, &model, &endpoint).await?;
         let routing = Routing::served(&routed);
@@ -153,6 +156,41 @@ where
         record::write(|entries| entries.respond_with_error(routing, error));
         ended.response(E::ERRORS, call.request_id.as_deref())
     })
+}
+
+/// Charges a call dropped while `routing::call` holds its stream, or before `hooks::post_call`
+/// watches the stream the hold committed, as served with what was read of the stream. A call
+/// that ends any other way left no held stream in its record, so this does nothing then.
+struct ChargedIfDropped<'a, H: Host, E: Endpoint> {
+    gateway: &'a Gateway<H>,
+    hooks: Arc<H::Hooks>,
+    streamed: bool,
+    endpoint: PhantomData<fn() -> E>,
+}
+
+impl<H: Host, E: Endpoint> Drop for ChargedIfDropped<'_, H, E> {
+    fn drop(&mut self) {
+        let Some(held) = record::write(|entries| entries.held.take())
+            .flatten()
+            .filter(HeldStream::read)
+        else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let gateway = self.gateway;
+        let deployment_id = held.deployment_id();
+        let served_deployment = routing::served_deployment(
+            gateway,
+            deployment_id,
+            self.streamed,
+            E::configured_timeout(gateway, deployment_id),
+        );
+        let deployment = gateway.router.registry().deployment(deployment_id);
+        let charge = held.charge(self.hooks.clone(), E::usage, served_deployment, deployment);
+        litellm_call_scope::spawn_in_call_on(&runtime, charge);
+    }
 }
 
 /// How a call of the route `E` that ended on `error` is responded to, `raised_on` naming the
