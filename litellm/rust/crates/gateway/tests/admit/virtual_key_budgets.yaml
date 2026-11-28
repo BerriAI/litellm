@@ -3,8 +3,8 @@
 # `budget_reset_at` is served. `admit` lets a key over its budget through, since the native app
 # refuses it with Python's error. Every other budget a key can hold still goes to Python. A budgeted
 # key is charged what the native route prices its call at, so a call the route cannot price goes to
-# Python: a body with thinking or the web search server tool, or a model group, its fallbacks'
-# included, with a deployment the cost map does not price. A key without a budget is charged
+# Python: a model group, its fallbacks' included, with a deployment the cost map does not price.
+# Thinking and the web search server tool are priced natively. A key without a budget is charged
 # nothing either way, so its calls stay native.
 config:
   model_list:
@@ -123,23 +123,17 @@ requests:
   - name: a key with a max budget asking for the web search server tool
     headers: {authorization: Bearer sk-budget}
     body: {model: claude-haiku-5-5, max_tokens: 16, messages: [], tools: [{type: web_search_20250305, name: web_search}]}
-    expect: python
-    reason: body
-    over: unpriced web_search
+    expect: rust
 
   - name: a key whose budget resets asking for the web search server tool
     headers: {authorization: Bearer sk-reset}
     body: {model: claude-haiku-5-5, max_tokens: 16, messages: [], stream: true, tools: [{type: web_search_20250305, name: web_search}]}
-    expect: python
-    reason: body
-    over: unpriced web_search
+    expect: rust
 
   - name: a key with a max budget asking for thinking
     headers: {authorization: Bearer sk-budget}
     body: {model: claude-haiku-5-5, max_tokens: 2048, messages: [], thinking: {type: enabled, budget_tokens: 1024}}
-    expect: python
-    reason: body
-    over: unpriced thinking
+    expect: rust
 
   - name: a key with a max budget turning thinking off
     headers: {authorization: Bearer sk-budget}
