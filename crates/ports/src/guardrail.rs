@@ -98,6 +98,12 @@ pub struct ModelCallReply {
     pub tokens_out: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbedReply {
+    pub vectors: Vec<Vec<f32>>,
+    pub tokens_in: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ModelCallError {
     #[error("model group unavailable")]
@@ -116,6 +122,15 @@ pub trait ModelCaller: Send + Sync {
         group: &'a str,
         req: ModelCallRequest,
     ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>>;
+
+    /// One embedding per input, in order. A caller that has no embedding route refuses.
+    fn embed<'a>(
+        &'a self,
+        _group: &'a str,
+        _inputs: Vec<String>,
+    ) -> BoxFuture<'a, Result<EmbedReply, ModelCallError>> {
+        Box::pin(async { Err(ModelCallError::Unavailable) })
+    }
 }
 
 /// The units a vendor bills one check for: a count per started `per_unit` characters of the

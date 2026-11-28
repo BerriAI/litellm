@@ -10,7 +10,9 @@ use futures_util::future::BoxFuture;
 use litellm_domain::billing::{Slot, UsageOrigin};
 use litellm_domain::ids::RequestId;
 use litellm_ports::billing::OperationKey;
-use litellm_ports::guardrail::{ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller};
+use litellm_ports::guardrail::{
+    EmbedReply, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller,
+};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -20,7 +22,8 @@ use crate::auth::Principal;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
-    CallPipeline, CallResponse, ChatEndpoint, InternalCall, PipelineServices, ResponseBody,
+    CallPipeline, CallResponse, ChatEndpoint, EmbeddingsEndpoint, InternalCall, PipelineServices,
+    ResponseBody,
 };
 use crate::subcall::internal_inbound;
 
@@ -119,6 +122,33 @@ fn reply_of(response: &Value) -> Option<ModelCallReply> {
     })
 }
 
+fn embed_request(group: &str, inputs: &[String]) -> Value {
+    json!({ "model": group, "input": inputs, "encoding_format": "float" })
+}
+
+fn vectors_of(response: &Value, expected: usize) -> Option<Vec<Vec<f32>>> {
+    let data = response.get("data")?.as_array()?;
+    if data.len() != expected {
+        return None;
+    }
+    data.iter()
+        .enumerate()
+        .map(|(position, item)| {
+            let in_place = item
+                .get("index")
+                .is_none_or(|index| index.as_u64() == u64::try_from(position).ok());
+            if !in_place {
+                return None;
+            }
+            item.get("embedding")?
+                .as_array()?
+                .iter()
+                .map(|n| n.as_f64().map(|v| v as f32))
+                .collect()
+        })
+        .collect()
+}
+
 impl<A: ApiAuthentication + 'static> ModelCaller for RequestCaller<A> {
     fn call<'a>(
         &'a self,
@@ -149,6 +179,43 @@ impl<A: ApiAuthentication + 'static> ModelCaller for RequestCaller<A> {
             };
             let value = serde_json::to_value(response).map_err(|_| ModelCallError::Unavailable)?;
             reply_of(&value).ok_or(ModelCallError::Unavailable)
+        })
+    }
+
+    fn embed<'a>(
+        &'a self,
+        group: &'a str,
+        inputs: Vec<String>,
+    ) -> BoxFuture<'a, Result<EmbedReply, ModelCallError>> {
+        Box::pin(async move {
+            let services = self.services.upgrade().ok_or(ModelCallError::Unavailable)?;
+            let request = serde_json::from_value(embed_request(group, &inputs))
+                .map_err(|_| ModelCallError::Rejected)?;
+            let pipeline = CallPipeline::<EmbeddingsEndpoint, A>::new(services);
+            let run = pipeline.run_internal(
+                Arc::clone(&self.principal),
+                internal_inbound("/internal/guardrail-model-call", CancellationToken::new()),
+                request,
+                InternalCall {
+                    parent: Some(self.parent),
+                    origin: UsageOrigin::System,
+                    single_attempt: false,
+                },
+            );
+            let CallResponse { body, .. } = tokio::time::timeout(CALL_TIMEOUT, run)
+                .await
+                .map_err(|_| ModelCallError::Timeout)?
+                .map_err(|error| failure(&error))?;
+            let ResponseBody::Complete(response) = body else {
+                return Err(ModelCallError::Unavailable);
+            };
+            let value = serde_json::to_value(response).map_err(|_| ModelCallError::Unavailable)?;
+            let vectors = vectors_of(&value, inputs.len()).ok_or(ModelCallError::Unavailable)?;
+            let tokens_in = value
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            Ok(EmbedReply { vectors, tokens_in })
         })
     }
 }
