@@ -31,6 +31,8 @@ use crate::CustomerWindow;
 pub trait RowSpend: Send + Sync {
     fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>>;
 
+    /// Authoritative window spend, zero after a successful read of an empty window,
+    /// and `None` if the spend could not be read.
     fn window<'a>(
         &'a self,
         counter: &'a SpendCounter,
@@ -100,13 +102,13 @@ impl SpendReader {
         }
     }
 
-    pub async fn current_window(&self, counter: &SpendCounter, start: &str) -> f64 {
+    pub async fn current_window(&self, counter: &SpendCounter, start: &str) -> Option<f64> {
         match self.read_cached_spend(counter).await {
-            Some(spend) => spend,
+            Some(spend) => Some(spend),
             None => match self.seed(counter, Some(start)).await {
-                Seed::Warm(current) => current,
-                Seed::FromRow { spend, seeded } => seeded.map_or(spend, Number::as_f64),
-                Seed::NoRow => 0.0,
+                Seed::Warm(current) => Some(current),
+                Seed::FromRow { spend, seeded } => Some(seeded.map_or(spend, Number::as_f64)),
+                Seed::NoRow => None,
             },
         }
     }

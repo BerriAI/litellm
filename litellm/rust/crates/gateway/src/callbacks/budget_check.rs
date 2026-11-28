@@ -600,14 +600,22 @@ impl BudgetCheck {
                         .current_window(&held.counter, &window.start)
                         .await
                 }
-                None => {
+                None => Some(
                     self.spend
                         .current(&held.counter, held.fallback_spend, Some(held.max_budget))
-                        .await
-                }
+                        .await,
+                ),
             }
         }))
-        .await;
+        .await
+        .into_iter()
+        .collect::<Option<Vec<_>>>();
+        let Some(spends) = spends else {
+            return Ok(Some(Verdict::Abort(Abort::new(
+                503,
+                "Budget window spend could not be verified",
+            ))));
+        };
         let mut checks = ordinary
             .clone()
             .zip(spends.iter().copied())
@@ -819,6 +827,18 @@ mod tests {
         }
     }
 
+    struct WindowSpend(Option<f64>);
+
+    impl RowSpend for WindowSpend {
+        fn stored<'a>(&'a self, _: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
+            Box::pin(async { None })
+        }
+
+        fn window<'a>(&'a self, _: &'a SpendCounter, _: &'a str) -> BoxFuture<'a, Option<f64>> {
+            Box::pin(async { self.0 })
+        }
+    }
+
     const MAX: f64 = 10.0;
 
     fn budget(max: f64, spend: f64) -> Budget {
@@ -994,6 +1014,44 @@ mod tests {
             Some(Verdict::Abort(abort)) => Some(refused(&abort)),
             Some(other) => panic!("the check answered {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::unreadable(None, Some(503))]
+    #[case::empty(Some(0.0), None)]
+    #[tokio::test]
+    async fn a_window_requires_a_successful_spend_read(
+        #[case] spend: Option<f64>,
+        #[case] status: Option<u16>,
+    ) {
+        let check = BudgetCheck::new(
+            SpendReader::new(
+                Arc::new(SpendCounters::new(None)),
+                Arc::new(WindowSpend(spend)),
+            ),
+            Arc::new(FreeModels::default()),
+        );
+        let now = jiff::Timestamp::now();
+        let window = BudgetWindow {
+            budget_duration: "1d".to_owned(),
+            max_budget: MAX,
+            reset_at: None,
+            window_start: Some(now),
+        };
+        let mut budgets = budgeted(&caller(Holds::default()));
+        budgets
+            .held
+            .push(held_window(windows::Entity::Key, "key", &window, now).unwrap());
+        let verdict = check
+            .pre_call(Some("held-model"), None, &budgets)
+            .await
+            .unwrap();
+        let actual = match verdict {
+            Some(Verdict::Abort(abort)) => Some(abort.status),
+            None => None,
+            Some(other) => panic!("the check answered {other:?}"),
+        };
+        assert_eq!(actual, status);
     }
 
     #[derive(Clone, Copy, Debug)]
