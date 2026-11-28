@@ -5,6 +5,7 @@ Unit tests for auth_utils functions related to rate limiting and customer ID ext
 import base64
 import logging
 import time
+import traceback
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Final, Optional
@@ -36,8 +37,10 @@ from litellm.proxy.auth.auth_utils import (
     get_project_model_tpm_limit,
     get_request_route_template,
     enforce_team_s3_bucket_allowlist,
+    is_authentication_failure,
     is_request_body_safe,
     pre_db_read_auth_checks,
+    refusals_fail_authentication,
 )
 from litellm.router import Router
 from litellm.types.utils import oauth_token_exchange_litellm_params, server_owned_wif_litellm_params
@@ -6715,3 +6718,15 @@ def test_chatgpt_model_configuration_reaches_role_authorization(
                 model="",
                 route=inference_route,
             )
+
+
+def test_a_refusal_before_authentication_is_marked_and_raised_as_it_was() -> None:
+    refusal: Final = HTTPException(status_code=403, detail="Access forbidden: IP address 203.0.113.9 not allowed.")
+    with pytest.raises(HTTPException) as raised:
+        with refusals_fail_authentication():
+            raise refusal
+    assert raised.value is refusal
+    assert is_authentication_failure(refusal)
+    assert [frame.name for frame in traceback.extract_tb(refusal.__traceback__)] == [
+        "test_a_refusal_before_authentication_is_marked_and_raised_as_it_was"
+    ]
