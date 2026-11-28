@@ -336,6 +336,9 @@ ENTRYPOINT ["/app/docker-entrypoint.sh"]
 
 FROM runtime AS final-standard
 
+FROM $LITELLM_FIPS_BUILD_IMAGE AS fips-scan
+RUN echo "FLAVOR=fips needs --build-context fips-scan=litellm/deploy/docker" >&2 && exit 1
+
 FROM runtime AS fips-check
 USER root
 RUN --mount=type=secret,id=cgr-token \
@@ -350,7 +353,7 @@ RUN for lib in "$(python -c 'import grpc._cython.cygrpc as m; print(m.__file__)'
       readelf -d "$lib" | grep -q 'NEEDED.*\[libssl\.so\.4\]' && ! nm -D --defined-only "$lib" | grep -qE ' (SSL|EVP|BIO)_' \
         || { echo "$lib does not use the image's FIPS OpenSSL"; exit 1; }; \
     done
-COPY litellm/deploy/docker/scan_bundled_crypto.sh litellm/deploy/docker/fips_elf_inventory.txt /fips-scan/
+COPY --from=fips-scan scan_bundled_crypto.sh fips_elf_inventory.txt /fips-scan/
 RUN chmod +x /fips-scan/scan_bundled_crypto.sh && \
     /fips-scan/scan_bundled_crypto.sh /app/.venv /opt/prisma /usr/local/bin
 

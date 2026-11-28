@@ -62,5 +62,3 @@ litellm/deploy/**
 litellm/deploy/docker/**
 !litellm/deploy/docker/build_admin_ui.sh
 !litellm/deploy/docker/docker-entrypoint.sh
-!litellm/deploy/docker/scan_bundled_crypto.sh
-!litellm/deploy/docker/fips_elf_inventory.txt
