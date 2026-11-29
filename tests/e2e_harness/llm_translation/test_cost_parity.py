@@ -1253,7 +1253,7 @@ def test_observe_creates_a_deployment_team_user_and_key_and_tears_them_down_in_r
 @pytest.mark.parametrize(
     ("failing", "drive", "sent"),
     [
-        pytest.param(frozenset(), _driver_that_fails, (*CREATED, *TORN_DOWN), id="driver_fails"),
+        pytest.param(frozenset[str](), _driver_that_fails, (*CREATED, *TORN_DOWN), id="driver_fails"),
         pytest.param(
             frozenset({"/key/generate"}),
             _answered_turn,
