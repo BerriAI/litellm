@@ -25,6 +25,7 @@ litellm-inference-messages = { path = "crates/inference-messages" }
 litellm-inference-chat = { path = "crates/inference-chat" }
 litellm-inference-ocr = { path = "crates/inference-ocr" }
 litellm-inference-testing = { path = "crates/inference-testing" }
+litellm-nference-decisions = { path = "crates/nference-decisions" }
 litellm-gateway = { path = "crates/gateway" }
 litellm-gateway-forward = { path = "crates/gateway-forward" }
 litellm-gateway-inference = { path = "crates/gateway-inference" }

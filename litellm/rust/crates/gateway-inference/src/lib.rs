@@ -7,6 +7,7 @@
 mod asked;
 mod caching;
 mod checked;
+mod decisions;
 mod error;
 mod group_usage;
 mod headers;
@@ -193,6 +194,10 @@ impl<H: Host> Gateway<H> {
 pub fn router<H: Host>(gateway: Arc<Gateway<H>>) -> Router {
     Router::new()
         .route("/v1/messages", post(messages::create::<H>))
+        .route("/decisions", post(decisions::decisions::<H>))
+        .route("/v1/decisions", post(decisions::decisions::<H>))
+        .route("/systemone", post(decisions::systemone::<H>))
+        .route("/v1/systemone", post(decisions::systemone::<H>))
         .route("/ocr", post(ocr::create::<H>))
         .route("/v1/ocr", post(ocr::create::<H>))
         .layer(axum::extract::DefaultBodyLimit::max(

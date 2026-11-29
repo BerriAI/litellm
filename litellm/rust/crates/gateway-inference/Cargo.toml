@@ -29,6 +29,7 @@ litellm-gateway-auth-core.workspace = true
 litellm-inference.workspace = true
 litellm-inference-messages.workspace = true
 litellm-inference-ocr.workspace = true
+litellm-nference-decisions.workspace = true
 litellm-host-http.workspace = true
 litellm-host.workspace = true
 litellm-http.workspace = true
@@ -57,6 +58,7 @@ veil.workspace = true
 
 [dev-dependencies]
 litellm-cost = { workspace = true, features = ["test-support"] }
+litellm-http = { workspace = true, features = ["test-support"] }
 litellm-redis-client.workspace = true
 litellm-redis-testing.workspace = true
 litellm-callbacks.workspace = true
