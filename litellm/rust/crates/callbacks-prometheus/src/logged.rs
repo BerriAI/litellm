@@ -1,7 +1,7 @@
 //! The contract fields Python's `custom_logger_v2/derivations.py` reads off a call's
-//! `StandardLoggingPayload`, read here off the payload document the gateway built for the hook, so
-//! a callback reads them from the one record the logging payload is built from. Each reads the
-//! payload's wire JSON as the Python derivation reads the payload dict.
+//! `StandardLoggingPayload`, read here off the payload document the Rust gateway built for the
+//! hook, so the logger reads them from the one record the logging payload is built from. Each
+//! reads the payload's wire JSON as the Python derivation reads the payload dict.
 
 use litellm_callbacks::{Field, FieldValues};
 use litellm_python_compat::truthy::json_truthy;
@@ -33,7 +33,7 @@ const LOGGED_KEY_MEMBERS: [(&str, &str); 20] = [
 
 const AUTH_METADATA: &str = "user_api_key_auth_metadata";
 /// The prefix of the headers the rate limiter adds to a response.
-pub(super) const LIMITER_HEADER_PREFIX: &str = "x-ratelimit-";
+pub const LIMITER_HEADER_PREFIX: &str = "x-ratelimit-";
 
 /// `KNOWN_REQUEST_SERVICE_TIERS` of `service_tier_utils.py`: the `ServiceTier` values and the
 /// tiers it adds.

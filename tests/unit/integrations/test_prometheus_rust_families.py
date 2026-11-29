@@ -3,15 +3,16 @@ settings from `families.json`, which this checks against the logger as it is now
 
 import json
 import math
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import Final, get_args
 
 import prometheus_client
 import pytest
-from prometheus_client import REGISTRY, CollectorRegistry
+from prometheus_client import REGISTRY
 
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.integrations.prometheus_helpers.native_store import NativeStore
 from litellm.types.integrations.prometheus import DEFINED_PROMETHEUS_METRICS, PrometheusMetricLabels
 
 DEFAULT_BUCKETS: Final = prometheus_client.Histogram.DEFAULT_BUCKETS
@@ -30,7 +31,12 @@ def fresh_registry() -> Generator[None]:
 def _declared(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, object]:
     captured: Final[list[Mapping[str, object]]] = []
 
-    def recording(metric_class: type, kind: str) -> type:
+    original: Final = NativeStore.factory
+
+    def factory(self: NativeStore, metric_class: type, logger: object, shares: bool) -> Callable[..., object]:
+        made: Final = original(self, metric_class, logger, shares)  # pyright: ignore[reportArgumentType]  # the logger passes itself
+        kind: Final = str(metric_class._type)  # pyright: ignore[reportAttributeAccessIssue]  # the client's own kind name
+
         def construct(*args: object, **kwargs: object) -> object:
             labelnames: Final = kwargs.get("labelnames") or ()
             entry: Final[dict[str, object]] = {
@@ -45,12 +51,11 @@ def _declared(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, object]:
                 bounds: Final = kwargs.get("buckets", DEFAULT_BUCKETS)
                 entry["buckets"] = [float(bound) for bound in bounds if not math.isinf(float(bound))]  # pyright: ignore[reportGeneralTypeIssues]  # buckets is iterable
             captured.append(entry)
-            return metric_class(*args, **{**kwargs, "registry": CollectorRegistry()})
+            return made(*args, **kwargs)
 
-        return construct  # pyright: ignore[reportReturnType]  # stands in for the class at its call sites
+        return construct
 
-    for name, kind in (("Counter", "counter"), ("Gauge", "gauge"), ("Histogram", "histogram")):
-        monkeypatch.setattr(prometheus_client, name, recording(getattr(prometheus_client, name), kind))
+    monkeypatch.setattr(NativeStore, "factory", factory)
     logger: Final = PrometheusLogger()
     metric_labels: Final[Mapping[str, Sequence[str]]] = {
         metric: list(logger.get_labels_for_metric(metric))
