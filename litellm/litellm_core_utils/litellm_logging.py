@@ -8979,8 +8979,8 @@ class StandardLoggingPayloadSetup:
     ) -> object:
         """A call id the client sent in x-litellm-call-id only correlates the client's own requests, so many of
         them can share it. Keyed on it, their spend log rows would collide and all but the first be dropped."""
-        headers: Final = proxy_server_request.get("headers")
-        if isinstance(headers, Mapping) and litellm_call_id and headers.get(LITELLM_CALL_ID_HEADER) == litellm_call_id:
+        headers: Final = as_str_mapping(proxy_server_request.get("headers")) or EMPTY_MAPPING
+        if litellm_call_id and headers.get(LITELLM_CALL_ID_HEADER) == litellm_call_id:
             return logging_obj.server_call_id
         return litellm_call_id
 
