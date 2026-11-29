@@ -1869,6 +1869,9 @@ if TYPE_CHECKING:
     from .llms.levanto.decisions.transformation import (
         LevantoDecisionsConfig as LevantoDecisionsConfig,
     )
+    from .llms.levanto.extraction.transformation import (
+        LevantoExtractionConfig as LevantoExtractionConfig,
+    )
     from .llms.openai.decisions.transformation import (
         OpenAIDecisionsConfig as OpenAIDecisionsConfig,
     )
