@@ -11,7 +11,7 @@ DOCKERIGNORE: Final = DOCKER_DIR / "Dockerfile.dockerignore"
 
 _FROM: Final = re.compile(r"^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?\s*$", re.MULTILINE | re.IGNORECASE)
 _COPY_FROM: Final = re.compile(r"--from=(\S+)")
-_ENTRYPOINT: Final = re.compile(r"^ENTRYPOINT\s", re.MULTILINE)
+_RUNNABLE: Final = re.compile(r"^(?:ENTRYPOINT|EXPOSE)\s", re.MULTILINE)
 
 
 def _pattern_regex(pattern: str) -> re.Pattern[str]:
@@ -63,18 +63,18 @@ def _fips_stages() -> Mapping[str, tuple[str, frozenset[str], bool]]:
             match.group(2) or f"stage {index}": (
                 match.group(1),
                 frozenset(_COPY_FROM.findall(body)),
-                bool(_ENTRYPOINT.search(body)),
+                bool(_RUNNABLE.search(body)),
             )
             for index, (match, body) in enumerate(zip(matches, bodies))
         }
     )
 
 
-def _sets_entrypoint(stages: Mapping[str, tuple[str, frozenset[str], bool]], name: str) -> bool:
+def _is_runnable(stages: Mapping[str, tuple[str, frozenset[str], bool]], name: str) -> bool:
     if name not in stages:
         return False
-    base, _, entrypoint = stages[name]
-    return entrypoint or _sets_entrypoint(stages, base)
+    base, _, runnable = stages[name]
+    return runnable or _is_runnable(stages, base)
 
 
 def _depends_on(stages: Mapping[str, tuple[str, frozenset[str], bool]], name: str, goal: str) -> bool:
@@ -88,9 +88,9 @@ def _depends_on(stages: Mapping[str, tuple[str, frozenset[str], bool]], name: st
 
 def test_every_runnable_fips_image_runs_the_fips_scan():
     stages: Final = _fips_stages()
-    runnable: Final = tuple(name for name in stages if _sets_entrypoint(stages, name))
+    runnable: Final = tuple(name for name in stages if _is_runnable(stages, name))
 
-    assert runnable, "no FLAVOR=fips stage sets an ENTRYPOINT"
+    assert runnable, "no FLAVOR=fips stage sets an ENTRYPOINT or EXPOSE"
     assert tuple(name for name in runnable if not _depends_on(stages, name, "fips-check")) == (), (
         "with FLAVOR=fips these targets build a runnable image without running fips-check"
     )
