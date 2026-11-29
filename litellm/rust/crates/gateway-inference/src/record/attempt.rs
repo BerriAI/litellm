@@ -355,7 +355,7 @@ mod tests {
             super::super::write(|entries| {
                 entries
                     .logged_request
-                    .record_attempt_body(&body, &[], false, 64)
+                    .record_attempt_body(&body, None, &[], false, 64)
             });
             let _ = super::super::attempt(&test_deployment("d1"), async {
                 Interceptors::<()>::before_provider_request(&Recorder, wire(), sent)

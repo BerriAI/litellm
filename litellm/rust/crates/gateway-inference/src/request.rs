@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::{
     body::Bytes,
     extract::{FromRequest, FromRequestParts, Multipart, Request},
@@ -21,6 +23,50 @@ pub(crate) struct Upload {
 /// whoever read the body before the route does not make the route parse it again.
 #[derive(Clone)]
 pub struct JsonObject(pub Map<String, Value>);
+
+/// The client's JSON object body, held once for the call's record, its route and its log. A
+/// change copies it only while another of them still holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientBody(Arc<Value>);
+
+impl ClientBody {
+    pub fn new(fields: Map<String, Value>) -> Self {
+        Self(Arc::new(Value::Object(fields)))
+    }
+
+    pub fn fields(&self) -> &Map<String, Value> {
+        match &*self.0 {
+            Value::Object(fields) => fields,
+            _ => unreachable!("a client body is built from an object"),
+        }
+    }
+
+    pub(crate) fn fields_mut(&mut self) -> &mut Map<String, Value> {
+        match Arc::make_mut(&mut self.0) {
+            Value::Object(fields) => fields,
+            _ => unreachable!("a client body is built from an object"),
+        }
+    }
+
+    /// The body as a value its readers share.
+    pub fn shared_value(&self) -> Arc<Value> {
+        Arc::clone(&self.0)
+    }
+
+    /// The body's own fields, copied only while another reader still holds it.
+    pub fn into_fields(self) -> Map<String, Value> {
+        match Arc::unwrap_or_clone(self.0) {
+            Value::Object(fields) => fields,
+            _ => unreachable!("a client body is built from an object"),
+        }
+    }
+}
+
+impl Default for ClientBody {
+    fn default() -> Self {
+        Self::new(Map::new())
+    }
+}
 
 pub struct RequestId(pub Option<String>);
 
@@ -221,5 +267,27 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), 413);
+    }
+
+    #[rstest]
+    fn a_client_body_is_copied_only_when_changed_while_shared() {
+        let mut body = ClientBody::new(Map::from_iter([("model".to_owned(), "m".into())]));
+        let unshared = Arc::as_ptr(&body.0);
+        body.fields_mut().insert("stream".to_owned(), true.into());
+        let logged = body.clone();
+        assert!(Arc::ptr_eq(&body.shared_value(), &logged.0));
+        body.fields_mut().remove("stream");
+        assert_eq!(
+            (
+                Arc::as_ptr(&logged.0) == unshared,
+                logged.fields().contains_key("stream"),
+                body.into_fields(),
+            ),
+            (
+                true,
+                true,
+                Map::from_iter([("model".to_owned(), "m".into())])
+            )
+        );
     }
 }
