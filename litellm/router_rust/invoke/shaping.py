@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     is_clientside_credential,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    picks_own_upstream,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
@@ -203,9 +204,6 @@ def merge_tools_from_deployment(
         )
 
 
-_CLIENTSIDE_UPSTREAM_KEYS: Final = ("api_base", "base_url")
-
-
 def _merged_extra_body(
     deployment_extra_body: object, request_extra_body: object
 ) -> dict[str, object] | None:  # mutable-ok: provider and cache code reads extra_body only when it is a plain dict
@@ -224,7 +222,7 @@ def merge_extra_body_from_deployment(
     """The request's ``extra_body`` with the deployment's fields on top, so a client adds fields but never drops
     or replaces one the deployment sets. A request that picks its own upstream keeps only its own ``extra_body``,
     since the deployment's fields were meant for the deployment's upstream."""
-    if any(key in kwargs for key in _CLIENTSIDE_UPSTREAM_KEYS):
+    if picks_own_upstream(kwargs):
         return
     merged: Final = _merged_extra_body(deployment_params.get("extra_body"), kwargs.get("extra_body"))
     if merged is not None:
