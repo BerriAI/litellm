@@ -9284,7 +9284,11 @@
         "resetFailed": "重置主题设置失败，请重试"
       },
       "title": "UI 主题",
-      "description": "使用自定义标志和网站图标，定制 LiteLLM 管理界面。",
+      "description": "自定义管理界面和 CLI 登录页面。",
+      "cliPlatformName": {
+        "label": "CLI 平台名称",
+        "hint": "显示在 CLI 登录页面上。留空则使用 LiteLLM。"
+      },
       "logoUrl": {
         "label": "自定义标志 URL",
         "hint": "输入自定义标志 URL，留空则使用默认标志"

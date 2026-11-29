@@ -9284,7 +9284,11 @@
         "resetFailed": "Failed to reset theme settings"
       },
       "title": "UI Theme",
-      "description": "Customize your LiteLLM admin dashboard with a custom logo and favicon.",
+      "description": "Customize the Admin UI and CLI sign-in pages.",
+      "cliPlatformName": {
+        "label": "CLI platform name",
+        "hint": "Shown on the CLI sign-in pages. Leave empty to use LiteLLM."
+      },
       "logoUrl": {
         "label": "Custom Logo URL",
         "hint": "Enter a URL for your custom logo or leave empty for default"

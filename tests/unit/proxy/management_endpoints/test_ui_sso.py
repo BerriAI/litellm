@@ -3122,6 +3122,32 @@ class TestStateRouting:
 class TestHTMLIntegration:
     """Test HTML rendering integration with CLI flow"""
 
+    @pytest.mark.parametrize("page", ("verification", "success"))
+    def test_cli_branding_is_rendered_as_text_and_image_urls_are_escaped(self, page: str) -> None:
+        from litellm.proxy.common_utils.banner import LITELLM_BANNER
+        from litellm.proxy.common_utils.html_forms.cli_sso_branding import CliSsoBranding
+        from litellm.proxy.common_utils.html_forms.cli_sso_success import render_cli_sso_success_page
+        from litellm.proxy.management_endpoints.ui_sso import _render_cli_sso_verification_page
+
+        branding = CliSsoBranding(
+            platform_name='Gateway <b>"A & B"</b>',
+            logo_url='https://example.com/logo.png?a=1&b="2"',
+            logo_url_dark='https://example.com/dark.png?a=1&b="2"',
+            favicon_url='https://example.com/icon.ico?a=1&b="2"',
+        )
+        html = (
+            _render_cli_sso_verification_page("/complete", "token", branding=branding)
+            if page == "verification"
+            else render_cli_sso_success_page(branding=branding)
+        )
+
+        assert 'Gateway <b>"A & B"</b>' not in html
+        assert html.count("Gateway &lt;b&gt;&quot;A &amp; B&quot;&lt;/b&gt;") == 2
+        assert 'src="https://example.com/logo.png?a=1&amp;b=&quot;2&quot;"' in html
+        assert 'srcset="https://example.com/dark.png?a=1&amp;b=&quot;2&quot;"' in html
+        assert 'rel="icon" href="https://example.com/icon.ico?a=1&amp;b=&quot;2&quot;"' in html
+        assert LITELLM_BANNER not in html
+
     def test_html_render_utils_import(self):
         """Test that HTML render utils can be imported correctly"""
         from litellm.proxy.common_utils.html_forms.cli_sso_success import (
@@ -3150,7 +3176,7 @@ class TestHTMLIntegration:
 
         html = render_cli_sso_success_page()
 
-        assert "You can now close this window and return to your terminal." in html
+        assert "You can close this window and return to your terminal." in html
         assert "Closing..." not in html
         assert "This window will close in" not in html
 
@@ -11584,4 +11610,3 @@ async def test_sso_sign_in_with_custom_values_missing_user_id_finds_the_existing
     )
 
     assert getattr(user, "user_id", None) == "idp-new"
-

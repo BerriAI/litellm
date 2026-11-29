@@ -107,6 +107,7 @@ from litellm.proxy.common_utils.admin_ui_utils import (
     is_admin_ui_disabled,
     show_missing_vars_in_env,
 )
+from litellm.proxy.common_utils.html_forms.cli_sso_branding import CliSsoBranding, resolve_cli_sso_branding
 from litellm.proxy.common_utils.html_forms.jwt_display_template import (
     jwt_display_template,
 )
@@ -157,6 +158,7 @@ from litellm.proxy.utils import (
 )
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import SSOConfigRepository
 from litellm.repositories.team_repository import TeamRepository
@@ -693,11 +695,35 @@ def _cli_poll_attribution_metadata_from_session(
     return {}
 
 
+async def _cli_sso_branding(request: Request) -> CliSsoBranding:
+    from litellm.proxy.proxy_server import prisma_client, proxy_config, store_model_in_db
+
+    asset_base_url: Final = get_custom_url(request_base_url=str(request.base_url))
+    settings: Final = proxy_config.litellm_settings
+    if prisma_client is not None and store_model_in_db and not settings.owned_by_config("ui_theme_config"):
+        from prisma.errors import PrismaError
+
+        try:
+            record: Final = await ConfigRepository(prisma_client, use_writer=True).get_param("litellm_settings")
+        except (PrismaError, ValueError):
+            verbose_proxy_logger.warning("Could not load the saved CLI sign-in theme", exc_info=True)
+        else:
+            section: Final = as_str_mapping(record.param_value) if record is not None else None
+            saved: Final = as_str_mapping(section.get("ui_theme_config")) if section is not None else None
+            if saved is not None:
+                return resolve_cli_sso_branding(saved, asset_base_url, use_environment=False)
+
+    theme: Final = as_str_mapping(settings.get("ui_theme_config")) or {}
+    return resolve_cli_sso_branding(theme, asset_base_url)
+
+
 def _render_cli_sso_verification_page(
     verify_url: str,
     browser_complete_token: str,
     prefill_user_code: str | None = None,
     team_choices: Sequence[tuple[str, str]] = (),
+    *,
+    branding: CliSsoBranding = CliSsoBranding(),
 ) -> str:
     escaped_verify_url: Final = escape(verify_url, quote=True)
     escaped_browser_complete_token: Final = escape(browser_complete_token, quote=True)
@@ -711,7 +737,9 @@ def _render_cli_sso_verification_page(
     <!doctype html>
     <html>
       <head>
-        <title>LiteLLM CLI Login</title>
+        <title>{branding.name_html} CLI Login</title>
+        <meta name="referrer" content="no-referrer">
+        {branding.favicon_html}
         <style>
           body {{
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -733,6 +761,8 @@ def _render_cli_sso_verification_page(
           }}
           h1 {{ font-size: 22px; margin: 0 0 12px; }}
           p {{ line-height: 1.5; margin: 0 0 18px; color: #334155; }}
+          .cli-brand-logo {{ display: block; max-width: 100%; max-height: 48px; margin-bottom: 8px; }}
+          .cli-brand-name {{ font-weight: 600; overflow-wrap: anywhere; }}
           label {{ display: block; font-weight: 600; margin-bottom: 8px; }}
           input {{
             box-sizing: border-box;
@@ -764,10 +794,17 @@ def _render_cli_sso_verification_page(
             font-weight: 600;
             cursor: pointer;
           }}
+          @media (prefers-color-scheme: dark) {{
+            body {{ background: #0f172a; color: #f8fafc; }}
+            main {{ background: #1e293b; border-color: #334155; }}
+            p {{ color: #e2e8f0; }}
+          }}
         </style>
       </head>
       <body>
         <main>
+          {branding.logo_html}
+          {f'<p class="cli-brand-name">{branding.name_html}</p>' if branding.platform_name else ""}
           <h1>Complete CLI Login</h1>
           <p>{instructions}</p>
           <form method="post" action="{escaped_verify_url}">
@@ -884,7 +921,7 @@ async def cli_sso_complete(request: Request, login_id: str):
         },
     )
 
-    html_content: Final = render_cli_sso_success_page()
+    html_content: Final = render_cli_sso_success_page(branding=await _cli_sso_branding(request))
     return HTMLResponse(content=html_content, status_code=200)
 
 
@@ -2709,6 +2746,7 @@ async def _complete_cli_sso_callback_session(
             browser_complete_token=browser_complete_token,
             prefill_user_code=prefill_user_code,
             team_choices=team_choices,
+            branding=await _cli_sso_branding(request),
         ),
         status_code=200,
     )

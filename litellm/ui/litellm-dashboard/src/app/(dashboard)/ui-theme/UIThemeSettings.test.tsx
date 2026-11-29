@@ -30,6 +30,12 @@ vi.mock("@/components/networking", () => ({
 const LOGO_PLACEHOLDER = "https://example.com/logo.png";
 const LOGO_DARK_PLACEHOLDER = "https://example.com/logo-dark.png";
 const FAVICON_PLACEHOLDER = "https://example.com/favicon.ico";
+const DEFAULT_PAYLOAD = {
+  logo_url: null,
+  logo_url_dark: null,
+  favicon_url: null,
+  cli_platform_name: null,
+};
 
 const okResponse = (values: Record<string, string | null> = {}) =>
   Promise.resolve({ ok: true, json: () => Promise.resolve({ values }) } as Response);
@@ -90,11 +96,13 @@ describe("UIThemeSettings", () => {
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
 
     await waitFor(() => expect(patchCalls()).toHaveLength(1));
-    expect(bodyOf(patchCalls()[0])).toEqual({
+    const payload = {
       logo_url: "https://a.test/logo.png",
       logo_url_dark: null,
       favicon_url: "https://a.test/fav.ico",
-    });
+      cli_platform_name: null,
+    };
+    expect(bodyOf(patchCalls()[0])).toEqual(payload);
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Theme settings updated successfully!"));
   });
 
@@ -118,6 +126,25 @@ describe("UIThemeSettings", () => {
     expect(bodyOf(patchCalls()[0]).logo_url_dark).toBe("https://a.test/logo-dark.png");
   });
 
+  it("loads, saves, and resets the CLI platform name", async () => {
+    const user = userEvent.setup();
+    fetchMock.mockImplementation(() => okResponse({ cli_platform_name: "Example Platform" }));
+    render(<UIThemeSettings userID="user-1" userRole="Admin" accessToken="sk-test" />);
+
+    const name = screen.getByRole("textbox", { name: "CLI platform name" });
+    await waitFor(() => expect(name).toHaveValue("Example Platform"));
+    fireEvent.change(name, { target: { value: "  Developer Gateway  " } });
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => expect(patchCalls()).toHaveLength(1));
+    expect(bodyOf(patchCalls()[0]).cli_platform_name).toBe("Developer Gateway");
+
+    await user.click(screen.getByRole("button", { name: "Reset to Default" }));
+    await waitFor(() => expect(patchCalls()).toHaveLength(2));
+    expect(bodyOf(patchCalls()[1]).cli_platform_name).toBeNull();
+    expect(name).toHaveValue("");
+  });
+
   it.each(["Save Changes", "Reset to Default"])(
     "should keep local logo routes out of settings and clear preview overrides with %s",
     async (action) => {
@@ -139,7 +166,7 @@ describe("UIThemeSettings", () => {
 
       await user.click(screen.getByRole("button", { name: action }));
       await waitFor(() => expect(patchCalls()).toHaveLength(1));
-      expect(bodyOf(patchCalls()[0])).toEqual({ logo_url: null, logo_url_dark: null, favicon_url: null });
+      expect(bodyOf(patchCalls()[0])).toEqual(DEFAULT_PAYLOAD);
 
       expect(setLogoUrl).toHaveBeenLastCalledWith(null);
       expect(setLogoUrlDark).toHaveBeenLastCalledWith(null);
@@ -174,7 +201,7 @@ describe("UIThemeSettings", () => {
     await user.click(screen.getByRole("button", { name: "Reset to Default" }));
 
     await waitFor(() => expect(patchCalls()).toHaveLength(1));
-    expect(bodyOf(patchCalls()[0])).toEqual({ logo_url: null, logo_url_dark: null, favicon_url: null });
+    expect(bodyOf(patchCalls()[0])).toEqual(DEFAULT_PAYLOAD);
     expect(screen.getByPlaceholderText(LOGO_PLACEHOLDER)).toHaveValue("");
     expect(screen.getByPlaceholderText(LOGO_DARK_PLACEHOLDER)).toHaveValue("");
     expect(screen.getByPlaceholderText(FAVICON_PLACEHOLDER)).toHaveValue("");

@@ -207,6 +207,11 @@ class UIThemeConfig(LiteLLMBaseModel):
         description="URL to custom favicon image. Must be an HTTP/HTTPS URL to a .ico, .png, or .svg file",
     )
 
+    cli_platform_name: str | None = Field(
+        default=None,
+        description="Platform name shown on the CLI sign-in pages. Leave unset to show LiteLLM.",
+    )
+
 
 class SettingsResponse(LiteLLMBaseModel):
     """Base response model for settings with values and schema information"""

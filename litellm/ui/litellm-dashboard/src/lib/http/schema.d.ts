@@ -53937,6 +53937,11 @@ export interface components {
          */
         UIThemeConfig: {
             /**
+             * Cli Platform Name
+             * @description Platform name shown on the CLI sign-in pages. Leave unset to show LiteLLM.
+             */
+            cli_platform_name?: string | null;
+            /**
              * Favicon Url
              * @description URL to custom favicon image. Must be an HTTP/HTTPS URL to a .ico, .png, or .svg file
              */

@@ -1,9 +1,10 @@
 from typing import Final
 
 from litellm.proxy.common_utils.banner import LITELLM_BANNER
+from litellm.proxy.common_utils.html_forms.cli_sso_branding import CliSsoBranding
 
 
-def render_cli_sso_success_page() -> str:
+def render_cli_sso_success_page(*, branding: CliSsoBranding = CliSsoBranding()) -> str:
     """
     Renders the CLI SSO authentication success page with minimal styling
 
@@ -11,13 +12,18 @@ def render_cli_sso_success_page() -> str:
         str: HTML content for the success page
     """
 
+    logo: Final = branding.logo_html
+    name: Final = branding.name_html
+    banner: Final = f'<div class="banner">{LITELLM_BANNER}</div>' if not (branding.platform_name or logo) else ""
     html_content: Final = f"""
     <!DOCTYPE html>
     <html lang="en">
     <head>
         <meta charset="UTF-8">
-        <title>CLI Authentication Successful - LiteLLM</title>
+        <title>CLI Authentication Successful - {name}</title>
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <meta name="referrer" content="no-referrer">
+        {branding.favicon_html}
         <style>
             body {{
                 font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
@@ -49,6 +55,13 @@ def render_cli_sso_success_page() -> str:
                 font-size: 24px;
                 font-weight: 600;
                 color: #1e293b;
+                overflow-wrap: anywhere;
+            }}
+            .cli-brand-logo {{
+                display: block;
+                max-width: 100%;
+                max-height: 48px;
+                margin: 0 auto 8px;
             }}
             
             h1 {{
@@ -101,42 +114,6 @@ def render_cli_sso_success_page() -> str:
                 margin-right: 8px;
             }}
             
-            .success-box p {{
-                color: #64748b;
-                margin: 8px 0;
-                line-height: 1.5;
-                font-size: 14px;
-            }}
-
-            .instructions {{
-                background-color: #f8fafc;
-                border-radius: 6px;
-                padding: 20px;
-                margin-bottom: 20px;
-                border: 1px solid #e2e8f0;
-            }}
-            
-            .instructions-header {{
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                margin-bottom: 12px;
-                color: #1e293b;
-                font-weight: 600;
-                font-size: 16px;
-            }}
-            
-            .instructions-header svg {{
-                margin-right: 8px;
-            }}
-            
-            .instructions p {{
-                color: #64748b;
-                margin: 8px 0;
-                line-height: 1.5;
-                font-size: 14px;
-            }}
-
             .status {{
                 color: #64748b;
                 font-size: 14px;
@@ -146,17 +123,26 @@ def render_cli_sso_success_page() -> str:
                 border-radius: 6px;
                 border: 1px solid #e2e8f0;
             }}
+
+            @media (prefers-color-scheme: dark) {{
+                body {{ background: #0f172a; }}
+                .container {{ background: #1e293b; }}
+                .logo, h1, .success-header {{ color: #f8fafc; }}
+                .subtitle, .banner, .status {{ color: #e2e8f0; }}
+                .banner, .success-box, .status {{ background: #0f172a; border-color: #334155; }}
+            }}
         </style>
     </head>
     <body>
         <div class="container">
             <div class="logo-container">
+                {logo}
                 <div class="logo">
-                    🚅 LiteLLM
+                    {name}
                 </div>
             </div>
             
-            <div class="banner">{LITELLM_BANNER}</div>
+            {banner}
             
             <h1>Authentication Successful!</h1>
             <p class="subtitle">Your CLI authentication is complete.</p>
@@ -169,23 +155,9 @@ def render_cli_sso_success_page() -> str:
                     </svg>
                     CLI Authentication Complete
                 </div>
-                <p>Your LiteLLM CLI has been successfully authenticated and is ready to use.</p>
             </div>
             
-            <div class="instructions">
-                <div class="instructions-header">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <circle cx="12" cy="12" r="10"></circle>
-                        <line x1="12" y1="16" x2="12" y2="12"></line>
-                        <line x1="12" y1="8" x2="12.01" y2="8"></line>
-                    </svg>
-                    Next Steps
-                </div>
-                <p>Return to your terminal - the CLI will automatically detect the successful authentication.</p>
-                <p>You can now use LiteLLM CLI commands with your authenticated session.</p>
-            </div>
-            
-            <div class="status">You can now close this window and return to your terminal.</div>
+            <div class="status">You can close this window and return to your terminal.</div>
         </div>
 
         <script>
