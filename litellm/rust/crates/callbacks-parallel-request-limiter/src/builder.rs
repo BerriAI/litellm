@@ -1,4 +1,7 @@
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use litellm_python_compat::truthy::json_truthy;
 use serde::Deserialize;
@@ -6,7 +9,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     arithmetic::{ArithmeticError, AuthFacts, auth_descriptors},
-    descriptor::{PROJECT_ITPM, PROJECT_OTPM, PTU_TEAM, python_text},
+    descriptor::{
+        ITPM_KEYS, KEY_ITPM, KEY_OTPM, OTPM_KEYS, PROJECT_ITPM, PROJECT_OTPM, PTU_TEAM, TEAM_ITPM,
+        TEAM_OTPM, python_text,
+    },
     ptu::Ceiling,
     python::{hash_error, stringified, type_name},
     state::RateLimitedModel,
@@ -29,10 +35,16 @@ pub enum BuildError {
 pub struct AuthMetadata {
     pub key_model_rpm_limit: Value,
     pub key_model_tpm_limit: Value,
+    pub key_model_itpm_limit: Value,
+    pub key_model_otpm_limit: Value,
     pub key_tag_rpm_limit: Value,
     pub model_max_budget: Value,
     pub team_model_rpm_limit: Value,
     pub team_model_tpm_limit: Value,
+    pub team_model_itpm_limit: Value,
+    pub team_model_otpm_limit: Value,
+    /// The team's models whose cache-read prompt tokens count against `team_model_tpm_limit`.
+    pub team_model_tpm_limit_counts_cached_tokens: BTreeMap<String, bool>,
     pub organization_model_rpm_limit: Value,
     pub organization_model_tpm_limit: Value,
     pub project_model_rpm_limit: Value,
@@ -116,6 +128,8 @@ pub struct Request<'a> {
 
 pub struct Built {
     pub descriptors: Vec<Value>,
+    /// The team model scopes that count cache-read prompt tokens against their TPM limit.
+    pub cached_counting_scopes: BTreeSet<(String, String)>,
     pub ptu_ceiling: Option<Ceiling>,
 }
 
@@ -537,6 +551,28 @@ impl Request<'_> {
             .collect()
     }
 
+    fn cached_counting_scopes(&self) -> BTreeSet<(String, String)> {
+        let counts = &self.metadata.team_model_tpm_limit_counts_cached_tokens;
+        self.lookups
+            .candidates
+            .iter()
+            .filter_map(|candidate| self.model(candidate))
+            .filter(|model| {
+                counts
+                    .get(&model.requested)
+                    .or_else(|| counts.get(&model.group))
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .map(|model| {
+                (
+                    "model_per_team".to_owned(),
+                    format!("{}:{}", text(self.attribute("team_id")), model.group),
+                )
+            })
+            .collect()
+    }
+
     fn model_per_team(&self, candidate: &str) -> Result<Option<Value>, BuildError> {
         let Some(model) = self.model(candidate) else {
             return Ok(None);
@@ -688,25 +724,67 @@ impl Request<'_> {
         )
     }
 
-    fn project_io(&self) -> Result<Vec<Value>, BuildError> {
-        let project = self.attribute("project_id");
-        if project.is_null() {
-            return Ok(Vec::new());
-        }
+    fn io(&self) -> Result<Vec<Value>, BuildError> {
+        let metadata = self.metadata;
+        let scopes = [
+            (
+                "project_id",
+                [
+                    (
+                        PROJECT_ITPM,
+                        &metadata.project_model_itpm_limit,
+                        &Value::Null,
+                    ),
+                    (
+                        PROJECT_OTPM,
+                        &metadata.project_model_otpm_limit,
+                        &Value::Null,
+                    ),
+                ],
+            ),
+            (
+                "api_key",
+                [
+                    (KEY_ITPM, &metadata.key_model_itpm_limit, &Value::Null),
+                    (KEY_OTPM, &metadata.key_model_otpm_limit, &Value::Null),
+                ],
+            ),
+            (
+                "team_id",
+                [
+                    (
+                        TEAM_ITPM,
+                        &metadata.team_model_itpm_limit,
+                        &metadata.key_model_itpm_limit,
+                    ),
+                    (
+                        TEAM_OTPM,
+                        &metadata.team_model_otpm_limit,
+                        &metadata.key_model_otpm_limit,
+                    ),
+                ],
+            ),
+        ];
+        let models = self.scoped_models();
         let mut found = Vec::new();
-        for model in self.scoped_models() {
-            let value = format!("{}:{}", text(project), model.group);
-            let itpm = limit_in(&self.metadata.project_model_itpm_limit, &model)?;
-            let otpm = limit_in(&self.metadata.project_model_otpm_limit, &model)?;
-            for (key, limit) in [(PROJECT_ITPM, itpm), (PROJECT_OTPM, otpm)] {
-                if !limit.is_null() {
-                    found.push(descriptor(
-                        key,
-                        Value::String(value.clone()),
-                        Value::Null,
-                        limit,
-                        self.window_size,
-                    ));
+        for (attribute, limits) in scopes {
+            let entity = self.attribute(attribute);
+            if entity.is_null() {
+                continue;
+            }
+            for model in &models {
+                let value = format!("{}:{}", text(entity), model.group);
+                for (key, configured, own) in limits {
+                    let limit = self.inherited_team_limit(model, configured, own.clone())?;
+                    if !limit.is_null() {
+                        found.push(descriptor(
+                            key,
+                            Value::String(value.clone()),
+                            Value::Null,
+                            limit,
+                            self.window_size,
+                        ));
+                    }
                 }
             }
         }
@@ -789,19 +867,20 @@ impl Request<'_> {
             coalesce(descriptors)?
         };
         descriptors.extend(self.project_models()?);
-        descriptors.extend(self.project_io()?);
+        descriptors.extend(self.io()?);
         descriptors.extend(auth.organization);
         descriptors.extend(self.organization_models()?);
         descriptors.extend(self.tags_from_database());
         Ok(Built {
             descriptors,
+            cached_counting_scopes: self.cached_counting_scopes(),
             ptu_ceiling,
         })
     }
 }
 
 /// The descriptor keys a router fallback target reserves: every limit scoped to one model.
-pub const FALLBACK_TARGET_KEYS: [&str; 13] = [
+pub const FALLBACK_TARGET_KEYS: [&str; 19] = [
     "model_per_key",
     "model_per_team",
     "model_per_end_user",
@@ -809,12 +888,18 @@ pub const FALLBACK_TARGET_KEYS: [&str; 13] = [
     "model_per_project",
     PROJECT_ITPM,
     PROJECT_OTPM,
+    KEY_ITPM,
+    KEY_OTPM,
+    TEAM_ITPM,
+    TEAM_OTPM,
     "model_per_customer_org",
     "model_per_customer_team",
     "model_per_customer_member",
     "model_per_app",
     "model_per_app_customer_org",
     "model_per_app_customer_member",
+    "model_per_app_group",
+    "model_per_app_group_customer_org",
 ];
 const MODEL_SCOPED_PREFIX: &str = "model_per_";
 const SKILL_HUB_PUBLISH: &str = "skill_hub_publish";
@@ -851,10 +936,12 @@ pub enum Selection {
     Request,
     /// The per-model limits a router fallback target reserves.
     FallbackTarget,
-    /// The token windows one Responses WebSocket turn is checked against.
+    /// The token windows one WebSocket turn is checked against.
     SocketTurn {
         #[serde(default)]
         agent_windows: Vec<Value>,
+        #[serde(default)]
+        project_io: bool,
     },
     /// The project ITPM and OTPM quotas of the requested model.
     ProjectIo,
@@ -896,8 +983,18 @@ fn keyed(descriptor: &Value, keys: &[&str]) -> bool {
 }
 
 /// Each descriptor's token window alone, for the turns of a socket that took its slot and RPM at
-/// admission. Project IO and PTU budgets are charged by their own paths, so they are left out.
-pub fn socket_turn_tpm_windows(built: Vec<Value>, agent_windows: &[Value]) -> Vec<Value> {
+/// admission. PTU budgets are charged by their own path, and so is project IO unless the turns
+/// charge it themselves, so those are left out.
+pub fn socket_turn_tpm_windows(
+    built: Vec<Value>,
+    agent_windows: &[Value],
+    project_io: bool,
+) -> Vec<Value> {
+    let uncounted: Vec<&str> = if project_io {
+        vec![PTU_TEAM]
+    } else {
+        [&ITPM_KEYS[..], &OTPM_KEYS[..], &[PTU_TEAM]].concat()
+    };
     let built_scopes: Vec<(Value, Value)> = built.iter().map(identity).collect();
     built
         .iter()
@@ -906,7 +1003,7 @@ pub fn socket_turn_tpm_windows(built: Vec<Value>, agent_windows: &[Value]) -> Ve
                 .iter()
                 .filter(|window| !built_scopes.contains(&identity(window))),
         )
-        .filter(|descriptor| !keyed(descriptor, &[PROJECT_ITPM, PROJECT_OTPM, PTU_TEAM]))
+        .filter(|descriptor| !keyed(descriptor, &uncounted))
         .filter_map(|descriptor| {
             let tokens = rate_limit_member(descriptor, "tokens_per_unit");
             (!tokens.is_null()).then(|| {
@@ -1099,11 +1196,15 @@ impl Request<'_> {
                 .into_iter()
                 .filter(|descriptor| keyed(descriptor, &FALLBACK_TARGET_KEYS))
                 .collect()),
-            Selection::SocketTurn { agent_windows } => Ok(socket_turn_tpm_windows(
+            Selection::SocketTurn {
+                agent_windows,
+                project_io,
+            } => Ok(socket_turn_tpm_windows(
                 self.build()?.descriptors,
                 agent_windows,
+                *project_io,
             )),
-            Selection::ProjectIo => self.project_io(),
+            Selection::ProjectIo => self.io(),
             Selection::SubCall => {
                 let (mut descriptors, organization) = self.base()?;
                 descriptors.extend(self.project_models()?);
@@ -1222,6 +1323,88 @@ mod tests {
                     60
                 ),
             ]
+        );
+    }
+
+    fn io_metadata() -> AuthMetadata {
+        AuthMetadata {
+            key_model_itpm_limit: json!({"gpt-4o": 7}),
+            key_model_otpm_limit: json!({"gpt-4o": 5}),
+            team_model_otpm_limit: json!({"gpt-4o": 20}),
+            ..AuthMetadata::default()
+        }
+    }
+
+    #[rstest]
+    #[case::a_key_with_its_own_output_limit_is_not_held_to_its_teams(
+        json!({"api_key": "k", "team_id": "t"}),
+        vec![
+            descriptor("model_per_key_itpm", json!("k:gpt-4o"), json!(null), json!(7), 60),
+            descriptor("model_per_key_otpm", json!("k:gpt-4o"), json!(null), json!(5), 60),
+        ],
+    )]
+    #[case::a_key_without_a_team_has_no_team_counter(
+        json!({"api_key": "k"}),
+        vec![
+            descriptor("model_per_key_itpm", json!("k:gpt-4o"), json!(null), json!(7), 60),
+            descriptor("model_per_key_otpm", json!("k:gpt-4o"), json!(null), json!(5), 60),
+        ],
+    )]
+    fn key_and_team_input_and_output_limits_build_their_own_descriptors(
+        #[case] auth: Value,
+        #[case] expected: Vec<Value>,
+    ) {
+        assert_eq!(
+            built(auth, io_metadata(), &lookups(&["gpt-4o"]), "gpt-4o"),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::no_limit_of_its_own_inherits_both_directions(
+        json!(null),
+        json!(null),
+        vec![
+            descriptor("model_per_team_itpm", json!("t:gpt-4o"), json!(null), json!(30), 60),
+            descriptor("model_per_team_otpm", json!("t:gpt-4o"), json!(null), json!(20), 60),
+        ],
+    )]
+    #[case::its_own_input_limit_still_inherits_the_output_limit(
+        json!({"gpt-4o": 7}),
+        json!(null),
+        vec![
+            descriptor("model_per_key_itpm", json!("k:gpt-4o"), json!(null), json!(7), 60),
+            descriptor("model_per_team_otpm", json!("t:gpt-4o"), json!(null), json!(20), 60),
+        ],
+    )]
+    #[case::its_own_limit_for_another_model_inherits_both_directions(
+        json!({"other": 7}),
+        json!({"other": 5}),
+        vec![
+            descriptor("model_per_team_itpm", json!("t:gpt-4o"), json!(null), json!(30), 60),
+            descriptor("model_per_team_otpm", json!("t:gpt-4o"), json!(null), json!(20), 60),
+        ],
+    )]
+    fn a_key_inherits_the_team_input_and_output_limits_it_does_not_set_itself(
+        #[case] key_itpm: Value,
+        #[case] key_otpm: Value,
+        #[case] expected: Vec<Value>,
+    ) {
+        let metadata = AuthMetadata {
+            key_model_itpm_limit: key_itpm,
+            key_model_otpm_limit: key_otpm,
+            team_model_itpm_limit: json!({"gpt-4o": 30}),
+            team_model_otpm_limit: json!({"gpt-4o": 20}),
+            ..AuthMetadata::default()
+        };
+        assert_eq!(
+            built(
+                json!({"api_key": "k", "team_id": "t"}),
+                metadata,
+                &lookups(&["gpt-4o"]),
+                "gpt-4o"
+            ),
+            expected
         );
     }
 
