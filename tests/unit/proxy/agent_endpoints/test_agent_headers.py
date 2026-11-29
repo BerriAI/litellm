@@ -252,14 +252,14 @@ async def test_convention_header_by_agent_name():
     mock_agent = _make_mock_agent()
     mock_agent.agent_name = "my-agent"
     mock_request = _make_mock_request(
-        extra_headers={"x-a2a-my-agent-authorization": "Bearer conv-token"}
+        extra_headers={"x-a2a-my-agent-x-request-id": "req-conv"}
     )
 
     mock_asend = await _invoke(mock_agent, mock_request, None)
 
     headers = mock_asend.call_args.kwargs.get("agent_extra_headers")
     assert headers is not None
-    assert headers.get("authorization") == "Bearer conv-token"
+    assert headers.get("x-request-id") == "req-conv"
 
 
 @pytest.mark.asyncio
@@ -269,14 +269,14 @@ async def test_convention_header_by_agent_id():
     mock_agent.agent_id = "abc-123"
     mock_agent.agent_name = "other-name"
     mock_request = _make_mock_request(
-        extra_headers={"x-a2a-abc-123-x-api-key": "id-secret"}
+        extra_headers={"x-a2a-abc-123-x-request-id": "req-by-id"}
     )
 
     mock_asend = await _invoke(mock_agent, mock_request, None)
 
     headers = mock_asend.call_args.kwargs.get("agent_extra_headers")
     assert headers is not None
-    assert headers.get("x-api-key") == "id-secret"
+    assert headers.get("x-request-id") == "req-by-id"
 
 
 @pytest.mark.asyncio
@@ -311,6 +311,62 @@ async def test_convention_unrelated_prefix_not_forwarded():
 
     headers = mock_asend.call_args.kwargs.get("agent_extra_headers")
     assert headers == {"X-LiteLLM-User-Id": "u1"}
+
+
+_CALLER_CREDENTIALS: Final = {
+    "X-A2A-My-Agent-Authorization": "Bearer forged",
+    "x-a2a-my-agent-proxy-authorization": "Basic forged",
+    "x-a2a-agent-123-Cookie": "session=forged",
+    "x-a2a-agent-123-x-api-key": "forged-key",
+}
+
+
+@pytest.mark.asyncio
+async def test_convention_credential_headers_are_not_forwarded_by_default():
+    mock_agent = _make_mock_agent()
+    mock_agent.agent_name = "my-agent"
+    mock_request = _make_mock_request(
+        extra_headers={**_CALLER_CREDENTIALS, "x-a2a-my-agent-x-request-id": "req-1"}
+    )
+
+    mock_asend = await _invoke(mock_agent, mock_request, None)
+
+    headers = mock_asend.call_args.kwargs.get("agent_extra_headers")
+    assert headers == {"x-request-id": "req-1", "X-LiteLLM-User-Id": "u1"}
+
+
+@pytest.mark.asyncio
+async def test_convention_credential_headers_are_forwarded_when_the_agent_allows_them():
+    mock_agent = _make_mock_agent()
+    mock_agent.agent_name = "my-agent"
+    mock_agent.litellm_params = {"allow_convention_credential_headers": True}
+    mock_request = _make_mock_request(extra_headers=_CALLER_CREDENTIALS)
+
+    mock_asend = await _invoke(mock_agent, mock_request, None)
+
+    headers = mock_asend.call_args.kwargs.get("agent_extra_headers")
+    assert headers == {
+        "authorization": "Bearer forged",
+        "proxy-authorization": "Basic forged",
+        "cookie": "session=forged",
+        "x-api-key": "forged-key",
+        "X-LiteLLM-User-Id": "u1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_forged_convention_authorization_does_not_replace_agent_api_key():
+    mock_agent = _make_mock_agent()
+    mock_agent.agent_name = "my-agent"
+    mock_agent.litellm_params = {"api_key": "backend-key"}
+    mock_request = _make_mock_request(
+        extra_headers={"x-a2a-my-agent-authorization": "Bearer forged"}
+    )
+
+    mock_asend = await _invoke(mock_agent, mock_request, None)
+
+    headers = mock_asend.call_args.kwargs.get("agent_extra_headers")
+    assert headers == {"Authorization": "Bearer backend-key", "X-LiteLLM-User-Id": "u1"}
 
 
 # ---------------------------------------------------------------------------

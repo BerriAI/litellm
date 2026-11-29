@@ -200,6 +200,9 @@ def _validate_push_notification_url(url: str) -> None:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+_CALLER_CREDENTIAL_HEADERS: Final = frozenset({"authorization", "proxy-authorization", "cookie", "x-api-key"})
+
+
 def _caller_identity_headers(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
     """The human behind this call. An agent key acting for an invoking user forwards that user, not
     itself, so a chain of agents stays capped at what the original caller may reach."""
@@ -999,12 +1002,13 @@ async def invoke_agent_a2a(
 
         # 2. Convention-based forwarding: x-a2a-{agent_id_or_name}-{header_name}
         #    Matches both agent_id (UUID) and agent_name (alias), case-insensitive.
+        allow_caller_credentials: Final = litellm_params.get("allow_convention_credential_headers") is True
         for alias in (agent.agent_id.lower(), agent.agent_name.lower()):
             prefix = f"x-a2a-{alias}-"
             for key, val in normalized.items():
                 if key.startswith(prefix):
                     header_name = key[len(prefix) :]
-                    if header_name:
+                    if header_name and (allow_caller_credentials or header_name not in _CALLER_CREDENTIAL_HEADERS):
                         dynamic_headers[header_name] = val
 
         merged_agent_headers: Final = merge_agent_headers(

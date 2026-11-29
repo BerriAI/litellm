@@ -182,31 +182,31 @@ async def test_static_headers_do_not_leak_between_agents():
 @pytest.mark.asyncio
 async def test_convention_header_only_matches_own_agent():
     """
-    Client sends x-a2a-agent-a-authorization: Bearer for-a.
+    Client sends x-a2a-agent-a-x-request-id: for-a.
     When invoking agent-b, that header must NOT be forwarded.
     """
     agent_b = _make_agent("id-b", "agent-b")
     # Request carries a header scoped to agent-a, not agent-b
-    req = _make_request(extra_headers={"x-a2a-agent-a-authorization": "Bearer for-a"})
+    req = _make_request(extra_headers={"x-a2a-agent-a-x-request-id": "for-a"})
 
     headers_b = await _invoke_agent(agent_b, req)
 
-    assert headers_b is None or "authorization" not in (headers_b or {})
+    assert headers_b is None or "x-request-id" not in (headers_b or {})
 
 
 @pytest.mark.asyncio
 async def test_convention_header_matches_own_agent():
     """
-    Client sends x-a2a-agent-b-authorization: Bearer for-b.
+    Client sends x-a2a-agent-b-x-request-id: for-b.
     When invoking agent-b, that header IS forwarded.
     """
     agent_b = _make_agent("id-b", "agent-b")
-    req = _make_request(extra_headers={"x-a2a-agent-b-authorization": "Bearer for-b"})
+    req = _make_request(extra_headers={"x-a2a-agent-b-x-request-id": "for-b"})
 
     headers_b = await _invoke_agent(agent_b, req)
 
     assert headers_b is not None
-    assert headers_b.get("authorization") == "Bearer for-b"
+    assert headers_b.get("x-request-id") == "for-b"
 
 
 @pytest.mark.asyncio
