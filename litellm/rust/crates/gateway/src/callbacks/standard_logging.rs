@@ -170,18 +170,16 @@ fn error(
     }
 }
 
-/// The cost of a served call as its route settled it, `None` when the route left it unpriced,
+/// The cost a served call is charged, as its `Charge` holds it, `None` when the route left it unpriced,
 /// and the `cost_breakdown` `store_receipt_breakdown` stores for a call the route priced. A
 /// provider's own figure is taken as `response_cost_calculator` takes `_provider_reported_cost`,
 /// with no breakdown.
 fn settled_cost(entries: &CallState) -> Option<(f64, Option<Value>)> {
-    entries.served()?;
-    let priced = match entries.attempt.as_ref()?.cost.as_ref()? {
+    let priced = match entries.served()?.charge.cost.as_ref()? {
         Settled::Reported { amount } => return Some((amount.as_f64()?, None)),
         Settled::Priced(priced) => &**priced,
-        Settled::Metered(meter) => meter.settled()?,
         Settled::CacheHit => return Some((0.0, None)),
-        Settled::Deferred => return None,
+        Settled::Metered(_) | Settled::Deferred => return None,
     };
     Some((priced.receipt.total, Some(cost_breakdown(priced))))
 }
@@ -493,10 +491,9 @@ mod tests {
         receipt::{Breakdown, Receipt},
     };
     use litellm_gateway_inference::{
-        CallType, ServedCall,
+        CallType, Charge, ServedCall,
         record::{self, CallRecord, LoggedRequest, RequestFacts},
     };
-    use litellm_host::interceptors::StreamMeter;
     use litellm_router_core::DeploymentSpec;
     use litellm_standard_logging::{
         ExceptionClass, LoggedException, RateLimitCategory, messages_response::StreamedMessage,
@@ -595,15 +592,15 @@ mod tests {
             .stream()
             .then(|| entries.start() + Duration::from_millis(750));
         entries.served_message = Some(message);
-        entries.attempt = Some(AttemptRecord {
-            cost: Some(Settled::Priced(Box::new(priced(Breakdown::default())))),
-            ..sent_to_the_provider(deployment)
-        });
+        entries.attempt = Some(sent_to_the_provider(deployment));
         entries.serve(ServedCall {
             model_group: MODEL_GROUP.to_owned(),
             deployment: deployment.clone(),
             response_id: Some("msg_01".to_owned()),
-            usage: None,
+            charge: Charge {
+                usage: None,
+                cost: Some(Settled::Priced(Box::new(priced(Breakdown::default())))),
+            },
             first_event,
         });
     }
@@ -676,12 +673,14 @@ mod tests {
         error_str: String,
         headers: Vec<(String, String)>,
     ) {
-        entries.failure = Some(CallFailure::Raised {
-            exception,
-            error_str,
-            headers,
-        });
-        entries.fail();
+        entries.fail(
+            CallFailure::Raised {
+                exception,
+                error_str,
+                headers,
+            },
+            None,
+        );
     }
 
     fn provider_4xx(entries: &mut CallState, deployment: &Arc<Deployment>) {
@@ -971,8 +970,14 @@ mod tests {
     }
 
     fn costed_as(entries: &mut CallState, cost: Option<Settled>) {
-        if let Some(attempt) = entries.attempt.as_mut() {
-            attempt.cost = cost;
+        if let Some(served) = entries.served().cloned() {
+            entries.serve(ServedCall {
+                charge: Charge {
+                    cost,
+                    ..served.charge.clone()
+                },
+                ..served
+            });
         }
     }
 
@@ -983,19 +988,21 @@ mod tests {
 
     fn metered_disconnected(entries: &mut CallState, deployment: &Arc<Deployment>) {
         disconnected(entries, deployment);
-        let meter = StreamMeter::default();
-        meter.settle(PricedCost {
-            output_tokens: Some(5),
-            ..priced(Breakdown::default())
-        });
-        costed_as(entries, Some(Settled::Metered(meter)));
+        costed_as(
+            entries,
+            Some(Settled::Priced(Box::new(PricedCost {
+                output_tokens: Some(5),
+                ..priced(Breakdown::default())
+            }))),
+        );
     }
 
     fn metered_settled(entries: &mut CallState, deployment: &Arc<Deployment>) {
         stream_success(entries, deployment);
-        let meter = StreamMeter::default();
-        meter.settle(priced(Breakdown::default()));
-        costed_as(entries, Some(Settled::Metered(meter)));
+        costed_as(
+            entries,
+            Some(Settled::Priced(Box::new(priced(Breakdown::default())))),
+        );
     }
 
     fn reported(entries: &mut CallState, deployment: &Arc<Deployment>) {
