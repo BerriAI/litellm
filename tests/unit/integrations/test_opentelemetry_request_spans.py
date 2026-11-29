@@ -259,3 +259,32 @@ def test_trace_agent_uses_a_cached_otel_subclass(configured: bool, monkeypatch: 
 
     (span,) = exporter.get_finished_spans()
     assert span.name == "pipeline"
+
+
+@pytest.mark.parametrize("preferred", ("otel", "lens"))
+def test_trace_agent_prefers_the_standard_exporter_over_an_earlier_preset(
+    preferred: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preset_exporter: Final = InMemorySpanExporter()
+    preset_provider: Final = TracerProvider()
+    preset_provider.add_span_processor(SimpleSpanProcessor(preset_exporter))
+    preset: Final = ArizeLogger(
+        config=OpenTelemetryConfig(exporter=preset_exporter), callback_name="arize", tracer_provider=preset_provider
+    )
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    callback: Final = OpenTelemetry(
+        config=OpenTelemetryConfig(exporter=exporter), callback_name=preferred, tracer_provider=provider
+    )
+    monkeypatch.setattr(litellm, "callbacks", ["arize"])
+    monkeypatch.setattr(litellm, "success_callback", [preferred])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [preset, callback])
+
+    with litellm.trace_agent("pipeline"):
+        pass
+
+    (span,) = exporter.get_finished_spans()
+    assert span.name == "pipeline"
+    assert preset_exporter.get_finished_spans() == ()

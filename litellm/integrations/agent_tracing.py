@@ -33,6 +33,18 @@ def _get_agent_tracer() -> Tracer:
         if isinstance(logger, (OpenTelemetry, OpenTelemetryV2))
     )
 
+    def callback_priority(configured: object) -> int:
+        name: Final = (
+            (configured.callback_name or "otel")
+            if isinstance(configured, (OpenTelemetry, OpenTelemetryV2))
+            else configured
+        )
+        if not isinstance(name, str):
+            return 2
+        if name == "lens":
+            return 0
+        return 1 if name == "otel" else 2
+
     def resolve_tracer(configured: object) -> Tracer | None:
         if isinstance(configured, (OpenTelemetry, OpenTelemetryV2)):
             return configured.tracer
@@ -55,11 +67,11 @@ def _get_agent_tracer() -> Tracer:
         *litellm.success_callback,
         *litellm._async_success_callback,  # pyright: ignore[reportPrivateUsage]  # shared logging registry
     )
-    for tracer in map(resolve_tracer, configured_callbacks):
+    for tracer in map(resolve_tracer, sorted(configured_callbacks, key=callback_priority)):
         if tracer is not None:
             return tracer
     if cached_loggers:
-        return cached_loggers[0].tracer
+        return min(cached_loggers, key=callback_priority).tracer
     return trace.get_tracer("litellm")
 
 
