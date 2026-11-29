@@ -159,6 +159,7 @@ from litellm.utils import (
     cached_get_model_info_helper,
     cost_map_key_declared_prices,
     declared_pricing_fields,
+    get_model_info_helper,
     pricing_with_overrides,
     runtime_model_cost_registrations,
     token_counter,
@@ -2843,7 +2844,16 @@ def rerank_cost(
         )
 
         try:
-            model_info: ModelInfo | None = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+            model_info: ModelInfo | None = (
+                ModelInfo(
+                    **get_model_info_helper(
+                        model=model, custom_llm_provider=custom_llm_provider, preserve_unset_costs=True
+                    ),
+                    supported_openai_params=None,
+                )
+                if custom_llm_provider == "hosted_vllm"
+                else litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+            )
         except Exception:
             model_info = None
 

@@ -133,6 +133,55 @@ class TestHostedVLLMRerankTransform:
         assert result.meta["billed_units"]["total_tokens"] == 42
         assert result.meta["tokens"]["input_tokens"] == 42
 
+    def test_transformed_response_charges_configured_price_per_query(self) -> None:
+        price_per_query: Final = 0.002
+        response: Final = self.config._transform_response(
+            {"results": [{"index": 0, "relevance_score": 0.9}], "usage": {"total_tokens": 42}}
+        )
+
+        prompt_cost, completion_cost = self.config.calculate_rerank_cost(
+            model=self.model,
+            billed_units=response.meta["billed_units"],
+            model_info={"input_cost_per_query": price_per_query},
+        )
+
+        assert prompt_cost == pytest.approx(price_per_query)
+        assert completion_cost == 0.0
+
+    @pytest.mark.parametrize("total_tokens", [0, 42, 1000])
+    @pytest.mark.parametrize("price_per_token", [0.0, 0.00005])
+    @pytest.mark.parametrize("price_per_query", [None, 0.002])
+    def test_transformed_response_uses_token_price_when_configured(
+        self, total_tokens: int, price_per_token: float, price_per_query: float | None
+    ) -> None:
+        response: Final = self.config._transform_response(
+            {"results": [{"index": 0, "relevance_score": 0.9}], "usage": {"total_tokens": total_tokens}}
+        )
+
+        prompt_cost, completion_cost = self.config.calculate_rerank_cost(
+            model=self.model,
+            billed_units=response.meta["billed_units"],
+            model_info={"input_cost_per_token": price_per_token, "input_cost_per_query": price_per_query},
+        )
+
+        assert prompt_cost == pytest.approx(price_per_token * total_tokens)
+        assert completion_cost == 0.0
+
+    def test_transformed_response_falls_back_to_query_price_when_token_price_is_none(self) -> None:
+        price_per_query: Final = 0.002
+        response: Final = self.config._transform_response(
+            {"results": [{"index": 0, "relevance_score": 0.9}], "usage": {"total_tokens": 42}}
+        )
+
+        prompt_cost, completion_cost = self.config.calculate_rerank_cost(
+            model=self.model,
+            billed_units=response.meta["billed_units"],
+            model_info={"input_cost_per_token": None, "input_cost_per_query": price_per_query},
+        )
+
+        assert prompt_cost == pytest.approx(price_per_query)
+        assert completion_cost == 0.0
+
     def test_transform_response_missing_results(self):
         response_dict = {"id": "abc123", "usage": {"total_tokens": 10}}
         with pytest.raises(ValueError, match="No results found in the response="):
