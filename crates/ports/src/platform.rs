@@ -1740,7 +1740,14 @@ pub trait HarnessSessionRepo: Send + Sync {
         id: litellm_domain::ids::HarnessSessionId,
     ) -> impl Future<Output = Result<(), HarnessRepoError>> + Send;
 
-    /// Ended sessions that still hold a reservation, at most `limit`.
+    /// Marks a failed settlement attempt, so the sessions that fail go to the back of
+    /// [`billing_unsettled`](Self::billing_unsettled).
+    fn note_settlement_attempt(
+        &self,
+        id: litellm_domain::ids::HarnessSessionId,
+    ) -> impl Future<Output = Result<(), HarnessRepoError>> + Send;
+
+    /// Ended sessions that still hold a reservation, never tried first, at most `limit`.
     fn billing_unsettled(
         &self,
         limit: u32,

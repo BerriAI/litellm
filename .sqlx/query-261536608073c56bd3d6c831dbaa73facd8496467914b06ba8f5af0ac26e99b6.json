@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM harness_sessions\n              WHERE billing_op IS NOT NULL AND status IN ('terminated','lost','expired')\n              ORDER BY billing_attempted_at NULLS FIRST, id\n              LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "261536608073c56bd3d6c831dbaa73facd8496467914b06ba8f5af0ac26e99b6"
+}

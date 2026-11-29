@@ -27,13 +27,19 @@ use litellm_domain::sandbox::profile::{
     Backend, EgressPolicy, ImageDigest, SandboxPrice, SandboxProfile,
 };
 use litellm_domain::sandbox::session::HarnessSessionState;
+use litellm_domain::sandbox::session::SessionEvent;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::sandbox_profiles::PgSandboxProfileRepo;
-use litellm_ports::platform::{SessionBillingState, StoredHarnessSession};
+use litellm_ports::keys::{IssuedSecret, KeyWrite, NewKey};
+use litellm_ports::platform::{
+    DueSession, HarnessRepoError, HarnessSessionRepo, NewHarnessSession, ParentGrants,
+    SessionBillingState, StoredHarnessSession,
+};
 use litellm_ports::sandbox::{HarnessEnsure, HarnessEnsured, HarnessRunner, RunnerError};
 use litellm_ports::tenancy::Actor;
+use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
 use litellm_util::secret::SecretValue;
@@ -86,6 +92,7 @@ struct FakeBilling {
     turn: Mutex<Option<TurnSettlement>>,
     reports: Mutex<Vec<TurnReport>>,
     fail_end: AtomicBool,
+    fail_for: Mutex<Vec<HarnessSessionId>>,
 }
 
 #[derive(Clone)]
@@ -154,7 +161,13 @@ impl SessionBilling for Billing {
         session: &StoredHarnessSession,
         end: SessionEnd,
     ) -> Result<(), SandboxBillingError> {
-        if self.0.fail_end.load(Ordering::SeqCst) {
+        let failing = self
+            .0
+            .fail_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&session.id);
+        if failing || self.0.fail_end.load(Ordering::SeqCst) {
             return Err(SandboxBillingError::Unavailable);
         }
         self.0
@@ -1010,6 +1023,198 @@ async fn turn_seconds_are_held_to_the_time_the_turn_has_been_open() {
         let seen = env.billing.reports.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].seconds <= 30, "{}", seen[0].seconds);
+        env.close().await;
+    })
+    .await;
+}
+
+#[derive(Clone)]
+struct BrokenListings {
+    inner: PgHarnessSessionRepo,
+    broken: Arc<AtomicBool>,
+}
+
+impl BrokenListings {
+    fn check(&self) -> Result<(), HarnessRepoError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(HarnessRepoError::Db("listing unavailable".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+impl HarnessSessionRepo for BrokenListings {
+    async fn create(
+        &self,
+        w: &KeyWrite,
+        audit: &AuditEntry,
+        key: &NewKey,
+        secret: &IssuedSecret,
+        session: &NewHarnessSession,
+    ) -> Result<StoredHarnessSession, HarnessRepoError> {
+        self.inner.create(w, audit, key, secret, session).await
+    }
+
+    async fn get(
+        &self,
+        id: HarnessSessionId,
+    ) -> Result<Option<StoredHarnessSession>, HarnessRepoError> {
+        self.inner.get(id).await
+    }
+
+    async fn list_team(&self, team: TeamId) -> Result<Vec<StoredHarnessSession>, HarnessRepoError> {
+        self.inner.list_team(team).await
+    }
+
+    async fn apply(
+        &self,
+        w: &KeyWrite,
+        audit: &AuditEntry,
+        id: HarnessSessionId,
+        event: SessionEvent,
+    ) -> Result<StoredHarnessSession, HarnessRepoError> {
+        self.inner.apply(w, audit, id, event).await
+    }
+
+    async fn heartbeat(
+        &self,
+        id: HarnessSessionId,
+        at: jiff::Timestamp,
+    ) -> Result<(), HarnessRepoError> {
+        self.inner.heartbeat(id, at).await
+    }
+
+    async fn live_of_parent(
+        &self,
+        parent: ApiKeyId,
+    ) -> Result<Vec<HarnessSessionId>, HarnessRepoError> {
+        self.inner.live_of_parent(parent).await
+    }
+
+    async fn due(
+        &self,
+        now: jiff::Timestamp,
+        before: jiff::Timestamp,
+        limit: u32,
+    ) -> Result<Vec<DueSession>, HarnessRepoError> {
+        self.inner.due(now, before, limit).await
+    }
+
+    async fn parent_grants(
+        &self,
+        parent: ApiKeyId,
+        team: TeamId,
+    ) -> Result<ParentGrants, HarnessRepoError> {
+        self.inner.parent_grants(parent, team).await
+    }
+
+    async fn record_billing(
+        &self,
+        id: HarnessSessionId,
+        from_turns: u32,
+        add_seconds: u64,
+        next: Option<SessionBillingState>,
+    ) -> Result<bool, HarnessRepoError> {
+        self.inner
+            .record_billing(id, from_turns, add_seconds, next)
+            .await
+    }
+
+    async fn clear_billing(&self, id: HarnessSessionId) -> Result<(), HarnessRepoError> {
+        self.inner.clear_billing(id).await
+    }
+
+    async fn note_settlement_attempt(&self, id: HarnessSessionId) -> Result<(), HarnessRepoError> {
+        self.inner.note_settlement_attempt(id).await
+    }
+
+    async fn billing_unsettled(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<StoredHarnessSession>, HarnessRepoError> {
+        self.check()?;
+        self.inner.billing_unsettled(limit).await
+    }
+
+    async fn billing_live(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<(HarnessSessionId, OperationId)>, HarnessRepoError> {
+        self.check()?;
+        self.inner.billing_live(limit).await
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_reap_tick_whose_billing_listings_fail_still_ends_a_silent_session_and_revokes_its_key() {
+    bounded(async {
+        let env = env("harness_reap_billing_down", SessionConfig::default()).await;
+        let silent = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        env.backdate(silent.id, "1 hour", "-5 minutes").await;
+        let broken = Arc::new(AtomicBool::new(true));
+        let service = SessionService::new(
+            SessionParts {
+                sessions: BrokenListings {
+                    inner: PgHarnessSessionRepo::new(&env.pools),
+                    broken: Arc::clone(&broken),
+                },
+                profiles: PgSandboxProfileRepo::new(&env.pools),
+                runner: Runner(Arc::clone(&env.runner)),
+                ids: UlidGen,
+                clock: SystemClock,
+                rng: OsSecretRng,
+                billing: Billing(Arc::clone(&env.billing)),
+            },
+            SessionConfig::default(),
+        );
+        assert_eq!(service.reap().await.unwrap(), 1);
+        assert_eq!(
+            env.svc.get(&env.caller, silent.id).await.unwrap().status,
+            HarnessSessionState::Lost
+        );
+        assert_eq!(
+            env.key_row(silent.session_key.unwrap()).await.state,
+            "revoked"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn sessions_whose_settlement_keeps_failing_do_not_starve_a_healthy_one() {
+    bounded(async {
+        let cfg = SessionConfig {
+            settle_page: 2,
+            ..SessionConfig::default()
+        };
+        let env = env("harness_settle_rotation", cfg).await;
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let session = env
+                .svc
+                .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+                .await
+                .unwrap();
+            ids.push(session.id);
+        }
+        env.billing.fail_end.store(true, Ordering::SeqCst);
+        env.svc
+            .end_for_parent(ApiKeyId::new(env.ids.key))
+            .await
+            .unwrap();
+        env.billing.fail_end.store(false, Ordering::SeqCst);
+        *env.billing.fail_for.lock().unwrap() = vec![ids[0], ids[1]];
+        env.svc.reap().await.unwrap();
+        env.svc.reap().await.unwrap();
+        let ended = env.billing.ended.lock().unwrap().clone();
+        assert_eq!(ended, vec![(ids[2], SessionEnd::Closed)]);
         env.close().await;
     })
     .await;
