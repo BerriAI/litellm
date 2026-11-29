@@ -1,4 +1,6 @@
-import { Page, PageTabs, PageTabsList, PageTabsTrigger } from "@/components/shared/Page";
+import { LensCreateField } from "@/components/lens/LensControls";
+import { lensCreationMetadata, readLensPolicy, type LensPolicy } from "@/components/lens/lensPolicy";
+import { PageTabs, PageTabsBar, PageTabsTrigger } from "@/components/shared/Page";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import useCan from "@/app/(dashboard)/hooks/useCan";
 import AvailableTeamsPanel from "@/components/team/AvailableTeamsPanel";
@@ -24,7 +26,6 @@ import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { PageHeader, PageHeaderControls, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
-import { ToolbarSeparator } from "@/components/shared/ToolbarSeparator";
 import { Button as UIButton } from "@/components/ui/button";
 import { teamsTableKeys } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { parseAsString, useQueryState } from "nuqs";
@@ -289,6 +290,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
   const canViewPolicies = useCan("viewPolicies");
   const [policiesList, setPoliciesList] = useState<string[]>([]);
   const [loggingSettings, setLoggingSettings] = useState<any[]>([]);
+  const [lensPolicy, setLensPolicy] = useState<LensPolicy>(null);
   const [modelAliases, setModelAliases] = useState<{ [key: string]: string }>({});
   const [modelMaxBudget, setModelMaxBudget] = useState<ModelMaxBudget>({});
   const [budgetLimits, setBudgetLimits] = useState<BudgetWindowEntry[]>([]);
@@ -372,6 +374,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
     setAgentSettingsOpen(false);
     setSearchToolSettingsOpen(false);
     setLoggingSettings([]);
+    setLensPolicy(null);
     setModelAliases({});
     setModelMaxBudget({});
     setBudgetLimits([]);
@@ -449,10 +452,15 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
 
         toast.info(t("teams.page.toasts.creating"));
 
-        const metadataObject = {
-          ...metadataPairsToObject(formValues.metadata),
-          ...(loggingSettings.length > 0 ? { logging: loggingSettings.filter((config) => config.callback_name) } : {}),
-        };
+        const metadataObject = lensCreationMetadata(
+          {
+            ...metadataPairsToObject(formValues.metadata),
+            ...(loggingSettings.length > 0
+              ? { logging: loggingSettings.filter((config) => config.callback_name) }
+              : {}),
+          },
+          lensPolicy,
+        );
         formValues.metadata = Object.keys(metadataObject).length > 0 ? JSON.stringify(metadataObject) : undefined;
 
         if (formValues.secret_manager_settings) {
@@ -691,7 +699,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
   ];
 
   return (
-    <Page className={selectedTeamId ? undefined : "h-full"}>
+    <>
       {selectedTeamId ? (
         <TeamInfoView
           teamId={selectedTeamId}
@@ -710,6 +718,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
           userModels={userModels}
           editTeam={editTeam}
           premiumUser={premiumUser}
+          framed
         />
       ) : (
         <PageTabs defaultValue={tabItems[0].key}>
@@ -720,22 +729,22 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
             </PageHeaderTitle>
             <PageHeaderDescription>{t("teams.page.header.description")}</PageHeaderDescription>
             <PageHeaderControls>
-              <PageTabsList>
-                {canCreateOrManageTeams(userRole, userID, organizations) && (
-                  <>
+              <PageTabsBar
+                actions={
+                  canCreateOrManageTeams(userRole, userID, organizations) && (
                     <UIButton onClick={openCreateTeamModal} data-testid="create-team-button">
                       <Plus className="size-4" />
                       {t("teams.page.header.createTeam")}
                     </UIButton>
-                    <ToolbarSeparator className="mx-0 h-6" />
-                  </>
-                )}
+                  )
+                }
+              >
                 {tabItems.map((item) => (
                   <PageTabsTrigger key={item.key} value={item.key}>
                     {item.label}
                   </PageTabsTrigger>
                 ))}
-              </PageTabsList>
+              </PageTabsBar>
             </PageHeaderControls>
           </PageHeader>
           {tabItems.map((item) => (
@@ -755,6 +764,10 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
             <TooltipProvider>
               <form onSubmit={form.handleSubmit(onCreateSubmit)}>
                 <FieldGroup>
+                  <LensCreateField
+                    policy={lensPolicy ?? readLensPolicy(metadataPairsToObject(form.watch("metadata")))}
+                    onChange={setLensPolicy}
+                  />
                   <FormField control={form.control} name="team_alias" label={t("teams.page.create.fields.teamName")}>
                     {({ ref, value, ...field }) => (
                       <UIInput {...field} ref={ref} value={value ?? ""} data-testid="team-name-input" />
@@ -1403,7 +1416,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
           </DialogContent>
         </Dialog>
       )}
-    </Page>
+    </>
   );
 };
 
