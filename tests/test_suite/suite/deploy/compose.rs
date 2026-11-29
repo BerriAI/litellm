@@ -44,8 +44,36 @@ fn defaults_expose_only_the_gateway_port() {
                 Some("4000"),
                 "server publishes `{port}`"
             );
+            assert!(
+                port.starts_with("127.0.0.1:"),
+                "server publishes `{port}` on every interface"
+            );
         }
     }
+}
+
+#[test]
+fn stop_grace_period_covers_the_documented_worst_case() {
+    let compose = read_yaml(COMPOSE);
+    let bootstrap = compose["configs"]["litellm.toml"]["content"]
+        .as_str()
+        .expect("the bootstrap is an inline config");
+    let table: toml::Table = toml::from_str(bootstrap).unwrap();
+    let seconds = |section: &str, key: &str| {
+        super::parse_duration_seconds(table[section][key].as_str().expect(key))
+    };
+    let grace = seconds("server", "shutdown_grace");
+    let drain = seconds("server", "drain_timeout");
+    let close = table["postgres"]["pools"]["close_timeout"]
+        .as_str()
+        .map(super::parse_duration_seconds)
+        .expect("postgres.pools.close_timeout");
+    let stop = super::parse_duration_seconds(
+        at(&compose, "services.server.stop_grace_period")
+            .as_str()
+            .expect("server sets stop_grace_period"),
+    );
+    assert!(stop >= super::worst_case_shutdown_seconds(grace, close, Some(drain)));
 }
 
 #[test]
@@ -121,6 +149,7 @@ fn default_image(image: &str) -> Option<String> {
 fn images_are_not_latest() {
     let services = services();
     for (name, service) in services.as_mapping().unwrap() {
+        let name = name.as_str().expect("service names are strings");
         let image = at(service, "image").as_str().expect("every service has an image");
         let Some(resolved) = default_image(image) else {
             assert!(image.contains(":?"), "{name}: unresolvable image `{image}`");
@@ -156,7 +185,7 @@ fn server_waits_for_db_init_completion_and_db_init_has_no_restart() {
 #[test]
 fn bootstrap_config_in_compose_passes_check_config() {
     let compose = read_yaml(COMPOSE);
-    let bootstrap = at(&compose, "configs.litellm.toml.content")
+    let bootstrap = compose["configs"]["litellm.toml"]["content"]
         .as_str()
         .expect("the bootstrap is an inline config");
     check_config_passes("deploy_compose_bootstrap", bootstrap);
