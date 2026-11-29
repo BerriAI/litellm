@@ -209,7 +209,7 @@ def test_trace_agent_exports_only_the_type_of_an_escaping_exception(monkeypatch:
     monkeypatch.setattr(litellm, "callbacks", [callback])
     error: Final = ValueError("sensitive test marker")
 
-    with pytest.raises(ValueError) as raised, litellm.trace_agent("pipeline"):
+    with pytest.raises(ValueError, match="sensitive test marker") as raised, litellm.trace_agent("pipeline"):
         raise error
 
     (span,) = exporter.get_finished_spans()
