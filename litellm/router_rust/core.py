@@ -5305,6 +5305,8 @@ class _Driver:
         if passthrough is None:
             raise RuntimeError("router-core asked for an unrouted attempt the host did not offer")
         name: Final = str(step.get("model"))
+        if self._pass_through_disabled(name):
+            return {**self._failed(step, {}, None, self._no_pass_through_refusal(name)), "recorded": True}
         params: Final = as_str_mapping(step.get("params"))
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # see _call
@@ -5609,6 +5611,28 @@ class _Driver:
         except Exception as error:  # noqa: BLE001  # see select
             return self._pick_raised(error, logged=False)
 
+    def _pass_through_disabled(self, model: str) -> bool:
+        """Whether every deployment serving ``model`` leaves ``use_in_pass_through`` off, the
+        verdict the pass-through pick reaches for the group. A model with no deployments in
+        this router is not disabled: forwarding it is what the pass-through endpoint is for."""
+        deployments: Final = (
+            self._core.registry().deployments(model, team_id=get_request_team_id(self._request)) or ()
+        )
+        return bool(deployments) and not any(_uses_pass_through(record) for record in deployments)
+
+    def _no_pass_through_refusal(self, model: str) -> BaseException:
+        """The refusal the pass-through pick raises for a group no deployment enables pass-through for."""
+        import litellm.exceptions as litellm_exceptions
+
+        return litellm_exceptions.BadRequestError(
+            message=(
+                f"Model {model} has no deployments configured with use_in_pass_through=True. "
+                "Please add use_in_pass_through: true to the deployment configuration"
+            ),
+            model=model,
+            llm_provider="",
+        )
+
     async def allow_fallback(self, target: str) -> object:
         """`_is_fallback_target_authorized`, then `_is_fallback_target_within_budget`. A check that raises
         ends the chain outside any hop's ``try``, as a chain's own failure: the level raises what it
@@ -5624,6 +5648,10 @@ class _Driver:
             # search fallback runs the search tool grants).
             request["original_generic_function"] = self._core._host.invoke(self._plan.host_op)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the driver serves its own core
         try:
+            if self._passthrough is not None and self._pass_through_disabled(target):
+                self._walk.targets().record_skip(target, FallbackSkipReason.NOT_PASS_THROUGH)
+                self._level_errors[self._level + 1] = self._no_pass_through_refusal(target)
+                return False
             if target != get_pre_routing_selection(request) and not await ctx.fallback_access_allowed(
                 model=target, request_kwargs=request
             ):
