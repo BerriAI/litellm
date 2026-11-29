@@ -4,9 +4,9 @@
 //! is not read at all.
 //!
 //! A stage hears each block before the block goes on, and what it reports is awaited before then,
-//! in the order the stages were added: `.with(a).with(b)` calls `a`, then `b`, and awaits `a`'s
-//! report before `b`'s. A stream dropped before its end drops what it reads from first, so a meter inside has settled,
-//! and then each stage hears it was dropped.
+//! in the order the stages were added: pushing `a` and then `b` calls `a`, then `b`, and awaits
+//! `a`'s report before `b`'s. A stream dropped before its end drops what it reads from first, so
+//! a meter inside has settled, and then each stage hears it was dropped.
 
 use std::{
     collections::VecDeque,
@@ -31,8 +31,9 @@ pub(crate) trait Stage<E>: Send + 'static {
     /// Whether the stage reads the blocks' events, which the stream then reads for it.
     fn reads(&self) -> bool;
 
-    /// A block arrived. `reading` is its event read, when the block carries one and a stage reads.
-    fn block(&mut self, block: &SseBlock, reading: Option<&Reading>) -> Option<Report>;
+    /// A block arrived. `reading` is its event as it arrived, read when the block carries one and
+    /// a stage reads. A stage may change the block for the stages after it and the client.
+    fn block(&mut self, block: &mut SseBlock, reading: Option<&Reading>) -> Option<Report>;
 
     /// The stream broke with `error`, which goes on after any report.
     fn broke(&mut self, _error: &E) -> Option<Report> {
@@ -50,22 +51,31 @@ pub(crate) trait Stage<E>: Send + 'static {
     }
 }
 
-/// A stage that only sees each block.
-struct Seeing<F>(F);
+/// A stage that calls its function on each block that arrives, without reading the events or
+/// reporting.
+pub(crate) struct BlockWatcher<F>(F);
 
-impl<E, F: FnMut(&SseBlock) + Send + 'static> Stage<E> for Seeing<F> {
+impl<F: FnMut(&SseBlock) + Send + 'static> BlockWatcher<F> {
+    /// The stage that calls `watch` on each block. Taking `watch` here, under its bound, lets a
+    /// closure be read as taking a block of any lifetime.
+    pub(crate) fn new(watch: F) -> Self {
+        Self(watch)
+    }
+}
+
+impl<E, F: FnMut(&SseBlock) + Send + 'static> Stage<E> for BlockWatcher<F> {
     fn reads(&self) -> bool {
         false
     }
 
-    fn block(&mut self, block: &SseBlock, _: Option<&Reading>) -> Option<Report> {
+    fn block(&mut self, block: &mut SseBlock, _: Option<&Reading>) -> Option<Report> {
         (self.0)(block);
         None
     }
 }
 
 /// `blocks` with the stages that watch them.
-pub(crate) struct ObservedStream<E: Send + 'static> {
+pub struct ObservedStream<E: Send + 'static> {
     blocks: BoxStream<'static, Result<SseBlock, E>>,
     read: Read,
     reads: bool,
@@ -89,17 +99,31 @@ impl<E: Send + 'static> ObservedStream<E> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with(mut self, stage: impl Stage<E>) -> Self {
-        self.reads |= stage.reads();
-        self.stages.push(Box::new(stage));
+        self.push_stage(stage);
         self
     }
 
-    pub(crate) fn on_block(self, see: impl FnMut(&SseBlock) + Send + 'static) -> Self {
-        self.with(Seeing(see))
+    /// Adds `stage` after the others. It hears the blocks read from here on, so a stage added once
+    /// the stream is being read misses what was read before.
+    pub(crate) fn push_stage(&mut self, stage: impl Stage<E>) {
+        self.reads |= stage.reads();
+        self.stages.push(Box::new(stage));
     }
 
-    fn process_block(&mut self, item: &Option<Result<SseBlock, E>>) {
+    /// What reads this stream's events.
+    pub(crate) fn read(&self) -> Read {
+        self.read
+    }
+
+    /// This stream, with nothing left in its place.
+    pub(crate) fn take(&mut self) -> Self {
+        let read = self.read;
+        std::mem::replace(self, Self::new(stream::empty().boxed(), read))
+    }
+
+    fn process_block(&mut self, item: &mut Option<Result<SseBlock, E>>) {
         let reporting = &mut self.reporting;
         match item {
             Some(Ok(block)) => {
@@ -125,17 +149,6 @@ impl<E: Send + 'static> ObservedStream<E> {
     }
 }
 
-/// Puts the stream `chunks` holds behind the stages `build` adds, where it sits: whatever owns
-/// `chunks` serves the stream through them from here on.
-pub(crate) fn stage_in_place<E: Send + 'static>(
-    chunks: &mut BoxStream<'static, Result<SseBlock, E>>,
-    read: Read,
-    build: impl FnOnce(ObservedStream<E>) -> ObservedStream<E>,
-) {
-    let blocks = std::mem::replace(chunks, stream::empty().boxed());
-    *chunks = build(ObservedStream::new(blocks, read)).boxed();
-}
-
 /// Nothing of an `ObservedStream` is pinned: it polls what it holds through boxes.
 impl<E: Send + 'static> Unpin for ObservedStream<E> {}
 
@@ -156,8 +169,8 @@ impl<E: Send + 'static> Stream for ObservedStream<E> {
             if this.ended {
                 return Poll::Ready(None);
             }
-            let item = ready!(this.blocks.poll_next_unpin(cx));
-            this.process_block(&item);
+            let mut item = ready!(this.blocks.poll_next_unpin(cx));
+            this.process_block(&mut item);
             if this.reporting.is_empty() {
                 this.ended = item.is_none();
                 return Poll::Ready(item);
@@ -218,7 +231,7 @@ mod tests {
             true
         }
 
-        fn block(&mut self, _: &SseBlock, reading: Option<&Reading>) -> Option<Report> {
+        fn block(&mut self, _: &mut SseBlock, reading: Option<&Reading>) -> Option<Report> {
             let entry = format!("{} {:?}", self.name, reading.map(|reading| &reading.kind));
             let log = self.log.clone();
             Some(Box::pin(async move { log.lock().push(entry) }))
@@ -275,7 +288,7 @@ mod tests {
             false
         }
 
-        fn block(&mut self, _: &SseBlock, _: Option<&Reading>) -> Option<Report> {
+        fn block(&mut self, _: &mut SseBlock, _: Option<&Reading>) -> Option<Report> {
             None
         }
 
@@ -331,7 +344,8 @@ mod tests {
         let seen = Arc::new(Mutex::new(0));
         let counting = seen.clone();
         let blocks = blocks(&[r#"{"type":"ping"}"#]);
-        let observed = ObservedStream::new(blocks, unread).on_block(move |_| *counting.lock() += 1);
+        let mut observed = ObservedStream::new(blocks, unread);
+        observed.push_stage(BlockWatcher::new(move |_| *counting.lock() += 1));
 
         assert_eq!(observed.collect::<Vec<_>>().await.len(), 1);
         assert_eq!(*seen.lock(), 1);

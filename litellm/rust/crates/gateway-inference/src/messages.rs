@@ -32,12 +32,13 @@ use crate::{
     error::ErrorFormat,
     hooks::CallType,
     model_restamp::{ReportedModel, Stamp},
+    observed_stream::ObservedStream,
     pricing,
     record::{self, Recorder, ServedMessage},
     routing::{self, Host, Prompt, RouteAttempt, RouteChunks},
     serve::{self, Call, Endpoint},
-    stream_event::{Counts, Kind, Read, Reading},
-    stream_outcome::{self, Streamed},
+    stream_event::{Counts, Kind, Reading},
+    stream_outcome::{self, RouteOutput, Streamed},
 };
 
 /// Client headers Python forwards to Anthropic-speaking providers on every call.
@@ -129,11 +130,11 @@ impl<H: Host> Endpoint for MessagesAttempt<'_, H> {
 
     fn response_id(ran: &Self::Output) -> Option<String> {
         match ran {
-            CallOutput::Complete(MessagesBody::Message(message)) => Some(message.id.clone()),
-            CallOutput::Complete(MessagesBody::Unchecked(fields)) => {
+            RouteOutput::Complete(MessagesBody::Message(message)) => Some(message.id.clone()),
+            RouteOutput::Complete(MessagesBody::Unchecked(fields)) => {
                 fields.get("id").and_then(Value::as_str).map(str::to_owned)
             }
-            CallOutput::Stream { .. } => None,
+            RouteOutput::Stream { .. } => None,
         }
     }
 
@@ -143,14 +144,14 @@ impl<H: Host> Endpoint for MessagesAttempt<'_, H> {
 
     fn keep_output(ran: &Self::Output) {
         let body = match ran {
-            CallOutput::Complete(MessagesBody::Message(message)) => {
+            RouteOutput::Complete(MessagesBody::Message(message)) => {
                 match serde_json::to_value(message) {
                     Ok(Value::Object(body)) => body,
                     _ => return,
                 }
             }
-            CallOutput::Complete(MessagesBody::Unchecked(fields)) => fields.clone(),
-            CallOutput::Stream { .. } => return,
+            RouteOutput::Complete(MessagesBody::Unchecked(fields)) => fields.clone(),
+            RouteOutput::Stream { .. } => return,
         };
         record::write(|entries| entries.served_message = Some(ServedMessage::Complete(body)));
     }
@@ -205,12 +206,12 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
         let machine = self.route.clone().machine(call, self.policy);
         let ran = litellm_host_http::run(machine, (), Recorder, None).await?;
         Ok(match ran {
-            CallOutput::Complete(body) => CallOutput::Complete(body),
+            CallOutput::Complete(body) => RouteOutput::Complete(body),
             CallOutput::Stream { head, chunks } => {
                 record::stream_head(head.headers.clone());
-                CallOutput::Stream {
+                RouteOutput::Stream {
                     head,
-                    chunks: sse::blocks(chunks).boxed(),
+                    chunks: Box::new(ObservedStream::new(sse::blocks(chunks).boxed(), read_event)),
                 }
             }
         })
@@ -220,10 +221,10 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
         counts(ran)
     }
 
-    fn held(ran: &mut Self::Output) -> Option<(&mut RouteChunks, Read)> {
+    fn held(ran: &mut Self::Output) -> Option<&mut RouteChunks> {
         match ran {
-            CallOutput::Stream { chunks, .. } => Some((chunks, read_event)),
-            CallOutput::Complete(_) => None,
+            RouteOutput::Stream { chunks, .. } => Some(chunks.as_mut()),
+            RouteOutput::Complete(_) => None,
         }
     }
 
@@ -433,9 +434,9 @@ fn anthropic_api_headers(headers: &HeaderMap) -> Option<ProviderSpecificHeaders>
 /// What a complete answer's `usage` counts. A stream's is read from its events.
 fn counts(ran: &Streamed<Messages>) -> Option<Counts> {
     let usage = match ran {
-        CallOutput::Complete(MessagesBody::Message(message)) => message.usage.as_ref(),
-        CallOutput::Complete(MessagesBody::Unchecked(fields)) => fields.get("usage"),
-        CallOutput::Stream { .. } => None,
+        RouteOutput::Complete(MessagesBody::Message(message)) => message.usage.as_ref(),
+        RouteOutput::Complete(MessagesBody::Unchecked(fields)) => fields.get("usage"),
+        RouteOutput::Stream { .. } => None,
     }?;
     MessagesStreamUsage::deserialize(usage)
         .ok()
@@ -563,7 +564,7 @@ mod tests {
         let body: MessagesBody =
             serde_json::from_str(&body.replace("USAGE", CACHED_USAGE)).unwrap();
         assert_eq!(
-            counts(&CallOutput::Complete(body)).map(Counts::total),
+            counts(&RouteOutput::Complete(body)).map(Counts::total),
             Some(132)
         );
     }
