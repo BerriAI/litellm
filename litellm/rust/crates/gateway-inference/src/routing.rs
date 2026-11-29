@@ -189,9 +189,14 @@ fn known<H: Host>(gateway: &Gateway<H>, request: &RouterRequest) -> bool {
 fn authorize<H: Host>(
     gateway: &Gateway<H>,
     identity: &Authenticated<H::Rows>,
-    name: &str,
+    request: &RouterRequest,
 ) -> Result<(), AuthzDenial> {
-    reaches(&gateway.router, gateway.host.layers(identity), name)
+    reaches(
+        &gateway.router,
+        gateway.host.layers(identity),
+        &request.model,
+        request.team_id.as_deref(),
+    )
 }
 
 /// Whether the model lists `layers` reach `name`, which the auth core decides. This only says
@@ -202,9 +207,10 @@ pub fn reaches<'a>(
     router: &Router,
     layers: impl IntoIterator<Item = Layer<'a>>,
     name: &str,
+    team_id: Option<&str>,
 ) -> Result<(), AuthzDenial> {
     let registry = router.registry();
-    let access_groups: Vec<String> = resolve::model_access_groups(&registry, name, None)
+    let access_groups: Vec<String> = resolve::model_access_groups(&registry, name, team_id)
         .into_iter()
         .collect();
     let ask = ModelAsk {
@@ -283,19 +289,24 @@ pub fn allows<H: Host>(
     target: &str,
 ) -> bool {
     let request = caller_request(identity, gateway.host.allowed_models(identity), target);
-    !known(gateway, &request) || authorize(gateway, identity, target).is_ok()
+    !known(gateway, &request) || authorize(gateway, identity, &request).is_ok()
 }
 
 /// A request for `model` by `identity`: an admin by the role the auth core gives it, never by
 /// the kind of credential it presented, with the `allowed_models` its host read, which the
 /// router narrows access groups by as Python's reads the key's `models`.
-fn caller_request<R: Rows<Key: StoredKey>>(
+fn caller_request<R: Rows<Key: StoredKey, Team: Record>>(
     identity: &Authenticated<R>,
     allowed_models: Vec<String>,
     model: &str,
 ) -> RouterRequest {
     RouterRequest {
         model: model.to_owned(),
+        team_id: identity
+            .affiliation
+            .holder
+            .team()
+            .map(|team| team.id().to_owned()),
         proxy_admin: identity.role() == LitellmRole::ProxyAdmin,
         allowed_models,
         ..RouterRequest::default()
@@ -320,7 +331,7 @@ pub(crate) async fn call<H: Host, A: RouteAttempt>(
         }
         .into());
     }
-    authorize(gateway, identity, model).map_err(Error::from)?;
+    authorize(gateway, identity, &request).map_err(Error::from)?;
     let host = gateway.host.router_host(gateway, identity, route);
     let ended = gateway
         .router

@@ -22,7 +22,8 @@ use serde_json::{Map, Value};
 use super::{Admit, Refused};
 use crate::host::NativeRows;
 
-pub(super) use body::end_user_id;
+pub(super) use body::{end_user_id, fields as body_fields};
+pub(super) use model::model;
 
 /// Why one request goes to Python: the reason the client is told, and the setting or trait behind
 /// it, which only the log names.
@@ -55,4 +56,3 @@ pub(super) const HEAD: &[fn(&Admit, &Parts) -> Option<Reason>] = &[
 pub(super) const CALLER: &[CallerCheck] = &[caller::caller, |admit, _, authentication| {
     caller::budgets(admit, authentication)
 }];
-pub(super) const BODY: &[fn(&Admit, &Fields) -> Option<Reason>] = &[body::fields, model::model];

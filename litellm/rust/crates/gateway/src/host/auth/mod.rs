@@ -57,9 +57,10 @@ pub use store::AuthStore;
 
 /// The rows the native host hands the core: a key's, and a core record for each thing a caller
 /// belongs to. The host reads a key's team, owner, membership, organization and project, and a JWT's
-/// team, user and membership. The model can choose the JWT's team. These associations still go
-/// to Python at admit. The other record reads decline. A row this host cannot read is `Infallible`.
-/// An end user's record names the end user alone when its row holds nothing the native app applies.
+/// team, user and membership. The model can choose the JWT's team. A JWT's team or user can be
+/// served, while keys with these associations go to Python. The other record reads decline.
+/// A row this host cannot read is `Infallible`. An end user's record names only the end user
+/// when its row holds nothing the native app applies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeRows;
 
@@ -129,8 +130,8 @@ fn is_entra_agent_candidate(claims: &Value) -> bool {
 
 /// Whether Python resolves `model` differently for `team_id` than for no team: a deployment the
 /// team owns, which it reaches by its internal name or which gives the model other access groups.
-/// The model rule is asked with no team, so its answer for such a model is not Python's.
-fn resolved_by_team(router: &Router, team_id: &str, model: &str) -> bool {
+/// These deployments still go to Python even when the native router knows the selected team.
+pub(crate) fn resolved_by_team(router: &Router, team_id: &str, model: &str) -> bool {
     let registry = router.registry();
     model.starts_with(&format!("model_name_{team_id}_"))
         || resolve::model_access_groups(&registry, model, Some(team_id))
@@ -650,7 +651,8 @@ impl AuthHost for NativeAuthHost {
             return declined("team_owned_deployment");
         }
         let team_layer = [Layer::Team(ModelList::read(&team.models))];
-        Ok(match routing::reaches(router, team_layer, model) {
+        let access = routing::reaches(router, team_layer, model, Some(&team.team_id));
+        Ok(match access {
             Ok(()) => ModelAccess::Allowed,
             Err(_) => ModelAccess::Denied,
         })
