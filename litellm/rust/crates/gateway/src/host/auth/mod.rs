@@ -44,7 +44,7 @@ use litellm_gateway_auth_core::{
     },
     record::{
         EndUserRecord, MembershipRecord, ObjectPermissionRecord, OrgRecord, ProjectRecord,
-        TeamRecord, UserRecord,
+        TeamRecord,
     },
 };
 use litellm_gateway_inference::routing;
@@ -152,6 +152,13 @@ pub(crate) fn resolved_by_team(router: &Router, team_id: &str, model: &str) -> b
     model.starts_with(&format!("model_name_{team_id}_"))
         || resolve::model_access_groups(&registry, model, Some(team_id))
             != resolve::model_access_groups(&registry, model, None)
+}
+
+fn without_default_member_budget(read: ReadTeam) -> Result<ReadTeam, &'static str> {
+    match read.member_budget_id {
+        Some(_) => Err("team_member_budget_id"),
+        None => Ok(read),
+    }
 }
 
 /// The request needs `step`, which this host does not answer yet.
@@ -573,6 +580,7 @@ impl AuthHost for RustAuthHost {
         let read = self.store("team")?.find_team(team_id).await;
         match unless_failed(read, "team")? {
             Some(team) => affiliation::team(&team)
+                .and_then(without_default_member_budget)
                 .map(|read| TeamRead::Found(read.team))
                 .or_else(decline),
             None if upsert => decline("team_id_upsert"),
@@ -588,6 +596,7 @@ impl AuthHost for RustAuthHost {
         let read = self.store("team_by_alias")?.find_team_by_alias(alias).await;
         match unless_failed(read, "team_by_alias")? {
             AliasMatch::Found(team) => affiliation::team(&team)
+                .and_then(without_default_member_budget)
                 .map(|read| AliasRead::Found(read.team))
                 .or_else(decline),
             AliasMatch::Absent => Ok(AliasRead::Absent),
@@ -2274,6 +2283,69 @@ general_settings:
   litellm_jwtauth:
     team_ids_jwt_field: groups
 ";
+
+    async fn jwt_team_with_default_member_budget(claims: Value) -> Result<(), Rejected> {
+        let held = Held::start().await;
+        held.insert_named(
+            "LiteLLM_TeamTable",
+            &json!({
+                "team_id": "team-capped",
+                "team_alias": "capped",
+                "models": ["claude"],
+                "metadata": {"team_member_budget_id": "member-budget"}
+            }),
+        )
+        .await;
+        held.insert_named(
+            "LiteLLM_BudgetTable",
+            &json!({
+                "budget_id": "member-budget",
+                "max_budget": 10,
+                "created_by": "test",
+                "updated_by": "test"
+            }),
+        )
+        .await;
+        let config = Config::from_yaml(&ROUTED.replace(
+            "team_ids_jwt_field: groups",
+            "team_ids_jwt_field: groups\n    team_id_jwt_field: team_id\n    team_alias_jwt_field: team_alias",
+        ))
+        .unwrap();
+        let jwks = jwt::serve_jwks().await;
+        let jwks_url = jwks.url.clone();
+        let environment =
+            move |name: &str| (name == "JWT_PUBLIC_KEY_URL").then(|| jwks_url.clone());
+        let store = AuthStore::new(keys::memory_cache(), held.database());
+        let gateway = auth_over(
+            &config,
+            Some(Arc::new(store)),
+            false,
+            Some(Arc::new(JwtIo::new(litellm_http::Client::for_test()))),
+            true,
+            &environment,
+            Some(crate::boot::unhosted(&config)),
+        );
+        let token = jwt::issue(claims.as_object().unwrap(), 3600);
+        let bearer = format!("Bearer {token}");
+
+        gateway
+            .authenticate_parts(
+                &parts(("authorization", &bearer)),
+                Model::Named(Some("claude")),
+            )
+            .await
+            .map(drop)
+    }
+
+    #[rstest]
+    #[case::by_team_id(json!({"team_id": "team-capped"}))]
+    #[case::by_team_alias(json!({"team_alias": "capped"}))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn jwt_team_reads_with_default_member_budgets_are_left_to_python(#[case] claims: Value) {
+        let result = jwt_team_with_default_member_budget(claims).await;
+
+        assert!(matches!(result, Err(Rejected::NotNative)), "{result:?}");
+    }
 
     /// The team the core picks for a JWT that lists every one of `teams`, an object of each
     /// team's id and model list, on a request for `model` to a gateway serving `config`.
