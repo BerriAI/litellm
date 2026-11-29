@@ -226,6 +226,10 @@ def _converted_clip_rates(value: object, rate: Decimal) -> object:
     return _first_error(converted.values()) or converted
 
 
+def _is_table(value: object) -> bool:
+    return isinstance(value, Mapping)
+
+
 def _converted(field: str, value: object, rate: Decimal) -> object:
     if field == _TIERED_PRICING:
         return _converted_tiers(value, rate)
@@ -233,7 +237,7 @@ def _converted(field: str, value: object, rate: Decimal) -> object:
         return _converted_table(field, value, rate, _is_off_peak_rate, _OFF_PEAK_SETTINGS)
     if field == _VIDEO_CLIP_PRICING:
         return _converted_clip_rates(value, rate)
-    if field in _SEARCH_PRICE_TABLES and isinstance(value, Mapping):
+    if field in _SEARCH_PRICE_TABLES and _is_table(value):
         return _converted_table(field, value, rate, _is_search_size, frozenset())
     return _usd(field, value, rate)
 
@@ -554,6 +558,27 @@ def _sent_prices(
     return _record(sent_params, sent_info)
 
 
+def _validated_patch(
+    patch_params: Mapping[str, object],
+    patch_info: Mapping[str, object],
+    stored_params: Mapping[str, object],
+    stored_info: Mapping[str, object],
+) -> _Record | PricingCurrencyError:
+    """The prices an edit sends, refused when a model_info price changes without saying its currency."""
+    patch: Final = _sent_prices(patch_params, patch_info)
+    if isinstance(patch, PricingCurrencyError):
+        return patch
+    unmarked_info: Final = _unmarked_model_info_changes(patch_info, stored_params, stored_info)
+    if unmarked_info:
+        return PricingCurrencyError(
+            "currency_required",
+            f"model_info.{', model_info.'.join(unmarked_info)} changed without {PRICING_CURRENCY_KEY} in model_info, "
+            f"so its unit is unknown. Send {PRICING_CURRENCY_KEY} and {USD_PER_CURRENCY_UNIT_KEY} in model_info with "
+            "the new value in that currency",
+        )
+    return patch
+
+
 def edited_pricing(
     stored_params: Mapping[str, object],
     stored_info: Mapping[str, object],
@@ -577,26 +602,19 @@ def edited_pricing(
     marker: Final = declared_marker(patch_params, patch_info, inherited=stored_marker)
     if isinstance(marker, PricingCurrencyError):
         return marker
-    if marker is None and stored_source is None:
-        return None
-    if marker is None and opts_out:
-        return PricingEdit(frozenset(), _EMPTY, _EMPTY, None)
-    patch: Final = _sent_prices(patch_params, patch_info)
-    if isinstance(patch, PricingCurrencyError):
-        return patch
-    unmarked_info: Final = _unmarked_model_info_changes(patch_info, stored_params, stored_info)
-    if unmarked_info:
-        return PricingCurrencyError(
-            "currency_required",
-            f"model_info.{', model_info.'.join(unmarked_info)} changed without {PRICING_CURRENCY_KEY} in model_info, "
-            f"so its unit is unknown. Send {PRICING_CURRENCY_KEY} and {USD_PER_CURRENCY_UNIT_KEY} in model_info with "
-            "the new value in that currency",
-        )
     every_cleared: Final = frozenset(key for key in cleared if is_price_key(key))
     if marker is None:
         if stored_source is None:
             return None
-        return _unmarked_edit(stored_source, stored_params, stored_info, patch, every_cleared)
+        if opts_out:
+            return PricingEdit(frozenset(), _EMPTY, _EMPTY, None)
+        unmarked: Final = _validated_patch(patch_params, patch_info, stored_params, stored_info)
+        if isinstance(unmarked, PricingCurrencyError):
+            return unmarked
+        return _unmarked_edit(stored_source, stored_params, stored_info, unmarked, every_cleared)
+    patch: Final = _validated_patch(patch_params, patch_info, stored_params, stored_info)
+    if isinstance(patch, PricingCurrencyError):
+        return patch
     currency, rate = marker
     stored_record: Final = (
         _Record(_EMPTY, _EMPTY)

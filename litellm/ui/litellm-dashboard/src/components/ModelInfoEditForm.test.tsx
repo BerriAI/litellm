@@ -177,6 +177,25 @@ describe("ModelInfoEditForm pricing currency", () => {
   });
 });
 
+describe("ModelInfoEditForm currency switch", () => {
+  it("hands the submit handler a newly picked currency, marks it touched and asks for its rate", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    renderForm({ onSubmit, litellmParams: { model: "gpt-4o", input_cost_per_token: 0.000002 } });
+
+    await user.click(screen.getByRole("combobox", { name: /^Price Currency/ }));
+    await user.click(await screen.findByRole("option", { name: "HUF" }));
+    fireEvent.change(await screen.findByLabelText("USD per 1 HUF"), { target: { value: "0.003" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const [values, isFieldTouched] = onSubmit.mock.calls[0];
+    expect(values).toMatchObject({ pricing_currency: "HUF", usd_per_currency_unit: "0.003" });
+    expect(isFieldTouched("pricing_currency")).toBe(true);
+    expect(screen.getByLabelText("Input Cost (per 1M tokens) in HUF")).toBeInTheDocument();
+  });
+});
+
 describe("ModelInfoEditForm existing-credentials picker", () => {
   it("shows the display name beside the credential name, searches by it, and submits the name", async () => {
     const onSubmit = vi.fn().mockResolvedValue(undefined);

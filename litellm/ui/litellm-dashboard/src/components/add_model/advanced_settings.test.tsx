@@ -1,4 +1,5 @@
 import { act, fireEvent, render, waitFor, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useFormContext } from "react-hook-form";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MountedFormHost } from "../../../tests/mounted-form-host";
@@ -22,7 +23,18 @@ const KubernetesPodDiscoveryValue = () => {
   );
 };
 
-const renderAdvancedSettings = (includeDiscoveryValue = false) =>
+const PricingCurrencyValues = () => {
+  const form = useFormContext<MountedFormValues>();
+  const currency = form.watch("pricing_currency") ?? null;
+  const rate = form.watch("usd_per_currency_unit") ?? null;
+  return (
+    <output aria-label="Pricing currency form values" role="status">
+      {JSON.stringify({ currency, rate })}
+    </output>
+  );
+};
+
+const renderAdvancedSettings = (includeDiscoveryValue = false, includePricingValues = false) =>
   render(
     <MountedFormHost>
       <AdvancedSettings
@@ -33,6 +45,7 @@ const renderAdvancedSettings = (includeDiscoveryValue = false) =>
         accessToken="test-token"
       />
       {includeDiscoveryValue && <KubernetesPodDiscoveryValue />}
+      {includePricingValues && <PricingCurrencyValues />}
     </MountedFormHost>,
   );
 
@@ -121,5 +134,64 @@ describe("AdvancedSettings", () => {
       expect(screen.getByText(label)).toBeInTheDocument();
     }
     expect(screen.getByText("PTU Effective To (UTC)")).toBeInTheDocument();
+  });
+
+  describe("price currency", () => {
+    const openCustomPricing = async (user: ReturnType<typeof userEvent.setup>) => {
+      renderAdvancedSettings(false, true);
+      await user.click(screen.getByText("Advanced Settings"));
+      await user.click(await screen.findByRole("switch", { name: "Custom Pricing" }));
+    };
+
+    const chooseCurrency = async (user: ReturnType<typeof userEvent.setup>, currency: string) => {
+      await user.click(screen.getByRole("combobox", { name: /^Price Currency/ }));
+      await user.click(await screen.findByRole("option", { name: currency }));
+    };
+
+    it("prices in USD by default and asks for no rate", async () => {
+      const user = userEvent.setup();
+      await openCustomPricing(user);
+
+      expect(screen.getByRole("combobox", { name: /^Price Currency/ })).toHaveTextContent("USD");
+      expect(screen.queryByLabelText(/^USD per 1/)).not.toBeInTheDocument();
+    });
+
+    it.each(["EUR", "HUF"])("asks for the USD rate of %s and keeps the rate entered", async (currency) => {
+      const user = userEvent.setup();
+      await openCustomPricing(user);
+
+      await chooseCurrency(user, currency);
+      fireEvent.change(await screen.findByLabelText(new RegExp(`^USD per 1 ${currency}`)), {
+        target: { value: "1.08" },
+      });
+
+      expect(screen.getByLabelText(new RegExp(`^Input Cost.* in ${currency}`))).toBeInTheDocument();
+      expect(screen.getByRole("status", { name: "Pricing currency form values" })).toHaveTextContent(
+        JSON.stringify({ currency, rate: "1.08" }),
+      );
+    });
+
+    it("refuses a rate that is not above 0", async () => {
+      const user = userEvent.setup();
+      await openCustomPricing(user);
+      await chooseCurrency(user, "EUR");
+
+      fireEvent.change(await screen.findByLabelText(/^USD per 1 EUR/), { target: { value: "0" } });
+
+      expect(await screen.findByText("Enter a rate above 0")).toBeInTheDocument();
+    });
+
+    it("stops asking for a rate when the currency goes back to USD", async () => {
+      const user = userEvent.setup();
+      await openCustomPricing(user);
+      await chooseCurrency(user, "EUR");
+      expect(await screen.findByLabelText(/^USD per 1 EUR/)).toBeInTheDocument();
+
+      await chooseCurrency(user, "USD");
+
+      expect(screen.queryByLabelText(/^USD per 1/)).not.toBeInTheDocument();
+      const values = screen.getByRole("status", { name: "Pricing currency form values" });
+      expect(values).toHaveTextContent('"currency":"USD"');
+    });
   });
 });

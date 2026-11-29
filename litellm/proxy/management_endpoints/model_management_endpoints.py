@@ -1631,7 +1631,7 @@ async def _locked_posted_update(
 ) -> PrismaCompatibleUpdateDBModel | None:
     """``POST /model/update``'s columns merged onto the row as read under its lock, so an edit that lands between
     this request's first read and its write is kept rather than written over with what was read first. ``POST``
-    sends unset fields as null meaning "keep", so it clears nothing."""
+    sends unset fields as null meaning "keep", so it clears nothing. None when the row is gone by then."""
     row: Final = await table.find_unique(where={"model_id": model_id})
     if row is None:
         return None
@@ -1652,14 +1652,10 @@ async def _locked_posted_update(
         else _STR_OBJECT_DICT.validate_python(current.deployment.model_info.model_dump(exclude_none=True))
     )
     written_params, written_info = _priced_sections(merged_params, stored_info, edit)
-    return {
-        "litellm_params": json.dumps(dict(written_params)),
-        **(
-            {"model_info": _STR_OBJECT_DICT.dump_json(dict(written_info)).decode()}
-            if edit is not None or model_info_json is not None
-            else {}
-        ),
-    }
+    params_json: Final = json.dumps(dict(written_params))
+    if edit is None and model_info_json is None:
+        return {"litellm_params": params_json}
+    return {"litellm_params": params_json, "model_info": _STR_OBJECT_DICT.dump_json(dict(written_info)).decode()}
 
 
 def _param_keys_to_remove(patch: updateDeployment) -> tuple[str, ...]:
@@ -3842,12 +3838,12 @@ async def update_model(
                     priced_info={k: v for k, v in posted_info.items() if v is not None},
                     opts_out=_opts_out_of_currency(posted_params, posted_info),
                 )
+                if priced_update is None:
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="model not found")
                 unpriced_data: Final[PrismaCompatibleUpdateDBModel] = (
                     {**renamed_update, "model_info": model_info_json} if model_info_json is not None else renamed_update
                 )
-                _data: Final[PrismaCompatibleUpdateDBModel] = (
-                    unpriced_data if priced_update is None else {**unpriced_data, **priced_update}
-                )
+                _data: Final[PrismaCompatibleUpdateDBModel] = {**unpriced_data, **priced_update}
                 model_response: Final = await table.update(
                     where={"model_id": _model_id},
                     data=_data,

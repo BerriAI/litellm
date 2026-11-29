@@ -18547,3 +18547,32 @@ def test_a_call_without_held_prices_keeps_reading_the_registered_deployment_pric
     logging_obj: Final = _routed_call_logging({**_HELD_PRICES, "metadata": {"model_info": {"id": "usd-deployment"}}})
 
     assert logging_obj.deployment_price_entry() is None
+
+
+def test_a_call_type_without_per_call_pricing_reads_the_held_prices_after_its_deployment_is_edited(monkeypatch):
+    logging_obj: Final = LitellmLogging(
+        model="on-prem-model",
+        messages=[],
+        stream=False,
+        call_type="aretrieve_batch",
+        start_time=datetime_unit_test(2026, 1, 1, 12, 0, 0),
+        litellm_call_id="held-prices-batch",
+        function_id="fn",
+    )
+    logging_obj.update_environment_variables(
+        model="on-prem-model",
+        user="",
+        optional_params={},
+        litellm_params=_routed_call_params(),
+        custom_llm_provider="openai",
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _HELD_DEPLOYMENT_ID,
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 6e-06, "output_cost_per_token": 6e-06},
+    )
+
+    entry: Final = logging_obj.get_router_deployment_model_info()
+
+    assert entry is not None
+    assert (entry["input_cost_per_token"], entry["output_cost_per_token"]) == (2e-06, 4e-06)

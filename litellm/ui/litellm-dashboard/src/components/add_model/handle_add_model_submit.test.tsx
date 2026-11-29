@@ -112,11 +112,13 @@ describe("prepareModelAddRequest", () => {
     });
 
     it("sends no currency when custom pricing is switched off", async () => {
-      const [deployment] = (await prepareModelAddRequest(
-        { ...pricedForm, custom_pricing: false, pricing_currency: "EUR", usd_per_currency_unit: "1.2" },
-        "token",
-        null,
-      ))!;
+      const unpricedForm = {
+        ...pricedForm,
+        custom_pricing: false,
+        pricing_currency: "EUR",
+        usd_per_currency_unit: "1.2",
+      };
+      const [deployment] = (await prepareModelAddRequest(unpricedForm, "token", null))!;
 
       expect(deployment.litellmParamsObj).not.toHaveProperty("pricing_currency");
       expect(deployment.litellmParamsObj).not.toHaveProperty("usd_per_currency_unit");

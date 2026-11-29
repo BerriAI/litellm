@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Final, Literal
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.litellm_core_utils.deployment_pricing_currency import DEPLOYMENT_PRICE_ENTRY_METADATA
@@ -25,6 +25,16 @@ def _router_deployment_model_info(kwargs: Mapping[str, object]) -> Mapping[str, 
         if isinstance(model_info, Mapping) and isinstance(model_info.get("id"), str):
             return _STR_MAPPING.validate_python(model_info)
     return None
+
+
+def _registered_row(model_id: str) -> Mapping[str, object] | None:
+    row: Final[object] = litellm.model_cost.get(model_id)
+    if row is None:
+        return None
+    try:
+        return _STR_MAPPING.validate_python(row)
+    except ValidationError:
+        return None
 
 
 def held_price_entry(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -62,7 +72,7 @@ def per_call_model_info(
     deployment: Final = _router_deployment_model_info(kwargs)
     held: Final = held_price_entry(kwargs)
     registered: Final = (
-        held if held is not None else litellm.model_cost.get(str(deployment["id"])) if deployment is not None else None
+        held if held is not None else _registered_row(str(deployment["id"])) if deployment is not None else None
     )
     custom: Final = {
         field: kwargs[field]

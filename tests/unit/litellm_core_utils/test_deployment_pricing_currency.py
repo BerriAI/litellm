@@ -443,3 +443,69 @@ def test_a_model_info_price_sent_with_a_model_info_currency_is_read_in_that_curr
     assert isinstance(edit, PricingEdit)
     assert edit.model_info == {"cost_per_ptu_per_hour": 18.0}
     assert edit.litellm_params == {"input_cost_per_token": 2.4e-06}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("tiered_pricing", "not-a-list"),
+        ("output_cost_per_video_clip", ["5s"]),
+    ],
+)
+def test_a_price_table_of_the_wrong_shape_is_refused(field, value):
+    assert _refused({"model": "openai/on-prem", field: value, **EUR_AT_1_2}).kind == "invalid_price"
+
+
+def test_an_off_peak_block_that_is_not_an_object_is_refused():
+    assert _refused({"model": "openai/on-prem", **EUR_AT_1_2}, {"off_peak_pricing": "16:30-00:30"}).kind == (
+        "invalid_price"
+    )
+
+
+def test_an_unknown_currency_declared_in_model_info_is_refused():
+    assert _refused({"model": "openai/on-prem"}, {"pricing_currency": "GBP"}).kind == "unsupported_currency"
+
+
+def test_an_unknown_price_field_beside_a_model_info_currency_is_refused():
+    assert _refused({"model": "openai/on-prem"}, {"input_cost_per_widget": 1e-06, **EUR_AT_1_2}).kind == (
+        "unsupported_field"
+    )
+
+
+@pytest.mark.parametrize(
+    "tampered",
+    [{"currency": "GBP"}, {"usd_per_currency_unit": "0"}, {"revision": "0000000000000000"}],
+    ids=["unreadable-record", "unusable-rate", "edited-record"],
+)
+def test_a_currency_record_that_cannot_be_trusted_is_refused(tampered):
+    stored_params, stored_info = _eur_stored()
+
+    record: Final = {**stored_info["pricing_source"], **tampered}
+
+    error: Final = _refused(stored_params, {**stored_info, "pricing_source": record})
+
+    assert error.kind == "invalid_source"
+
+
+def test_clearing_a_price_on_a_record_with_an_unusable_rate_is_refused():
+    stored_params, stored_info = _eur_stored()
+    broken: Final = {**stored_info, "pricing_source": {**stored_info["pricing_source"], "usd_per_currency_unit": "abc"}}
+
+    edit: Final = _edit((stored_params, broken), {}, cleared=frozenset({"output_cost_per_token"}))
+
+    assert isinstance(edit, PricingCurrencyError) and edit.kind == "invalid_source"
+
+
+@pytest.mark.parametrize(
+    ("patch_params", "patch_info", "kind"),
+    [
+        ({**EUR_AT_1_2, "input_cost_per_widget": 1e-06}, {}, "unsupported_field"),
+        ({}, {**EUR_AT_1_2, "output_cost_per_widget": 1e-06}, "unsupported_field"),
+        ({**EUR_AT_1_2, "input_cost_per_token": -1}, {}, "invalid_price"),
+    ],
+    ids=["unknown-params-price", "unknown-model-info-price", "negative-price"],
+)
+def test_an_edit_with_an_unusable_price_is_refused(patch_params, patch_info, kind):
+    edit: Final = _edit(_eur_stored(), patch_params, patch_info)
+
+    assert isinstance(edit, PricingCurrencyError) and edit.kind == kind

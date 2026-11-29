@@ -6,6 +6,7 @@ import litellm
 from litellm import Router
 from litellm.litellm_core_utils.deployment_pricing_currency import DEPLOYMENT_PRICE_ENTRY_METADATA, PRICING_SOURCE_KEY
 from litellm.router_api import ChangeSet
+from litellm.router_python_host import Endpoint, PythonHost
 from litellm.router_rust.invoke.shaping import Shaping, update_kwargs_with_deployment
 from litellm.types.router import Deployment
 
@@ -214,3 +215,49 @@ def test_a_backend_missing_from_the_catalog_without_a_declared_provider_still_pr
     assert held.get("litellm_provider", "unset") is not None
     assert entry is not None and entry["litellm_provider"] == "openai"
     assert _billed(logging_obj) == pytest.approx(10 * 3e-06 + 5 * 6e-06)
+
+
+class _CatalogMissHost(PythonHost):
+    __slots__ = ()
+
+    def invoke(self, op: str) -> Endpoint:
+        if op != "get_model_info":
+            return super().invoke(op)
+
+        def unmapped(model: str, custom_llm_provider: str | None = None) -> object:
+            raise ValueError(f"{model} is not mapped")
+
+        return unmapped
+
+
+def test_a_held_entry_for_a_backend_the_catalog_does_not_know_keeps_the_call_provider():
+    from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+    from litellm.router_rust.surface.registry import selected_price_entry
+
+    router: Final = Router(model_list=[_huf_entry()])
+    held: Final = selected_price_entry(_CatalogMissHost(), _served(router, "huf-deployment").to_json(exclude_none=True))
+    assert held is not None
+    assert "litellm_provider" not in held
+
+    entry: Final = per_call_model_info(
+        "on-prem-backup",
+        "openai",
+        {
+            "metadata": {"model_info": {"id": "huf-deployment"}, DEPLOYMENT_PRICE_ENTRY_METADATA: dict(held)},
+            "input_cost_per_token": 3e-06,
+            "output_cost_per_token": 6e-06,
+        },
+        "chat",
+    )
+
+    assert entry is not None
+    assert (entry["litellm_provider"], entry["input_cost_per_token"]) == ("openai", 3e-06)
+
+
+def test_adding_a_currency_deployment_serves_and_registers_it_in_usd():
+    router: Final = Router(model_list=[_usd_entry()])
+
+    router.add_deployment(Deployment(**_eur_entry()))
+
+    assert _served(router).litellm_params.input_cost_per_token == 2.16e-06
+    assert litellm.model_cost[DEPLOYMENT_ID]["input_cost_per_token"] == 2.16e-06

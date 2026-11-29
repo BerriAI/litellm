@@ -656,9 +656,9 @@ def _currency_normalized(
     """A deployment's sections with any declared currency converted to USD (the same objects when none is), raising
     the way the other per-deployment config checks raise."""
     normalized: Final = normalize_deployment_pricing(litellm_params, model_info)
-    if isinstance(normalized, PricingCurrencyError):
-        raise ValueError(f"Invalid pricing for model '{model_name}': {normalized.message}")
-    return normalized.litellm_params, normalized.model_info
+    if not isinstance(normalized, PricingCurrencyError):
+        return normalized.litellm_params, normalized.model_info
+    raise ValueError(f"Invalid pricing for model '{model_name}': {normalized.message}")
 
 
 def currency_normalized_deployment(deployment: Deployment) -> Deployment:
@@ -1316,10 +1316,10 @@ class HostRegistry(HostModelInfo):
         model_info: Final = model.pop("model_info", {})
         configured_info: Final[UntypedEntry] = model_info if isinstance(model_info, dict) else {}  # pyright: ignore[reportAssignmentType]  # a configured model_info
         priced_params, priced_info = _currency_normalized(str(model_name), configured_params, configured_info)
-        litellm_params: Final[UntypedEntry] = (  # mutable-ok: the build fills in the id and organization
+        litellm_params: Final[UntypedEntry] = (
             configured_params if priced_params is configured_params else dict(priced_params)
         )
-        info_dict: Final[UntypedEntry] = (  # mutable-ok: the build fills in the id
+        info_dict: Final[UntypedEntry] = (
             configured_info if priced_info is configured_info else dict(priced_info)
         )
         entry: Final = _BuildEntry(

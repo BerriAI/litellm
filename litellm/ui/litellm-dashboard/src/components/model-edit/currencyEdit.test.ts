@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PricingSource } from "@/utils/pricingCurrency";
-import { currencyEdit } from "./currencyEdit";
+import { currencyEdit, modelEditPayload } from "./currencyEdit";
 import { displayedLitellmParams } from "./mapper";
 import { buildModelEditSchema, type TouchedField } from "./schema";
 
@@ -38,7 +38,7 @@ const edit = (
   overrides: Partial<Parameters<typeof currencyEdit>[0]> = {},
 ) => {
   const source = overrides.source === undefined ? eurSource : overrides.source;
-  return currencyEdit({
+  const input: Parameters<typeof currencyEdit>[0] = {
     values: submitted(formValues),
     isFieldTouched: touched(...fields),
     source,
@@ -48,7 +48,8 @@ const edit = (
     modelInfo: { ...storedModelInfo, cost_per_ptu_per_hour: 5 },
     modelInfoEdited: false,
     ...overrides,
-  });
+  };
+  return currencyEdit(input);
 };
 
 const declared = (result: ReturnType<typeof currencyEdit>) => {
@@ -77,6 +78,14 @@ describe("currencyEdit", () => {
       },
       modelInfo: { id: "m1" },
     });
+  });
+
+  it("sends the cache read price as the edited input price when the cache read field is blank", () => {
+    const result = declared(edit({ ...eurForm, input_cost: "2" }, ["input_cost"]));
+
+    const expected = { input_cost_per_token: 0.000002, cache_read_input_token_cost: 0.000002 };
+
+    expect(result.litellmParams).toMatchObject(expected);
   });
 
   it("sends a price equal to the old USD price as a price in the deployment's currency", () => {
@@ -110,12 +119,14 @@ describe("currencyEdit", () => {
   it("sends a changed PTU hourly rate in the deployment's currency, marked in Model Info", () => {
     const result = declared(edit(eurForm, [], { modelInfo: { ...storedModelInfo, cost_per_ptu_per_hour: 7 } }));
 
-    expect(result.modelInfo).toEqual({
+    const expected = {
       id: "m1",
       cost_per_ptu_per_hour: 7,
       pricing_currency: "EUR",
       usd_per_currency_unit: 1.2,
-    });
+    };
+
+    expect(result.modelInfo).toEqual(expected);
     expect(result.litellmParams).not.toHaveProperty("pricing_currency");
   });
 
@@ -124,19 +135,21 @@ describe("currencyEdit", () => {
       edit({ ...eurForm, pricing_currency: "HUF", usd_per_currency_unit: "0.003" }, ["pricing_currency"]),
     );
 
-    expect(result.litellmParams).toMatchObject({
-      input_cost_per_token: 0.0000018,
+    const expected = {
+      input_cost_per_token: expect.closeTo(0.0000018, 18),
       output_cost_per_token: 0.0000075,
       pricing_currency: "HUF",
       usd_per_currency_unit: 0.003,
-    });
+    };
+
+    expect(result.litellmParams).toMatchObject(expected);
   });
 
   it("declares USD with every price shown when a currency deployment switches to USD", () => {
     const result = declared(edit({ ...eurForm, pricing_currency: "USD" }, ["pricing_currency"]));
 
     expect(result.litellmParams).toMatchObject({
-      input_cost_per_token: 0.0000018,
+      input_cost_per_token: expect.closeTo(0.0000018, 18),
       output_cost_per_token: 0.0000075,
       pricing_currency: "USD",
     });
@@ -146,12 +159,14 @@ describe("currencyEdit", () => {
   it("gives a USD deployment a currency with every price shown, entered in that currency", () => {
     const usdDeployment = { source: null, storedModelInfo: { id: "m1" }, modelInfo: { id: "m1" } };
 
-    expect(declared(edit(eurForm, ["pricing_currency"], usdDeployment)).litellmParams).toMatchObject({
-      input_cost_per_token: 0.0000018,
+    const expected = {
+      input_cost_per_token: expect.closeTo(0.0000018, 18),
       output_cost_per_token: 0.0000075,
       pricing_currency: "EUR",
       usd_per_currency_unit: 1.2,
-    });
+    };
+
+    expect(declared(edit(eurForm, ["pricing_currency"], usdDeployment)).litellmParams).toMatchObject(expected);
   });
 
   it("sends a deliberately edited threshold price in Model Info as entered, marked in Model Info", () => {
@@ -162,33 +177,36 @@ describe("currencyEdit", () => {
       }),
     );
 
-    expect(result.modelInfo).toEqual({
+    const expected = {
       id: "m1",
       input_cost_per_token_above_200k_tokens: 0.000004,
       pricing_currency: "EUR",
       usd_per_currency_unit: 1.2,
-    });
+    };
+
+    expect(result.modelInfo).toEqual(expected);
   });
 
   it("gives a USD deployment a currency with its tier and cache prices from LiteLLM Params as entered", () => {
     const usdParams = { ...storedLitellmParams, cache_read_input_token_cost: 0.0000005 };
-    const result = declared(
-      edit(eurForm, ["pricing_currency"], {
-        source: null,
-        storedLitellmParams: usdParams,
-        litellmParams: usdParams,
-        storedModelInfo: { id: "m1" },
-        modelInfo: { id: "m1" },
-      }),
-    );
+    const usdDeployment = {
+      source: null,
+      storedLitellmParams: usdParams,
+      litellmParams: usdParams,
+      storedModelInfo: { id: "m1" },
+      modelInfo: { id: "m1" },
+    };
+    const result = declared(edit(eurForm, ["pricing_currency"], usdDeployment));
 
-    expect(result.litellmParams).toMatchObject({
+    const expected = {
       tiered_pricing: [{ range: [0, 1000], input_cost_per_token: 0.0000012 }],
       cache_read_input_token_cost: 0.0000005,
-      input_cost_per_token: 0.0000018,
+      input_cost_per_token: expect.closeTo(0.0000018, 18),
       pricing_currency: "EUR",
       usd_per_currency_unit: 1.2,
-    });
+    };
+
+    expect(result.litellmParams).toMatchObject(expected);
   });
 
   it("resends an entered tier table with its ranges when a currency deployment switches to USD", () => {
@@ -232,5 +250,68 @@ describe("currencyEdit", () => {
     const usdDeployment = { source: null, storedModelInfo: { id: "m1" }, modelInfo: { id: "m1" } };
 
     expect(edit({ input_cost: "3" }, ["input_cost"], usdDeployment)).toEqual({ kind: "unchanged" });
+  });
+});
+
+describe("modelEditPayload", () => {
+  const offPeakSource: PricingSource = {
+    ...eurSource,
+    model_info: { off_peak_pricing: { hours_utc: "00:00-06:00", input_cost_per_token: 0.000001 } },
+  };
+
+  it("sends a USD deployment's edit exactly as built and keeps the local copy", () => {
+    const updatedLitellmParams = { model: "openai/on-prem", input_cost_per_token: 0.000003 };
+    const updatedModelInfo = { id: "m1" };
+    const usdEdit = {
+      values: submitted({ input_cost: "3" }),
+      isFieldTouched: touched("input_cost"),
+      localModelData: { litellm_params: storedLitellmParams, model_info: { id: "m1" } },
+      modelData: { model_info: { id: "m1" } },
+      updatedLitellmParams,
+      updatedModelInfo,
+    };
+
+    const payload = modelEditPayload(usdEdit);
+
+    expect(payload).toEqual({
+      kind: "ready",
+      litellmParams: updatedLitellmParams,
+      modelInfo: updatedModelInfo,
+      refetchesAfterSave: false,
+    });
+  });
+
+  it("asks for the saved prices to be read back from the server after a currency price edit", () => {
+    const eurEdit = {
+      values: submitted({ ...eurForm, output_cost: "8" }),
+      isFieldTouched: touched("output_cost"),
+      localModelData: { litellm_params: storedLitellmParams, model_info: storedModelInfo },
+      modelData: { model_info: storedModelInfo },
+      updatedLitellmParams: displayedLitellmParams(storedLitellmParams, eurSource),
+      updatedModelInfo: storedModelInfo,
+    };
+
+    const payload = modelEditPayload(eurEdit);
+
+    expect(payload.kind === "ready" && payload.refetchesAfterSave).toBe(true);
+  });
+
+  it("names the refusal message and the fields it is about", () => {
+    const refusedEdit = {
+      values: submitted({ ...eurForm, pricing_currency: "HUF", usd_per_currency_unit: "0.003" }),
+      isFieldTouched: touched("pricing_currency"),
+      localModelData: { litellm_params: storedLitellmParams, model_info: { id: "m1", pricing_source: offPeakSource } },
+      modelData: { model_info: { id: "m1", pricing_source: offPeakSource } },
+      updatedLitellmParams: displayedLitellmParams(storedLitellmParams, offPeakSource),
+      updatedModelInfo: { id: "m1" },
+    };
+
+    const payload = modelEditPayload({ ...refusedEdit, values: { ...refusedEdit.values, model_info: "{}" } });
+
+    expect(payload).toEqual({
+      kind: "refused",
+      messageKey: "modelInfoView.toasts.pricing.entries_outside_pricing_fields",
+      fields: "off_peak_pricing",
+    });
   });
 });

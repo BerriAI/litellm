@@ -38,7 +38,8 @@ vi.mock("./networking", () => ({
 const mockUseModelsInfo = vi.fn();
 const mockUseModelHub = vi.fn();
 
-vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
+vi.mock("@/app/(dashboard)/hooks/models/useModels", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/app/(dashboard)/hooks/models/useModels")>()),
   useModelsInfo: (...args: any[]) => mockUseModelsInfo(...args),
   useModelHub: (...args: any[]) => mockUseModelHub(...args),
 }));

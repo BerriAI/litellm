@@ -198,6 +198,11 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
   const pricingCurrency: PricingCurrency = useWatch({ control: form.control, name: "pricing_currency" }) ?? "USD";
   const priceLabel = (label: string) =>
     pricingCurrency === "USD" ? label : t("modelInfoEditForm.priceInCurrency", { label, currency: pricingCurrency });
+  const choosePricingCurrency = (set: (currency: PricingCurrency) => void) => (currency: PricingCurrency | null) => {
+    if (currency === null) return;
+    markTouched("pricing_currency");
+    set(currency);
+  };
 
   const submit = (event: React.FormEvent<HTMLFormElement>) =>
     form.handleSubmit(async (values) => {
@@ -307,11 +312,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
                     <Select
                       items={CURRENCY_ITEMS}
                       value={(value as PricingCurrency | undefined) ?? "USD"}
-                      onValueChange={(currency: PricingCurrency | null) => {
-                        if (currency === null) return;
-                        markTouched("pricing_currency");
-                        onChange(currency);
-                      }}
+                      onValueChange={choosePricingCurrency(onChange)}
                     >
                       <SelectTrigger id={id} className="w-full" onBlur={onBlur}>
                         <SelectValue />

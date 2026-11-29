@@ -113,6 +113,11 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
   const [customPricing, setCustomPricing] = React.useState(false);
   const [pricingModel, setPricingModel] = React.useState<"per_token" | "per_second">("per_token");
   const [pricingCurrency, setPricingCurrency] = React.useState<PricingCurrency>("USD");
+  const choosePricingCurrency = (set: (currency: PricingCurrency) => void) => (currency: PricingCurrency | null) => {
+    if (currency === null) return;
+    set(currency);
+    setPricingCurrency(currency);
+  };
   const priceLabel = (label: string) =>
     pricingCurrency === "USD"
       ? label
@@ -377,11 +382,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                     <Select
                       items={CURRENCY_ITEMS}
                       value={(control.value as PricingCurrency | undefined) ?? "USD"}
-                      onValueChange={(currency: PricingCurrency | null) => {
-                        if (currency === null) return;
-                        control.onChange(currency);
-                        setPricingCurrency(currency);
-                      }}
+                      onValueChange={choosePricingCurrency(control.onChange)}
                     >
                       <SelectTrigger id={control.id} onBlur={control.onBlur} className="w-full">
                         <SelectValue />

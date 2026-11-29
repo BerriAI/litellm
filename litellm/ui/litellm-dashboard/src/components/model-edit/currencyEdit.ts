@@ -1,6 +1,8 @@
 import {
+  asRecord,
   isPriceKey,
   DEPLOYMENT_MODEL_INFO_PRICE_KEYS,
+  readPricingSource,
   type PricingCurrency,
   type PricingSource,
 } from "@/utils/pricingCurrency";
@@ -37,13 +39,15 @@ const sameJson = (left: unknown, right: unknown): boolean =>
 const pick = (section: Section, keys: Iterable<string>): Section =>
   Object.fromEntries([...keys].filter((key) => key in section).map((key) => [key, section[key]]));
 
+const isEditedPrice = (key: string, value: unknown, shown: Section, ignored: Set<string>): boolean => {
+  if (!isPriceKey(key) || CONTROL_KEYS.has(key)) return false;
+  return !ignored.has(key) && !sameJson(value, shown[key]);
+};
+
 const changedPrices = (sent: Section, shown: Section, ignored: Set<string>): Section =>
-  Object.fromEntries(
-    Object.entries(sent).filter(
-      ([key, value]) =>
-        isPriceKey(key) && !ignored.has(key) && !CONTROL_KEYS.has(key) && !sameJson(value, shown[key]),
-    ),
-  );
+  Object.fromEntries(Object.entries(sent).filter(([key, value]) => isEditedPrice(key, value, shown, ignored)));
+
+const hasEntries = (section: Section): boolean => Object.keys(section).length > 0;
 
 const withoutPrices = (section: Section): Section =>
   Object.fromEntries(Object.entries(section).filter(([key]) => !isPriceKey(key) && !CONTROL_KEYS.has(key)));
@@ -70,93 +74,128 @@ const shownPrices = (values: ModelEditSubmitValues, recorded: string[]): Section
 const marker = (currency: PricingCurrency, rate: number): Section =>
   currency === "USD" ? { pricing_currency: currency } : { pricing_currency: currency, usd_per_currency_unit: rate };
 
-export const currencyEdit = ({
-  values,
-  isFieldTouched,
-  source,
-  storedLitellmParams,
-  storedModelInfo,
-  litellmParams,
-  modelInfo,
-  modelInfoEdited,
-}: CurrencyEditInput): CurrencyEdit => {
+interface DeclaredCurrency {
+  currency: PricingCurrency;
+  currencyChanged: boolean;
+  declaredRate: number;
+  rateChanged: boolean;
+}
+
+const declaredCurrency = (values: ModelEditSubmitValues, source: PricingSource | null): DeclaredCurrency => {
   const storedCurrency: PricingCurrency = source?.currency ?? "USD";
   const currency: PricingCurrency = values.pricing_currency ?? storedCurrency;
-  if (source === null && currency === "USD") return { kind: "unchanged" };
   const currencyChanged = currency !== storedCurrency;
-  const declaredRate = Number(
-    currency === "USD" ? 1 : (values.usd_per_currency_unit ?? source?.usd_per_currency_unit),
-  );
-  const rateChanged =
-    currency !== "USD" && !currencyChanged && declaredRate !== Number(source?.usd_per_currency_unit);
+  const declaredRate = currency === "USD" ? 1 : Number(values.usd_per_currency_unit ?? source?.usd_per_currency_unit);
+  const rateChanged = currency !== "USD" && !currencyChanged && declaredRate !== Number(source?.usd_per_currency_unit);
+  return { currency, currencyChanged, declaredRate, rateChanged };
+};
 
-  const mainPrices = touchedPrices(values, isFieldTouched);
-  const jsonPrices = changedPrices(
-    litellmParams,
-    displayedLitellmParams(storedLitellmParams, source),
-    new Set(Object.keys(mainPrices)),
-  );
-  const shownModelInfo = modelInfoEdited ? displayedModelInfo(storedModelInfo, source) : storedModelInfo;
-  const shownPtuRate = displayedModelInfo({ [PTU_RATE_KEY]: storedModelInfo[PTU_RATE_KEY] ?? null }, source)[
-    PTU_RATE_KEY
-  ];
-  const infoPrices: Section = {
-    ...changedPrices(modelInfo, shownModelInfo, new Set([PTU_RATE_KEY])),
-    ...(sameJson(modelInfo[PTU_RATE_KEY], shownPtuRate) ? {} : { [PTU_RATE_KEY]: modelInfo[PTU_RATE_KEY] ?? null }),
+const litellmParamsMarker = (declared: DeclaredCurrency, declaresCurrency: boolean): Section => {
+  if (declaresCurrency) return marker(declared.currency, declared.declaredRate);
+  if (declared.rateChanged) return { usd_per_currency_unit: declared.declaredRate };
+  return {};
+};
+
+const shownPtuRate = (input: CurrencyEditInput): unknown =>
+  displayedModelInfo({ [PTU_RATE_KEY]: input.storedModelInfo[PTU_RATE_KEY] ?? null }, input.source)[PTU_RATE_KEY];
+
+const editedPrices = (input: CurrencyEditInput): { main: Section; json: Section; info: Section } => {
+  const main = touchedPrices(input.values, input.isFieldTouched);
+  const shownParams = displayedLitellmParams(input.storedLitellmParams, input.source);
+  const shownInfo = input.modelInfoEdited
+    ? displayedModelInfo(input.storedModelInfo, input.source)
+    : input.storedModelInfo;
+  const ptuRate = input.modelInfo[PTU_RATE_KEY] ?? null;
+  const changedPtuRate = sameJson(ptuRate, shownPtuRate(input)) ? {} : { [PTU_RATE_KEY]: ptuRate };
+  return {
+    main,
+    json: changedPrices(input.litellmParams, shownParams, new Set(Object.keys(main))),
+    info: { ...changedPrices(input.modelInfo, shownInfo, new Set([PTU_RATE_KEY])), ...changedPtuRate },
   };
+};
 
-  const sendsPrices = [mainPrices, jsonPrices, infoPrices].some((prices) => Object.keys(prices).length > 0);
-  if (!currencyChanged && !rateChanged && !sendsPrices) {
-    return { kind: "declared", litellmParams: withoutPrices(litellmParams), modelInfo: withoutPrices(modelInfo) };
+const missingRecordedInfo = (source: PricingSource | null, shownInfo: Section): string[] =>
+  Object.keys(source?.model_info ?? {}).filter((key) => key !== PTU_RATE_KEY && !(key in shownInfo));
+
+const resentEntries = (input: CurrencyEditInput, shownInfo: Section): { params: Section; info: Section } => {
+  const recordedInfo = Object.keys(input.source?.model_info ?? {});
+  const deploymentInfo = Object.keys(shownInfo).filter((key) => DEPLOYMENT_MODEL_INFO_PRICE_KEYS.has(key));
+  const configuredInfo = [...new Set([...recordedInfo, ...deploymentInfo])];
+  const ptuRate = input.modelInfo[PTU_RATE_KEY] ?? null;
+  const resendsPtuRate = configuredInfo.includes(PTU_RATE_KEY) || ptuRate !== null;
+  return {
+    params: {
+      ...pick(input.litellmParams, Object.keys(input.litellmParams).filter(isPriceKey)),
+      ...shownPrices(input.values, Object.keys(input.source?.litellm_params ?? {})),
+    },
+    info: {
+      ...pick(shownInfo, configuredInfo.filter((key) => key !== PTU_RATE_KEY)),
+      ...(resendsPtuRate ? { [PTU_RATE_KEY]: ptuRate } : {}),
+    },
+  };
+};
+
+export const currencyEdit = (input: CurrencyEditInput): CurrencyEdit => {
+  const declared = declaredCurrency(input.values, input.source);
+  if (input.source === null && declared.currency === "USD") return { kind: "unchanged" };
+  const edited = editedPrices(input);
+  const sendsPrices = [edited.main, edited.json, edited.info].some(hasEntries);
+  if (!declared.currencyChanged && !declared.rateChanged && !sendsPrices) {
+    const litellmParams = withoutPrices(input.litellmParams);
+    return { kind: "declared", litellmParams, modelInfo: withoutPrices(input.modelInfo) };
   }
-
-  const recordedParams = Object.keys(source?.litellm_params ?? {});
-  const recordedInfo = Object.keys(source?.model_info ?? {});
-  const shownInfoNow = modelInfoEdited ? modelInfo : displayedModelInfo(storedModelInfo, source);
-  const hidden = currencyChanged
-    ? recordedInfo.filter((key) => key !== PTU_RATE_KEY && !(key in shownInfoNow))
-    : [];
+  const shownInfo = input.modelInfoEdited ? input.modelInfo : displayedModelInfo(input.storedModelInfo, input.source);
+  const hidden = declared.currencyChanged ? missingRecordedInfo(input.source, shownInfo) : [];
   if (hidden.length > 0) return { kind: "refused", reason: "entries_outside_pricing_fields", keys: hidden };
-
-  const configuredInfo = [
-    ...new Set([
-      ...recordedInfo,
-      ...Object.keys(shownInfoNow).filter((key) => DEPLOYMENT_MODEL_INFO_PRICE_KEYS.has(key)),
-    ]),
-  ];
-  const resentParams: Section = currencyChanged
-    ? {
-        ...pick(litellmParams, Object.keys(litellmParams).filter(isPriceKey)),
-        ...shownPrices(values, recordedParams),
-      }
-    : {};
-  const resentInfo: Section = currencyChanged
-    ? {
-        ...pick(shownInfoNow, configuredInfo.filter((key) => key !== PTU_RATE_KEY)),
-        ...(configuredInfo.includes(PTU_RATE_KEY) || modelInfo[PTU_RATE_KEY] != null
-          ? { [PTU_RATE_KEY]: modelInfo[PTU_RATE_KEY] ?? null }
-          : {}),
-      }
-    : {};
-  const paramsPrices = { ...resentParams, ...jsonPrices, ...mainPrices };
-  const sentInfoPrices = { ...resentInfo, ...infoPrices };
-  const paramsMarker: Section =
-    currencyChanged || Object.keys(paramsPrices).length > 0
-      ? marker(currency, declaredRate)
-      : rateChanged
-        ? { usd_per_currency_unit: declaredRate }
-        : {};
+  const resent = declared.currencyChanged ? resentEntries(input, shownInfo) : { params: {}, info: {} };
+  const paramsPrices = { ...resent.params, ...edited.json, ...edited.main };
+  const infoPrices = { ...resent.info, ...edited.info };
+  const infoMarker = hasEntries(infoPrices) ? marker(declared.currency, declared.declaredRate) : {};
   return {
     kind: "declared",
     litellmParams: {
-      ...withoutPrices(litellmParams),
+      ...withoutPrices(input.litellmParams),
       ...paramsPrices,
-      ...paramsMarker,
+      ...litellmParamsMarker(declared, declared.currencyChanged || hasEntries(paramsPrices)),
     },
-    modelInfo: {
-      ...withoutPrices(modelInfo),
-      ...sentInfoPrices,
-      ...(Object.keys(sentInfoPrices).length > 0 ? marker(currency, declaredRate) : {}),
-    },
+    modelInfo: { ...withoutPrices(input.modelInfo), ...infoPrices, ...infoMarker },
   };
+};
+
+export type ModelEditPayload =
+  | { kind: "refused"; messageKey: "modelInfoView.toasts.pricing.entries_outside_pricing_fields"; fields: string }
+  | { kind: "ready"; litellmParams: Section; modelInfo: unknown; refetchesAfterSave: boolean };
+
+interface ModelEditPayloadInput {
+  values: ModelEditSubmitValues;
+  isFieldTouched: (field: TouchedField) => boolean;
+  localModelData: { litellm_params?: unknown; model_info?: unknown } | null;
+  modelData: { model_info?: unknown } | null | undefined;
+  updatedLitellmParams: Section;
+  updatedModelInfo: unknown;
+}
+
+export const modelEditPayload = (input: ModelEditPayloadInput): ModelEditPayload => {
+  const edit = currencyEdit({
+    values: input.values,
+    isFieldTouched: input.isFieldTouched,
+    source: readPricingSource(input.localModelData?.model_info),
+    storedLitellmParams: asRecord(input.localModelData?.litellm_params),
+    storedModelInfo: asRecord(input.modelData?.model_info),
+    litellmParams: input.updatedLitellmParams,
+    modelInfo: asRecord(input.updatedModelInfo),
+    modelInfoEdited: input.values.model_info !== undefined,
+  });
+  if (edit.kind === "refused") {
+    return { kind: "refused", messageKey: `modelInfoView.toasts.pricing.${edit.reason}`, fields: edit.keys.join(", ") };
+  }
+  if (edit.kind === "unchanged") {
+    return {
+      kind: "ready",
+      litellmParams: input.updatedLitellmParams,
+      modelInfo: input.updatedModelInfo,
+      refetchesAfterSave: false,
+    };
+  }
+  return { kind: "ready", litellmParams: edit.litellmParams, modelInfo: edit.modelInfo, refetchesAfterSave: true };
 };

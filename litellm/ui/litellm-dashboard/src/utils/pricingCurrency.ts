@@ -3,13 +3,14 @@ import { z } from "zod";
 export const PRICING_CURRENCIES = ["USD", "EUR", "HUF"] as const;
 export type PricingCurrency = (typeof PRICING_CURRENCIES)[number];
 
-const pricingSourceSchema = z.object({
+const pricingSourceShape = {
   currency: z.enum(PRICING_CURRENCIES),
   usd_per_currency_unit: z.string(),
   litellm_params: z.record(z.string(), z.unknown()),
   model_info: z.record(z.string(), z.unknown()),
   revision: z.string(),
-});
+};
+const pricingSourceSchema = z.object(pricingSourceShape);
 export type PricingSource = z.infer<typeof pricingSourceSchema>;
 
 export const parsePricingSource = (raw: unknown): PricingSource | null => {
@@ -22,12 +23,13 @@ export const readPricingSource = (modelInfo: unknown): PricingSource | null =>
     ? parsePricingSource((modelInfo as Record<string, unknown>).pricing_source)
     : null;
 
-export const isPositiveUsdRate = (value: unknown): boolean =>
-  value !== null &&
-  value !== undefined &&
-  String(value).trim() !== "" &&
-  Number.isFinite(Number(value)) &&
-  Number(value) > 0;
+export const isPositiveUsdRate = (value: unknown): boolean => {
+  if (value === null || value === undefined) return false;
+  const text = String(value).trim();
+  if (text === "") return false;
+  const rate = Number(text);
+  return Number.isFinite(rate) && rate > 0;
+};
 
 export const enteredPrice = (source: PricingSource, key: string): unknown =>
   source.litellm_params[key] ?? source.model_info[key];
@@ -60,6 +62,9 @@ const SEARCH_CONTEXT_SIZES = new Set([
   "search_context_size_high",
 ]);
 export const DEPLOYMENT_MODEL_INFO_PRICE_KEYS = new Set([OFF_PEAK_PRICING, "cost_per_ptu_per_hour"]);
+
+export const asRecord = (value: unknown): Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value)) : {};
 
 export const isPriceKey = (key: string): boolean => PRICE_LIKE_KEY.test(key) || PRICE_TABLE_KEYS.has(key);
 
@@ -103,10 +108,10 @@ export const pricesInSourceCurrency = (
 ): Record<string, unknown> => {
   if (source === null) return section;
   const usdPerUnit = Number(source.usd_per_currency_unit);
-  return Object.fromEntries(
-    Object.entries(section).map(([key, value]) => [
-      key,
-      !isPriceKey(key) ? value : key in entered ? entered[key] : priceInCurrency(key, value, usdPerUnit),
-    ]),
-  );
+  const shown = (key: string, value: unknown): unknown => {
+    if (!isPriceKey(key)) return value;
+    if (key in entered) return entered[key];
+    return priceInCurrency(key, value, usdPerUnit);
+  };
+  return Object.fromEntries(Object.entries(section).map(([key, value]) => [key, shown(key, value)]));
 };

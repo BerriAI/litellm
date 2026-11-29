@@ -9014,7 +9014,11 @@ class TestAccessGroupModelSync:
                 model_id="m-same", patch_data=updateDeployment(blocked=True), user_api_key_dict=self._admin()
             )
 
-        mock_prisma.db.query_raw.assert_not_awaited()
+        statements = [call.args for call in mock_prisma.db.query_raw.await_args_list]
+        assert len(statements) == 1
+        assert statements[0][0].endswith("FOR UPDATE") and statements[0][1:] == ("m-same",)
+        assert self._access_group_updates(mock_prisma) == []
+        assert self._allowlist_updates(mock_prisma) == []
         invalidate.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -12207,7 +12211,8 @@ def test_a_changed_price_without_the_currency_is_refused_with_a_400():
     assert "pricing_currency" in error.value.message
 
 
-def test_sending_back_the_read_response_with_a_forged_record_changes_no_price():
+def test_sending_back_the_read_response_with_a_forged_record_changes_no_price(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LITELLM_SALT_KEY", "forged-record-test-salt")
     stored: Final = _eur_row()
     read_back: Final = stored.model_dump(exclude_none=True, mode="json")
     forged_info: Final = {
@@ -12423,3 +12428,37 @@ async def test_a_rate_patch_racing_a_price_patch_converts_the_new_price_at_the_n
         6e-06,
     )
     assert row.model_info["pricing_source"]["usd_per_currency_unit"] == "1.5"
+
+
+class _RowDeletedBeforeLockDb(_RowLockedModelDb):
+    """The row is there when the request first reads it and gone by the time the request holds its lock."""
+
+    @contextlib.asynccontextmanager
+    async def tx(self, timeout: object = None) -> AsyncIterator["_RowLockedTransaction"]:
+        transaction: Final = _DeletedRowTransaction(self)
+        try:
+            yield transaction
+        finally:
+            transaction.release()
+
+
+class _DeletedRowTransaction(_RowLockedTransaction):
+    async def find_unique(self, *, where: Mapping[str, object]) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_post_whose_row_is_deleted_before_its_locked_write_reports_model_not_found_and_writes_nothing():
+    stored: Final = _eur_row()
+    db: Final = _RowDeletedBeforeLockDb(_stored_row(stored), readers=1)
+    before: Final = db.row
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _race(stored, (_posting({"tpm": 5}),), db)
+
+    assert (exc_info.value.code, exc_info.value.type, exc_info.value.message) == (
+        "400",
+        "invalid_request_error",
+        "model not found",
+    )
+    assert db.row is before

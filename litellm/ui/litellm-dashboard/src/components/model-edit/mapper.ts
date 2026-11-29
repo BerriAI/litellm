@@ -1,10 +1,5 @@
 import { editableModelExtraParams } from "@/utils/modelEditParams";
-import {
-  enteredPrice,
-  pricesInSourceCurrency,
-  readPricingSource,
-  type PricingSource,
-} from "@/utils/pricingCurrency";
+import { enteredPrice, pricesInSourceCurrency, readPricingSource, type PricingSource } from "@/utils/pricingCurrency";
 import { utcIsoToPickerValue } from "@/utils/ptuDatetime";
 import type { ModelEditFormValues, TouchedPricingField } from "./schema";
 
@@ -21,11 +16,21 @@ const perMillionTokens = (...rates: (number | null | undefined)[]): number | nul
   return rate == null ? null : rate * 1_000_000;
 };
 
-const pricePerMillion = (localModelData: any, source: PricingSource | null, field: TouchedPricingField) => {
+interface StoredSections {
+  litellm_params?: Record<string, unknown>;
+  model_info?: Record<string, unknown>;
+}
+
+const storedPrice = (value: unknown): number | undefined => {
+  if (value === null || value === undefined) return undefined;
+  return Number(value);
+};
+
+const pricePerMillion = (stored: StoredSections, source: PricingSource | null, field: TouchedPricingField) => {
   const key = PRICE_KEYS[field];
   const entered = source === null ? undefined : enteredPrice(source, key);
   if (entered != null) return Number(entered) * 1_000_000;
-  const usd = perMillionTokens(localModelData.litellm_params?.[key], localModelData.model_info?.[key]);
+  const usd = perMillionTokens(storedPrice(stored.litellm_params?.[key]), storedPrice(stored.model_info?.[key]));
   return usd === null || source === null ? usd : usd / Number(source.usd_per_currency_unit);
 };
 
@@ -39,9 +44,13 @@ export const displayedModelInfo = (modelInfo: Record<string, unknown>, source: P
     ),
   );
 
-const ptuRate = (localModelData: any, source: PricingSource | null): unknown =>
-  displayedModelInfo({ cost_per_ptu_per_hour: localModelData.model_info?.cost_per_ptu_per_hour ?? null }, source)
-    .cost_per_ptu_per_hour;
+const ptuRate = (stored: StoredSections, source: PricingSource | null): number | string | null => {
+  const rate = displayedModelInfo(
+    { cost_per_ptu_per_hour: stored.model_info?.cost_per_ptu_per_hour ?? null },
+    source,
+  ).cost_per_ptu_per_hour;
+  return typeof rate === "number" || typeof rate === "string" ? rate : null;
+};
 
 export const toModelEditFormValues = (localModelData: any, isWildcardModel: boolean): ModelEditFormValues => {
   const source = readPricingSource(localModelData.model_info);
@@ -61,7 +70,7 @@ export const toModelEditFormValues = (localModelData: any, isWildcardModel: bool
     pricing_currency: source?.currency ?? "USD",
     usd_per_currency_unit: source?.usd_per_currency_unit ?? null,
     ptu_count: localModelData.model_info?.ptu_count ?? null,
-    cost_per_ptu_per_hour: ptuRate(localModelData, source) ?? null,
+    cost_per_ptu_per_hour: ptuRate(localModelData, source),
     ptu_effective_from: utcIsoToPickerValue(localModelData.model_info?.ptu_effective_from),
     ptu_effective_to: utcIsoToPickerValue(localModelData.model_info?.ptu_effective_to),
     cache_read_cost: pricePerMillion(localModelData, source, "cache_read_cost"),
@@ -72,7 +81,9 @@ export const toModelEditFormValues = (localModelData: any, isWildcardModel: bool
     model_access_group: Array.isArray(localModelData.model_info?.access_groups)
       ? localModelData.model_info.access_groups
       : [],
-    guardrails: Array.isArray(localModelData.litellm_params?.guardrails) ? localModelData.litellm_params.guardrails : [],
+    guardrails: Array.isArray(localModelData.litellm_params?.guardrails)
+      ? localModelData.litellm_params.guardrails
+      : [],
     vector_store_ids:
       Array.isArray(localModelData.litellm_params?.vector_store_ids) &&
       localModelData.litellm_params.vector_store_ids.length > 0

@@ -735,9 +735,7 @@ def cost_per_token(
                 custom_llm_provider=custom_llm_provider,
                 prompt_characters=prompt_characters,
                 completion_characters=0,
-                custom_prompt_cost=(
-                    speech_model_info.get("input_cost_per_character") if branch_model_info else None
-                ),
+                custom_prompt_cost=speech_model_info.get("input_cost_per_character") if branch_model_info else None,
                 custom_completion_cost=0,
             )
             if _prompt_cost is None or _completion_cost is None:

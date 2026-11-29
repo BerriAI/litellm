@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pricesInSourceCurrency, type PricingSource } from "./pricingCurrency";
+import { asRecord, pricesInSourceCurrency, type PricingSource } from "./pricingCurrency";
 
 const halfRateSource: PricingSource = {
   currency: "EUR",
@@ -63,5 +63,32 @@ describe("pricesInSourceCurrency", () => {
     const section = { input_cost_per_token: 0.000004, tiered_pricing: [] };
 
     expect(pricesInSourceCurrency(section, {}, null)).toBe(section);
+  });
+
+  it("leaves malformed price tables and non-numeric prices as they are and converts a single search price", () => {
+    const malformed = {
+      tiered_pricing: "per request",
+      off_peak_pricing: 3,
+      output_cost_per_video_clip: "flat",
+      input_cost_per_token: "abc",
+      search_context_cost_per_query: 0.02,
+    };
+
+    const shown = pricesInSourceCurrency(malformed, {}, halfRateSource);
+
+    expect(shown).toEqual({ ...malformed, search_context_cost_per_query: 0.01 });
+  });
+});
+
+describe("asRecord", () => {
+  it.each([null, undefined, "text", 3, ["a"]])("reads %j as an empty section", (value) => {
+    expect(asRecord(value)).toEqual({});
+  });
+
+  it("copies the fields of an object", () => {
+    const section = { input_cost_per_token: 0.000001 };
+
+    expect(asRecord(section)).toEqual(section);
+    expect(asRecord(section)).not.toBe(section);
   });
 });
