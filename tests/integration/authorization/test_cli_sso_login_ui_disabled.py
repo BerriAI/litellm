@@ -30,7 +30,7 @@ from tests.integration._support.client import (
     string_value,
 )
 from tests.integration._support.database import read_rows
-from tests.integration._support.process import OwnedProxy, group_members, owned_proxy_process
+from tests.integration._support.process import OwnedProxy, OwnedState, group_members, owned_proxy_process
 from tests.integration._support.provider import SharedProvider
 from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
@@ -364,7 +364,11 @@ def test_cli_login_pages_keep_startup_assets_with_a_saved_platform_name(idp: Idp
     with (
         gateway_from_environment() as rig,
         owned_proxy_process(
-            rig, tmp_path, {**_sso_environment(idp.wire.url), **startup_assets}, remove_environment=("PROXY_BASE_URL",)
+            rig,
+            tmp_path,
+            {**_sso_environment(idp.wire.url), **startup_assets},
+            remove_environment=("PROXY_BASE_URL",),
+            state=OwnedState.PRIVATE,
         ) as owned,
     ):
         proxy: Final = owned.gateway
