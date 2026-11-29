@@ -536,7 +536,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::with_tool_changes_beta("mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15")]
+    #[case::with_tool_changes_beta(
+        "mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15"
+    )]
     #[case::inline_tools_beta_alone("inline-tools-2026-09-15")]
     fn inline_tool_definitions_reach_bedrock_with_the_inline_tools_beta(#[case] header: &str) {
         let tool_definition = json!({
