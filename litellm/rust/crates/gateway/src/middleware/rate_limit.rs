@@ -29,8 +29,8 @@ fn with_key_headers(
     identity: &Authenticated<NativeRows>,
 ) -> Response {
     let max_budget = match &identity.credential {
-        Credential::Key { key } => key.budget().max,
-        Credential::MasterKey => None,
+        Credential::Key { key, .. } => key.budget().max,
+        Credential::MasterKey | Credential::Jwt { .. } => None,
     };
     let named = [
         (KEY_RPM_LIMIT, caller.limits.rpm.map(HeaderValue::from)),
@@ -97,7 +97,7 @@ pub(super) async fn before_body(
 
 #[cfg(test)]
 mod tests {
-    use litellm_gateway_auth_core::{Affiliation, record::Budget, record::EndUserRecord};
+    use litellm_gateway_auth_core::{Affiliation, Via, record::Budget};
     use rstest::rstest;
 
     use super::*;
@@ -107,9 +107,10 @@ mod tests {
         Authenticated::from(litellm_gateway_auth_core::Caller {
             credential: Credential::Key {
                 key: Key::stored("hash", None).with_budget(Budget { max, spend: 3.0 }),
+                via: Via::OwnToken,
             },
             affiliation: Affiliation::nobody(),
-            end_user: EndUserRecord::default(),
+            end_user: None,
         })
     }
 
