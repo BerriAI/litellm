@@ -14,7 +14,7 @@ use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::Authenticated;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_python_compat::unicode::decode_latin1;
-use litellm_router_core::Op;
+use litellm_router_core::{Op, parse_model_name};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -269,9 +269,9 @@ fn rate_limited_provider(
     is_provider: impl Fn(&str) -> bool,
     group_provider: impl FnOnce(&str) -> Option<String>,
 ) -> Option<String> {
-    match model.split_once('/') {
-        Some((prefix, _)) if is_provider(prefix) => Some(prefix.to_owned()),
-        _ => group_provider(model),
+    match parse_model_name(model, is_provider) {
+        (Some(provider), _) => Some(provider.to_owned()),
+        (None, group) => group_provider(group),
     }
 }
 

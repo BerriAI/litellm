@@ -5152,6 +5152,7 @@ dependencies = [
  "arc-swap",
  "jiff",
  "litellm-cache",
+ "litellm-core-utils",
  "litellm-python-compat",
  "litellm-router-types",
  "parking_lot",

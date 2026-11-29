@@ -28,7 +28,6 @@ use super::{
     parallel_request_limiter::{MASTER_KEY_ALIAS, PROXY_ADMIN_NAME},
     payloads::Logged,
     spend_log_input::{self, Served},
-    standard_logging::deployment_provider,
 };
 use crate::host::NativeRows;
 
@@ -188,7 +187,7 @@ fn deployment(entries: &CallState) -> Option<&litellm_router_core::Deployment> {
 /// The provider the served deployment was called through, as Python's `custom_llm_provider`
 /// names it.
 fn provider(entries: &CallState) -> Option<String> {
-    deployment(entries).and_then(deployment_provider)
+    deployment(entries)?.served().provider.map(str::to_owned)
 }
 
 fn id(label: Option<&Label>) -> Option<Scalar> {

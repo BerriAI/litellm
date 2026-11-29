@@ -71,21 +71,6 @@ pub fn failed_on(entries: &CallState) -> Option<&str> {
     entries.routing().map(|routing| routing.deployment_id())
 }
 
-/// The provider `deployment` is called through, as Python's `custom_llm_provider` names it.
-pub(super) fn deployment_provider(deployment: &Deployment) -> Option<String> {
-    deployment
-        .resolved_provider
-        .clone()
-        .or_else(|| deployment.params.custom_llm_provider.clone())
-        .or_else(|| {
-            deployment
-                .params
-                .model
-                .split_once('/')
-                .map(|(provider, _)| provider.to_owned())
-        })
-}
-
 /// `user_api_key_*` of the key the call is charged to, as `get_sanitized_user_information_from_key`
 /// stamps it: the key, its owner, the team, organization and project labels it names and the
 /// end user. The team's and owner's spend, budget and email stay unset because admit sends a key
@@ -288,7 +273,10 @@ pub fn standard_logging_payload(
         Some(served) => Some(served.deployment.as_ref()),
         None => context.failed_on,
     };
-    let provider = deployment.and_then(deployment_provider);
+    let served_model = deployment.map(Deployment::served);
+    let provider = served_model
+        .and_then(|served| served.provider)
+        .map(str::to_owned);
     let raised = matches!(entries.failure, Some(CallFailure::Raised { .. }))
         || entries.ended() == Some(Ended::Failed);
     let call_id = entries.call_id.clone().unwrap_or_default();
@@ -296,11 +284,7 @@ pub fn standard_logging_payload(
     // `model_call_details["model"]`: the deployment's model without its provider once routed,
     // else the model the request named.
     let requested = entries.model().unwrap_or_default();
-    let routed_model = deployment.map(|deployment| {
-        let model = deployment.params.model.as_str();
-        model.split_once('/').map_or(model, |(_, model)| model)
-    });
-    let kwargs_model = routed_model.unwrap_or(requested);
+    let kwargs_model = served_model.map_or(requested, |served| served.model);
     let model = reconstruct_model_name(
         kwargs_model,
         provider.as_deref(),
@@ -758,7 +742,14 @@ mod tests {
     /// `failed_on` hands the builder the deployment the router registry names for a call that
     /// ended on a failed attempt.
     fn built(scenario: Scenario, failed_on: bool) -> Result<Value, Unbuilt> {
-        let deployment = deployment();
+        built_on(deployment(), scenario, failed_on)
+    }
+
+    fn built_on(
+        deployment: Arc<Deployment>,
+        scenario: Scenario,
+        failed_on: bool,
+    ) -> Result<Value, Unbuilt> {
         let redactor = SecretRedactor::new(16);
         let count_tokens = |_: Option<&str>, _: &str| 0;
         let scoped = || {
@@ -916,6 +907,70 @@ mod tests {
             entries,
             deployment,
             ServedMessage::Streamed(Box::new(stream)),
+        );
+    }
+
+    const INFERENCE_PROFILE: &str =
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123";
+
+    #[rstest]
+    #[case::its_own_provider_prefix_is_dropped(
+        "anthropic/claude-sonnet-4-5-20250929",
+        Some("anthropic"),
+        "claude-sonnet-4-5-20250929",
+        "anthropic"
+    )]
+    #[case::a_bare_bedrock_arn_keeps_its_profile(
+        INFERENCE_PROFILE,
+        Some("bedrock"),
+        INFERENCE_PROFILE,
+        "bedrock"
+    )]
+    #[case::a_model_id_with_a_slash_is_kept_under_a_declared_provider(
+        "anthropic/claude-haiku-4.5",
+        Some("openrouter"),
+        "anthropic/claude-haiku-4.5",
+        "openrouter"
+    )]
+    #[case::an_undeclared_provider_is_the_models_prefix(
+        "bedrock/anthropic.claude-x",
+        None,
+        "anthropic.claude-x",
+        "bedrock"
+    )]
+    #[case::a_declared_mantle_provider_drops_the_region_it_routes_by(
+        "us-east-1/anthropic.claude-x",
+        Some("bedrock_mantle"),
+        "anthropic.claude-x",
+        "bedrock_mantle"
+    )]
+    fn a_stream_is_logged_under_the_model_its_deployment_sends(
+        #[case] model: &str,
+        #[case] custom_llm_provider: Option<&str>,
+        #[case] sent: &str,
+        #[case] provider: &str,
+    ) {
+        let params = [
+            ("model", Some(model)),
+            ("custom_llm_provider", custom_llm_provider),
+        ];
+        let spec = DeploymentSpec {
+            model_name: MODEL_GROUP.to_owned(),
+            litellm_params: params
+                .into_iter()
+                .filter_map(|(name, value)| Some((name.to_owned(), json!(value?))))
+                .collect(),
+            model_info: Map::from_iter([("id".to_owned(), json!("deployment-1"))]),
+            ..DeploymentSpec::default()
+        };
+        let deployment = Arc::new(Deployment::from_spec(spec).unwrap());
+        let document = built_on(deployment, streamed, false).unwrap();
+        assert_eq!(
+            (
+                &document["response"]["model"],
+                &document["custom_llm_provider"]
+            ),
+            (&json!(sent), &json!(provider))
         );
     }
 

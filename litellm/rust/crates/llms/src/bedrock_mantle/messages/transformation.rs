@@ -14,10 +14,11 @@ use litellm_auth_aws::{
     },
     resolve_bedrock_region,
 };
+use litellm_core_utils::get_llm_provider_logic::split_mantle_region_prefix;
 use litellm_host::interceptors::RetriedRequest;
 use litellm_llms_types::{
     formats::messages::{MessagesOptionalParams, MessagesRequest, MessagesResponse},
-    providers::{anthropic::BetaProvider, bedrock::BedrockRegion},
+    providers::anthropic::BetaProvider,
     recognized::Recognized,
 };
 use litellm_router_types::LitellmParams;
@@ -248,14 +249,6 @@ impl MantleRoute {
 /// Python's `BedrockModelInfo._model_has_route_prefix`.
 fn has_route_prefix(model: &str, prefix: &str) -> bool {
     model.starts_with(prefix) || model.contains(&format!("/{prefix}"))
-}
-
-/// Python's `split_mantle_region_prefix`, which `get_llm_provider` applies before the config sees the model.
-fn split_mantle_region_prefix(model: &str) -> (Option<&str>, &str) {
-    match model.split_once('/') {
-        Some((head, tail)) if head.parse::<BedrockRegion>().is_ok() => (Some(head), tail),
-        _ => (None, model),
-    }
 }
 
 fn env_value(env_lookup: &dyn Fn(&str) -> Option<String>, names: &[&str]) -> Option<String> {
