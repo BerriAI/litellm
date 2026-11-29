@@ -233,6 +233,18 @@
         "interval": { "$ref": "#/definitions/duration" }
       }
     },
+    "prometheusRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "labels"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
     "ingress": {
       "type": "object",
       "additionalProperties": false,

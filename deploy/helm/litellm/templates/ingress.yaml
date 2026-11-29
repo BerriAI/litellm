@@ -38,7 +38,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ include "litellm.roleFullname" (dict "root" . "role" "data-plane") }}
+                name: {{ include "litellm.roleFullname" (dict "root" . "role" (ternary "data-plane" "all" (eq .Values.role "split"))) }}
                 port:
                   name: http
       {{- with .Values.ingress.host }}

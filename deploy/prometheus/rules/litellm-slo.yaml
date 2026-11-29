@@ -1,0 +1,448 @@
+# SLO alert rules of the gateway (design §8.9). One group per metric family of §8.9.
+#
+# Thresholds and durations are named variables of the first group, so they are tuned in one place:
+#   - A threshold is the recording rule litellm:slo:threshold:<name> (a constant vector). Alerts
+#     compare against it with `> on() group_left() litellm:slo:threshold:<name>`.
+#   - A duration is a label of litellm:slo:window, anchored here (&for_*) and reused by the alerts
+#     as `for: *for_*`.
+# Every alert carries annotations.runbook, the first steps of whoever is paged.
+#
+# litellm_async_job_poll_total (poll throughput of asynchronous jobs) has no rule yet: the poller
+# that emits it does not exist in the gateway.
+
+groups:
+  - name: litellm_slo_variables
+    rules:
+      - record: litellm:slo:window
+        expr: vector(1)
+        labels:
+          instant: &for_instant 1m
+          fast: &for_fast 5m
+          slow: &for_slow 15m
+          sustained: &for_sustained 30m
+      - record: litellm:slo:threshold:request_error_ratio
+        expr: vector(0.02)
+      - record: litellm:slo:threshold:request_p99_seconds
+        expr: vector(30)
+      - record: litellm:slo:threshold:upstream_p99_seconds
+        expr: vector(60)
+      - record: litellm:slo:threshold:gateway_overhead_p99_seconds
+        expr: vector(0.25)
+      - record: litellm:slo:threshold:failed_fallbacks_per_second
+        expr: vector(0.05)
+      - record: litellm:slo:threshold:open_operation_age_seconds
+        expr: vector(900)
+      - record: litellm:slo:threshold:async_operation_age_seconds
+        expr: vector(129600)
+      - record: litellm:slo:threshold:open_operations
+        expr: vector(1000)
+      - record: litellm:slo:threshold:recovery_lag_seconds
+        expr: vector(300)
+      - record: litellm:slo:threshold:outbox_depth
+        expr: vector(10000)
+      - record: litellm:slo:threshold:event_log_backlog
+        expr: vector(100000)
+      - record: litellm:slo:threshold:cursor_lag_seconds
+        expr: vector(900)
+      - record: litellm:slo:threshold:alert_router_lag_seconds
+        expr: vector(300)
+      - record: litellm:slo:threshold:dead_letters
+        expr: vector(0)
+      - record: litellm:slo:threshold:price_missing_operations
+        expr: vector(0)
+      - record: litellm:slo:threshold:admission_p99_seconds
+        expr: vector(0.25)
+      - record: litellm:slo:threshold:settlement_p99_seconds
+        expr: vector(0.25)
+      - record: litellm:slo:threshold:lock_wait_p99_seconds
+        expr: vector(0.1)
+      - record: litellm:slo:threshold:config_snapshot_age_seconds
+        expr: vector(120)
+      - record: litellm:slo:threshold:config_notify_p99_seconds
+        expr: vector(5)
+      - record: litellm:slo:threshold:config_listen_reconnects
+        expr: vector(3)
+      - record: litellm:slo:threshold:job_stale_seconds
+        expr: vector(172800)
+      - record: litellm:slo:threshold:job_failures
+        expr: vector(0)
+      - record: litellm:slo:threshold:job_leaders
+        expr: vector(1)
+      - record: litellm:slo:threshold:export_dropped
+        expr: vector(0)
+
+  - name: litellm_slo_requests
+    rules:
+      - alert: LitellmRequestErrorRatioHigh
+        expr: |
+          sum(rate(litellm_request_failures_total[5m])) / sum(rate(litellm_requests_total[5m]))
+            > on() group_left() litellm:slo:threshold:request_error_ratio
+        for: *for_fast
+        labels:
+          severity: page
+          slo: requests
+        annotations:
+          summary: The share of requests that fail on our side is above the threshold.
+          runbook: >-
+            Break litellm_request_failures_total down by provider and model_group to see whether one
+            deployment fails. If one does, check litellm_deployment_state for it and the upstream
+            status page. If every provider fails, look at the PostgreSQL and Redis latency
+            (litellm_dependency_latency_seconds) and at recent configuration changes.
+      - alert: LitellmRequestLatencyP99High
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(litellm_request_duration_seconds_bucket[5m])))
+            > on() group_left() litellm:slo:threshold:request_p99_seconds
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: requests
+        annotations:
+          summary: The 99th percentile of the end-to-end request time is above the threshold.
+          runbook: >-
+            Compare litellm_upstream_duration_seconds with litellm_gateway_overhead_seconds. If the
+            upstream time grew, the provider is slow and fallbacks should absorb it. If the
+            overhead grew, check the ledger latency alerts and the CPU of the instances.
+      - alert: LitellmUpstreamLatencyP99High
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(litellm_upstream_duration_seconds_bucket[5m])))
+            > on() group_left() litellm:slo:threshold:upstream_p99_seconds
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: requests
+        annotations:
+          summary: The 99th percentile of the upstream call time is above the threshold.
+          runbook: >-
+            Find the provider with litellm_deployment_latency_per_output_token_seconds by provider.
+            Check its status page, lower its weight or route around it with a fallback.
+      - alert: LitellmGatewayOverheadP99High
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(litellm_gateway_overhead_seconds_bucket[5m])))
+            > on() group_left() litellm:slo:threshold:gateway_overhead_p99_seconds
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: requests
+        annotations:
+          summary: The time the gateway itself adds to a request is above the threshold.
+          runbook: >-
+            Check the admission, settlement and lock wait latency alerts, then the CPU and memory of
+            the instances. Guardrail time is in litellm_overhead_with_guardrails_seconds.
+      - alert: LitellmDeploymentCoolingDown
+        expr: max by (provider, model_group, deployment) (litellm_deployment_state) == 2
+        for: *for_fast
+        labels:
+          severity: ticket
+          slo: requests
+        annotations:
+          summary: A deployment is cooling down and receives no traffic.
+          runbook: >-
+            The deployment failed often enough to trip its breaker. Check the upstream errors of
+            that deployment, then wait for the probe to close it. If it does not recover, fix the
+            credential or the endpoint.
+      - alert: LitellmFailedFallbacksHigh
+        expr: |
+          sum(rate(litellm_deployment_failed_fallbacks_total[10m]))
+            > on() group_left() litellm:slo:threshold:failed_fallbacks_per_second
+        for: *for_slow
+        labels:
+          severity: page
+          slo: requests
+        annotations:
+          summary: Fallbacks are failing, so requests have no healthy deployment left.
+          runbook: >-
+            Open litellm_deployment_state and find the model groups where every deployment is
+            cooling down. Restore one of them or add a deployment to the group.
+
+  - name: litellm_slo_ledger
+    rules:
+      - alert: LitellmOpenOperationOld
+        expr: |
+          max by (state) (litellm_billing_oldest_operation_age_seconds{state=~"reserved|dispatched"})
+            > on() group_left() litellm:slo:threshold:open_operation_age_seconds
+        for: *for_fast
+        labels:
+          severity: page
+          slo: ledger
+        annotations:
+          summary: A reserved or dispatched operation has been open longer than its lease allows.
+          runbook: >-
+            Lease recovery should settle it. Check litellm_billing_recovery_lag_seconds and the
+            billing recovery job in litellm_job_leader and litellm_job_last_success_timestamp_seconds.
+            If the job is healthy, look at the operation in billing_operations.
+      - alert: LitellmAsyncOperationOld
+        expr: |
+          max(litellm_billing_oldest_operation_age_seconds{state="async_pending"})
+            > on() group_left() litellm:slo:threshold:async_operation_age_seconds
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: ledger
+        annotations:
+          summary: An asynchronous operation has waited for its result longer than a batch window.
+          runbook: >-
+            Check that the provider still knows the job and that the poller runs. Resolve the
+            operation by hand from the billing operations list if the provider lost it.
+      - alert: LitellmUncertainOperations
+        expr: max(litellm_billing_operations{state="uncertain"}) > 0
+        for: *for_fast
+        labels:
+          severity: page
+          slo: ledger
+        annotations:
+          summary: Operations are uncertain and wait for manual resolution.
+          runbook: >-
+            Uncertain operations hold their reservation until an operator resolves them. List them
+            with the admin billing API and settle each with the provider's usage record.
+      - alert: LitellmOpenOperationsHigh
+        expr: |
+          sum(litellm_billing_operations{state=~"reserved|dispatched"})
+            > on() group_left() litellm:slo:threshold:open_operations
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: ledger
+        annotations:
+          summary: Many operations are open at once.
+          runbook: >-
+            Compare with the request rate. A pile without traffic means settlements are failing,
+            check litellm_settlement_seconds and the PostgreSQL pool. A pile with traffic means
+            upstream calls are slow.
+      - alert: LitellmBillingRecoveryLagHigh
+        expr: |
+          litellm_billing_recovery_lag_seconds
+            > on() group_left() litellm:slo:threshold:recovery_lag_seconds
+        for: *for_fast
+        labels:
+          severity: page
+          slo: ledger
+        annotations:
+          summary: Expired operation leases wait too long for recovery.
+          runbook: >-
+            The recovery job is behind or stopped. Check litellm_job_leader for the billing
+            recovery job across instances and litellm_job_failures_total for it.
+      - alert: LitellmPriceMissing
+        expr: |
+          sum(increase(litellm_price_missing_total[15m]))
+            > on() group_left() litellm:slo:threshold:price_missing_operations
+        for: *for_instant
+        labels:
+          severity: ticket
+          slo: ledger
+        annotations:
+          summary: Operations were settled for the first time without a price.
+          runbook: >-
+            A model has no price in the active catalog. Add a price override or refresh the
+            catalog, and the backfill job will correct the settled operations.
+      - alert: LitellmAdmissionLatencyP99High
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(litellm_admission_seconds_bucket[5m])))
+            > on() group_left() litellm:slo:threshold:admission_p99_seconds
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: ledger
+        annotations:
+          summary: The admission transaction of the ledger is slow.
+          runbook: >-
+            Check litellm_lock_wait_seconds for a hot budget account, then PostgreSQL load and the
+            admission pool size.
+      - alert: LitellmSettlementLatencyP99High
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(litellm_settlement_seconds_bucket[5m])))
+            > on() group_left() litellm:slo:threshold:settlement_p99_seconds
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: ledger
+        annotations:
+          summary: The settlement transaction of the ledger is slow.
+          runbook: >-
+            Check litellm_lock_wait_seconds for a hot budget account, then PostgreSQL load and the
+            admission pool size.
+      - alert: LitellmLockWaitP99High
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(litellm_lock_wait_seconds_bucket[5m])))
+            > on() group_left() litellm:slo:threshold:lock_wait_p99_seconds
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: ledger
+        annotations:
+          summary: Ledger transactions wait long for the row locks of a budget account.
+          runbook: >-
+            One budget account takes most of the traffic. Check which team or key owns it and
+            whether its limits can be split across accounts.
+
+  - name: litellm_slo_events
+    rules:
+      - alert: LitellmOutboxDepthHigh
+        expr: |
+          max(litellm_outbox_depth)
+            > on() group_left() litellm:slo:threshold:outbox_depth
+        for: *for_fast
+        labels:
+          severity: page
+          slo: events
+        annotations:
+          summary: Events wait in the outbox for the sequencer.
+          runbook: >-
+            The sequencer is behind or has no leader. Check litellm_job_leader for the outbox
+            sequencer job and litellm_job_failures_total for it.
+      - alert: LitellmEventLogBacklogHigh
+        expr: |
+          max(litellm_event_log_backlog)
+            > on() group_left() litellm:slo:threshold:event_log_backlog
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: events
+        annotations:
+          summary: The most lagging destination is far behind the event log.
+          runbook: >-
+            Find the destination with litellm_integration_cursor_lag_seconds. Fix its endpoint or
+            credential, or pause it so the retention window does not drop events it has not read.
+      - alert: LitellmIntegrationCursorLagHigh
+        expr: |
+          max by (integration_kind) (litellm_integration_cursor_lag_seconds{integration_kind!="internal"})
+            > on() group_left() litellm:slo:threshold:cursor_lag_seconds
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: events
+        annotations:
+          summary: A destination kind delivers its events late.
+          runbook: >-
+            Look at litellm_integration_delivery_failures_total and litellm_integration_dlq_total
+            for the kind, then test the destination from the admin API.
+      - alert: LitellmAlertRouterLag
+        expr: |
+          max(litellm_integration_cursor_lag_seconds{integration_kind="internal"})
+            > on() group_left() litellm:slo:threshold:alert_router_lag_seconds
+        for: *for_fast
+        labels:
+          severity: page
+          slo: events
+        annotations:
+          summary: The built-in consumers of the event log, the alert router included, are stalled.
+          runbook: >-
+            Alerts that depend on the event log are not being delivered. Check the consumer job
+            and PostgreSQL first. The alert watchdog sends a direct notice to the platform
+            channels while the router is stalled.
+      - alert: LitellmIntegrationDeadLetters
+        expr: |
+          sum by (integration_kind) (increase(litellm_integration_dlq_total[1h]))
+            > on() group_left() litellm:slo:threshold:dead_letters
+        for: *for_instant
+        labels:
+          severity: ticket
+          slo: events
+        annotations:
+          summary: Events reached the dead letter queue of a destination kind.
+          runbook: >-
+            Read the dead letters of the destination in the admin API, fix the cause, and replay
+            them before the retention window expires.
+
+  - name: litellm_slo_config
+    rules:
+      - alert: LitellmConfigSnapshotStale
+        expr: |
+          max(litellm_config_snapshot_age_seconds)
+            > on() group_left() litellm:slo:threshold:config_snapshot_age_seconds
+        for: *for_fast
+        labels:
+          severity: page
+          slo: config
+        annotations:
+          summary: An instance serves a configuration snapshot it could not confirm for too long.
+          runbook: >-
+            The instance cannot read the configuration revision. Check its PostgreSQL connection
+            and litellm_config_listen_reconnects_total. The instance keeps its last snapshot until
+            the database answers again.
+      - alert: LitellmConfigNotifyLatencyP99High
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(litellm_config_notify_latency_seconds_bucket[10m])))
+            > on() group_left() litellm:slo:threshold:config_notify_p99_seconds
+        for: *for_slow
+        labels:
+          severity: ticket
+          slo: config
+        annotations:
+          summary: Configuration changes reach the instances slowly.
+          runbook: >-
+            Check PostgreSQL NOTIFY delivery and the listen connection of the slow instances.
+            Instances fall back to polling, so staleness stays bounded by the check interval.
+      - alert: LitellmConfigListenReconnects
+        expr: |
+          sum(increase(litellm_config_listen_reconnects_total[15m]))
+            > on() group_left() litellm:slo:threshold:config_listen_reconnects
+        for: *for_instant
+        labels:
+          severity: ticket
+          slo: config
+        annotations:
+          summary: The configuration LISTEN session keeps being lost.
+          runbook: >-
+            Check the network path to PostgreSQL and any connection pooler between them, since a
+            pooler in transaction mode cannot carry LISTEN.
+
+  - name: litellm_slo_jobs
+    rules:
+      - alert: LitellmJobStale
+        expr: |
+          (time() - litellm_job_last_success_timestamp_seconds)
+            > on() group_left() litellm:slo:threshold:job_stale_seconds
+          and litellm_job_last_success_timestamp_seconds > 0
+        for: *for_fast
+        labels:
+          severity: ticket
+          slo: jobs
+        annotations:
+          summary: A background job has not succeeded for longer than its slowest schedule.
+          runbook: >-
+            Check litellm_job_leader for the job and litellm_job_failures_total. A job that has
+            no leader needs a running instance with the right role.
+      - alert: LitellmJobFailing
+        expr: |
+          sum by (job) (increase(litellm_job_failures_total[15m]))
+            > on() group_left() litellm:slo:threshold:job_failures
+        for: *for_instant
+        labels:
+          severity: ticket
+          slo: jobs
+        annotations:
+          summary: A background job failed in the last 15 minutes.
+          runbook: >-
+            Read the log lines of the job on its leader instance. Failures are retried on the next
+            schedule, so only act when the failures repeat.
+      - alert: LitellmJobLeaderMissing
+        expr: |
+          sum by (job) (litellm_job_leader)
+            < on() group_left() litellm:slo:threshold:job_leaders
+        for: *for_fast
+        labels:
+          severity: page
+          slo: jobs
+        annotations:
+          summary: No instance leads a background job.
+          runbook: >-
+            Check that an instance with the role of the job runs and can take the PostgreSQL
+            advisory lock. The elections run every few seconds, so a gap longer than a minute
+            means no instance can win.
+
+  - name: litellm_slo_platform_export
+    rules:
+      - alert: LitellmPlatformExportDropping
+        expr: |
+          sum by (exporter) (increase(litellm_platform_export_dropped_total[15m]))
+            > on() group_left() litellm:slo:threshold:export_dropped
+        for: *for_fast
+        labels:
+          severity: ticket
+          slo: platform_export
+        annotations:
+          summary: The OTLP or Sentry exporter drops items because its collector does not keep up.
+          runbook: >-
+            Requests are not affected, the exporter drops items when its queue is full. Check
+            litellm_platform_export_failed_total for the exporter and the collector or Sentry
+            endpoint it sends to.

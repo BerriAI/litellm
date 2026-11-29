@@ -124,7 +124,10 @@ fn no_plaintext_secret_in_values_or_templates() {
         }
         env_wiring_seen |= text.contains("secretKeyRef");
     }
-    assert!(env_wiring_seen, "no template wires a secret through secretKeyRef");
+    assert!(
+        env_wiring_seen,
+        "no template wires a secret through secretKeyRef"
+    );
 }
 
 #[test]
@@ -165,7 +168,9 @@ fn probes_use_the_server_health_endpoints_and_startup_window_is_long_enough() {
     assert_eq!(probe_path(&deployment, "readinessProbe:"), "/health/ready");
     assert_eq!(probe_path(&deployment, "livenessProbe:"), "/health/live");
     let values = values();
-    let period = at(&values, "probes.startup.periodSeconds").as_u64().unwrap();
+    let period = at(&values, "probes.startup.periodSeconds")
+        .as_u64()
+        .unwrap();
     let failures = at(&values, "probes.startup.failureThreshold")
         .as_u64()
         .unwrap();
@@ -220,10 +225,16 @@ fn db_init_job_runs_only_on_pre_install() {
         assert_eq!(hook, "pre-install", "db-init runs on `{hook}`");
     }
     for forbidden in ["pre-upgrade", "post-upgrade", "post-install"] {
-        assert!(!job.contains(forbidden), "db-init-job.yaml mentions {forbidden}");
+        assert!(
+            !job.contains(forbidden),
+            "db-init-job.yaml mentions {forbidden}"
+        );
     }
     for arg in ["- db", "- init", "- --config"] {
-        assert!(job.lines().any(|line| line.trim() == arg), "missing `{arg}`");
+        assert!(
+            job.lines().any(|line| line.trim() == arg),
+            "missing `{arg}`"
+        );
     }
 }
 
@@ -276,7 +287,11 @@ fn network_policy_is_on_by_default_and_has_no_metadata_rule_until_enabled() {
         Some(false)
     );
     let policy = template("networkpolicy.yaml");
-    assert!(policy.trim_start().starts_with("{{- if .Values.networkPolicy.enabled }}"));
+    assert!(
+        policy
+            .trim_start()
+            .starts_with("{{- if .Values.networkPolicy.enabled }}")
+    );
     gated_metadata_block(&policy);
 }
 
@@ -288,7 +303,7 @@ fn cloud_metadata_switch_adds_exactly_the_169_254_169_254_port_80_rule() {
     assert_eq!(block.matches("ipBlock:").count(), 1);
     assert_eq!(block.matches("port:").count(), 1);
     assert!(block.lines().any(|line| line.trim() == "port: 80"));
-    assert!(block.lines().any(|line| line.trim() == "protocol: TCP"));
+    assert!(block.lines().any(|line| line.trim() == "- protocol: TCP"));
     let rest = format!("{}{}", &policy[..start], &policy[end..]);
     assert!(
         rest.lines().all(|line| line.trim() != "port: 80"),
@@ -308,9 +323,12 @@ fn network_policy_egress_requires_postgres_and_redis_targets() {
         .filter_map(|name| name.as_str())
         .collect();
     for target in ["postgres", "redis"] {
-        assert!(required.contains(&target), "egress does not require {target}");
-        let min_items = &schema["properties"]["networkPolicy"]["then"]["properties"]["egress"]
-            ["properties"][target]["properties"]["cidrs"]["minItems"];
+        assert!(
+            required.contains(&target),
+            "egress does not require {target}"
+        );
+        let min_items = &schema["properties"]["networkPolicy"]["then"]["properties"]["egress"]["properties"]
+            [target]["properties"]["cidrs"]["minItems"];
         assert!(
             min_items.as_u64().is_some_and(|n| n >= 1),
             "an enabled policy accepts an empty {target} target list"
@@ -343,7 +361,9 @@ fn service_account_does_not_automount_token_and_has_no_rbac_templates() {
         let text = template(&name);
         for kind in ["Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"] {
             assert!(
-                !text.lines().any(|line| line.trim() == format!("kind: {kind}")),
+                !text
+                    .lines()
+                    .any(|line| line.trim() == format!("kind: {kind}")),
                 "{name} defines kind {kind}"
             );
         }
@@ -353,7 +373,10 @@ fn service_account_does_not_automount_token_and_has_no_rbac_templates() {
 #[test]
 fn pdb_only_when_more_than_one_replica() {
     let pdb = template("pdb.yaml");
-    assert!(pdb.trim_start().starts_with("{{- if gt (int .Values.replicaCount) 1 }}"));
+    assert!(
+        pdb.trim_start()
+            .starts_with("{{- if gt (int .Values.replicaCount) 1 }}")
+    );
     assert!(pdb.contains("kind: PodDisruptionBudget"));
     let values = values();
     assert!(at(&values, "podDisruptionBudget.minAvailable").as_u64() >= Some(1));
@@ -362,11 +385,13 @@ fn pdb_only_when_more_than_one_replica() {
 #[test]
 fn split_role_renders_two_deployments() {
     let enumeration = &schema()["properties"]["role"]["enum"];
-    assert!(enumeration
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|role| role == "split"));
+    assert!(
+        enumeration
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|role| role == "split")
+    );
     let helpers = template("_helpers.tpl");
     let roles = helpers
         .split_once("define \"litellm.roles\"")
@@ -376,6 +401,61 @@ fn split_role_renders_two_deployments() {
     assert!(roles.contains("\"data-plane\"") && roles.contains("\"admin\""));
     let deployment = template("deployment.yaml");
     assert!(deployment.contains("range $role := (include \"litellm.roles\""));
-    assert!(deployment.lines().any(|line| line.trim() == "- {{ $role | quote }}"));
+    assert!(
+        deployment
+            .lines()
+            .any(|line| line.trim() == "- {{ $role | quote }}")
+    );
     assert!(template("service.yaml").contains("range $role := (include \"litellm.roles\""));
+}
+
+fn chart_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flat_map(|entry| {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                chart_files(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn prometheus_rule_embeds_the_p8_slo_file_instead_of_copying_it() {
+    const SLO: &str = "deploy/prometheus/rules/litellm-slo.yaml";
+    let rule = template("prometheusrule.yaml");
+    assert!(rule.contains(".Files.Get \"files/litellm-slo.yaml\""));
+    assert!(
+        rule.trim_start()
+            .starts_with("{{- if .Values.prometheusRule.enabled }}")
+    );
+    assert_eq!(
+        at(&values(), "prometheusRule.enabled").as_bool(),
+        Some(false),
+        "the CRD may not exist, so the rule is opt-in"
+    );
+    let embedded = super::repo_path(&format!("{CHART}/files/litellm-slo.yaml"));
+    assert!(
+        std::fs::symlink_metadata(&embedded).unwrap().is_symlink(),
+        "the chart holds a second copy of the SLO rules"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&embedded).unwrap(),
+        std::fs::canonicalize(super::repo_path(SLO)).unwrap()
+    );
+    let copies: Vec<_> = chart_files(&super::repo_path(CHART))
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "litellm-slo.yaml")
+                && !std::fs::symlink_metadata(path).unwrap().is_symlink()
+        })
+        .collect();
+    assert!(
+        copies.is_empty(),
+        "regular copies of the SLO rules: {copies:?}"
+    );
 }

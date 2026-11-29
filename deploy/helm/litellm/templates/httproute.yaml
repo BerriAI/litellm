@@ -34,6 +34,6 @@ spec:
             type: PathPrefix
             value: /
       backendRefs:
-        - name: {{ include "litellm.roleFullname" (dict "root" . "role" "data-plane") }}
+        - name: {{ include "litellm.roleFullname" (dict "root" . "role" (ternary "data-plane" "all" (eq .Values.role "split"))) }}
           port: {{ .Values.service.port }}
 {{- end }}
