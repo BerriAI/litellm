@@ -161,17 +161,17 @@ fn cargo_build_lines(file: &str) -> Vec<String> {
 }
 
 #[test]
-fn build_uses_locked_and_the_release_fast_profile() {
+fn build_uses_locked_and_the_release_profile() {
     for file in [SERVER, CLI] {
         let builds = cargo_build_lines(file);
         assert_eq!(builds.len(), 1, "{file} has {} cargo builds", builds.len());
         let build = &builds[0];
         assert!(build.contains("--locked"), "{file} builds without --locked");
         assert!(
-            build.contains("--profile release-fast"),
-            "{file} builds without the release-fast profile"
+            build.split_whitespace().any(|word| word == "--release"),
+            "{file} builds without --release"
         );
-        assert!(!build.contains("--release"), "{file} uses the release profile");
+        assert!(!build.contains("--profile"), "{file} overrides the profile");
     }
     assert!(cargo_build_lines(SERVER)[0].contains("-p litellm-server"));
 }

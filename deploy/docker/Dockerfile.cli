@@ -11,8 +11,8 @@ COPY . .
 RUN set -eu; \
     target="$(uname -m)-unknown-linux-musl"; \
     rustup target add "$target"; \
-    cargo build --profile release-fast --locked --target "$target" -p litellm-cli --bin litellm; \
-    install -D "target/$target/release-fast/litellm" /out/litellm
+    cargo build --release --locked --target "$target" -p litellm-cli --bin litellm; \
+    install -D "target/$target/release/litellm" /out/litellm
 
 FROM gcr.io/distroless/static-debian12:nonroot@${RUNTIME_DIGEST}
 COPY --from=builder /out/litellm /litellm
