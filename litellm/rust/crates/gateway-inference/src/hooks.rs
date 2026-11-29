@@ -9,7 +9,7 @@ use std::{
 };
 
 use axum::{http::StatusCode, response::Response};
-use futures_util::{StreamExt, stream};
+use futures_util::StreamExt;
 use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
 use litellm_host::interceptors::Cost;
@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 use crate::{
     Ended, Error, Gateway, Host,
     headers::Routing,
+    observed_stream,
     record::{self, AttemptRecord, CallFailure, ServedDeployment},
     routing::RouteChunks,
     serve::Endpoint,
@@ -433,18 +434,18 @@ impl HeldStream {
 }
 
 /// Runs the post-call hooks on the `outcome` that served a call of route `E`, which `served` says
-/// served it. A complete answer tells what it counted, and a stream tells how it went once it
-/// ends, through the same `stream_outcome::watched` the router hears it from, as an [`Ending`].
+/// served it. A complete answer tells what it counted now, and a stream is watched by
+/// [`watch_stream`], which tells how it went once it ends.
 pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
     hooks: &Arc<K>,
     outcome: &mut E::Output,
     served: ServedBy,
 ) -> Result<PostCall, Ended> {
-    let ServedBy {
-        model_group,
-        deployment,
-    } = served;
     let Some((chunks, read)) = E::held(outcome) else {
+        let ServedBy {
+            model_group,
+            deployment,
+        } = served;
         E::keep_output(outcome);
         hooks.post_call_success().await?;
         hooks.response_headers().await;
@@ -460,23 +461,31 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
     };
     hooks.response_headers().await;
     record::write(|entries| entries.held = None);
-    let post_call = PostCall { success_log: None };
-    let hooks = hooks.clone();
+    watch_stream::<E, K>(chunks, read, hooks.clone(), served);
+    // The stream's success log is written by its stage when it ends, not here.
+    Ok(PostCall { success_log: None })
+}
+
+/// Puts the stream `chunks` holds behind the stages that run the post-call hooks on it, where it
+/// sits, so the output that holds it is served through them. They tell how the stream went once
+/// it ends, as an [`Ending`], through the same `stream_outcome::stream_reporter` stage the router
+/// hears it from.
+fn watch_stream<E: Endpoint, K: CallHooks>(
+    chunks: &mut RouteChunks,
+    read: Read,
+    hooks: Arc<K>,
+    served: ServedBy,
+) {
+    let ServedBy {
+        model_group,
+        deployment,
+    } = served;
     let usage: fn(Counts) -> Option<ChatCompletionsUsage> = E::usage;
     let response_id: fn(&str) -> Option<String> = E::stream_response_id;
     let seen = Arc::new(StreamSeen::default());
     let seeing = seen.clone();
-    let unwatched = std::mem::replace(chunks, stream::empty().boxed())
-        .inspect(move |block| {
-            if let Ok(block) = block {
-                seeing.see(block, response_id);
-            }
-        })
-        .boxed();
     let provider = deployment.provider().to_owned();
-    *chunks = stream_outcome::watched(
-        unwatched,
-        read,
+    let reporter = stream_outcome::stream_reporter(
         stream_outcome::broke,
         move |failure: StreamFailure<'_, _>| match failure {
             StreamFailure::Event { status, answer } => CallFailure::error_event(status, answer),
@@ -522,7 +531,11 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
             }
         },
     );
-    Ok(post_call)
+    observed_stream::stage_in_place(chunks, read, |observed| {
+        observed
+            .on_block(move |block| seeing.see(block, response_id))
+            .with(reporter)
+    });
 }
 
 #[cfg(test)]

@@ -447,6 +447,9 @@ fn counts(ran: &Streamed<Messages>) -> Option<Counts> {
 /// and an `error` event is answered as its error type is before a stream, with the event's own
 /// data as the body (`parse_anthropic_error_event`).
 pub(crate) fn read_event(data: &str) -> Reading {
+    if MessagesStreamEvent::is_content_block_delta(data) {
+        return Reading::of(Kind::Content);
+    }
     match serde_json::from_str(data) {
         Ok(MessagesStreamEvent::MessageStart { message }) => Reading::lifecycle(message.usage),
         Ok(
@@ -735,6 +738,31 @@ mod tests {
     )]
     #[case::a_known_delta_with_a_field_of_another_shape_is_content(
         r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":["hi"]}}"#,
+        Kind::Content,
+        None
+    )]
+    #[case::a_delta_without_an_index_is_no_content(
+        r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}"#,
+        Kind::Lifecycle,
+        None
+    )]
+    #[case::a_delta_with_a_text_index_is_no_content(
+        r#"{"type":"content_block_delta","index":"0","delta":{"type":"text_delta","text":"hi"}}"#,
+        Kind::Lifecycle,
+        None
+    )]
+    #[case::a_delta_without_its_delta_is_no_content(
+        r#"{"type":"content_block_delta","index":0}"#,
+        Kind::Lifecycle,
+        None
+    )]
+    #[case::a_null_delta_is_content(
+        r#"{"type":"content_block_delta","index":0,"delta":null}"#,
+        Kind::Content,
+        None
+    )]
+    #[case::a_delta_with_escapes_in_its_type_is_content(
+        r#"{"type":"content_block\u005fdelta","index":0,"delta":{}}"#,
         Kind::Content,
         None
     )]
