@@ -135,6 +135,7 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy modul
     user_api_key_auth_websocket_for_model,
 )
 from litellm.proxy.common_request_processing import (
+    ANTHROPIC_LATE_SSE_FRAMING,
     ProxyBaseLLMRequestProcessing,
     model_deployments_support_stream_options,
     open_sse_before_first_byte,
@@ -1538,6 +1539,7 @@ async def anthropic_proxy_route(
         target=str(updated_url),
         custom_headers=_upstream_headers_for_anthropic_route(request, user_api_key_dict, auth_header),
         is_streaming_request=is_streaming_request,
+        late_framing=ANTHROPIC_LATE_SSE_FRAMING,
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
         request,

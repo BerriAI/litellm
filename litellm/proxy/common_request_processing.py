@@ -46,7 +46,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Receive, Scope, Send
-from typing_extensions import Never
+from typing_extensions import Never, TypeIs  # noqa: TID251  # narrows parsed JSON before its type is read
 
 import litellm
 from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
@@ -1663,7 +1663,7 @@ def _anthropic_late_failure_frames(exc: Exception) -> tuple[str, ...]:
     return (
         anthropic_error_sse_frame(
             status_code=error_status_code(answered, status.HTTP_500_INTERNAL_SERVER_ERROR),
-            raw_message=answered.message,
+            raw_message=redact_internal_details_from_client_message(answered.message),
             provider_specific_fields=relayed_provider_specific_fields(exc),
         ),
     )
@@ -1686,9 +1686,40 @@ def _responses_late_body_frames(produced: object) -> tuple[bytes, ...]:
     return tuple(frame.encode() for frame in _responses_error_frames(with_status))
 
 
+def _is_json_object(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: parsed JSON nodes as object
+    return isinstance(value, dict)
+
+
+def _late_error_message(body: bytes, status_code: int) -> str:
+    """Client-facing message for a late error-status body: envelope message, raw detail, status fallback."""
+    if body:
+        try:
+            parsed: Final = cast(object, json.loads(body))  # cast-ok: stdlib json.loads is typed Any
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if _is_json_object(parsed):
+                error: Final[object] = parsed.get("error")
+                if _is_json_object(error):
+                    message: Final[object] = error.get("message")
+                    if isinstance(message, str) and message:
+                        return message
+        text: Final = body.decode("utf-8", "replace")
+        if text:
+            return text
+    return f"upstream returned HTTP {status_code}"
+
+
+def _anthropic_late_body_frames(produced: object) -> tuple[bytes, ...]:
+    body: Final = bytes(require_attributes(produced, _RenderedBody, "body").body)
+    status_code: Final = require_attributes(produced, _CarriesStatusCode, "status_code").status_code
+    message: Final = redact_internal_details_from_client_message(_late_error_message(body, status_code))
+    return (anthropic_error_sse_frame(status_code=status_code, raw_message=message).encode(),)
+
+
 OPENAI_LATE_SSE_FRAMING: Final = LateSseFraming(failure=_openai_late_failure_frames, body=_openai_late_body_frames)
 ANTHROPIC_LATE_SSE_FRAMING: Final = LateSseFraming(
-    failure=_anthropic_late_failure_frames, body=_openai_late_body_frames
+    failure=_anthropic_late_failure_frames, body=_anthropic_late_body_frames
 )
 RESPONSES_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_responses_late_failure_frames, body=_responses_late_body_frames

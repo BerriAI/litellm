@@ -102,6 +102,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     model_budget_spend_cache_key,
     team_member_budget_entity_id,
 )
+from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import anthropic_proxy_route, cohere_proxy_route
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
 from litellm.router import Router
@@ -16189,6 +16190,430 @@ class TestAnthropicMessagesStreamErrorFrame:
         assert isinstance(body, dict)
         assert body["type"] == "error"
         assert "upstream stopped sending" in body["error"]["message"]
+
+
+class TestAnthropicPassthroughLateError:
+    """Issue #49711: `POST /anthropic/v1/messages` with `stream: true` and the TTFT
+    keepalive armed must end a late upstream failure with one Anthropic
+    `event: error` frame. The byte-relay default framing emits an OpenAI `data:`
+    error plus `data: [DONE]`, which Anthropic clients drop, so the failure never
+    reaches the caller."""
+
+    _PINGS_BEFORE_RELEASE: Final = 3
+    _KEEPALIVE_INTERVAL: Final = 0.05
+
+    @staticmethod
+    def _stream_request(path: str, body: Mapping[str, object]) -> Request:
+        payload: Final = json.dumps(body).encode()
+
+        async def receive() -> dict[str, object]:
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        return Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "https",
+                "path": path,
+                "raw_path": path.encode(),
+                "root_path": "",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+                "client": ("127.0.0.1", 51234),
+                "server": ("proxy.local", 4000),
+                "state": {},
+            },
+            receive,
+        )
+
+    @staticmethod
+    def _anthropic_request_body() -> dict[str, object]:
+        return {
+            "model": "claude-haiku-4-5",
+            "messages": [{"role": "user", "content": "count"}],
+            "max_tokens": 16,
+            "stream": True,
+        }
+
+    @staticmethod
+    def _clear_credential_env(monkeypatch) -> None:
+        for name in (
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_BASE",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_FEDERATION_RULE_ID",
+            "ANTHROPIC_ORGANIZATION_ID",
+            "ANTHROPIC_IDENTITY_TOKEN_FILE",
+            "ANTHROPIC_IDENTITY_TOKEN",
+            "SERVER_ROOT_PATH",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+
+    @staticmethod
+    def _stub_logging(monkeypatch) -> MagicMock:
+        logging_obj: Final = MagicMock()
+        logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+        logging_obj.post_call_success_hook = AsyncMock()
+        logging_obj.post_call_failure_hook = AsyncMock()
+        logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+        monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", logging_obj)
+        return logging_obj
+
+    @staticmethod
+    def _stub_upstream(monkeypatch, send: AsyncMock) -> None:
+        httpx_client: Final = MagicMock()
+        httpx_client.build_request = MagicMock(return_value=MagicMock())
+        httpx_client.send = send
+        client_wrapper: Final = MagicMock()
+        client_wrapper.client = httpx_client
+        monkeypatch.setattr(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client",
+            lambda **kwargs: client_wrapper,
+        )
+
+    async def _drain_releasing_after_pings(
+        self, response: StreamingResponse, release: asyncio.Event
+    ) -> tuple[bytes, ...]:
+        collected: Final[list[bytes]] = []
+        async for chunk in response.body_iterator:
+            data: Final = chunk if isinstance(chunk, bytes) else str(chunk).encode()
+            collected.append(data)
+            if collected.count(TTFT_PING) >= self._PINGS_BEFORE_RELEASE:
+                release.set()
+        return tuple(collected)
+
+    @staticmethod
+    def _non_ping(collected: Sequence[bytes]) -> tuple[bytes, ...]:
+        return tuple(chunk for chunk in collected if chunk != TTFT_PING)
+
+    @staticmethod
+    def _error_payload(frame: bytes) -> Mapping[str, object]:
+        event_line, data_line, first_blank, second_blank = frame.decode().split("\n")
+        assert event_line == "event: error"
+        assert (first_blank, second_blank) == ("", "")
+        payload: Final = json.loads(data_line.removeprefix("data: "))
+        assert payload["type"] == "error"
+        return payload
+
+    def _run_clocked(self, collect_and_check: Callable[[], Awaitable[None]]) -> None:
+        loop: Final = AutojumpClockLoop()
+        try:
+            loop.run_until_complete(collect_and_check())
+        finally:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.close()
+
+    @pytest.mark.asyncio
+    async def test_anthropic_passthrough_late_failure_event_error_no_done(self, monkeypatch) -> None:
+        """A late upstream failure on the Anthropic passthrough route ends the committed
+        stream with one `event: error` frame, never `data: [DONE]`."""
+        release: Final = asyncio.Event()
+
+        async def fail_after_release(request: object, **kwargs: object) -> httpx.Response:
+            await release.wait()
+            raise HTTPException(status_code=429, detail="rate limited")
+
+        self._stub_upstream(monkeypatch, AsyncMock(side_effect=fail_after_release))
+        self._stub_logging(monkeypatch)
+        self._clear_credential_env(monkeypatch)
+        monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", self._KEEPALIVE_INTERVAL)
+
+        response = await anthropic_proxy_route(
+            endpoint="v1/messages",
+            request=self._stream_request("/anthropic/v1/messages", self._anthropic_request_body()),
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="[REDACTED]"),
+        )
+        assert isinstance(response, StreamingResponse)
+        collected: Final = await self._drain_releasing_after_pings(response, release)
+        frames: Final = self._non_ping(collected)
+
+        assert collected[0] == TTFT_PING
+        assert collected.count(TTFT_PING) >= self._PINGS_BEFORE_RELEASE
+        assert frames == (anthropic_error_sse_frame(status_code=429, raw_message="rate limited").encode(),)
+        assert b"data: [DONE]\n\n" not in collected
+        payload: Final = self._error_payload(frames[0])
+        assert payload["error"]["type"] == "rate_limit_error"
+        assert payload["error"]["message"] == "rate limited"
+
+    @pytest.mark.asyncio
+    async def test_anthropic_passthrough_late_etc_path_redacted(self, monkeypatch) -> None:
+        """A late failure detail carrying a filesystem path reaches the client redacted."""
+        release: Final = asyncio.Event()
+
+        async def fail_after_release(request: object, **kwargs: object) -> httpx.Response:
+            await release.wait()
+            raise HTTPException(status_code=500, detail="open /etc/shadow: permission denied")
+
+        self._stub_upstream(monkeypatch, AsyncMock(side_effect=fail_after_release))
+        self._stub_logging(monkeypatch)
+        self._clear_credential_env(monkeypatch)
+        monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", self._KEEPALIVE_INTERVAL)
+
+        response = await anthropic_proxy_route(
+            endpoint="v1/messages",
+            request=self._stream_request("/anthropic/v1/messages", self._anthropic_request_body()),
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="[REDACTED]"),
+        )
+        assert isinstance(response, StreamingResponse)
+        collected: Final = await self._drain_releasing_after_pings(response, release)
+        frames: Final = self._non_ping(collected)
+
+        assert collected[0] == TTFT_PING
+        assert len(frames) == 1
+        assert b"data: [DONE]\n\n" not in collected
+        payload: Final = self._error_payload(frames[0])
+        assert b"/etc/shadow" not in frames[0]
+        assert payload["error"]["message"] != ""
+
+    @pytest.mark.asyncio
+    async def test_anthropic_passthrough_late_proxy_exception_redacted(self, monkeypatch) -> None:
+        """A late ProxyException is re-raised unchanged by the relay, so the late frame
+        must redact it: the passthrough must not leak internal paths."""
+        release: Final = asyncio.Event()
+
+        async def fail_after_release(request: object, **kwargs: object) -> httpx.Response:
+            await release.wait()
+            raise ProxyException(message="leaked /etc/passwd path", type="api_error", param=None, code=500)
+
+        self._stub_upstream(monkeypatch, AsyncMock(side_effect=fail_after_release))
+        self._stub_logging(monkeypatch)
+        self._clear_credential_env(monkeypatch)
+        monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", self._KEEPALIVE_INTERVAL)
+
+        response = await anthropic_proxy_route(
+            endpoint="v1/messages",
+            request=self._stream_request("/anthropic/v1/messages", self._anthropic_request_body()),
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="[REDACTED]"),
+        )
+        assert isinstance(response, StreamingResponse)
+        collected: Final = await self._drain_releasing_after_pings(response, release)
+        frames: Final = self._non_ping(collected)
+
+        assert collected[0] == TTFT_PING
+        assert len(frames) == 1
+        assert b"data: [DONE]\n\n" not in collected
+        payload: Final = self._error_payload(frames[0])
+        assert b"/etc/passwd" not in frames[0]
+        assert payload["error"]["message"] != ""
+
+    @pytest.mark.asyncio
+    async def test_anthropic_passthrough_late_ordinary_message_unredacted(self, monkeypatch) -> None:
+        """Over-redaction guard: an ordinary late failure message passes through exactly."""
+        release: Final = asyncio.Event()
+
+        async def fail_after_release(request: object, **kwargs: object) -> httpx.Response:
+            await release.wait()
+            raise HTTPException(status_code=503, detail="upstream overloaded, retry shortly")
+
+        self._stub_upstream(monkeypatch, AsyncMock(side_effect=fail_after_release))
+        self._stub_logging(monkeypatch)
+        self._clear_credential_env(monkeypatch)
+        monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", self._KEEPALIVE_INTERVAL)
+
+        response = await anthropic_proxy_route(
+            endpoint="v1/messages",
+            request=self._stream_request("/anthropic/v1/messages", self._anthropic_request_body()),
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="[REDACTED]"),
+        )
+        assert isinstance(response, StreamingResponse)
+        collected: Final = await self._drain_releasing_after_pings(response, release)
+        frames: Final = self._non_ping(collected)
+
+        assert collected[0] == TTFT_PING
+        assert len(frames) == 1
+        assert b"data: [DONE]\n\n" not in collected
+        payload: Final = self._error_payload(frames[0])
+        assert payload["error"]["message"] == "upstream overloaded, retry shortly"
+
+    def test_anthropic_passthrough_late_400_invalid_request_error(self) -> None:
+        """A late 400 JSON envelope surfaces its message as `invalid_request_error` with
+        the upstream status."""
+        release: Final = asyncio.Event()
+
+        async def slow_400() -> Response:
+            await release.wait()
+            return JSONResponse(
+                status_code=400,
+                content={"type": "error", "error": {"type": "invalid_request_error", "message": "bad request"}},
+            )
+
+        async def collect_and_check() -> None:
+            response = await open_sse_before_first_byte(
+                slow_400(), ping_interval_seconds=0.05, late_framing=ANTHROPIC_LATE_SSE_FRAMING
+            )
+            assert isinstance(response, StreamingResponse)
+            collected: Final = await self._drain_releasing_after_pings(response, release)
+            frames: Final = self._non_ping(collected)
+
+            assert collected[0] == TTFT_PING
+            assert frames == (anthropic_error_sse_frame(status_code=400, raw_message="bad request").encode(),)
+            assert b"data: [DONE]\n\n" not in collected
+            payload: Final = self._error_payload(frames[0])
+            assert payload["error"]["type"] == "invalid_request_error"
+            assert payload["error"]["message"] == "bad request"
+
+        self._run_clocked(collect_and_check)
+
+    def test_anthropic_passthrough_late_non_envelope_fallback(self) -> None:
+        """A late error-status body with no usable message falls back to the status."""
+        release: Final = asyncio.Event()
+
+        async def slow_empty_502() -> Response:
+            await release.wait()
+            return Response(status_code=502, content=b"")
+
+        async def collect_and_check() -> None:
+            response = await open_sse_before_first_byte(
+                slow_empty_502(), ping_interval_seconds=0.05, late_framing=ANTHROPIC_LATE_SSE_FRAMING
+            )
+            assert isinstance(response, StreamingResponse)
+            collected: Final = await self._drain_releasing_after_pings(response, release)
+            frames: Final = self._non_ping(collected)
+
+            assert collected[0] == TTFT_PING
+            assert frames == (
+                anthropic_error_sse_frame(status_code=502, raw_message="upstream returned HTTP 502").encode(),
+            )
+            assert b"data: [DONE]\n\n" not in collected
+            payload: Final = self._error_payload(frames[0])
+            assert payload["error"]["message"] == "upstream returned HTTP 502"
+
+        self._run_clocked(collect_and_check)
+
+    def test_anthropic_passthrough_late_buffered_502_event_error(self) -> None:
+        """A buffered late 502 text body ends the stream with one redacted `event: error`."""
+        release: Final = asyncio.Event()
+
+        async def slow_text_502() -> Response:
+            await release.wait()
+            return Response(status_code=502, content=b"open /etc/shadow: permission denied", media_type="text/plain")
+
+        async def collect_and_check() -> None:
+            response = await open_sse_before_first_byte(
+                slow_text_502(), ping_interval_seconds=0.05, late_framing=ANTHROPIC_LATE_SSE_FRAMING
+            )
+            assert isinstance(response, StreamingResponse)
+            collected: Final = await self._drain_releasing_after_pings(response, release)
+            frames: Final = self._non_ping(collected)
+
+            assert collected[0] == TTFT_PING
+            assert len(frames) == 1
+            assert b"data: [DONE]\n\n" not in collected
+            payload: Final = self._error_payload(frames[0])
+            assert b"/etc/shadow" not in frames[0]
+            assert "permission denied" in payload["error"]["message"]
+
+        self._run_clocked(collect_and_check)
+
+    @pytest.mark.asyncio
+    async def test_anthropic_passthrough_late_openai_still_relays_done(self, monkeypatch) -> None:
+        """I6 guard: a non-Anthropic passthrough route keeps the OpenAI late framing,
+        error frame plus `data: [DONE]`."""
+        release: Final = asyncio.Event()
+
+        async def fail_after_release(request: object, **kwargs: object) -> httpx.Response:
+            await release.wait()
+            raise HTTPException(status_code=429, detail="rate limited")
+
+        self._stub_upstream(monkeypatch, AsyncMock(side_effect=fail_after_release))
+        self._stub_logging(monkeypatch)
+        monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", self._KEEPALIVE_INTERVAL)
+
+        response = await cohere_proxy_route(
+            endpoint="v1/chat",
+            request=self._stream_request("/cohere/v1/chat", {"message": "hi", "stream": True}),
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="[REDACTED]"),
+        )
+        assert isinstance(response, StreamingResponse)
+        collected: Final = await self._drain_releasing_after_pings(response, release)
+
+        assert collected[0] == TTFT_PING
+        assert collected[-1] == b"data: [DONE]\n\n"
+        error_frame = json.loads(collected[-2].decode().removeprefix("data: ").strip())
+        assert error_frame["error"]["code"] == "429"
+        assert error_frame["error"]["message"] != ""
+
+    @pytest.mark.asyncio
+    async def test_anthropic_passthrough_late_pre_first_byte_reraises(self, monkeypatch) -> None:
+        """I5 guard: a failure before the first ping keeps fast-path reraise semantics,
+        the same exception object reaches the caller."""
+        raised: Final = ProxyException(message="boom", type="api_error", param=None, code=500)
+
+        self._stub_upstream(monkeypatch, AsyncMock(side_effect=raised))
+        self._stub_logging(monkeypatch)
+        self._clear_credential_env(monkeypatch)
+        monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 5.0)
+
+        with pytest.raises(ProxyException, match="boom") as excinfo:
+            await anthropic_proxy_route(
+                endpoint="v1/messages",
+                request=self._stream_request("/anthropic/v1/messages", self._anthropic_request_body()),
+                fastapi_response=MagicMock(spec=Response),
+                user_api_key_dict=ProxyUserAPIKeyAuth(api_key="[REDACTED]"),
+            )
+
+        assert excinfo.value is raised
+
+    def test_anthropic_passthrough_late_hostile_body_no_new_read(self, monkeypatch) -> None:
+        """I8 observation harness: the late body is already in memory, so framing parses
+        it at most once and never touches the already-closed upstream stream."""
+
+        class ClosedStreamBody:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+                self.body_accesses = 0
+
+            @property
+            def body(self) -> bytes:
+                self.body_accesses += 1
+                return self._payload
+
+            @property
+            def status_code(self) -> int:
+                return 400
+
+            @property
+            def body_iterator(self) -> AsyncGenerator[bytes, None]:
+                raise AssertionError("late framing consumed the closed upstream stream")
+
+        envelope: Final = (
+            '{"type": "error", "error": {"type": "invalid_request_error", '
+            f'"message": "bad request", "pad": "{"x" * 10_000_000}"}}}}'
+        ).encode()
+        produced: Final = ClosedStreamBody(envelope)
+        release: Final = asyncio.Event()
+        loads_spy: Final = MagicMock(wraps=json.loads)
+        monkeypatch.setattr(json, "loads", loads_spy)
+
+        async def slow_hostile() -> ClosedStreamBody:
+            await release.wait()
+            return produced
+
+        async def collect_and_check() -> None:
+            response = await open_sse_before_first_byte(
+                slow_hostile(), ping_interval_seconds=0.05, late_framing=ANTHROPIC_LATE_SSE_FRAMING
+            )
+            assert isinstance(response, StreamingResponse)
+            collected: Final = await self._drain_releasing_after_pings(response, release)
+            frames: Final = self._non_ping(collected)
+
+            assert collected[0] == TTFT_PING
+            assert len(frames) == 1
+            assert b"data: [DONE]\n\n" not in collected
+            payload: Final = self._error_payload(frames[0])
+            assert payload["error"]["message"] == "bad request"
+            assert produced.body_accesses <= 2
+            big_parses: Final = [call for call in loads_spy.call_args_list if len(call.args[0]) > 1_000_000]
+            assert len(big_parses) == 1
+
+        self._run_clocked(collect_and_check)
 
 
 class TestStreamingContainerOwnershipRecordedBeforeDone:
