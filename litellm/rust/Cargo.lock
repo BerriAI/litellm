@@ -5153,6 +5153,7 @@ dependencies = [
  "jiff",
  "litellm-cache",
  "litellm-core-utils",
+ "litellm-llms-types",
  "litellm-python-compat",
  "litellm-router-types",
  "parking_lot",
