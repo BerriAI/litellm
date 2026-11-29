@@ -977,7 +977,8 @@
         "customer_org_id",
         "customer_org_alias",
         "priority"
-      ]
+      ],
+      "multiprocess_mode": "livemostrecent"
     },
     {
       "declared": "litellm_dynamic_limiter_borrowed_tokens",
@@ -992,7 +993,8 @@
         "customer_org_id",
         "customer_org_alias",
         "priority"
-      ]
+      ],
+      "multiprocess_mode": "livemostrecent"
     },
     {
       "declared": "litellm_dynamic_limiter_throttled_total",

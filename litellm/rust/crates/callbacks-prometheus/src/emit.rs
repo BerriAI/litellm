@@ -226,7 +226,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        store::{FamilySpec, Kind, ManualClock},
+        store::{FamilySpec, GaugeMode, Kind, ManualClock},
         success::exception_text,
         tracker::SeriesLimits,
     };
@@ -280,7 +280,7 @@ mod tests {
                 labelnames: Vec::new(),
                 excluded: Vec::new(),
                 buckets: Vec::new(),
-                most_recent: false,
+                mode: GaugeMode::All,
                 wrapped: false,
                 shares_overflow: true,
             })

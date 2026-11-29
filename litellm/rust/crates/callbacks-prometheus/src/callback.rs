@@ -187,7 +187,7 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::*;
-    use crate::{FamilySpec, HostFacts, Kind, ManualClock, SeriesLimits};
+    use crate::{FamilySpec, GaugeMode, HostFacts, Kind, ManualClock, SeriesLimits};
 
     const FAMILIES: [(&str, Kind); 7] = [
         ("litellm_requests_metric", Kind::Counter),
@@ -227,7 +227,7 @@ mod tests {
                     labelnames: vec!["team".to_owned()],
                     excluded: Vec::new(),
                     buckets: Vec::new(),
-                    most_recent: false,
+                    mode: GaugeMode::All,
                     wrapped: false,
                     shares_overflow: true,
                 })

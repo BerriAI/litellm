@@ -109,7 +109,7 @@ impl AppState {
         });
         let flushes = FlushSupervisor::default();
         let metrics = (!variables.in_front_of_python())
-            .then(|| Metrics::new(&*resources.environment))
+            .then(|| Metrics::new(&*resources.environment, &variables))
             .transpose()?;
         let mcp_servers = match &connected {
             Some((_, repositories)) => {

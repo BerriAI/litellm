@@ -39,6 +39,8 @@ def _declared(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, object]:
                 "kind": kind,
                 "labelnames": [str(name) for name in labelnames],  # pyright: ignore[reportGeneralTypeIssues]  # labelnames is iterable
             }
+            if "multiprocess_mode" in kwargs:
+                entry["multiprocess_mode"] = str(kwargs["multiprocess_mode"])
             if kind == "histogram":
                 bounds: Final = kwargs.get("buckets", DEFAULT_BUCKETS)
                 entry["buckets"] = [float(bound) for bound in bounds if not math.isinf(float(bound))]  # pyright: ignore[reportGeneralTypeIssues]  # buckets is iterable

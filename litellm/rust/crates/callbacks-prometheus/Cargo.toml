@@ -11,6 +11,8 @@ test-support = []
 [dependencies]
 indexmap = "2.14.0"
 litellm-callbacks.workspace = true
+litellm-python-compat.workspace = true
+memmap2 = "0.9"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -21,3 +23,4 @@ unicode-general-category = "1.1.0"
 [dev-dependencies]
 litellm-callbacks-prometheus = { workspace = true, features = ["test-support"] }
 rstest.workspace = true
+tempfile.workspace = true

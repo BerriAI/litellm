@@ -5,6 +5,7 @@ pub mod exposition;
 mod failure;
 pub mod families;
 pub mod labels;
+pub mod multiproc;
 pub mod ops;
 pub mod pyfmt;
 pub mod store;
@@ -22,7 +23,8 @@ pub use crate::{
     attempt::{AttemptFacts, HostFacts, Moment},
     callback::{Attempt, Event, LogSink, Prometheus, READS, Stop, StopKind},
     store::{
-        Action, Clock, FamilySpec, Forwarded, Kind, Op, Store, StoreError, SystemClock, Target,
+        Action, Clock, FamilySpec, Forwarded, GaugeMode, Kind, Op, Store, StoreError, SystemClock,
+        Target,
     },
     success::{Level, LogLine, exception_text},
     tracker::SeriesLimits,
@@ -137,7 +139,7 @@ mod tests {
                     labelnames: vec!["team".to_owned()],
                     excluded: Vec::new(),
                     buckets: Vec::new(),
-                    most_recent: false,
+                    mode: GaugeMode::All,
                     wrapped: false,
                     shares_overflow: true,
                 })
@@ -254,7 +256,7 @@ mod tests {
                     labelnames: labelnames.into_iter().map(str::to_owned).collect(),
                     excluded: Vec::new(),
                     buckets: Vec::new(),
-                    most_recent: false,
+                    mode: GaugeMode::All,
                     wrapped: false,
                     shares_overflow: true,
                 })

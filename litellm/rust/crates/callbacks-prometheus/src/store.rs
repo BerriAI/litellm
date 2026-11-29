@@ -6,7 +6,11 @@ use std::{
 
 use indexmap::IndexMap;
 
-use crate::tracker::{SeriesLimits, Tracker};
+use crate::{
+    multiproc::{Files, Key, prefix},
+    pyfmt::float_to_go_string,
+    tracker::{SeriesLimits, Tracker},
+};
 
 pub const OVERFLOW_LABEL_VALUE: &str = "other";
 
@@ -20,6 +24,59 @@ pub enum Kind {
     Histogram,
 }
 
+/// How `MultiProcessCollector` merges a gauge's per-process values, which also names its file.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::VariantArray,
+)]
+pub enum GaugeMode {
+    #[default]
+    #[strum(serialize = "all")]
+    #[serde(rename = "all")]
+    All,
+    #[strum(serialize = "liveall")]
+    #[serde(rename = "liveall")]
+    LiveAll,
+    #[strum(serialize = "min")]
+    #[serde(rename = "min")]
+    Min,
+    #[strum(serialize = "livemin")]
+    #[serde(rename = "livemin")]
+    LiveMin,
+    #[strum(serialize = "max")]
+    #[serde(rename = "max")]
+    Max,
+    #[strum(serialize = "livemax")]
+    #[serde(rename = "livemax")]
+    LiveMax,
+    #[strum(serialize = "sum")]
+    #[serde(rename = "sum")]
+    Sum,
+    #[strum(serialize = "livesum")]
+    #[serde(rename = "livesum")]
+    LiveSum,
+    #[strum(serialize = "mostrecent")]
+    #[serde(rename = "mostrecent")]
+    MostRecent,
+    #[strum(serialize = "livemostrecent")]
+    #[serde(rename = "livemostrecent")]
+    LiveMostRecent,
+}
+
+impl GaugeMode {
+    pub fn most_recent(self) -> bool {
+        matches!(self, Self::MostRecent | Self::LiveMostRecent)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FamilySpec {
     pub declared: String,
@@ -28,7 +85,7 @@ pub struct FamilySpec {
     pub labelnames: Vec<String>,
     pub excluded: Vec<String>,
     pub buckets: Vec<f64>,
-    pub most_recent: bool,
+    pub mode: GaugeMode,
     pub wrapped: bool,
     pub shares_overflow: bool,
 }
@@ -51,6 +108,14 @@ pub enum StoreError {
     MissingLabels(&'static str),
     #[error("no such series")]
     Missing,
+    #[error("could not write the multiprocess file: {0}")]
+    File(std::io::ErrorKind),
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(error: std::io::Error) -> Self {
+        Self::File(error.kind())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -99,9 +164,98 @@ struct Family {
     kept_names: Vec<String>,
     unlabeled: Option<Series>,
     series: IndexMap<Vec<String>, Series>,
+    keys: HashMap<Vec<String>, Vec<Key>>,
 }
 
 impl Family {
+    fn prefix(&self) -> String {
+        prefix(self.spec.kind, self.spec.mode)
+    }
+
+    /// The keys of the samples `prometheus_client` stores for one series: the value, or a
+    /// histogram's sum and then each bucket.
+    fn sample_keys(&self, values: &[String]) -> Vec<Key> {
+        let labels: Vec<(&str, &str)> = self
+            .kept_names
+            .iter()
+            .map(String::as_str)
+            .zip(values.iter().map(String::as_str))
+            .collect();
+        let help = self.spec.documentation.as_str();
+        let name = self.name.as_str();
+        match self.spec.kind {
+            Kind::Counter => vec![Key::new(name, &format!("{name}_total"), &labels, help)],
+            Kind::Gauge => vec![Key::new(name, name, &labels, help)],
+            Kind::Histogram => {
+                let bucket = format!("{name}_bucket");
+                std::iter::once(Key::new(name, &format!("{name}_sum"), &labels, help))
+                    .chain(self.spec.buckets.iter().map(|bound| {
+                        let le = float_to_go_string(*bound);
+                        let mut labels = labels.clone();
+                        labels.push(("le", &le));
+                        Key::new(name, &bucket, &labels, help)
+                    }))
+                    .collect()
+            }
+        }
+    }
+
+    /// A new series, carrying on from what this process's file already holds for it, as a
+    /// `prometheus_client` child does when it is made again after a `remove`.
+    fn shared(
+        &mut self,
+        files: &mut Files,
+        values: &[String],
+        created: f64,
+    ) -> Result<Series, StoreError> {
+        let mut series = self.fresh(created);
+        let keys = self.sample_keys(values);
+        let prefix = self.prefix();
+        let mut read = keys
+            .iter()
+            .map(|key| files.read(&prefix, key).map(|(value, _)| value));
+        match self.spec.kind {
+            Kind::Counter | Kind::Gauge => series.value = read.next().transpose()?.unwrap_or(0.0),
+            Kind::Histogram => {
+                series.sum = read.next().transpose()?.unwrap_or(0.0);
+                for (bucket, value) in series.buckets.iter_mut().zip(read) {
+                    *bucket = value?;
+                }
+            }
+        }
+        self.keys.insert(values.to_vec(), keys);
+        Ok(series)
+    }
+
+    /// Writes the samples `op` changed in the series under `values` to this process's file.
+    fn write(
+        &self,
+        files: &mut Files,
+        values: &[String],
+        series: &Series,
+        op: Op,
+        wall: f64,
+    ) -> Result<(), StoreError> {
+        let Some(keys) = self.keys.get(values) else {
+            return Ok(());
+        };
+        let prefix = self.prefix();
+        match (self.spec.kind, op) {
+            (Kind::Histogram, Op::Observe(amount)) => {
+                files.write(&prefix, &keys[0], series.sum, 0.0)?;
+                if let Some(index) = self.spec.buckets.iter().position(|bound| amount <= *bound) {
+                    files.write(&prefix, &keys[index + 1], series.buckets[index], 0.0)?;
+                }
+            }
+            (Kind::Histogram, _) | (_, Op::Observe(_)) => {}
+            (_, Op::Set(_)) if self.spec.mode.most_recent() => {
+                files.write(&prefix, &keys[0], series.value, wall)?;
+            }
+            _ => files.write(&prefix, &keys[0], series.value, 0.0)?,
+        }
+        Ok(())
+    }
+
     fn fresh(&self, created: f64) -> Series {
         Series {
             value: 0.0,
@@ -180,6 +334,7 @@ struct Inner {
     end_users: Tracker<Option<String>>,
     forwarding: bool,
     pending: Vec<Forwarded>,
+    files: Option<Files>,
 }
 
 pub struct Store {
@@ -232,6 +387,7 @@ impl Store {
                 end_users: Tracker::default(),
                 forwarding: false,
                 pending: Vec::new(),
+                files: None,
             }),
             limits,
             clock,
@@ -246,6 +402,13 @@ impl Store {
 
     pub fn limits(&self) -> &SeriesLimits {
         &self.limits
+    }
+
+    /// Writes every series to this process's files in `PROMETHEUS_MULTIPROC_DIR` as well, for
+    /// `MultiProcessCollector` to merge with the other processes'. Set before any family is
+    /// registered.
+    pub fn share(&self, files: Files) {
+        self.lock().files = Some(files);
     }
 
     pub fn forward(&self) {
@@ -282,9 +445,14 @@ impl Store {
             kept_names,
             unlabeled: None,
             series: IndexMap::new(),
+            keys: HashMap::new(),
         };
         if family.kept_names.is_empty() {
-            family.unlabeled = Some(family.fresh(self.clock.wall()));
+            let created = self.clock.wall();
+            family.unlabeled = Some(match inner.files.as_mut() {
+                Some(files) => family.shared(files, &[], created)?,
+                None => family.fresh(created),
+            });
         }
         inner.by_name.insert(family.spec.declared.clone(), id);
         inner.families.push(family);
@@ -394,7 +562,11 @@ impl Store {
             return Err(StoreError::LabelCount);
         }
         if !(forwarding && family.spec.wrapped) && !family.series.contains_key(&values) {
-            let fresh = family.fresh(self.clock.wall());
+            let created = self.clock.wall();
+            let fresh = match inner.files.as_mut() {
+                Some(files) => family.shared(files, &values, created)?,
+                None => family.fresh(created),
+            };
             family.series.insert(values.clone(), fresh);
         }
         Ok(Target::Child(values))
@@ -402,10 +574,11 @@ impl Store {
 
     pub fn apply(&self, id: FamilyId, target: &Target, op: Op) -> Result<(), StoreError> {
         let mut inner = self.lock();
-        Self::apply_locked(&mut inner, id, target, op)
+        self.apply_locked(&mut inner, id, target, op)
     }
 
     fn apply_locked(
+        &self,
         inner: &mut Inner,
         id: FamilyId,
         target: &Target,
@@ -417,10 +590,10 @@ impl Store {
             (Kind::Counter, Op::Inc(amount)) if amount < 0.0 => {
                 return Err(StoreError::NegativeCounter);
             }
-            (Kind::Gauge, Op::Inc(_)) if family.spec.most_recent => {
+            (Kind::Gauge, Op::Inc(_)) if family.spec.mode.most_recent() => {
                 return Err(StoreError::MostRecent("inc"));
             }
-            (Kind::Gauge, Op::Dec(_)) if family.spec.most_recent => {
+            (Kind::Gauge, Op::Dec(_)) if family.spec.mode.most_recent() => {
                 return Err(StoreError::MostRecent("dec"));
             }
             _ => {}
@@ -443,31 +616,43 @@ impl Store {
             return Ok(());
         }
         let bounds = family.spec.buckets.clone();
-        let series = match target {
+        let (values, series) = match target {
             Target::NoOp => return Ok(()),
             Target::Parent => match family.unlabeled.as_mut() {
-                Some(series) => series,
+                Some(series) => (&[][..], series),
                 None => return Err(StoreError::MissingLabels(kind.into())),
             },
             Target::Child(values) => match family.series.get_mut(values) {
-                Some(series) => series,
+                Some(series) => (values.as_slice(), series),
                 None => return Ok(()),
             },
         };
         apply(kind, &bounds, series, op);
-        Ok(())
+        let Some(files) = inner.files.as_mut() else {
+            return Ok(());
+        };
+        let family = &inner.families[id.0];
+        let series = match target {
+            Target::Child(_) => family.series.get(values),
+            Target::Parent | Target::NoOp => family.unlabeled.as_ref(),
+        };
+        match series {
+            Some(series) => family.write(files, values, series, op, self.clock.wall()),
+            None => Ok(()),
+        }
     }
 
     pub fn record(&self, id: FamilyId, values: &[String], op: Op) -> Result<(), StoreError> {
         let mut inner = self.lock();
         let target = self.target(&mut inner, id, values)?;
-        Self::apply_locked(&mut inner, id, &target, op)
+        self.apply_locked(&mut inner, id, &target, op)
     }
 
     fn remove_child(family: &mut Family, kept: &[String]) -> Result<(), StoreError> {
         if kept.len() != family.kept_names.len() {
             return Err(StoreError::LabelCount);
         }
+        family.keys.remove(kept);
         family
             .series
             .shift_remove(kept)
@@ -507,6 +692,7 @@ impl Store {
     pub fn clear(&self, id: FamilyId) {
         let mut inner = self.lock();
         inner.families[id.0].series.clear();
+        inner.families[id.0].keys.clear();
         if inner.forwarding {
             let family = inner.families[id.0].spec.declared.clone();
             inner.pending.push(Forwarded {
@@ -600,7 +786,7 @@ mod tests {
             labelnames: labelnames.iter().map(|name| (*name).to_owned()).collect(),
             excluded: Vec::new(),
             buckets: buckets.to_vec(),
-            most_recent: false,
+            mode: GaugeMode::All,
             wrapped: true,
             shares_overflow: kind != Kind::Gauge,
         }

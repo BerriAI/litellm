@@ -6,7 +6,8 @@
 use serde::Deserialize;
 
 use crate::{
-    store::{FamilySpec, Kind, Store, StoreError},
+    multiproc::Files,
+    store::{FamilySpec, GaugeMode, Kind, Store, StoreError},
     tracker::SeriesLimits,
 };
 
@@ -20,6 +21,8 @@ struct Declared {
     labelnames: Vec<String>,
     #[serde(default)]
     buckets: Vec<f64>,
+    #[serde(default)]
+    multiprocess_mode: GaugeMode,
 }
 
 #[derive(Deserialize)]
@@ -40,13 +43,18 @@ pub enum FamiliesError {
 }
 
 /// A store holding every family the logger declares with its default settings, which has no
-/// series cap and no excluded label, so no family is wrapped.
+/// series cap and no excluded label, so no family is wrapped. With `files`, every series is also
+/// written to this process's files in the multiprocess directory.
 pub fn default_store(
     limits: SeriesLimits,
     clock: Box<dyn crate::Clock>,
+    files: Option<Files>,
 ) -> Result<Store, FamiliesError> {
     let table: Table = serde_json::from_str(FAMILIES)?;
     let store = Store::new(limits, clock);
+    if let Some(files) = files {
+        store.share(files);
+    }
     for family in table.families {
         let kind: Kind = family
             .kind
@@ -59,7 +67,7 @@ pub fn default_store(
             labelnames: family.labelnames,
             excluded: Vec::new(),
             buckets: family.buckets,
-            most_recent: false,
+            mode: family.multiprocess_mode,
             wrapped: false,
             shares_overflow: kind != Kind::Gauge,
         })?;
@@ -81,8 +89,12 @@ mod tests {
     };
 
     fn store() -> Store {
-        default_store(SeriesLimits::default(), Box::new(ManualClock::default()))
-            .unwrap_or_else(|error| panic!("{error}"))
+        default_store(
+            SeriesLimits::default(),
+            Box::new(ManualClock::default()),
+            None,
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
     }
 
     #[rstest]
