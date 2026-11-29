@@ -1103,7 +1103,9 @@ def _count_function_call_tokens(
                 # A custom tool call carries free-form `input` instead of JSON `arguments`.
                 total += count_function(str(tool_call["custom"].get("input", "")))
             else:
-                raise ValueError(f"Unsupported tool call {tool_call} must contain a function or custom key")
+                raise ValueError(
+                    f"Unsupported tool call {tool_call}: expected a 'function' key, or type 'custom' with a 'custom' mapping carrying 'input'"
+                )
         return total
     if key == "function_call":
         if not isinstance(value, Mapping):
