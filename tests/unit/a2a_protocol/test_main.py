@@ -514,6 +514,27 @@ async def test_uppercase_binding_card_without_override_fails_with_actionable_hin
     assert 'set litellm_params.a2a_protocol_version: "0.3" on this agent' in str(error.value)
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["send", "stream"])
+@pytest.mark.asyncio
+async def test_agent_pinned_to_0_3_relays_a_task_in_the_unknown_state(streaming, isolated_client_cache):
+    """The 0.3 task state "unknown" is valid, so the v1 readability check must not reject it on the 0.3 transport."""
+    unknown_task: Final = {**_LANGGRAPH_TASK_REPLY["result"], "status": {"state": "unknown"}}
+    await _seed_shared_a2a_client(
+        card=_UPPERCASE_BINDING_CARD,
+        rpc_reply={**_LANGGRAPH_TASK_REPLY, "result": unknown_task},
+        rpc_stream_events=[{**_LANGGRAPH_TASK_REPLY, "result": unknown_task}] if streaming else None,
+    )
+
+    a2a_client = await create_a2a_client(base_url="http://127.0.0.1:9", streaming=streaming, protocol_version="0.3")
+    if streaming:
+        request = SendStreamingMessageRequest(id="reply", params=_send_request("unknown").params)
+        results = [chunk.root.result async for chunk in _stream_messages(a2a_client, request)]
+    else:
+        results = [(await _send_message(a2a_client, _send_request("unknown"))).root.result]
+
+    assert [result.status.state.value for result in results] == ["unknown"]
+
+
 @pytest.mark.asyncio
 async def test_v1_agent_reply_with_an_unrecognized_field_is_relayed(isolated_client_cache):
     """A2A spec section 5.7: a receiver ignores fields it does not know, such as Task.generation from A2A 1.1."""
