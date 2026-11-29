@@ -13,7 +13,6 @@ pub struct CustomerOrgRow {
     pub spend: f64,
     pub budget: Option<Budget>,
 }
-
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CustomerTeamRow {
     pub customer_team_id: String,
