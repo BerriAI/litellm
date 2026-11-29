@@ -11,6 +11,7 @@ The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM
 """
 
 import json
+import uuid
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
@@ -571,7 +572,6 @@ async def _handle_stream_message(
     request_data: dict[str, object] | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     served_version: A2AVersion = "0.3",
-    litellm_call_id: str | None = None,
     litellm_trace_id: str | None = None,
 ) -> StreamingResponse:
     """Handle message/stream method via SDK functions.
@@ -622,6 +622,9 @@ async def _handle_stream_message(
 
         return StreamingResponse(_invalid_params_stream(), media_type="text/event-stream")
 
+    # Not the request's call id: a hook failing mid-stream logs a row under that one before the stream bills.
+    stream_call_id: Final = str(uuid.uuid4())
+
     def _sse_chunk(chunk: object) -> str:
         obj = _to_jsonrpc_object(chunk)
         if isinstance(obj, dict):
@@ -643,7 +646,7 @@ async def _handle_stream_message(
                 proxy_server_request=proxy_server_request,
                 agent_extra_headers=agent_extra_headers,
                 agent_name=agent_name,
-                litellm_call_id=litellm_call_id,
+                litellm_call_id=stream_call_id,
                 litellm_trace_id=litellm_trace_id,
             )
 
@@ -713,10 +716,7 @@ async def _handle_stream_message(
                 }
             )
 
-    return _sse_streaming_response(
-        stream_response(),
-        {LITELLM_CALL_ID_HEADER: litellm_call_id} if litellm_call_id else EMPTY_MAPPING,
-    )
+    return _sse_streaming_response(stream_response(), {LITELLM_CALL_ID_HEADER: stream_call_id})
 
 
 @router.get(
@@ -1123,7 +1123,6 @@ async def invoke_agent_a2a(
                 request_data=data,
                 proxy_logging_obj=proxy_logging_obj,
                 served_version=served_version,
-                litellm_call_id=logging_obj.litellm_call_id,
                 litellm_trace_id=logging_obj.litellm_trace_id,
             )
         elif method in {

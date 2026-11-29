@@ -1918,33 +1918,51 @@ async def test_handle_stream_message_bills_a_bridge_agent_under_its_name(monkeyp
     }
 
 
+class _StreamedIdsRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ids: tuple[str, ...] = ()
+        self.both_logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.ids = (*self.ids, _StreamedSpend.model_validate(kwargs["standard_logging_object"]).id)
+        if len(self.ids) == 2:
+            self.both_logged.set()
+
+
 @pytest.mark.skipif(importlib.util.find_spec("a2a") is None, reason="needs the optional a2a-sdk")
 @pytest.mark.asyncio
-async def test_handle_stream_message_logs_under_the_proxy_call_id_and_returns_it(monkeypatch: pytest.MonkeyPatch):
-    """SpendLogs keys rows on this id and drops duplicates, so a stream must not be logged under
-    the caller's JSON-RPC id, which clients reuse (#49424)."""
+async def test_streams_that_reuse_a_jsonrpc_id_are_logged_under_the_call_id_they_return(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """SpendLogs keys rows on the logged id and drops duplicates, so a stream must not be logged
+    under the caller's JSON-RPC id, which clients reuse (#49424)."""
     from litellm.proxy.agent_endpoints.a2a_endpoints import _handle_stream_message
 
-    recorder: Final = _StreamedSpendRecorder()
+    recorder: Final = _StreamedIdsRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     monkeypatch.setattr(litellm, "success_callback", [recorder])
     monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
 
-    response: Final = await _handle_stream_message(
-        api_base=None,
-        request_id="1",
-        params=dict(_HELLO_MESSAGE_PARAMS),
-        litellm_params={"custom_llm_provider": "langgraph", "model": "agent", "mock_response": "pong"},
-        agent_id="agent-1",
-        agent_name="trip-planner",
-        litellm_call_id="proxy-call-id",
-        litellm_trace_id="proxy-trace-id",
-    )
-    _ = [chunk async for chunk in response.body_iterator]
+    async def _stream_once() -> str:
+        response: Final = await _handle_stream_message(
+            api_base=None,
+            request_id="1",
+            params=dict(_HELLO_MESSAGE_PARAMS),
+            litellm_params={"custom_llm_provider": "langgraph", "model": "agent", "mock_response": "pong"},
+            agent_id="agent-1",
+            agent_name="trip-planner",
+        )
+        _ = [chunk async for chunk in response.body_iterator]
+        return response.headers["x-litellm-call-id"]
 
-    await asyncio.wait_for(recorder.logged.wait(), timeout=10)
-    assert recorder.spend is not None and recorder.spend.id == "proxy-call-id"
-    assert response.headers["x-litellm-call-id"] == "proxy-call-id"
+    returned_ids: Final = (await _stream_once(), await _stream_once())
+
+    await asyncio.wait_for(recorder.both_logged.wait(), timeout=10)
+    assert sorted(recorder.ids) == sorted(returned_ids)
+    assert len(set(returned_ids)) == 2 and "1" not in returned_ids
 
 
 @pytest.mark.asyncio
