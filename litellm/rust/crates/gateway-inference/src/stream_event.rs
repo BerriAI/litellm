@@ -4,6 +4,7 @@
 //! whether the stream has begun to answer.
 
 use litellm_core_utils::core_helpers::usage_from_parts;
+use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 
 /// The tokens an event's `usage` counts.
@@ -39,6 +40,20 @@ impl Counts {
             self.cache_read_input_tokens.unwrap_or(0),
             self.cache_creation_input_tokens.unwrap_or(0),
         )
+    }
+
+    /// These counts with the output tokens the route priced the stream at through `cost`, in place of what the
+    /// stream's blocks told: the placeholder of a stream that ended before its final usage, or the output a client
+    /// that dropped the stream had not read up to yet, though its meter read it in the same chunk.
+    pub(crate) fn recounted(self, cost: Option<&Cost>) -> Self {
+        let recounted = match cost {
+            Some(Cost::Metered(meter)) => meter.settled().and_then(|priced| priced.output_tokens),
+            _ => None,
+        };
+        Self {
+            output_tokens: recounted.or(self.output_tokens),
+            ..self
+        }
     }
 
     /// The input plus the output, the input with the cache tokens Anthropic reports beside it.
@@ -81,3 +96,49 @@ impl Reading {
 
 /// Reads the data of one event of a format's stream.
 pub type Read = fn(&str) -> Reading;
+
+#[cfg(test)]
+mod tests {
+    use litellm_cost::receipt::Receipt;
+    use litellm_host::interceptors::{PricedCost, StreamMeter};
+    use rstest::rstest;
+
+    use super::*;
+
+    fn metered(output_tokens: Option<u64>) -> Cost {
+        let meter = StreamMeter::default();
+        meter.settle(PricedCost {
+            receipt: Receipt::of_total(1.0),
+            service_tier: None,
+            data_residency: None,
+            output_tokens,
+        });
+        Cost::Metered(meter)
+    }
+
+    /// A stream cut short reports `message_start`'s placeholder of 2 output tokens, which the
+    /// output its meter counted replaces, so the spend log and the limits count what was billed.
+    #[rstest]
+    #[case::a_meter_that_counted_the_output(Some(metered(Some(11))), Some(11))]
+    #[case::a_meter_that_names_no_output(Some(metered(None)), Some(2))]
+    #[case::a_meter_that_never_settled(Some(Cost::Metered(StreamMeter::default())), Some(2))]
+    #[case::no_meter(None, Some(2))]
+    fn the_output_a_meter_counted_replaces_the_streams_placeholder(
+        #[case] cost: Option<Cost>,
+        #[case] output_tokens: Option<u64>,
+    ) {
+        let reported = Counts {
+            input_tokens: Some(1000),
+            output_tokens: Some(2),
+            ..Counts::default()
+        };
+
+        assert_eq!(
+            reported.recounted(cost.as_ref()),
+            Counts {
+                output_tokens,
+                ..reported
+            }
+        );
+    }
+}

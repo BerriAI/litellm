@@ -7,7 +7,7 @@ use litellm_gateway_auth_core::record::Label;
 use serde_json::{Map, Value};
 
 use super::{AttemptRecord, ServedDeployment};
-use crate::{CallType, ServedCall, headers::Routing};
+use crate::{CallType, ServedCall, headers::Routing, hooks::HeldStream};
 
 const MODEL: &str = "model";
 const STREAM: &str = "stream";
@@ -136,6 +136,8 @@ pub struct CallState {
     pub stream_response: bool,
     /// The time the callbacks spent on the call's hooks so far.
     pub callback_time: Duration,
+    /// The stream `routing::call` holds, until `hooks::post_call` watches it.
+    pub(crate) held: Option<HeldStream>,
 }
 
 /// `at` in seconds since the Unix epoch.
@@ -173,6 +175,7 @@ impl CallState {
             stream_timeout: false,
             stream_response: false,
             callback_time: Duration::ZERO,
+            held: None,
         }
     }
 
