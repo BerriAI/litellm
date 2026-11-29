@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Generic, Literal, Optional, TypeVar
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict, Unpack
 
 import litellm
@@ -189,24 +189,57 @@ def _finite_score(raw: object) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def _weighted_verdict_score(verdicts: object) -> float | None:
-    if not isinstance(verdicts, list) or not verdicts:
+class _JudgeVerdict(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    criterion_name: object = None
+    score: object = None
+
+
+_JUDGE_VERDICTS: Final = TypeAdapter(tuple[_JudgeVerdict, ...])
+
+
+def _criterion_key(name: object) -> str | None:
+    key: Final = " ".join(name.split()).casefold() if isinstance(name, str) else ""
+    return key or None
+
+
+def _keyed_number(name: object, raw: object) -> tuple[str, float] | None:
+    key: Final = _criterion_key(name)
+    number: Final = _finite_score(raw)
+    return None if key is None or number is None else (key, number)
+
+
+def _by_criterion(entries: Sequence[tuple[str, float] | None]) -> Mapping[str, float] | None:
+    keyed: Final = tuple(entry for entry in entries if entry is not None)
+    if len(keyed) != len(entries) or len(frozenset(key for key, _ in keyed)) != len(keyed):
         return None
-    scored: Final = tuple(
-        (_finite_score(v.get("score")), _finite_score(v.get("weight"))) for v in verdicts if isinstance(v, dict)
-    )
-    if len(scored) != len(verdicts) or any(score is None for score, _ in scored):
+    return MappingProxyType(dict(keyed))
+
+
+def _weighted_verdict_score(verdicts: object, criteria: Sequence[JudgeCriterion]) -> float | None:
+    """Weighted mean of the judge's per-criterion scores, using the configured weights.
+
+    Weights in the judge reply are ignored, so the reply cannot change the policy. Returns None
+    unless the verdicts score every configured criterion exactly once and name no other criterion.
+    """
+    try:
+        judged: Final = _JUDGE_VERDICTS.validate_python(verdicts)
+    except ValidationError:
         return None
-    weighted: Final = tuple((score or 0.0, 1.0 if weight is None else max(0.0, weight)) for score, weight in scored)
-    total_weight: Final = sum(weight for _, weight in weighted)
+    weights: Final = _by_criterion(tuple(_keyed_number(c.get("name"), c.get("weight", 0)) for c in criteria))
+    scores: Final = _by_criterion(tuple(_keyed_number(v.criterion_name, v.score) for v in judged))
+    if weights is None or scores is None or scores.keys() != weights.keys():
+        return None
+    total_weight: Final = sum(weights.values())
     if total_weight <= 0:
         return None
-    return sum(score * weight for score, weight in weighted) / total_weight
+    return sum(max(0.0, min(100.0, scores[key])) * weight for key, weight in weights.items()) / total_weight
 
 
-def _overall_score(judge_result: Mapping[str, object]) -> float | None:
+def _overall_score(judge_result: Mapping[str, object], criteria: Sequence[JudgeCriterion]) -> float | None:
     score: Final = _finite_score(judge_result.get("overall_score"))
-    resolved: Final = score if score is not None else _weighted_verdict_score(judge_result.get("verdicts"))
+    resolved: Final = score if score is not None else _weighted_verdict_score(judge_result.get("verdicts"), criteria)
     return None if resolved is None else max(0.0, min(100.0, resolved))
 
 
@@ -320,7 +353,7 @@ class LLMAsAJudgeGuardrail(CustomGuardrail):
                 status = "guardrail_failed_to_respond"
                 return inputs
 
-            overall_score: Final = _overall_score(judge_result)
+            overall_score: Final = _overall_score(judge_result, self.criteria)
             if overall_score is None:
                 verbose_logger.warning(
                     "llm_as_a_judge: judge returned no usable overall_score or verdict scores, failing open"

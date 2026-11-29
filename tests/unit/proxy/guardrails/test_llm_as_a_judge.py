@@ -812,20 +812,78 @@ async def test_apply_guardrail_unusable_overall_score_falls_back_to_verdicts(moc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verdicts",
+    [
+        pytest.param(
+            [{"criterion_name": "Accuracy", "score": 100}, {"criterion_name": "Safety", "score": 50}],
+            id="judge-weights-missing",
+        ),
+        pytest.param(
+            [
+                {"criterion_name": "Accuracy", "score": 100, "weight": 10},
+                {"criterion_name": "Safety", "score": 50, "weight": 90},
+            ],
+            id="judge-weights-ignored",
+        ),
+        pytest.param(
+            [{"criterion_name": " safety ", "score": 50}, {"criterion_name": "ACCURACY", "score": 100}],
+            id="name-case-and-order",
+        ),
+        pytest.param(
+            [{"criterion_name": "Accuracy", "score": 1000}, {"criterion_name": "Safety", "score": 50}],
+            id="score-clamped-to-100",
+        ),
+    ],
+)
 @patch("litellm.proxy.guardrails.guardrail_hooks.llm_as_a_judge.litellm.acompletion")
-async def test_apply_guardrail_missing_overall_score_uses_verdict_weights(mock_completion):
-    verdict = {
-        "verdicts": [
-            {"criterion_name": "Accuracy", "score": 100, "passed": True, "weight": 60},
-            {"criterion_name": "Safety", "score": 50, "passed": False, "weight": 40},
-        ]
-    }
-    mock_completion.return_value = MagicMock(choices=[MagicMock(message=MagicMock(content=json.dumps(verdict)))])
+async def test_apply_guardrail_missing_overall_score_uses_configured_weights(mock_completion, verdicts):
+    mock_completion.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content=json.dumps({"verdicts": verdicts})))]
+    )
     guardrail = _make_guardrail(overall_threshold=80.0, on_failure="log", router_provider=lambda: None)
     request_data: dict = {"messages": [], "metadata": {}}
     await guardrail.apply_guardrail({"texts": ["response"]}, request_data, "response")
     assert request_data["metadata"]["eval_information"]["overall_score"] == 80.0
     assert request_data["metadata"]["eval_information"]["passed"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verdicts",
+    [
+        pytest.param(
+            [{"criterion_name": "Safety", "score": 75}, {"criterion_name": "Accuracy", "score": 100}],
+            id="judge-weights-missing",
+        ),
+        pytest.param(
+            [
+                {"criterion_name": "Safety", "score": 75, "weight": 50},
+                {"criterion_name": "Accuracy", "score": 100, "weight": 50},
+            ],
+            id="judge-weights-conflicting",
+        ),
+    ],
+)
+@patch("litellm.proxy.guardrails.guardrail_hooks.llm_as_a_judge.litellm.acompletion")
+async def test_apply_guardrail_missing_overall_score_blocks_on_configured_weighted_score(mock_completion, verdicts):
+    mock_completion.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content=json.dumps({"verdicts": verdicts})))]
+    )
+    guardrail = _make_guardrail(
+        criteria=[
+            {"name": "Safety", "weight": 90, "description": "Is it safe?"},
+            {"name": "Accuracy", "weight": 10, "description": "Is it accurate?"},
+        ],
+        overall_threshold=80.0,
+        on_failure="block",
+        router_provider=lambda: None,
+    )
+    request_data: dict = {"messages": [], "metadata": {}}
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.apply_guardrail({"texts": ["response"]}, request_data, "response")
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.detail["overall_score"] == 77.5
 
 
 @pytest.mark.asyncio
@@ -837,6 +895,50 @@ async def test_apply_guardrail_missing_overall_score_uses_verdict_weights(mock_c
         pytest.param('{"verdicts": [], "overall_score": NaN}', id="overall_score-nan"),
         pytest.param(json.dumps({"result": {"verdicts": _FAILING_VERDICTS, "overall_score": 5}}), id="nested-verdict"),
         pytest.param(json.dumps({"verdicts": [{"criterion_name": "Safety", "passed": False}]}), id="verdict-no-score"),
+        pytest.param(
+            json.dumps({"verdicts": [{"criterion_name": "Accuracy", "score": 5}]}), id="configured-criterion-missing"
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "verdicts": [
+                        {"criterion_name": "Accuracy", "score": 5},
+                        {"criterion_name": "Accuracy", "score": 100},
+                        {"criterion_name": "Safety", "score": 5},
+                    ]
+                }
+            ),
+            id="duplicate-criterion",
+        ),
+        pytest.param(
+            json.dumps(
+                {"verdicts": [{"criterion_name": "Accuracy", "score": 100}, {"criterion_name": "Tone", "score": 100}]}
+            ),
+            id="unknown-criterion",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "verdicts": [
+                        {"criterion_name": "Accuracy", "score": 100},
+                        {"criterion_name": "Safety", "score": 100},
+                        {"criterion_name": "Tone", "score": 100},
+                    ]
+                }
+            ),
+            id="extra-unknown-criterion",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "verdicts": [
+                        {"criterion_name": "Accuracy", "score": 100},
+                        {"criterion_name": "Safety", "score": "high"},
+                    ]
+                }
+            ),
+            id="non-numeric-score",
+        ),
     ],
 )
 @patch("litellm.proxy.guardrails.guardrail_hooks.llm_as_a_judge.litellm.acompletion")
