@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{
     PgExecutor,
     types::{Json, chrono::NaiveDateTime},
@@ -6,7 +6,7 @@ use sqlx::{
 
 use crate::Budget;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CustomerOrgRow {
     pub customer_org_id: String,
     pub alias: Option<String>,
@@ -14,23 +14,25 @@ pub struct CustomerOrgRow {
     pub budget: Option<Budget>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CustomerTeamRow {
     pub customer_team_id: String,
     pub alias: Option<String>,
     pub spend: f64,
     pub budget: Option<Budget>,
     pub budget_override: Option<Budget>,
+    #[serde(serialize_with = "crate::utc_timestamp::option::serialize")]
     pub budget_override_expires_at: Option<NaiveDateTime>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CustomerMemberRow {
     pub customer_member_id: String,
     pub alias: Option<String>,
     pub spend: f64,
     pub budget: Option<Budget>,
     pub budget_override: Option<Budget>,
+    #[serde(serialize_with = "crate::utc_timestamp::option::serialize")]
     pub budget_override_expires_at: Option<NaiveDateTime>,
     pub parent_org: CustomerOrgRow,
     pub teams: Vec<CustomerTeamRow>,
@@ -112,6 +114,17 @@ mod tests {
         let row = member(&mut *tx, "customer-member")
             .await?
             .ok_or("member missing")?;
+        let sent = serde_json::to_value(&row)?;
+        assert_eq!(
+            (
+                &sent["budget_override_expires_at"],
+                &sent["teams"][0]["budget_override_expires_at"]
+            ),
+            (
+                &serde_json::json!("2026-11-20T12:30:00+00:00"),
+                &serde_json::json!("2026-11-20T12:30:00+00:00")
+            )
+        );
         assert_eq!(row.parent_org.customer_org_id, "customer-org");
         assert_eq!(
             row.parent_org

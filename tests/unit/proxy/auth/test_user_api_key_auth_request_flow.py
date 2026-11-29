@@ -12722,9 +12722,17 @@ async def test_a_request_missing_a_required_customer_header_registers_no_custome
     from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
     from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
+    from litellm.repositories import rust_database
+    from litellm.rust_bridge._native import RustCustomerHierarchyRepository
     from tests.unit.proxy.management_helpers.test_apps import AppDatabase
+    from tests.unit.proxy.management_helpers.test_customer_hierarchy import CustomerHierarchyReads
 
     database: Final = AppDatabase()
+    reads: Final = CustomerHierarchyReads(database)
+    answer: Final = rust_database.repository
+    monkeypatch.setattr(
+        rust_database, "repository", lambda kind: reads if kind is RustCustomerHierarchyRepository else answer(kind)
+    )
     for name, value in {
         **_proxy_attrs_for_centralized_checks(),
         "prisma_client": MagicMock(db=database, writer_db=database, tx=database.tx),

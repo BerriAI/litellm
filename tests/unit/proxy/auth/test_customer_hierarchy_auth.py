@@ -38,6 +38,9 @@ from litellm.proxy.management_helpers.customer_hierarchy import ErrorCode, Failu
 from litellm.proxy.spend_tracking.budget_reservation import customer_window_counters
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
+from litellm.repositories import rust_database
+from litellm.repositories.customer_hierarchy_repository import CustomerMemberRow, CustomerOrgRow
+from litellm.rust_bridge._native import RustCustomerHierarchyRepository
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyAuth,
     CustomerRequestIdentity,
@@ -65,27 +68,19 @@ async def test_a_missing_shared_counter_reseeds_spend_without_reloading_a_stale_
     from litellm.proxy import proxy_server
 
     cache: Final = UserApiKeyCache()
-    old: Final = _Prisma(
+    _ = _Prisma(
         _MemberTable({"member-1": _row(org_budget={"max_budget": 1})}),
         _OrganizationTable((_organization("tenant", max_budget=1),)),
     )
+    if alias_only:
+        _ = await get_customer_organization_hierarchy("tenant", cache)
+    else:
+        _ = await get_customer_hierarchy("member-1", cache)
     persisted: Final = _Prisma(
         _MemberTable({"member-1": _row(org_budget={"max_budget": 1}, spend=(2, 0, 0))}),
         _OrganizationTable((_organization("tenant", max_budget=1, spend=2),)),
     )
     monkeypatch.setattr(proxy_server, "prisma_client", persisted)
-    if alias_only:
-        _ = await get_customer_organization_hierarchy(
-            "tenant",
-            old,  # pyright: ignore[reportArgumentType]  # database boundary fixture
-            cache,
-        )
-    else:
-        _ = await get_customer_hierarchy(
-            "member-1",
-            old,  # pyright: ignore[reportArgumentType]  # database boundary fixture
-            cache,
-        )
     identity: Final = CustomerRequestIdentity(
         customer_org_alias="tenant" if alias_only else None,
         customer_member_id=None if alias_only else "member-1",
@@ -181,8 +176,12 @@ def _row(
     }
 
 
+def _from_row(row: Mapping[str, object], now: datetime) -> CustomerHierarchyAuth:
+    return customer_hierarchy_from_member_row(CustomerMemberRow.model_validate(row), now)
+
+
 def test_customer_display_names_come_from_the_resolved_rows() -> None:
-    hierarchy: Final = customer_hierarchy_from_member_row(
+    hierarchy: Final = _from_row(
         {
             "customer_member_id": "customer-member-1",
             "alias": "Customer member display",
@@ -204,7 +203,7 @@ def _scopes(hierarchy: CustomerHierarchyAuth) -> Mapping[str, CustomerScopeAuth]
 
 
 def test_member_row_yields_org_team_and_member_scopes_with_the_effective_member_budget() -> None:
-    hierarchy: Final = customer_hierarchy_from_member_row(
+    hierarchy: Final = _from_row(
         _row(
             template={"max_budget": 10.0, "tpm_limit": 1000, "model_tpm_limit": {"gpt-4o": 400}},
             override={"max_budget": 25.0, "allowed_models": ["gpt-4o"]},
@@ -241,14 +240,10 @@ def test_a_team_override_caps_the_team_scope_until_it_expires() -> None:
     team: Final = {**_team_of(base), "budget_override": {"max_budget": 500.0}}
 
     active: Final = _scopes(
-        customer_hierarchy_from_member_row(
-            {**base, "teams": ({**team, "budget_override_expires_at": NOW + timedelta(days=1)},)}, NOW
-        )
+        _from_row({**base, "teams": ({**team, "budget_override_expires_at": NOW + timedelta(days=1)},)}, NOW)
     )["customer_team"]
     expired: Final = _scopes(
-        customer_hierarchy_from_member_row(
-            {**base, "teams": ({**team, "budget_override_expires_at": NOW - timedelta(seconds=1)},)}, NOW
-        )
+        _from_row({**base, "teams": ({**team, "budget_override_expires_at": NOW - timedelta(seconds=1)},)}, NOW)
     )["customer_team"]
 
     assert (active.max_budget, active.rpm_limit) == (500.0, 5)
@@ -267,7 +262,7 @@ def test_a_member_in_two_teams_is_charged_to_the_first_unless_the_request_names_
         "spend": 7.0,
         "budget": {"max_budget": 5.0},
     }
-    hierarchy: Final = customer_hierarchy_from_member_row(
+    hierarchy: Final = _from_row(
         {**base, "parent_team_ids": ("team-1", "team-2"), "teams": (*_teams_of(base), second)}, NOW
     )
 
@@ -305,7 +300,7 @@ def _teams_of(row: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
 
 
 def test_an_expired_override_leaves_the_member_on_its_template() -> None:
-    hierarchy: Final = customer_hierarchy_from_member_row(
+    hierarchy: Final = _from_row(
         _row(
             template={"max_budget": 10.0},
             override={"max_budget": 25.0},
@@ -317,7 +312,7 @@ def test_an_expired_override_leaves_the_member_on_its_template() -> None:
 
 
 def test_levels_without_a_budget_row_carry_no_limits() -> None:
-    hierarchy: Final = customer_hierarchy_from_member_row(_row(template={"rpm_limit": 1}), NOW)
+    hierarchy: Final = _from_row(_row(template={"rpm_limit": 1}), NOW)
     org: Final = _scopes(hierarchy)["customer_org"]
     assert (org.max_budget, org.tpm_limit, org.rpm_limit, org.allowed_models, org.model_tpm_limit) == (
         None,
@@ -329,7 +324,7 @@ def test_levels_without_a_budget_row_carry_no_limits() -> None:
 
 
 def test_budget_check_fails_the_outermost_exhausted_level_first() -> None:
-    hierarchy: Final = customer_hierarchy_from_member_row(
+    hierarchy: Final = _from_row(
         _row(
             template={"max_budget": 1.0},
             team_budget={"max_budget": 5.0},
@@ -342,14 +337,14 @@ def test_budget_check_fails_the_outermost_exhausted_level_first() -> None:
         check_customer_hierarchy_budget(hierarchy)
     assert (exc.value.entity_type, exc.value.entity_id) == ("customer_org", "org-1")
 
-    within: Final = customer_hierarchy_from_member_row(
+    within: Final = _from_row(
         _row(template={"max_budget": 1.0}, team_budget={"max_budget": 5.0}, spend=(0.0, 4.99, 0.99)), NOW
     )
     check_customer_hierarchy_budget(within)
 
 
 def test_model_access_requires_every_level_with_an_allowlist_to_permit_the_model() -> None:
-    hierarchy: Final = customer_hierarchy_from_member_row(
+    hierarchy: Final = _from_row(
         _row(template={"allowed_models": ["luna", "opus"]}, team_budget={"allowed_models": ["luna"]}), NOW
     )
     check_customer_hierarchy_model_access(hierarchy, "luna", llm_router=None)
@@ -357,7 +352,7 @@ def test_model_access_requires_every_level_with_an_allowlist_to_permit_the_model
         check_customer_hierarchy_model_access(hierarchy, "opus", llm_router=None)
     assert exc.value.code == "403"
 
-    unrestricted: Final = customer_hierarchy_from_member_row(_row(template={"max_budget": 1.0}), NOW)
+    unrestricted: Final = _from_row(_row(template={"max_budget": 1.0}), NOW)
     check_customer_hierarchy_model_access(unrestricted, "anything", llm_router=None)
 
 
@@ -446,8 +441,45 @@ class _Db:
 
 
 class _Prisma:
+    """The proxy's one database: building it makes the Rust customer hierarchy repository serve its rows."""
+
+    installed: "_Prisma | None" = None
+
     def __init__(self, table: _MemberTable, organizations: _OrganizationTable | None = None) -> None:
         self.db = _Db(table, organizations if organizations is not None else _OrganizationTable())
+        _Prisma.installed = self
+
+
+class _HierarchyRepository:
+    """The Rust customer hierarchy repository over the installed ``_Prisma``'s rows. The SQL's own shaping, team
+    order included, is tested in Rust against Postgres."""
+
+    @staticmethod
+    def _db() -> _Db:
+        assert _Prisma.installed is not None, "no _Prisma built for this test"
+        return _Prisma.installed.db
+
+    async def member(self, customer_member_id: str) -> str | None:
+        row: Final = await self._db().litellm_customermembertable.find_unique(
+            where={"customer_member_id": customer_member_id}
+        )
+        return None if row is None else CustomerMemberRow.model_validate(row.model_dump()).model_dump_json()
+
+    async def organizations(self, alias: str) -> list[str]:
+        rows: Final = await self._db().litellm_customerorganizationtable.find_many(where={"alias": alias}, take=2)
+        return [CustomerOrgRow.model_validate(row.model_dump()).model_dump_json() for row in rows]
+
+
+@pytest.fixture(autouse=True)
+def hierarchy_repository(monkeypatch: pytest.MonkeyPatch) -> None:
+    _Prisma.installed = None
+    answer: Final = rust_database.repository
+    repository: Final = _HierarchyRepository()
+    monkeypatch.setattr(
+        rust_database,
+        "repository",
+        lambda kind: repository if kind is RustCustomerHierarchyRepository else answer(kind),
+    )
 
 
 def _organization(
@@ -540,14 +572,14 @@ def _resolve(
 async def test_hierarchy_is_loaded_once_and_then_served_from_the_cache() -> None:
     table: Final = _MemberTable({"member-1": _row(template={"max_budget": 10.0})})
     cache: Final = UserApiKeyCache()
-    prisma: Final = _Prisma(table)
+    _ = _Prisma(table)
 
-    first: Final = await get_customer_hierarchy("member-1", prisma, cache, now=NOW)  # pyright: ignore[reportArgumentType]  # test double
-    second: Final = await get_customer_hierarchy("member-1", prisma, cache, now=NOW)  # pyright: ignore[reportArgumentType]  # test double
+    first: Final = await get_customer_hierarchy("member-1", cache, now=NOW)
+    second: Final = await get_customer_hierarchy("member-1", cache, now=NOW)
 
     assert first is not None and second == first
     assert table.lookups == 1
-    assert await get_customer_hierarchy("missing", prisma, cache, now=NOW) is None  # pyright: ignore[reportArgumentType]  # test double
+    assert await get_customer_hierarchy("missing", cache, now=NOW) is None
 
 
 @pytest.mark.asyncio
@@ -598,7 +630,7 @@ async def test_resolution_enforces_budget_on_model_routes_but_not_on_info_routes
 
 
 def test_a_key_pinned_to_another_organization_cannot_act_for_the_member() -> None:
-    hierarchy: Final = customer_hierarchy_from_member_row(_row(template={"max_budget": 10.0}), now=NOW)
+    hierarchy: Final = _from_row(_row(template={"max_budget": 10.0}), now=NOW)
     with pytest.raises(ProxyException) as denied:
         check_customer_hierarchy_key_scope(hierarchy, {"customer_org_id": "some-other-org"})
     assert denied.value.code == "403"
@@ -885,23 +917,21 @@ async def test_an_alias_that_cannot_be_registered_runs_untracked_and_a_shared_al
 @pytest.mark.asyncio
 async def test_an_organization_alias_is_loaded_once_then_served_from_the_cache_until_forgotten() -> None:
     organizations: Final = _OrganizationTable((_organization("acme"),))
-    prisma: Final = _Prisma(_MemberTable({}), organizations)
+    _ = _Prisma(_MemberTable({}), organizations)
     cache: Final = UserApiKeyCache()
 
-    first: Final = await get_customer_organization_hierarchy("acme", prisma, cache, now=NOW)  # pyright: ignore[reportArgumentType]  # test double
-    second: Final = await get_customer_organization_hierarchy("acme", prisma, cache, now=NOW)  # pyright: ignore[reportArgumentType]  # test double
+    first: Final = await get_customer_organization_hierarchy("acme", cache, now=NOW)
+    second: Final = await get_customer_organization_hierarchy("acme", cache, now=NOW)
     assert isinstance(first, CustomerHierarchyAuth) and second == first
     assert organizations.lookups == 1
 
     await forget_customer_organization_aliases(("acme", None), cache)
-    await get_customer_organization_hierarchy("acme", prisma, cache, now=NOW)  # pyright: ignore[reportArgumentType]  # test double
+    await get_customer_organization_hierarchy("acme", cache, now=NOW)
     assert organizations.lookups == 2
-    assert await get_customer_organization_hierarchy("ghost", prisma, cache, now=NOW) is None  # pyright: ignore[reportArgumentType]  # test double
-    shared: Final = _Prisma(
-        _MemberTable({}), _OrganizationTable((_organization("acme"), _organization("acme", org_id="org-2")))
-    )
+    assert await get_customer_organization_hierarchy("ghost", cache, now=NOW) is None
+    _ = _Prisma(_MemberTable({}), _OrganizationTable((_organization("acme"), _organization("acme", org_id="org-2"))))
     assert isinstance(
-        await get_customer_organization_hierarchy("acme", shared, UserApiKeyCache(), now=NOW),  # pyright: ignore[reportArgumentType]  # test double
+        await get_customer_organization_hierarchy("acme", UserApiKeyCache(), now=NOW),
         AmbiguousOrganizationAlias,
     )
 
@@ -1013,7 +1043,7 @@ async def test_a_member_id_past_the_identifier_bound_is_not_registered_and_only_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exhausted_duration", ("1mo", "12mo"))
 async def test_either_customer_cap_blocks_while_the_other_has_capacity(exhausted_duration: str, monkeypatch) -> None:
-    hierarchy = customer_hierarchy_from_member_row(
+    hierarchy = _from_row(
         _row(
             template={
                 "budget_limits": [
@@ -1046,7 +1076,7 @@ async def test_either_customer_cap_blocks_while_the_other_has_capacity(exhausted
 async def test_an_exhausted_window_is_rejected_with_the_reading_of_every_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    hierarchy: Final = customer_hierarchy_from_member_row(
+    hierarchy: Final = _from_row(
         _row(
             template={
                 "budget_limits": [
@@ -1086,7 +1116,7 @@ async def test_an_exhausted_window_is_rejected_with_the_reading_of_every_window(
 async def test_an_exhausted_cap_is_refused_as_a_budget_error_when_a_later_window_cannot_be_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    hierarchy: Final = customer_hierarchy_from_member_row(
+    hierarchy: Final = _from_row(
         _row(
             template={
                 "budget_limits": [
@@ -1118,9 +1148,7 @@ async def test_an_exhausted_cap_is_refused_as_a_budget_error_when_a_later_window
 
 @pytest.mark.asyncio
 async def test_missing_customer_window_balance_rejects_request(monkeypatch) -> None:
-    hierarchy = customer_hierarchy_from_member_row(
-        _row(template={"budget_limits": [{"budget_duration": "1mo", "max_budget": 10}]}), NOW
-    )
+    hierarchy = _from_row(_row(template={"budget_limits": [{"budget_duration": "1mo", "max_budget": 10}]}), NOW)
     monkeypatch.setattr(ps, "spend_counter_store", FakeSpendCounters().store())
     monkeypatch.setattr(ps, "prisma_client", None)
     with pytest.raises(ProxyException) as error:
@@ -1131,9 +1159,7 @@ async def test_missing_customer_window_balance_rejects_request(monkeypatch) -> N
 
 @pytest.mark.asyncio
 async def test_customer_windows_are_independent_for_members_sharing_a_budget(monkeypatch) -> None:
-    first = customer_hierarchy_from_member_row(
-        _row(template={"budget_limits": [{"budget_duration": "1mo", "max_budget": 10}]}), NOW
-    )
+    first = _from_row(_row(template={"budget_limits": [{"budget_duration": "1mo", "max_budget": 10}]}), NOW)
     first_scope = first.scopes[-1]
     second_scope = first_scope.model_copy(update={"entity_id": "member-2"})
     second = first.model_copy(update={"customer_member_id": "member-2", "scopes": (second_scope,)})

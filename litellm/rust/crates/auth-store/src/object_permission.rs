@@ -52,7 +52,7 @@ impl ObjectPermissions {
 }
 
 /// What `LiteLLM_ObjectPermissionTable.model_dump(mode="json")` holds for `row`, or the column the
-/// model would refuse the row for. The cache entry keeps the model's default for `apps`.
+/// model would refuse the row for.
 pub(crate) fn object_permission_entry(
     row: ObjectPermission,
 ) -> Result<ObjectPermissionEntry, Error> {
@@ -70,7 +70,7 @@ pub(crate) fn object_permission_entry(
         search_tools,
         mcp_tool_search_enabled,
         skills,
-        apps: _,
+        apps,
         mcp_auth_profiles,
     } = row;
     Ok(ObjectPermissionEntry {
@@ -87,7 +87,7 @@ pub(crate) fn object_permission_entry(
         search_tools: Some(search_tools),
         mcp_tool_search_enabled,
         skills: Some(skills),
-        apps: None,
+        apps: (!apps.is_empty()).then_some(apps),
         mcp_auth_profiles: grants(mcp_auth_profiles.as_ref()),
         unread: Vec::new(),
     })

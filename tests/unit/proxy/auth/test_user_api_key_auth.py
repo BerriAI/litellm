@@ -82,6 +82,7 @@ def rust_auth_stores(monkeypatch: pytest.MonkeyPatch) -> RustAuthStores:
         ("budget", "422", None),
     ),
 )
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_customer_identity_is_retained_only_after_ownership_authorization(
     monkeypatch: pytest.MonkeyPatch, denial: str, code: str, header: str | None
 ) -> None:
@@ -107,9 +108,7 @@ async def test_customer_identity_is_retained_only_after_ownership_authorization(
         key=AuthObject.customer_org_alias("customer-a"),
         value=CustomerHierarchyAuth(customer_org_id="customer-org-a", customer_org_alias="customer-a", scopes=()),
     )
-    database: Final = MagicMock()
-    database.db.litellm_customerorganizationtable.find_many = AsyncMock(return_value=[])
-    monkeypatch.setattr(server, "prisma_client", database)
+    monkeypatch.setattr(server, "prisma_client", MagicMock())
     monkeypatch.setattr(server, "user_api_key_cache", cache)
     monkeypatch.setattr(server, "llm_router", None)
     monkeypatch.setattr(
@@ -153,6 +152,7 @@ async def test_customer_identity_is_retained_only_after_ownership_authorization(
         ("customer_org_alias_header", None, "x-litellm-customer-org-alias"),
     ),
 )
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_registration_denial_names_the_header_that_identifies_the_unknown_customer(
     monkeypatch: pytest.MonkeyPatch, setting: str, configured_header: str | None, expected_header: str
 ) -> None:
@@ -161,8 +161,6 @@ async def test_registration_denial_names_the_header_that_identifies_the_unknown_
     database.db.litellm_config.find_unique = AsyncMock(
         return_value=MagicMock(model_dump=lambda: {"param_value": {"auto_create_customers_without_app": False}})
     )
-    database.db.litellm_customerorganizationtable.find_many = AsyncMock(return_value=[])
-    database.db.litellm_customermembertable.find_unique = AsyncMock(return_value=None)
     monkeypatch.setattr(server, "prisma_client", database)
     monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(server, "llm_router", None)

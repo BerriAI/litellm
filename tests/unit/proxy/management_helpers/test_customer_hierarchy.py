@@ -26,6 +26,7 @@ from litellm.proxy.management_helpers.customer_hierarchy import (
     related_budget,
 )
 from litellm.proxy.spend_tracking.budget_reservation import customer_window_counters
+from litellm.repositories.customer_hierarchy_repository import CustomerMemberRow, CustomerOrgRow, CustomerTeamRow
 from litellm.types.proxy.management_endpoints.customer_hierarchy import (
     Budget,
     CustomerMember,
@@ -498,6 +499,54 @@ class Database:
             for lock in self.held_locks:
                 lock.release()
             self.held_locks = ()
+
+
+class CustomerHierarchyReads:
+    """The Rust customer hierarchy repository over a fake ``Database``'s customer tables, shaped like its SQL: a
+    member needs its organization, and its teams follow ``parent_team_ids``, skipping ids with no row."""
+
+    def __init__(self, database: Database) -> None:
+        self.database: Final = database
+
+    def _budget(self, budget_id: object) -> Mapping[str, object] | None:
+        budget: Final = self.database.litellm_budgettable.rows.get(str(budget_id))
+        return None if budget is None else budget.model_dump()
+
+    def _organization(self, row: Record) -> CustomerOrgRow:
+        values: Final = row.model_dump()
+        return CustomerOrgRow.model_validate({**values, "budget": self._budget(values.get("budget_id"))})
+
+    def _team(self, row: Record) -> CustomerTeamRow:
+        values: Final = row.model_dump()
+        return CustomerTeamRow.model_validate(
+            {
+                **values,
+                "budget": self._budget(values.get("budget_id")),
+                "budget_override": self._budget(values.get("budget_override_id")),
+            }
+        )
+
+    async def member(self, customer_member_id: str) -> str | None:
+        member: Final = self.database.litellm_customermembertable.rows.get(customer_member_id)
+        values: Final = {} if member is None else member.model_dump()
+        organization: Final = self.database.litellm_customerorganizationtable.rows.get(str(values.get("parent_org_id")))
+        if member is None or organization is None:
+            return None
+        teams: Final = self.database.litellm_customerteamtable.rows
+        team_ids: Final = TypeAdapter(tuple[str, ...]).validate_python(values.get("parent_team_ids") or ())
+        return CustomerMemberRow.model_validate(
+            {
+                **values,
+                "budget": self._budget(values.get("budget_id")),
+                "budget_override": self._budget(values.get("budget_override_id")),
+                "parent_org": self._organization(organization),
+                "teams": tuple(self._team(teams[team_id]) for team_id in team_ids if team_id in teams),
+            }
+        ).model_dump_json()
+
+    async def organizations(self, alias: str) -> list[str]:
+        rows: Final = self.database.litellm_customerorganizationtable.rows.values()
+        return [self._organization(row).model_dump_json() for row in rows if row.model_dump().get("alias") == alias][:2]
 
 
 class CapacityErrorDatabase(Database):
