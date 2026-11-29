@@ -1840,3 +1840,37 @@ def test_request_rates_outrank_saved_and_inherited_threshold_rates_of_held_price
     cost: Final = _routed_chat_bill(router, request_prices, prompt_tokens=300000, service_tier=requested_tier)
 
     assert cost == pytest.approx(billed)
+
+
+@pytest.mark.parametrize("unknown_count", ["1", "1k"])
+@pytest.mark.parametrize(
+    ("deployment_prices", "requested_tier", "billed"),
+    [
+        pytest.param(
+            {"cache_read_input_token_cost": 1e-07}, None, 300000 * 1e-05 + 500 * 2e-05, id="cache-only-standard-tier"
+        ),
+        pytest.param(
+            {"cache_read_input_token_cost": 1e-07}, "priority", 300000 * 2e-05 + 500 * 4e-05, id="cache-only-priority"
+        ),
+        pytest.param(_DEPLOYMENT_TOKENS, None, 300000 * 3e-06 + 500 * 6e-06, id="flat-rates-standard-tier"),
+        pytest.param(_DEPLOYMENT_TOKENS, "priority", 300000 * 2e-05 + 500 * 4e-05, id="flat-rates-priority"),
+    ],
+)
+def test_an_unknown_threshold_spelling_an_unauthorized_request_keeps_prices_nothing(
+    monkeypatch, unknown_count, deployment_prices, requested_tier, billed
+):
+    from litellm.proxy.litellm_pre_call_utils import _strip_client_pricing_overrides
+
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _service_tier_catalog("priority"))
+    router: Final = Router(model_list=[_chat_deployment(deployment_prices, {})])
+    unknown: Final = {
+        f"input_cost_per_token_above_{unknown_count}_tokens": 0.0,
+        f"output_cost_per_token_above_{unknown_count}_tokens": 0.0,
+    }
+    request: Final[dict[str, object]] = {**unknown, "input_cost_per_token_above_272k_tokens": 0.0}
+
+    _strip_client_pricing_overrides(request)
+
+    assert request == unknown
+    cost: Final = _routed_chat_bill(router, request, prompt_tokens=300000, service_tier=requested_tier)
+    assert cost == pytest.approx(billed)

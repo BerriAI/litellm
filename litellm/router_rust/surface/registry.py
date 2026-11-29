@@ -633,7 +633,8 @@ def selected_price_entry(
 ) -> Mapping[str, object] | None:
     """The full USD price entry of a deployment whose prices carry a currency record: its backend model's catalog
     entry under the prices registering it would write now, detached so later edits and reloads cannot change it.
-    None for any other deployment, which keeps being priced from ``litellm.model_cost``."""
+    None for any other deployment, which keeps being priced from ``litellm.model_cost``. Of ``request``, only its
+    pricing fields are read: any other key, however it is spelled, is left to the call and prices nothing."""
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
     if pricing_source(model_info) is None:
         return None
@@ -647,6 +648,9 @@ def selected_price_entry(
         _MODEL_INFO_ADAPTER.validate_python(built.litellm_params.model_dump(exclude_none=True)),
         _MODEL_INFO_ADAPTER.validate_python(built.model_info.model_dump(exclude_none=True)),
     )
+    request_prices: Final = {
+        key: value for key, value in request.items() if key in CustomPricingLiteLLMParams.model_fields
+    }
     held: Final = {
         **_with_rates_in_tables(
             catalog,
@@ -656,10 +660,12 @@ def selected_price_entry(
         ),
         **deployment_model_cost_payload(host, built),
         **_maintained_decisions_rates(host, catalog, built),
-        **_requested_decisions_query(request),
+        **_requested_decisions_query(request_prices),
     }
     return detached_price_entry(
-        _with_rates_in_tables(held, (request,), declared_tables=_declared_tables(request), tier_thresholds=True)
+        _with_rates_in_tables(
+            held, (request_prices,), declared_tables=_declared_tables(request_prices), tier_thresholds=True
+        )
     )
 
 
