@@ -8,7 +8,7 @@ A run is not a verdict unless `environment` is `conforming`. A run on any other 
 
 ```
 docs/bench/results/<yyyy-mm-dd>/
-  verdict.toml       written by xtask bench-verdict
+  verdict.toml       the serialized gates::verdict::Verdict (the xtask bench-verdict command that writes it is not in the tree yet)
   attestation.toml   the operator statement of the adr_007 section 2 topology
   calibration/       the sockperf, memtier_benchmark and pgbench outputs, before and after every run
   raw/               raw samples of every run, percentiles are computed from them by nearest rank
@@ -108,9 +108,21 @@ A failed G3 with efficiency below 0.7 means the implementation is fixed first. A
 
 Each conditional row of the adr_007 section 1 table is measured separately and is not part of the gates. Record them here.
 
-| Row | Measurement | Value |
-|---|---|---|
-| | | |
+| Row (conditional.js item) | Round-trip budget (design section 10) | p50 ms | p99 ms | Error rate |
+|---|---|---|---|---|
+| auth_origin_fetch | PG 0 or 1 on connection setup | | | |
+| end_user_policy | Call shape table | | | |
+| responses_history_expansion | Call shape table | | | |
+| managed_resource_reference | Call shape table | | | |
+| multimodal_image_fetch | Call shape table | | | |
+| exact_input_count | Call shape table | | | |
+| embeddings_fan_out | Call shape table | | | |
+| cancel_background_response | PG 1 including NOTIFY | | | |
+| streamed_response_resume | subscription 1, PG 1 plus 1 per wake | | | |
+| batch_cancel | PG 1 | | | |
+| provider_view_resource_get | upstream 0 or 1 | | | |
+
+A row whose owning phase has not delivered the path is written as "owning phase not delivered", never left empty. `xtask/bench/conditional.js` lists such rows under `not_measured`. The remaining conditional rows of the Call shape (rate-limit compensation, cooldown probe right, pre-attached dispatch, rebound, L2 exact cache, long-stream lease renewal, post guardrail, retry and fallback) and the Session rows (per-turn transcription guardrail) need a dedicated scenario once their inputs exist and are not in `conditional.js` yet.
 
 ## Conclusion
 

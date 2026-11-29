@@ -700,3 +700,114 @@ fn g3_mix_scenarios_are_declared() {
         .sum();
     assert!((total - 1.0).abs() < 1e-9, "the split adds up to {total}");
 }
+
+fn shape_lines(sample: impl Fn(&str) -> Vec<String>) -> Vec<String> {
+    k6_quantiles::SHAPES
+        .iter()
+        .flat_map(|shape| sample(shape))
+        .collect()
+}
+
+#[test]
+fn k6_shape_quantiles_keep_only_the_sampling_window() {
+    let lines: Vec<String> = shape_lines(|shape| {
+        let metric = format!("shape_{shape}_ms");
+        (0..300)
+            .map(|_| k6_point(&metric, "warmup", 900.0))
+            .chain((1..=100).map(|v| k6_point(&metric, "sample", f64::from(v))))
+            .collect()
+    });
+    let quantiles = k6_quantiles::compute_shapes(std::io::Cursor::new(lines.join("\n"))).unwrap();
+    assert_eq!(quantiles.per_shape.len(), k6_quantiles::SHAPES.len());
+    for series in quantiles.per_shape.values() {
+        assert_eq!(series.count, 100);
+        assert_eq!(series.p50, k6_quantiles::Quantile::Millis(50.0));
+        assert_eq!(series.p99, k6_quantiles::Quantile::Millis(99.0));
+    }
+}
+
+#[test]
+fn k6_shape_quantiles_count_failures_as_infinite() {
+    let lines: Vec<String> = shape_lines(|shape| {
+        let metric = format!("shape_{shape}_ms");
+        let failures = if shape == "bg_poll" { 2 } else { 0 };
+        (1..=98)
+            .map(|v| k6_point(&metric, "sample", f64::from(v)))
+            .chain((0..2).map(|_| {
+                let value = if failures > 0 {
+                    k6_quantiles::FAILURE_MS
+                } else {
+                    1.0
+                };
+                k6_point(&metric, "sample", value)
+            }))
+            .collect()
+    });
+    let quantiles = k6_quantiles::compute_shapes(std::io::Cursor::new(lines.join("\n"))).unwrap();
+    assert_eq!(
+        quantiles.per_shape["bg_poll"].p99,
+        k6_quantiles::Quantile::Infinite
+    );
+    assert_eq!(quantiles.per_shape["bg_poll"].failures, 2);
+    assert_eq!(quantiles.per_shape["call_stream"].failures, 0);
+}
+
+#[test]
+fn k6_shape_quantiles_refuse_a_run_without_sample_points() {
+    let warmup_only: Vec<String> =
+        shape_lines(|shape| vec![k6_point(&format!("shape_{shape}_ms"), "warmup", 1.0)]);
+    assert!(k6_quantiles::compute_shapes(std::io::Cursor::new(warmup_only.join("\n"))).is_err());
+    let missing_one: Vec<String> = shape_lines(|shape| {
+        if shape == "resource_get" {
+            return Vec::new();
+        }
+        vec![k6_point(&format!("shape_{shape}_ms"), "sample", 1.0)]
+    });
+    assert!(k6_quantiles::compute_shapes(std::io::Cursor::new(missing_one.join("\n"))).is_err());
+}
+
+#[test]
+fn k6_scenario_scripts_parse_under_k6_inspect() {
+    const TEST: &str = "bench_g3::k6_scenario_scripts_parse_under_k6_inspect";
+    let k6_found = std::process::Command::new("k6")
+        .arg("version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let missing: &[&str] = if k6_found { &[] } else { &["k6"] };
+    let run = live::evaluate(
+        live::mode().unwrap(),
+        TEST,
+        missing,
+        live::skip_log().unwrap(),
+    )
+    .unwrap();
+    if !run {
+        return;
+    }
+    for (script, settings) in [
+        (
+            "xtask/bench/mixed.js",
+            [
+                "GATEWAY_URL=http://127.0.0.1:1",
+                "HOT_API_KEYS=a",
+                "BACKGROUND_API_KEYS=b",
+            ],
+        ),
+        (
+            "xtask/bench/conditional.js",
+            ["GATEWAY_URL=http://127.0.0.1:1", "API_KEYS=a", "RATE=1"],
+        ),
+    ] {
+        let mut command = std::process::Command::new("k6");
+        command.arg("inspect");
+        for setting in settings {
+            command.args(["-e", setting]);
+        }
+        let out = command.arg(workspace_root().join(script)).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
