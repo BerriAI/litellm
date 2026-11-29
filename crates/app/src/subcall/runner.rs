@@ -64,11 +64,22 @@ impl SubCallParent {
     }
 }
 
+/// How a subcall relates to its parent. An independent call is a request of its own, booked as a
+/// child of the parent. A same-part call is another operation of the parent request: it shares
+/// the request id and is booked under `part_index`, so the request settles as one and each part
+/// keeps its own usage event. Part 0 is the request's own operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubCallShape {
+    Independent,
+    SamePart { part_index: u32 },
+}
+
 /// What a caller may choose about a subcall. Everything else is fixed: one attempt, no
 /// fallback, not streamed.
 #[derive(Debug, Clone, Copy)]
 pub struct SubCallOpts {
     pub timeout: Duration,
+    pub shape: SubCallShape,
 }
 
 /// Why a subcall gave no answer. A refused admission is told apart from every other failure: the
@@ -149,9 +160,13 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         SubCallRunner { services }
     }
 
-    fn call_of(parent: &SubCallParent) -> InternalCall {
+    fn call_of(parent: &SubCallParent, shape: SubCallShape) -> InternalCall {
+        let (child_of, part_index) = match shape {
+            SubCallShape::Independent => (parent.request_id, 0),
+            SubCallShape::SamePart { part_index } => (None, part_index),
+        };
         InternalCall {
-            parent: parent.request_id.map(|request_id| OperationKey {
+            parent: child_of.map(|request_id| OperationKey {
                 request_id,
                 attempt_index: 0,
                 part_index: 0,
@@ -159,7 +174,21 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
             }),
             origin: parent.origin,
             single_attempt: true,
-            part_index: 0,
+            part_index,
+        }
+    }
+
+    fn request_id_of(
+        parent: &SubCallParent,
+        shape: SubCallShape,
+    ) -> Result<Option<RequestId>, SubCallError> {
+        match shape {
+            SubCallShape::Independent => Ok(None),
+            SubCallShape::SamePart { part_index: 0 } => Err(SubCallError::Internal("part_zero")),
+            SubCallShape::SamePart { .. } => parent
+                .request_id
+                .map(Some)
+                .ok_or(SubCallError::Internal("same_part_without_parent")),
         }
     }
 
@@ -178,10 +207,14 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         opts: SubCallOpts,
     ) -> Result<CallResponse<E>, SubCallError> {
         let window = Self::window(parent, opts)?;
+        let shared_request = Self::request_id_of(parent, opts.shape)?;
         let services = Arc::clone(&self.services);
         let principal = Arc::clone(&parent.principal);
-        let inbound = internal_inbound("/internal/subcall", parent.cancel.child_token());
-        let call = Self::call_of(parent);
+        let mut inbound = internal_inbound("/internal/subcall", parent.cancel.child_token());
+        if let Some(request_id) = shared_request {
+            inbound.request_id = request_id;
+        }
+        let call = Self::call_of(parent, opts.shape);
         let (reply, outcome) = oneshot::channel();
         self.services.tasks.spawn(async move {
             let pipeline = CallPipeline::<E, A>::new(services);

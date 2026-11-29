@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT part_index, parent_request_id FROM spend_events WHERE request_id = $1 ORDER BY part_index",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "part_index",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "parent_request_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "5e2e54f7141e602bd3d821fbf11171589cfcaa316e40d14b2c71d344abef43d4"
+}

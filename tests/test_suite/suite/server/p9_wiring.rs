@@ -311,3 +311,205 @@ async fn search_allowance_routes_need_the_admin_and_hide_unknown_entities() {
         assert_eq!(status, 404, "{path}: {reply}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a2a_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
+    let fx = Fixture::new("server_p9_a2a_check");
+    let cases: [(&str, toml::Value); 6] = [
+        ("a2a.forward_timeout", "0s".into()),
+        ("a2a.forward_timeout", "2h".into()),
+        ("a2a.sse_keepalive", "0s".into()),
+        ("a2a.sse_keepalive", "10m".into()),
+        ("a2a.response_max_bytes", 1024.into()),
+        ("a2a.response_max_bytes", (1_i64 << 40).into()),
+    ];
+    for (n, (key, value)) in cases.into_iter().enumerate() {
+        let (code, stderr) = check_config(
+            &format!("server_p9_a2a_range_{n}"),
+            &rag_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+    }
+    let (code, stderr) = check_config(
+        "server_p9_a2a_unknown",
+        &rag_config(&fx, "a2a.agents", 2.into()),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("agents"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a2a_boundary_values_are_accepted() {
+    let fx = Fixture::new("server_p9_a2a_ok");
+    let mut config = fx.config();
+    set(&mut config, "a2a.forward_timeout", "1s".into());
+    set(&mut config, "a2a.sse_keepalive", "1s".into());
+    set(&mut config, "a2a.response_max_bytes", (1_i64 << 20).into());
+    let (code, stderr) = check_config("server_p9_a2a_low", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+    set(&mut config, "a2a.forward_timeout", "1h".into());
+    set(&mut config, "a2a.sse_keepalive", "5m".into());
+    set(
+        &mut config,
+        "a2a.response_max_bytes",
+        (256_i64 << 20).into(),
+    );
+    let (code, stderr) = check_config("server_p9_a2a_high", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+fn with_public_base_url(config: &mut toml::Table) {
+    set(
+        config,
+        "server.public_base_url",
+        "http://127.0.0.1:4000".into(),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a2a_routes_authenticate_the_caller_and_hide_unknown_agents() {
+    let live = Live::open(
+        "server_p9_a2a_routes",
+        Setup {
+            tune: with_public_base_url,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let port = live.server().port();
+    let key = live.key().to_owned();
+    let cards = [
+        "/a2a/ghost/.well-known/agent-card.json",
+        "/a2a/ghost/.well-known/agent.json",
+    ];
+    for path in cards {
+        let anonymous =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let reply = send(port, &anonymous).await;
+        assert_eq!(reply.status, 401, "{path}: {}", reply.body);
+        let keyed = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer {key}\r\n\r\n"
+        );
+        let reply = send(port, &keyed).await;
+        assert_eq!(reply.status, 404, "{path}: {}", reply.body);
+    }
+    let rpc = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{}}"#;
+    for path in [
+        "/a2a/ghost",
+        "/a2a/ghost/message/send",
+        "/v1/a2a/ghost/message/send",
+    ] {
+        let reply = send(port, &post_request(path, None, &[], rpc)).await;
+        assert_eq!(reply.status, 401, "{path}: {}", reply.body);
+        let reply = send(
+            port,
+            &post_request(path, Some("sk-not-a-gateway-key"), &[], rpc),
+        )
+        .await;
+        assert_eq!(reply.status, 401, "{path}: {}", reply.body);
+        let reply = send(port, &post_request(path, Some(&key), &[], rpc)).await;
+        assert_eq!(reply.status, 404, "{path}: {}", reply.body);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn without_a_public_base_url_the_a2a_routes_are_not_mounted_and_startup_says_so() {
+    let live = Live::open("server_p9_a2a_unmounted", Setup::default()).await;
+    assert!(
+        live.server()
+            .output_text()
+            .contains("a2a_routes_not_mounted")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn mcp_settings_routes_need_the_platform_admin_and_guard_against_lost_updates() {
+    let fx = Fixture::new("server_p9_mcp_settings");
+    let server = fx.spawn("server_p9_mcp_settings", &with_master_key(&fx), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let bearer = format!("Bearer {MASTER}");
+    let json_auth = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/admin/v1/bootstrap",
+        &json_auth,
+        &serde_json::json!({"email": ADMIN_EMAIL, "password": "initial-admin-password"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+
+    let path = "/admin/v1/mcp-settings/semantic-filter";
+    let (status, body) = http(&server, "GET", path, &[], "").await;
+    assert_eq!(status, 401, "{body}");
+    let (status, body) = http(
+        &server,
+        "PUT",
+        path,
+        &[("Content-Type", "application/json")],
+        "{}",
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+
+    let (status, body) = http(&server, "GET", path, &json_auth, "").await;
+    assert_eq!(status, 200, "{body}");
+    let read: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(read["version"], serde_json::Value::Null, "{body}");
+    assert_eq!(read["settings"]["enabled"], false, "{body}");
+
+    let enabled = serde_json::json!({
+        "enabled": true,
+        "embedding_model_group": "embed",
+        "top_k": 5,
+        "similarity_threshold": 0.4,
+        "min_tools": 8
+    })
+    .to_string();
+    let without_group = enabled.replace("\"embed\"", "null");
+    let (status, body) = http(&server, "PUT", path, &json_auth, &without_group).await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = http(&server, "PUT", path, &json_auth, &enabled).await;
+    assert_eq!(status, 200, "{body}");
+    let saved: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["version"], 1, "{body}");
+    assert_eq!(saved["settings"]["top_k"], 5, "{body}");
+
+    let (status, body) = http(&server, "PUT", path, &json_auth, &enabled).await;
+    assert_eq!(status, 412, "{body}");
+    let stale = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+        ("If-Match", "7"),
+    ];
+    let (status, body) = http(&server, "PUT", path, &stale, &enabled).await;
+    assert_eq!(status, 412, "{body}");
+    let current = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+        ("If-Match", "1"),
+    ];
+    let (status, body) = http(&server, "PUT", path, &current, &enabled).await;
+    assert_eq!(status, 200, "{body}");
+    let again: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(again["version"], 2, "{body}");
+
+    let unknown = ulid::Ulid::new();
+    let org_path = format!("/admin/v1/organizations/{unknown}/mcp-settings/semantic-filter");
+    let (status, body) = http(&server, "GET", &org_path, &[], "").await;
+    assert_eq!(status, 401, "{body}");
+    let (status, body) = http(&server, "PUT", &org_path, &json_auth, r#"{"top_k":3}"#).await;
+    assert_eq!(status, 404, "{body}");
+    let (status, body) = http(&server, "PUT", &org_path, &json_auth, r#"{"top_k":500}"#).await;
+    assert_ne!(status, 200, "{body}");
+}

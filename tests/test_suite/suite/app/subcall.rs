@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::auth::Principal;
 use litellm_app::identity::api_auth::ApiAuthentication;
-use litellm_app::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner};
+use litellm_app::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner, SubCallShape};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::UsageOrigin;
 use litellm_domain::ids::ModelGroupId;
@@ -68,6 +68,7 @@ pub(crate) fn request(model: &str) -> chat::Request {
 fn opts() -> SubCallOpts {
     SubCallOpts {
         timeout: Duration::from_secs(30),
+        shape: SubCallShape::Independent,
     }
 }
 
@@ -128,6 +129,71 @@ pub(crate) async fn drained(rig: &Rig) {
 
 pub(crate) fn runner(rig: &Rig) -> SubCallRunner<Api> {
     SubCallRunner::new(rig.services())
+}
+
+fn same_part(part_index: u32) -> SubCallOpts {
+    SubCallOpts {
+        shape: SubCallShape::SamePart { part_index },
+        ..opts()
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn same_part_subcalls_share_the_request_id_with_increasing_part_index() {
+    bounded(async {
+        let rig = stocked("subcall_same_part", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::User).await;
+        let request_id = to_uuid(parent.request_id.unwrap().ulid());
+        for part in [1, 2] {
+            runner(&rig)
+                .chat(&parent, request("chat"), same_part(part))
+                .await
+                .unwrap();
+        }
+        let rows = sqlx::query!(
+            r#"SELECT part_index, parent_request_id FROM spend_events WHERE request_id = $1 ORDER BY part_index"#,
+            request_id
+        )
+        .fetch_all(rig.pg())
+        .await
+        .unwrap();
+        let parts: Vec<i64> = rows.iter().map(|row| row.part_index).collect();
+        assert_eq!(parts, [0, 1, 2]);
+        assert!(rows.iter().all(|row| row.parent_request_id.is_none()));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_same_part_subcall_needs_a_parent_request_and_never_takes_part_zero() {
+    bounded(async {
+        let rig = stocked("subcall_same_part_refused", Setup::default()).await;
+        let mut parent = parent_of(&rig, UsageOrigin::User).await;
+        let outcome = runner(&rig)
+            .chat(&parent, request("chat"), same_part(0))
+            .await;
+        assert!(
+            matches!(outcome, Err(SubCallError::Internal("part_zero"))),
+            "{outcome:?}"
+        );
+        parent.request_id = None;
+        let outcome = runner(&rig)
+            .chat(&parent, request("chat"), same_part(1))
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(SubCallError::Internal("same_part_without_parent"))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -277,6 +343,7 @@ async fn subcall_timeout_is_enforced_even_if_the_upstream_hangs() {
         rig.pause_next_call();
         let short = SubCallOpts {
             timeout: Duration::from_millis(300),
+            ..opts()
         };
         let started = Instant::now();
         let outcome = runner(&rig).chat(&parent, request("chat"), short).await;
