@@ -200,7 +200,8 @@ pub(crate) async fn inference_over(
         &config.general_settings,
     ))
     .with_use_x_forwarded_for(config.general_settings.use_x_forwarded_for)
-    .with_max_base64_length_for_logging(variables.max_base64_length_for_logging);
+    .with_max_base64_length_for_logging(variables.max_base64_length_for_logging)
+    .with_cost_discounts(config.litellm_settings.cost_discount_config.iter().cloned());
     Ok(Inference {
         gateway: Arc::new(gateway),
         key_limiter,

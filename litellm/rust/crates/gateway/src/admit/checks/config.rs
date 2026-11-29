@@ -436,6 +436,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         autorouter_presets_url: _,
         priority_reservation: _,
         priority_reservation_settings,
+        cost_discount_config: _,
         modify_params,
         enable_anthropic_prompt_caching,
         request_timeout,

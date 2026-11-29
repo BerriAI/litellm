@@ -32,6 +32,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use axum::{Router, routing::post};
+use litellm_cost::adjust::{CostConfig, Discounts};
 use litellm_http::{ClientVariant, HttpClientConfig, media::UrlPolicy};
 use litellm_inference::resources::CoreResources;
 use litellm_inference_messages::{MessagesRoute, MessagesSettings};
@@ -101,6 +102,22 @@ impl<H: Host> Gateway<H> {
         }
     }
 
+    /// `litellm_settings.cost_discount_config`, which every call priced from now on is discounted by.
+    pub fn with_cost_discounts(self, discounts: impl IntoIterator<Item = (String, f64)>) -> Self {
+        let pricing = Arc::new(pricing::CostMapPricing::new(
+            self.cost_map.clone(),
+            CostConfig {
+                discounts: Discounts::new(discounts),
+                ..CostConfig::default()
+            },
+        ));
+        Self {
+            messages: self.messages.with_pricing(pricing.clone()),
+            pricing,
+            ..self
+        }
+    }
+
     pub fn with_cache(self, cache: Arc<dyn litellm_cache_response::ResponseCacheService>) -> Self {
         Self {
             cache: Some(cache),
@@ -161,7 +178,10 @@ impl<H: Host> Gateway<H> {
         let provider = resources.pool.client(&http, ClientVariant::Provider)?;
         let auth = resources.auth.clone();
         let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::bundled()));
-        let pricing = Arc::new(pricing::CostMapPricing::new(cost_map.clone()));
+        let pricing = Arc::new(pricing::CostMapPricing::new(
+            cost_map.clone(),
+            CostConfig::default(),
+        ));
         Ok(Self {
             host,
             cache: None,

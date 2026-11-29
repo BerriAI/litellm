@@ -23,6 +23,22 @@ pub struct UserHeaderMapping {
     pub litellm_user_role: LitellmRole,
 }
 
+fn cost_discounts<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, f64)>, D::Error> {
+    use litellm_python_compat::Value as Python;
+    let Some(Python::Dict(entries)) = Option::<Python>::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|(key, fraction)| match key {
+            Python::Str(key) => Some((key, lax_float(&fraction)?)),
+            _ => None,
+        })
+        .collect())
+}
+
 fn user_header_mappings<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Box<[UserHeaderMapping]>, D::Error> {
@@ -306,6 +322,11 @@ pub struct LiteLlmSettings {
     #[serde_as(as = "Option<Map<_, _>>")]
     pub priority_reservation: Option<Vec<(String, PriorityReservation)>>,
     pub priority_reservation_settings: Option<PriorityReservationSettings>,
+    /// The fraction each `<provider>` or `<provider>/<model pattern>` key takes off a call's cost,
+    /// in the order written, which breaks a tie between two patterns. A value `float()` does not
+    /// read is no discount, and so is a setting that is no mapping, as Python prices it.
+    #[serde(deserialize_with = "cost_discounts")]
+    pub cost_discount_config: Vec<(String, f64)>,
     #[serde(flatten)]
     pub additional_fields: AdditionalFields,
 }
@@ -318,6 +339,30 @@ mod tests {
 
     use super::{GeneralSettings, LiteLlmSettings};
     use crate::{JwtAuthSettings, RouteList};
+
+    #[rstest]
+    #[case::fractions_in_the_order_written(
+        serde_json::json!({"vertex_ai": 0.1, "anthropic/claude-*": 0.2, "anthropic": 0.05}),
+        &[("vertex_ai", 0.1), ("anthropic/claude-*", 0.2), ("anthropic", 0.05)]
+    )]
+    #[case::a_fraction_written_as_text(serde_json::json!({"anthropic": "0.25"}), &[("anthropic", 0.25)])]
+    #[case::a_value_float_does_not_read(serde_json::json!({"anthropic": "x.xx", "openai": 0.1}), &[("openai", 0.1)])]
+    #[case::no_mapping(serde_json::json!(["anthropic"]), &[])]
+    fn cost_discount_config_is_read_as_python_prices_with_it(
+        #[case] written: serde_json::Value,
+        #[case] expected: &[(&str, f64)],
+    ) {
+        let settings: LiteLlmSettings =
+            serde_json::from_value(serde_json::json!({"cost_discount_config": written})).unwrap();
+
+        assert_eq!(
+            settings.cost_discount_config,
+            expected
+                .iter()
+                .map(|(key, fraction)| ((*key).to_owned(), *fraction))
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn jwt_auth_settings_hide_unknown_fields() {
