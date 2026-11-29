@@ -4407,6 +4407,7 @@ dependencies = [
  "litellm-router-types",
  "litellm-secret-value",
  "litellm-secrets",
+ "litellm-standard-logging",
  "litellm-token-counter",
  "parking_lot",
  "regex",
@@ -5418,6 +5419,7 @@ dependencies = [
 name = "litellm-standard-logging"
 version = "0.1.0"
 dependencies = [
+ "litellm-python-compat",
  "rstest",
  "serde",
  "serde_json",
