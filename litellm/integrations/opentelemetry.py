@@ -21,6 +21,7 @@ from litellm.integrations._types.open_inference import (
 from litellm.integrations._types.open_inference import (
     SpanAttributes as OpenInferenceSpanAttributes,
 )
+from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langtrace import LANGTRACE_TRACE_PATH
 from litellm.integrations.opentelemetry_utils.gen_ai_semconv import (
@@ -1532,6 +1533,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         should_create_primary_span: Final = (
             parent_span is None
             or self.config.always_create_request_span
+            or is_agent_tracing_active()
             or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
         )
 
@@ -2336,6 +2338,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         should_create_primary_span: Final = (
             parent_otel_span is None
             or self.config.always_create_request_span
+            or is_agent_tracing_active()
             or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
         )
         failure_kwargs: Final = _JSON_OBJECT.validate_python(kwargs)

@@ -42,6 +42,7 @@ from litellm._logging import (
     log_level,
 )
 from litellm._logging import suppress_startup_output as suppress_startup_output
+from litellm.integrations.agent_tracing import trace_agent as trace_agent
 import re
 from litellm.constants import (
     DEFAULT_BATCH_SIZE,
