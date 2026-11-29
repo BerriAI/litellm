@@ -1606,3 +1606,34 @@ def test_ollama_chat_returns_ollama_logprobs_in_openai_format(respx_mock: respx.
         assert [entry for summary in per_chunk for entry in summary] == _EXPECTED_LOGPROBS
     else:
         assert _logprobs_summary(response.choices[0].logprobs) == _EXPECTED_LOGPROBS
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("logprobs_field", [{"logprobs": []}, {}], ids=["empty-list", "absent"])
+def test_ollama_chat_without_token_logprobs_in_the_reply_returns_no_logprobs(
+    respx_mock: respx.MockRouter, stream: bool, logprobs_field: dict[str, list[object]]
+) -> None:
+    final: Final = {"model": "qwen3:0.6b", "done": True, "done_reason": "stop", "prompt_eval_count": 5, "eval_count": 2}
+    message: Final = {"role": "assistant", "content": "Hi!"}
+    if stream:
+        ndjson = "\n".join(
+            json.dumps(chunk)
+            for chunk in (
+                {"model": "qwen3:0.6b", "message": message, "done": False} | logprobs_field,
+                final | {"message": {"role": "assistant", "content": ""}} | logprobs_field,
+            )
+        )
+        respx_mock.post("http://ollama.test:11434/api/chat").respond(content=ndjson)
+    else:
+        respx_mock.post("http://ollama.test:11434/api/chat").respond(json=final | {"message": message} | logprobs_field)
+
+    response: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="http://ollama.test:11434",
+        logprobs=True,
+        stream=stream,
+    )
+
+    choices: Final = [c.choices[0] for c in response] if stream else [response.choices[0]]
+    assert all(getattr(choice, "logprobs", None) is None for choice in choices)
