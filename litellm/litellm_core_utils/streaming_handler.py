@@ -1,5 +1,6 @@
 import asyncio
 import collections.abc
+import contextvars
 import datetime
 import inspect
 import json
@@ -10,7 +11,7 @@ import traceback
 from collections.abc import AsyncIterator, Callable, Container, Iterable, Iterator, Mapping, Sequence, Sized
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NoReturn, Protocol, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
 
 import anyio
 import httpx
@@ -29,6 +30,7 @@ from litellm.constants import (
     STREAM_FINISH_CHOICE_FIELDS,
     VLLM_FINISH_CHOICE_FIELDS,
 )
+from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
@@ -36,6 +38,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
     chunk_usage,
+    concatenated,
     decoded_json_object,
     has_attributes,
     json_contains,
@@ -58,6 +61,7 @@ from litellm.litellm_core_utils.model_response_utils import (
 )
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
 from litellm.litellm_core_utils.thread_pool_executor import executor
+from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -79,7 +83,7 @@ from litellm.types.utils import (
 from litellm.types.utils import GenericStreamingChunk as GChunk
 
 from ..exceptions import OpenAIError, Timeout
-from .core_helpers import map_finish_reason, process_response_headers
+from .core_helpers import map_finish_reason, process_response_headers, upstream_non_openai_attributes
 from .exception_mapping_utils import exception_type, with_deployment_api_base
 from .llm_response_utils.get_api_base import get_api_base
 from .rules import Rules
@@ -179,6 +183,27 @@ def _prepend_upstream_choice_extras(
     )
     choice.__pydantic_extra__ = {**upstream_extras, **(choice.__pydantic_extra__ or {})}  # rebind-ok: reuse choice
     choice.__pydantic_fields_set__.update(upstream_extras)
+
+
+_CHOICE_EXTRAS_NOT_CARRIED_TO_FINISH: Final = frozenset(
+    {"message", *STREAM_CHUNK_CHOICE_FIELDS, *ChunkChoice.model_fields}
+)
+
+
+def _keep_single_upstream_choice_extras(
+    model_response: ModelResponseStream, response_obj: Mapping[str, object]
+) -> None:
+    original_chunk: Final = response_obj.get("original_chunk")
+    if not isinstance(original_chunk, (ChatCompletionChunk, ModelResponseStream)) or len(original_chunk.choices) != 1:
+        return
+    upstream_choice: Final = original_chunk.choices[0]
+    if tuple(choice.index for choice in model_response.choices) != (upstream_choice.index,):
+        return
+    upstream_extras: Final[Mapping[str, object]] = upstream_choice.model_extra or {}
+    non_null_extras: Final = frozenset(key for key, value in upstream_extras.items() if value is not None)
+    _prepend_upstream_choice_extras(
+        model_response.choices[0], upstream_choice, non_null_extras - _CHOICE_EXTRAS_NOT_CARRIED_TO_FINISH
+    )
 
 
 _NO_UPSTREAM_CHOICE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
@@ -413,6 +438,11 @@ class _TextCompletionChoiceLike(Protocol):
     finish_reason: str | None
 
 
+def _raise_on_text_completion_abort(choices: Sequence[_TextCompletionChoiceLike]) -> None:
+    if any(choice.finish_reason == "abort" for choice in choices):
+        raise upstream_abort_error()
+
+
 class _VertexFunctionCallLike(Protocol):
     name: str
     args: Mapping[str, Iterable[object]]
@@ -476,7 +506,8 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 
 def _provider_response_model(chunk: object) -> str | None:
-    model: Final[object] = chunk.get("model") if isinstance(chunk, Mapping) else getattr(chunk, "model", None)
+    mapping: Final = as_str_mapping(chunk)
+    model: Final[object] = mapping.get("model") if mapping is not None else getattr(chunk, "model", None)
     return model if isinstance(model, str) and model else None
 
 
@@ -524,6 +555,24 @@ def _provider_hidden_params(
     return params or None
 
 
+_CallbackArgs = ParamSpec("_CallbackArgs")
+_CallbackResult = TypeVar("_CallbackResult")
+
+
+def _with_agent_context(callback: Callable[_CallbackArgs, _CallbackResult]) -> Callable[_CallbackArgs, _CallbackResult]:
+    if not is_agent_tracing_active():
+        return callback
+    context: Final = contextvars.copy_context()
+
+    def run(
+        *args: _CallbackArgs.args,
+        **kwargs: _CallbackArgs.kwargs,  # kwargs-ok: preserve the callback signature
+    ) -> _CallbackResult:
+        return context.run(callback, *args, **kwargs)
+
+    return run
+
+
 class CustomStreamWrapper:
     _earlier_rounds_spend: "BilledRoundsSpend | None" = None
 
@@ -543,7 +592,7 @@ class CustomStreamWrapper:
         custom_llm_provider: str | None = None,
         stream_options=None,
         make_call: Callable | None = None,
-        _response_headers: dict | httpx.Headers | None = None,
+        _response_headers: Mapping[str, object] | httpx.Headers | None = None,
         count_prompt_tokens: Callable[[], int] | None = None,
         is_mock: bool = False,
         response_cost: float | None = None,
@@ -561,6 +610,7 @@ class CustomStreamWrapper:
         self.sent_first_chunk = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
+        self._attributes_before_first_choice: tuple[tuple[str, object], ...] = ()
         self._openai_handler_receives_chunk_objects = False
         self._failure_logging: asyncio.Task[None] | None = None
         self._closed = False
@@ -595,7 +645,7 @@ class CustomStreamWrapper:
         self.complete_response = ""
         self.response_uptil_now = ""
         self._emitted_disqualifying_content = False
-        _model_info: Final[dict] = litellm_params.model_info or {}
+        _model_info: Final[Mapping[str, object]] = litellm_params.model_info or {}
 
         _api_base: Final = get_api_base(
             model=model or "",
@@ -626,6 +676,7 @@ class CustomStreamWrapper:
             self.check_send_stream_usage(getattr(logging_obj, "stream_options", None))
             and getattr(logging_obj, "stream_usage_injected", False) is not True
         )
+        self.proxy_drops_choiceless_chunks: Final = getattr(logging_obj, "stream_usage_stripped", False) is True
         self.tool_call = False
         # keep track of the returned chunks - used for calculating the input/output tokens for stream options
         self.chunks: list[ModelResponseStream] = []
@@ -788,7 +839,7 @@ class CustomStreamWrapper:
                     )
         self._restore_consumer_correlation_context()
 
-    def check_send_stream_usage(self, stream_options: dict | None):
+    def check_send_stream_usage(self, stream_options: Mapping[str, object] | None):
         return stream_options is not None and stream_options.get("include_usage", False) is True
 
     def check_is_function_call(self, logging_obj) -> bool:
@@ -857,7 +908,7 @@ class CustomStreamWrapper:
                 llm_provider="",
             )
 
-    def check_special_tokens(self, chunk: str, finish_reason: str | None):
+    def check_special_tokens(self, chunk: object, finish_reason: str | None):
         """
         Output parse <s> / </s> special tokens for sagemaker + hf streaming.
         """
@@ -867,14 +918,14 @@ class CustomStreamWrapper:
 
         if finish_reason:
             for token in self.special_tokens:
-                if token in chunk:
-                    chunk = chunk.replace(token, "")
+                if json_contains(chunk, token):
+                    chunk = require_attributes(chunk, _Replaceable, "replace").replace(token, "")
             return hold, chunk
 
         if self.sent_first_chunk is True:
             return hold, chunk
 
-        curr_chunk = self.holding_chunk + chunk
+        curr_chunk = concatenated(self.holding_chunk, chunk)
         curr_chunk = curr_chunk.strip()
 
         for token in self.special_tokens:
@@ -1036,12 +1087,13 @@ class CustomStreamWrapper:
         except Exception as e:
             raise e
 
-    def handle_azure_text_completion_chunk(self, chunk):
+    def handle_azure_text_completion_chunk(self, chunk: object):
         try:
             text = ""
             is_finished = False
             finish_reason = None
             choices: Final[Sequence[_TextCompletionChoiceLike]] = getattr(chunk, "choices", [])
+            _raise_on_text_completion_abort(choices)
             if len(choices) > 0:
                 text = choices[0].text
                 if choices[0].finish_reason is not None:
@@ -1056,6 +1108,13 @@ class CustomStreamWrapper:
         except Exception as e:
             raise e
 
+    def _surfaced_error(self, error: Exception) -> Exception:
+        if not isinstance(error, UpstreamAbortError):
+            return error
+        return litellm.InternalServerError(
+            message=error.message, model=self.logging_obj.model, llm_provider=self.custom_llm_provider
+        )
+
     def handle_openai_text_completion_chunk(self, chunk: object):
         try:
             text = ""
@@ -1063,6 +1122,7 @@ class CustomStreamWrapper:
             finish_reason = None
             usage = None
             choices: Final[Sequence[_TextCompletionChoiceLike]] = getattr(chunk, "choices", [])
+            _raise_on_text_completion_abort(choices)
             if len(choices) > 0:
                 text = choices[0].text
                 if choices[0].finish_reason is not None:
@@ -1083,7 +1143,7 @@ class CustomStreamWrapper:
         except Exception as e:
             raise e
 
-    def handle_triton_stream(self, chunk):
+    def handle_triton_stream(self, chunk: object):
         try:
             if isinstance(chunk, dict):
                 parsed_response = chunk
@@ -1268,6 +1328,7 @@ class CustomStreamWrapper:
             )
             or (getattr(model_response.choices[0].delta, "reasoning_items", None) is not None)
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
+            or getattr(model_response.choices[0].delta, "reasoning_details", None)
         ):
             return True
         else:
@@ -1367,7 +1428,7 @@ class CustomStreamWrapper:
         """
         return delta is not None and stored_attribute(delta, attribute_name) is not None
 
-    def _copy_delta_attribute(self, source_delta, target_delta, attribute_name: str) -> None:
+    def _copy_delta_attribute(self, source_delta: object, target_delta: object, attribute_name: str) -> None:
         """
         Copy a specific attribute from source delta to target delta.
         """
@@ -1383,7 +1444,7 @@ class CustomStreamWrapper:
                 return True
         return False
 
-    def _handle_special_delta_attributes(self, delta, model_response: "ModelResponseStream") -> None:
+    def _handle_special_delta_attributes(self, delta: object, model_response: "ModelResponseStream") -> None:
         """
         Handle special delta attributes (audio, image) by copying them to model_response.
         """
@@ -1394,7 +1455,7 @@ class CustomStreamWrapper:
 
     def return_processed_chunk_logic(  # noqa: C901
         self,
-        completion_obj: dict[str, Any],
+        completion_obj: dict[str, object],
         model_response: ModelResponseStream,
         response_obj: Mapping[str, Any],
         plain_delta_created: bool = False,
@@ -1459,7 +1520,7 @@ class CustomStreamWrapper:
                                 - _closing_only_fields_to_hold_back(original_chunk, upstream_choice),
                             )
                         else:
-                            choices: Final = []
+                            choices: Final[list[StreamingChoices]] = []
                             for choice in upstream_chunk.choices:
                                 try:
                                     if isinstance(choice, BaseModel):
@@ -1568,6 +1629,7 @@ class CustomStreamWrapper:
                     model_response=model_response,
                     original_chunk=_original_chunk,
                 )
+                _keep_single_upstream_choice_extras(model_response, response_obj)
 
             if _is_delta_empty:
                 model_response.choices[0].delta = Delta(content=self._close_open_think_block())
@@ -2069,8 +2131,12 @@ class CustomStreamWrapper:
                         model_response.choices[0].delta = plain_delta if plain_delta is not None else Delta()
                         plain_delta_created = plain_delta is not None  # rebind-ok: the first chunk builds its delta
                 else:
+                    if not self.sent_first_chunk and isinstance(original_chunk, BaseModel):
+                        self._hold_attributes_before_first_choice(original_chunk)
                     if self.send_stream_usage is True:
                         model_response.choices = []
+                        if not self.proxy_drops_choiceless_chunks:
+                            self._release_attributes_before_first_choice(model_response)
                         return model_response
                     self._record_usage_only_chunk(model_response=model_response)
                     return
@@ -2102,16 +2168,20 @@ class CustomStreamWrapper:
                 response_obj=response_obj,
                 plain_delta_created=plain_delta_created,
             )
+            if result is not None:
+                self._release_attributes_before_first_choice(result)
             return _without_token_ids_under_post_call_rules(result)
 
         except StopIteration:
             raise StopIteration
+        except UpstreamAbortError:
+            raise
         except Exception as e:
             traceback.format_exc()
             setattr(e, "message", str(e))
             raise self._map_stream_exception(e)
 
-    def set_logging_event_loop(self, loop):
+    def set_logging_event_loop(self, loop: asyncio.AbstractEventLoop):
         """
         import litellm, asyncio
 
@@ -2263,7 +2333,7 @@ class CustomStreamWrapper:
         if not cache_hit and self.logging_obj.llm_caching_handler is not None:
             await self.logging_obj.llm_caching_handler.add_streaming_response_to_cache(processed_chunk)
 
-    def run_success_logging_and_cache_storage(self, processed_chunk, cache_hit: bool):
+    def run_success_logging_and_cache_storage(self, processed_chunk: object, cache_hit: bool):
         """
         Runs success logging in a thread and adds the response to the cache
         """
@@ -2436,6 +2506,24 @@ class CustomStreamWrapper:
             update={"choices": [processed_chunk.choices[0].model_copy(update={"finish_reason": None})]}
         )
 
+    def _hold_attributes_before_first_choice(self, original_chunk: BaseModel) -> None:
+        held: Final = tuple(
+            (key, value)
+            for key, value in upstream_non_openai_attributes(ModelResponseStream, original_chunk)
+            if value is not None
+        )
+        self._attributes_before_first_choice = (*self._attributes_before_first_choice, *held)
+
+    def _release_attributes_before_first_choice(self, model_response: ModelResponseStream) -> None:
+        held: Final = self._attributes_before_first_choice
+        if not held:
+            return
+        self._attributes_before_first_choice = ()
+        _apply_provider_fields(
+            model_response,
+            {key: value for key, value in held if getattr(model_response, key, None) is None},
+        )
+
     def _record_usage_only_chunk(self, model_response: "ModelResponseStream") -> None:
         """
         Keep provider usage-only chunks (e.g. OpenRouter's post-finish chunk, which carries a
@@ -2563,7 +2651,7 @@ class CustomStreamWrapper:
                     ## LOGGING
                     if not litellm.disable_streaming_logging:
                         executor.submit(
-                            self.run_success_logging_and_cache_storage,
+                            _with_agent_context(self.run_success_logging_and_cache_storage),
                             response,
                             cache_hit,
                         )  # log response
@@ -2620,7 +2708,10 @@ class CustomStreamWrapper:
                 error: Final = self._stream_eof_error()
                 eof_traceback: Final = traceback.format_exc()
                 self._record_partial_usage_for_failure()
-                threading.Thread(target=self.logging_obj.failure_handler, args=(error, eof_traceback)).start()
+                threading.Thread(
+                    target=_with_agent_context(self.logging_obj.failure_handler),
+                    args=(error, eof_traceback),
+                ).start()
                 self.close()
                 self._handle_stream_fallback_error(error)
             if self.sent_last_chunk is True:
@@ -2650,9 +2741,15 @@ class CustomStreamWrapper:
                         cache_hit=cache_hit,
                     )
                     if logs_stream_end:
-                        executor.submit(self.logging_obj.stream_end_success_handler, _log_copy, cache_hit)
+                        executor.submit(
+                            _with_agent_context(self.logging_obj.stream_end_success_handler),
+                            _log_copy,
+                            cache_hit,
+                        )
                 elif logs_stream_end:
-                    executor.submit(self.logging_obj.stream_end_success_handler, response, cache_hit)
+                    executor.submit(
+                        _with_agent_context(self.logging_obj.stream_end_success_handler), response, cache_hit
+                    )
                 # Update hidden_params with final usage from
                 # stream_chunk_builder.  Some providers (e.g. OpenRouter)
                 # send usage in a chunk after finish_reason, which arrives
@@ -2683,7 +2780,7 @@ class CustomStreamWrapper:
                 self._maybe_set_final_chunk_usage(processed_chunk)
                 ## LOGGING
                 executor.submit(
-                    self.run_success_logging_and_cache_storage,
+                    _with_agent_context(self.run_success_logging_and_cache_storage),
                     processed_chunk,
                     cache_hit,
                 )  # log response
@@ -2702,11 +2799,16 @@ class CustomStreamWrapper:
                 # __del__ guard instead.
                 return processed_chunk
         except Exception as e:
+            surfaced_error: Final = self._surfaced_error(e)
             traceback_exception: Final = traceback.format_exc()
+            self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
-            threading.Thread(target=self.logging_obj.failure_handler, args=(e, traceback_exception)).start()
+            threading.Thread(
+                target=_with_agent_context(self.logging_obj.failure_handler),
+                args=(surfaced_error, traceback_exception),
+            ).start()
             self.close()
-            self._handle_stream_fallback_error(e)
+            self._handle_stream_fallback_error(surfaced_error)
 
     def fetch_sync_stream(self):
         if self.completion_stream is None and self.make_call is not None:
@@ -2832,6 +2934,13 @@ class CustomStreamWrapper:
             if self.received_finish_reason is None:
                 await self.aclose()
                 self._log_stream_failure_and_raise(e)
+            verbose_logger.warning(
+                "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
+                self.custom_llm_provider,
+                self.received_finish_reason,
+                type(e).__name__,
+                e,
+            )
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
             await self.aclose()
@@ -2931,8 +3040,9 @@ class CustomStreamWrapper:
             return processed_chunk
 
     def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
-        self._dispatch_stream_failure(e, traceback.format_exc())
-        self._handle_stream_fallback_error(e)
+        surfaced_error: Final = self._surfaced_error(e)
+        self._dispatch_stream_failure(surfaced_error, traceback.format_exc())
+        self._handle_stream_fallback_error(surfaced_error)
 
     def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
         self._record_partial_usage_for_failure()
@@ -3008,6 +3118,7 @@ class CustomStreamWrapper:
         "tool_calls",
         "function_call",
         "reasoning_content",
+        "reasoning_details",
         "thinking_blocks",
         "reasoning_items",
         "audio",
@@ -3304,7 +3415,7 @@ def calculate_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream])
     return returned_usage_chunk
 
 
-def generic_chunk_has_all_required_fields(chunk: dict) -> bool:
+def generic_chunk_has_all_required_fields(chunk: Mapping[str, object]) -> bool:
     """
     Checks if every key in the chunk dictionary is a GenericStreamingChunk field.
 
