@@ -620,6 +620,10 @@ def cost_per_token(
             return anthropic_cost_per_token(
                 model=model, usage=usage_block, service_tier=service_tier, model_info=requested_model_info_override
             )
+        if custom_llm_provider == "perplexity" and override_priced_by_call_type:
+            from litellm.llms.perplexity.cost_calculator import cost_per_token as perplexity_cost_per_token
+
+            return perplexity_cost_per_token(model=model, usage=usage_block, model_info=requested_model_info_override)
         return generic_cost_per_token(
             model=model,
             usage=usage_block,

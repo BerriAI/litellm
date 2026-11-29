@@ -9,11 +9,13 @@ from typing import Final
 from litellm.litellm_core_utils.core_helpers import finite_reported_cost
 from litellm.litellm_core_utils.llm_cost_calc.utils import call_context
 from litellm.rust_bridge._native import NativePrices
-from litellm.types.utils import Usage
+from litellm.types.utils import ModelInfo, Usage
 from litellm.utils import get_model_info
 
 
-def cost_per_token(model: str, usage: Usage, current_time: datetime | None = None) -> tuple[float, float]:
+def cost_per_token(
+    model: str, usage: Usage, current_time: datetime | None = None, *, model_info: ModelInfo | None = None
+) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
     The manual fallback swaps in the model's off_peak_pricing rates while one of its windows is open.
@@ -22,6 +24,8 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
         - model: str, the model name without provider prefix
         - usage: LiteLLM Usage block, containing perplexity-specific usage information
         - current_time: the moment the request is billed at; defaults to now, UTC
+        - model_info: the rates to bill at, such as the prices the router held for the call; defaults to the
+          model's catalog entry
 
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
@@ -42,7 +46,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
 
     ## FALLBACK: Calculate cost manually if Perplexity doesn't provide it
     ## GET MODEL INFO
-    model_info: Final = get_model_info(model=model, custom_llm_provider="perplexity")
+    rates: Final = get_model_info(model=model, custom_llm_provider="perplexity") if model_info is None else model_info
 
     def _safe_float_cast(value: str | float | None | object, default: float = 0.0) -> float:
         """Safely cast a value to float with proper type handling for mypy."""
@@ -53,7 +57,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
         except (ValueError, TypeError):
             return default
 
-    quote: Final = NativePrices(model_info, "perplexity").quote(0, call_context(None, None, None, current_time))
+    quote: Final = NativePrices(rates, "perplexity").quote(0, call_context(None, None, None, current_time))
     input_cost_per_token: Final = quote.input
     output_cost_per_token: Final = quote.output
 
@@ -70,7 +74,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
 
     ## ADD CITATION TOKENS COST (if present)
     citation_tokens: Final = getattr(usage, "citation_tokens", 0) or 0
-    citation_cost_value: Final = model_info.get("citation_cost_per_token")
+    citation_cost_value: Final = rates.get("citation_cost_per_token")
     if citation_tokens > 0 and citation_cost_value is not None:
         citation_cost_per_token: Final = _safe_float_cast(citation_cost_value)
         prompt_cost += citation_tokens * citation_cost_per_token
@@ -80,7 +84,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
     if reasoning_tokens == 0 and hasattr(usage, "completion_tokens_details") and usage.completion_tokens_details:
         reasoning_tokens = getattr(usage.completion_tokens_details, "reasoning_tokens", 0) or 0
 
-    reasoning_cost_value: Final = model_info.get("output_cost_per_reasoning_token")
+    reasoning_cost_value: Final = rates.get("output_cost_per_reasoning_token")
 
     # `completion_tokens` includes `reasoning_tokens` per the OpenAI/Perplexity usage
     # convention (codified for the central path in PR #18607). When a reasoning rate is
@@ -99,9 +103,9 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
         num_search_queries = getattr(usage.prompt_tokens_details, "web_search_requests", 0) or 0
 
     # Check both possible keys for search cost (legacy and current)
-    legacy_search_cost: Final = model_info.get("search_queries_cost_per_query")
+    legacy_search_cost: Final = rates.get("search_queries_cost_per_query")
     search_cost_value: Final = (
-        model_info.get("search_context_cost_per_query") if legacy_search_cost is None else legacy_search_cost
+        rates.get("search_context_cost_per_query") if legacy_search_cost is None else legacy_search_cost
     )
     if num_search_queries > 0 and search_cost_value is not None:
         # Handle both dict and float formats

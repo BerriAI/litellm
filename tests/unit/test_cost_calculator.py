@@ -13959,3 +13959,28 @@ def test_a_held_rerank_deployment_in_its_catalog_mode_is_billed_its_held_query_p
     )
 
     assert costs == (1.0, 0.0)
+
+
+def _citation_usage() -> Usage:
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+    setattr(usage, "citation_tokens", 2000)
+    return usage
+
+
+@pytest.mark.parametrize(("held", "billed"), [(True, 0.016), (False, 0.006)], ids=["held-prices", "plain-override"])
+def test_perplexity_citation_tokens_are_billed_from_held_deployment_prices_only(held: bool, billed: float):
+    costs: Final = cost_per_token(
+        model="sonar-deployment-only",
+        custom_llm_provider="perplexity",
+        usage_object=_citation_usage(),
+        requested_model_info_override={
+            "litellm_provider": "perplexity",
+            "mode": "chat",
+            "input_cost_per_token": 3e-06,
+            "output_cost_per_token": 6e-06,
+            "citation_cost_per_token": 5e-06,
+        },
+        override_priced_by_call_type=held,
+    )
+
+    assert sum(costs) == pytest.approx(billed)

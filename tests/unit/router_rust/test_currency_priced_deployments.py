@@ -860,3 +860,497 @@ def test_a_routed_decisions_call_reads_router_default_prices_as_part_of_its_requ
     )
 
     assert cost == pytest.approx(billed)
+
+
+_PERPLEXITY_CATALOG: Final = {
+    "litellm_provider": "perplexity",
+    "mode": "chat",
+    "input_cost_per_token": 1e-06,
+    "output_cost_per_token": 2e-06,
+    "citation_cost_per_token": 3e-06,
+}
+
+
+def _seed_perplexity_catalog(monkeypatch, catalog: dict[str, object] = _PERPLEXITY_CATALOG) -> None:
+    monkeypatch.setitem(litellm.model_cost, "perplexity/sonar-held", catalog)
+
+
+def _searcher(prices: dict[str, object], currency: dict[str, object] | None = None) -> dict[str, object]:
+    marker: Final = {"pricing_currency": "EUR", "usd_per_currency_unit": "1"} if currency is None else currency
+    return {
+        "model_name": "searcher",
+        "litellm_params": {
+            "model": "perplexity/sonar-held",
+            "api_key": "pplx-test",
+            "cache_read_input_token_cost": 1e-07,
+            **prices,
+            **marker,
+        },
+        "model_info": {"id": "sonar-deployment"},
+    }
+
+
+def _shaped_perplexity_call(deployment: dict[str, object], request_prices: dict[str, object]):
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+
+    kwargs: Final[dict[str, object]] = {**request_prices, "metadata": {}}
+    update_kwargs_with_deployment(SHAPING, deployment, kwargs, usage=None)
+    deployment_params: Final = deployment["litellm_params"]
+    assert isinstance(deployment_params, dict)
+    params: Final = {**deployment_params, **kwargs}
+    logging_obj: Final = Logging(
+        model="sonar-held",
+        messages=[{"role": "user", "content": "Hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, 12, 0, 0),
+        litellm_call_id="held-perplexity-call",
+        function_id="fn",
+    )
+    logging_obj.update_environment_variables(
+        model="sonar-held", user="", optional_params={}, litellm_params=params, custom_llm_provider="perplexity"
+    )
+    logging_obj.set_per_call_pricing(per_call_model_info("sonar-held", "perplexity", params, "chat"))
+    return logging_obj
+
+
+def _billed_with_citations(logging_obj, citation_tokens: int = 2000) -> float:
+    usage: Final = litellm.Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+    setattr(usage, "citation_tokens", citation_tokens)
+    response: Final = litellm.ModelResponse(
+        model="sonar-held",
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content="hi"))],
+        usage=usage,
+    )
+    return logging_obj.response_cost_calculator(result=response)
+
+
+def _perplexity_deployment(router: Router) -> dict[str, object]:
+    return _served(router, "sonar-deployment").to_json(exclude_none=True)
+
+
+_ENTERED_PRICES: Final = {
+    "input_cost_per_token": 3e-06,
+    "output_cost_per_token": 6e-06,
+    "citation_cost_per_token": 5e-06,
+}
+
+
+@pytest.mark.parametrize(
+    ("deployment_prices", "currency", "request_prices", "citation_tokens", "billed"),
+    [
+        pytest.param({}, None, {}, 2000, 0.008, id="catalog-citation-rate"),
+        pytest.param(_ENTERED_PRICES, None, {}, 2000, 0.016, id="deployment-citation-rate"),
+        pytest.param(
+            {"input_cost_per_token": 2.5e-06, "output_cost_per_token": 5e-06, "citation_cost_per_token": 5e-06},
+            {"pricing_currency": "EUR", "usd_per_currency_unit": "1.2"},
+            {},
+            2000,
+            0.018,
+            id="eur-citation-rate",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002, "citation_cost_per_token": 0.002},
+            {"pricing_currency": "HUF", "usd_per_currency_unit": "0.003"},
+            {},
+            2000,
+            0.018,
+            id="huf-citation-rate",
+        ),
+        pytest.param(_ENTERED_PRICES, None, {}, 0, 0.006, id="no-citation-tokens"),
+        pytest.param(
+            {**_ENTERED_PRICES, "citation_cost_per_token": 0.0}, None, {}, 2000, 0.006, id="free-citation-rate"
+        ),
+        pytest.param(
+            {"input_cost_per_token": 3e-06, "output_cost_per_token": 6e-06}, None, {}, 2000, 0.012, id="catalog-rate"
+        ),
+        pytest.param(
+            _ENTERED_PRICES,
+            None,
+            {"input_cost_per_token": 9e-06, "output_cost_per_token": 9e-06},
+            2000,
+            0.0235,
+            id="request-tokens-keep-held-citation-rate",
+        ),
+        pytest.param(
+            _ENTERED_PRICES, None, {"citation_cost_per_token": 7e-06}, 2000, 0.02, id="request-citation-rate"
+        ),
+    ],
+)
+def test_a_routed_perplexity_call_bills_its_citation_tokens_at_the_held_rate(
+    monkeypatch, deployment_prices, currency, request_prices, citation_tokens, billed
+):
+    _seed_perplexity_catalog(monkeypatch)
+    router: Final = Router(model_list=[_searcher(deployment_prices, currency)])
+
+    logging_obj: Final = _shaped_perplexity_call(_perplexity_deployment(router), request_prices)
+
+    assert _billed_with_citations(logging_obj, citation_tokens) == pytest.approx(billed)
+
+
+def test_a_perplexity_deployment_without_a_citation_rate_bills_its_tokens_only(monkeypatch):
+    _seed_perplexity_catalog(
+        monkeypatch, {key: value for key, value in _PERPLEXITY_CATALOG.items() if key != "citation_cost_per_token"}
+    )
+    router: Final = Router(model_list=[_searcher({})])
+
+    logging_obj: Final = _shaped_perplexity_call(_perplexity_deployment(router), {})
+
+    assert _billed_with_citations(logging_obj) == pytest.approx(0.002)
+
+
+def test_a_perplexity_call_keeps_its_held_citation_rate_across_a_deployment_edit_and_the_next_call_reads_the_new_one(
+    monkeypatch,
+):
+    _seed_perplexity_catalog(monkeypatch)
+    router: Final = Router(model_list=[_searcher(_ENTERED_PRICES)])
+    in_flight: Final = _shaped_perplexity_call(_perplexity_deployment(router), {})
+
+    router.apply(ChangeSet(upsert=[Deployment(**_searcher({**_ENTERED_PRICES, "citation_cost_per_token": 5e-05}))]))
+    next_call: Final = _shaped_perplexity_call(_perplexity_deployment(router), {})
+
+    assert (_billed_with_citations(in_flight), _billed_with_citations(next_call)) == (
+        pytest.approx(0.016),
+        pytest.approx(0.106),
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_prices", "billed"),
+    [({}, 0.008), ({"input_cost_per_token": 9e-06, "output_cost_per_token": 9e-06}, 0.0135)],
+    ids=["catalog-meter", "request-override-generic"],
+)
+def test_an_unmarked_perplexity_deployment_keeps_its_legacy_pricing(monkeypatch, request_prices, billed):
+    _seed_perplexity_catalog(monkeypatch)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "searcher",
+                "litellm_params": {"model": "perplexity/sonar-held", "api_key": "pplx-test"},
+                "model_info": {"id": "sonar-deployment"},
+            }
+        ]
+    )
+
+    logging_obj: Final = _shaped_perplexity_call(_perplexity_deployment(router), request_prices)
+
+    assert _billed_with_citations(logging_obj) == pytest.approx(billed)
+
+
+def test_a_routed_perplexity_call_bills_its_searches_at_the_held_deployment_rate(monkeypatch):
+    from litellm.types.utils import PromptTokensDetailsWrapper
+
+    _seed_perplexity_catalog(monkeypatch)
+    router: Final = Router(
+        model_list=[
+            _searcher(
+                {"input_cost_per_token": 3e-06, "output_cost_per_token": 6e-06, "search_queries_cost_per_query": 0.02}
+            )
+        ]
+    )
+    logging_obj: Final = _shaped_perplexity_call(_perplexity_deployment(router), {})
+    response: Final = litellm.ModelResponse(
+        model="sonar-held",
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content="hi"))],
+        usage=litellm.Usage(
+            prompt_tokens=1000,
+            completion_tokens=500,
+            total_tokens=1500,
+            prompt_tokens_details=PromptTokensDetailsWrapper(web_search_requests=3),
+        ),
+    )
+
+    assert logging_obj.response_cost_calculator(result=response) == pytest.approx(0.003 + 0.003 + 3 * 0.02)
+
+
+_ALL_DAY_OFF_PEAK: Final = {"hours_utc": "00:00-00:00", "input_cost_per_token": 5e-07, "output_cost_per_token": 1e-06}
+_OFF_PEAK_CATALOG: Final = {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 1e-06,
+    "output_cost_per_token": 2e-06,
+    "off_peak_pricing": {**_ALL_DAY_OFF_PEAK, "cache_read_input_token_cost": 3e-08},
+}
+_TIERED_CATALOG: Final = {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 1e-06,
+    "output_cost_per_token": 2e-06,
+    "tiered_pricing": [{"range": [0, 1000000], "input_cost_per_token": 1e-05, "output_cost_per_token": 2e-05}],
+}
+
+
+def _chat_deployment(params_prices: dict[str, object], model_info_prices: dict[str, object]) -> dict[str, object]:
+    return {
+        "model_name": "held-chat",
+        "litellm_params": {
+            "model": "openai/held-chat",
+            "api_key": "sk-test",
+            **params_prices,
+            "pricing_currency": "EUR",
+            "usd_per_currency_unit": "1",
+        },
+        "model_info": {"id": "chat-deployment", **model_info_prices},
+    }
+
+
+def _shaped_chat_bill(router: Router, cached_tokens: int = 0) -> float:
+    from litellm.types.utils import PromptTokensDetailsWrapper
+
+    logging_obj: Final = _shaped_logging(router, ("chat-deployment",), {"metadata": {}})
+    response: Final = litellm.ModelResponse(
+        model="held-chat",
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content="hi"))],
+        usage=litellm.Usage(
+            prompt_tokens=1000,
+            completion_tokens=500,
+            total_tokens=1500,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached_tokens),
+        ),
+    )
+    return logging_obj.response_cost_calculator(result=response)
+
+
+@pytest.mark.parametrize(
+    ("catalog", "params_prices", "model_info_prices", "cached_tokens", "billed"),
+    [
+        pytest.param(_OFF_PEAK_CATALOG, _DEPLOYMENT_TOKENS, {}, 0, 0.006, id="off-peak-under-flat-rates"),
+        pytest.param(_OFF_PEAK_CATALOG, _CATALOG_TOKENS, {}, 0, 0.002, id="off-peak-under-catalog-equal-rates"),
+        pytest.param(_OFF_PEAK_CATALOG, _FREE_TOKENS, {}, 0, 0.0, id="off-peak-under-free-rates"),
+        pytest.param(
+            _OFF_PEAK_CATALOG, {"input_cost_per_token": 3e-06}, {}, 0, 0.0035, id="off-peak-output-under-input-only"
+        ),
+        pytest.param(
+            _OFF_PEAK_CATALOG, {"output_cost_per_token": 6e-06}, {}, 0, 0.0035, id="off-peak-input-under-output-only"
+        ),
+        pytest.param(
+            _OFF_PEAK_CATALOG,
+            {"cache_read_input_token_cost": 1e-06},
+            {},
+            400,
+            600 * 5e-07 + 400 * 1e-06 + 500 * 1e-06,
+            id="off-peak-under-cache-only",
+        ),
+        pytest.param(
+            _OFF_PEAK_CATALOG,
+            {**_DEPLOYMENT_TOKENS, "cache_read_input_token_cost": 1e-06},
+            {},
+            400,
+            600 * 3e-06 + 400 * 1e-06 + 500 * 6e-06,
+            id="off-peak-under-flat-and-cache-rates",
+        ),
+        pytest.param(
+            _OFF_PEAK_CATALOG,
+            _DEPLOYMENT_TOKENS,
+            {
+                "off_peak_pricing": {
+                    "hours_utc": "00:00-00:00",
+                    "input_cost_per_token": 2e-07,
+                    "output_cost_per_token": 4e-07,
+                }
+            },
+            0,
+            1000 * 2e-07 + 500 * 4e-07,
+            id="own-off-peak-block",
+        ),
+        pytest.param(_TIERED_CATALOG, _DEPLOYMENT_TOKENS, {}, 0, 0.006, id="tiers-under-flat-rates"),
+        pytest.param(_TIERED_CATALOG, _FREE_TOKENS, {}, 0, 0.0, id="tiers-under-free-rates"),
+        pytest.param(
+            _TIERED_CATALOG, {"input_cost_per_token": 3e-06}, {}, 0, 0.013, id="tier-output-under-input-only"
+        ),
+        pytest.param(
+            _TIERED_CATALOG,
+            {
+                **_DEPLOYMENT_TOKENS,
+                "tiered_pricing": [
+                    {"range": [0, 1000000], "input_cost_per_token": 3e-05, "output_cost_per_token": 6e-05}
+                ],
+            },
+            {},
+            0,
+            0.06,
+            id="own-tiers",
+        ),
+    ],
+)
+def test_held_prices_apply_configured_rates_inside_inherited_catalog_tables_and_keep_their_schedule_elsewhere(
+    monkeypatch, catalog, params_prices, model_info_prices, cached_tokens, billed
+):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", catalog)
+    router: Final = Router(model_list=[_chat_deployment(params_prices, model_info_prices)])
+
+    assert _shaped_chat_bill(router, cached_tokens) == pytest.approx(billed)
+
+
+def test_a_call_keeps_the_configured_rate_held_inside_a_catalog_table_across_a_deployment_edit(monkeypatch):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _OFF_PEAK_CATALOG)
+    router: Final = Router(model_list=[_chat_deployment({"input_cost_per_token": 3e-06}, {})])
+    in_flight: Final = _shaped_logging(router, ("chat-deployment",), {"metadata": {}})
+
+    router.apply(ChangeSet(upsert=[Deployment(**_chat_deployment({"input_cost_per_token": 9e-06}, {}))]))
+    next_call: Final = _shaped_logging(router, ("chat-deployment",), {"metadata": {}})
+
+    assert (_billed(in_flight, 1000, 500), _billed(next_call, 1000, 500)) == (
+        pytest.approx(0.0035),
+        pytest.approx(0.0095),
+    )
+
+
+@pytest.mark.parametrize(
+    ("deployment_prices", "billed"),
+    [
+        pytest.param({"input_cost_per_token": 3e-06, "output_cost_per_token": 6e-06}, 0.006, id="flat-rates"),
+        pytest.param({"input_cost_per_token": 3e-06}, 0.0035, id="input-only"),
+    ],
+)
+def test_a_routed_perplexity_call_applies_configured_rates_inside_the_catalog_off_peak_block(
+    monkeypatch, deployment_prices, billed
+):
+    _seed_perplexity_catalog(monkeypatch, {**_PERPLEXITY_CATALOG, "off_peak_pricing": _ALL_DAY_OFF_PEAK})
+    router: Final = Router(model_list=[_searcher(deployment_prices)])
+
+    logging_obj: Final = _shaped_perplexity_call(_perplexity_deployment(router), {})
+
+    assert _billed_with_citations(logging_obj, 0) == pytest.approx(billed)
+
+
+def _routed_chat_bill(
+    router: Router,
+    request_prices: dict[str, object],
+    shaping: Shaping = SHAPING,
+    prompt_tokens: int = 1000,
+    cached_tokens: int = 0,
+) -> float:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+    from litellm.types.utils import PromptTokensDetailsWrapper
+
+    served: Final = _served(router, "chat-deployment")
+    kwargs: Final[dict[str, object]] = {**request_prices, "metadata": {}}
+    update_kwargs_with_deployment(shaping, served.to_json(exclude_none=True), kwargs, usage=None)
+    params: Final = {**served.litellm_params.model_dump(exclude_none=True), **kwargs}
+    logging_obj: Final = Logging(
+        model="held-chat",
+        messages=[{"role": "user", "content": "Hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, 12, 0, 0),
+        litellm_call_id="held-chat-call",
+        function_id="fn",
+    )
+    logging_obj.update_environment_variables(
+        model="held-chat", user="", optional_params={}, litellm_params=params, custom_llm_provider="openai"
+    )
+    logging_obj.set_per_call_pricing(per_call_model_info("held-chat", "openai", params, "chat"))
+    response: Final = litellm.ModelResponse(
+        model="held-chat",
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content="hi"))],
+        usage=litellm.Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=500,
+            total_tokens=prompt_tokens + 500,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached_tokens),
+        ),
+    )
+    return logging_obj.response_cost_calculator(result=response)
+
+
+_THRESHOLD_CATALOG: Final = {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 1e-06,
+    "output_cost_per_token": 2e-06,
+    "input_cost_per_token_above_200k_tokens": 1e-05,
+    "output_cost_per_token_above_200k_tokens": 2e-05,
+}
+
+
+@pytest.mark.parametrize(
+    ("params_prices", "prompt_tokens", "billed"),
+    [
+        pytest.param(_DEPLOYMENT_TOKENS, 250000, 250000 * 3e-06 + 500 * 6e-06, id="flat-rates-above-the-threshold"),
+        pytest.param(_DEPLOYMENT_TOKENS, 1000, 0.006, id="flat-rates-below-the-threshold"),
+        pytest.param(_FREE_TOKENS, 250000, 0.0, id="free-rates-above-the-threshold"),
+        pytest.param(
+            {"input_cost_per_token": 3e-06},
+            250000,
+            250000 * 3e-06 + 500 * 2e-05,
+            id="catalog-threshold-for-the-unset-direction",
+        ),
+        pytest.param(
+            {
+                **_DEPLOYMENT_TOKENS,
+                "input_cost_per_token_above_200k_tokens": 3e-05,
+                "output_cost_per_token_above_200k_tokens": 6e-05,
+            },
+            250000,
+            250000 * 3e-05 + 500 * 6e-05,
+            id="own-threshold-rates",
+        ),
+    ],
+)
+def test_held_prices_drop_a_catalog_threshold_rate_only_for_the_rates_the_deployment_sets(
+    monkeypatch, params_prices, prompt_tokens, billed
+):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _THRESHOLD_CATALOG)
+    router: Final = Router(model_list=[_chat_deployment(params_prices, {})])
+
+    assert _routed_chat_bill(router, {}, prompt_tokens=prompt_tokens) == pytest.approx(billed)
+
+
+@pytest.mark.parametrize(
+    ("catalog", "params_prices", "request_prices", "default_prices", "billed"),
+    [
+        pytest.param(_OFF_PEAK_CATALOG, _DEPLOYMENT_TOKENS, _REQUEST_TOKENS, {}, 0.0135, id="request-tokens"),
+        pytest.param(_OFF_PEAK_CATALOG, _DEPLOYMENT_TOKENS, _FREE_TOKENS, {}, 0.0, id="free-request-tokens"),
+        pytest.param(
+            _OFF_PEAK_CATALOG, _DEPLOYMENT_TOKENS, _DEPLOYMENT_TOKENS, {}, 0.006, id="request-tokens-equal-to-held"
+        ),
+        pytest.param(
+            _OFF_PEAK_CATALOG,
+            _DEPLOYMENT_TOKENS,
+            {"input_cost_per_token": 9e-06},
+            {},
+            1000 * 9e-06 + 500 * 6e-06,
+            id="request-input-keeps-held-output",
+        ),
+        pytest.param(
+            _TIERED_CATALOG,
+            {"cache_read_input_token_cost": 1e-06},
+            _CATALOG_TOKENS,
+            {},
+            0.002,
+            id="request-tokens-equal-to-catalog-base-over-catalog-tiers",
+        ),
+        pytest.param(
+            _OFF_PEAK_CATALOG, _DEPLOYMENT_TOKENS, {}, _REQUEST_TOKENS, 0.0135, id="default-tokens-as-request"
+        ),
+        pytest.param(
+            _TIERED_CATALOG,
+            {
+                **_DEPLOYMENT_TOKENS,
+                "tiered_pricing": [
+                    {"range": [0, 1000000], "input_cost_per_token": 3e-05, "output_cost_per_token": 6e-05}
+                ],
+            },
+            _REQUEST_TOKENS,
+            {},
+            0.0135,
+            id="request-tokens-over-own-tiers",
+        ),
+    ],
+)
+def test_request_prices_outrank_the_conditional_tables_of_held_prices(
+    monkeypatch, catalog, params_prices, request_prices, default_prices, billed
+):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", catalog)
+    router: Final = Router(model_list=[_chat_deployment(params_prices, {})])
+
+    cost: Final = _routed_chat_bill(router, request_prices, _shaping_with_defaults(default_prices))
+
+    assert cost == pytest.approx(billed)

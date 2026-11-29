@@ -52,7 +52,7 @@ from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast  # noqa: TID251  # entries as a caller wrote them
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm import exceptions as litellm_exceptions
 from litellm import get_secret_str
@@ -135,11 +135,13 @@ from litellm.types.router import (
     validate_litellm_params_strictly,
 )
 from litellm.types.utils import (
+    ABOVE_THRESHOLD_COST_KEY_PATTERN,
     DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
     LlmProviders,
     LlmProvidersSet,
+    OffPeakPricing,
     shared_backend_model_info,
 )
 from litellm.utils import (
@@ -641,14 +643,63 @@ def selected_price_entry(
     backend_model: Final = cost_map_backend_model(built)
     provider: Final = built.model_info.pricing_provider or built.litellm_params.custom_llm_provider
     catalog: Final = _selected_catalog_entry(host, backend_model, provider)
-    return detached_price_entry(
-        {
-            **catalog,
-            **deployment_model_cost_payload(host, built),
-            **_maintained_decisions_rates(host, catalog, built),
-            **_requested_decisions_query(request),
-        }
+    deployment_sections: Final = (
+        _MODEL_INFO_ADAPTER.validate_python(built.litellm_params.model_dump(exclude_none=True)),
+        _MODEL_INFO_ADAPTER.validate_python(built.model_info.model_dump(exclude_none=True)),
     )
+    held: Final = {
+        **_with_rates_in_tables(catalog, deployment_sections),
+        **deployment_model_cost_payload(host, built),
+        **_maintained_decisions_rates(host, catalog, built),
+        **_requested_decisions_query(request),
+    }
+    return detached_price_entry(_with_rates_in_tables(held, (request,)))
+
+
+_OFF_PEAK_SCHEDULE: Final = frozenset({"hours_utc", "windows", "weekday_timezone"})
+_CONDITIONAL_RATES: Final = tuple(field for field in OffPeakPricing.__annotations__ if field not in _OFF_PEAK_SCHEDULE)
+_TIERS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _with_rates_in_tables(
+    entry: Mapping[str, object], sections: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    """``entry`` with the rates ``sections`` set (the deployment's own over the catalog, then the call's effective
+    request over the held prices) written into its tier table and off-peak block, which the cost calculator applies
+    over flat rates, so a set rate also holds there while every rate left unset keeps the table's schedule. A
+    threshold rate is dropped for a rate the sections set. A table the sections set themselves replaces the entry's
+    whole later (the deployment's cost-map payload, the call's own per-call prices), so it is left alone here."""
+    configures: Final = frozenset[str]().union(*(_set_keys(section) for section in sections))
+    configured: Final = {
+        field: next(section[field] for section in sections if section.get(field) is not None)
+        for field in _CONDITIONAL_RATES
+        if field in configures
+    }
+    thresholds: Final = tuple(
+        key for key in entry if ABOVE_THRESHOLD_COST_KEY_PATTERN.sub("", key) in configures and key not in configures
+    )
+    tiers: Final = None if "tiered_pricing" in configures else _tier_table(entry.get("tiered_pricing"))
+    off_peak: Final = None if "off_peak_pricing" in configures else as_str_mapping(entry.get("off_peak_pricing"))
+    if not configured and not thresholds:
+        return entry
+    return {
+        **without(entry, *thresholds),
+        **({} if tiers is None or not configured else {"tiered_pricing": [{**tier, **configured} for tier in tiers]}),
+        **({} if off_peak is None or not configured else {"off_peak_pricing": {**off_peak, **configured}}),
+    }
+
+
+def _set_keys(section: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(key for key, value in section.items() if value is not None)
+
+
+def _tier_table(value: object) -> tuple[Mapping[str, object], ...] | None:
+    if value is None:
+        return None
+    try:
+        return _TIERS.validate_python(value) or None
+    except ValidationError:
+        return None
 
 
 def _requested_decisions_query(request: Mapping[str, object]) -> Mapping[str, object]:

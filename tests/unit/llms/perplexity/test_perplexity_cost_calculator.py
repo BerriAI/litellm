@@ -377,3 +377,66 @@ class TestPerplexityCostCalculator:
 
         assert prompt_cost == 0.0
         assert completion_cost == 0.00501
+
+    HELD_RATES: Final[Mapping[str, object]] = {
+        "litellm_provider": "perplexity",
+        "mode": "chat",
+        "input_cost_per_token": 3e-06,
+        "output_cost_per_token": 6e-06,
+        "cache_read_input_token_cost": 1e-06,
+        "output_cost_per_reasoning_token": 2e-05,
+        "citation_cost_per_token": 5e-06,
+        "search_queries_cost_per_query": 0.02,
+    }
+
+    @staticmethod
+    def _metered_usage() -> Usage:
+        usage: Final = Usage(
+            prompt_tokens=1000,
+            completion_tokens=500,
+            total_tokens=1500,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400, web_search_requests=3),
+            completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=300),
+        )
+        usage.citation_tokens = 2000
+        return usage
+
+    def test_given_rates_bill_every_meter_instead_of_the_catalog_row(self):
+        """Prices the router held for a deployment bill citation, search, reasoning and cached tokens at their own
+        rates, without a catalog row: the model here has none."""
+        prompt_cost, completion_cost = perplexity_cost_per_token(
+            model="sonar-held-only", usage=self._metered_usage(), model_info=self.HELD_RATES
+        )
+
+        assert math.isclose(prompt_cost, 600 * 3e-06 + 400 * 1e-06 + 2000 * 5e-06, rel_tol=1e-10)
+        assert math.isclose(completion_cost, 200 * 6e-06 + 300 * 2e-05 + 3 * 0.02, rel_tol=1e-10)
+
+    def test_given_rates_swap_in_their_own_off_peak_rates_inside_the_window_only(self):
+        held_with_off_peak: Final = {
+            **self.HELD_RATES,
+            "off_peak_pricing": {
+                "hours_utc": self.OFF_PEAK_WINDOW,
+                "input_cost_per_token": 1e-07,
+                "output_cost_per_token": 2e-07,
+            },
+        }
+        usage: Final = Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)
+
+        inside: Final = perplexity_cost_per_token(
+            model="sonar-held-only", usage=usage, current_time=self.INSIDE_WINDOW, model_info=held_with_off_peak
+        )
+        outside: Final = perplexity_cost_per_token(
+            model="sonar-held-only", usage=usage, current_time=self.OUTSIDE_WINDOW, model_info=held_with_off_peak
+        )
+
+        assert math.isclose(sum(inside), 1000 * 1e-07 + 200 * 2e-07, rel_tol=1e-10)
+        assert math.isclose(sum(outside), 1000 * 3e-06 + 200 * 6e-06, rel_tol=1e-10)
+
+    def test_provider_stated_cost_still_wins_over_given_rates(self):
+        usage: Final = self._metered_usage()
+        usage.cost = {"total_cost": 0.00501}
+
+        assert perplexity_cost_per_token(model="sonar-held-only", usage=usage, model_info=self.HELD_RATES) == (
+            0.0,
+            0.00501,
+        )
