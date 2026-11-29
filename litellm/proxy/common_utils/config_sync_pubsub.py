@@ -420,7 +420,7 @@ class ConfigSyncSubscriber:
             verbose_proxy_logger.warning("config sync reload attempts exhausted; reconciliation remains pending")
             self._pending_callbacks = failed
             return False
-        retry_delay: Final = min(self._backoff_initial_seconds * 2**attempt, self._backoff_max_seconds)
+        retry_delay: Final = min(self._backoff_initial_seconds * 2.0**attempt, self._backoff_max_seconds)
         await self._sleep(retry_delay)
         return await self._run_resync_callbacks(failed, attempt + 1)
 
