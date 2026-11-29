@@ -719,9 +719,7 @@ _DEPLOYMENT_QUERY: Final = {"input_cost_per_query": 0.05}
             0.05,
             id="free-tokens-beside-query-in-model-info",
         ),
-        pytest.param(
-            _DECISIONS_QUERY, _FREE_TOKENS, _DEPLOYMENT_QUERY, 0.05, id="free-params-tokens-model-info-query"
-        ),
+        pytest.param(_DECISIONS_QUERY, _FREE_TOKENS, _DEPLOYMENT_QUERY, 0.05, id="free-params-tokens-model-info-query"),
         pytest.param(
             _DECISIONS_QUERY, {"input_cost_per_token": 0.0, **_DEPLOYMENT_QUERY}, {}, 0.05, id="free-input-beside-query"
         ),
@@ -975,9 +973,7 @@ _ENTERED_PRICES: Final = {
             0.0235,
             id="request-tokens-keep-held-citation-rate",
         ),
-        pytest.param(
-            _ENTERED_PRICES, None, {"citation_cost_per_token": 7e-06}, 2000, 0.02, id="request-citation-rate"
-        ),
+        pytest.param(_ENTERED_PRICES, None, {"citation_cost_per_token": 7e-06}, 2000, 0.02, id="request-citation-rate"),
     ],
 )
 def test_a_routed_perplexity_call_bills_its_citation_tokens_at_the_held_rate(
@@ -1158,9 +1154,7 @@ def _shaped_chat_bill(router: Router, cached_tokens: int = 0) -> float:
         ),
         pytest.param(_TIERED_CATALOG, _DEPLOYMENT_TOKENS, {}, 0, 0.006, id="tiers-under-flat-rates"),
         pytest.param(_TIERED_CATALOG, _FREE_TOKENS, {}, 0, 0.0, id="tiers-under-free-rates"),
-        pytest.param(
-            _TIERED_CATALOG, {"input_cost_per_token": 3e-06}, {}, 0, 0.013, id="tier-output-under-input-only"
-        ),
+        pytest.param(_TIERED_CATALOG, {"input_cost_per_token": 3e-06}, {}, 0, 0.013, id="tier-output-under-input-only"),
         pytest.param(
             _TIERED_CATALOG,
             {
@@ -1465,3 +1459,384 @@ def test_an_off_peak_block_in_the_request_is_ignored_and_does_not_stop_the_reque
     router: Final = Router(model_list=[_chat_deployment(_DEPLOYMENT_TOKENS, {})])
 
     assert _routed_chat_bill(router, {**_REQUEST_TOKENS, **ignored_extra}) == pytest.approx(0.0135)
+
+
+_OWN_PLAIN_THRESHOLD: Final = {
+    "input_cost_per_token_above_272k_tokens": 7e-05,
+    "output_cost_per_token_above_272k_tokens": 1.4e-04,
+}
+_PRIORITY_BASE: Final = {"input_cost_per_token_priority": 5e-06, "output_cost_per_token_priority": 1e-05}
+
+
+def _catalog_without_tier_thresholds() -> dict[str, object]:
+    return {
+        key: value for key, value in _service_tier_catalog("priority").items() if not key.endswith("_tokens_priority")
+    }
+
+
+@pytest.mark.parametrize("requested_tier", ["priority", "fast"])
+@pytest.mark.parametrize("in_model_info", [False, True], ids=["litellm-params", "model-info"])
+@pytest.mark.parametrize(
+    ("catalog", "configured", "service_tier_used", "prompt_tokens", "billed"),
+    [
+        pytest.param(
+            _service_tier_catalog("priority"),
+            {**_PRIORITY_BASE, **_OWN_PLAIN_THRESHOLD},
+            True,
+            300000,
+            300000 * 7e-05 + 500 * 1.4e-04,
+            id="tier-rate-beside-own-plain-threshold",
+        ),
+        pytest.param(
+            _catalog_without_tier_thresholds(),
+            {**_PRIORITY_BASE, **_OWN_PLAIN_THRESHOLD},
+            True,
+            300000,
+            300000 * 7e-05 + 500 * 1.4e-04,
+            id="tier-rate-beside-own-plain-threshold-over-catalog-plain-threshold-only",
+        ),
+        pytest.param(
+            _service_tier_catalog("priority"),
+            _OWN_PLAIN_THRESHOLD,
+            True,
+            300000,
+            300000 * 7e-05 + 500 * 1.4e-04,
+            id="own-plain-threshold-over-catalog-tier-threshold",
+        ),
+        pytest.param(
+            _service_tier_catalog("priority"),
+            {
+                **_PRIORITY_BASE,
+                "input_cost_per_token_above_272k_tokens": 0.0,
+                "output_cost_per_token_above_272k_tokens": 0.0,
+            },
+            True,
+            300000,
+            0.0,
+            id="free-own-plain-threshold",
+        ),
+        pytest.param(
+            _service_tier_catalog("priority"),
+            {**_DEPLOYMENT_TOKENS, **_OWN_PLAIN_THRESHOLD},
+            True,
+            300000,
+            300000 * 2e-05 + 500 * 4e-05,
+            id="own-plain-threshold-beside-flat-rates-keeps-the-inherited-tier-threshold",
+        ),
+        pytest.param(
+            _service_tier_catalog("priority"),
+            {
+                **_PRIORITY_BASE,
+                **_OWN_PLAIN_THRESHOLD,
+                "input_cost_per_token_above_272k_tokens_priority": 9e-05,
+                "output_cost_per_token_above_272k_tokens_priority": 1.8e-04,
+            },
+            True,
+            300000,
+            300000 * 9e-05 + 500 * 1.8e-04,
+            id="own-tier-threshold-over-own-plain-threshold",
+        ),
+        pytest.param(
+            _service_tier_catalog("priority"),
+            _OWN_PLAIN_THRESHOLD,
+            False,
+            300000,
+            300000 * 7e-05 + 500 * 1.4e-04,
+            id="own-plain-threshold-on-the-standard-tier",
+        ),
+        pytest.param(
+            _service_tier_catalog("priority"),
+            _OWN_PLAIN_THRESHOLD,
+            True,
+            1000,
+            1000 * 2e-06 + 500 * 4e-06,
+            id="below-own-plain-threshold-keeps-the-catalog-tier-rate",
+        ),
+    ],
+)
+def test_held_prices_keep_the_threshold_rates_a_deployment_saved_above_the_catalog_tier_thresholds(
+    monkeypatch, requested_tier, in_model_info, catalog, configured, service_tier_used, prompt_tokens, billed
+):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", catalog)
+    deployment: Final = (
+        _chat_deployment({"cache_read_input_token_cost": 1e-07}, configured)
+        if in_model_info
+        else _chat_deployment(configured, {})
+    )
+    router: Final = Router(model_list=[deployment])
+
+    cost: Final = _routed_chat_bill(
+        router, {}, prompt_tokens=prompt_tokens, service_tier=requested_tier if service_tier_used else None
+    )
+
+    assert cost == pytest.approx(billed)
+
+
+_OWN_128K_PLAIN_THRESHOLD: Final = {
+    "input_cost_per_token_above_128k_tokens": 7e-05,
+    "output_cost_per_token_above_128k_tokens": 1.4e-04,
+}
+
+
+@pytest.mark.parametrize("requested_tier", ["priority", "fast"])
+@pytest.mark.parametrize("in_model_info", [False, True], ids=["litellm-params", "model-info"])
+@pytest.mark.parametrize(
+    ("configured", "service_tier_used", "prompt_tokens", "billed"),
+    [
+        pytest.param(
+            _OWN_128K_PLAIN_THRESHOLD, True, 200000, 200000 * 7e-05 + 500 * 1.4e-04, id="between-own-and-catalog-count"
+        ),
+        pytest.param(
+            _OWN_128K_PLAIN_THRESHOLD,
+            True,
+            300000,
+            300000 * 7e-05 + 500 * 1.4e-04,
+            id="own-plain-threshold-past-the-catalog-count",
+        ),
+        pytest.param(
+            {**_PRIORITY_BASE, **_OWN_128K_PLAIN_THRESHOLD},
+            True,
+            300000,
+            300000 * 7e-05 + 500 * 1.4e-04,
+            id="tier-rate-and-own-plain-threshold-past-the-catalog-count",
+        ),
+        pytest.param(
+            _OWN_128K_PLAIN_THRESHOLD,
+            False,
+            300000,
+            300000 * 7e-05 + 500 * 1.4e-04,
+            id="own-plain-threshold-past-the-catalog-count-on-the-standard-tier",
+        ),
+        pytest.param(
+            {
+                "input_cost_per_token_above_200k_tokens_priority": 9e-05,
+                "output_cost_per_token_above_200k_tokens_priority": 1.8e-04,
+            },
+            True,
+            300000,
+            300000 * 9e-05 + 500 * 1.8e-04,
+            id="own-tier-threshold-past-the-catalog-count",
+        ),
+        pytest.param(
+            {
+                **_OWN_128K_PLAIN_THRESHOLD,
+                "input_cost_per_token_above_200k_tokens": 8e-05,
+                "output_cost_per_token_above_200k_tokens": 1.6e-04,
+            },
+            True,
+            300000,
+            300000 * 8e-05 + 500 * 1.6e-04,
+            id="largest-own-count-below-the-catalog-count",
+        ),
+        pytest.param(
+            {"input_cost_per_token_above_128k_tokens": 0.0, "output_cost_per_token_above_128k_tokens": 0.0},
+            True,
+            300000,
+            0.0,
+            id="free-own-plain-threshold-past-the-catalog-count",
+        ),
+        pytest.param(
+            _OWN_128K_PLAIN_THRESHOLD,
+            True,
+            100000,
+            100000 * 2e-06 + 500 * 4e-06,
+            id="below-the-first-own-count-keeps-the-catalog-tier-rate",
+        ),
+        pytest.param(
+            {**_DEPLOYMENT_TOKENS, **_PRIORITY_BASE, **_OWN_128K_PLAIN_THRESHOLD},
+            True,
+            300000,
+            300000 * 2e-05 + 500 * 4e-05,
+            id="beside-flat-rates-keeps-the-inherited-tier-threshold",
+        ),
+    ],
+)
+def test_held_prices_apply_a_saved_threshold_past_larger_inherited_catalog_thresholds(
+    monkeypatch, requested_tier, in_model_info, configured, service_tier_used, prompt_tokens, billed
+):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _service_tier_catalog("priority"))
+    deployment: Final = (
+        _chat_deployment({"cache_read_input_token_cost": 1e-07}, configured)
+        if in_model_info
+        else _chat_deployment(configured, {})
+    )
+    router: Final = Router(model_list=[deployment])
+
+    cost: Final = _routed_chat_bill(
+        router, {}, prompt_tokens=prompt_tokens, service_tier=requested_tier if service_tier_used else None
+    )
+
+    assert cost == pytest.approx(billed)
+
+
+def _catalog_without_thresholds() -> dict[str, object]:
+    return {key: value for key, value in _service_tier_catalog("priority").items() if "_above_" not in key}
+
+
+@pytest.mark.parametrize("requested_tier", ["priority", "fast"])
+@pytest.mark.parametrize(
+    ("configured", "prompt_tokens", "billed"),
+    [
+        pytest.param(
+            _OWN_128K_PLAIN_THRESHOLD, 200001, 200001 * 7e-05 + 500 * 1.4e-04, id="own-threshold-just-past-200k"
+        ),
+        pytest.param(
+            _OWN_128K_PLAIN_THRESHOLD, 200000, 200000 * 7e-05 + 500 * 1.4e-04, id="own-threshold-at-exactly-200k"
+        ),
+        pytest.param(
+            {**_PRIORITY_BASE, **_OWN_128K_PLAIN_THRESHOLD},
+            300000,
+            300000 * 7e-05 + 500 * 1.4e-04,
+            id="tier-rate-and-own-threshold",
+        ),
+        pytest.param(_PRIORITY_BASE, 300000, 300000 * 5e-06 + 500 * 1e-05, id="tier-rate-only"),
+        pytest.param(
+            {"input_cost_per_token_above_128k_tokens": 0.0, "output_cost_per_token_above_128k_tokens": 0.0},
+            300000,
+            0.0,
+            id="free-own-threshold",
+        ),
+    ],
+)
+def test_held_prices_keep_a_saved_threshold_when_the_catalog_has_no_threshold_rates(
+    monkeypatch, requested_tier, configured, prompt_tokens, billed
+):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _catalog_without_thresholds())
+    router: Final = Router(model_list=[_chat_deployment(configured, {})])
+
+    cost: Final = _routed_chat_bill(router, {}, prompt_tokens=prompt_tokens, service_tier=requested_tier)
+
+    assert cost == pytest.approx(billed)
+
+
+@pytest.mark.parametrize(
+    ("requested_tier", "tier"),
+    [("priority", "priority"), ("fast", "priority"), ("flex", "flex"), ("ultrafast", "ultrafast")],
+)
+@pytest.mark.parametrize(
+    ("request_prices", "default_prices", "billed"),
+    [
+        pytest.param({"tier": (9e-06, 9e-06)}, {}, 300000 * 9e-06 + 500 * 9e-06, id="request-tier-rate"),
+        pytest.param({}, {"tier": (9e-06, 9e-06)}, 300000 * 9e-06 + 500 * 9e-06, id="default-tier-rate"),
+        pytest.param({"input": 9e-06}, {}, 300000 * 9e-06 + 500 * 1e-05, id="request-input-tier-rate-only"),
+        pytest.param({"tier": (0.0, 0.0)}, {}, 0.0, id="free-request-tier-rate"),
+        pytest.param({"tier": (5e-06, 1e-05)}, {}, 300000 * 5e-06 + 500 * 1e-05, id="request-tier-rate-equal-to-held"),
+    ],
+)
+def test_request_service_tier_rates_outrank_the_threshold_rates_held_for_the_deployment(
+    monkeypatch, requested_tier, tier, request_prices, default_prices, billed
+):
+    def tier_rates(prices: dict[str, object]) -> dict[str, object]:
+        if "input" in prices:
+            return {f"input_cost_per_token_{tier}": prices["input"]}
+        return {} if "tier" not in prices else _tier_prices(tier, *prices["tier"])
+
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _service_tier_catalog(tier))
+    router: Final = Router(model_list=[_chat_deployment(_tier_prices(tier, 5e-06, 1e-05), {})])
+
+    cost: Final = _routed_chat_bill(
+        router,
+        tier_rates(request_prices),
+        _shaping_with_defaults(tier_rates(default_prices)),
+        prompt_tokens=300000,
+        service_tier=requested_tier,
+    )
+
+    assert cost == pytest.approx(billed)
+
+
+def test_an_ignored_litellm_params_off_peak_block_beside_a_model_info_one_bills_the_model_info_block(monkeypatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "held-chat",
+        {"litellm_provider": "openai", "mode": "chat", **_CATALOG_TOKENS},
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "held-chat",
+                "litellm_params": {
+                    "model": "openai/held-chat",
+                    "api_key": "sk-test",
+                    "input_cost_per_token": 1.5e-06,
+                    "output_cost_per_token": 3e-06,
+                    **_IGNORED_OFF_PEAK,
+                    "pricing_currency": "EUR",
+                    "usd_per_currency_unit": "2",
+                },
+                "model_info": {
+                    "id": "chat-deployment",
+                    "off_peak_pricing": {
+                        "hours_utc": "00:00-00:00",
+                        "input_cost_per_token": 2e-06,
+                        "output_cost_per_token": 4e-06,
+                    },
+                },
+            }
+        ]
+    )
+
+    assert _routed_chat_bill(router, {}) == pytest.approx(1000 * 4e-06 + 500 * 8e-06)
+
+
+_OWN_272K_PRIORITY_THRESHOLD: Final = {
+    "input_cost_per_token_above_272k_tokens_priority": 7e-05,
+    "output_cost_per_token_above_272k_tokens_priority": 1.4e-04,
+}
+_REQUEST_200K_THRESHOLD: Final = {
+    "input_cost_per_token_above_200k_tokens": 8e-05,
+    "output_cost_per_token_above_200k_tokens": 1.6e-04,
+}
+
+
+@pytest.mark.parametrize("requested_tier", ["priority", "fast"])
+@pytest.mark.parametrize(
+    ("deployment_prices", "request_prices", "billed"),
+    [
+        pytest.param(
+            {**_PRIORITY_BASE, **_OWN_272K_PRIORITY_THRESHOLD},
+            {"input_cost_per_token_priority": 9e-06, "output_cost_per_token_priority": 9e-06},
+            300000 * 9e-06 + 500 * 9e-06,
+            id="request-tier-rate-over-own-tier-threshold",
+        ),
+        pytest.param(
+            {**_PRIORITY_BASE, **_OWN_272K_PRIORITY_THRESHOLD},
+            {"input_cost_per_token_priority": 0.0, "output_cost_per_token_priority": 0.0},
+            0.0,
+            id="free-request-tier-rate-over-own-tier-threshold",
+        ),
+        pytest.param(
+            {**_PRIORITY_BASE, **_OWN_272K_PRIORITY_THRESHOLD},
+            {"input_cost_per_token_priority": 9e-06},
+            300000 * 9e-06 + 500 * 1.4e-04,
+            id="request-input-tier-rate-keeps-own-output-threshold",
+        ),
+        pytest.param(
+            _PRIORITY_BASE,
+            _REQUEST_200K_THRESHOLD,
+            300000 * 8e-05 + 500 * 1.6e-04,
+            id="request-threshold-over-a-higher-held-count",
+        ),
+        pytest.param(
+            _PRIORITY_BASE,
+            {"input_cost_per_token_above_200k_tokens": 0.0, "output_cost_per_token_above_200k_tokens": 0.0},
+            0.0,
+            id="free-request-threshold-over-a-higher-held-count",
+        ),
+        pytest.param(
+            _PRIORITY_BASE,
+            {"input_cost_per_token_above_200k_tokens": 8e-05},
+            300000 * 8e-05 + 500 * 1e-05,
+            id="request-input-threshold-keeps-held-output",
+        ),
+    ],
+)
+def test_request_rates_outrank_saved_and_inherited_threshold_rates_of_held_prices(
+    monkeypatch, requested_tier, deployment_prices, request_prices, billed
+):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _service_tier_catalog("priority"))
+    router: Final = Router(model_list=[_chat_deployment(deployment_prices, {})])
+
+    cost: Final = _routed_chat_bill(router, request_prices, prompt_tokens=300000, service_tier=requested_tier)
+
+    assert cost == pytest.approx(billed)

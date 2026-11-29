@@ -720,3 +720,44 @@ def test_a_rate_outside_the_double_range_is_refused(rate):
 
     assert error.kind == "invalid_rate"
     assert "1.7976931348623157e308" in error.message
+
+
+def test_an_off_peak_block_in_litellm_params_is_kept_as_sent_and_priced_only_from_model_info():
+    ignored_block: Final = {"hours_utc": "00:00-00:00", "input_cost_per_token": 1e-08}
+    normalized: Final = _normalized(
+        {"model": "openai/on-prem", "input_cost_per_token": 2e-06, "off_peak_pricing": ignored_block, **EUR_AT_1_2},
+        {"off_peak_pricing": {"hours_utc": "00:00-06:00", "input_cost_per_token": 1e-06}},
+    )
+    stored_params, stored_info = _as_stored(normalized)
+
+    assert stored_params["off_peak_pricing"] == ignored_block
+    assert stored_info["off_peak_pricing"] == {"hours_utc": "00:00-06:00", "input_cost_per_token": 1.2e-06}
+    assert "off_peak_pricing" not in stored_info["pricing_source"]["litellm_params"]
+    assert _normalized(stored_params, stored_info).model_info is stored_info
+
+
+_IGNORED_PARAMS_OFF_PEAK: Final = {"hours_utc": "00:00-00:00", "input_cost_per_token": 1e-08}
+
+
+def _stored_with_ignored_params_off_peak() -> tuple[dict[str, object], dict[str, object]]:
+    return _as_stored(
+        _normalized(
+            {**EUR_DEPLOYMENT, "off_peak_pricing": _IGNORED_PARAMS_OFF_PEAK, **EUR_AT_1_2},
+            {"off_peak_pricing": {"hours_utc": "00:00-06:00", "input_cost_per_token": 1e-06}},
+        )
+    )
+
+
+def test_a_rate_only_edit_reconverts_the_model_info_off_peak_block_and_not_an_ignored_params_one():
+    edit: Final = _edit(_stored_with_ignored_params_off_peak(), {"usd_per_currency_unit": "1.5"})
+
+    assert isinstance(edit, PricingEdit) and edit.source is not None
+    assert edit.model_info["off_peak_pricing"] == {"hours_utc": "00:00-06:00", "input_cost_per_token": 1.5e-06}
+    assert "off_peak_pricing" not in edit.litellm_params
+    assert "off_peak_pricing" not in edit.source.litellm_params
+
+
+def test_sending_back_a_row_with_an_ignored_params_off_peak_block_without_a_currency_changes_nothing():
+    stored: Final = _stored_with_ignored_params_off_peak()
+
+    assert _edit(stored, dict(stored[0]), dict(stored[1])) is None

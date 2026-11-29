@@ -312,8 +312,12 @@ def _parse_token_threshold(threshold: str) -> float:
     return float(threshold.replace("k", "")) * (1000 if "k" in threshold else 1)
 
 
-def _parse_above_token_threshold(key: str) -> float:
+def parse_above_token_threshold(key: str) -> float:
+    """The token count a threshold rate key applies above: 272000 for ``input_cost_per_token_above_272k_tokens``."""
     return _parse_token_threshold(key.rsplit("_above_", 1)[1].split("_tokens")[0])
+
+
+_parse_above_token_threshold: Final = parse_above_token_threshold
 
 
 def _prompt_exceeds_threshold(prompt_tokens: int, threshold: float, inclusive: bool) -> bool:
@@ -694,9 +698,9 @@ def get_modality_token_cost_key(
             if key.startswith(f"{base_key}_above_")
             and key.endswith(("_tokens", f"_tokens{suffix}"))
             and model_info.get(key) is not None
-            and _prompt_exceeds_threshold(prompt_tokens, _parse_above_token_threshold(key), threshold_is_inclusive)
+            and _prompt_exceeds_threshold(prompt_tokens, parse_above_token_threshold(key), threshold_is_inclusive)
         ),
-        key=_parse_above_token_threshold,
+        key=parse_above_token_threshold,
         default=None,
     )
     if threshold_key is None:

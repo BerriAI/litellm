@@ -214,6 +214,7 @@ from litellm.types.router import (
 )
 from litellm.types.utils import (
     COST_MAP_LOOKUP_KEY,
+    DEPLOYMENT_SCOPED_PRICING_FIELDS,
     OIDC_SECRET_REFERENCE_PREFIX,
     echoed_cost_map_fields,
     echoed_cost_map_pricing_fields,
@@ -1711,11 +1712,13 @@ def _currency_pricing_edit(
 def _priced_sections(
     litellm_params: Mapping[str, object], model_info: Mapping[str, object], edit: PricingEdit | None
 ) -> tuple[Mapping[str, object], Mapping[str, object]]:
-    """The row's sections once ``edit`` replaces their prices and currency record."""
+    """The row's sections once ``edit`` replaces their prices and currency record. A deployment-scoped field such as
+    ``off_peak_pricing`` is priced from model_info only, so one in litellm_params is an ignored extra kept as sent."""
     if edit is None:
         return litellm_params, model_info
     source: Final = {} if edit.source is None else {PRICING_SOURCE_KEY: edit.source.model_dump(mode="json")}
-    kept_params: Final = {k: v for k, v in litellm_params.items() if k not in edit.replaced and k not in MARKER_KEYS}
+    replaced_params: Final = edit.replaced - DEPLOYMENT_SCOPED_PRICING_FIELDS
+    kept_params: Final = {k: v for k, v in litellm_params.items() if k not in replaced_params and k not in MARKER_KEYS}
     kept_info: Final = {k: v for k, v in model_info.items() if k not in edit.replaced and k != PRICING_SOURCE_KEY}
     priced_info: Final = {**kept_info, **edit.model_info, **source}
     _raise_if_priced_model_info_invalid(priced_info)

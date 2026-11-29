@@ -12203,6 +12203,43 @@ def test_a_rate_only_edit_reconverts_every_entered_price():
     assert (info["pricing_source"]["currency"], info["pricing_source"]["usd_per_currency_unit"]) == ("EUR", "1.5")
 
 
+def test_a_rate_only_edit_keeps_an_ignored_litellm_params_off_peak_block_as_sent():
+    from litellm.litellm_core_utils.deployment_pricing_currency import (
+        PricingCurrencyError,
+        normalize_deployment_pricing,
+    )
+    from litellm.proxy.management_endpoints.model_management_endpoints import currency_priced_deployment
+
+    ignored_block: Final = {"hours_utc": "00:00-00:00", "input_cost_per_token": 1e-08}
+    stored: Final = _stored_as_db_row(
+        currency_priced_deployment(
+            Deployment(
+                model_name="on-prem",
+                litellm_params=LiteLLM_Params(
+                    model="openai/on-prem-model",
+                    input_cost_per_token=2e-06,
+                    off_peak_pricing=ignored_block,
+                    pricing_currency="EUR",
+                    usd_per_currency_unit="1.2",
+                ),
+                model_info=ModelInfo.model_validate(
+                    {
+                        "id": _EUR_ROW_ID,
+                        "off_peak_pricing": {"hours_utc": "00:00-06:00", "input_cost_per_token": 1e-06},
+                    }
+                ),
+            )
+        )
+    )
+
+    params, info = _patched_row(stored, litellm_params={"usd_per_currency_unit": "1.5"})
+
+    assert params["off_peak_pricing"] == ignored_block
+    assert info["off_peak_pricing"] == {"hours_utc": "00:00-06:00", "input_cost_per_token": 1.5e-06}
+    assert info["pricing_source"]["usd_per_currency_unit"] == "1.5"
+    assert not isinstance(normalize_deployment_pricing(params, info), PricingCurrencyError)
+
+
 def test_a_changed_price_without_the_currency_is_refused_with_a_400():
     with pytest.raises(ProxyException) as error:
         _patched_row(_eur_row(), litellm_params={"input_cost_per_token": 9e-06})

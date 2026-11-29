@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from litellm.litellm_core_utils.ptu_pricing import CUSTOM_PRICING_FIELDS, SEARCH_CONTEXT_SIZES, zeroed_ptu_pricing
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
+    DEPLOYMENT_SCOPED_PRICING_FIELDS,
     CustomPricingLiteLLMParams,
     OffPeakPricing,
     is_server_derived_pricing_key,
@@ -97,7 +98,8 @@ class DeploymentPricing:
 @dataclass(frozen=True, slots=True)
 class PricingEdit:
     """The prices an edit stores. Every key in ``replaced`` leaves both sections before the USD values are written,
-    and ``source`` is the record that replaces the stored one (None drops it)."""
+    except a deployment-scoped field (``off_peak_pricing``) in litellm_params, an ignored extra kept as sent, and
+    ``source`` is the record that replaces the stored one (None drops it)."""
 
     replaced: frozenset[str]
     litellm_params: Mapping[str, object]
@@ -443,8 +445,17 @@ def _usd_sections(rate: Decimal, record: _Record) -> DeploymentPricing | Pricing
 
 
 def _effective(key: str, params: Mapping[str, object], info: Mapping[str, object]) -> object:
-    value: Final = params.get(key)
+    value: Final = None if key in DEPLOYMENT_SCOPED_PRICING_FIELDS else params.get(key)
     return value if value is not None else info.get(key)
+
+
+def _params_prices(section: Mapping[str, object]) -> Mapping[str, object]:
+    """A litellm_params-shaped section without the deployment-scoped pricing fields (``off_peak_pricing``), which are
+    priced from model_info only: one sent in litellm_params is an accepted extra that pricing ignores, so it is
+    neither converted, recorded nor compared."""
+    return MappingProxyType(
+        {key: value for key, value in section.items() if key not in DEPLOYMENT_SCOPED_PRICING_FIELDS}
+    )
 
 
 def _coherent(source: PricingSource, params: Mapping[str, object], info: Mapping[str, object]) -> bool:
@@ -503,7 +514,7 @@ def normalize_deployment_pricing(
     if marker is None:
         return _checked_source(litellm_params, model_info)
     currency, rate = marker
-    param_prices: Final = _declared_prices(litellm_params, _every_key)
+    param_prices: Final = _declared_prices(_params_prices(litellm_params), _every_key)
     if isinstance(param_prices, PricingCurrencyError):
         return param_prices
     info_prices: Final = _declared_prices(model_info, _model_info_declares(model_info, derived_are_echoes))
@@ -591,7 +602,7 @@ def _sent_prices(
 ) -> _Record | PricingCurrencyError:
     """The prices an edit sends with a value. An edit's model_info is the read response sent back, USD prices
     included, so its prices are entered values only beside a model_info marker."""
-    sent_params: Final = _declared_prices(patch_params, _every_key)
+    sent_params: Final = _declared_prices(_params_prices(patch_params), _every_key)
     if isinstance(sent_params, PricingCurrencyError):
         return sent_params
     sent_info: Final = _declared_prices(patch_info, _every_key if _marks(patch_info) else _no_key)
