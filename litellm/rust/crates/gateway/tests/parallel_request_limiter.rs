@@ -9,6 +9,7 @@ use axum::{
     http::{StatusCode, header},
     response::Response,
 };
+use http_body_util::BodyExt;
 use litellm_gateway::{
     KeyLimiter,
     parallel_request_limiter::{KeyLimits, ModelLimits},
@@ -353,6 +354,65 @@ async fn a_served_call_charges_its_tokens_less_the_cached_reads_to_its_key_and_m
     let hash = hash_token(KEY);
 
     read_to_its_end(send(&app, body).await).await;
+
+    assert_eq!(
+        (
+            settled(&limiter, "api_key", &hash, 27.0).await,
+            settled(&limiter, "model_per_key", &format!("{hash}:claude"), 27.0).await
+        ),
+        (Some(27.0), Some(27.0))
+    );
+}
+
+/// A stream of a priced model whose content and final usage arrive in one chunk, which the client
+/// drops once it read the content, charges the output the final usage reports, which the stream's
+/// meter read with the content, not the placeholder of the events the client got to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_dropped_after_content_that_came_with_its_final_usage_charges_that_usage() {
+    let Served {
+        app,
+        limiter,
+        upstream,
+        ..
+    } = served(KeyLimits {
+        rpm: Some(5),
+        ..KeyLimits::default()
+    })
+    .await;
+    let one_chunk = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[],\"usage\":{\"input_tokens\":8,\"output_tokens\":2,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":5}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":14}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"stream": true, "max_tokens": 17}),
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_raw(one_chunk, "text/event-stream"),
+        )
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    let hash = hash_token(KEY);
+
+    let response = send(
+        &app,
+        json!({"model": "claude", "max_tokens": 17, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let mut body = response.into_body();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.unwrap().into_data().unwrap_or_default();
+        if String::from_utf8_lossy(&frame).contains("text_delta") {
+            break;
+        }
+    }
+    drop(body);
 
     assert_eq!(
         (
