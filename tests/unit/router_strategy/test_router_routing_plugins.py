@@ -10,7 +10,6 @@ from typing import Final
 import pytest
 
 from litellm import Router
-from litellm.router_rust.invoke.prompt_management import is_prompt_management_model
 from litellm.types.router import RoutingContext
 
 
@@ -209,7 +208,8 @@ async def test_prompt_management_model_still_runs_the_plugin_pipeline():
         )
 
 
-def test_router_does_not_classify_lens_as_a_prompt_management_prefix() -> None:
+@pytest.mark.asyncio
+async def test_router_does_not_classify_lens_as_a_prompt_management_prefix() -> None:
     router: Final = Router(
         model_list=[
             {
@@ -217,9 +217,15 @@ def test_router_does_not_classify_lens_as_a_prompt_management_prefix() -> None:
                 "litellm_params": {"model": "lens/local-model", "custom_llm_provider": "openai"},
             }
         ],
+        num_retries=0,
     )
 
-    assert not is_prompt_management_model(router._core, "local-model")
+    response: Final = await router.acompletion(
+        model="local-model",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response="routed without a prompt ID",
+    )
+    assert response.choices[0].message.content == "routed without a prompt ID"
 
 
 @pytest.mark.asyncio
