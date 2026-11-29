@@ -9,6 +9,7 @@ pub mod db;
 pub mod deps;
 pub mod k6_quantiles;
 pub mod license_keys;
+pub mod release_check;
 pub mod replay;
 pub mod repo;
 pub mod ttfb_probe;
@@ -65,4 +66,7 @@ pub enum XtaskError {
     /// Invalid replay-import or replay-scan input.
     #[error("replay error: {0}")]
     Replay(String),
+    /// A release artifact check failed.
+    #[error("release check failed: {0}")]
+    Release(String),
 }

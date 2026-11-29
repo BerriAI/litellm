@@ -1,4 +1,9 @@
+use ::xtask::release_check::{
+    FORMULA_TARGETS, asset_name, fill_formula, parse_checksums, verify_formula,
+};
+
 use super::read_text;
+use crate::xtask::release_check::{VERSION, checksums_file};
 
 const FORMULA: &str = "deploy/homebrew/litellm.rb";
 
@@ -32,7 +37,10 @@ fn formula_installs_litellm_and_lite_symlink_only() {
         ]
     );
     for forbidden in ["post_install", "system ", "curl", "wget", "sh -c", "eval"] {
-        assert!(!formula.contains(forbidden), "formula contains `{forbidden}`");
+        assert!(
+            !formula.contains(forbidden),
+            "formula contains `{forbidden}`"
+        );
     }
     let tests = statements(block(&formula, "test do"));
     assert!(!tests.is_empty());
@@ -84,8 +92,53 @@ fn template_carries_placeholders_and_no_real_checksum() {
         );
     }
     assert!(formula.contains("version \"@VERSION@\""));
-    for line in formula.lines().filter(|line| line.trim().starts_with("url ")) {
+    for line in formula
+        .lines()
+        .filter(|line| line.trim().starts_with("url "))
+    {
         assert!(line.contains("https://"), "{line}");
         assert!(line.contains("@VERSION@"), "{line}");
+    }
+}
+
+#[test]
+fn formula_sha256_matches_release_checksums_file() {
+    let checksums_text = checksums_file(VERSION);
+    let checksums = parse_checksums(&checksums_text).unwrap();
+    let filled = fill_formula(&read_text(FORMULA), VERSION, &checksums).unwrap();
+    let declared: Vec<&str> = filled
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.strip_prefix("sha256 "))
+        .map(|value| value.trim_matches('"'))
+        .collect();
+    assert_eq!(declared.len(), FORMULA_TARGETS.len());
+    for target in FORMULA_TARGETS {
+        let asset = asset_name(VERSION, target);
+        let line = checksums_text
+            .lines()
+            .find(|line| line.ends_with(&format!("  {asset}")))
+            .unwrap_or_else(|| panic!("checksums file has no line for {asset}"));
+        let digest = line.split_once("  ").unwrap().0;
+        assert!(
+            declared.contains(&digest),
+            "{asset} digest is not in the formula"
+        );
+    }
+    verify_formula(&filled, VERSION, &checksums).unwrap();
+}
+
+#[test]
+fn template_placeholders_are_rejected_by_the_release_check() {
+    let checksums = parse_checksums(&checksums_file(VERSION)).unwrap();
+    assert!(verify_formula(&read_text(FORMULA), VERSION, &checksums).is_err());
+    let filled = fill_formula(&read_text(FORMULA), VERSION, &checksums).unwrap();
+    for target in FORMULA_TARGETS {
+        let digest = checksums[&asset_name(VERSION, target)].clone();
+        let reverted = filled.replace(&digest, "@SHA256_REVERTED@");
+        assert!(
+            verify_formula(&reverted, VERSION, &checksums).is_err(),
+            "a placeholder sha256 for {target} passed the release check"
+        );
     }
 }
