@@ -1129,3 +1129,55 @@ async fn a_take_over_that_ends_on_its_own_error_names_the_timeout_of_the_deploym
         (500, Some("7.0".to_owned()), Some("streamed".to_owned()), 1)
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn azure_ai_keeps_the_inline_tools_beta_and_the_tool_it_adds_under_drop_params() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/anthropic/v1/messages"))
+        .respond_with(message_response())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let (app, gateway) = support::app_and_gateway(
+        "azure_ai/claude-test-model",
+        &upstream.uri(),
+        json!({"model": "azure_ai/claude-test-model", "drop_params": true}),
+    );
+    gateway.install(support::cost_map(json!({"claude-test-model": {
+        "litellm_provider": "azure_ai",
+        "supports_mid_conversation_system": true,
+    }})));
+    let tool_addition = json!({"role": "system", "content": [{"type": "tool_addition", "tool": {
+        "type": "tool_definition",
+        "definition": {"name": "lookup", "description": "Looks something up.", "input_schema": {"type": "object"}},
+    }}]});
+    let messages = json!([
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        tool_addition,
+        {"role": "user", "content": "use lookup"},
+    ]);
+    let request = Request::post("/v1/messages")
+        .header("content-type", "application/json")
+        .header(
+            "anthropic-beta",
+            "unknown-beta-2020-01-01,inline-tools-2026-09-15",
+        )
+        .header("authorization", "Bearer proxy-key")
+        .body(Body::from(
+            json!({"model": "public/model", "messages": messages, "max_tokens": 16}).to_string(),
+        ))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), 200, "{}", support::json(response).await);
+    let sent = &upstream.received_requests().await.unwrap()[0];
+    assert_eq!(
+        sent.body_json::<Value>().unwrap()["messages"][2],
+        tool_addition
+    );
+    assert_eq!(sent.headers["anthropic-beta"], "inline-tools-2026-09-15");
+}
