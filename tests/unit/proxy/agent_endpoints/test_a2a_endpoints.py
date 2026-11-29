@@ -3355,6 +3355,82 @@ def test_a2a_http_refusals_answer_as_jsonrpc_errors_with_a_null_id_for_unparseab
     assert body["error"]["data"]["code"] == "403"
 
 
+_A2A_POST_PATHS: Final = (
+    "/a2a/agent-1",
+    "/a2a/agent-1/message/send",
+    "/v1/a2a/agent-1/message/send",
+    "/a2a/agent-1/message/stream",
+    "/v1/a2a/agent-1/message/stream",
+)
+
+
+def _a2a_app_parsing_the_body_like_auth() -> TestClient:
+    from fastapi import FastAPI, Request
+
+    from litellm.proxy.agent_endpoints.a2a_endpoints import router
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+    async def authenticate(request: Request) -> UserAPIKeyAuth:
+        _ = await read_request_body(request)
+        return UserAPIKeyAuth(api_key="sk-test")
+
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = authenticate
+    return TestClient(app)
+
+
+@pytest.mark.parametrize("path", _A2A_POST_PATHS)
+@pytest.mark.parametrize(
+    ("raw_body", "code", "message"),
+    [
+        (b"", -32700, "Parse error"),
+        (b"{", -32700, "Parse error"),
+        (b"\xff", -32700, "Parse error"),
+        (b"[]", -32600, "Invalid Request: the body must be a JSON object"),
+        (b'"x"', -32600, "Invalid Request: the body must be a JSON object"),
+        (b"null", -32600, "Invalid Request: the body must be a JSON object"),
+    ],
+)
+def test_a2a_unparsable_body_answers_with_the_jsonrpc_parse_or_invalid_request_error(
+    path: str, raw_body: bytes, code: int, message: str
+):
+    response: Final = _a2a_app_parsing_the_body_like_auth().post(
+        path, content=raw_body, headers={"Content-Type": "application/json"}
+    )
+
+    assert (response.status_code, response.json()) == (
+        400,
+        {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}},
+    )
+
+
+def test_a2a_empty_body_rejection_reaches_the_failure_hook(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy import proxy_server
+
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging_obj)
+
+    response: Final = _a2a_app_parsing_the_body_like_auth().post("/a2a/agent-1", content=b"")
+
+    assert response.json()["error"]["code"] == -32700
+    logged: Final = proxy_logging_obj.post_call_failure_hook.await_args.kwargs
+    assert (logged["original_exception"].status_code, logged["request_data"]["agent_id"]) == (400, "agent-1")
+
+
+@pytest.mark.parametrize("path", _A2A_POST_PATHS)
+def test_a2a_body_that_is_an_object_reaches_the_jsonrpc_checks_with_its_id(path: str):
+    response: Final = _a2a_app_parsing_the_body_like_auth().post(path, json={"id": "req-1", "method": "message/send"})
+
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"},
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ("message/send", "message/stream", "tasks/resubscribe"))
 async def test_invoke_agent_a2a_rejects_unregistered_agent_guardrail_before_pre_call(method: str) -> None:
