@@ -21,11 +21,12 @@ use tokio::sync::oneshot;
 use crate::{
     Ended, Error, Gateway, Host,
     headers::Routing,
-    observed_stream,
+    observed_stream::BlockWatcher,
     record::{self, AttemptRecord, CallFailure, ServedDeployment},
     routing::RouteChunks,
     serve::Endpoint,
     stream_event::{Counts, Read},
+    stream_hold::Chunks,
     stream_outcome::{self, Outcome, StreamFailure},
 };
 
@@ -364,7 +365,10 @@ impl HeldStream {
     }
 
     /// `chunks` carrying `alive` until they are dropped.
-    pub(crate) fn kept_alive(chunks: RouteChunks, alive: oneshot::Sender<()>) -> RouteChunks {
+    pub(crate) fn kept_alive<E: Send + 'static>(
+        chunks: Chunks<E>,
+        alive: oneshot::Sender<()>,
+    ) -> Chunks<E> {
         chunks
             .map(move |block| {
                 let _alive = &alive;
@@ -441,7 +445,7 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
     outcome: &mut E::Output,
     served: ServedBy,
 ) -> Result<PostCall, Ended> {
-    let Some((chunks, read)) = E::held(outcome) else {
+    let Some(chunks) = E::held(outcome) else {
         let ServedBy {
             model_group,
             deployment,
@@ -461,18 +465,17 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
     };
     hooks.response_headers().await;
     record::write(|entries| entries.held = None);
-    watch_stream::<E, K>(chunks, read, hooks.clone(), served);
+    watch_stream::<E, K>(chunks, hooks.clone(), served);
     // The stream's success log is written by its stage when it ends, not here.
     Ok(PostCall { success_log: None })
 }
 
-/// Puts the stream `chunks` holds behind the stages that run the post-call hooks on it, where it
-/// sits, so the output that holds it is served through them. They tell how the stream went once
+/// Adds the stages that run the post-call hooks to the stream `chunks` holds, so the output that
+/// holds it is served through them. They tell how the stream went once
 /// it ends, as an [`Ending`], through the same `stream_outcome::stream_reporter` stage the router
 /// hears it from.
 fn watch_stream<E: Endpoint, K: CallHooks>(
     chunks: &mut RouteChunks,
-    read: Read,
     hooks: Arc<K>,
     served: ServedBy,
 ) {
@@ -531,11 +534,10 @@ fn watch_stream<E: Endpoint, K: CallHooks>(
             }
         },
     );
-    observed_stream::stage_in_place(chunks, read, |observed| {
-        observed
-            .on_block(move |block| seeing.see(block, response_id))
-            .with(reporter)
-    });
+    chunks.push_stage(BlockWatcher::new(move |block| {
+        seeing.see(block, response_id)
+    }));
+    chunks.push_stage(reporter);
 }
 
 #[cfg(test)]

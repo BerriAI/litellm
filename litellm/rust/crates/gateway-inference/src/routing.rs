@@ -8,7 +8,7 @@
 
 use std::{collections::BTreeSet, future::Future, time::Duration};
 
-use futures_util::{StreamExt, stream};
+use futures_util::StreamExt;
 use litellm_config::LitellmRole;
 use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
@@ -31,15 +31,15 @@ use crate::{
     error::{Ended, NoDeployments},
     headers::Routing,
     hooks::{CallHooks, HeldStream},
-    observed_stream,
+    observed_stream::{BlockWatcher, ObservedStream},
     record::{self, AttemptRecord, ServedDeployment},
-    stream_event::{Counts, Read},
-    stream_hold::{self, Cause, Chunks, Held},
+    stream_event::Counts,
+    stream_hold::{self, Cause, Held},
     stream_outcome,
 };
 
 /// The chunks of a route's stream.
-pub type RouteChunks = Chunks<litellm_host_http::Error<InferenceError>>;
+pub type RouteChunks = ObservedStream<litellm_host_http::Error<InferenceError>>;
 
 /// The host the routes are served through. It answers router-core's hostcalls and the callback
 /// hooks for one call, and the gateway crate attaches the native one.
@@ -109,7 +109,7 @@ pub trait RouteAttempt: Send + Sync {
     /// The stream of an outcome and the reader of its format: its outcome is reported to the
     /// router as it is read, and another attempt may answer in its place while it has sent no
     /// content. `None` for a complete answer.
-    fn held(output: &mut Self::Output) -> Option<(&mut RouteChunks, Read)> {
+    fn held(output: &mut Self::Output) -> Option<&mut RouteChunks> {
         let _ = output;
         None
     }
@@ -148,23 +148,20 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
 ) -> Result<Served<Attempted<A::Output>>, AttemptFailure<Error>> {
     let (output, recorded) = record::attempt(&attempt.deployment, route.run(attempt)).await;
     let mut output = output.map_err(|error| attempt_failure(attempt, error))?;
-    let Some((chunks, read)) = A::held(&mut output) else {
+    let Some(chunks) = A::held(&mut output) else {
         let total_tokens = A::counts(&output).map_or(0, Counts::total);
         return Ok(Served::new((output, recorded), total_tokens));
     };
-    observed_stream::stage_in_place(chunks, read, |observed| {
-        observed
-            .on_block(|block| {
-                if let Some(event) = &block.event {
-                    A::keep_event(&event.data);
-                }
-            })
-            .with(stream_outcome::reporting_outcome(
-                gateway,
-                &attempt.deployment,
-                recorded.cost.clone(),
-            ))
-    });
+    chunks.push_stage(BlockWatcher::new(|block| {
+        if let Some(event) = &block.event {
+            A::keep_event(&event.data);
+        }
+    }));
+    chunks.push_stage(stream_outcome::reporting_outcome(
+        gateway,
+        &attempt.deployment,
+        recorded.cost.clone(),
+    ));
     Ok(Served {
         deferred: true,
         ..Served::new((output, recorded), 0)
@@ -411,11 +408,11 @@ where
             return Ok(routed);
         }
         let (alive, held) = HeldStream::of(&routed);
-        let Some((chunks, read)) = A::held(&mut routed.output.response.0) else {
+        let Some(chunks) = A::held(&mut routed.output.response.0) else {
             return Ok(routed);
         };
-        let unsent =
-            HeldStream::kept_alive(std::mem::replace(chunks, stream::empty().boxed()), alive);
+        let read = chunks.read();
+        let unsent = HeldStream::kept_alive(chunks.take().boxed(), alive);
         record::write(|entries| entries.held = Some(held));
         let mut seen = |block: &SseBlock| {
             record::write(|entries| {
@@ -429,7 +426,7 @@ where
                 if let Some(at) = first_event {
                     record::write(|entries| entries.first_event = Some(at));
                 }
-                *chunks = sent;
+                *chunks = ObservedStream::new(sent, read);
                 return Ok(routed);
             }
             Held::Failed(failed) => {
@@ -439,7 +436,7 @@ where
         };
         let take_over = router.take_over_stream(request, &routed.origin, &failure(&failed.cause));
         if take_over.is_none() && matches!(failed.cause, Cause::ErrorEvent { .. }) {
-            *chunks = failed.replayed();
+            *chunks = ObservedStream::new(failed.replayed(), read);
             return Ok(routed);
         }
         // Python closes the attempt a take-over supersedes before the take-over runs.
@@ -598,6 +595,7 @@ pub(crate) fn api_key(deployment: &Deployment) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::stream;
     use std::sync::Arc;
 
     use litellm_gateway_auth_core::Caller;
@@ -750,7 +748,10 @@ mod tests {
                 let _open = &open;
                 event.map(|event| bytes::Bytes::from_static(event.as_bytes()))
             });
-            Ok(litellm_framer::sse::blocks(sent).boxed())
+            Ok(ObservedStream::new(
+                litellm_framer::sse::blocks(sent).boxed(),
+                crate::messages::read_event,
+            ))
         }
 
         /// Only ever a stream, whose counts are read from its events.
@@ -762,8 +763,8 @@ mod tests {
             None
         }
 
-        fn held(outcome: &mut RouteChunks) -> Option<(&mut RouteChunks, Read)> {
-            Some((outcome, crate::messages::read_event))
+        fn held(outcome: &mut RouteChunks) -> Option<&mut RouteChunks> {
+            Some(outcome)
         }
     }
 

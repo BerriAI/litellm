@@ -22,27 +22,36 @@ use litellm_router_core::{
 
 use crate::{
     Gateway,
-    observed_stream::{Report, Stage},
+    observed_stream::{ObservedStream, Report, Stage},
     routing,
     stream_event::{Counts, Kind, Reading},
 };
 
+/// What a call ran to: a complete answer, or a stream's head and its blocks with the stages that
+/// watch them.
+pub(crate) enum RouteOutput<R, H, E: Send + 'static> {
+    Complete(R),
+    Stream {
+        head: H,
+        chunks: Box<ObservedStream<E>>,
+    },
+}
+
 /// What a hosted call ran to, a stream of it as the blocks it was read in.
-pub(crate) type Streamed<P> = CallOutput<
+pub(crate) type Streamed<P> = RouteOutput<
     <P as Protocol>::Response,
     <P as Protocol>::StreamHead,
-    SseBlock,
     litellm_host_http::Error<<P as Protocol>::Error>,
 >;
 
 /// `streamed` as [`litellm_host_http::render`] takes it, a stream of it as the bytes of its
 /// blocks.
-pub(crate) fn bytes<R, H, E: 'static>(
-    streamed: CallOutput<R, H, SseBlock, E>,
+pub(crate) fn bytes<R, H, E: Send + 'static>(
+    streamed: RouteOutput<R, H, E>,
 ) -> CallOutput<R, H, Bytes, E> {
     match streamed {
-        CallOutput::Complete(response) => CallOutput::Complete(response),
-        CallOutput::Stream { head, chunks } => CallOutput::Stream {
+        RouteOutput::Complete(response) => CallOutput::Complete(response),
+        RouteOutput::Stream { head, chunks } => CallOutput::Stream {
             head,
             chunks: chunks.map_ok(|block| block.bytes).boxed(),
         },
@@ -145,7 +154,7 @@ where
         true
     }
 
-    fn block(&mut self, _: &SseBlock, reading: Option<&Reading>) -> Option<Report> {
+    fn block(&mut self, _: &mut SseBlock, reading: Option<&Reading>) -> Option<Report> {
         let counted = self.counted?;
         self.read = true;
         match reading {
