@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use litellm_config::LitellmRole;
 use litellm_python_compat::{Value, datetime::IsoDateTime};
 use litellm_redis_store::auth_cache::{
-    Bag, BudgetEntry, BudgetFullEntry, ExcludedIfNone, Lists, ModelRegion, ModelTableEntry,
-    ObjectPermissionEntry,
+    Bag, BudgetEntry, BudgetFullEntry, EndUserBudgetEntry, ExcludedIfNone, Lists, ModelRegion,
+    ModelTableEntry, ObjectPermissionEntry,
 };
 
 /// The name of the first of `fields` that holds something.
@@ -53,7 +53,8 @@ carried_when_held!(
     ObjectPermissionEntry,
     ModelTableEntry,
     BudgetFullEntry,
-    BudgetEntry
+    BudgetEntry,
+    EndUserBudgetEntry
 );
 
 impl<T: Carried> Carried for ExcludedIfNone<T> {
