@@ -32,7 +32,7 @@ class LensLogger(OpenTelemetry):
 
     def _handle_success(
         self,
-        kwargs: dict[str, object],
+        kwargs: dict[str, object],  # mutable-ok: OTel writes request-local dedupe state
         response_obj: object,
         start_time: datetime | float | None,
         end_time: datetime | float | None,
@@ -44,7 +44,7 @@ class LensLogger(OpenTelemetry):
 
     def _handle_failure(
         self,
-        kwargs: dict[str, object],
+        kwargs: dict[str, object],  # mutable-ok: OTel writes request-local dedupe state
         response_obj: object,
         start_time: datetime | float | None,
         end_time: datetime | float | None,
@@ -56,7 +56,7 @@ class LensLogger(OpenTelemetry):
 
     async def async_post_call_success_hook(
         self,
-        data: dict[str, object],
+        data: dict[str, object],  # mutable-ok: matches the OTel proxy hook contract
         user_api_key_dict: UserAPIKeyAuth,
         response: LLMResponseTypes,
     ) -> LLMResponseTypes:
@@ -66,7 +66,7 @@ class LensLogger(OpenTelemetry):
 
     async def async_post_call_failure_hook(
         self,
-        request_data: dict[str, object],
+        request_data: dict[str, object],  # mutable-ok: matches the OTel proxy hook contract
         original_exception: Exception,
         user_api_key_dict: UserAPIKeyAuth,
         traceback_str: str | None = None,

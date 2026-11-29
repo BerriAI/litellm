@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Final
 
@@ -6,11 +7,18 @@ import pytest
 import requests_mock
 from opentelemetry import trace
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from opentelemetry.sdk.trace import TracerProvider
 
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.litellm_core_utils.litellm_logging import build_custom_logger_compatible_class
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+
+
+def _spans_in_batch(batch: ExportTraceServiceRequest) -> Iterator[Span]:
+    for resource in batch.resource_spans:
+        for scope in resource.scope_spans:
+            yield from scope.spans
 
 
 @pytest.mark.parametrize(
@@ -147,7 +155,6 @@ def test_lens_callback_exports_request_span_under_a_foreign_parent(
 
     assert callback._tracer_provider.force_flush()
     batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
-    spans: Final = tuple(
-        span for resource in batch.resource_spans for scope in resource.scope_spans for span in scope.spans
+    assert tuple(span.parent_span_id for span in _spans_in_batch(batch) if span.name == "litellm_request") == (
+        parent_id,
     )
-    assert tuple(span.parent_span_id for span in spans if span.name == "litellm_request") == (parent_id,)
