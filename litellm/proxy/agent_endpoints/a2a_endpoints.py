@@ -299,7 +299,9 @@ def _jsonrpc_error(
     )
 
 
-async def _decode_jsonrpc_body(request: Request) -> dict[str, object] | JSONResponse:
+async def _decode_jsonrpc_body(
+    request: Request,
+) -> dict[str, object] | JSONResponse:  # mutable-ok: invoke_agent_a2a moves litellm params out of the body in place
     try:
         decoded: Final = _DECODED_JSON.validate_python(await request.json())
     except ValueError:
