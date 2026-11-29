@@ -577,6 +577,20 @@
         ],
         "supports_vision": true
     },
+    "acedatacloud/gemini-4-neon": {
+        "cache_read_input_token_cost": 5.5189925e-08,
+        "input_cost_per_token": 1.1037985e-06,
+        "litellm_provider": "acedatacloud",
+        "mode": "chat",
+        "output_cost_per_token": 5.51899285e-06,
+        "source": "https://platform.acedata.cloud/api/v1/apis/94b49b55-2ea8-4d46-a93c-eb308e1a52d5/",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_vision": true
+    },
     "acedatacloud/glm-3-turbo": {
         "input_cost_per_token": 4.29275e-07,
         "litellm_provider": "acedatacloud",

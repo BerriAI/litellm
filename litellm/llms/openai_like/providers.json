@@ -194,6 +194,11 @@
       "gemini-4-hydrogen": [
         "/v1/chat/completions"
       ],
+      "gemini-4-neon": [
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/messages"
+      ],
       "gemini-4-argon": [
         "/v1/chat/completions"
       ],
