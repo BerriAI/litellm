@@ -1093,7 +1093,7 @@ async def _managed_authorization_scope(
     return _with_server_refresh_scope(selected_scope, server.scopes), scope_user_id
 
 
-def _with_server_refresh_scope(selected_scope: str | None, server_scopes: list[str] | None) -> str | None:
+def _with_server_refresh_scope(selected_scope: str | None, server_scopes: Sequence[str] | None) -> str | None:
     """Gateway resource metadata hides ``offline_access``, so a client echoing it never asks for refresh.
     Restore it when the server's effective scopes (configured, else discovered) carry it, since the SDK
     only adds it from authorization server metadata."""
