@@ -39,6 +39,7 @@ from litellm.proxy.a2a.version_convert import (
     normalize_stream_event,
 )
 from litellm.proxy.agent_endpoints.a2a_push import (
+    PushContext,
     push_router,
     restore_client_push_configs,
     seal_push_config,
@@ -907,14 +908,6 @@ async def invoke_agent_a2a(
             raise denial
 
         user_api_key_dict.invoked_agent_id = agent.agent_id
-        seal: Final = partial(
-            seal_push_config,
-            agent_id=agent.agent_id,
-            key_hash=user_api_key_dict.api_key,
-            push_url=get_custom_url(str(request.base_url), route=f"a2a/{agent.agent_id}/push")
-            if get_proxy_base_url()
-            else None,
-        )
         strict_policy: Final = agent.identity_managed or bool(user_api_key_dict.requires_fresh_policy)
         user_api_key_auth_for_call: Final = await AgentRequestHandler.personal_key_agent_billing_auth(
             user_api_key_dict, agent.agent_id, strict=strict_policy
@@ -1047,6 +1040,25 @@ async def invoke_agent_a2a(
             if not isinstance(_existing_guardrails, list):
                 _existing_guardrails = [_existing_guardrails]
             data["guardrails"] = _existing_guardrails + [g for g in _agent_guardrails if g not in _existing_guardrails]
+
+        call_metadata: Final = as_str_mapping(data.get("metadata")) or {}
+        seal: Final = partial(
+            seal_push_config,
+            context=PushContext.model_validate(
+                {
+                    "agent_id": agent.agent_id,
+                    "model": f"a2a_agent/{agent_name}",
+                    "served_version": served_version,
+                    "guardrails": data.get("guardrails"),
+                    "metadata_guardrails": call_metadata.get("guardrails"),
+                    "tags": call_metadata.get("tags") or (),
+                }
+            ),
+            key_hash=user_api_key_dict.api_key,
+            push_url=get_custom_url(str(request.base_url), route=f"a2a/{agent.agent_id}/push")
+            if get_proxy_base_url()
+            else None,
+        )
 
         # Route through SDK functions
         if method == "message/send":

@@ -2,15 +2,17 @@
 
 The agent never sees the client's webhook. It gets a config that points at
 ``POST /a2a/{agent_id}/push`` and whose token seals the client's URL, token and
-credentials together with the key that registered them. The proxy opens that
-token on every notification, checks the key, and posts the body to the client.
+credentials together with the key that registered them and the guardrails of the
+registering call. The proxy opens that token on every notification, checks the key,
+runs those guardrails over the body, and posts it to the client.
 """
 
 import asyncio
+import json
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -19,7 +21,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, loads_json_object
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token, encrypt_bearer_token
@@ -36,10 +38,24 @@ _RETRY_DELAYS_SECONDS: Final = (0.5, 1.0)
 push_router: Final = APIRouter()
 
 
-class _PushTarget(BaseModel):
+class PushContext(BaseModel):
+    """What the registering call knew that delivery needs: the agent, the client's protocol version, and the
+    guardrails and tags that call ran with."""
+
     model_config = ConfigDict(frozen=True)
 
     agent_id: str
+    model: str
+    served_version: Literal["0.3", "1.0"]
+    guardrails: tuple[str | Mapping[str, object], ...] | None = None
+    metadata_guardrails: tuple[str | Mapping[str, object], ...] | None = None
+    tags: tuple[str, ...] = ()
+
+
+class _PushTarget(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    context: PushContext
     key_hash: str
     url: str
     token: str | None = None
@@ -80,7 +96,7 @@ def _authorization(config: "PushNotificationConfig") -> str | None:
 
 
 async def seal_push_config(
-    config: "PushNotificationConfig", *, agent_id: str, key_hash: str | None, push_url: str | None
+    config: "PushNotificationConfig", *, context: PushContext, key_hash: str | None, push_url: str | None
 ) -> "PushNotificationConfig":
     """The config the agent gets in place of the client's: it names the proxy's push route instead.
 
@@ -93,7 +109,7 @@ async def seal_push_config(
     if push_url is None:
         raise HTTPException(status_code=400, detail="Set PROXY_BASE_URL on the proxy to use A2A push notifications")
     target: Final = _PushTarget(
-        agent_id=agent_id,
+        context=context,
         key_hash=key_hash,
         url=config.url,
         token=config.token,
@@ -180,15 +196,58 @@ async def _refuse_if_team_blocked(key: "UserAPIKeyAuth") -> None:
         raise HTTPException(status_code=403, detail="The team that registered this push notification is blocked")
 
 
-async def _refuse_unless_key_may_use_agent(target: _PushTarget) -> None:
+async def _admitted_key(target: _PushTarget) -> "UserAPIKeyAuth":
     from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
     reloaded: Final = await MCPRequestHandler._reload_admitted_key(target.key_hash)  # pyright: ignore[reportPrivateUsage]  # the authoritative key reload has no public seam
     await _refuse_if_team_blocked(reloaded)
     key: Final = await _with_owner_role(reloaded)
-    if not await AgentRequestHandler.is_agent_allowed(agent_id=target.agent_id, user_api_key_auth=key):
+    if not await AgentRequestHandler.is_agent_allowed(agent_id=target.context.agent_id, user_api_key_auth=key):
         raise HTTPException(status_code=403, detail="The key that registered this push notification lost access")
+    return key
+
+
+def _guardrail_request(
+    context: PushContext, key: "UserAPIKeyAuth"
+) -> dict[str, object]:  # mutable-ok: guardrail hooks record their state on the request dict
+    listed: Final = {"guardrails": list(context.guardrails)} if context.guardrails is not None else {}
+    listed_in_metadata: Final = (
+        {"guardrails": list(context.metadata_guardrails)} if context.metadata_guardrails is not None else {}
+    )
+    return {
+        "model": context.model,
+        "agent_id": context.agent_id,
+        "metadata": {
+            "agent_id": context.agent_id,
+            "tags": list(context.tags),
+            "user_api_key_metadata": dict(as_str_mapping(key.metadata) or {}),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # UserAPIKeyAuth.metadata is a bare dict
+            "user_api_key_team_metadata": dict(as_str_mapping(key.team_metadata) or {}),
+            **listed_in_metadata,
+        },
+        **listed,
+    }
+
+
+async def _guarded_body(context: PushContext, key: "UserAPIKeyAuth", body: bytes) -> bytes:
+    """The notification after the registering call's output guardrails, in the client's protocol version.
+
+    Guardrails read A2A 0.3 shapes, so the body is checked as 0.3 and converted back afterwards.
+    """
+    from litellm.proxy.a2a.version_convert import normalize_stream_event
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    event: Final = loads_json_object(body)
+    if event is None:
+        raise HTTPException(status_code=400, detail="Push notification body must be a JSON object")
+    as_03: Final = normalize_stream_event({"jsonrpc": "2.0", "id": None, "result": dict(event)}, "0.3", request_id=None)
+    _ = await proxy_logging_obj.post_call_success_hook(
+        data=_guardrail_request(context, key),
+        response=as_03,  # pyright: ignore[reportArgumentType]  # the A2A guardrail handler edits a dict response in place, while edits to a LiteLLMSendMessageResponse land on a model_dump copy
+        user_api_key_dict=key.model_copy(update={"request_route": f"/a2a/{context.agent_id}"}),
+    )
+    served: Final = normalize_stream_event(as_03, context.served_version, request_id=None)
+    return json.dumps(served.get("result")).encode()
 
 
 async def _post_to_client(target: _PushTarget, body: bytes) -> int | None:
@@ -239,10 +298,10 @@ async def relay_push_notification(agent_id: str, request: Request) -> JSONRespon
     The agent authenticates with the ``X-A2A-Notification-Token`` the proxy gave it, not a virtual key.
     """
     target: Final = _open(request.headers.get(NOTIFICATION_TOKEN_HEADER, ""))
-    if target is None or target.agent_id != agent_id:
+    if target is None or target.context.agent_id != agent_id:
         raise HTTPException(status_code=401, detail="Invalid push notification token")
-    await _refuse_unless_key_may_use_agent(target)
-    body: Final = await request.body()
+    key: Final = await _admitted_key(target)
+    body: Final = await _guarded_body(target.context, key, await request.body())
     status: Final = await _deliver(lambda: _post_to_client(target, body), _RETRY_DELAYS_SECONDS)
     delivered: Final = status is not None and 200 <= status < 300
     verbose_proxy_logger.info(

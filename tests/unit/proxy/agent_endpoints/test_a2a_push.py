@@ -2,7 +2,7 @@ import socket
 from collections.abc import Mapping
 from contextlib import ExitStack
 from datetime import datetime, timezone
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -13,7 +13,9 @@ from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
     LiteLLM_TeamTableCachedObj,
@@ -21,12 +23,15 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.a2a_push import (
+    PushContext,
     push_router,
     restore_client_push_configs,
     seal_push_config,
 )
 from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _MASTER_KEY: Final = "sk-push-master"
@@ -48,11 +53,21 @@ def proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PROXY_BASE_URL", "http://proxy.test")
 
 
-async def _sealed_token(key_hash: str, agent_id: str = "agent-1", config: Mapping[str, object] = _CLIENT_CONFIG) -> str:
+async def _sealed_token(
+    key_hash: str,
+    agent_id: str = "agent-1",
+    config: Mapping[str, object] = _CLIENT_CONFIG,
+    *,
+    served_version: Literal["0.3", "1.0"] = "0.3",
+    guardrails: tuple[str, ...] | None = None,
+) -> str:
     from a2a.compat.v0_3.types import PushNotificationConfig
 
+    context: Final = PushContext(
+        agent_id=agent_id, model="a2a_agent/Agent One", served_version=served_version, guardrails=guardrails
+    )
     sealed: Final = await seal_push_config(
-        PushNotificationConfig.model_validate(config), agent_id=agent_id, key_hash=key_hash, push_url=_PUSH_URL
+        PushNotificationConfig.model_validate(config), context=context, key_hash=key_hash, push_url=_PUSH_URL
     )
     assert sealed.token is not None
     return sealed.token
@@ -94,7 +109,7 @@ async def test_notification_reaches_the_client_webhook_with_the_client_credentia
 
     assert response.status_code == 200
     delivered: Final = hook.calls.last.request
-    assert delivered.content == body
+    assert _JSON_OBJECT.validate_json(delivered.content) == _JSON_OBJECT.validate_json(body)
     assert delivered.headers["X-A2A-Notification-Token"] == "client-token"
     assert delivered.headers["Authorization"] == "Bearer client-secret"
 
@@ -255,7 +270,10 @@ async def test_sealing_needs_a_virtual_key():
 
     with pytest.raises(HTTPException) as refused:
         _ = await seal_push_config(
-            PushNotificationConfig.model_validate(_CLIENT_CONFIG), agent_id="agent-1", key_hash=None, push_url=_PUSH_URL
+            PushNotificationConfig.model_validate(_CLIENT_CONFIG),
+            context=PushContext(agent_id="agent-1", model="a2a_agent/Agent One", served_version="0.3"),
+            key_hash=None,
+            push_url=_PUSH_URL,
         )
 
     assert refused.value.status_code == 400
@@ -449,3 +467,173 @@ async def test_set_is_refused_without_a_configured_proxy_base_url(
     assert refused.value.status_code == 400
     assert "PROXY_BASE_URL" in str(refused.value.detail)
     assert not upstream.called
+
+
+@pytest.mark.asyncio
+async def test_oversized_notification_is_refused_before_the_relay_reads_it(respx_mock: respx.MockRouter):
+    from litellm.proxy.middleware.request_size_limit_middleware import RequestSizeLimitMiddleware
+    from litellm.proxy.proxy_server import (
+        _ROUTE_MAX_REQUEST_SIZE_MB,  # pyright: ignore[reportPrivateUsage]  # the proxy's own route limits are the behavior under test
+    )
+
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+    app: Final = FastAPI()
+    app.include_router(push_router)
+    limited: Final = RequestSizeLimitMiddleware(
+        app,
+        get_max_request_size_mb=lambda: None,
+        is_request_size_limit_enabled=lambda: False,
+        route_max_request_size_mb=_ROUTE_MAX_REQUEST_SIZE_MB,
+    )
+    token: Final = await _sealed_token(hash_token(_MASTER_KEY))
+
+    with patch("litellm.proxy.proxy_server.master_key", _MASTER_KEY):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=limited), base_url="http://proxy.test"
+        ) as client:
+            response: Final = await client.post(
+                "/a2a/agent-1/push", content=b"x" * (11 * 1024 * 1024), headers={"X-A2A-Notification-Token": token}
+            )
+
+    assert response.status_code == 413
+    assert not hook.called
+
+
+class _MaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {"texts": [text.replace("123-45-6789", "[SSN]") for text in inputs.get("texts", [])]}
+
+
+class _BlockingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        raise HTTPException(status_code=400, detail="blocked by guardrail")
+
+
+_SSN_TASK: Final = {
+    "id": "task-1",
+    "contextId": "ctx-1",
+    "kind": "task",
+    "status": {
+        "state": "completed",
+        "message": {
+            "messageId": "m-1",
+            "role": "agent",
+            "kind": "message",
+            "parts": [{"kind": "text", "text": "SSN 123-45-6789"}],
+        },
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("sealed_guardrails", "default_on", "delivered_text"),
+    [
+        pytest.param(("mask-ssn",), False, "SSN [SSN]", id="guardrail-of-the-registering-call"),
+        pytest.param(None, True, "SSN [SSN]", id="global-guardrail"),
+        pytest.param(None, False, "SSN 123-45-6789", id="guardrail-the-call-did-not-ask-for"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_output_guardrails_of_the_registering_call_apply_to_the_notification(
+    sealed_guardrails: tuple[str, ...] | None, default_on: bool, delivered_text: str, respx_mock: respx.MockRouter
+):
+    import json
+
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+    guardrail: Final = _MaskingGuardrail(
+        guardrail_name="mask-ssn", event_hook=GuardrailEventHooks.post_call, default_on=default_on
+    )
+
+    with patch.object(litellm, "callbacks", [guardrail]):
+        response: Final = await _notify(
+            await _sealed_token(hash_token(_MASTER_KEY), guardrails=sealed_guardrails), json.dumps(_SSN_TASK).encode()
+        )
+
+    assert response.status_code == 200, response.text
+    delivered: Final = _JSON_OBJECT.validate_json(hook.calls.last.request.content)
+    assert _field(delivered, "status", "message", "parts") == [{"kind": "text", "text": delivered_text}]
+
+
+@pytest.mark.asyncio
+async def test_blocking_guardrail_stops_the_notification(respx_mock: respx.MockRouter):
+    import json
+
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+    guardrail: Final = _BlockingGuardrail(
+        guardrail_name="block-all", event_hook=GuardrailEventHooks.post_call, default_on=True
+    )
+
+    with patch.object(litellm, "callbacks", [guardrail]):
+        response: Final = await _notify(await _sealed_token(hash_token(_MASTER_KEY)), json.dumps(_SSN_TASK).encode())
+
+    assert response.status_code == 400, response.text
+    assert not hook.called
+
+
+@pytest.mark.asyncio
+async def test_a_1_0_client_gets_the_guarded_notification_in_1_0(respx_mock: respx.MockRouter):
+    import json
+
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+    guardrail: Final = _MaskingGuardrail(
+        guardrail_name="mask-ssn", event_hook=GuardrailEventHooks.post_call, default_on=True
+    )
+
+    with patch.object(litellm, "callbacks", [guardrail]):
+        response: Final = await _notify(
+            await _sealed_token(hash_token(_MASTER_KEY), served_version="1.0"), json.dumps(_SSN_TASK).encode()
+        )
+
+    assert response.status_code == 200, response.text
+    delivered: Final = _JSON_OBJECT.validate_json(hook.calls.last.request.content)
+    assert _field(delivered, "task", "status", "message", "parts") == [{"text": "SSN [SSN]"}]
+
+
+@pytest.mark.asyncio
+async def test_a_notification_that_is_not_a_json_object_is_refused(respx_mock: respx.MockRouter):
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+
+    response: Final = await _notify(await _sealed_token(hash_token(_MASTER_KEY)), b"[1, 2]")
+
+    assert response.status_code == 400
+    assert not hook.called
+
+
+@pytest.mark.asyncio
+async def test_guardrails_requested_on_set_apply_to_later_notifications(respx_mock: respx.MockRouter):
+    import json
+
+    upstream: Final = respx_mock.post(_AGENT_URL).mock(
+        return_value=httpx.Response(200, json={"jsonrpc": "2.0", "id": "req-1", "result": {}})
+    )
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+    guardrail: Final = _MaskingGuardrail(
+        guardrail_name="mask-ssn", event_hook=GuardrailEventHooks.post_call, default_on=False
+    )
+    _ = await _invoke(
+        "tasks/pushNotificationConfig/set",
+        {"taskId": "task-1", "pushNotificationConfig": _CLIENT_CONFIG, "guardrails": ["mask-ssn"]},
+    )
+    token: Final = _field(
+        _JSON_OBJECT.validate_json(upstream.calls.last.request.content), "params", "pushNotificationConfig", "token"
+    )
+    assert isinstance(token, str)
+
+    with patch.object(litellm, "callbacks", [guardrail]):
+        response: Final = await _notify(token, json.dumps(_SSN_TASK).encode())
+
+    assert response.status_code == 200, response.text
+    delivered: Final = _JSON_OBJECT.validate_json(hook.calls.last.request.content)
+    assert _field(delivered, "status", "message", "parts") == [{"kind": "text", "text": "SSN [SSN]"}]
