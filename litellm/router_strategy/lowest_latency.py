@@ -2,7 +2,7 @@
 #   picks based on response time (for streaming, this is time to first token)
 import random
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain
 from math import ceil, isfinite
@@ -86,6 +86,11 @@ def _local_now() -> datetime:
 
 def _precise_minute(now: datetime) -> str:
     return now.strftime("%Y-%m-%d-%H-%M")
+
+
+def _shared_minute(now: datetime) -> str:
+    """The UTC minute of ``now``, so workers in different timezones share one Redis bucket per minute."""
+    return _precise_minute(now.astimezone(timezone.utc))
 
 
 def _shared_usage_key(model_group: str, deployment_id: str, minute: str, kind: Literal["tpm", "rpm"]) -> str:
@@ -273,15 +278,15 @@ class LowestLatencyLoggingHandler(CustomLogger):
         request_count_dict: Final = (
             await self.router_cache.async_get_cache(key=f"{model_group}_map", parent_otel_span=parent_otel_span) or {}
         )
-        minute: Final = _precise_minute(self.clock())
-        shared: Final = await self._async_shared_usage(model_group, deployments, minute)
+        now: Final = self.clock()
+        shared: Final = await self._async_shared_usage(model_group, deployments, _shared_minute(now))
         return self._get_available_deployments(
             model_group,
             [deployment for deployment in deployments if _within_shared_limits(deployment, shared, input_tokens)],
             request_kwargs,
             request_count_dict,
             input_tokens=input_tokens,
-            usage_minute=minute,
+            usage_minute=_precise_minute(now),
         )
 
     @with_service_target(ROUTER_USAGE_TARGET)
@@ -322,7 +327,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 """
                 latency_key: Final = f"{model_group}_map"
 
-                precise_minute: Final = _precise_minute(self.clock())
+                now: Final = self.clock()
+                precise_minute: Final = _precise_minute(now)
 
                 response_ms = end_time - start_time
                 if isinstance(response_ms, timedelta):
@@ -410,7 +416,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 self.router_cache.set_cache(
                     key=latency_key, value=request_count_dict, ttl=self.routing_args.ttl
                 )  # reset map within window
-                self._increment_shared_usage(model_group, id, precise_minute, total_tokens)
+                self._increment_shared_usage(model_group, id, _shared_minute(now), total_tokens)
 
                 ### TESTING ###
                 if self.test_flag:
@@ -529,7 +535,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 """
                 latency_key: Final = f"{model_group}_map"
 
-                precise_minute: Final = _precise_minute(self.clock())
+                now: Final = self.clock()
+                precise_minute: Final = _precise_minute(now)
 
                 response_ms = end_time - start_time
                 if isinstance(response_ms, timedelta):
@@ -620,7 +627,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 await self.router_cache.async_set_cache(
                     key=latency_key, value=request_count_dict, ttl=self.routing_args.ttl
                 )  # reset map within window
-                await self._async_increment_shared_usage(model_group, id, precise_minute, total_tokens)
+                await self._async_increment_shared_usage(model_group, id, _shared_minute(now), total_tokens)
 
                 ### TESTING ###
                 if self.test_flag:
@@ -787,9 +794,9 @@ class LowestLatencyLoggingHandler(CustomLogger):
 
         parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(request_kwargs)
         request_count_dict = self.router_cache.get_cache(key=latency_key, parent_otel_span=parent_otel_span) or {}
-        minute: Final = _precise_minute(self.clock())
+        now: Final = self.clock()
         input_tokens: Final = _input_tokens(messages, input, healthy_deployments)
-        shared: Final = self._shared_usage(model_group, healthy_deployments, minute)
+        shared: Final = self._shared_usage(model_group, healthy_deployments, _shared_minute(now))
 
         return self._get_available_deployments(
             model_group,
@@ -801,5 +808,5 @@ class LowestLatencyLoggingHandler(CustomLogger):
             request_kwargs,
             request_count_dict,
             input_tokens=input_tokens,
-            usage_minute=minute,
+            usage_minute=_precise_minute(now),
         )

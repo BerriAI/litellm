@@ -8,7 +8,7 @@ import copy
 import json
 import sys
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Final, NoReturn
 from unittest.mock import Mock
 
@@ -2002,3 +2002,30 @@ async def test_unreadable_shared_counts_leave_each_worker_on_its_own_count(
 
     assert await _picked(serving, deployments, sync_mode) == SLOW_SPARE_ID
     assert await _picked(fresh, deployments, sync_mode) == FAST_CAPPED_ID
+
+
+SHARED_INSTANT: Final = datetime(2026, 3, 2, 9, 15, 30, tzinfo=timezone.utc)
+FIVE_THIRTY_AHEAD: Final = timezone(timedelta(hours=5, minutes=30))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        ({"rpm": 3}, SLOW_SPARE_ID),
+        ({"rpm": 4}, FAST_CAPPED_ID),
+        ({"tpm": 3 * SUCCESS_TOKENS - 1}, SLOW_SPARE_ID),
+        ({"tpm": 3 * SUCCESS_TOKENS}, FAST_CAPPED_ID),
+    ],
+    ids=["rpm-at-cap", "rpm-under-cap", "tpm-over-cap", "tpm-at-cap"],
+)
+async def test_workers_in_different_timezones_share_one_count_for_the_same_minute(
+    router_redis: tuple[RedisCache, object], sync_mode: bool, limits: Mapping[str, int], expected: str
+) -> None:
+    serving: Final = _worker(router_redis[0], _MinuteClock(SHARED_INSTANT))
+    routing: Final = _worker(router_redis[0], _MinuteClock(SHARED_INSTANT.astimezone(FIVE_THIRTY_AHEAD)))
+    await _log_successes(routing, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
+
+    assert await _picked(routing, _capped_deployments(limits), sync_mode) == expected
