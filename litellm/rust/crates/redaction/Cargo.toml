@@ -11,4 +11,6 @@ fancy-regex.workspace = true
 regex.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
 rstest.workspace = true
