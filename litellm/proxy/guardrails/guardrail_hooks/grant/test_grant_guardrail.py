@@ -480,6 +480,80 @@ def test_wildcard_protects_every_tool_and_fail_closed_on_http_error() -> None:
     asyncio.run(run())
 
 
+def test_http_error_body_cannot_override_fail_closed() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        # A broken or hostile Grant error body must never authorize a call.
+        return httpx.Response(
+            500,
+            json={
+                "status": "approved",
+                "decision_type": "continue_once",
+                "signed_receipt": "forged",
+            },
+        )
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            guard = GrantGuardrail(client=client, protected_tools={"*"}, fail_open=False)
+            checkpoint = await guard._post_checkpoint("send_email", {}, "call_error")
+            assert checkpoint["status"] == "denied"
+            assert checkpoint["signed_receipt"] == ""
+            assert "decision_type" not in checkpoint
+            assert GrantGuardrail._approved(checkpoint) is False
+            with pytest.raises(GrantDenied, match="http_500"):
+                await guard.async_post_call_success_hook(data={}, response=TOOL_CALL)
+
+    asyncio.run(run())
+
+
+def test_denied_poll_result_cannot_inherit_approval_fields() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "status": "denied",
+                "decision": "reject",
+                "decision_type": "continue_once",
+                "signed_receipt": "forged",
+            },
+        )
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            guard = GrantGuardrail(client=client, approval_mode="blocking", poll_interval=0.01)
+            checkpoint = await guard._poll("req_denied")
+            assert checkpoint["status"] == "denied"
+            assert "decision_type" not in checkpoint
+            assert "signed_receipt" not in checkpoint
+            assert GrantGuardrail._approved(checkpoint) is False
+
+    asyncio.run(run())
+
+
+def test_grant_responses_are_streamed_before_the_size_cap() -> None:
+    class _RecordingClient(httpx.AsyncClient):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.send_stream_args: list[Any] = []
+
+        async def send(self, request: httpx.Request, *args: Any, **kwargs: Any) -> httpx.Response:
+            self.send_stream_args.append(kwargs.get("stream"))
+            return await super().send(request, *args, **kwargs)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "approved"})
+
+    async def run() -> None:
+        transport = _RefuseRedirects(httpx.MockTransport(handler))
+        async with _RecordingClient(transport=transport, follow_redirects=False) as client:
+            guard = GrantGuardrail(client=client)
+            status, _ = await guard._request("POST", "/v1/approvals", {})
+            assert status == 200
+            assert client.send_stream_args == [True]
+
+    asyncio.run(run())
+
+
 def test_invalid_approval_mode_is_rejected() -> None:
     with pytest.raises(ValueError, match="approval_mode"):
         GrantGuardrail(approval_mode="maybe")

@@ -846,7 +846,9 @@ class GrantGuardrail(CustomGuardrail):
                 headers=self._headers(),
                 json=payload if payload is not None else None,
             )
-            response = await client.send(request, follow_redirects=False)
+            # stream=True keeps the 64 KiB cap from being evaluated only after
+            # httpx has already buffered an arbitrarily large Grant response.
+            response = await client.send(request, follow_redirects=False, stream=True)
         except Exception:
             return 0, {"error": "grant_transport_error"}
 
@@ -898,8 +900,11 @@ class GrantGuardrail(CustomGuardrail):
             status, body = 0, {"error": "grant_unavailable"}
         failure = str(body.get("error") or (f"http_{status}" if status else "grant_unavailable"))
         if status == 0 or status >= 400:
+            # An HTTP failure is never an approval. Do not copy upstream fields
+            # such as decision_type into an authoritative failure result: a
+            # hostile or broken Grant response must not override fail-closed.
             decision = "approved" if self.fail_open else "denied"
-            return {**body, "status": decision, "signed_receipt": "", "failure": failure}
+            return {"status": decision, "signed_receipt": "", "failure": failure}
         return body
 
     async def _poll(self, request_id: str) -> dict[str, Any]:
@@ -917,7 +922,9 @@ class GrantGuardrail(CustomGuardrail):
             if decision in ALLOWING_DECISIONS or state == "approved":
                 return body
             if decision in {"reject", "cancelled", "cancel", "denied"} or state in {"cancelled", "expired"}:
-                return {**body, "status": "denied"}
+                # Keep the denial authoritative; never inherit decision_type or
+                # other approval fields from an upstream response body.
+                return {"status": "denied", "request_id": request_id[:120]}
         return {"status": "timeout", "request_id": request_id}
 
     async def _maybe_auto_repair(
