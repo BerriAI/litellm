@@ -40,6 +40,7 @@ pub struct ObjectPermission {
     pub apps: Vec<String>,
     pub mcp_auth_profiles: Option<RawJson>,
 }
+
 pub(super) async fn find_object_permission(
     executor: impl PgExecutor<'_>,
     object_permission_id: &str,
