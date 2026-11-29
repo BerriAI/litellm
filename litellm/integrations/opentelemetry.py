@@ -403,7 +403,7 @@ def _provider_owns_exporter(exporter: "str | _SpanExporter") -> bool:
 class OpenTelemetryConfig:
     exporter: str | SpanExporter = "console"
     endpoint: str | None = None
-    headers: str | None = None
+    headers: str | None = field(default=None, repr=False)
     enable_metrics: bool = False
     enable_events: bool = False
     service_name: str | None = None

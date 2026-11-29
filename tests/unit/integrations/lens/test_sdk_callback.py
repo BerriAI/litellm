@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 from typing import Final
 
@@ -100,20 +101,23 @@ async def test_lens_callback_skips_proxy_failure_export_for_an_opted_out_team(
 async def test_lens_callback_queues_async_exports_until_flushed(
     monkeypatch: pytest.MonkeyPatch,
     requests_mock: requests_mock.Mocker,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setenv("LENS_URL", "https://lens.example")
     monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
     monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "3600000")
     endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
-    callback: Final = LensLogger()
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+        callback: Final = LensLogger()
+        await callback.async_log_success_event(
+            {"litellm_params": {"metadata": {}}, "standard_logging_object": {"metadata": {}}},
+            None,
+            datetime(2026, 1, 1, tzinfo=timezone.utc),
+            datetime(2026, 1, 1, second=1, tzinfo=timezone.utc),
+        )
 
-    await callback.async_log_success_event(
-        {"litellm_params": {"metadata": {}}, "standard_logging_object": {"metadata": {}}},
-        None,
-        datetime(2026, 1, 1, tzinfo=timezone.utc),
-        datetime(2026, 1, 1, second=1, tzinfo=timezone.utc),
-    )
-
+    assert "OTEL config settings=" in caplog.text
+    assert "test-tracing-key" not in caplog.text
     assert endpoint.call_count == 0
     assert callback._tracer_provider.force_flush()
     assert endpoint.call_count == 1
