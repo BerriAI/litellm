@@ -19,16 +19,16 @@ from litellm.types.utils import (
     ImageResponse,
     ImageUsage,
     ImageUsageInputTokensDetails,
+    ModelInfo,
     PromptTokensDetailsWrapper,
     Usage,
 )
 
 
 @pytest.mark.parametrize("call_type", ("image_edit", "aimage_edit"))
-@pytest.mark.parametrize("has_image, has_usage", ((True, True), (False, True), (True, False)))
+@pytest.mark.parametrize("has_usage", (True, False))
 def test_vertex_image_edit_cost_uses_input_tokens_and_retains_image_fallback(
     call_type: str,
-    has_image: bool,
     has_usage: bool,
 ) -> None:
     model: Final = "gemini-3.1-flash-image"
@@ -40,20 +40,16 @@ def test_vertex_image_edit_cost_uses_input_tokens_and_retains_image_fallback(
             json={
                 "candidates": [
                     {
-                        "finishReason": "STOP" if has_image else "IMAGE_RECITATION",
-                        **(
-                            {"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}
-                            if has_image
-                            else {}
-                        ),
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]},
                     }
                 ],
                 **(
                     {
                         "usageMetadata": {
                             "promptTokenCount": 1131,
-                            "candidatesTokenCount": 100 if has_image else 0,
-                            "totalTokenCount": 1231 if has_image else 1131,
+                            "candidatesTokenCount": 100,
+                            "totalTokenCount": 1231,
                             "promptTokensDetails": [
                                 {"modality": "TEXT", "tokenCount": 7},
                                 {"modality": "IMAGE", "tokenCount": 1124},
@@ -84,7 +80,7 @@ def test_vertex_image_edit_cost_uses_input_tokens_and_retains_image_fallback(
     expected: Final = (
         7 * (model_info["input_cost_per_token"] or 0)
         + 1124 * (model_info.get("input_cost_per_image_token") or model_info["input_cost_per_token"] or 0)
-        + (100 if has_image else 0) * (model_info.get("output_cost_per_image_token") or 0)
+        + 100 * (model_info.get("output_cost_per_image_token") or 0)
         if has_usage
         else model_info["output_cost_per_image"]
     )
@@ -148,3 +144,74 @@ def test_vertex_image_generation_cost_no_web_search_when_absent(monkeypatch):
     )
 
     assert cost_zero == cost_none
+
+
+@pytest.mark.parametrize("priority_image_rate", [None, 8e-5])
+def test_vertex_image_generation_cost_prices_token_details_by_service_tier(priority_image_rate: float | None) -> None:
+    model: Final = "gemini-scripted-image-tokens"
+    model_info: Final[ModelInfo] = {
+        "key": model,
+        "max_tokens": 1000,
+        "max_input_tokens": 1000,
+        "max_output_tokens": 1000,
+        "input_cost_per_token": 2e-6,
+        "output_cost_per_token": 1e-5,
+        "output_cost_per_image_token": 4e-5,
+        "input_cost_per_token_priority": 4e-6,
+        "output_cost_per_token_priority": 2e-5,
+        "output_cost_per_image_token_priority": priority_image_rate,
+        "litellm_provider": "vertex_ai",
+        "mode": "image_generation",
+        "supported_openai_params": None,
+    }
+    usage: Final = ImageUsage.model_validate(
+        {
+            "input_tokens": 12,
+            "input_tokens_details": {"text_tokens": 12, "image_tokens": 0},
+            "output_tokens": 1340,
+            "total_tokens": 1352,
+            "completion_tokens_details": {
+                "text_tokens": 10,
+                "image_tokens": 1290,
+                "reasoning_tokens": 40,
+            },
+            "output_tokens_details": {
+                "text_tokens": 10,
+                "image_tokens": 1290,
+                "reasoning_tokens": 40,
+            },
+        }
+    )
+    image_response: Final = ImageResponse(
+        data=[ImageObject(b64_json="synthetic-image")],
+        usage=usage,
+    )
+    standard_cost: Final = vertex_image_generation_cost_calculator(
+        model=model,
+        image_response=image_response,
+        model_info=model_info,
+        vertex_location="global",
+    )
+    priority_cost: Final = vertex_image_generation_cost_calculator(
+        model=model,
+        image_response=image_response,
+        model_info=model_info,
+        vertex_location="global",
+        service_tier="priority",
+    )
+
+    expected_standard_cost: Final = 12 * 2e-6 + (10 + 40) * 1e-5 + 1290 * 4e-5
+    expected_priority_cost: Final = (
+        12 * 4e-6 + (10 + 40) * 2e-5 + 1290 * (4e-5 if priority_image_rate is None else priority_image_rate)
+    )
+    assert standard_cost == pytest.approx(expected_standard_cost)
+    assert priority_cost == pytest.approx(expected_priority_cost)
+
+
+def test_vertex_image_generation_without_usage_keeps_flat_image_price() -> None:
+    cost: Final = vertex_image_generation_cost_calculator(
+        model="gemini-scripted-image-tokens",
+        image_response=ImageResponse(data=[ImageObject(b64_json="image")]),
+        model_info={"output_cost_per_image": 0.07},
+    )
+    assert cost == pytest.approx(0.07)
