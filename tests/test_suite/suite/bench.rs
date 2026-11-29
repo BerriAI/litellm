@@ -220,3 +220,88 @@ async fn incomplete_attestation_is_rejected() {
     );
     assert!(!dir.join("report/report.toml").exists());
 }
+
+mod sql_checks {
+    use ::xtask::bench_outbox::TargetPolicy;
+    use litellm_test_suite::pg::TestDb;
+    use litellm_test_suite::sql_checks::{BacklogArgs, backlog, run_backlog};
+
+    fn flags(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn backlog_arguments_default_to_the_bench_policy_and_refuse_unknown_input() {
+        let args = BacklogArgs::parse(&flags(&[
+            "backlog",
+            "--db-url",
+            "postgres://h/litellm_bench_x",
+        ]))
+        .unwrap();
+        assert_eq!(args.policy, TargetPolicy::BenchDatabase);
+        let owned = BacklogArgs::parse(&flags(&[
+            "backlog",
+            "--db-url",
+            "postgres://h/litellm_rust_t",
+            "--policy",
+            "owned-test-case",
+        ]))
+        .unwrap();
+        assert_eq!(owned.policy, TargetPolicy::OwnedTestCase);
+        for bad in [
+            &["backlog"][..],
+            &["other", "--db-url", "postgres://h/x"],
+            &[
+                "backlog",
+                "--db-url",
+                "postgres://h/x",
+                "--policy",
+                "anything",
+            ],
+            &["backlog", "--db-url", "postgres://h/x", "--extra", "1"],
+        ] {
+            assert!(BacklogArgs::parse(&flags(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bench_policy_refuses_a_case_database_and_the_maintenance_database() {
+        let db = TestDb::fresh("bench_sql_checks_policy").unwrap();
+        let args = BacklogArgs::parse(&flags(&["backlog", "--db-url", &db.url()])).unwrap();
+        assert!(run_backlog(&args).await.is_err());
+        let maintenance = BacklogArgs::parse(&flags(&[
+            "backlog",
+            "--db-url",
+            "postgres://h/litellm_rust_test",
+            "--policy",
+            "owned-test-case",
+        ]))
+        .unwrap();
+        assert!(run_backlog(&maintenance).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn owned_test_case_policy_reads_a_case_database() {
+        let db = TestDb::fresh("bench_sql_checks_owned").unwrap();
+        let args = BacklogArgs::parse(&flags(&[
+            "backlog",
+            "--db-url",
+            &db.url(),
+            "--policy",
+            "owned-test-case",
+        ]))
+        .unwrap();
+        let counts = run_backlog(&args).await.unwrap();
+        assert_eq!((counts.uncertain, counts.old_non_terminal), (0, 0));
+        assert_eq!(counts.to_toml(), "uncertain = 0\nold_non_terminal = 0\n");
+    }
+
+    #[tokio::test]
+    async fn backlog_counts_nothing_on_a_fresh_ledger() {
+        let db = TestDb::fresh("bench_sql_checks_empty").unwrap();
+        let pool = db.pool().await.unwrap();
+        let counts = backlog(&pool).await.unwrap();
+        pool.close().await;
+        assert_eq!((counts.uncertain, counts.old_non_terminal), (0, 0));
+    }
+}
