@@ -34,6 +34,7 @@ litellm-host.workspace = true
 litellm-http.workspace = true
 litellm-llms.workspace = true
 litellm-model-catalog.workspace = true
+indexmap = { version = "2.14.0", features = ["serde"] }
 litellm-router-core.workspace = true
 litellm-redis-store.workspace = true
 litellm-cache.workspace = true

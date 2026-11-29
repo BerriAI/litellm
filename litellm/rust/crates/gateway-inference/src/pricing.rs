@@ -42,6 +42,7 @@ use litellm_token_counter::TokenCounter;
 use serde_json::{Map, Value};
 
 use crate::Error;
+use crate::registered::{Registered, Registrations};
 
 const RENAMED_MODELS: [&str; 6] = [
     "gpt-35-turbo",
@@ -60,22 +61,31 @@ const CUSTOM_PRICING_KEYS_OUTSIDE_PRICES: [&str; 4] = [
     "search_queries_cost_per_query",
 ];
 
-/// Prices a call over the cost map installed when it is priced, with no discount or margin config.
+/// Prices a call over the cost map installed when it is priced with every deployment's rows registered on top, with
+/// no discount or margin config.
 pub(crate) struct CostMapPricing {
     cost_map: Arc<ArcSwap<CostMap>>,
-    /// The cost map last priced over and how it is read, read again once another is installed.
+    registrations: Arc<dyn Registrations>,
+    deployments: Vec<Arc<Deployment>>,
+    /// The table last priced over and how it is read, built again once another cost map is installed.
     read: ArcSwapOption<Read>,
 }
 
 struct Read {
-    cost_map: Arc<CostMap>,
+    registered: Registered,
     context: PricingContext,
 }
 
 impl CostMapPricing {
-    pub(crate) fn new(cost_map: Arc<ArcSwap<CostMap>>) -> Self {
+    pub(crate) fn new(
+        cost_map: Arc<ArcSwap<CostMap>>,
+        registrations: Arc<dyn Registrations>,
+        deployments: Vec<Arc<Deployment>>,
+    ) -> Self {
         Self {
             cost_map,
+            registrations,
+            deployments,
             read: ArcSwapOption::empty(),
         }
     }
@@ -83,13 +93,13 @@ impl CostMapPricing {
     fn read(&self) -> Arc<Read> {
         let cost_map = self.cost_map.load_full();
         if let Some(read) = self.read.load_full()
-            && Arc::ptr_eq(&read.cost_map, &cost_map)
+            && Arc::ptr_eq(read.registered.cost_map(), &cost_map)
         {
             return read;
         }
         let read = Arc::new(Read {
             context: context(cost_map.catalog()),
-            cost_map,
+            registered: Registered::new(cost_map, self.registrations.as_ref(), &self.deployments),
         });
         self.read.store(Some(read.clone()));
         read
@@ -119,7 +129,7 @@ fn context(catalog: &Catalog) -> PricingContext {
 impl Pricing for CostMapPricing {
     fn price(&self, call: &PricedCall) -> Option<Receipt> {
         let read = self.read();
-        let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
+        let lookup = CostLookup::new(&read.registered, &read.context);
         price_call(&lookup, call, jiff::Timestamp::now())
     }
 
@@ -299,6 +309,18 @@ pub(crate) fn identity(
 }
 
 #[cfg(test)]
+impl CostMapPricing {
+    /// Prices over `cost_map` with nothing registered on top
+    fn over(cost_map: Arc<ArcSwap<CostMap>>) -> Self {
+        Self::new(
+            cost_map,
+            Arc::new(crate::registered::NoRegistrations),
+            Vec::new(),
+        )
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use litellm_cost::query::{Modalities, TokenUsage, WebSearchUse};
     use litellm_model_catalog::IntegrityLimits;
@@ -333,6 +355,65 @@ mod tests {
         }
     }
 
+    /// Registers one row, `claude-registered`, at twice the input and output rates of the installed map's
+    /// `claude-opus-5-5`, so a test can tell which map the rows were built over
+    struct TwiceOpus;
+
+    impl crate::registered::Registrations for TwiceOpus {
+        fn rows(
+            &self,
+            cost_map: &CostMap,
+            _: &[Arc<Deployment>],
+        ) -> Vec<crate::registered::RegisteredRow> {
+            let opus = cost_map.catalog().get("claude-opus-5-5").unwrap();
+            let rate = |key: &str| json!(2.0 * opus[key].as_f64().unwrap());
+            let fields: Map<String, Value> = [
+                ("litellm_provider", json!("anthropic")),
+                ("mode", json!("chat")),
+                ("input_cost_per_token", rate("input_cost_per_token")),
+                ("output_cost_per_token", rate("output_cost_per_token")),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect();
+            vec![crate::registered::RegisteredRow {
+                key: "claude-registered".to_owned(),
+                written: fields.keys().cloned().collect(),
+                fields,
+            }]
+        }
+    }
+
+    /// A call is priced over the rows registered on top of the installed map, and a newer map has them built again
+    #[rstest]
+    fn a_registered_row_prices_a_call_and_follows_the_installed_map() {
+        let installed = Arc::new(ArcSwap::from_pointee(
+            CostMap::read(
+                br#"{"claude-opus-5-5": {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.01}}"#,
+                None,
+                IntegrityLimits::UNCHECKED,
+            )
+            .unwrap(),
+        ));
+        let pricing = CostMapPricing::new(installed.clone(), Arc::new(TwiceOpus), Vec::new());
+        let before = pricing.price(&call("claude-registered")).unwrap().total;
+
+        installed.store(Arc::new(
+            CostMap::read(
+                br#"{"claude-opus-5-5": {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 0.002, "output_cost_per_token": 0.02}}"#,
+                None,
+                IntegrityLimits::UNCHECKED,
+            )
+            .unwrap(),
+        ));
+        let after = pricing.price(&call("claude-registered")).unwrap().total;
+
+        assert_eq!(
+            (before, after),
+            (1000.0 * 0.002 + 100.0 * 0.02, 1000.0 * 0.004 + 100.0 * 0.04)
+        );
+    }
+
     const TEXT: &str = "The quick brown fox jumps over the lazy dog. \u{dc}n\u{ef}c\u{f8}d\u{e9} and code: `fn main() { println!(\"hi\"); }` with numbers 1234567890 and JSON {\"a\": [1, 2, 3]}.";
     const TOOL_CALL: &str = r#"{"function":{"arguments":"{\"location\": \"Paris\"","name":"get_weather"},"id":"toolu_01","type":"function"}"#;
 
@@ -350,7 +431,7 @@ mod tests {
         #[case] text: String,
         #[case] tokens: u64,
     ) {
-        let pricing = CostMapPricing::new(Arc::new(ArcSwap::from_pointee(CostMap::bundled())));
+        let pricing = CostMapPricing::over(Arc::new(ArcSwap::from_pointee(CostMap::bundled())));
 
         assert_eq!(
             pricing.output_count().unwrap().count(model, &text),
@@ -365,7 +446,7 @@ mod tests {
         let row = cost_map.catalog().get("claude-opus-5-5").unwrap();
         let rate = |key: &str| row[key].as_f64().unwrap();
         let listed = 1000.0 * rate("input_cost_per_token") + 100.0 * rate("output_cost_per_token");
-        let pricing = CostMapPricing::new(Arc::new(ArcSwap::from_pointee(cost_map)));
+        let pricing = CostMapPricing::over(Arc::new(ArcSwap::from_pointee(cost_map)));
 
         let receipt = pricing.price(&call("claude-opus-5-5")).unwrap();
 
@@ -411,7 +492,7 @@ mod tests {
         let row = cost_map.catalog().get(row).unwrap();
         let rate = |key: &str| row[key].as_f64().unwrap();
         let listed = 1000.0 * rate("input_cost_per_token") + 100.0 * rate("output_cost_per_token");
-        let pricing = CostMapPricing::new(Arc::new(ArcSwap::from_pointee(cost_map)));
+        let pricing = CostMapPricing::over(Arc::new(ArcSwap::from_pointee(cost_map)));
 
         let receipt = pricing
             .price(&mantle_call(model, region, call(model).usage))
@@ -438,7 +519,7 @@ mod tests {
             .unwrap()["search_context_cost_per_query"]["search_context_size_medium"]
             .as_f64()
             .unwrap();
-        let pricing = CostMapPricing::new(Arc::new(ArcSwap::from_pointee(cost_map)));
+        let pricing = CostMapPricing::over(Arc::new(ArcSwap::from_pointee(cost_map)));
         let without = pricing
             .price(&mantle_call(model, "us-east-1", call(model).usage))
             .unwrap();
@@ -461,7 +542,7 @@ mod tests {
     #[rstest]
     fn a_call_is_priced_over_the_cost_map_installed_last() {
         let installed = Arc::new(ArcSwap::from_pointee(CostMap::bundled()));
-        let pricing = CostMapPricing::new(installed.clone());
+        let pricing = CostMapPricing::over(installed.clone());
         pricing.price(&call("claude-opus-5-5")).unwrap();
         installed.store(Arc::new(
             CostMap::read(
@@ -610,7 +691,7 @@ mod tests {
         )
         .unwrap();
         let installed = Arc::new(ArcSwap::from_pointee(cost_map));
-        let pricing = CostMapPricing::new(installed.clone());
+        let pricing = CostMapPricing::over(installed.clone());
         let cost_map = installed.load_full();
         let catalog = cost_map.catalog();
         let deployment = deployment(params, json!({"id": "deployment-1"}));
@@ -711,7 +792,7 @@ mod tests {
         )
         .unwrap();
         let installed = Arc::new(ArcSwap::from_pointee(cost_map));
-        let pricing = CostMapPricing::new(installed.clone());
+        let pricing = CostMapPricing::over(installed.clone());
         let tools = match searches {
             true => json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
             false => json!({}),

@@ -17,6 +17,8 @@ mod ocr;
 mod pricing;
 mod rate_limited;
 pub mod record;
+mod registered;
+mod registrations;
 mod request;
 pub mod routing;
 mod routing_cache;
@@ -38,6 +40,7 @@ use litellm_inference_messages::{MessagesRoute, MessagesSettings};
 use litellm_inference_ocr::OcrRoute;
 use litellm_llms::base_llm::ocr::{handler::OcrClient, settings::OcrSettings};
 use litellm_model_catalog::CostMap;
+use litellm_router_core::registry::DeploymentFilter;
 use litellm_secrets::source::SecretSource;
 
 pub use asked::call_type;
@@ -161,7 +164,12 @@ impl<H: Host> Gateway<H> {
         let provider = resources.pool.client(&http, ClientVariant::Provider)?;
         let auth = resources.auth.clone();
         let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::bundled()));
-        let pricing = Arc::new(pricing::CostMapPricing::new(cost_map.clone()));
+        let deployments = router.registry().deployments(&DeploymentFilter::default());
+        let pricing = Arc::new(pricing::CostMapPricing::new(
+            cost_map.clone(),
+            Arc::new(registrations::DeploymentRegistrations),
+            deployments,
+        ));
         Ok(Self {
             host,
             cache: None,

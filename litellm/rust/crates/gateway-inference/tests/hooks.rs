@@ -188,6 +188,8 @@ fn ended(outcome: &str, prompt: u64, completion: u64, cached: u64) -> Value {
                 "output_image_count": null}},
         "LoggedModelGroup": {"rejected": null, "value": "public/model", "error_type": null,
             "error_text": null},
+        "Cost": {"rejected": null, "response_cost": 0.0, "zero_cost": null, "cost_finalized": null,
+            "response_cost_failure_debug_info": null, "failure_row_response_cost": null},
     })
 }
 
@@ -251,10 +253,10 @@ fn pricing_test_model() -> Value {
 #[rstest]
 #[case::a_complete_answer(false, pricing_test_model(), Some(8.0 * 0.001 + 100.0 * 0.0001 + 14.0 * 0.01))]
 #[case::a_stream_read_to_its_end(true, pricing_test_model(), Some(3.0 * 0.001 + 5.0 * 0.01))]
-#[case::a_model_the_cost_map_does_not_price(
+#[case::a_model_the_cost_map_does_not_name(
     false,
     json!({"other-model": {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.01}}),
-    None
+    Some(0.0)
 )]
 #[tokio::test]
 async fn the_success_log_reads_the_price_of_what_the_call_used(
@@ -309,7 +311,7 @@ async fn a_stream_the_client_drops_after_its_first_event_is_logged_once_with_wha
     drop(body);
 
     let seen = recording.seen(4).await;
-    let mut disconnected = ended("success", 3, 1, 0);
+    let mut disconnected = ended("success", 3, 5, 0);
     disconnected["FailedWith"] = Value::from("ClientDisconnected");
     assert_eq!(
         (hooks(&seen), seen.last().map(|(_, read)| read.clone())),
