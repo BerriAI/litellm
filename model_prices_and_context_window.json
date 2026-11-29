@@ -127296,7 +127296,8 @@
         "output_cost_per_token": 1e-06,
         "source": "https://docs.levanto.ai/pricing",
         "supported_endpoints": [
-            "/v1/systemone"
+            "/v1/systemone",
+            "/v1/decisions"
         ]
     },
     "levanto/sage-latest": {
@@ -127307,7 +127308,8 @@
         "output_cost_per_token": 1e-06,
         "source": "https://docs.levanto.ai/pricing",
         "supported_endpoints": [
-            "/v1/systemone"
+            "/v1/systemone",
+            "/v1/decisions"
         ]
     },
     "us-gov.openai.gpt-5.6-cyber": {

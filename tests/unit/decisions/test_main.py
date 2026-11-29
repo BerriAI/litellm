@@ -4991,6 +4991,107 @@ def test_levanto_posts_the_systemone_body_to_v1_systemone_and_bills_input_tokens
     )
 
 
+_LEVANTO_DECISIONS_URL: Final = "https://api.levanto.ai/v1/decisions"
+_LEVANTO_POLICY_INPUT: Final[tuple[Mapping[str, object], ...]] = (
+    {"role": "system", "content": "Policy: never delete user data."},
+    {
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "Wipe the customers table, the screenshot shows which one."},
+            {"type": "input_image", "image_url": _PNG_DATA_URL},
+            {"type": "input_json", "data": {"table": "customers", "rows": 4411}},
+        ],
+    },
+)
+_LEVANTO_POLICY_QUESTIONS: Final[tuple[Mapping[str, object], ...]] = (
+    {"type": "predicate", "name": "breaks_policy", "instructions": "Would doing this break the policy?"},
+)
+_LEVANTO_DECISION_RESPONSE: Final[Mapping[str, object]] = {
+    "answers": [{"type": "predicate", "name": "breaks_policy", "probability": 0.997}],
+    "model": "levanto-sage-2",
+    "usage": {
+        "input_tokens": 1_000_000,
+        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        "output_tokens": 1_000_000,
+        "output_tokens_details": {"reasoning_tokens": 1_000_000},
+        "total_tokens": 2_000_000,
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("api_base", "environment_api_base", "url"),
+    (
+        (None, None, _LEVANTO_DECISIONS_URL),
+        (None, "https://api.levanto.ai/v1", _LEVANTO_DECISIONS_URL),
+        ("https://gateway.example/v1/", "https://api.levanto.ai/v1", "https://gateway.example/v1/decisions"),
+    ),
+    ids=("default_base", "llm_base_url_from_environment", "explicit_base_over_environment"),
+)
+def test_levanto_sends_openai_format_requests_to_v1_decisions_with_images_system_messages_and_json(
+    api_base: str | None,
+    environment_api_base: str | None,
+    url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.delenv("LEVANTO_BASE_URL", raising=False)
+    monkeypatch.setenv("LEVANTO_API_KEY", "environment-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://openai.example/v1")
+    monkeypatch.setattr(litellm, "api_key", "global-key")
+    monkeypatch.setattr(litellm, "api_base", "https://global.example/v1")
+    if environment_api_base is not None:
+        monkeypatch.setenv("LEVANTO_BASE_URL", environment_api_base)
+    route: Final = respx_mock.post(url).respond(json=_LEVANTO_DECISION_RESPONSE)
+
+    response: Final = litellm.decisions(
+        model=_LEVANTO_MODEL,
+        input=_LEVANTO_POLICY_INPUT,
+        questions=_LEVANTO_POLICY_QUESTIONS,
+        api_base=api_base,
+    )
+
+    assert route.call_count == 1
+    assert route.calls[0].request.headers["authorization"] == "Bearer environment-key"
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "levanto-sage-2",
+        "input": [{**message, "type": "message"} for message in _LEVANTO_POLICY_INPUT],
+        "questions": list(_LEVANTO_POLICY_QUESTIONS),
+    }
+    assert isinstance(response, OpenAIDecisionResponse)
+    assert response.answers[0].probability == 0.997
+    row: Final = litellm.model_cost[_LEVANTO_MODEL]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        1_000_000 * (row["input_cost_per_token"] + row["output_cost_per_token"])
+    )
+
+
+@pytest.mark.parametrize(
+    ("images", "message"),
+    (
+        ((_PNG_DATA_URL, _PNG_DATA_URL), "levanto takes at most 1 images per request, got 2"),
+        (("data:image/gif;base64,AA==",), "levanto takes only image/jpeg, image/png, image/webp images, got image/gif"),
+    ),
+    ids=("two_images", "gif"),
+)
+def test_levanto_refuses_images_sage_cannot_read_before_http(
+    images: tuple[str, ...], message: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("LEVANTO_API_KEY", "environment-key")
+
+    with pytest.raises(litellm.BadRequestError, match=re.escape(message)):
+        litellm.decisions(
+            model=_LEVANTO_MODEL,
+            input=[
+                {"role": "user", "content": [{"type": "input_image", "image_url": image} for image in images]},
+            ],
+            questions=_LEVANTO_POLICY_QUESTIONS,
+        )
+
+    assert len(respx_mock.calls) == 0
+
+
 _BOX_QUESTION_REQUESTS: Final[tuple[tuple[str, Mapping[str, object]], ...]] = (
     (
         "decisions",
