@@ -179,12 +179,12 @@ async def _report_invalid_params(
     invalid: _InvalidParams,
     proxy_logging_obj: ProxyLogging | None,
     user_api_key_dict: UserAPIKeyAuth | None,
-    request_data: dict[str, object] | None,
+    request_data: dict[str, object] | None,  # mutable-ok: post_call_failure_hook takes request_data as a dict
 ) -> None:
     """Free what the pre-call hooks reserved, reported as a 400 so it counts as a client error."""
     if proxy_logging_obj is None or user_api_key_dict is None or request_data is None:
         return
-    await proxy_logging_obj.post_call_failure_hook(
+    await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict param
         user_api_key_dict=user_api_key_dict,
         original_exception=HTTPException(status_code=400, detail=invalid.reason),
         request_data=request_data,
@@ -225,9 +225,9 @@ def _served_version(agent: "AgentResponse", request: Request, original_method: s
 
 
 def _push_notification_url_error(url: str) -> str | None:
-    if urlparse(url).scheme != "https":
-        return "Push notification URL must use HTTPS"
     try:
+        if urlparse(url).scheme != "https":
+            return "Push notification URL must use HTTPS"
         validate_url(url)
     except (SSRFError, ValueError) as e:
         return str(e)

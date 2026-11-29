@@ -1887,6 +1887,7 @@ _UNSAFE_INLINE_PUSH_PARAMS: Final = (
     _inline_push_params(_WIRE_MESSAGE, "pushNotificationConfig", "https://169.254.169.254/latest/meta-data"),
     _inline_push_params(_WIRE_MESSAGE, "push_notification_config", "https://10.0.0.5/hook"),
     _inline_push_params(_A2A_10_MESSAGE, "taskPushNotificationConfig", "https://127.0.0.1/hook"),
+    _inline_push_params(_WIRE_MESSAGE, "pushNotificationConfig", "https://[not-an-ip/hook"),
 )
 
 
