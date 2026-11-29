@@ -127,6 +127,12 @@ class YoobAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 headers=raw_response.headers,
             )
 
+        if not json_contains(response_json, "text"):
+            raise YoobException(
+                message="Malformed Yoob audio transcription response: no `text` field",
+                status_code=raw_response.status_code,
+                headers=raw_response.headers,
+            )
         text: Final = require_get(response_json).get("text") or ""
         response: Final = (
             TranscriptionResponse(text=text)

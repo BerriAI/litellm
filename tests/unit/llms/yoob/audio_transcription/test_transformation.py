@@ -90,6 +90,21 @@ def test_parses_segments_language_and_duration():
     assert response["segments"][0]["emotion"] == "happy"
 
 
+def test_raises_on_a_json_response_without_text():
+    with pytest.raises(YoobException, match="no `text` field"):
+        YoobAudioTranscriptionConfig().transform_audio_transcription_response(
+            httpx.Response(200, json={"language": "english", "duration": 1.5})
+        )
+
+
+def test_keeps_an_empty_transcript_for_silent_audio():
+    response: Final = YoobAudioTranscriptionConfig().transform_audio_transcription_response(
+        httpx.Response(200, json={"text": "", "duration": 1.5})
+    )
+
+    assert response.text == ""
+
+
 def test_transcription_calls_the_yoob_endpoint(yoob_env: None):
     with respx.mock:
         route: Final = respx.post(_URL).mock(
