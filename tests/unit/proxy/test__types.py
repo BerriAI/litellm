@@ -9,6 +9,7 @@ from litellm.proxy._types import (
     BudgetNewRequest,
     ChangePasswordRequest,
     ConfigGeneralSettings,
+    DefaultInternalUserParams,
     GenerateKeyRequest,
     GenerateKeyResponse,
     KeyRequest,
@@ -35,6 +36,13 @@ from litellm.proxy._types import (
     UpdateUserRequestNoUserIDorEmail,
     UserAPIKeyAuth,
 )
+
+
+def test_default_internal_user_params_preserve_configured_limits() -> None:
+    limits: Final = {"tpm_limit": 12000, "rpm_limit": 120, "max_parallel_requests": 0}
+    defaults: Final = DefaultInternalUserParams.model_validate(limits)
+    assert defaults.model_dump(exclude_unset=True) == limits
+
 
 SERVER_ONLY_MARKERS = (
     "requires_fresh_policy",

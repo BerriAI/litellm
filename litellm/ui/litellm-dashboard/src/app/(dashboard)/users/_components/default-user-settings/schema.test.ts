@@ -5,6 +5,9 @@ import { defaultUserSettingsSchema, type DefaultUserSettingsFormValues } from ".
 const values = (overrides: Partial<DefaultUserSettingsFormValues> = {}): DefaultUserSettingsFormValues => ({
   user_role: "internal_user",
   max_budget: "",
+  tpm_limit: "",
+  rpm_limit: "",
+  max_parallel_requests: "",
   budget_duration: "",
   models: [],
   teams: [],
@@ -17,6 +20,22 @@ const issuesFor = (input: DefaultUserSettingsFormValues) => {
 };
 
 describe("defaultUserSettingsSchema", () => {
+  it("accepts whole-number rate limits, including zero", () => {
+    expect(
+      defaultUserSettingsSchema.safeParse(values({ tpm_limit: "12000", rpm_limit: "120", max_parallel_requests: "0" }))
+        .success,
+    ).toBe(true);
+  });
+
+  it("rejects negative, fractional, and non-numeric rate limits", () => {
+    const message = "Enter a non-negative whole number, or leave empty for unlimited";
+    expect(issuesFor(values({ tpm_limit: "-1", rpm_limit: "1.5", max_parallel_requests: "many" }))).toStrictEqual([
+      { path: ["tpm_limit"], message },
+      { path: ["rpm_limit"], message },
+      { path: ["max_parallel_requests"], message },
+    ]);
+  });
+
   it("accepts settings with no default teams", () => {
     expect(defaultUserSettingsSchema.safeParse(values()).success).toBe(true);
   });

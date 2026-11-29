@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -50,6 +50,9 @@ const SETTINGS: InternalUserSettings = {
   values: {
     user_role: "internal_user",
     max_budget: 100,
+    tpm_limit: 12000,
+    rpm_limit: 120,
+    max_parallel_requests: 4,
     budget_duration: "30d",
     models: ["gpt-5.2"],
     teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
@@ -60,6 +63,9 @@ const SETTINGS: InternalUserSettings = {
 const SAVED_BODY = {
   user_role: "internal_user",
   max_budget: 100,
+  tpm_limit: 12000,
+  rpm_limit: 120,
+  max_parallel_requests: 4,
   budget_duration: "30d",
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
@@ -115,6 +121,8 @@ describe("DefaultUserSettingsForm", () => {
 
     expect(await screen.findByText("Internal User")).toBeInTheDocument();
     expect(screen.getByText("100")).toBeInTheDocument();
+    expect(screen.getByText("12000")).toBeInTheDocument();
+    expect(screen.getByText("120")).toBeInTheDocument();
     expect(screen.getByText("monthly")).toBeInTheDocument();
     expect(screen.getByText("gpt-5.2")).toBeInTheDocument();
     expect(screen.getByText(/team-alpha/)).toBeInTheDocument();
@@ -188,6 +196,27 @@ describe("DefaultUserSettingsForm", () => {
       max_budget: 0.001,
       teams: [{ team_id: "team-alpha", max_budget_in_team: 0.002, user_role: "user" }],
     });
+  });
+
+  it("loads, edits, and clears default user rate limits", async () => {
+    const user = userEvent.setup();
+    const { updateSettings } = renderForm();
+    const expectedBody = { ...SAVED_BODY, tpm_limit: 0, rpm_limit: null, max_parallel_requests: 6 };
+
+    await enterEditMode(user);
+    const tpm = screen.getByRole("spinbutton", { name: "TPM Limit" });
+    const rpm = screen.getByRole("spinbutton", { name: "RPM Limit" });
+    const parallel = screen.getByRole("spinbutton", { name: "Max Parallel Requests" });
+    expect(tpm).toHaveValue(12000);
+    expect(rpm).toHaveValue(120);
+    expect(parallel).toHaveValue(4);
+
+    fireEvent.change(tpm, { target: { value: "0" } });
+    fireEvent.change(rpm, { target: { value: "" } });
+    fireEvent.change(parallel, { target: { value: "6" } });
+    await user.click(await saveButton());
+
+    await waitFor(() => expect(updateSettings).toHaveBeenCalledWith(expectedBody));
   });
 
   it("clears an emptied budget with null", async () => {

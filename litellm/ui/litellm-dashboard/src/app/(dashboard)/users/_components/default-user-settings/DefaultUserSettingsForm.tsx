@@ -34,6 +34,24 @@ const DEFAULT_TEAM_ROLE = "user";
 
 const NO_RESET = "never";
 
+const RATE_LIMIT_FIELDS = [
+  {
+    name: "tpm_limit",
+    labelKey: "users.editView.fields.tpmLimit",
+    descriptionKey: "users.defaultSettings.fields.tpmLimitDescription",
+  },
+  {
+    name: "rpm_limit",
+    labelKey: "users.editView.fields.rpmLimit",
+    descriptionKey: "users.defaultSettings.fields.rpmLimitDescription",
+  },
+  {
+    name: "max_parallel_requests",
+    labelKey: "users.defaultSettings.fields.maxParallelRequests",
+    descriptionKey: "users.defaultSettings.fields.maxParallelRequestsDescription",
+  },
+] as const;
+
 const BUDGET_DURATION_OPTIONS: readonly { value: string; labelKey: ParseKeys }[] = [
   { value: NO_RESET, labelKey: "users.defaultSettings.budgetDurations.noReset" },
   { value: "1h", labelKey: "users.defaultSettings.budgetDurations.hourly" },
@@ -228,6 +246,11 @@ const SettingsView = ({ values, roleOptions }: SettingsViewProps) => {
         {values.max_budget === "" ? notSet : values.max_budget}
       </ViewRow>
       <ViewRow label={t("users.defaultSettings.fields.resetBudget")}>{durationLabel}</ViewRow>
+      {RATE_LIMIT_FIELDS.map(({ name, labelKey }) => (
+        <ViewRow key={name} label={t(labelKey)}>
+          {values[name] === "" ? notSet : values[name]}
+        </ViewRow>
+      ))}
       <ViewRow label={t("users.defaultSettings.fields.models")}>
         {values.models.length === 0
           ? notSet
@@ -356,6 +379,12 @@ const SettingsForm = ({ initialValues, roleOptions, updateSettings, onCancel, on
             </Select>
           )}
         </FormField>
+
+        {RATE_LIMIT_FIELDS.map(({ name, labelKey, descriptionKey }) => (
+          <FormField key={name} control={form.control} name={name} label={t(labelKey)} description={t(descriptionKey)}>
+            {({ ref, ...field }) => <Input {...field} ref={ref} type="number" step={1} min={0} />}
+          </FormField>
+        ))}
 
         <FormField
           control={form.control}

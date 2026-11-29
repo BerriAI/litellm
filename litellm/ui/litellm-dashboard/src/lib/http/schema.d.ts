@@ -35110,15 +35110,30 @@ export interface components {
              */
             max_budget?: number | null;
             /**
+             * Max Parallel Requests
+             * @description Default maximum number of concurrent requests for new users
+             */
+            max_parallel_requests?: number | null;
+            /**
              * Models
              * @description Default list of models that new users can access
              */
             models?: string[] | null;
             /**
+             * Rpm Limit
+             * @description Default requests per minute limit for new users
+             */
+            rpm_limit?: number | null;
+            /**
              * Teams
              * @description Default teams for new users created
              */
             teams?: string[] | components["schemas"]["NewUserRequestTeam"][] | null;
+            /**
+             * Tpm Limit
+             * @description Default tokens per minute limit for new users
+             */
+            tpm_limit?: number | null;
             /**
              * User Role
              * @description Default role assigned to new users created
