@@ -433,19 +433,14 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
         }
     }
 
-    fn running_seconds(
-        session: &StoredHarnessSession,
-        end: SessionEnd,
-        now: Timestamp,
-    ) -> Option<u64> {
+    /// The seconds a turn that never reported ran, up to the runner's last heartbeat (the same
+    /// instant whoever settles the session and whenever it does). `None` without a turn in flight.
+    fn running_seconds(session: &StoredHarnessSession) -> Option<u64> {
         let started = session.turn_started_at?;
-        if session.status != litellm_domain::sandbox::session::HarnessSessionState::Running {
+        if session.last_turn_at.is_some_and(|ended| ended >= started) {
             return None;
         }
-        let until = match end {
-            SessionEnd::Lost => session.heartbeat_at.unwrap_or(started),
-            SessionEnd::Closed | SessionEnd::Expired => now,
-        };
+        let until = session.heartbeat_at.unwrap_or(started);
         let elapsed = until.duration_since(started).as_secs();
         Some(u64::try_from(elapsed).unwrap_or(0))
     }
@@ -584,7 +579,7 @@ impl<B: BillingRepo, C: Clock> SessionBilling for SandboxBilling<B, C> {
             return Ok(());
         };
         let first = u64::from(session.billed_turns == 0);
-        let item = match Self::running_seconds(session, end, self.clock.now()) {
+        let item = match Self::running_seconds(session) {
             Some(elapsed) => {
                 let remaining =
                     u64::from(terms.max_session_seconds).saturating_sub(session.billed_seconds);

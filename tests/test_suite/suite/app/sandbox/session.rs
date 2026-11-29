@@ -84,6 +84,8 @@ struct FakeBilling {
     released: Mutex<Vec<HarnessSessionId>>,
     ended: Mutex<Vec<(HarnessSessionId, SessionEnd)>>,
     turn: Mutex<Option<TurnSettlement>>,
+    reports: Mutex<Vec<TurnReport>>,
+    fail_end: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -130,8 +132,13 @@ impl SessionBilling for Billing {
         _scope: &BillingScope,
         _terms: &SandboxTerms,
         _session: &StoredHarnessSession,
-        _report: &TurnReport,
+        report: &TurnReport,
     ) -> Result<TurnSettlement, SandboxBillingError> {
+        self.0
+            .reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(report.clone());
         Ok(self
             .0
             .turn
@@ -147,6 +154,9 @@ impl SessionBilling for Billing {
         session: &StoredHarnessSession,
         end: SessionEnd,
     ) -> Result<(), SandboxBillingError> {
+        if self.0.fail_end.load(Ordering::SeqCst) {
+            return Err(SandboxBillingError::Unavailable);
+        }
         self.0
             .ended
             .lock()
@@ -913,6 +923,93 @@ async fn only_the_owner_can_report_a_turn() {
             .await
             .unwrap_err();
         assert_eq!(refused, SessionError::Forbidden);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn revoking_the_parent_revokes_the_session_key_even_when_settlement_fails() {
+    bounded(async {
+        let env = env("harness_revoke_settlement_fails", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        env.billing.fail_end.store(true, Ordering::SeqCst);
+        let ended = env
+            .svc
+            .end_for_parent(ApiKeyId::new(env.ids.key))
+            .await
+            .unwrap();
+        assert_eq!(ended, 1);
+        assert_eq!(
+            env.key_row(session.session_key.unwrap()).await.state,
+            "revoked"
+        );
+        let stored = env.svc.get(&env.caller, session.id).await.unwrap();
+        assert_eq!(stored.status, HarnessSessionState::Terminated);
+        assert!(
+            stored.billing.is_some(),
+            "the reservation waits to be settled"
+        );
+        assert!(env.billing.ended.lock().unwrap().is_empty());
+
+        env.billing.fail_end.store(false, Ordering::SeqCst);
+        env.svc.reap().await.unwrap();
+        assert_eq!(
+            *env.billing.ended.lock().unwrap(),
+            vec![(session.id, SessionEnd::Closed)]
+        );
+        let settled = env.svc.get(&env.caller, session.id).await.unwrap();
+        assert!(settled.billing.is_none());
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_session_key_cannot_start_a_session() {
+    bounded(async {
+        let env = env("harness_session_key_creates", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        let by_session_key = caller_of(&env.ids, session.session_key.unwrap().ulid(), false);
+        let refused = env
+            .svc
+            .create(&by_session_key, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, SessionError::Forbidden);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn turn_seconds_are_held_to_the_time_the_turn_has_been_open() {
+    bounded(async {
+        let env = env("harness_turn_time_bound", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        env.svc
+            .end_turn(&env.caller, session.id, &report(0, 100_000))
+            .await
+            .unwrap();
+        let seen = env.billing.reports.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].seconds <= 30, "{}", seen[0].seconds);
         env.close().await;
     })
     .await;
