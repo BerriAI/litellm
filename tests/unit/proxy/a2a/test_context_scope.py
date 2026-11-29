@@ -1,9 +1,8 @@
 import json
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import ExitStack
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -15,27 +14,33 @@ from starlette.routing import Route
 
 pytest.importorskip("a2a.compat.v0_3.types")
 
+from litellm.a2a_protocol.utils import scope_session_to_principal
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.a2a.context_scope import context_scope_principal, scope_request_params, unscope_context_ids
+from litellm.proxy.a2a.context_scope import ContextScope, ContextScopeRefusal, scope_context, unscope_context_ids
+from litellm.types.agents import AgentResponse
 
 UPSTREAM_BASE = "http://testserver"
 
 ALICE = UserAPIKeyAuth(api_key="hashed-alice-key", user_id="alice")
 BOB = UserAPIKeyAuth(api_key="hashed-bob-key", user_id="bob")
+CAROL_JWT = UserAPIKeyAuth(api_key=None, user_id="carol")
+DAVE_JWT = UserAPIKeyAuth(api_key=None, user_id="dave")
 
 
 class MemoryAgent:
-    """An A2A 0.3 agent that keeps one conversation per contextId, the way most agents remember."""
+    """An A2A 0.3 agent that keeps one conversation per contextId and trusts the message's contextId over its task's."""
 
     def __init__(self) -> None:
         self.turns: dict[str, list[str]] = {}
         self.tasks: dict[str, dict[str, Any]] = {}
 
     def _turn(self, message: dict[str, Any]) -> dict[str, Any]:
-        if message.get("taskId"):
+        if message.get("contextId"):
+            context_id = message["contextId"]
+        elif message.get("taskId"):
             context_id = self.tasks[message["taskId"]]["contextId"]
         else:
-            context_id = message.get("contextId") or uuid.uuid4().hex
+            context_id = uuid.uuid4().hex
         history = self.turns.setdefault(context_id, [])
         history.append(message["parts"][0]["text"])
         task = {
@@ -49,7 +54,7 @@ class MemoryAgent:
                     "role": "agent",
                     "messageId": uuid.uuid4().hex,
                     "contextId": context_id,
-                    "parts": [{"kind": "text", "text": " | ".join(history)}],
+                    "parts": [{"kind": "text", "text": " | ".join(history)}, *message["parts"][1:]],
                 },
             },
         }
@@ -122,79 +127,68 @@ class UpstreamHandler:
         return await self.client.post(url, json=json, headers=headers)
 
 
-def _agent(litellm_params: dict[str, object]) -> MagicMock:
-    agent = MagicMock()
-    agent.agent_id = "memory-agent"
-    agent.agent_name = "memory-agent"
-    agent.agent_card_params = {"url": f"{UPSTREAM_BASE}/", "name": "memory-agent", "protocolVersion": "0.3"}
-    agent.litellm_params = litellm_params
-    agent.static_headers = None
-    agent.extra_headers = None
-    agent.identity_managed = False
-    return agent
-
-
-async def _add_proxy_data(data: dict[str, Any], **_: Any) -> dict[str, Any]:
-    data["proxy_server_request"] = {"url": "http://localhost:4000/a2a/memory-agent", "method": "POST"}
-    data.setdefault("metadata", {})
-    return data
-
-
 class Proxy:
     def __init__(self, scope_context_id_to_key: bool | None) -> None:
         self.memory = MemoryAgent()
         params: dict[str, object] = {}
         if scope_context_id_to_key is not None:
             params["scope_context_id_to_key"] = scope_context_id_to_key
-        self.agent = _agent(params)
+        self.agent = AgentResponse(
+            agent_id="memory-agent",
+            agent_name="memory-agent",
+            agent_card_params={"url": f"{UPSTREAM_BASE}/", "name": "memory-agent", "protocolVersion": "0.3"},
+            litellm_params=params,
+        )
 
-    def _patches(self) -> ExitStack:
-        from litellm.proxy.agent_endpoints import a2a_endpoints
-
-        def upstream(llm_provider: object = None, params: object = None) -> UpstreamHandler:
-            return UpstreamHandler(self.memory.app())
-
-        stack = ExitStack()
-        for item in (
-            patch.object(a2a_endpoints, "_get_agent", return_value=self.agent),
-            patch(
-                "litellm.proxy.agent_endpoints.auth.agent_permission_handler.AgentRequestHandler.is_agent_allowed",
-                new=AsyncMock(return_value=True),
-            ),
-            patch(
-                "litellm.proxy.common_request_processing.add_litellm_data_to_request",
-                new=AsyncMock(side_effect=_add_proxy_data),
-            ),
-            patch("litellm.proxy.proxy_server.general_settings", {}),
-            patch("litellm.proxy.proxy_server.proxy_config", MagicMock()),
-            patch("litellm.proxy.proxy_server.version", "1.0.0"),
-            patch("litellm.a2a_protocol.main.get_async_httpx_client", side_effect=upstream),
-            patch("litellm.llms.custom_httpx.http_handler.get_async_httpx_client", side_effect=upstream),
-            patch("litellm.a2a_protocol.main.A2A_SDK_AVAILABLE", True),
-        ):
-            stack.enter_context(item)
-        return stack
+    def _upstream(self, llm_provider: object = None, params: object = None) -> UpstreamHandler:
+        return UpstreamHandler(self.memory.app())
 
     async def call(self, caller: UserAPIKeyAuth, method: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+        from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
-        request = MagicMock()
-        request.headers = {}
-        request.json = AsyncMock(return_value={"jsonrpc": "2.0", "id": "req-1", "method": method, "params": params})
-        with self._patches():
-            response = await invoke_agent_a2a(
-                agent_id="memory-agent", request=request, fastapi_response=MagicMock(), user_api_key_dict=caller
-            )
-            if not isinstance(response, StreamingResponse):
-                return [json.loads(response.body)]
-            frames = [frame async for frame in response.body_iterator]
+        body = json.dumps({"jsonrpc": "2.0", "id": "req-1", "method": method, "params": params}).encode()
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "scheme": "http",
+                "server": ("testserver", 4000),
+                "path": "/a2a/memory-agent",
+                "root_path": "",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            },
+            receive,
+        )
+        global_agent_registry.register_agent(self.agent)
+        try:
+            with (
+                patch("litellm.a2a_protocol.main.get_async_httpx_client", side_effect=self._upstream),
+                patch("litellm.llms.custom_httpx.http_handler.get_async_httpx_client", side_effect=self._upstream),
+            ):
+                response = await invoke_agent_a2a(
+                    agent_id="memory-agent", request=request, fastapi_response=Response(), user_api_key_dict=caller
+                )
+                if not isinstance(response, StreamingResponse):
+                    return [json.loads(response.body)]
+                frames = [frame async for frame in response.body_iterator]
+        finally:
+            global_agent_registry.deregister_agent("memory-agent")
         lines = (
             line for frame in frames for line in str(frame if isinstance(frame, str) else frame.decode()).split("\n")
         )
         return [json.loads(line.removeprefix("data:")) for line in lines if line.startswith("data:")]
 
-    async def send(self, caller: UserAPIKeyAuth, text: str, **ids: str) -> dict[str, Any]:
-        message = {"role": "user", "messageId": uuid.uuid4().hex, "parts": [{"kind": "text", "text": text}], **ids}
+    async def send(
+        self, caller: UserAPIKeyAuth, text: str, extra_parts: tuple[dict[str, Any], ...] = (), **ids: str
+    ) -> dict[str, Any]:
+        parts = [{"kind": "text", "text": text}, *extra_parts]
+        message = {"role": "user", "messageId": uuid.uuid4().hex, "parts": parts, **ids}
         [reply] = await self.call(caller, "message/send", {"message": message})
         assert "error" not in reply, reply
         return reply["result"]
@@ -268,22 +262,25 @@ async def test_a_task_followed_up_by_task_id_alone_stays_in_its_conversation():
 @pytest.mark.asyncio
 async def test_a_snake_case_context_id_is_scoped_too():
     proxy = Proxy(scope_context_id_to_key=True)
-
     await proxy.send(ALICE, "alice secret", contextId="ctx-shared-1")
     alice_scoped_id = next(iter(proxy.memory.turns))
-    bob = await proxy.send(BOB, "bob", context_id=alice_scoped_id)
+    bob_task = await proxy.send(BOB, "bob", contextId="ctx-b")
 
-    assert _said(bob) == "bob"
+    bob = await proxy.send(BOB, "bob again", taskId=bob_task["id"], context_id=alice_scoped_id)
+
+    assert _said(bob) == "bob again"
+    assert proxy.memory.turns[alice_scoped_id] == ["alice secret"]
 
 
 @pytest.mark.asyncio
-async def test_streamed_events_carry_the_context_id_the_caller_sent():
+async def test_a_streamed_turn_continues_only_the_callers_own_conversation():
     proxy = Proxy(scope_context_id_to_key=True)
     await proxy.send(ALICE, "alice secret", contextId="ctx-shared-1")
+    await proxy.send(BOB, "bob turn", contextId="ctx-shared-1")
     message = {
         "role": "user",
         "messageId": "m-1",
-        "parts": [{"kind": "text", "text": "bob"}],
+        "parts": [{"kind": "text", "text": "bob streamed"}],
         "contextId": "ctx-shared-1",
     }
 
@@ -292,7 +289,7 @@ async def test_streamed_events_carry_the_context_id_the_caller_sent():
     results = [event["result"] for event in events]
     assert results and all("error" not in event for event in events), events
     assert set(_context_ids(results)) == {"ctx-shared-1"}
-    assert _said(results[-1]) == "bob"
+    assert _said(results[-1]) == "bob turn | bob streamed"
 
 
 @pytest.mark.asyncio
@@ -311,24 +308,76 @@ async def test_task_reads_answer_each_key_with_its_own_context_id():
     assert set(_context_ids([event["result"] for event in resubscribed])) == {"ctx-shared-1"}
 
 
+@pytest.mark.asyncio
+async def test_keyless_callers_are_scoped_by_their_user():
+    proxy = Proxy(scope_context_id_to_key=True)
+    await proxy.send(ALICE, "alice secret", contextId="ctx-shared-1")
+    alice_scoped_id = next(iter(proxy.memory.turns))
+
+    carol = await proxy.send(CAROL_JWT, "carol", contextId="ctx-shared-1")
+    dave = await proxy.send(DAVE_JWT, "dave", contextId="ctx-shared-1")
+    carol_aiming_at_alice = await proxy.send(CAROL_JWT, "carol again", contextId=alice_scoped_id)
+
+    assert (_said(carol), _said(dave), _said(carol_aiming_at_alice)) == ("carol", "dave", "carol again")
+    assert proxy.memory.turns[alice_scoped_id] == ["alice secret"]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_with_neither_key_nor_user_is_refused():
+    proxy = Proxy(scope_context_id_to_key=True)
+    message = {"role": "user", "messageId": "m-1", "parts": [{"kind": "text", "text": "hi"}], "contextId": "ctx"}
+
+    [reply] = await proxy.call(UserAPIKeyAuth(api_key=None, user_id=None), "message/send", {"message": message})
+
+    assert reply["error"]["code"] == -32000, reply
+    assert proxy.memory.turns == {}
+
+
+@pytest.mark.asyncio
+async def test_listing_tasks_without_a_context_id_is_refused():
+    proxy = Proxy(scope_context_id_to_key=True)
+    await proxy.send(ALICE, "alice secret", contextId="ctx-shared-1")
+
+    [reply] = await proxy.call(BOB, "tasks/list", {})
+
+    assert reply["error"]["code"] == -32602, reply
+    assert "result" not in reply
+
+
+@pytest.mark.asyncio
+async def test_a_context_id_inside_message_data_comes_back_untouched():
+    proxy = Proxy(scope_context_id_to_key=True)
+    own_looking_value = scope_session_to_principal("app-record", ALICE.api_key)
+    data_part = {"kind": "data", "data": {"contextId": own_looking_value}}
+
+    task = await proxy.send(ALICE, "with data", contextId="ctx-a", extra_parts=(data_part,))
+
+    assert task["status"]["message"]["parts"][1] == data_part
+    assert task["contextId"] == "ctx-a"
+
+
 def test_another_keys_context_id_comes_back_still_scoped():
-    alice_scoped = scope_request_params({"message": {"contextId": "ctx"}}, "alice", method="message/send")
+    alice_scope = scope_context(
+        {"scope_context_id_to_key": True}, ALICE, {"message": {"contextId": "ctx"}}, method="message/send"
+    )
+    assert isinstance(alice_scope, ContextScope)
 
-    seen_by_bob = unscope_context_ids(alice_scoped, "bob")
-
-    assert seen_by_bob == alice_scoped
-    assert unscope_context_ids(alice_scoped, "alice") == {"message": {"contextId": "ctx"}}
+    assert unscope_context_ids(alice_scope.params, BOB.api_key) == alice_scope.params
+    assert unscope_context_ids(alice_scope.params, ALICE.api_key) == {"message": {"contextId": "ctx"}}
 
 
 @pytest.mark.parametrize(
-    ("litellm_params", "api_key", "expected"),
+    "litellm_params",
     [
-        ({"scope_context_id_to_key": True}, "hashed", "hashed"),
-        ({"scope_context_id_to_key": True}, None, None),
-        ({"scope_context_id_to_key": "true"}, "hashed", None),
-        ({"scope_context_id_to_key": True, "custom_llm_provider": "bedrock"}, "hashed", None),
-        ({}, "hashed", None),
+        {"scope_context_id_to_key": "true"},
+        {"scope_context_id_to_key": True, "custom_llm_provider": "bedrock"},
+        {},
     ],
 )
-def test_context_scope_principal(litellm_params: dict[str, object], api_key: str | None, expected: str | None):
-    assert context_scope_principal(litellm_params, api_key) == expected
+def test_the_context_id_passes_through_when_the_proxy_does_not_scope_it(litellm_params: dict[str, object]):
+    params = {"message": {"contextId": "ctx"}}
+
+    scope = scope_context(litellm_params, UserAPIKeyAuth(api_key=None), params, method="message/send")
+
+    assert scope == ContextScope(principal=None, params=params)
+    assert not isinstance(scope, ContextScopeRefusal)
