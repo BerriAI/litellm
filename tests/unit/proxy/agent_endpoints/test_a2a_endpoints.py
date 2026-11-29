@@ -3387,3 +3387,91 @@ async def test_invoke_agent_a2a_rejects_unregistered_agent_guardrail_before_pre_
     assert exc.value.status_code == 400
     proxy_logging.pre_call_hook.assert_not_awaited()
     backend_auth.assert_not_awaited()
+
+
+_CARDLESS_AGENT_URL: Final = "http://cardless-agent:10001"
+
+
+def _cardless_agent_reply(request: httpx.Request) -> httpx.Response:
+    rpc: Final = json.loads(request.content)
+    reply: Final = {
+        "jsonrpc": "2.0",
+        "id": rpc["id"],
+        "result": {
+            "kind": "message",
+            "role": "agent",
+            "messageId": "reply-1",
+            "parts": [{"kind": "text", "text": "pong"}],
+        },
+    }
+    if rpc["method"] == "message/stream":
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"data: {json.dumps(reply)}\n\n"
+        )
+    return httpx.Response(200, json=reply)
+
+
+async def _response_text(response: object) -> str:
+    if hasattr(response, "body_iterator"):
+        chunks: Final = [
+            chunk.decode() if isinstance(chunk, bytes) else str(chunk) async for chunk in response.body_iterator
+        ]
+        return "".join(chunks)
+    return response.body.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["message/send", "message/stream"])
+async def test_agent_serving_no_card_answers_through_the_card_saved_at_registration(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """POST /v1/agents stores a card whose interface is the proxy itself, so the call has to reach the agent's url."""
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.a2a.agent_card import merge_agent_card
+    from litellm.proxy.agent_endpoints import agent_registry
+    from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    registry: Final = agent_registry.AgentRegistry()
+    registry.register_agent(
+        AgentResponse(
+            agent_id="cardless-id",
+            agent_name="cardless",
+            agent_card_params=merge_agent_card(
+                {
+                    "protocolVersion": "0.3",
+                    "name": "cardless",
+                    "url": _CARDLESS_AGENT_URL,
+                    "capabilities": {"streaming": True},
+                },
+                proxy_url="http://proxy.invalid/a2a/cardless-id",
+                proxy_base_url="http://proxy.invalid",
+            ),
+        )
+    )
+    monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    request: Final = MagicMock()
+    request.headers = {}
+    request.json = AsyncMock(
+        return_value={"jsonrpc": "2.0", "id": "req-1", "method": method, "params": _HELLO_MESSAGE_PARAMS}
+    )
+
+    with respx.mock as upstream:
+        card_probes: Final = upstream.get(url__startswith=_CARDLESS_AGENT_URL).mock(return_value=httpx.Response(404))
+        rpc: Final = upstream.post(f"{_CARDLESS_AGENT_URL}/").mock(side_effect=_cardless_agent_reply)
+        response: Final = await invoke_agent_a2a(
+            agent_id="cardless",
+            request=request,
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1"),
+        )
+        text: Final = await _response_text(response)
+
+    assert card_probes.called
+    assert [json.loads(call.request.content)["method"] for call in rpc.calls] == [method]
+    assert '"pong"' in text
+    assert "Failed to fetch agent card" not in text

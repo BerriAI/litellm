@@ -346,8 +346,8 @@ class _RequestRecorder:
         if request.method == "GET":
             self.card_requests.append(headers)
             self.card_urls.append(str(request.url))
-            if self.card is None:
-                return httpx.Response(404)
+            if isinstance(self.card, int):
+                return httpx.Response(self.card)
             return httpx.Response(200, json=self.card)
         self.rpc_requests.append(headers)
         self.rpc_urls.append(str(request.url))
@@ -683,7 +683,7 @@ def _stream_request(request_id: str) -> SendStreamingMessageRequest:
 
 @pytest.mark.asyncio
 async def test_agent_serving_no_card_is_reached_through_its_registered_card(isolated_client_cache):
-    recorder = await _seed_shared_a2a_client(card=None)
+    recorder = await _seed_shared_a2a_client(card=404)
     registered = _registered_card("0.3", streaming=False)
     registered_before_call = copy.deepcopy(registered)
 
@@ -701,7 +701,7 @@ async def test_agent_serving_no_card_is_reached_through_its_registered_card(isol
 
 @pytest.mark.asyncio
 async def test_agent_serving_no_card_without_a_registered_card_still_fails_discovery(isolated_client_cache):
-    recorder = await _seed_shared_a2a_client(card=None)
+    recorder = await _seed_shared_a2a_client(card=404)
 
     with pytest.raises(A2AAgentCardDiscoveryError):
         await asend_message(request=_send_request("no-card-anywhere"), api_base="http://127.0.0.1:9")
@@ -709,9 +709,27 @@ async def test_agent_serving_no_card_without_a_registered_card_still_fails_disco
     assert recorder.rpc_bodies == []
 
 
+@pytest.mark.parametrize("card_status", [401, 503])
+@pytest.mark.asyncio
+async def test_card_fetch_failing_for_another_reason_than_a_missing_card_is_not_papered_over(
+    card_status, isolated_client_cache
+):
+    recorder = await _seed_shared_a2a_client(card=card_status)
+
+    with pytest.raises(A2AAgentCardDiscoveryError) as discovery_error:
+        await asend_message(
+            request=_send_request("card-fetch-refused"),
+            api_base="http://127.0.0.1:9",
+            registered_agent_card=_registered_card("1.0", streaming=False),
+        )
+
+    assert discovery_error.value.status_code == card_status
+    assert recorder.rpc_bodies == []
+
+
 @pytest.mark.asyncio
 async def test_agent_serving_no_card_streams_through_its_registered_card(isolated_client_cache):
-    recorder = await _seed_shared_a2a_client(card=None, rpc_stream_events=_LANGGRAPH_STREAM_EVENTS)
+    recorder = await _seed_shared_a2a_client(card=404, rpc_stream_events=_LANGGRAPH_STREAM_EVENTS)
 
     chunks = [
         chunk
@@ -748,7 +766,7 @@ async def test_served_card_still_decides_protocol_and_streaming_over_the_registe
 
 @pytest.mark.asyncio
 async def test_agent_card_path_that_serves_nothing_is_not_replaced_by_the_registered_card(isolated_client_cache):
-    recorder = await _seed_shared_a2a_client(card=None)
+    recorder = await _seed_shared_a2a_client(card=404)
 
     with pytest.raises(AgentCardResolutionError):
         await asend_message(
