@@ -286,10 +286,16 @@ def format_fallback_outcome_message(
     rate_limited_targets: Final = tuple(
         dict.fromkeys(target.target for target in skipped if target.reason is FallbackSkipReason.RATE_LIMITED)
     )
+    not_pass_through_targets: Final = tuple(
+        dict.fromkeys(target.target for target in skipped if target.reason is FallbackSkipReason.NOT_PASS_THROUGH)
+    )
     attempted_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in attempted_targets)
     not_authorized_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in not_authorized_targets)
     over_budget_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in over_budget_targets)
     rate_limited_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in rate_limited_targets)
+    not_pass_through_text: Final = ", ".join(
+        str(mask_sensitive_structure(target)) for target in not_pass_through_targets
+    )
     attempted_failure: Final = (
         (f"Fallback to {attempted_text}{FALLBACK_ALSO_FAILED}{fallback_failure_detail}",)
         if fallback_failure_detail and attempted_targets
@@ -319,7 +325,21 @@ def format_fallback_outcome_message(
         if rate_limited_targets
         else ()
     )
-    sentences: Final = attempted_failure + not_authorized_sentence + over_budget_sentence + rate_limited_sentence
+    not_pass_through_sentence: Final = (
+        (
+            f"Fallback to {not_pass_through_text} was skipped because no deployment in "
+            f"{'it' if len(not_pass_through_targets) == 1 else 'them'} enables pass-through.",
+        )
+        if not_pass_through_targets
+        else ()
+    )
+    sentences: Final = (
+        attempted_failure
+        + not_authorized_sentence
+        + over_budget_sentence
+        + rate_limited_sentence
+        + not_pass_through_sentence
+    )
     if sentences:
         return f"{lead} {' '.join(sentences)}"
 
