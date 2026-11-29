@@ -41,15 +41,29 @@ pub struct CacheRequest {
 
 impl CacheRequest {
     pub fn from_wire(identity: ProviderIdentity, wire: Option<&WireRequest>) -> Self {
+        match wire {
+            Some(wire) => Self::sent(identity, &wire.url, &wire.headers, &wire.body),
+            None => Self {
+                input: Value::Null,
+                identity,
+            },
+        }
+    }
+
+    /// The request sent to `url` with `headers` and `body`.
+    pub fn sent(
+        identity: ProviderIdentity,
+        url: &str,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> Self {
         Self {
-            input: wire.map_or(Value::Null, |wire| {
-                serde_json::json!({
-                    "provider": identity.provider,
-                    "model": identity.model,
-                    "url": wire.url,
-                    "headers": wire.headers,
-                    "body": wire.body,
-                })
+            input: serde_json::json!({
+                "provider": identity.provider,
+                "model": identity.model,
+                "url": url,
+                "headers": headers,
+                "body": body,
             }),
             identity,
         }
@@ -251,25 +265,30 @@ pub struct CallCache<P> {
 }
 
 impl<P: StreamCachable> CallCache<P> {
-    pub fn new(cache: Option<&ScopedCache>, policy: CachePolicy, request: CacheRequest) -> Self {
-        let session = cache.and_then(|cache| {
-            if !policy.is_enabled() {
-                return None;
-            }
-            let options = cache.options(Some(policy));
-            Some(CacheSession {
+    /// A cache for a call, its request built only when the cache is on for it.
+    pub fn new<E>(
+        cache: Option<&ScopedCache>,
+        policy: CachePolicy,
+        request: impl FnOnce() -> Result<CacheRequest, E>,
+    ) -> Result<Self, E> {
+        let Some(cache) = cache.filter(|_| policy.is_enabled()) else {
+            return Ok(Self {
+                session: None,
+                protocol: PhantomData,
+            });
+        };
+        let options = cache.options(Some(policy));
+        Ok(Self {
+            session: Some(CacheSession {
                 request: options.request(
                     &cache.service.config().namespace,
                     P::SURFACE,
-                    request.input,
+                    request()?.input,
                 ),
                 service: cache.service.clone(),
-            })
-        });
-        Self {
-            session,
+            }),
             protocol: PhantomData,
-        }
+        })
     }
 
     pub async fn lookup(&self) -> Option<(OutputOf<P>, ResultSource)>
@@ -425,6 +444,25 @@ mod tests {
         async fn result_ready(&self, _: ExecutionFacts) -> Result<(), Error> {
             Err(Error::Declined(Decline::new("result rejected")))
         }
+    }
+
+    #[test]
+    fn a_sent_request_keys_on_provider_model_url_headers_body_and_signer() {
+        let identity = ProviderIdentity {
+            model: "claude".to_owned(),
+            provider: "bedrock".to_owned(),
+        };
+        let request = CacheRequest::sent(
+            identity,
+            "https://host/v1/messages",
+            &[("x-api-key".to_owned(), "k".to_owned())],
+            &serde_json::json!({"max_tokens": 8}),
+        )
+        .signed_as(Some("AKID"));
+        assert_eq!(
+            serde_json::to_string(&request.input).unwrap(),
+            r#"{"provider":"bedrock","model":"claude","url":"https://host/v1/messages","headers":[["x-api-key","k"]],"body":{"max_tokens":8},"signer":"AKID"}"#
+        );
     }
 
     #[rstest::rstest]
