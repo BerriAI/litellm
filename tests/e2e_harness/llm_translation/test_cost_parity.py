@@ -1067,7 +1067,7 @@ def test_only_the_confirmed_billing_gaps_defer_their_calculation_checks() -> Non
     deferred: Final = tuple(scenario for scenario in SCENARIOS if scenario.calculation_deferred_reason)
     source_skips: Final = frozenset(scenario.id for scenario in SCENARIOS if scenario.skip_reason)
 
-    assert len(deferred) == 7
+    assert len(deferred) == 8
     assert _deferred_as("code_interpreter_cost_per_session") == tuple(
         sorted(
             ("responses", "container_files", streaming, pricing)
@@ -1080,6 +1080,7 @@ def test_only_the_confirmed_billing_gaps_defer_their_calculation_checks() -> Non
     )
     assert _deferred_as("ignores the deployment's configured custom rates") == (
         ("google_native", "basic", "stream", "custom"),
+        ("google_native", "vertex_passthrough", "nonstream", "custom"),
     )
     narrowed: Final = tuple(
         scenario

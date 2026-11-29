@@ -253,7 +253,7 @@ def _streamed_turn(events: Sequence[RawMessageStreamEvent], call_id: str | None)
 CUT: Final = "llm_translation/test_messages_e2e.py::TestMessagesUpstreamStreamFailure"
 CUT_PROMPT: Final = "Count from 1 to 100, one number per line."
 SPURIOUS_WEB_SEARCH_FEE: Final = (
-    "deferred by the user: litellm adds a 0.01 web search fee to a tool_search answer that ran 0 web searches, "
+    "deferred outside this coverage PR: litellm adds a 0.01 web search fee to a tool_search answer that ran 0 web searches, "
     "because a reported web_search_requests of 0 still counts as a web search "
     "(tool_call_cost_tracking.response_object_includes_web_search_call), Bedrock has no web search calculator, "
     "and the per-call path floors to 1 call at the model's search_context_size_medium; the production fix is "

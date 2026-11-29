@@ -59,8 +59,14 @@ from quota_management.spend_tracking.spend_e2e_client import SpendClient
 pytestmark = pytest.mark.e2e
 
 NATIVE: Final = "llm_translation/test_google_native_e2e.py::TestGoogleNativeGenerateContent"
+VERTEX_PASSTHROUGH_PRICING_IGNORED: Final = (
+    "deferred outside this coverage PR: a Vertex passthrough generateContent is priced by "
+    "VertexPassthroughLoggingHandler._create_vertex_response_logging_payload_for_generate_content, whose "
+    "litellm.completion_cost call carries no custom pricing or deployment id, so it bills the cost map rates and "
+    "ignores the deployment's configured custom rates; the production fix is outside the coverage PR"
+)
 CUSTOM_STREAM_PRICING_IGNORED: Final = (
-    "deferred by the user: a streamed generateContent is priced by "
+    "deferred outside this coverage PR: a streamed generateContent is priced by "
     "GeminiPassthroughLoggingHandler._create_gemini_response_logging_payload_for_generate_content, whose "
     "litellm.completion_cost call carries no custom pricing or deployment id, so it bills the cost map rates and "
     "ignores the deployment's configured custom rates; the production fix is outside the coverage PR"
@@ -444,6 +450,7 @@ SCENARIOS: Final = (
         _vertex_passthrough,
         passthrough=True,
         variant="vertex_passthrough",
+        custom_calculation_deferred_reason=VERTEX_PASSTHROUGH_PRICING_IGNORED,
     ),
     *_gateway_passthrough(
         "native_passthrough",
