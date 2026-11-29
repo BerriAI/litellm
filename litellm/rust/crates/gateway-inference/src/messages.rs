@@ -133,13 +133,6 @@ impl<H: Host> Endpoint for MessagesAttempt<'_, H> {
         }
     }
 
-    fn stream_response_id(data: &str) -> Option<String> {
-        match serde_json::from_str(data) {
-            Ok(MessagesStreamEvent::MessageStart { message }) => message.id,
-            _ => None,
-        }
-    }
-
     fn configured_timeout<G: Host>(gateway: &Gateway<G>, _: &str) -> Option<Duration> {
         gateway.messages_settings.request_timeout()
     }
@@ -212,6 +205,13 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
         match ran {
             CallOutput::Stream { chunks, .. } => Some((chunks, read_event)),
             CallOutput::Complete(_) => None,
+        }
+    }
+
+    fn stream_response_id(data: &str) -> Option<String> {
+        match serde_json::from_str(data) {
+            Ok(MessagesStreamEvent::MessageStart { message }) => message.id,
+            _ => None,
         }
     }
 }

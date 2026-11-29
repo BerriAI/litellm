@@ -10,6 +10,7 @@ use std::{collections::BTreeSet, future::Future, time::Duration};
 
 use futures_util::{StreamExt, stream};
 use litellm_config::LitellmRole;
+use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
     AuthzDenial, Rows, StoredKey,
@@ -29,7 +30,7 @@ use crate::{
     Error, Gateway,
     error::{Ended, NoDeployments},
     headers::Routing,
-    hooks::CallHooks,
+    hooks::{CallHooks, HeldStream},
     record::{self, AttemptRecord, ServedDeployment},
     stream_event::{Counts, Read},
     stream_hold::{self, Cause, Chunks, Held},
@@ -111,6 +112,12 @@ pub trait RouteAttempt: Send + Sync {
         let _ = output;
         None
     }
+
+    /// The provider's id for a stream's answer, when the event whose `data` this is names it.
+    fn stream_response_id(data: &str) -> Option<String> {
+        let _ = data;
+        None
+    }
 }
 
 /// The prompt a request carries, in the format its route reads it in. A route only hands it over,
@@ -139,7 +146,13 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
         return Ok(Served::new((output, recorded), total_tokens));
     };
     let unreported = std::mem::replace(chunks, stream::empty().boxed());
-    *chunks = stream_outcome::reporting_outcome(gateway, &attempt.deployment, unreported, read);
+    *chunks = stream_outcome::reporting_outcome(
+        gateway,
+        &attempt.deployment,
+        unreported,
+        read,
+        recorded.cost.clone(),
+    );
     Ok(Served {
         deferred: true,
         ..Served::new((output, recorded), 0)
@@ -359,14 +372,26 @@ where
 {
     let mut routed = routed;
     loop {
+        if A::held(&mut routed.output.response.0).is_none()
+            || !router.may_take_over(request, &routed.origin)
+        {
+            return Ok(routed);
+        }
+        let (alive, held) = HeldStream::of(&routed);
         let Some((chunks, read)) = A::held(&mut routed.output.response.0) else {
             return Ok(routed);
         };
-        if !router.may_take_over(request, &routed.origin) {
-            return Ok(routed);
-        }
-        let unsent = std::mem::replace(chunks, stream::empty().boxed());
-        let failed = match stream_hold::hold(unsent, read, stream_hold::HELD).await {
+        let unsent =
+            HeldStream::kept_alive(std::mem::replace(chunks, stream::empty().boxed()), alive);
+        record::write(|entries| entries.held = Some(held));
+        let mut seen = |block: &SseBlock| {
+            record::write(|entries| {
+                if let Some(held) = &mut entries.held {
+                    held.see(block, read, A::stream_response_id);
+                }
+            });
+        };
+        let failed = match stream_hold::hold(unsent, read, stream_hold::HELD, &mut seen).await {
             Held::Committed(sent, first_event) => {
                 if let Some(at) = first_event {
                     record::write(|entries| entries.first_event = Some(at));
@@ -374,7 +399,10 @@ where
                 *chunks = sent;
                 return Ok(routed);
             }
-            Held::Failed(failed) => failed,
+            Held::Failed(failed) => {
+                record::write(|entries| entries.held = None);
+                failed
+            }
         };
         let take_over = router.take_over_stream(request, &routed.origin, &failure(&failed.cause));
         if take_over.is_none() && matches!(failed.cause, Cause::ErrorEvent { .. }) {

@@ -3,6 +3,7 @@
 //! `completion_cost` does, and hands the quantities with the deployment's pricing identity to a [`Pricing`]. A call
 //! the route cannot price settles `Deferred`, and the host prices it the old way
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -18,6 +19,7 @@ use serde_json::{Map, Value};
 use tokio_util::codec::Decoder;
 
 use crate::Error;
+use crate::interrupted::{Output, OutputCount, Recount};
 use crate::usage::{Metered, UsageContext, metered};
 
 /// The deployment facts main's `Logging.response_cost_calculator` prices a call with, sent by the host with the call.
@@ -57,6 +59,12 @@ pub struct PricedCall {
 /// Prices a finished call over the host's price table, `None` when no row prices it
 pub trait Pricing: Send + Sync {
     fn price(&self, call: &PricedCall) -> Option<Receipt>;
+
+    /// How a stream that ended before its final usage counts its output. `None` leaves such a stream unpriced, for
+    /// the host to price
+    fn output_count(&self) -> Option<&dyn OutputCount> {
+        None
+    }
 }
 
 impl PricedCall {
@@ -147,6 +155,7 @@ impl CallPricing {
             receipt,
             service_tier,
             data_residency: self.identity.data_residency.clone(),
+            output_tokens: None,
         })
     }
 
@@ -167,6 +176,15 @@ impl CallPricing {
         }
     }
 
+    /// How this call counts the output of a stream that ends before its final usage, `None` when the host prices it
+    fn recount<'a>(&'a self, response_model: Option<&'a str>) -> Option<Recount<'a>> {
+        Some(Recount {
+            counter: self.pricing.output_count()?,
+            response_model,
+            request_model: &self.request_model,
+        })
+    }
+
     /// Meters a stream: its chunks pass through unchanged, except the usage events that get their cost injected when
     /// the host asked for it, and `meter` settles once the stream ends with its usage final
     pub(crate) fn metered_stream(
@@ -175,6 +193,10 @@ impl CallPricing {
         chunks: BoxStream<'static, Result<Bytes, Error>>,
     ) -> BoxStream<'static, Result<Bytes, Error>> {
         let watch = StreamWatch {
+            recounting: match self.pricing.output_count() {
+                Some(_) => Recounting::Kept(Output::default()),
+                None => Recounting::Off,
+            },
             pricing: self,
             meter,
             pending: BytesMut::new(),
@@ -182,6 +204,8 @@ impl CallPricing {
             usage: Map::new(),
             response_model: None,
             delta_last: false,
+            read: false,
+            failed: false,
         };
         futures_util::stream::unfold((chunks, Some(watch)), |(mut chunks, watch)| async move {
             let mut watch = watch?;
@@ -190,11 +214,11 @@ impl CallPricing {
                     let chunk = watch.observe(chunk);
                     Some((Ok(chunk), (chunks, Some(watch))))
                 }
-                Some(Err(error)) => Some((Err(error), (chunks, None))),
-                None => {
-                    watch.settle();
-                    None
+                Some(Err(error)) => {
+                    watch.failed = true;
+                    Some((Err(error), (chunks, None)))
                 }
+                None => None,
             }
         })
         .boxed()
@@ -228,13 +252,27 @@ pub fn billable_tier(requested: Option<&str>, served: Option<&str>) -> Option<St
 /// The Anthropic stream events the meter reads
 #[derive(Deserialize)]
 #[serde(tag = "type")]
-enum StreamEvent {
+enum StreamEvent<'a> {
     #[serde(rename = "message_start")]
     MessageStart { message: StartedMessage },
+    #[serde(rename = "content_block_start")]
+    ContentBlockStart {
+        #[serde(default)]
+        index: Option<u64>,
+        content_block: Value,
+    },
     #[serde(rename = "content_block_delta")]
-    ContentBlockDelta {},
+    ContentBlockDelta {
+        #[serde(default)]
+        index: Option<u64>,
+        #[serde(borrow, default)]
+        delta: Option<BlockDelta<'a>>,
+    },
     #[serde(rename = "content_block_stop")]
-    ContentBlockStop {},
+    ContentBlockStop {
+        #[serde(default)]
+        index: Option<u64>,
+    },
     #[serde(rename = "message_delta")]
     MessageDelta {
         #[serde(default)]
@@ -242,6 +280,31 @@ enum StreamEvent {
     },
     #[serde(rename = "message_stop")]
     MessageStop {},
+    #[serde(rename = "error")]
+    Error {},
+    #[serde(other)]
+    Other,
+}
+
+/// The generated output a `content_block_delta` carries
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum BlockDelta<'a> {
+    #[serde(rename = "text_delta")]
+    Text {
+        #[serde(borrow)]
+        text: Cow<'a, str>,
+    },
+    #[serde(rename = "input_json_delta")]
+    ToolInput {
+        #[serde(borrow)]
+        partial_json: Cow<'a, str>,
+    },
+    #[serde(rename = "thinking_delta")]
+    Thinking {
+        #[serde(borrow)]
+        thinking: Cow<'a, str>,
+    },
     #[serde(other)]
     Other,
 }
@@ -254,6 +317,16 @@ struct StartedMessage {
     usage: Option<Map<String, Value>>,
 }
 
+/// What a stream keeps to count its output if it ends before its final usage
+enum Recounting {
+    /// The pricing counts no output, so the host prices such a stream
+    Off,
+    /// What the stream generated so far
+    Kept(Output),
+    /// A `message_delta` reported the output's usage, so nothing is kept and its count stands
+    Reported,
+}
+
 /// One stream's usage as the events go by. Like Python's `_handle_usage`, each event's usage object is merged over the
 /// ones before it, key by key
 struct StreamWatch {
@@ -264,8 +337,13 @@ struct StreamWatch {
     usage: Map<String, Value>,
     response_model: Option<String>,
     /// The last event of the stream's terminal region was a `message_delta`. Main re-tokenizes a stream that ended
-    /// anywhere else (`_stream_was_interrupted`), so only such a stream is priced here
+    /// anywhere else (`_stream_was_interrupted`), which is priced here only when the pricing counts its output
     delta_last: bool,
+    recounting: Recounting,
+    /// Any byte of the stream arrived. Main bills nothing for a stream it read nothing of
+    read: bool,
+    /// The stream broke or carried the provider's error, which main logs as a failure rather than prices
+    failed: bool,
 }
 
 impl StreamWatch {
@@ -273,6 +351,7 @@ impl StreamWatch {
     /// the text, which skips the content it does not name. One that can parses each event into a `Value` that both the
     /// meter and the injection read
     fn observe(&mut self, chunk: Bytes) -> Bytes {
+        self.read |= !chunk.is_empty();
         self.pending.extend_from_slice(&chunk);
         let events: Vec<SseEvent> =
             std::iter::from_fn(|| self.codec.decode(&mut self.pending).ok().flatten()).collect();
@@ -303,15 +382,50 @@ impl StreamWatch {
                 self.merge(message.usage);
                 self.delta_last = false;
             }
-            StreamEvent::ContentBlockDelta {} | StreamEvent::ContentBlockStop {} => {
+            StreamEvent::ContentBlockStart {
+                index,
+                content_block,
+            } => {
+                self.keep(|output, recount| output.start_block(index, &content_block, recount));
+            }
+            StreamEvent::ContentBlockDelta { index, delta } => {
                 self.delta_last = false;
+                match delta {
+                    Some(BlockDelta::Text { text }) => {
+                        self.keep(|output, recount| output.text(&text, recount))
+                    }
+                    Some(BlockDelta::ToolInput { partial_json }) => {
+                        self.keep(|output, recount| {
+                            output.tool_input(index, &partial_json, recount)
+                        });
+                    }
+                    Some(BlockDelta::Thinking { thinking }) => {
+                        self.keep(|output, recount| output.thinking(&thinking, recount))
+                    }
+                    Some(BlockDelta::Other) | None => {}
+                }
+            }
+            StreamEvent::ContentBlockStop { index } => {
+                self.delta_last = false;
+                self.keep(|output, _| output.stop_block(index));
             }
             StreamEvent::MessageDelta { usage } => {
                 self.merge(usage);
                 self.delta_last = true;
+                if matches!(self.recounting, Recounting::Kept(_)) {
+                    self.recounting = Recounting::Reported;
+                }
             }
             StreamEvent::MessageStop {} => self.settle(),
+            StreamEvent::Error {} => self.failed = true,
             StreamEvent::Other => {}
+        }
+    }
+
+    fn keep(&mut self, add: impl FnOnce(&mut Output, &Recount)) {
+        let recount = self.pricing.recount(self.response_model.as_deref());
+        if let (Recounting::Kept(output), Some(recount)) = (&mut self.recounting, recount) {
+            add(output, &recount);
         }
     }
 
@@ -326,7 +440,50 @@ impl StreamWatch {
         if !self.delta_last || self.meter.settled().is_some() {
             return;
         }
-        let priced = serde_json::from_value::<MessagesUsage>(Value::Object(self.usage.clone()))
+        if let Some(priced) = self.priced(self.usage.clone()) {
+            self.meter.settle(priced);
+        }
+    }
+
+    /// Prices a stream that ended, read to its end or dropped, before its final usage, as main prices what it read of
+    /// it: `message_start`'s input and cache tokens, with the output it generated counted the way `Output::tokens` says.
+    /// One whose `message_delta` already came, and was followed by more content, keeps that reported output
+    fn settle_interrupted(&mut self) {
+        if self.delta_last || self.failed || !self.read || self.meter.settled().is_some() {
+            return;
+        }
+        let output = match &self.recounting {
+            Recounting::Off => return,
+            Recounting::Reported => {
+                if let Some(priced) = self.priced(self.usage.clone()) {
+                    self.meter.settle(priced);
+                }
+                return;
+            }
+            Recounting::Kept(output) => output,
+        };
+        let Some(output_tokens) = self
+            .pricing
+            .recount(self.response_model.as_deref())
+            .and_then(|recount| output.tokens(&recount))
+        else {
+            return;
+        };
+        let usage = self
+            .usage
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .chain([("output_tokens".to_owned(), Value::from(output_tokens))])
+            .collect();
+        if let Some(priced) = self.priced(usage) {
+            self.meter.settle(priced);
+        }
+    }
+
+    /// The price of the stream's `usage`, with the output tokens it was priced at
+    fn priced(&self, usage: Map<String, Value>) -> Option<PricedCost> {
+        let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+        let priced = serde_json::from_value::<MessagesUsage>(Value::Object(usage))
             .ok()
             .and_then(|usage| metered(&usage, self.pricing.context()).ok())
             .and_then(|metered| {
@@ -337,10 +494,11 @@ impl StreamWatch {
                     },
                     self.response_model.clone(),
                 )
-            });
-        if let Some(priced) = priced {
-            self.meter.settle(priced);
-        }
+            })?;
+        Some(PricedCost {
+            output_tokens,
+            ..priced
+        })
     }
 
     /// `process_chunk_with_cost_injection` for a chunk of whole SSE frames: the first `message_delta` line whose own
@@ -412,6 +570,17 @@ impl StreamWatch {
             event,
         )))
         .ok()
+    }
+}
+
+/// A stream ends here however it ends: read to its end, dropped by its reader, or failed
+impl Drop for StreamWatch {
+    fn drop(&mut self) {
+        if self.failed {
+            return;
+        }
+        self.settle();
+        self.settle_interrupted();
     }
 }
 
@@ -956,5 +1125,129 @@ mod tests {
         assert!(delivered.last().unwrap().is_err());
         assert_eq!(meter.settled(), None);
         assert!(recording.calls().is_empty());
+    }
+
+    /// Prices like [`Recording`] and counts one output token per character of an interrupted stream's output, under
+    /// any model
+    #[derive(Default)]
+    struct Counting(Recording);
+
+    impl Pricing for Counting {
+        fn price(&self, call: &PricedCall) -> Option<Receipt> {
+            self.0.price(call)
+        }
+
+        fn output_count(&self) -> Option<&dyn OutputCount> {
+            Some(self)
+        }
+    }
+
+    impl OutputCount for Counting {
+        fn count(&self, _model: &str, text: &str) -> Option<u64> {
+            Some(text.chars().count() as u64)
+        }
+    }
+
+    const STARTED: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":2}}}\n\n";
+    const TEXT_BLOCK: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+    const HELLO: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n";
+    const WORLD: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" world\"}}\n\n";
+    const FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n";
+    const STOPPED: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    const PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+    const OVERLOADED: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
+    const WHOLE: [&str; 6] = [STARTED, TEXT_BLOCK, HELLO, WORLD, FINAL_USAGE, STOPPED];
+    const THINKING_BLOCK: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n";
+    const THOUGHT: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me see\"}}\n\n";
+    const SEARCH_BLOCK: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\"input\":{}}}\n\n";
+    const SEARCH_INPUT: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\": 1}\"}}\n\n";
+    const SEARCH_STOP: &str =
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+
+    /// The meter of a stream of `frames`, one chunk each, that its reader drops after `read` chunks, or reads to its
+    /// end, with the output tokens a settled price was priced at
+    async fn settled_after(
+        pricing: Arc<dyn Pricing>,
+        frames: Vec<Result<&'static str, Error>>,
+        read: usize,
+    ) -> Option<(f64, Option<u64>)> {
+        let meter = StreamMeter::default();
+        let call = Arc::new(CallPricing::new(
+            pricing,
+            PricingIdentity::default(),
+            "anthropic".into(),
+            "requested-model".into(),
+            RequestedPricing::default(),
+        ));
+        let chunks = frames
+            .into_iter()
+            .map(|frame| frame.map(|text| Bytes::from_static(text.as_bytes())));
+        let delivered: Vec<Result<Bytes, Error>> = call
+            .metered_stream(meter.clone(), futures_util::stream::iter(chunks).boxed())
+            .take(read)
+            .collect()
+            .await;
+        drop(delivered);
+        meter
+            .settled()
+            .map(|priced| (priced.receipt.total, priced.output_tokens))
+    }
+
+    fn frames(frames: &[&'static str]) -> Vec<Result<&'static str, Error>> {
+        frames.iter().copied().map(Ok).collect()
+    }
+
+    /// Main prices a stream that ended before its final `message_delta` on `message_start`'s input and the output
+    /// it read, counted, in place of `message_start`'s placeholder of 2
+    #[rstest]
+    #[case::dropped_after_content(frames(&WHOLE), 4, Some((1_022e-6, Some(11))))]
+    #[case::dropped_after_message_start(frames(&WHOLE), 1, Some((1_000e-6, Some(0))))]
+    #[case::dropped_mid_thinking(frames(&[STARTED, THINKING_BLOCK, THOUGHT]), usize::MAX, Some((1_020e-6, Some(10))))]
+    #[case::ended_after_a_server_tool_call_stopped(
+        frames(&[STARTED, SEARCH_BLOCK, SEARCH_INPUT, SEARCH_STOP]),
+        usize::MAX,
+        Some((1_190e-6, Some(95)))
+    )]
+    #[case::ended_before_a_server_tool_call_stopped(
+        frames(&[STARTED, SEARCH_BLOCK, SEARCH_INPUT]),
+        usize::MAX,
+        Some((1_000e-6, Some(0)))
+    )]
+    #[case::ended_by_its_provider_after_content(frames(&WHOLE[..4]), usize::MAX, Some((1_022e-6, Some(11))))]
+    #[case::dropped_after_its_final_usage_before_message_stop(frames(&WHOLE), 5, Some((1_100e-6, Some(50))))]
+    #[case::read_to_its_end(frames(&WHOLE), usize::MAX, Some((1_100e-6, Some(50))))]
+    #[case::more_content_after_its_final_usage_keeps_the_reported_output(
+        frames(&[STARTED, TEXT_BLOCK, HELLO, FINAL_USAGE, WORLD]),
+        usize::MAX,
+        Some((1_100e-6, Some(50)))
+    )]
+    #[case::a_ping_without_usage_bills_nothing(frames(&[PING]), usize::MAX, Some((0.0, Some(0))))]
+    #[case::dropped_before_anything_was_read(frames(&WHOLE), 0, None)]
+    #[case::carrying_the_providers_error(frames(&[STARTED, TEXT_BLOCK, HELLO, OVERLOADED]), usize::MAX, None)]
+    #[case::broken_under_its_reader(
+        vec![Ok(STARTED), Ok(TEXT_BLOCK), Ok(HELLO), Err(Error::InvalidProvider("cut".into()))],
+        usize::MAX,
+        None
+    )]
+    #[tokio::test]
+    async fn a_stream_cut_short_settles_what_main_bills_for_it(
+        #[case] frames: Vec<Result<&'static str, Error>>,
+        #[case] read: usize,
+        #[case] settled: Option<(f64, Option<u64>)>,
+    ) {
+        assert_eq!(
+            settled_after(Arc::new(Counting::default()), frames, read).await,
+            settled
+        );
+    }
+
+    /// A host that counts no output, such as the Python host, prices an interrupted stream itself
+    #[rstest]
+    #[tokio::test]
+    async fn a_stream_cut_short_is_left_to_a_host_that_counts_no_output() {
+        assert_eq!(
+            settled_after(Arc::new(Recording::default()), frames(&WHOLE), 4).await,
+            None
+        );
     }
 }
