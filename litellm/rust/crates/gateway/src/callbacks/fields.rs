@@ -8,6 +8,7 @@ use litellm_callbacks::{
     AttemptTiming, CallFacts, CallIds, CallKind, CallTarget, CallTiming, Cost, Deployment, Field,
     FieldSet, FieldValues, Hook, HookInput, KeyIdentity, LoggedKeyIdentity, LoggedModelGroup,
     MetadataKind, ModelInfo, Moment, Outcome, PatchOp, Scalar, SpendLogId, Usage, UsageRecord,
+    typed,
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
@@ -21,7 +22,6 @@ use litellm_gateway_inference::{
 use litellm_host::interceptors::Cost as Settled;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_python_compat::datetime::{IsoDateTime, UtcDateTime};
-use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{
@@ -146,10 +146,6 @@ fn moment(at: SystemTime) -> Option<Moment> {
         microsecond: utc.microsecond,
         utc_offset_seconds: Some(0),
     })
-}
-
-fn record(value: impl Serialize) -> Option<Value> {
-    serde_json::to_value(value).ok()
 }
 
 fn count(tokens: u64) -> Option<Scalar> {
@@ -339,27 +335,37 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
     })
 }
 
-fn read(entries: &CallState, field: Field) -> Option<Value> {
+/// Puts `field` into `fields` as the record holds it, typed, unless the record has none yet.
+fn read(entries: &CallState, field: Field, fields: &mut FieldValues) -> Option<()> {
     match field {
-        Field::Model => entries.model().map(Value::from),
-        Field::RequestBody => entries.body().cloned().map(Value::Object),
-        Field::RateLimitStatuses => entries.rate_limit_statuses.clone(),
-        Field::ResponseHeaders => Some(Value::Object(entries.response_headers().clone())),
-        Field::Outcome => record(outcome(entries.ended()?)),
-        Field::Usage => record(usage(entries.served()?.charge.usage.as_ref()?)),
-        Field::KeyIdentity => record(key_identity(&entries.charged)),
-        Field::LoggedKeyIdentity => record(logged_key_identity(entries)),
-        Field::Deployment => record(served_deployment(entries)?),
-        Field::AttemptTiming => record(timing(entries)),
-        Field::SpendLogId => record(spend_log_id(entries)),
-        Field::SpendLogInput => spend_log_input(entries),
-        Field::Cost => record(cost(entries)?),
-        Field::LoggedModelGroup => record(LoggedModelGroup {
+        Field::Model => fields.put::<typed::Model>(entries.model()?.to_owned()),
+        Field::RequestBody => {
+            fields.put::<typed::RequestBody>(Value::Object(entries.body()?.clone()));
+        }
+        Field::RateLimitStatuses => fields.insert(field, entries.rate_limit_statuses.clone()?),
+        Field::ResponseHeaders => {
+            fields.put::<typed::ResponseHeaders>(Value::Object(entries.response_headers().clone()))
+        }
+        Field::Outcome => fields.put::<typed::Outcome>(outcome(entries.ended()?)),
+        Field::Usage => {
+            fields.put::<typed::Usage>(usage(entries.served()?.charge.usage.as_ref()?));
+        }
+        Field::KeyIdentity => fields.put::<typed::KeyIdentity>(key_identity(&entries.charged)),
+        Field::LoggedKeyIdentity => {
+            fields.put::<typed::LoggedKeyIdentity>(logged_key_identity(entries));
+        }
+        Field::Deployment => fields.put::<typed::Deployment>(served_deployment(entries)?),
+        Field::AttemptTiming => fields.put::<typed::AttemptTiming>(timing(entries)),
+        Field::SpendLogId => fields.put::<typed::SpendLogId>(spend_log_id(entries)),
+        Field::SpendLogInput => fields.put::<typed::SpendLogInput>(spend_log_input(entries)?),
+        Field::Cost => fields.put::<typed::Cost>(cost(entries)?),
+        Field::LoggedModelGroup => fields.put::<typed::LoggedModelGroup>(LoggedModelGroup {
             value: Some(Scalar::Text(entries.served()?.model_group.clone())),
             ..LoggedModelGroup::default()
         }),
-        _ => None,
+        _ => {}
     }
+    Some(())
 }
 
 fn facts(entries: &CallState) -> CallFacts {
@@ -404,12 +410,12 @@ fn from_the_payload(fields: &mut FieldValues, reads: FieldSet, logged: &Logged<'
         fields.set_payload(logged.host.hold(logged.payload.clone()));
     }
     if reads.contains(Field::StandardLoggingPayload)
-        && let Some(document) = record(logged.payload)
+        && let Ok(document) = serde_json::to_value(logged.payload)
     {
-        fields.insert(Field::StandardLoggingPayload, document);
+        fields.put::<typed::StandardLoggingPayload>(document);
     }
     if reads.contains(Field::LogId) {
-        fields.insert(Field::LogId, Value::from(logged.payload.id.as_str()));
+        fields.put::<typed::LogId>(logged.payload.id.clone());
     }
 }
 
@@ -421,12 +427,12 @@ pub fn input(
     reads: FieldSet,
     logged: Option<Logged<'_>>,
 ) -> HookInput {
-    let mut fields = reads
+    let mut fields = FieldValues::new(reads);
+    reads
         .iter()
         .filter(|field| !field.by_reference())
-        .filter_map(|field| Some((field, read(entries, field)?)))
-        .fold(FieldValues::new(reads), |fields, (field, value)| {
-            fields.with(field, value)
+        .for_each(|field| {
+            read(entries, field, &mut fields);
         });
     if let Some(logged) = &logged {
         from_the_payload(&mut fields, reads, logged);
@@ -490,8 +496,10 @@ pub fn write(entries: &mut CallState, op: PatchOp) -> Result<(), Unwritable> {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use futures_util::FutureExt;
-    use litellm_callbacks::{RenderOptions, typed};
+    use litellm_callbacks::RenderOptions;
     use litellm_config::LitellmRole;
     use litellm_gateway_auth_core::{
         Holder, JwtActor, JwtStamp, TeamCopy,
@@ -551,7 +559,7 @@ mod tests {
                 },
                 ..served(None)
             });
-            read(entries, Field::Cost)
+            read_as_json(entries, Field::Cost)
         });
         assert_eq!(
             read.as_ref()
@@ -571,9 +579,15 @@ mod tests {
                         litellm_gateway_inference::record::test_deployment("d1"),
                     )
                 });
-            read(entries, Field::Cost)
+            read_as_json(entries, Field::Cost)
         });
         assert_eq!(read, None);
+    }
+
+    fn read_as_json(entries: &CallState, field: Field) -> Option<Value> {
+        let mut fields = FieldValues::new(FieldSet::of(&[field]));
+        read(entries, field, &mut fields);
+        fields.raw(field).unwrap().map(Cow::into_owned)
     }
 
     fn keys() -> Map<String, Value> {
@@ -646,7 +660,7 @@ mod tests {
         let input = input(entries, hook, FieldSet::of(&[Field::Model]), None);
         let call = input.call.unwrap();
         (
-            input.fields.raw(Field::Model).unwrap().cloned(),
+            input.fields.raw(Field::Model).unwrap().map(Cow::into_owned),
             call.target.model,
             call.kind.stream,
         )
@@ -738,7 +752,10 @@ mod tests {
             )
         });
         let read = input.fields.raw(Field::SpendLogInput).unwrap();
-        assert_eq!(read.and_then(|input| input["kind"].as_str()), kind);
+        assert_eq!(
+            read.as_deref().and_then(|input| input["kind"].as_str()),
+            kind
+        );
     }
 
     #[rstest]
@@ -768,12 +785,16 @@ mod tests {
         assert_eq!(
             (
                 rendered,
-                input.fields.raw(Field::StandardLoggingPayload).unwrap(),
+                input
+                    .fields
+                    .raw(Field::StandardLoggingPayload)
+                    .unwrap()
+                    .map(Cow::into_owned),
                 input.fields.get::<typed::LogId>().unwrap()
             ),
             (
                 litellm_python_compat::json::dumps_serde(&built).unwrap(),
-                Some(&serde_json::to_value(&built).unwrap()),
+                Some(serde_json::to_value(&built).unwrap()),
                 Some("call-1".to_owned())
             )
         );
@@ -1018,7 +1039,7 @@ mod tests {
                 None,
             )
         });
-        let read = |field| input.fields.raw(field).unwrap().unwrap().clone();
+        let read = |field| input.fields.raw(field).unwrap().unwrap().into_owned();
         let key: KeyIdentity = serde_json::from_value(read(Field::KeyIdentity)).unwrap();
         let logged: LoggedKeyIdentity =
             serde_json::from_value(read(Field::LoggedKeyIdentity)).unwrap();
