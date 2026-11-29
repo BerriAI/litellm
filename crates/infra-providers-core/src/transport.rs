@@ -166,6 +166,14 @@ impl Transport {
         Ok(Transport { http, route })
     }
 
+    /// This transport with `tls` for its origin. A K8s route keeps its pod clients.
+    pub fn with_tls(mut self, tls: TlsProfile) -> Transport {
+        if let Route::Url { key, .. } = &mut self.route {
+            key.tls = tls;
+        }
+        self
+    }
+
     /// Sends `req`, connecting within `timeouts.connect` and with no total limit: callers bound
     /// the attempt with `crate::deadline`. A failure to connect, or a K8s Service without pods,
     /// is `Connection, sent = false`.

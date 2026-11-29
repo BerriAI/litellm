@@ -135,6 +135,47 @@ impl fmt::Debug for ClientIdentity {
     }
 }
 
+/// Extra trust roots for one provider's origins, added to the platform roots.
+#[derive(Clone)]
+pub struct TrustRoots {
+    certificates: Vec<reqwest::Certificate>,
+    fingerprint: [u8; 32],
+}
+
+impl TrustRoots {
+    /// Largest PEM bundle accepted.
+    pub const MAX_PEM_BYTES: usize = 64 * 1024;
+
+    /// Parses a PEM bundle of at least one certificate.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, HttpError> {
+        if pem.len() > Self::MAX_PEM_BYTES {
+            return Err(HttpError::Tls(
+                "the trust root bundle is too large".to_owned(),
+            ));
+        }
+        let certificates = reqwest::Certificate::from_pem_bundle(pem)
+            .map_err(|e| HttpError::Tls(chain_message(&e.without_url())))?;
+        if certificates.is_empty() {
+            return Err(HttpError::Tls(
+                "the trust root bundle holds no certificate".to_owned(),
+            ));
+        }
+        Ok(Self {
+            certificates,
+            fingerprint: Sha256::digest(pem).into(),
+        })
+    }
+}
+
+impl fmt::Debug for TrustRoots {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrustRoots")
+            .field("certificates", &self.certificates.len())
+            .field("fingerprint", &hex::encode(self.fingerprint))
+            .finish()
+    }
+}
+
 /// TLS settings of a pooled client.
 #[derive(Debug, Clone)]
 pub enum TlsProfile {
@@ -142,6 +183,8 @@ pub enum TlsProfile {
     Default,
     /// Platform roots plus a client certificate.
     ClientIdentity(Arc<ClientIdentity>),
+    /// Platform roots plus extra trust roots, no client certificate.
+    ExtraRoots(Arc<TrustRoots>),
 }
 
 impl PartialEq for TlsProfile {
@@ -149,6 +192,7 @@ impl PartialEq for TlsProfile {
         match (self, other) {
             (Self::Default, Self::Default) => true,
             (Self::ClientIdentity(a), Self::ClientIdentity(b)) => a.fingerprint == b.fingerprint,
+            (Self::ExtraRoots(a), Self::ExtraRoots(b)) => a.fingerprint == b.fingerprint,
             _ => false,
         }
     }
@@ -163,6 +207,10 @@ impl Hash for TlsProfile {
             Self::ClientIdentity(id) => {
                 state.write_u8(1);
                 id.fingerprint.hash(state);
+            }
+            Self::ExtraRoots(roots) => {
+                state.write_u8(2);
+                roots.fingerprint.hash(state);
             }
         }
     }
@@ -450,8 +498,16 @@ impl HttpClients {
             let proxy = reqwest::Proxy::all(proxy.as_str()).map_err(proxy_error)?;
             builder = builder.proxy(proxy);
         }
-        if let TlsProfile::ClientIdentity(identity) = &key.tls {
-            builder = builder.identity(identity.identity.clone());
+        match &key.tls {
+            TlsProfile::Default => {}
+            TlsProfile::ClientIdentity(identity) => {
+                builder = builder.identity(identity.identity.clone());
+            }
+            TlsProfile::ExtraRoots(roots) => {
+                for certificate in &roots.certificates {
+                    builder = builder.add_root_certificate(certificate.clone());
+                }
+            }
         }
         let inner = builder
             .build()

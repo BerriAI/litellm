@@ -15,7 +15,7 @@ use url::Url;
 use crate::CloudAuthError;
 use crate::aws::{AwsAuth, AwsAuthConfig};
 use crate::azure::AzureAuth;
-use crate::client_credentials::{ClientCredentialsAuth, DatabricksM2mAuth};
+use crate::client_credentials::{ClientCredentialsAuth, DatabricksM2mAuth, GigaChatAuth};
 use crate::gdch::GdchAuth;
 use crate::ibm_iam::IbmIamAuth;
 use crate::oci::OciAuth;
@@ -35,6 +35,7 @@ pub struct CloudIdentities {
     client_credentials: Cache<[u8; 32], Arc<ClientCredentialsAuth>>,
     oci: Cache<[u8; 32], Arc<OciAuth>>,
     ibm_iam: Cache<[u8; 32], Arc<IbmIamAuth>>,
+    gigachat: Cache<[u8; 32], Arc<GigaChatAuth>>,
 }
 
 impl Default for CloudIdentities {
@@ -95,6 +96,7 @@ impl CloudIdentities {
             client_credentials: cache(),
             oci: cache(),
             ibm_iam: cache(),
+            gigachat: cache(),
         }
     }
 
@@ -189,6 +191,38 @@ impl CloudIdentities {
         self.ibm_iam.get_with(digest(&[api_key.expose()]), || {
             Arc::new(IbmIamAuth::new(egress.clone(), api_key.clone()))
         })
+    }
+
+    /// The GigaChat client `client_id` of `endpoint`. `egress` carries the trust roots the endpoint is
+    /// verified against, `ca_pem` is their source and keeps identities of different roots apart.
+    pub fn gigachat(
+        &self,
+        egress: &TokenEgress,
+        endpoint: &Url,
+        client_id: &str,
+        client_secret: &SecretValue,
+        scope: Option<&str>,
+        ca_pem: Option<&str>,
+    ) -> Result<Arc<GigaChatAuth>, CloudAuthError> {
+        let key = digest(&[
+            endpoint.as_str(),
+            client_id,
+            client_secret.expose(),
+            scope.unwrap_or(""),
+            ca_pem.unwrap_or(""),
+        ]);
+        self.gigachat
+            .try_get_with(key, || {
+                GigaChatAuth::new(
+                    egress.clone(),
+                    endpoint.clone(),
+                    client_id.to_owned(),
+                    client_secret.clone(),
+                    scope.map(str::to_owned),
+                )
+                .map(Arc::new)
+            })
+            .map_err(|error| (*error).clone())
     }
 
     /// The OAuth client `client_id` of `endpoint`.

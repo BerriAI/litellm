@@ -16,13 +16,15 @@ use litellm_domain::usage::UsageSource;
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_providers_native::rest::{PromptAdapter, RestDeps};
 use litellm_infra_providers_native::{
-    nlp_cloud, oci, petals, predibase, replicate, sagemaker, sap, triton, watsonx,
+    gigachat, nlp_cloud, oci, petals, predibase, replicate, sagemaker, sap, triton, watsonx,
 };
 use litellm_ports::provider::{
     ChatProvider, CompletionProvider, CostBoundProvider, FrozenBody, Outcome, Provider,
     ResolvedCredentials, UpstreamError,
 };
 use litellm_protocol::{chat, completions};
+use litellm_test_suite::dist_dir;
+use litellm_test_suite::http_fixture::generate_identity;
 use litellm_test_suite::recording_server::{Recorded, RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
@@ -2794,4 +2796,271 @@ async fn watsonx_text_maps_stop_reasons_and_fails_closed_on_the_rest() {
         .unwrap_err(),
     );
     assert!(server.requests().is_empty());
+}
+
+async fn gigachat_chat(
+    server: &RecordingServer,
+    org_owned: bool,
+    pairs: &[(&str, &str)],
+    request: chat::Request,
+) -> Result<(chat::Response, litellm_domain::usage::Usage), UpstreamError> {
+    let adapter = gigachat::adapter(deps());
+    let mut row = deployment_row(
+        "gigachat",
+        &format!("{}/api/v1", server.base_url()),
+        "GigaChat-2",
+        with_provider_params(pairs),
+    );
+    if org_owned {
+        row.owner_org = Some(litellm_domain::ids::OrgId::new(ulid::Ulid::new()));
+    }
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let creds = credentials(&adapter);
+    let span = tracing::Span::none();
+    match adapter.chat(call(request, &view, &creds, &span)).await? {
+        Outcome::Complete(response, usage) => Ok((response, usage)),
+        Outcome::Stream(_) => panic!("a complete answer was expected"),
+    }
+}
+
+fn gigachat_reply(content: Value, finish: Value, usage: Value) -> Reply {
+    Reply::json(
+        200,
+        &json!({"id": "x", "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish}
+        ], "usage": usage}),
+    )
+}
+
+#[tokio::test]
+async fn gigachat_posts_the_messages_with_the_services_roles_and_counts_cached_prompt_tokens() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(gigachat_reply(
+        json!("fine"),
+        json!("length"),
+        json!({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 12, "precached_prompt_tokens": 2}),
+    ));
+    let (response, usage) = gigachat_chat(
+        &server,
+        false,
+        &[],
+        chat_request(json!({
+            "max_tokens": 20, "temperature": 0.5, "top_p": 0.9,
+            "messages": [
+                {"role": "developer", "content": "be brief"},
+                {"role": "system", "content": "second system"},
+                {"role": "user", "content": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]},
+                {"role": "assistant", "content": "ok"}
+            ]
+        })),
+    )
+    .await
+    .unwrap();
+    let choice = &response.choices[0];
+    assert_eq!(
+        choice.message.content.value().map(String::as_str),
+        Some("fine")
+    );
+    assert_eq!(
+        choice.finish_reason.value().map(String::as_str),
+        Some("length")
+    );
+    assert_eq!(
+        (usage.input_uncached, usage.output_text, usage.usage_source),
+        (9, 3, UsageSource::Upstream)
+    );
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/api/v1/chat/completions")
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "GigaChat-2",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "second system"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"}
+            ],
+            "max_tokens": 20, "temperature": 0.5, "top_p": 0.9
+        })
+    );
+
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(gigachat_reply(json!("x"), Value::Null, Value::Null));
+    let (response, usage) = gigachat_chat(
+        &server,
+        false,
+        &[],
+        chat_request(json!({"messages": [
+            {"role": "system", "content": "first"}, {"role": "user", "content": "u"}
+        ]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response.choices[0]
+            .finish_reason
+            .value()
+            .map(String::as_str),
+        Some("stop")
+    );
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    assert_eq!(server.requests()[0].json()["messages"][0]["role"], "system");
+}
+
+#[tokio::test]
+async fn gigachat_sends_a_zero_temperature_as_a_zero_top_p() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(gigachat_reply(json!("x"), json!("stop"), Value::Null));
+    gigachat_chat(&server, false, &[], chat_request(json!({"temperature": 0})))
+        .await
+        .unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!((&body["top_p"], body.get("temperature")), (&json!(0), None));
+
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(gigachat_reply(json!("x"), json!("stop"), Value::Null));
+    gigachat_chat(
+        &server,
+        false,
+        &[],
+        chat_request(json!({"temperature": 0, "top_p": 0})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.requests()[0].json()["top_p"], json!(0));
+
+    let server = RecordingServer::start().await.unwrap();
+    refused(
+        &gigachat_chat(
+            &server,
+            false,
+            &[],
+            chat_request(json!({"temperature": 0, "top_p": 0.5})),
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn gigachat_refuses_before_sending_what_it_cannot_express() {
+    for (case, request) in [
+        chat_request(json!({"tools": [{"type": "function", "function": {"name": "f"}}]})),
+        chat_request(json!({"stop": ["x"]})),
+        chat_request(json!({"response_format": {"type": "json_object"}})),
+        chat_request(json!({"n": 2})),
+        chat_request(json!({"stream": true})),
+        chat_request(json!({"messages": [{"role": "tool", "tool_call_id": "c", "content": "t"}]})),
+        chat_request(json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+        ]}]})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let server = RecordingServer::start().await.unwrap();
+        refused(
+            &gigachat_chat(&server, false, &[], request)
+                .await
+                .unwrap_err(),
+        );
+        assert!(server.requests().is_empty(), "case {case}");
+    }
+    assert!(gigachat::adapter(deps()).ports().completions.is_none());
+}
+
+#[tokio::test]
+async fn gigachat_reads_an_answer_it_cannot_express_as_a_failure() {
+    for (reply, class) in [
+        (
+            Reply::json(
+                200,
+                &json!({"choices": [{"message": {"content": "t", "function_call": {"name": "f"}}, "finish_reason": "function_call"}]}),
+            ),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            Reply::json(
+                200,
+                &json!({"choices": [{"message": {"content": "a"}}, {"message": {"content": "b"}}]}),
+            ),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            gigachat_reply(Value::Null, json!("stop"), Value::Null),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            gigachat_reply(json!("x"), json!("blacklist"), Value::Null),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            Reply::json(200, &json!({"id": "x"})),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            Reply::json(401, &json!({"message": "bad token"})),
+            UpstreamErrorClass::Auth,
+        ),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(reply);
+        let error = gigachat_chat(&server, false, &[], chat_request(json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!((error.class, error.sent), (class, true));
+        assert!(!format!("{error:?}").contains("bad token"));
+    }
+}
+
+#[tokio::test]
+async fn gigachat_trust_roots_are_a_global_deployments_valid_pem_and_never_an_organizations() {
+    let dir = dist_dir("gigachat_trust_roots").unwrap();
+    let (cert, _) = generate_identity(&dir, "gigachat-root").unwrap();
+    let pem = String::from_utf8(cert).unwrap();
+
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(gigachat_reply(json!("x"), json!("stop"), Value::Null));
+    gigachat_chat(
+        &server,
+        false,
+        &[("ca_pem", pem.as_str())],
+        chat_request(json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.requests().len(), 1);
+
+    for (case, org_owned, ca_pem) in [
+        ("organization with a valid root", true, pem.as_str()),
+        ("organization with garbage", true, "not a pem"),
+        ("global with garbage", false, "not a pem"),
+        ("global with an empty value", false, ""),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        let error = gigachat_chat(
+            &server,
+            org_owned,
+            &[("ca_pem", ca_pem)],
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, false),
+            "{case}"
+        );
+        assert!(server.requests().is_empty(), "{case}");
+    }
 }

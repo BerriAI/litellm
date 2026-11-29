@@ -18,7 +18,7 @@ use litellm_domain::cost::bound::{
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
-use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
+use litellm_infra_http::{HttpClients, OutboundResponse, TlsProfile, TrustRoots, UrlPolicy};
 use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by};
 use litellm_infra_providers_core::error::{classify, transport_error};
 use litellm_infra_providers_core::retry_after::retry_after;
@@ -102,6 +102,8 @@ pub struct Attempt<'a> {
     pub credentials: &'a ResolvedCredentials,
     pub timeouts: Timeouts,
     pub request_budget: Instant,
+    /// Extra trust roots for the deployment's origin, from `Backend::trust_roots`.
+    pub trust_roots: Option<Arc<TrustRoots>>,
     route: PodRoute<'a>,
 }
 
@@ -112,6 +114,7 @@ impl<'a> Attempt<'a> {
             credentials: call.credentials,
             timeouts: call.timeouts,
             request_budget: call.request_budget,
+            trust_roots: None,
             route: PodRoute::of(call),
         }
     }
@@ -267,12 +270,15 @@ impl Rest {
                 refused(UpstreamErrorClass::Auth)
             })?;
         }
-        let transport = Transport::new(
+        let mut transport = Transport::new(
             self.deps.http.clone(),
             self.deps.global_policy.clone(),
             attempt.deployment,
             attempt.route,
         )?;
+        if let Some(roots) = &attempt.trust_roots {
+            transport = transport.with_tls(TlsProfile::ExtraRoots(Arc::clone(roots)));
+        }
         let sent = transport.send(outgoing, &attempt.timeouts).await?;
         let response = self.success(sent.response).await?;
         response
@@ -395,6 +401,15 @@ pub trait Backend: Send + Sync {
     /// messages as they are says no.
     fn renders_prompt(&self) -> bool {
         true
+    }
+
+    /// The extra trust roots the deployment's origin is verified against, `None` for the platform
+    /// roots alone.
+    fn trust_roots(
+        &self,
+        _deployment: &DeploymentView<'_>,
+    ) -> Result<Option<Arc<TrustRoots>>, UpstreamError> {
+        Ok(None)
     }
 
     /// The upstream refuses a call without an output cap.
@@ -581,6 +596,10 @@ impl PromptAdapter {
         sampling: Sampling<'_>,
         model: &str,
     ) -> Result<(Generation, Meta), UpstreamError> {
+        let attempt = Attempt {
+            trust_roots: self.backend.trust_roots(attempt.deployment)?,
+            ..attempt
+        };
         let meta = Meta::new(self.rest.deps(), model);
         let job = Job {
             model,

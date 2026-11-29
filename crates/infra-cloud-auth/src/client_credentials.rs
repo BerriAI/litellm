@@ -9,10 +9,11 @@ use url::Url;
 
 use crate::CloudAuthError;
 use crate::cache::TokenCache;
-use crate::token_http::{TokenEgress, form_body, form_request};
+use crate::token_http::{TokenEgress, form_body, form_request, token_error};
 
 const DATABRICKS_TOKEN_PATH: &str = "/oidc/v1/token";
 const DATABRICKS_SCOPE: &str = "all-apis";
+const GIGACHAT_SCOPE: &str = "GIGACHAT_API_PERS";
 
 /// Access tokens from `token_endpoint` with the client's id and secret in the form body.
 pub struct ClientCredentialsAuth {
@@ -137,6 +138,77 @@ impl DatabricksM2mAuth {
         self.cache
             .get_or_refresh(|| async {
                 self.egress.fetch("databricks_oauth", self.request()?).await
+            })
+            .await
+    }
+}
+
+/// Access tokens of a GigaChat client from its OAuth endpoint: HTTP Basic client authentication, a
+/// fresh `RqUID` request id on every request and the scope in the form body.
+pub struct GigaChatAuth {
+    egress: TokenEgress,
+    endpoint: Url,
+    client_id: String,
+    client_secret: SecretValue,
+    scope: String,
+    cache: TokenCache<SecretValue>,
+}
+
+impl std::fmt::Debug for GigaChatAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GigaChatAuth")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GigaChatAuth {
+    pub fn new(
+        egress: TokenEgress,
+        endpoint: Url,
+        client_id: String,
+        client_secret: SecretValue,
+        scope: Option<String>,
+    ) -> Result<GigaChatAuth, CloudAuthError> {
+        egress.check_endpoint(&endpoint)?;
+        Ok(GigaChatAuth {
+            egress,
+            endpoint,
+            client_id,
+            client_secret,
+            scope: scope.unwrap_or_else(|| GIGACHAT_SCOPE.to_owned()),
+            cache: TokenCache::new(),
+        })
+    }
+
+    pub fn request(&self) -> Result<http::Request<bytes::Bytes>, CloudAuthError> {
+        let basic = STANDARD.encode(format!(
+            "{}:{}",
+            self.client_id,
+            self.client_secret.expose()
+        ));
+        let mut request = form_request(
+            &self.endpoint,
+            Some(format!("Basic {basic}")),
+            form_body(&[("scope", self.scope.as_str())]),
+        )?;
+        let request_id = uuid::Builder::from_random_bytes(rand::random())
+            .into_uuid()
+            .to_string();
+        request.headers_mut().insert(
+            http::HeaderName::from_static("rquid"),
+            http::HeaderValue::from_str(&request_id)
+                .map_err(|_| token_error("the token request cannot be built"))?,
+        );
+        Ok(request)
+    }
+
+    pub async fn token(&self) -> Result<SecretValue, CloudAuthError> {
+        self.cache
+            .get_or_refresh(|| async {
+                self.egress
+                    .fetch_expiring_at("gigachat_oauth", self.request()?)
+                    .await
             })
             .await
     }
