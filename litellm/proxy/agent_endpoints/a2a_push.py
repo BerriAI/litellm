@@ -10,6 +10,7 @@ import asyncio
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
 
@@ -103,8 +104,8 @@ def seal_push_config(
 
 
 def seal_task_push_config(
-    params: Mapping[str, object], seal: Callable[["PushNotificationConfig"], "PushNotificationConfig"]
-) -> dict[str, object]:
+    params: object, seal: Callable[["PushNotificationConfig"], "PushNotificationConfig"]
+) -> Mapping[str, object]:
     from a2a.compat.v0_3.types import TaskPushNotificationConfig
 
     try:
@@ -144,9 +145,9 @@ def _restore(value: object, key_hash: str | None) -> object:
     return {**without_token, "url": target.url, **client_token}
 
 
-def restore_client_push_configs(response: Mapping[str, object], key_hash: str | None) -> dict[str, object]:
+def restore_client_push_configs(response: Mapping[str, object], key_hash: str | None) -> Mapping[str, object]:
     """Show the caller its own webhook in place of the proxy's, and hide other keys' push tokens."""
-    return {key: _restore(value, key_hash) for key, value in response.items()}
+    return MappingProxyType({key: _restore(value, key_hash) for key, value in response.items()})
 
 
 def _expired(expires: datetime | str | None) -> bool:
