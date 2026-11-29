@@ -3475,6 +3475,22 @@ def test_every_model_info_schema_field_but_prices_and_deployment_facts_reaches_t
     )
 
 
+def test_every_custom_pricing_param_a_deployment_sets_reaches_its_payload() -> None:
+    """A field added to ``CustomPricingLiteLLMParams`` reaches the row under a deployment's id when the deployment sets
+    it in ``litellm_params``, so the native payload rule cannot fall behind Python's schema."""
+    from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
+    from litellm.types.utils import CustomPricingLiteLLMParams
+
+    priced: Final = {field: f"set-{field}" for field in CustomPricingLiteLLMParams.model_fields}
+
+    payload: Final = model_cost_inputs.deployment_payload(
+        {"id": "deployment-a"}, {"model": "openai/payload-drift-model", "api_key": "provider-key", **priced}
+    )
+
+    assert {field: payload.get(field) for field in priced} == priced
+    assert "api_key" not in payload
+
+
 def test_a_deployment_writes_its_schema_facts_but_not_its_prices_or_metadata_to_the_shared_row() -> None:
     model: Final = "openai/shared-row-fields-model"
     model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (model, "deploy-a")}

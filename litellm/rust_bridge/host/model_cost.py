@@ -106,6 +106,60 @@ def vertex_models() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     )
 
 
+def backend_model_info(model: str, provider: str | None) -> tuple[str, Mapping[str, object], bool] | None:
+    """``get_model_info`` for the model a deployment inherits rates from: the key it found, its fields and whether a
+    capability rule rather than a row answered, ``None`` when it raises."""
+    from litellm.router_python_host import PythonHost
+    from litellm.utils import is_generalized_model_info
+
+    try:
+        info: Final = PythonHost().invoke("get_model_info")(model=model, custom_llm_provider=provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped model
+        return None
+    return str(info.get("key") or ""), dict(info), is_generalized_model_info(info)
+
+
+def unpriced_bedrock_arn(model: str) -> bool:
+    """Whether ``model`` is a Bedrock ARN the cost map does not price."""
+    from litellm.cost_calculator import unpriced_bedrock_arn as unpriced
+
+    return unpriced(model)
+
+
+def contains_bedrock_arn(model: str) -> bool:
+    from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn as contains
+
+    return contains(model)
+
+
+def declared_prices(key: str) -> Mapping[str, object]:
+    """The prices the ``litellm.model_cost`` row under ``key`` declares."""
+    from litellm.cost_calculator import cost_map_key_declared_prices
+
+    return cost_map_key_declared_prices(key)
+
+
+def profile_pricing(profile_key: str, overrides: Mapping[str, object]) -> Mapping[str, object]:
+    """The Bedrock inference profile's prices under ``profile_key`` with a deployment's own prices on top."""
+    from litellm.cost_calculator import bedrock_profile_pricing
+
+    return bedrock_profile_pricing(profile_key, overrides)
+
+
+def attributes_ptu_cost(model_info: Mapping[str, object]) -> bool:
+    """Whether a deployment with ``model_info`` accrues PTU flat cost in this process."""
+    from litellm.litellm_core_utils.ptu_pricing import is_ptu_cost_attribution_enabled, ptu_terms
+
+    return ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled()
+
+
+def fields_replaced_by(value: Mapping[str, object]) -> tuple[str, ...]:
+    """The base row fields a write of ``value`` supersedes without naming them."""
+    from litellm.utils import base_fields_replaced_by
+
+    return tuple(base_fields_replaced_by(value))
+
+
 def merged(
     current: Mapping[str, object] | None, base: Mapping[str, object], registration: Mapping[str, object]
 ) -> AliasedCostEntry:

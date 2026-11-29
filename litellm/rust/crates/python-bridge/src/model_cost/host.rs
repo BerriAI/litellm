@@ -152,3 +152,51 @@ pub(crate) fn published(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 pub(crate) fn write(rows: &Bound<'_, PyDict>, written: &Bound<'_, PyDict>) -> PyResult<()> {
     call(rows.py(), "write", (rows, written)).map(drop)
 }
+
+/// `get_model_info(model, custom_llm_provider=provider)`: the key, fields and whether a capability rule answered,
+/// `None` when it raises
+pub(crate) fn backend_model_info<'py>(
+    py: Python<'py>,
+    model: &str,
+    provider: Option<&str>,
+) -> PyResult<Option<(String, Bound<'py, PyAny>, bool)>> {
+    call(py, "backend_model_info", (model, provider))?.extract()
+}
+
+pub(crate) fn unpriced_bedrock_arn(py: Python<'_>, model: &str) -> PyResult<bool> {
+    call(py, "unpriced_bedrock_arn", (model,))?.extract()
+}
+
+pub(crate) fn contains_bedrock_arn(py: Python<'_>, model: &str) -> PyResult<bool> {
+    call(py, "contains_bedrock_arn", (model,))?.extract()
+}
+
+/// `cost_map_key_declared_prices(key)`
+pub(crate) fn declared_prices<'py>(py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    call(py, "declared_prices", (key,))
+}
+
+/// `bedrock_profile_pricing(profile_key, overrides)`
+pub(crate) fn profile_pricing<'py>(
+    py: Python<'py>,
+    profile_key: &str,
+    overrides: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyAny>> {
+    call(py, "profile_pricing", (profile_key, overrides))
+}
+
+/// `ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled()`
+pub(crate) fn attributes_ptu_cost(
+    py: Python<'_>,
+    model_info: &Bound<'_, PyDict>,
+) -> PyResult<bool> {
+    call(py, "attributes_ptu_cost", (model_info,))?.extract()
+}
+
+/// `base_fields_replaced_by(value)`
+pub(crate) fn fields_replaced_by(
+    py: Python<'_>,
+    value: &Bound<'_, PyDict>,
+) -> PyResult<Vec<String>> {
+    call(py, "fields_replaced_by", (value,))?.extract()
+}
