@@ -38,6 +38,9 @@ def _registered_row(model_id: str) -> Mapping[str, object] | None:
         return None
 
 
+_NO_PRICES: Final[Mapping[str, object]] = {}
+
+
 def held_price_entry(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     """The USD price entry the router took from the selected deployment when it shaped this call, if it took one."""
     for metadata_key in ("litellm_metadata", "metadata"):
@@ -80,17 +83,23 @@ def per_call_model_info(
     The entry travels on the logging object and is never written into ``litellm.model_cost``, so the next call for the
     same model name is priced from the cost map again. A call the router held a price entry for always gets one, built
     on that entry alone instead of the live catalog and registration, so neither an edit of the deployment nor a
-    catalog update while the call runs changes its prices."""
+    catalog update while the call runs changes its prices. Its params repeat the deployment's own prices, which the
+    router stamped in its ``model_info``, under the request's: a repeated deployment price is no request override,
+    since the held entry already applies the request's own prices over the deployment's, conditional rates
+    included."""
     deployment: Final = _router_deployment_model_info(kwargs)
     selected: Final = held_price_entry(kwargs)
     held: Final = apply_decisions_pricing(selected) if selected is not None and decisions_call else selected
     registered: Final = (
         held if held is not None else _registered_row(str(deployment["id"])) if deployment is not None else None
     )
+    own: Final = deployment if held is not None and deployment is not None else _NO_PRICES
     custom: Final = {
         field: kwargs[field]
         for field in CustomPricingLiteLLMParams.model_fields
-        if kwargs.get(field) is not None and (registered is None or registered.get(field) != kwargs[field])
+        if kwargs.get(field) is not None
+        and (registered is None or registered.get(field) != kwargs[field])
+        and (field not in own or own[field] != kwargs[field])
     }
     if not custom and held is None:
         return None

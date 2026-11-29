@@ -94,3 +94,34 @@ def test_held_prices_of_a_deployment_in_any_priced_catalog_mode_keep_their_mode_
 
     assert entry is not None
     assert (entry["mode"], entry[price_field]) == (mode, price)
+
+
+_PRIORITY_THRESHOLD: Final = "input_cost_per_token_above_272k_tokens_priority"
+
+
+@pytest.mark.parametrize(
+    ("call_threshold", "priced_threshold"),
+    [(7e-05, 9e-06), (8e-05, 8e-05)],
+    ids=["repeated-deployment-price", "request-override"],
+)
+def test_a_deployment_price_repeated_in_the_call_params_is_no_request_override_of_the_held_prices(
+    call_threshold: float, priced_threshold: float
+):
+    held: Final = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token": 3e-06,
+        _PRIORITY_THRESHOLD: 9e-06,
+    }
+    kwargs: Final = {
+        _PRIORITY_THRESHOLD: call_threshold,
+        "metadata": {
+            "model_info": {"id": _DEPLOYMENT_ID, _PRIORITY_THRESHOLD: 7e-05},
+            "deployment_price_entry": held,
+        },
+    }
+
+    entry: Final = held_price_model_info("held-chat", "openai", kwargs, "chat")
+
+    assert entry is not None
+    assert entry[_PRIORITY_THRESHOLD] == priced_threshold
