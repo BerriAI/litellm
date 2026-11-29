@@ -12331,10 +12331,10 @@ async def _race(
 _ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 
 
-def _posting(litellm_params: Mapping[str, object]) -> Callable[[], Awaitable[object]]:
+def _posting(litellm_params: Mapping[str, object], model_id: str = _EUR_ROW_ID) -> Callable[[], Awaitable[object]]:
     return lambda: update_model(
         model_params=updateDeployment(
-            litellm_params=updateLiteLLMParams(**litellm_params), model_info=ModelInfo(id=_EUR_ROW_ID)
+            litellm_params=updateLiteLLMParams(**litellm_params), model_info=ModelInfo(id=model_id)
         ),
         user_api_key_dict=_ADMIN,
     )
@@ -12462,3 +12462,72 @@ async def test_a_post_whose_row_is_deleted_before_its_locked_write_reports_model
         "model not found",
     )
     assert db.row is before
+
+
+_PTU_EUR_ROW_ID: Final = "ptu-eur-row"
+
+
+def _ptu_eur_row() -> Deployment:
+    from litellm.proxy.management_endpoints.model_management_endpoints import currency_priced_deployment
+
+    return _stored_as_db_row(
+        currency_priced_deployment(
+            Deployment(
+                model_name="on-prem-ptu",
+                litellm_params=LiteLLM_Params(model="openai/on-prem-ptu"),
+                model_info=ModelInfo.model_validate(
+                    {
+                        "id": _PTU_EUR_ROW_ID,
+                        "ptu_count": 1,
+                        "cost_per_ptu_per_hour": 600_000,
+                        "ptu_effective_from": datetime(2026, 1, 1, tzinfo=timezone.utc),
+                        "pricing_currency": "EUR",
+                        "usd_per_currency_unit": "1",
+                    }
+                ),
+            )
+        )
+    )
+
+
+def _posting_rate(rate: str) -> Callable[[], Awaitable[object]]:
+    return _posting({"usd_per_currency_unit": rate}, model_id=_PTU_EUR_ROW_ID)
+
+
+def _patching_rate(rate: str) -> Callable[[], Awaitable[object]]:
+    return _patching(_PTU_EUR_ROW_ID, {"usd_per_currency_unit": rate})
+
+
+_RATE_EDITS: Final = (pytest.param(_posting_rate, id="post"), pytest.param(_patching_rate, id="patch"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate_edit", _RATE_EDITS)
+async def test_a_rate_edit_that_converts_a_ptu_rate_past_its_cap_is_refused_before_anything_is_written(
+    rate_edit: Callable[[str], Callable[[], Awaitable[object]]],
+):
+    stored: Final = _ptu_eur_row()
+    db: Final = _RowLockedModelDb(_stored_row(stored), readers=1)
+    before: Final = db.row
+
+    with pytest.raises(ProxyException) as error:
+        await _race(stored, (rate_edit("2"),), db)
+
+    assert str(error.value.code) == "400"
+    assert "cost_per_ptu_per_hour" in str(error.value.message)
+    assert db.row is before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate_edit", _RATE_EDITS)
+async def test_a_rate_edit_that_keeps_a_ptu_rate_within_its_cap_converts_it_and_keeps_what_was_entered(
+    rate_edit: Callable[[str], Callable[[], Awaitable[object]]],
+):
+    stored: Final = _ptu_eur_row()
+
+    row: Final = await _race(stored, (rate_edit("1.5"),), _RowLockedModelDb(_stored_row(stored), readers=1))
+
+    assert row.model_info["cost_per_ptu_per_hour"] == 900_000
+    source: Final = row.model_info["pricing_source"]
+    assert (source["currency"], source["usd_per_currency_unit"]) == ("EUR", "1.5")
+    assert source["model_info"]["cost_per_ptu_per_hour"] == 600_000

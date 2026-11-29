@@ -1717,7 +1717,23 @@ def _priced_sections(
     source: Final = {} if edit.source is None else {PRICING_SOURCE_KEY: edit.source.model_dump(mode="json")}
     kept_params: Final = {k: v for k, v in litellm_params.items() if k not in edit.replaced and k not in MARKER_KEYS}
     kept_info: Final = {k: v for k, v in model_info.items() if k not in edit.replaced and k != PRICING_SOURCE_KEY}
-    return {**kept_params, **edit.litellm_params}, {**kept_info, **edit.model_info, **source}
+    priced_info: Final = {**kept_info, **edit.model_info, **source}
+    _raise_if_priced_model_info_invalid(priced_info)
+    return {**kept_params, **edit.litellm_params}, priced_info
+
+
+def _raise_if_priced_model_info_invalid(model_info: Mapping[str, object]) -> None:
+    """A converted price can leave the bounds ModelInfo holds every stored row to, which the router would then
+    refuse to load, so the edit is refused before anything is written."""
+    try:
+        ModelInfo.model_validate(dict(model_info))
+    except ValidationError as error:
+        raise ProxyException(
+            message="; ".join(str(detail["msg"]) for detail in error.errors()),
+            type=ProxyErrorTypes.bad_request_error,
+            param="model_info",
+            code=status.HTTP_400_BAD_REQUEST,
+        ) from error
 
 
 def currency_priced_deployment(deployment: Deployment) -> Deployment:

@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal
 from typing import Final
 
 import pytest
@@ -272,8 +273,25 @@ def test_a_deployment_saved_at_an_extreme_rate_reloads_into_the_router_at_its_us
     saved: Final = currency_priced_deployment(Deployment(**entry))
     stored_row: Final = json.loads(json.dumps(saved.model_dump(exclude_none=True, mode="json")))
 
-    router: Final = Router(model_list=[stored_row])
+    model_info: Final = stored_row["model_info"]
+    assert isinstance(model_info, dict)
+    stored_source: Final = model_info[PRICING_SOURCE_KEY]
+    assert isinstance(stored_source, dict)
+    assert Decimal(stored_source["usd_per_currency_unit"]) == Decimal(rate)
+    usd_prices: Final = (saved.litellm_params.input_cost_per_token, saved.litellm_params.output_cost_per_token)
 
+    router: Final = Router(model_list=[stored_row])
+    _assert_served_at(router, usd_prices, stored_source)
+    for _ in range(2):
+        router.apply(ChangeSet(upsert=[Deployment(**stored_row)]))
+        _assert_served_at(router, usd_prices, stored_source)
+
+
+def _assert_served_at(
+    router: Router, usd_prices: tuple[float | None, float | None], stored_source: dict[str, object]
+) -> None:
     served: Final = _served(router)
-    assert served.litellm_params.input_cost_per_token == saved.litellm_params.input_cost_per_token
-    assert router.apply(ChangeSet(upsert=[Deployment(**stored_row)])).upserted[0] is None
+    assert (served.litellm_params.input_cost_per_token, served.litellm_params.output_cost_per_token) == usd_prices
+    registered: Final = litellm.model_cost[DEPLOYMENT_ID]
+    assert (registered["input_cost_per_token"], registered["output_cost_per_token"]) == usd_prices
+    assert served.model_info.model_dump(exclude_none=True, mode="json")[PRICING_SOURCE_KEY] == stored_source
