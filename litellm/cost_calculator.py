@@ -692,7 +692,12 @@ def cost_per_token(
         model = model_without_prefix
 
     if is_decisions_call_type(call_type) and branch_model_info is not None:
-        held_request_price: Final = decisions_request_price(branch_model_info, {})
+        held_query_price: Final = branch_model_info.get("input_cost_per_query")
+        held_request_price: Final = (
+            None
+            if held_query_price is None
+            else decisions_request_price(branch_model_info, {"input_cost_per_query": held_query_price})
+        )
         if held_request_price is not None:
             return held_request_price, 0.0
         return generic_cost_per_token(

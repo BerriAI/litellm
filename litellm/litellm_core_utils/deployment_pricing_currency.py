@@ -242,6 +242,10 @@ def _converted(field: str, value: object, rate: Decimal) -> object:
     return _usd(field, value, rate)
 
 
+def _is_json_container(value: object) -> bool:
+    return isinstance(value, Mapping | list | tuple)
+
+
 def _plain(value: object) -> object:
     """``value`` as JSON reads it back, so stored and freshly converted prices compare equal: each mapping a new dict,
     each list or tuple a new list, any other value kept as it is. An explicit stack walks the containers, so nesting
@@ -249,7 +253,7 @@ def _plain(value: object) -> object:
     pending: Final = list[tuple[object, dict[str, object] | list[object], frozenset[int]]]()
 
     def copied(entry: object, ancestors: frozenset[int]) -> object:
-        if not isinstance(entry, Mapping | list | tuple):
+        if not _is_json_container(entry):
             return entry
         if id(entry) in ancestors:
             raise ValueError("a price value contains itself")

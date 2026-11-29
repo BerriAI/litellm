@@ -71,3 +71,26 @@ def test_a_request_price_override_outranks_the_held_maintained_decisions_rate():
 
     assert entry is not None
     assert entry["output_cost_per_token"] == 9e-06
+
+
+@pytest.mark.parametrize(
+    ("mode", "provider", "price_field", "price"),
+    [
+        ("rerank", "cohere", "input_cost_per_query", 0.002),
+        ("vector_store", "vertex_ai", "input_cost_per_query", 0.0015),
+        ("search", "exa_ai", "input_cost_per_query", 0.005),
+        ("video_generation", "openai", "output_cost_per_second", 0.1),
+        ("image_edit", "black_forest_labs", "output_cost_per_image", 0.04),
+        ("moderation", "mistral", "input_cost_per_token", 1e-07),
+    ],
+)
+def test_held_prices_of_a_deployment_in_any_priced_catalog_mode_keep_their_mode_and_price(
+    mode: str, provider: str, price_field: str, price: float
+):
+    held: Final = {"litellm_provider": provider, "mode": mode, price_field: price}
+    kwargs: Final = {"metadata": {"model_info": {"id": _DEPLOYMENT_ID}, "deployment_price_entry": held}}
+
+    entry: Final = held_price_model_info("on-prem-model", provider, kwargs, "chat")
+
+    assert entry is not None
+    assert (entry["mode"], entry[price_field]) == (mode, price)

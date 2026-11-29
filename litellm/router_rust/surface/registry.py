@@ -623,7 +623,12 @@ def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> N
     )
 
 
-def selected_price_entry(host: "PythonHost", deployment: Mapping[str, object]) -> Mapping[str, object] | None:
+_NO_REQUEST_PRICES: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def selected_price_entry(
+    host: "PythonHost", deployment: Mapping[str, object], request: Mapping[str, object] = _NO_REQUEST_PRICES
+) -> Mapping[str, object] | None:
     """The full USD price entry of a deployment whose prices carry a currency record: its backend model's catalog
     entry under the prices registering it would write now, detached so later edits and reloads cannot change it.
     None for any other deployment, which keeps being priced from ``litellm.model_cost``."""
@@ -637,8 +642,28 @@ def selected_price_entry(host: "PythonHost", deployment: Mapping[str, object]) -
     provider: Final = built.model_info.pricing_provider or built.litellm_params.custom_llm_provider
     catalog: Final = _selected_catalog_entry(host, backend_model, provider)
     return detached_price_entry(
-        {**catalog, **deployment_model_cost_payload(host, built), **_maintained_decisions_rates(host, catalog, built)}
+        {
+            **catalog,
+            **deployment_model_cost_payload(host, built),
+            **_maintained_decisions_rates(host, catalog, built),
+            **_requested_decisions_query(request),
+        }
     )
+
+
+def _requested_decisions_query(request: Mapping[str, object]) -> Mapping[str, object]:
+    """The query price a request's own prices decide for a Decisions call, read before the deployment's params are
+    merged into the call, so a request price equal to an inherited one still counts as the request's. Its token
+    prices bill tokens, also beside its own query price, and otherwise its query price outranks every held one."""
+    if any(request.get(field) is not None for field in _TOKEN_RATES):
+        return {_DECISIONS_QUERY_RATE: None}
+    query: Final = request.get(_QUERY_RATE)
+    return {} if query is None else {_DECISIONS_QUERY_RATE: query}
+
+
+_QUERY_RATE: Final = "input_cost_per_query"
+_DECISIONS_QUERY_RATE: Final = f"{_QUERY_RATE}{DECISIONS_PRICING_SUFFIX}"
+_TOKEN_RATES: Final = ("input_cost_per_token", "output_cost_per_token")
 
 
 def _maintained_decisions_rates(
@@ -646,20 +671,30 @@ def _maintained_decisions_rates(
 ) -> Mapping[str, object]:
     """The backend row's ``_decisions`` rates, under their own names, for every field the deployment does not price
     itself. A Decisions call folds them over the held entry, so a plain rate the registration inherited from the
-    catalog never hides the maintained Decisions rate."""
+    catalog never hides the maintained Decisions rate.
+
+    The Decisions query rate also records which query price outranks token prices: the deployment's own query price,
+    else the catalog's Decisions one, and none (None) when the deployment prices tokens itself."""
     row: Final = as_str_mapping(host.dynamic().model_cost.get(str(catalog.get("key") or ""))) or {}
     params: Final = deployment.litellm_params.model_dump(exclude_none=True)
+    info: Final = _MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
     priced_by_deployment: Final = frozenset(
         {
             *(field for field in CustomPricingLiteLLMParams.model_fields if field in params),
-            *(field for field in deployment.model_info.model_dump(exclude_none=True) if is_price_key(field)),
+            *(field for field in info if is_price_key(field)),
         }
     )
-    return {
+    rates: Final = {
         f"{field}{DECISIONS_PRICING_SUFFIX}": rate
         for field, rate in decisions_pricing_fields(row).items()
         if field not in priced_by_deployment
     }
+    params_query: Final = deployment.litellm_params.input_cost_per_query
+    deployment_query: Final = info.get(_QUERY_RATE) if params_query is None else params_query
+    names_a_query: Final = deployment_query is not None or _QUERY_RATE in row or _DECISIONS_QUERY_RATE in row
+    if names_a_query and any(field in priced_by_deployment for field in _TOKEN_RATES):
+        return {**rates, _DECISIONS_QUERY_RATE: None}
+    return rates if deployment_query is None else {**rates, _DECISIONS_QUERY_RATE: deployment_query}
 
 
 def _selected_catalog_entry(

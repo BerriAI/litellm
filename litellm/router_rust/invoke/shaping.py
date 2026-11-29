@@ -706,7 +706,7 @@ def _stamp_selected_price_entry(
         held = kwargs.get(bucket)
         if isinstance(held, MutableMapping) and DEPLOYMENT_PRICE_ENTRY_METADATA in held:
             held.pop(DEPLOYMENT_PRICE_ENTRY_METADATA)
-    price_entry: Final = selected_price_entry(python_host, deployment)
+    price_entry: Final = selected_price_entry(python_host, deployment, kwargs)
     if price_entry is not None:
         metadata[DEPLOYMENT_PRICE_ENTRY_METADATA] = dict(price_entry)
 

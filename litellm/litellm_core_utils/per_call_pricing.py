@@ -6,7 +6,7 @@ from typing import Final, Literal
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm.litellm_core_utils.decisions_pricing import apply_decisions_pricing
+from litellm.litellm_core_utils.decisions_pricing import DECISIONS_PRICING_SUFFIX, apply_decisions_pricing
 from litellm.litellm_core_utils.deployment_pricing_currency import DEPLOYMENT_PRICE_ENTRY_METADATA
 from litellm.litellm_core_utils.ptu_pricing import zeroed_ptu_pricing
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
@@ -111,16 +111,39 @@ def per_call_model_info(
         else _live_catalog(model, custom_llm_provider, unmapped, registered)
     )
     zeroed: Final = zeroed_ptu_pricing(deployment, custom) if deployment is not None else None
-    return _MODEL_INFO.validate_python(
-        {
-            **catalog,
-            **_token_rates_cleared_for_per_second_overrides(custom),
-            **custom,
-            **_tiers_with_flat_overrides(catalog, custom),
-            **(zeroed or {}),
-            "mode": catalog.get("mode") or mode,
-        }
-    )
+    priced: Final = {
+        **catalog,
+        **_token_rates_cleared_for_per_second_overrides(custom),
+        **custom,
+        **_tiers_with_flat_overrides(catalog, custom),
+        **(zeroed or {}),
+        "mode": catalog.get("mode") or mode,
+    }
+    if selected is None or not decisions_call:
+        return _MODEL_INFO.validate_python(priced)
+    return _MODEL_INFO.validate_python({**priced, _QUERY_RATE: _billed_decisions_query(selected, custom, priced)})
+
+
+_QUERY_RATE: Final = "input_cost_per_query"
+_TOKEN_RATES: Final = ("input_cost_per_token", "output_cost_per_token")
+
+
+def _billed_decisions_query(
+    selected: Mapping[str, object], custom: Mapping[str, object], priced: Mapping[str, object]
+) -> object:
+    """The query price a held Decisions call bills instead of its token prices, or None when it bills tokens. A query
+    price outranks token prices only when declared above them: by the request, then the deployment, then the
+    catalog's Decisions rate. The router held that decision when it shaped the call, from the request's own prices,
+    and None there means a level above every query price set token prices. Without one, a call bills its query
+    price only when it has no token price."""
+    held_query: Final = f"{_QUERY_RATE}{DECISIONS_PRICING_SUFFIX}"
+    if any(field in custom for field in _TOKEN_RATES) or (held_query in selected and selected[held_query] is None):
+        return None
+    if _QUERY_RATE in custom:
+        return custom[_QUERY_RATE]
+    if held_query in selected:
+        return selected[held_query]
+    return None if any(priced.get(field) for field in _TOKEN_RATES) else priced.get(_QUERY_RATE)
 
 
 _FLAT_TOKEN_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")

@@ -13932,3 +13932,30 @@ def test_a_held_search_on_a_provider_that_does_not_bill_searches_stays_free():
     held: Final = {"key": "openai/vs_on_prem", "input_cost_per_query": 0.02}
 
     assert _vector_search_cost("openai/vs_on_prem", "openai", held, True) == (0.0, 0.0)
+
+
+def test_a_held_rerank_deployment_in_its_catalog_mode_is_billed_its_held_query_price():
+    from litellm.litellm_core_utils.per_call_pricing import held_price_model_info
+
+    held_prices: Final = held_price_model_info(
+        "rerank-v3.5",
+        "cohere",
+        {
+            "metadata": {
+                "model_info": {"id": "eur-rerank"},
+                "deployment_price_entry": {"litellm_provider": "cohere", "mode": "rerank", "input_cost_per_query": 0.5},
+            }
+        },
+        "chat",
+    )
+
+    costs: Final = cost_per_token(
+        model="rerank-v3.5",
+        custom_llm_provider="cohere",
+        call_type="rerank",
+        rerank_billed_units={"search_units": 2},
+        requested_model_info_override=held_prices,
+        override_priced_by_call_type=True,
+    )
+
+    assert costs == (1.0, 0.0)
