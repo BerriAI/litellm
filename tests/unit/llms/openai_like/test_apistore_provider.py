@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
 
+import httpx
 import pytest
 import respx
 
@@ -249,15 +250,24 @@ def test_apistore_missing_key_rejects_before_openai_fallback(monkeypatch: pytest
 def test_apistore_chat_completion_uses_authenticated_client(monkeypatch: pytest.MonkeyPatch):
     from openai import OpenAI
 
+    requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=_CHAT_COMPLETION)
+
     monkeypatch.delenv("APISTORE_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "unrelated-provider-key")
-    with OpenAI(api_key="apistore-client-key", base_url=_DEFAULT_API_BASE) as client:
-        with respx.mock() as upstream:
-            route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
-            response: Final = litellm.completion(
-                model="apistore/deepseek-v4-1-flash", messages=[{"role": "user", "content": "Say hello"}], client=client
-            )
-    assert route.calls.last.request.headers["authorization"] == "Bearer apistore-client-key"
+    with OpenAI(
+        api_key="apistore-client-key",
+        base_url=_DEFAULT_API_BASE,
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    ) as client:
+        response: Final = litellm.completion(
+            model="apistore/deepseek-v4-1-flash", messages=[{"role": "user", "content": "Say hello"}], client=client
+        )
+    assert [str(request.url) for request in requests] == [_CHAT_COMPLETIONS_URL]
+    assert requests[0].headers["authorization"] == "Bearer apistore-client-key"
     assert response.choices[0].message.content == "Hello from API Store"
 
 
