@@ -28,6 +28,8 @@ from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.models.budget_schedule import schedule_clock
+from litellm.proxy import proxy_server
 from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import (
@@ -6624,9 +6626,6 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
 
 @pytest.mark.asyncio
 async def test_ledger_window_keys_resolve_schedules_at_the_request_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.models.budget_schedule import schedule_clock
-    from litellm.proxy import proxy_server
-
     seen: Final[list[datetime]] = []
 
     async def window_keys(*args: object, **kwargs: object) -> tuple[()]:
@@ -6664,9 +6663,6 @@ async def test_ledger_window_keys_resolve_schedules_at_the_request_start(monkeyp
 async def test_ledger_window_keys_resolve_schedules_at_the_instant_auth_admitted_the_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.models.budget_schedule import schedule_clock
-    from litellm.proxy import proxy_server
-
     seen: Final[list[datetime]] = []
 
     async def window_keys(*args: object, **kwargs: object) -> tuple[()]:

@@ -21,6 +21,7 @@ from litellm.caching import DualCache
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
 from litellm.proxy import proxy_server
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+from litellm.models.budget_schedule import resolve_schedules_at
 from litellm.proxy._types import (
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
@@ -289,8 +290,6 @@ async def test_user_reservation_includes_each_window_only_when_user_budget_appli
 
 @pytest.mark.asyncio
 async def test_team_reservation_holds_only_the_active_periods_counter(caplog: pytest.LogCaptureFixture) -> None:
-    from litellm.models.budget_schedule import resolve_schedules_at
-
     weekdays: Final = ["mon", "tue", "wed", "thu", "fri"]
     team: Final = LiteLLM_TeamTable.model_validate(
         {

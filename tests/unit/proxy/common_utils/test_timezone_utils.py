@@ -7,6 +7,7 @@ import pytest
 import litellm
 from litellm.proxy.common_utils.timezone_utils import (
     BudgetResetSettings,
+    budget_duration_error,
     compute_budget_reset_at,
     get_budget_reset_settings,
     get_budget_reset_time,
@@ -215,6 +216,4 @@ def test_scheduled_window_reset_fields_follow_the_local_period(now: datetime, fi
 
 
 def test_schedule_labels_are_not_durations_for_scalar_or_per_model_budgets() -> None:
-    from litellm.proxy.common_utils.timezone_utils import budget_duration_error
-
     assert budget_duration_error("sched:UTC:mon:08:00-13:00") is not None

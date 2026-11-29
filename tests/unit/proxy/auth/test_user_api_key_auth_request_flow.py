@@ -43,6 +43,7 @@ from litellm._internal_context import current_request_parent_otel_span
 from litellm.proxy import utils as proxy_utils
 from litellm.caching.dual_cache import DualCache
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.models.budget_schedule import schedule_clock
 from litellm.proxy.common_utils.user_api_key_cache import (
     NO_TEAM_MEMBERSHIP_SENTINEL,
     UserApiKeyCache,
@@ -10675,8 +10676,6 @@ class TestLitellmReceivedAtStamping:
 async def test_auth_resolves_scheduled_budgets_at_the_instant_the_request_arrived(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.models.budget_schedule import schedule_clock
-
     seen: Final[list[datetime]] = []
 
     async def custom_auth(request: Request, api_key: str) -> UserAPIKeyAuth:

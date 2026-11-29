@@ -36,6 +36,7 @@ import litellm.proxy.proxy_server as ps
 from litellm.proxy.spend_tracking import legacy_spend_counters
 from litellm._internal_context import current_service_target
 from litellm.constants import GLOBAL_PROXY_SPEND_CACHE_KEY
+from litellm.models.budget_schedule import resolve_schedules_at
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.tag import LiteLLM_TagTable
 from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj
@@ -563,8 +564,6 @@ async def test_scheduled_team_windows_charge_only_the_period_the_request_started
     morning_spend: float,
     accounted: set[str],
 ) -> None:
-    from litellm.models.budget_schedule import resolve_schedules_at
-
     spend: Final = _spend_counters(
         monkeypatch, redis={"spend:team:t": 0.0, _MORNING_COUNTER: 0.0, _AFTERNOON_COUNTER: 0.0}
     )

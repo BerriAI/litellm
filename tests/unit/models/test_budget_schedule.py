@@ -1,3 +1,4 @@
+import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Final
@@ -6,7 +7,14 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.models.budget import BudgetLimit, BudgetLimitList, TeamBudgetLimitList
-from litellm.models.budget_schedule import BudgetSchedule, resolve_schedules_at, scheduled_period, window_counter_name
+from litellm.models.budget_schedule import (
+    BudgetSchedule,
+    resolve_schedules_at,
+    schedule_clock,
+    scheduled_period,
+    window_counter_name,
+)
+from litellm.proxy import _types
 
 BERLIN: Final = "Europe/Berlin"
 WEEKDAYS: Final = ("mon", "tue", "wed", "thu", "fri")
@@ -215,8 +223,6 @@ def test_each_period_gets_its_own_counter_name() -> None:
 
 
 def test_charged_at_reads_naive_times_as_local_and_restores_the_clock() -> None:
-    from litellm.models.budget_schedule import schedule_clock
-
     naive_local: Final = datetime(2026, 11, 25, 12, 0)
     with resolve_schedules_at(naive_local):
         assert schedule_clock() == naive_local.astimezone(timezone.utc)
@@ -225,8 +231,6 @@ def test_charged_at_reads_naive_times_as_local_and_restores_the_clock() -> None:
 
 @pytest.mark.parametrize("request_type", ["NewTeamRequest", "UpdateTeamRequest"])
 def test_team_requests_accept_scheduled_windows(request_type: str) -> None:
-    from litellm.proxy import _types
-
     request: Final = getattr(_types, request_type).model_validate(
         {
             "team_id": "t",
@@ -238,8 +242,6 @@ def test_team_requests_accept_scheduled_windows(request_type: str) -> None:
 
 @pytest.fixture
 def host_clock_25_hours_ahead_of_samoa(monkeypatch: pytest.MonkeyPatch):
-    import time
-
     monkeypatch.setenv("TZ", "Pacific/Kiritimati")
     time.tzset()
     yield
@@ -261,8 +263,6 @@ def test_next_start_called_at_a_start_returns_the_following_one() -> None:
 
 
 def test_default_clock_compares_with_period_boundaries() -> None:
-    from litellm.models.budget_schedule import schedule_clock
-
     now: Final = schedule_clock()
     assert WORKDAY_MORNING.next_start(now) > now
 

@@ -15,6 +15,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.litellm_core_utils.llm_cost_calc.finalization import FinalizedCost, finalize_cost
+from litellm.models.budget_schedule import schedule_clock
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
@@ -587,8 +588,6 @@ def test_each_attempt_carries_the_current_metadata_retention(
 async def test_spend_log_windows_resolve_schedules_at_the_request_start(
     proxy: Proxy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from litellm.models.budget_schedule import schedule_clock
-
     seen: Final[list[datetime]] = []
 
     async def window_keys(*args: object, **kwargs: object) -> tuple[()]:
@@ -614,8 +613,6 @@ async def test_spend_log_windows_resolve_schedules_at_the_request_start(
 async def test_spend_log_windows_resolve_schedules_at_the_instant_auth_admitted_the_request(
     proxy: Proxy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from litellm.models.budget_schedule import schedule_clock
-
     seen: Final[list[datetime]] = []
 
     async def window_keys(*args: object, **kwargs: object) -> tuple[()]:

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import litellm.proxy.proxy_server as ps
+from litellm.models.budget_schedule import resolve_schedules_at
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -404,7 +405,6 @@ async def test_scheduled_team_windows_charge_only_the_period_the_request_started
     accounted: set[str],
 ) -> None:
     """A request that started at 12:59 Berlin and finishes after 13:00 is charged to the morning, never the afternoon."""
-    from litellm.models.budget_schedule import resolve_schedules_at
 
     redis: Final = RespRedis(
         values={"spend:team:t": 0.0, scenarios._MORNING_COUNTER: 0.0, scenarios._AFTERNOON_COUNTER: 0.0}
