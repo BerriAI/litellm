@@ -154,7 +154,19 @@ def _to_jsonrpc_object(chunk: object) -> object:
 
 
 def _build_message_send_params(params: object) -> "MessageSendParams":
-    """Build MessageSendParams from wire (0.3) or A2A 1.0 JSON-RPC params."""
+    """Build MessageSendParams from wire (0.3) or A2A 1.0 JSON-RPC params.
+
+    Raises ValueError when the inline push notification config points at a URL the proxy refuses.
+    """
+    built: Final = _parse_message_send_params(params)
+    push_config: Final = built.configuration.push_notification_config if built.configuration else None
+    url_error: Final = _push_notification_url_error(push_config.url) if push_config and push_config.url else None
+    if url_error is not None:
+        raise ValueError(url_error)
+    return built
+
+
+def _parse_message_send_params(params: object) -> "MessageSendParams":
     from a2a.compat.v0_3.types import MessageSendParams
 
     fields: Final = dict(**keyword_arguments(params, MessageSendParams))
@@ -187,17 +199,20 @@ def _served_version(agent: "AgentResponse", request: Request, original_method: s
     return "1.0" if request.headers.get("a2a-version", "").startswith("1.") else "0.3"
 
 
-def _validate_push_notification_url(url: str) -> None:
-    parsed: Final = urlparse(url)
-    if parsed.scheme != "https":
-        raise HTTPException(
-            status_code=400,
-            detail="Push notification URL must use HTTPS",
-        )
+def _push_notification_url_error(url: str) -> str | None:
+    if urlparse(url).scheme != "https":
+        return "Push notification URL must use HTTPS"
     try:
         validate_url(url)
     except (SSRFError, ValueError) as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        return str(e)
+    return None
+
+
+def _validate_push_notification_url(url: str) -> None:
+    error: Final = _push_notification_url_error(url)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
 
 
 def _caller_identity_headers(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:

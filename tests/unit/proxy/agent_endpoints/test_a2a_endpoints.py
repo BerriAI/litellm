@@ -1844,6 +1844,94 @@ def test_build_message_send_params_proto_fallback_ignores_unknown_fields():
     assert result.message.role.value == "user"
 
 
+_WIRE_MESSAGE: Final = MappingProxyType(
+    {"messageId": "msg-1", "role": "user", "parts": [{"kind": "text", "text": "hello"}]}
+)
+_A2A_10_MESSAGE: Final = MappingProxyType({"messageId": "msg-1", "role": "ROLE_USER", "parts": [{"text": "hello"}]})
+
+
+def _inline_push_params(message: Mapping[str, object], config_key: str, url: str) -> dict[str, object]:
+    return {"message": dict(message), "configuration": {config_key: {"url": url}}}
+
+
+@pytest.mark.parametrize(
+    ("message", "config_key"),
+    [
+        (_WIRE_MESSAGE, "pushNotificationConfig"),
+        (_WIRE_MESSAGE, "push_notification_config"),
+        (_A2A_10_MESSAGE, "taskPushNotificationConfig"),
+    ],
+)
+def test_build_message_send_params_keeps_a_public_https_inline_push_url(message, config_key):
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _build_message_send_params
+
+    result = _build_message_send_params(_inline_push_params(message, config_key, "https://1.1.1.1/hook"))
+
+    assert result.model_dump()["configuration"]["push_notification_config"]["url"] == "https://1.1.1.1/hook"
+
+
+_UNSAFE_INLINE_PUSH_PARAMS: Final = (
+    _inline_push_params(_WIRE_MESSAGE, "pushNotificationConfig", "http://hooks.example.com/a2a"),
+    _inline_push_params(_WIRE_MESSAGE, "pushNotificationConfig", "https://169.254.169.254/latest/meta-data"),
+    _inline_push_params(_WIRE_MESSAGE, "push_notification_config", "https://10.0.0.5/hook"),
+    _inline_push_params(_A2A_10_MESSAGE, "taskPushNotificationConfig", "https://127.0.0.1/hook"),
+)
+
+
+@pytest.mark.parametrize("params", _UNSAFE_INLINE_PUSH_PARAMS)
+@pytest.mark.asyncio
+async def test_message_send_refuses_an_unsafe_inline_push_url_before_calling_the_agent(
+    params, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.route(host="backend-agent").mock(return_value=httpx.Response(200, json={}))
+
+    with ExitStack() as stack:
+        for p in _base_patches(_make_agent_mock()):
+            stack.enter_context(p)
+        response = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request_mock("message/send", params),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+
+    assert _JsonRpcErrorBody.model_validate_json(response.body).error.code == -32602
+    assert not upstream.called
+
+
+@pytest.mark.parametrize("params", _UNSAFE_INLINE_PUSH_PARAMS)
+@pytest.mark.asyncio
+async def test_message_stream_refuses_an_unsafe_inline_push_url_before_calling_the_agent(
+    params, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.route(host="backend-agent").mock(return_value=httpx.Response(200, json={}))
+
+    with ExitStack() as stack:
+        for p in _base_patches(_make_agent_mock()):
+            stack.enter_context(p)
+        response = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request_mock("message/stream", params),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+        body: Final = "".join(
+            [chunk if isinstance(chunk, str) else bytes(chunk).decode() async for chunk in response.body_iterator]
+        )
+
+    events: Final = [
+        _JsonRpcErrorBody.model_validate_json(line.removeprefix("data: ")) for line in body.split("\n\n") if line
+    ]
+    assert [event.error.code for event in events] == [-32602]
+    assert not upstream.called
+
+
 @pytest.mark.asyncio
 async def test_message_stream_names_the_agent_by_its_card_name():
     agent: Final = _make_agent_mock()
