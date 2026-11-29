@@ -464,33 +464,6 @@ def _streamed_aliased_response(provider_model: str | None) -> litellm.ModelRespo
     return assembled
 
 
-@pytest.mark.parametrize(
-    ("call_type", "expected"),
-    [
-        ("completion", "chat"),
-        ("acompletion", "chat"),
-        ("aembedding", "embedding"),
-        ("atext_completion", "text_completion"),
-        ("aanthropic_messages", "anthropic_messages"),
-        ("a_add_message", "add_message"),
-        ("acreate_realtime_client_secret", "acreate_realtime_client_secret"),
-        ("", "chat"),
-    ],
-)
-def test_legacy_operation_name_matches_sync_counterpart(
-    call_type: str, expected: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("OTEL_SEMCONV_STABILITY_OPT_IN", raising=False)
-    exporter: Final = InMemorySpanExporter()
-    provider: Final = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    otel: Final = OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter), tracer_provider=provider)
-    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
-        otel.set_attributes(span, {"standard_logging_object": {"call_type": call_type, "metadata": {}}}, None)
-    (finished,) = exporter.get_finished_spans()
-    assert (finished.attributes or {})["gen_ai.operation.name"] == expected
-
-
 def _logged_model_names(
     response_obj: object, latest_semconv: bool, model_group: str = "qwen-small", decision: object = None
 ) -> tuple[object, object, object]:

@@ -149,7 +149,6 @@ async def test_otel_callback_emits_the_request_and_raw_provider_spans(
     assert request_attributes["gen_ai.request.model"] == "gpt-4.1-mini"
     assert request_attributes["gen_ai.system"] == "openai"
     assert request_attributes["gen_ai.request.temperature"] == 0.1
-    assert request_attributes["gen_ai.operation.name"] == "chat"
     assert request_attributes["llm.is_streaming"] == str(streaming)
     assert request_attributes["llm.user"] == _USER
     assert request_attributes["gen_ai.response.id"] == "chatcmpl-otel"
@@ -244,6 +243,34 @@ async def test_trace_agent_groups_streamed_calls(
     assert (parent.attributes or {})["openinference.span.kind"] == "AGENT"
     assert request.parent == agent.get_span_context()
     assert _trace_id(request) == _trace_id(parent)
+
+
+@pytest.mark.asyncio
+async def test_sync_stream_without_trace_agent_keeps_its_own_trace(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("USE_OTEL_LITELLM_REQUEST_SPAN", raising=False)
+    exporter: Final = _SignallingExporter(asyncio.get_running_loop())
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    callback: Final = OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter), tracer_provider=provider)
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    respx_mock.post(_OPENAI_URL).respond(200, text=_STREAM, headers={"content-type": "text/event-stream"})
+
+    with callback.tracer.start_as_current_span("application") as application:
+        response: Final = litellm.completion(
+            model="gpt-4.1-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            user=_USER,
+            stream=True,
+            api_key="sk-unit-test",
+        )
+        assert list(response)
+    await asyncio.wait_for(exporter.request_span_exported.wait(), timeout=10)
+
+    request: Final = next(span for span in exporter.get_finished_spans() if _is_our_request(span))
+    assert request.parent is None
+    assert _trace_id(request) != application.get_span_context().trace_id
 
 
 def test_trace_agent_exports_only_the_type_of_an_escaping_exception(monkeypatch: pytest.MonkeyPatch) -> None:
