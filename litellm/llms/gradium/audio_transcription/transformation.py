@@ -182,11 +182,7 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             )
         return {
             **optional_params,
-            **{
-                key: value
-                for key, value in non_default_params.items()
-                if key in ("language", "temperature") or (key == "response_format" and not unsupported_format)
-            },
+            **{key: value for key, value in non_default_params.items() if key in ("language", "temperature")},
         }
 
     def _json_config(self, model: str, optional_params: Mapping[str, object]) -> Mapping[str, object]:
