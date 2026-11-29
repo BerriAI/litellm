@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 import httpx
 from fastapi import HTTPException, Request
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -194,6 +194,28 @@ _PER_MODEL_END_USER_LIMITS: Final = frozenset({"end_user_model_tpm_limit", "end_
 
 def _attributes(team: LiteLLM_TeamTableCachedObj) -> Mapping[str, object]:
     return vars(team)
+
+
+_ROUTER_SETTINGS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _as_mapping(value: object) -> Mapping[str, object] | None:
+    if not isinstance(value, Mapping):
+        return None
+    try:
+        return _ROUTER_SETTINGS_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _team_alias_maps(team: LiteLLM_TeamTable) -> tuple[object, ...]:
+    aliases: Final = team_model_aliases(team)
+    base: Final[tuple[object, ...]] = (aliases,) if aliases else ()
+    typed_settings: Final = _as_mapping(getattr(team, "router_settings", None))
+    if typed_settings is None:
+        return base
+    group_alias: Final = _as_mapping(typed_settings.get("model_group_alias"))
+    return (*base, group_alias) if group_alias else base
 
 
 @dataclass(frozen=True, slots=True)
@@ -645,18 +667,24 @@ class PythonAuthHost:
             proxy_logging_obj=self.proxy_logging_obj,
         )
 
+    async def _team_alias_maps_for_id(self, team_id: str | None) -> tuple[object, ...]:
+        if team_id is None:
+            return ()
+        cached: Final = await self.user_api_key_cache.get_team_snapshot(AuthObject.team(team_id))
+        if cached is not None:
+            return _team_alias_maps(cached[0])
+        if self.prisma_client is not None:
+            found: Final = await self._team(team_id, upsert=False)
+            if isinstance(found, FoundTeam):
+                return _team_alias_maps(found.row)
+        return ()
+
     async def team_model_access(self, team: LiteLLM_TeamTable, model: str) -> bool:
         req: Final = self.http.request if self.http is not None else None
         is_pass_through: Final = req is not None and (
             request_dispatched_to_pass_through_endpoint(req) or request_dispatched_to_provider_pass_through(req)
         )
         aliases: Final = team_model_aliases(team)
-        alias_maps: list[object] = [aliases] if aliases else []
-        router_settings: Final[object] = getattr(team, "router_settings", None)
-        if isinstance(router_settings, Mapping):
-            group_alias: Final[object] = router_settings.get("model_group_alias")
-            if isinstance(group_alias, Mapping) and group_alias:
-                alias_maps.append(group_alias)
         resolved_model: Final = (
             model
             if is_pass_through
@@ -665,7 +693,7 @@ class PythonAuthHost:
                 route=self.route,
                 team_id=team.team_id,
                 llm_router=self.llm_router,
-                alias_maps=tuple(alias_maps),
+                alias_maps=_team_alias_maps(team),
             )
         )
         try:
@@ -790,7 +818,8 @@ class PythonAuthHost:
 
     async def jwt_user_model_budget(self, user: LiteLLM_UserTable, user_id: str, team_id: str | None) -> None:
         """Raises `litellm.BudgetExceededError` for a user over its model budget."""
-        await self._budgets().jwt_user_model(user, user_id, team_id)
+        alias_maps: Final = await self._team_alias_maps_for_id(team_id)
+        await self._budgets().jwt_user_model(user, user_id, team_id, alias_maps=alias_maps)
 
     async def key_mapping_hash(self, claim_field: str, claim_value: str, issuer: str | None) -> str | None:
         return await get_jwt_key_mapping_object(
