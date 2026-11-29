@@ -1,5 +1,6 @@
 import asyncio
 import collections.abc
+import contextvars
 import datetime
 import inspect
 import json
@@ -10,7 +11,7 @@ import traceback
 from collections.abc import AsyncIterator, Callable, Container, Iterable, Iterator, Mapping, Sequence, Sized
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NoReturn, Protocol, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
 
 import anyio
 import httpx
@@ -29,6 +30,7 @@ from litellm.constants import (
     STREAM_FINISH_CHOICE_FIELDS,
     VLLM_FINISH_CHOICE_FIELDS,
 )
+from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
@@ -551,6 +553,24 @@ def _provider_hidden_params(
         }
     )
     return params or None
+
+
+_CallbackArgs = ParamSpec("_CallbackArgs")
+_CallbackResult = TypeVar("_CallbackResult")
+
+
+def _with_agent_context(callback: Callable[_CallbackArgs, _CallbackResult]) -> Callable[_CallbackArgs, _CallbackResult]:
+    if not is_agent_tracing_active():
+        return callback
+    context: Final = contextvars.copy_context()
+
+    def run(
+        *args: _CallbackArgs.args,
+        **kwargs: _CallbackArgs.kwargs,  # kwargs-ok: preserve the callback signature
+    ) -> _CallbackResult:
+        return context.run(callback, *args, **kwargs)
+
+    return run
 
 
 class CustomStreamWrapper:
@@ -2631,7 +2651,7 @@ class CustomStreamWrapper:
                     ## LOGGING
                     if not litellm.disable_streaming_logging:
                         executor.submit(
-                            self.run_success_logging_and_cache_storage,
+                            _with_agent_context(self.run_success_logging_and_cache_storage),
                             response,
                             cache_hit,
                         )  # log response
@@ -2688,7 +2708,10 @@ class CustomStreamWrapper:
                 error: Final = self._stream_eof_error()
                 eof_traceback: Final = traceback.format_exc()
                 self._record_partial_usage_for_failure()
-                threading.Thread(target=self.logging_obj.failure_handler, args=(error, eof_traceback)).start()
+                threading.Thread(
+                    target=_with_agent_context(self.logging_obj.failure_handler),
+                    args=(error, eof_traceback),
+                ).start()
                 self.close()
                 self._handle_stream_fallback_error(error)
             if self.sent_last_chunk is True:
@@ -2718,9 +2741,15 @@ class CustomStreamWrapper:
                         cache_hit=cache_hit,
                     )
                     if logs_stream_end:
-                        executor.submit(self.logging_obj.stream_end_success_handler, _log_copy, cache_hit)
+                        executor.submit(
+                            _with_agent_context(self.logging_obj.stream_end_success_handler),
+                            _log_copy,
+                            cache_hit,
+                        )
                 elif logs_stream_end:
-                    executor.submit(self.logging_obj.stream_end_success_handler, response, cache_hit)
+                    executor.submit(
+                        _with_agent_context(self.logging_obj.stream_end_success_handler), response, cache_hit
+                    )
                 # Update hidden_params with final usage from
                 # stream_chunk_builder.  Some providers (e.g. OpenRouter)
                 # send usage in a chunk after finish_reason, which arrives
@@ -2751,7 +2780,7 @@ class CustomStreamWrapper:
                 self._maybe_set_final_chunk_usage(processed_chunk)
                 ## LOGGING
                 executor.submit(
-                    self.run_success_logging_and_cache_storage,
+                    _with_agent_context(self.run_success_logging_and_cache_storage),
                     processed_chunk,
                     cache_hit,
                 )  # log response
@@ -2775,7 +2804,8 @@ class CustomStreamWrapper:
             self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
             threading.Thread(
-                target=self.logging_obj.failure_handler, args=(surfaced_error, traceback_exception)
+                target=_with_agent_context(self.logging_obj.failure_handler),
+                args=(surfaced_error, traceback_exception),
             ).start()
             self.close()
             self._handle_stream_fallback_error(surfaced_error)

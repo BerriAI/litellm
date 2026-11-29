@@ -3,8 +3,9 @@
 //!
 //! [`Admit`] holds what the native app was built from, and each request is put to the three stages
 //! of checks in `checks`. This is the only part that does IO: it authenticates the caller before
-//! the `CALLER` stage, reads the body with `body` before the `BODY` stage, and reads the end user
-//! the body names once every check has passed.
+//! the `CALLER` stage, reads the body with `body` before the `BODY` stage, or before it
+//! authenticates when the caller presents a JWT, and reads the end user the body names once every
+//! check has passed.
 
 mod body;
 mod checks;
@@ -15,16 +16,16 @@ use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::{Auth, Authenticated, Preauthenticated};
-use litellm_gateway_auth_core::{Allowlists, Caller, authz::ModelList};
-use litellm_gateway_inference::{JsonObject, routing};
+use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, authz::ModelList};
+use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
 use litellm_router_core::{Router, registry::DeploymentFilter};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::{
-    AppState, Gateway, StoredConfig,
-    callbacks::parallel_request_limiter,
+    AppState, Gateway, McpServers, StoredConfig,
+    callbacks::{budgets, parallel_request_limiter},
     host::{self, NativeHost, NativeRows, auth::AuthStore},
-    middleware::request_allowlist,
+    middleware::{body_limit, request_allowlist},
 };
 use checks::Fields;
 pub use checks::Reason;
@@ -86,9 +87,14 @@ pub struct Admit {
     allowlists: Allowlists,
     auth: Auth<NativeRows>,
     end_users: EndUsers,
+    /// How much of a body is read before its caller is authenticated: the proxy's
+    /// `max_request_size_mb` when it applies, and never more than the native route reads.
+    unauthenticated_body_limit: usize,
     /// The native app's inference, which tells whether a caller may call the model it asks for.
     /// `None` leaves every caller with a model list to Python.
     inference: Option<Arc<Gateway>>,
+    /// Whether a stored MCP server forwards a caller's header upstream.
+    mcp_servers: McpServers,
 }
 
 /// Where the end user a body names is read from.
@@ -117,6 +123,19 @@ fn token_estimate(
     let counts_tokens = parallel_request_limiter::Caller::of(caller).counts_tokens();
     (counts_tokens && parallel_request_limiter::python_estimates(fields, path))
         .then(|| Reason::new(Refused::Body, "media_under_a_token_limit"))
+}
+
+/// The model `fields` names, as the auth core is told it. Python hands its auth the answer of
+/// `get_model_from_request`, which splits `model` on commas, strips each name and reads
+/// `target_model_names` when `model` names nothing. So only a `model` that is one plain name is
+/// named here, and any other body is left unread, which declines a decision that needs it.
+fn named(fields: &Fields) -> Model<'_> {
+    match fields.get("model").and_then(Value::as_str) {
+        Some(model) if !model.is_empty() && model.trim() == model && !model.contains(',') => {
+            Model::Named(Some(model))
+        }
+        _ => Model::Unread,
+    }
 }
 
 impl Admit {
@@ -150,8 +169,16 @@ impl Admit {
                 (None, false) => EndUsers::NoDatabase,
                 (None, true) => EndUsers::Unread,
             },
+            unauthenticated_body_limit: body_limit::max_bytes(
+                &config.general_settings,
+                &state.entitlements,
+            )
+            .map_or(MAX_BODY_BYTES, |limit| {
+                usize::try_from(limit).map_or(MAX_BODY_BYTES, |limit| limit.min(MAX_BODY_BYTES))
+            }),
             host: state.inference.host().clone(),
             inference: Some(state.inference.clone()),
+            mcp_servers: state.mcp_servers.clone(),
             ..Self::built(config, state.inference.router.clone(), deployed)
         }
     }
@@ -167,12 +194,14 @@ impl Admit {
             allowlists: Allowlists::new(&config.general_settings),
             auth: host::auth::auth(config, None, false),
             end_users: EndUsers::NoDatabase,
+            unauthenticated_body_limit: MAX_BODY_BYTES,
             config: config.clone(),
             environment: Environment::default(),
             stored: StoredConfig::Unused,
             deployed,
             host: NativeHost::default(),
             inference: None,
+            mcp_servers: McpServers::default(),
         }
     }
 
@@ -200,6 +229,43 @@ impl Admit {
             .then(|| Reason::new(Refused::Credential, "model_access_group_budget"))
     }
 
+    /// A caller with a budget is charged what the native route prices its call at, so a call the
+    /// route leaves unpriced would charge it nothing and never bring it nearer its budget. Such a
+    /// call goes to Python, which prices it: a body asking for what the route leaves unpriced, or a
+    /// model group the call can be served by, its fallbacks' too, with a deployment the route does
+    /// not price the body at, such as one whose row has no search price for a body offering web
+    /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
+    /// call to Python on purpose, since that is the safe direction for budgets.
+    fn unpriced(&self, caller: &Authenticated<NativeRows>, fields: &Fields) -> Option<Reason> {
+        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
+            return None;
+        }
+        if let Some(unpriced) = litellm_inference_messages::unpriced(fields) {
+            let over = format!("unpriced {}", <&str>::from(unpriced));
+            return Some(Reason::new(Refused::Body, over));
+        }
+        let model = fields.get("model")?.as_str()?;
+        let inference = self.inference.as_ref()?;
+        let team_id = caller.affiliation.holder.team().map(|team| team.id());
+        self.router
+            .reach_for_team(model, team_id)?
+            .iter()
+            .flat_map(|reached| {
+                self.router.registry().deployments(&DeploymentFilter {
+                    model_name: Some(&reached.group),
+                    ..DeploymentFilter::default()
+                })
+            })
+            .find(|deployment| !inference.prices(deployment, fields))
+            .map(|deployment| {
+                let over = format!(
+                    "unpriced model_list.litellm_params.model {}",
+                    deployment.params.model
+                );
+                Reason::new(Refused::Model, over)
+            })
+    }
+
     /// The caller with the end user its body names. The request goes to Python when that end
     /// user's row holds what the native app does not apply, when the row could not be read, or when
     /// the proxy reads a database the gateway cannot sign in to. One whose record holds a column
@@ -224,16 +290,22 @@ impl Admit {
             return Err(Reason::new(Refused::Body, column));
         }
         Ok(Authenticated::from(Caller {
-            end_user,
+            end_user: Some(end_user),
             ..Caller::clone(&caller)
         }))
     }
 
     /// The body is read only for a request that passes every other check, and parsed once: an
     /// admitted request carries it parsed, as the [`JsonObject`] the route takes. A refused request
-    /// keeps the bytes the client sent and carries nothing more. A request the proxy's allowlists
+    /// keeps the bytes the client sent and carries nothing more. A JWT is the one caller whose
+    /// body is read before it is authenticated, since the core picks its team and judges its role
+    /// and scopes by the model the body names. That read stops at the proxy's request size limit,
+    /// so a caller nobody has verified cannot make the gateway hold more than Python would take,
+    /// and a larger body is sent on unread for the native limit or Python to refuse. The checks still run in the same order, so a JWT
+    /// the core refuses goes to Python over that refusal whatever its body holds. A request the proxy's allowlists
     /// leave out is admitted as sent, before its caller or body is read, as Python refuses it before
-    /// it reads either, and `middleware::request_allowlist` refuses it in the native app.
+    /// it reads either, and `middleware::request_allowlist` refuses it in the native app. A sign-in the
+    /// caller's user owes is made last, so a request any check sends to Python has written nothing here.
     pub async fn admit(
         self: Arc<Self>,
         request: Request,
@@ -252,39 +324,74 @@ impl Admit {
         {
             return Ok(Request::from_parts(parts, body));
         }
-        let authenticated = self.auth.authenticate_parts(&parts).await;
+        let body_first = self.auth.reads_model(&parts);
+        let (body, read_first) = match body_first {
+            true => body::parsed(&parts, body, self.unauthenticated_body_limit).await,
+            false => (body, None),
+        };
+        let model = read_first.as_ref().map_or(Model::Unread, named);
+        let authenticated = self.auth.authenticate_parts(&parts, model).await;
         if let Some(reason) = checks::CALLER
             .iter()
-            .find_map(|check| check(&self, &authenticated))
+            .find_map(|check| check(&self, &parts, &authenticated))
         {
             return Err(refused(parts, body, reason));
         }
-        let (body, whole) = body::read(&parts, body).await;
-        let Some(mut fields) =
-            whole.and_then(|sent| serde_json::from_slice::<Map<String, Value>>(&sent).ok())
-        else {
+        let (body, fields) = match read_first {
+            Some(fields) => (body, Some(fields)),
+            None => body::parsed(&parts, body, MAX_BODY_BYTES).await,
+        };
+        let Some(mut fields) = fields else {
             return Err(refused(
                 parts,
                 body,
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
-        if let Some(reason) = checks::BODY.iter().find_map(|check| check(&self, &fields)) {
+        if let Some(reason) = checks::body_fields(&self, &fields) {
             return Err(refused(parts, body, reason));
         }
-        let over_its_caller = authenticated.as_ref().ok().and_then(|caller| {
+        let caller = authenticated.as_ref().ok();
+        let team_id =
+            caller.and_then(|caller| caller.affiliation.holder.team().map(|team| team.id()));
+        if let Some(team_id) = team_id
+            && caller.is_some_and(|caller| matches!(caller.credential, Credential::Jwt { .. }))
+            && let Model::Named(Some(model)) = named(&fields)
+            && host::auth::resolved_by_team(&self.router, team_id, model)
+        {
+            return Err(refused(
+                parts,
+                body,
+                Reason::new(Refused::Credential, "team_owned_deployment"),
+            ));
+        }
+        if let Some(reason) = checks::model(&self, &fields, team_id) {
+            return Err(refused(parts, body, reason));
+        }
+        let over_its_caller = caller.and_then(|caller| {
             self.model_access(caller, &fields)
                 .or_else(|| self.access_group_budget(caller))
+                .or_else(|| self.unpriced(caller, &fields))
                 .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
         });
         if let Some(reason) = over_its_caller {
             return Err(refused(parts, body, reason));
         }
-        if let Ok(caller) = authenticated {
-            match self.with_end_user(caller, &fields).await {
-                Ok(caller) => parts.extensions.insert(Preauthenticated(caller)),
+        let authenticated = match authenticated {
+            Ok(caller) => match self.with_end_user(caller, &fields).await {
+                Ok(caller) => Some(caller),
                 Err(reason) => return Err(refused(parts, body, reason)),
-            };
+            },
+            Err(_) => None,
+        };
+        if let Some(owed) = authenticated.as_ref().and_then(host::auth::owed)
+            && !Box::pin(owed.settle()).await
+        {
+            let reason = Reason::new(Refused::Credential, "sign_in");
+            return Err(refused(parts, body, reason));
+        }
+        if let Some(caller) = authenticated {
+            parts.extensions.insert(Preauthenticated(caller));
         }
         parts.extensions.insert(JsonObject(fields));
         Ok(Request::from_parts(parts, body))
@@ -294,8 +401,9 @@ impl Admit {
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
+    use futures_util::StreamExt;
     use rstest::rstest;
-    use serde_json::json;
+    use serde_json::{Map, json};
 
     use super::*;
     use crate::host::auth::{AuthStore, keys};
@@ -433,6 +541,78 @@ mod tests {
     }
 
     #[rstest]
+    #[case::a_jwt("Bearer header.claims.signature", true)]
+    #[case::a_virtual_key("Bearer sk-someone-else", false)]
+    #[tokio::test]
+    async fn only_a_jwt_has_its_body_read_before_its_caller_is_refused(
+        #[case] authorization: &str,
+        #[case] read: bool,
+    ) {
+        let config = Config::from_yaml(&format!("{CONFIG}  enable_jwt_auth: true\n")).unwrap();
+        let admit = Arc::new(Admit {
+            auth: host::auth::auth_over(&config, None, false, None, true, &|_: &str| None, None),
+            ..Admit::over(&config, Vec::new())
+        });
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let body = {
+            let polled = polled.clone();
+            Body::from_stream(futures_util::stream::once(async move {
+                polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, std::io::Error>(r#"{"model":"claude"}"#)
+            }))
+        };
+        let request = Request::post("/v1/messages")
+            .header("authorization", authorization)
+            .body(body)
+            .unwrap();
+
+        let (_, refused) = admit.admit(request).await.unwrap_err();
+
+        assert_eq!(
+            (
+                refused.why,
+                polled.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (Refused::Credential, read)
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_jwt_that_is_not_verified_yet_has_its_body_read_only_to_the_request_size_limit() {
+        const CHUNK: usize = 1024;
+        let config = Config::from_yaml(&format!("{CONFIG}  enable_jwt_auth: true\n")).unwrap();
+        let admit = Arc::new(Admit {
+            auth: host::auth::auth_over(&config, None, false, None, true, &|_: &str| None, None),
+            unauthenticated_body_limit: 2 * CHUNK,
+            ..Admit::over(&config, Vec::new())
+        });
+        let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chunks = {
+            let pulled = pulled.clone();
+            futures_util::stream::iter(0..10).map(move |_| {
+                pulled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, std::io::Error>(vec![b' '; CHUNK])
+            })
+        };
+        let request = Request::post("/v1/messages")
+            .header("authorization", "Bearer header.claims.signature")
+            .body(Body::from_stream(chunks))
+            .unwrap();
+
+        let (returned, refused) = admit.admit(request).await.unwrap_err();
+
+        let read = pulled.load(std::sync::atomic::Ordering::SeqCst);
+        let sent_on = axum::body::to_bytes(returned.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            (refused.why, read, sent_on.len()),
+            (Refused::Credential, 3, 10 * CHUNK)
+        );
+    }
+
+    #[rstest]
     #[case::an_end_user("\tend-user ", Some("end-user"))]
     #[case::nobody(" ", None)]
     #[tokio::test]
@@ -451,7 +631,10 @@ mod tests {
 
         let caller = admitted.extensions().get::<Preauthenticated<NativeRows>>();
         assert_eq!(
-            caller.map(|caller| caller.0.end_user.end_user_id.as_deref()),
+            caller.map(|caller| {
+                let end_user = caller.0.end_user.as_ref();
+                end_user.and_then(|end_user| end_user.end_user_id.as_deref())
+            }),
             Some(end_user_id)
         );
     }

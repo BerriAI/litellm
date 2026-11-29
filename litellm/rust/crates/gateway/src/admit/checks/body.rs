@@ -14,7 +14,7 @@ const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
 /// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The native route reads
 /// the request's messages settings (`drop_params`, `additional_drop_params`) as the proxy does.
 /// The rest are Messages params the proxy acts on before the provider sees them.
-pub(super) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
+pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
     let sent = |key: &str| fields.get(key).filter(|value| !value.is_null());
     let is_read = |key: &str| {
         REQUIRED.contains(&key)
