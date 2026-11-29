@@ -222,7 +222,7 @@ async def test_should_delete_spend_logs():
 @pytest.mark.asyncio
 async def test_delete_batch_transaction_timeout_covers_statement_timeout() -> None:
     transaction: Final = MagicMock()
-    transaction.execute_raw = AsyncMock(side_effect=[0, 0, 3])
+    transaction.execute_raw = AsyncMock(return_value=0)
 
     @asynccontextmanager
     async def tx(timeout: timedelta):
@@ -1016,12 +1016,12 @@ async def test_each_batch_carries_a_statement_and_lock_timeout():
 
     await cleaner._delete_old_logs(mock_prisma_client, datetime.now(timezone.utc) - timedelta(days=7), _far_deadline())
 
-    assert "SET LOCAL statement_timeout = 12000" in recorded
-    assert "SET LOCAL lock_timeout = 12000" in recorded
-    # the timeouts must precede the delete they are meant to bound
-    assert recorded.index("SET LOCAL statement_timeout = 12000") < next(
-        i for i, sql in enumerate(recorded) if sql.startswith("DELETE")
-    )
+    delete_index: Final = next(i for i, sql in enumerate(recorded) if sql.startswith("DELETE"))
+    assert set(recorded[:delete_index]) == {
+        "SET LOCAL statement_timeout = 12000",
+        "SET LOCAL lock_timeout = 12000",
+        "SET LOCAL timezone = 'UTC'",
+    }
 
 
 @pytest.mark.parametrize(
@@ -1205,6 +1205,7 @@ async def test_the_outstanding_rows_probe_carries_a_statement_timeout():
 
     assert remaining == 7
     count_index = next(i for i, sql in enumerate(recorded) if sql.startswith("SELECT count(*)"))
+    assert "SET LOCAL timezone = 'UTC'" in recorded[:count_index]
     assert "SET LOCAL statement_timeout = 8000" in recorded[:count_index], (
         f"the probe ran without a statement timeout: {recorded}"
     )
