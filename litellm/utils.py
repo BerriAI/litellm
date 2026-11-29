@@ -12063,6 +12063,10 @@ class ProviderConfigManager:
             from litellm.llms.elevenlabs.realtime.transformation import elevenlabs_realtime_config
 
             return elevenlabs_realtime_config(litellm_params, drop_params=drop_params)
+        if LlmProviders.NVIDIA_RIVA == provider:
+            from litellm.llms.nvidia_riva.realtime.transformation import NvidiaRivaRealtimeConfig
+
+            return NvidiaRivaRealtimeConfig.from_litellm_params(litellm_params, drop_params=drop_params)
         return None
 
     @staticmethod

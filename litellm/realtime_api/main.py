@@ -1419,6 +1419,18 @@ async def realtime_health_check(
             api_key=health_check_api_key,
             options=SonioxRealtimeOptions.model_validate(dict(resolved_params)),
         )
+    elif custom_llm_provider == "nvidia_riva":
+        from ..llms.nvidia_riva.realtime.transformation import (
+            NvidiaRivaRealtimeOptions,
+            nvidia_riva_realtime_health_check,
+        )
+
+        return await nvidia_riva_realtime_health_check(
+            model=model,
+            api_base=resolved_api_base,
+            api_key=health_check_api_key,
+            options=NvidiaRivaRealtimeOptions.model_validate(dict(resolved_params)),
+        )
     elif custom_llm_provider == "xai":
         url = xai_realtime.construct_url(
             api_base=resolved_api_base or "https://api.x.ai/v1", query_params={"model": model}
