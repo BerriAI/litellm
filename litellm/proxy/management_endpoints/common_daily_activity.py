@@ -4,7 +4,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from io import BytesIO, StringIO
-from itertools import accumulate, groupby
+from itertools import accumulate, chain, groupby
 from types import MappingProxyType
 from typing import Final, Literal, NoReturn, Protocol, TypeVar
 
@@ -1344,12 +1344,14 @@ class DailyActivityJSONResponse(Response):
         return {"metadata": str(self._metadata), "results": fields.getvalue()}
 
 
-def _encode_report_day(
-    snapshot: DailyReportSnapshot,
+def _write_report_day(
+    body: BytesIO,
+    index: int,
     day: str,
+    snapshot: DailyReportSnapshot,
     key_metadata: Mapping[str, KeyMetadataRow] | None,
     entity_metadata: Mapping[str, Mapping[str, object]],
-) -> tuple[bytes, int, Mapping[str, int]]:
+) -> tuple[int, int, tuple[tuple[str, int], ...]]:
     grouping: Final = snapshot.groups.rows(day)
     key_count: Final = next((r.distinct_api_keys for r in grouping if r.distinct_api_keys is not None), 0)
     base: Final = _aggregate_grouping_sets_records_sync(records=grouping, api_key_metadata=key_metadata)["results"]
@@ -1361,12 +1363,14 @@ def _encode_report_day(
     result: Final = (
         _day_with_guardrails(base[0], snapshot.guardrails.rows(day)) if snapshot.guardrails is not None else base[0]
     )
-    counts: Final = {
-        r.entity_id or "Unassigned": r.distinct_api_keys
+    counts: Final = tuple(
+        (r.entity_id or "Unassigned", r.distinct_api_keys)
         for r in rows
         if r.api_key_rolled and r.distinct_api_keys is not None
-    }
-    return result.model_dump_json().encode(), key_count, counts
+    )
+    if index:
+        body.write(b",")
+    return body.write(result.model_dump_json().encode()), key_count, counts
 
 
 def _encode_daily_report(
@@ -1376,24 +1380,22 @@ def _encode_daily_report(
     api_key_limit: int,
 ) -> DailyActivityJSONResponse:
     totals: Final = _record_to_spend_metrics(snapshot.groups.rows(None)[0])
-    entity_counts: Final = dict[str, int]() if snapshot.entities is not None else None
-    sizes: Final = list[int]()
+    dates: Final = sorted((day for day in snapshot.groups.pages if day is not None), reverse=True)
     body: Final = BytesIO()
     body.write(b'{"results":[')
-    key_counts: Final = set[int]()
-    for day in sorted((d for d in snapshot.groups.pages if d is not None), reverse=True):
-        encoded, key_count, counts = _encode_report_day(snapshot, day, key_metadata, entity_metadata)
-        key_counts.add(key_count)
-        if entity_counts is not None:
-            entity_counts.update(counts)
-        if sizes:
-            body.write(b",")
-        sizes.append(body.write(encoded))
-    metadata: Final = _aggregated_metadata(totals, api_key_limit, max(key_counts, default=0), entity_counts)
+    summaries: Final = tuple(
+        _write_report_day(body, index, day, snapshot, key_metadata, entity_metadata) for index, day in enumerate(dates)
+    )
+    entity_counts: Final = (
+        dict(chain.from_iterable(counts for _, _, counts in summaries)) if snapshot.entities is not None else None
+    )
+    metadata: Final = _aggregated_metadata(
+        totals, api_key_limit, max((key_count for _, key_count, _ in summaries), default=0), entity_counts
+    )
     body.write(b'],"metadata":')
     body.write(metadata.model_dump_json().encode())
     body.write(b"}")
-    return DailyActivityJSONResponse(body.getvalue(), tuple(sizes), metadata)
+    return DailyActivityJSONResponse(body.getvalue(), tuple(size for size, _, _ in summaries), metadata)
 
 
 async def get_user_daily_report(

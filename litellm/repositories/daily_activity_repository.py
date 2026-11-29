@@ -314,7 +314,7 @@ class PackedDailyRollups(Generic[_ReportRow]):
 
 
 class _ReadTransaction(Protocol):
-    async def query_raw(self, query: str, /, *args: object) -> Sequence[Mapping[str, object]]: ...
+    async def query_raw(self, query: str, /, *args: object) -> Sequence[Mapping[str, object]] | None: ...
 
     async def execute_raw(self, query: str, /, *args: object) -> int: ...
 
@@ -355,7 +355,7 @@ async def _read_rollup_pages(
             *query.params,
         )
         while batch := _CURSOR_ROWS.validate_python(
-            await transaction.query_raw(f"FETCH FORWARD {_REPORT_PAGE_SIZE} FROM daily_activity")
+            await transaction.query_raw(f"FETCH FORWARD {_REPORT_PAGE_SIZE} FROM daily_activity") or ()
         ):
             for day, day_rows in groupby(batch, key=lambda row: row.date):
                 yield _pack_page(day, tuple(day_rows))
@@ -414,11 +414,9 @@ class DailyActivityRepository:
         from litellm.proxy.db.db_span import db_span
         from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-        async with (
-            db_span("daily_activity_query", "LiteLLM_DailyUserSpend"),
-            self._prisma_client.read_db.tx(timeout=timedelta(minutes=5)) as transaction,
-        ):
-            await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        async with self._prisma_client.read_db.tx(timeout=timedelta(minutes=5)) as transaction:
+            async with db_span("daily_activity_transaction", None):
+                await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             groups: Final = await _pack_rollups(
                 transaction, build_aggregated_sql(scope, api_key_limit=api_key_limit), _GROUPING_ADAPTER
             )
@@ -434,7 +432,8 @@ class DailyActivityRepository:
             )
             if not include_guardrails or scope.model:
                 return DailyReportSnapshot(groups, entities, None)
-            await transaction.execute_raw("SAVEPOINT optional_guardrails")
+            async with db_span("daily_activity_transaction", None):
+                await transaction.execute_raw("SAVEPOINT optional_guardrails")
             try:
                 guardrails: Final = await _pack_rollups(
                     transaction, build_guardrail_spend_sql(scope), _GUARDRAIL_SPEND_ADAPTER
@@ -445,7 +444,8 @@ class DailyActivityRepository:
                     exc, PrismaError
                 ) and not PrismaDBExceptionHandler.is_database_service_unavailable_error(exc):
                     raise
-                await transaction.execute_raw("ROLLBACK TO SAVEPOINT optional_guardrails")
+                async with db_span("daily_activity_transaction", None):
+                    await transaction.execute_raw("ROLLBACK TO SAVEPOINT optional_guardrails")
                 verbose_proxy_logger.warning("Returning daily activity without its guardrail breakdown: %s", exc)
                 return DailyReportSnapshot(groups, entities, None)
 
