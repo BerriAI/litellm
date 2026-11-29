@@ -127229,12 +127229,12 @@
         "supports_tool_choice": true
     },
     "levanto/tencent/hy4": {
-        "cache_read_input_token_cost": 4.284e-08,
-        "input_cost_per_token": 8.5068e-07,
+        "cache_read_input_token_cost": 5.04e-08,
+        "input_cost_per_token": 1.0008e-06,
         "litellm_provider": "levanto",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 2.55102e-06,
+        "output_cost_per_token": 3.0012e-06,
         "source": "https://api.levanto.ai/v1/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -127293,8 +127293,8 @@
         "litellm_provider": "levanto",
         "max_input_tokens": 32768,
         "mode": "evaluation",
-        "output_cost_per_token": 0.0,
-        "source": "https://docs.levanto.ai/systemone",
+        "output_cost_per_token": 1e-06,
+        "source": "https://docs.levanto.ai/pricing",
         "supported_endpoints": [
             "/v1/systemone"
         ]
@@ -127304,8 +127304,8 @@
         "litellm_provider": "levanto",
         "max_input_tokens": 32768,
         "mode": "evaluation",
-        "output_cost_per_token": 0.0,
-        "source": "https://docs.levanto.ai/systemone",
+        "output_cost_per_token": 1e-06,
+        "source": "https://docs.levanto.ai/pricing",
         "supported_endpoints": [
             "/v1/systemone"
         ]
