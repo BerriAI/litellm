@@ -996,7 +996,11 @@ def update_litellm_params_for_health_check(
             type(_health_check_params).__name__,
         )
 
-    litellm_params["messages"] = _get_random_llm_message()
+    _health_check_messages = model_info.get("health_check_messages")
+    if isinstance(_health_check_messages, list) and _health_check_messages:
+        litellm_params["messages"] = _health_check_messages
+    else:
+        litellm_params["messages"] = _get_random_llm_message()
     if _should_inject_health_check_max_tokens(
         model_info,
         mode,  # any-ok: untyped router config dict
