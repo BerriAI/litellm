@@ -11,9 +11,11 @@ use litellm_api_http::admin::error::AdminError;
 use litellm_api_http::admin::extract::{AdminAuthority, AdminCaller};
 use litellm_api_http::admin::search_tools;
 use litellm_app::UlidGen;
-use litellm_app::inference::search::SearchToolService;
+use litellm_app::inference::search::{
+    ProbeCheck, ProbeError, ProbeReport, SearchToolError, SearchToolProbes, SearchToolService,
+};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{OrgId, UserId};
+use litellm_domain::ids::{OrgId, SearchToolId, UserId};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
@@ -288,4 +290,71 @@ async fn refusals_are_mapped_and_the_provider_list_names_the_served_providers() 
         env.close().await;
     })
     .await;
+}
+
+struct ScriptedProbe(Result<ProbeReport, ProbeError>);
+
+impl SearchToolProbes for ScriptedProbe {
+    async fn probe(&self, _: &Actor, _: SearchToolId) -> Result<ProbeReport, ProbeError> {
+        self.0.clone()
+    }
+}
+
+async fn probe_reply(answer: Result<ProbeReport, ProbeError>) -> axum::response::Response {
+    let actor = Actor {
+        subject: Subject {
+            caller: Caller::Session {
+                user: UserId::new(Ulid::new()),
+            },
+            grants: Vec::new(),
+        },
+        audit_id: "test".to_owned(),
+    };
+    let router = search_tools::probe_router(
+        Fixed(actor),
+        Arc::new(ScriptedProbe(answer)),
+        edge(&[], false, None),
+    );
+    Req::post(&format!(
+        "/admin/v1/search-tools/{}/test-connection",
+        SearchToolId::new(Ulid::new())
+    ))
+    .json(&json!({}))
+    .send(&router)
+    .await
+}
+
+#[tokio::test]
+async fn test_connection_reports_the_failed_check_or_the_ready_provider() {
+    let ready = probe_reply(Ok(ProbeReport::Ready {
+        provider: "brave".to_owned(),
+        base_host: "api.search.brave.com".to_owned(),
+    }))
+    .await;
+    assert_eq!(ready.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(ready).await,
+        json!({"ok": true, "provider": "brave", "base_host": "api.search.brave.com"})
+    );
+    let failed = probe_reply(Ok(ProbeReport::Failed {
+        check: ProbeCheck::Price,
+    }))
+    .await;
+    assert_eq!(failed.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(failed).await,
+        json!({"ok": false, "failed_check": "price"})
+    );
+}
+
+#[tokio::test]
+async fn test_connection_maps_rate_limit_and_missing_tool() {
+    let limited = probe_reply(Err(ProbeError::RateLimited {
+        retry_after_seconds: 4,
+    }))
+    .await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()["retry-after"], "4");
+    let missing = probe_reply(Err(ProbeError::Tool(SearchToolError::NotFound))).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }

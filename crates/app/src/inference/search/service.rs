@@ -178,6 +178,15 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
         }
     }
 
+    /// The tool, for an actor who may change it: `NotFound` when it cannot even read it.
+    pub async fn manageable(
+        &self,
+        actor: &Actor,
+        id: SearchToolId,
+    ) -> Result<StoredSearchTool, SearchToolError> {
+        self.load_for_write(actor, id).await
+    }
+
     pub async fn create(
         &self,
         actor: &Actor,

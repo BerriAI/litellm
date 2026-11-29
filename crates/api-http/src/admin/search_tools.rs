@@ -10,8 +10,9 @@ use axum::response::Response;
 use axum::routing::{delete, get};
 use http::StatusCode;
 use litellm_app::inference::search::{
-    AllowanceError, CreateSearchTool, Grantee, PolicyHolder, SearchAllowanceFlows, SearchToolError,
-    SearchToolFlows, SearchToolSettings, StoredSearchTool,
+    AllowanceError, CreateSearchTool, Grantee, PolicyHolder, ProbeError, ProbeReport,
+    SearchAllowanceFlows, SearchToolError, SearchToolFlows, SearchToolProbes, SearchToolSettings,
+    StoredSearchTool,
 };
 use litellm_domain::ids::{CredentialId, GrantId, OrgId, ProjectId, SearchToolId, TeamId, UserId};
 use serde::Deserialize;
@@ -429,4 +430,55 @@ async fn set_deny<Au: AdminAuthority, S: SearchAllowanceFlows>(
         .set_deny_by_default(&caller.actor, org, body.deny_by_default)
         .await?;
     Ok(no_content())
+}
+
+impl From<ProbeError> for AdminError {
+    fn from(error: ProbeError) -> AdminError {
+        match error {
+            ProbeError::Tool(error) => error.into(),
+            ProbeError::RateLimited {
+                retry_after_seconds,
+            } => AdminError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "the tool was checked a moment ago",
+            )
+            .with_retry_after(retry_after_seconds),
+        }
+    }
+}
+
+/// `POST /admin/v1/search-tools/{id}/test-connection`: whether the tool could serve a query. No
+/// query is sent to the vendor.
+pub fn probe_router<Au, P>(auth: Au, probes: Arc<P>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    P: SearchToolProbes,
+{
+    Router::new()
+        .route(
+            "/admin/v1/search-tools/{id}/test-connection",
+            axum::routing::post(test_connection::<Au, P>),
+        )
+        .with_state(Group {
+            auth,
+            service: probes,
+            edge,
+        })
+}
+
+async fn test_connection<Au: AdminAuthority, P: SearchToolProbes>(
+    State(st): State<Group<Au, P>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: SearchToolId = path_id(&id)?;
+    let body = match st.service.probe(&caller.actor, id).await? {
+        ProbeReport::Ready {
+            provider,
+            base_host,
+        } => json!({"ok": true, "provider": provider, "base_host": base_host}),
+        ProbeReport::Failed { check } => json!({"ok": false, "failed_check": check.name()}),
+    };
+    Ok(ok(&body))
 }
