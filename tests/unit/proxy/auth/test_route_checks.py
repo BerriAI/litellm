@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 
 import pytest
 from fastapi import HTTPException, Request
+from starlette.routing import compile_path
 
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
@@ -382,12 +383,15 @@ def test_proxy_admin_viewer_allowed_management_reads(allowed_read_route):
     )
 
 
-@pytest.mark.parametrize("group, route", (
-    ("openai_routes", "/chat/completions"),
-    ("skill_hub_routes", "/skill-hub/skills/release-notes/downloads"),
-    ("management_routes", "/skill-hub/skills/release-notes/downloads"),
-    ("anthropic_routes", "/claude-code/plugins/release-notes/downloads"),
-))
+@pytest.mark.parametrize(
+    "group, route",
+    (
+        ("openai_routes", "/chat/completions"),
+        ("skill_hub_routes", "/skill-hub/skills/release-notes/downloads"),
+        ("management_routes", "/skill-hub/skills/release-notes/downloads"),
+        ("anthropic_routes", "/claude-code/plugins/release-notes/downloads"),
+    ),
+)
 def test_virtual_key_allowed_routes_with_litellm_routes_member_name_allowed(group: str, route: str) -> None:
     """Test that virtual key is allowed to call routes when allowed_routes contains LiteLLMRoutes member name"""
 
@@ -1435,6 +1439,67 @@ def test_non_proxy_admin_denies_auth_pass_through_without_allowlist():
         assert "allowed_passthrough_routes" in exc_info.value.detail
 
 
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/watsonx/ml/v1/text/generation",
+        "/watsonx/v2/projects",
+        "/langfuse/api/public/traces",
+        "/langfuse/api/public/ingestion",
+    ],
+)
+def test_non_proxy_admin_denies_proxy_credential_pass_through_without_allowlist(route):
+    valid_token = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER.value,
+            route=route,
+            request=MagicMock(spec=Request),
+            valid_token=valid_token,
+            request_data={},
+        )
+
+    assert exc_info.value.status_code == 403, exc_info.value.detail
+    assert "allowed_passthrough_routes" in exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    ("route", "allowed_route"),
+    [
+        ("/watsonx/ml/v1/text/generation", "/watsonx"),
+        ("/langfuse/api/public/traces", "/langfuse"),
+    ],
+)
+def test_non_proxy_admin_allows_proxy_credential_pass_through_with_key_allowlist(route, allowed_route):
+    valid_token = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": [allowed_route]},
+    )
+
+    assert (
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER.value,
+            route=route,
+            request=MagicMock(spec=Request),
+            valid_token=valid_token,
+            request_data={},
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("route", ["/watsonxyz/models", "/anthropic/v1/messages", "/openai/v1/chat/completions"])
+def test_other_mapped_pass_through_routes_stay_open_to_non_proxy_admin(route):
+    assert RouteChecks.is_auth_enforced_pass_through_route(route=route, method="POST") is False
+
+
 def test_non_proxy_admin_allows_auth_pass_through_with_team_allowlist():
     mock_registered_routes = {
         "test-uuid-1:exact:/my-pass-through:GET,POST": {
@@ -1933,9 +1998,7 @@ def test_an_empty_key_list_falls_back_to_the_team_list(key_routes: object) -> No
         team_metadata={"allowed_passthrough_routes": ["/custom-endpoint"]},
     )
 
-    assert (
-        RouteChecks.check_passthrough_route_access(route="/custom-endpoint/x", user_api_key_dict=valid_token) is True
-    )
+    assert RouteChecks.check_passthrough_route_access(route="/custom-endpoint/x", user_api_key_dict=valid_token) is True
 
 
 @pytest.mark.parametrize(
@@ -4390,7 +4453,13 @@ def test_team_callback_routes_reach_their_handler_for_non_admins(route, role):
             "/v1beta/models/publishers/google/gemini-2.5-flash:generateContent",
             True,
         ),
-        # the value must not swallow that suffix and match a different verb
+        ("/v1beta/models/{model_name:path}:generateContent", "/v1beta/models/:generateContent", True),
+        ("/models/{model_name:path}:streamGenerateContent", "/models/:streamGenerateContent", True),
+        ("/v1beta/models/{model_name:path}:generateContent", "/v1beta/models/:countTokens", False),
+        ("/v1beta/models/{model_name:path}:generateContent", "/v1beta/models/a:b:generateContent", True),
+        ("/v1beta/models/{model_name:path}:countTokens", "/v1beta/models/a:generateContent:countTokens", True),
+        ("/v1beta/models/{model_name:path}:generateContent", "/v1beta/models/a:generateContent:countTokens", False),
+        # the route still has to end in the template's own verb
         (
             "/v1beta/models/{model_name:path}:generateContent",
             "/v1beta/models/gemini-2.5-flash:countTokens",
@@ -4412,11 +4481,44 @@ def test_path_placeholder_matches_what_the_router_accepts(pattern, route, matche
 
     A team id may carry a slash, a colon, or both, and the router mounted these
     paths with the same :path converter, so an id the router routes must not be
-    an id the gate fails to recognize. The one narrowing that stays is a template
-    whose own suffix begins with a colon: there the value stops before it, or
-    ":generateContent" would also match a ":countTokens" request.
+    an id the gate fails to recognize. A template whose own suffix begins with a
+    colon still has to end in that suffix, so ":generateContent" never matches a
+    ":countTokens" request.
     """
     assert RouteChecks._route_matches_pattern(route=route, pattern=pattern) is matches
+
+
+GOOGLE_MODEL_PATH_TEMPLATES: Final = tuple(
+    route for route in LiteLLMRoutes.google_routes.value if "{model_name:path}" in route
+)
+
+
+@pytest.mark.parametrize(
+    "route, unbilled",
+    [
+        ("/v1beta/models/gemini-text:countTokens", True),
+        ("/v1beta/models/gemini-text:v1:countTokens", True),
+        ("/models/a:generateContent:countTokens", True),
+        ("/v1beta/models/:countTokens", True),
+        ("/v1/messages/count_tokens", True),
+        ("/v1beta/models/gemini-text:v1:generateContent", False),
+        ("/v1beta/models/countTokens:generateContent", False),
+        ("/v1beta/models/a:countTokens:generateContent", False),
+    ],
+)
+def test_count_tokens_is_unbilled_whatever_colons_the_model_name_holds(route: str, unbilled: bool) -> None:
+    assert RouteChecks.is_unbilled_route(route) is unbilled
+
+
+@pytest.mark.parametrize("template", GOOGLE_MODEL_PATH_TEMPLATES)
+@pytest.mark.parametrize("model_name", ["", "gemini-text", "publishers/google/gemini-2.5-flash", "a:b"])
+def test_google_model_route_gate_agrees_with_the_router(template: str, model_name: str) -> None:
+    route: Final = template.replace("{model_name:path}", model_name)
+    router_regex, _, _ = compile_path(template)
+
+    assert router_regex.match(route) is not None
+    assert RouteChecks._route_matches_pattern(route=route, pattern=template) is True
+    assert RouteChecks.is_llm_api_route(route=route) is True
 
 
 # Every other route the proxy mounts under /team/{team_id}, spelled the way it
@@ -4688,6 +4790,7 @@ def test_legacy_sse_respects_virtual_key_route_permissions(route: str, route_gro
     (
         "/v1/traces",
         "/v1/traces/trace-id",
+        "/v1/traces/trace-id/conversation",
         "/v1/traces/trace-id/spans/span-id",
         "/v1/traces/trace-id/spans/span-id/error",
     ),
@@ -5253,11 +5356,14 @@ def test_every_dashboard_role_can_send_telemetry_ui_events(
         pytest.fail(f"{user_role.value} was denied {method} {route}: {exc.detail}")
 
 
-@pytest.mark.parametrize("route", [
-    "/skill-hub/skills/{name}/versions",
-    "/skill-hub/skills/{name}/versions/{version_id}",
-    "/skill-hub/skills/{name}/versions/{version_id}/archive",
-])
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/skill-hub/skills/{name}/versions",
+        "/skill-hub/skills/{name}/versions/{version_id}",
+        "/skill-hub/skills/{name}/versions/{version_id}/archive",
+    ],
+)
 def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
     request: Final = MagicMock(spec=Request)
     request.method = "GET"

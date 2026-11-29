@@ -60,6 +60,7 @@ from litellm.proxy.auth.auth_checks import (
     resolve_and_validate_end_user_id,
 )
 from litellm.proxy.auth.auth_object_prefetch import prefetch_identity_keys
+from litellm.proxy.auth.auth_utils import refusals_fail_authentication
 from litellm.proxy.auth.host.facts import (
     AliasMissing,
     EndUserRow,
@@ -68,17 +69,16 @@ from litellm.proxy.auth.host.facts import (
     TeamMissing,
     end_user_params,
     team_facts,
-    with_project,
+    team_member_facts,
 )
-from litellm.proxy.auth.host.identity import auto_registered_key
 from litellm.proxy.auth.host.steps import jwt_auto_register, team_member_add
 from litellm.proxy.auth.host.steps.budgets import BudgetChecks, proxy_budget_alert
-from litellm.proxy.auth.jwt import auth_from_result, jwt_result
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.auth.resolvers.grants import (
     GrantResolver,
     LookupDegraded,
     ResolvedGrants,
+    UserGone,
     UserLookup,
     raise_public,
     user_models,
@@ -98,9 +98,10 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     get_management_object_ttl,
 )
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.auth_cache.handle import TeamRoster
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
-from litellm.rust_bridge._native import RustIdentity, jwt_key_mapping_cache_key
 from litellm.types.agents import AgentResponse
 from litellm.types.proxy.agent_identity import AgentIdentityFailure, ManagedAgentContext
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
@@ -341,6 +342,7 @@ class PythonAuthHost:
                             **key.model_dump(exclude_none=True),
                             **team_grants(team, membership, user.user_id),
                             "user_role": get_user_role(user),
+                            "user_email": user.user_email,
                             "models": () if team is not None else user_models(user),
                         }
                     )
@@ -350,6 +352,9 @@ class PythonAuthHost:
             case LookupDegraded(error=error):
                 verbose_proxy_logger.debug("Session token grants not refreshed, keeping minted grants: %s", error)
                 return key
+            case UserGone():
+                with refusals_fail_authentication():
+                    raise_public(outcome)
             case _:
                 raise_public(outcome)
 
@@ -367,6 +372,7 @@ class PythonAuthHost:
             parent_otel_span=self.parent_otel_span,
             proxy_logging_obj=self.proxy_logging_obj,
             check_cache_only=True,
+            for_auth=True,
         )
 
     async def with_team(self, token: UserAPIKeyAuth, team: LiteLLM_TeamTableCachedObj) -> UserAPIKeyAuth:
@@ -448,6 +454,7 @@ class PythonAuthHost:
                     user_api_key_cache=self.user_api_key_cache,
                     parent_otel_span=self.parent_otel_span,
                     proxy_logging_obj=self.proxy_logging_obj,
+                    for_auth=True,
                 )
         except HTTPException:
             return None
@@ -548,8 +555,8 @@ class PythonAuthHost:
 
     @with_service_target(AUTH_OBJECTS_TARGET)
     async def cached_key_mapping(self, claim_field: str, claim_value: str, issuer: str | None) -> object:
-        return await self.user_api_key_cache.async_get_cache(
-            jwt_key_mapping_cache_key(claim_field, claim_value, issuer)
+        return _DECODED_JSON.validate_python(
+            await self.user_api_key_cache.async_get_cache(AuthObject.jwt_key_mapping(claim_field, claim_value, issuer))
         )
 
     @with_service_target(AUTH_OBJECTS_TARGET)
@@ -557,11 +564,13 @@ class PythonAuthHost:
         self, claim_field: str, claim_value: str, issuer: str | None, value: object, ttl_seconds: float
     ) -> None:
         await self.user_api_key_cache.async_set_cache(
-            key=jwt_key_mapping_cache_key(claim_field, claim_value, issuer), value=value, ttl=ttl_seconds
+            AuthObject.jwt_key_mapping(claim_field, claim_value, issuer), value, ttl=ttl_seconds
         )
 
     async def forget_key_mapping(self, claim_field: str, claim_value: str, issuer: str | None) -> None:
-        await self.user_api_key_cache.async_delete_cache(jwt_key_mapping_cache_key(claim_field, claim_value, issuer))
+        await self.user_api_key_cache.async_delete_cache(
+            AuthObject.jwt_key_mapping(claim_field, claim_value, issuer).key
+        )
 
     async def _team(
         self, team_id: str, *, upsert: bool = False, check_db_only: bool = False
@@ -585,14 +594,24 @@ class PythonAuthHost:
         return TeamMissing.UNREADABLE
 
     async def team(self, team_id: str, upsert: bool) -> FoundTeam | TeamMissing:
+        if self.prisma_client is not None:
+            cached: Final = await self.user_api_key_cache.get_team_snapshot(AuthObject.team(team_id))
+            if cached is not None:
+                return team_facts(*cached)
         return await self._team(team_id, upsert=upsert)
 
     async def granting_team(self, team_id: str) -> FoundTeam | TeamMissing:
         return await self._team(team_id, check_db_only=True)
 
+    async def bind_team_member(self, team: LiteLLM_TeamTable, roster: TeamRoster, user_id: str) -> FoundTeam:
+        return team_member_facts(team, roster, user_id)
+
     async def team_by_alias(self, alias: str) -> FoundTeam | AliasMissing:
         if self.prisma_client is None:
             return AliasMissing.NO_DB
+        cached: Final = await self.user_api_key_cache.get_team_snapshot(AuthObject.team_alias(alias))
+        if cached is not None:
+            return team_facts(*cached)
         try:
             team: Final = await get_team_object_by_alias(
                 team_alias=alias,
@@ -675,7 +694,7 @@ class PythonAuthHost:
 
     async def _recache_user(self, user: LiteLLM_UserTable) -> LiteLLM_UserTable:
         await self.user_api_key_cache.async_set_cache(
-            key=user.user_id,
+            key=AuthObject.user(user.user_id),
             value=user,
             model_type=LiteLLM_UserTable,
             ttl=get_management_object_ttl(self.user_api_key_cache),
@@ -739,30 +758,9 @@ class PythonAuthHost:
         )
         return EndUserRow(end_user_id=end_user_id, end_user=end_user, params={})
 
-    async def finish_jwt(self, identity: RustIdentity.Jwt) -> UserAPIKeyAuth:
+    async def jwt_user_model_budget(self, user: LiteLLM_UserTable, user_id: str, team_id: str | None) -> None:
         """Raises `litellm.BudgetExceededError` for a user over its model budget."""
-        return await self._finish(auth_from_result(jwt_result(identity, self.api_key), self.parent_otel_span))
-
-    async def finish_auto_registered_jwt(
-        self,
-        key: UserAPIKeyAuth,
-        claims: Mapping[str, object],
-        end_user_id: str | None,
-        user_email: str | None,
-        org_id: str | None,
-        user: LiteLLM_UserTable | None,
-    ) -> UserAPIKeyAuth:
-        """Raises `litellm.BudgetExceededError` for a user over its model budget."""
-        return await self._finish(auto_registered_key(key, claims, end_user_id, user_email, org_id, user))
-
-    async def _finish(self, token: UserAPIKeyAuth) -> UserAPIKeyAuth:
-        """The JWT path's project lookup and per-model user budget check, which the key path runs as its
-        own steps."""
-        budgets: Final = self._budgets()
-        project_id: Final = token.project_id
-        finished: Final = with_project(token, None if project_id is None else await self.project(project_id))
-        await budgets.jwt_user_model(finished)
-        return finished
+        await self._budgets().jwt_user_model(user, user_id, team_id)
 
     async def key_mapping_hash(self, claim_field: str, claim_value: str, issuer: str | None) -> str | None:
         return await get_jwt_key_mapping_object(
