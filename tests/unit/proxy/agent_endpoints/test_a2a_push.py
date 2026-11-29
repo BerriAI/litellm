@@ -32,6 +32,7 @@ from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
+from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _MASTER_KEY: Final = "sk-push-master"
@@ -637,3 +638,38 @@ async def test_guardrails_requested_on_set_apply_to_later_notifications(respx_mo
     assert response.status_code == 200, response.text
     delivered: Final = _JSON_OBJECT.validate_json(hook.calls.last.request.content)
     assert _field(delivered, "status", "message", "parts") == [{"kind": "text", "text": "SSN [SSN]"}]
+
+
+@pytest.mark.asyncio
+async def test_a_key_whose_owner_has_no_user_row_still_delivers(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    from litellm.proxy.proxy_server import UserApiKeyCache
+
+    _ = install_rust_auth_stores(monkeypatch)
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+    key_hash: Final = hash_token("sk-external-owner")
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.virtual_key(key_hash), value=UserAPIKeyAuth(token=key_hash, user_id="external-user")
+    )
+
+    response: Final = await _notify(await _sealed_token(key_hash), cache=cache)
+
+    assert response.status_code == 200, response.text
+    assert hook.called
+
+
+@pytest.mark.asyncio
+async def test_notification_is_refused_once_the_registering_key_is_deleted(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    from litellm.proxy.proxy_server import UserApiKeyCache
+
+    _ = install_rust_auth_stores(monkeypatch)
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+
+    response: Final = await _notify(await _sealed_token(hash_token("sk-deleted-key")), cache=UserApiKeyCache())
+
+    assert response.status_code == 401, response.text
+    assert not hook.called

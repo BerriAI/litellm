@@ -176,10 +176,17 @@ async def _with_owner_role(key: "UserAPIKeyAuth") -> "UserAPIKeyAuth":
         return key
     from litellm.proxy.auth.auth_checks import get_user_object, get_user_role
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+    from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
-    owner: Final = await get_user_object(
-        user_id=key.user_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache, user_id_upsert=False
-    )
+    try:
+        owner: Final = await get_user_object(
+            user_id=key.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+        )
+    except UserNotFoundError:
+        return key
     return key.model_copy(update={"user_role": get_user_role(user_obj=owner)})
 
 
