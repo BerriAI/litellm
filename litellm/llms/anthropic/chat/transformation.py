@@ -3363,10 +3363,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         )
 
     @staticmethod
-    def _summable_iterations(usage: Mapping[str, Any]) -> Sequence[_AnthropicUsageIteration] | None:
-        """``usage.iterations`` when every entry ran on the response's model. A server-side fallback chain spans
-        models, and its top-level usage already is the attempt that served the turn, so it is never summed."""
-        iterations: Final[Sequence[_AnthropicUsageIteration] | None] = usage.get("iterations")
+    def _summable_iterations(
+        iterations: Sequence[_AnthropicUsageIteration] | None,
+    ) -> Sequence[_AnthropicUsageIteration] | None:
+        """``iterations`` when every entry ran on the response's model. A server-side fallback chain spans models,
+        and its top-level usage already is the attempt that served the turn, so it is never summed."""
         if not iterations or any(iteration.get("type") == "fallback_message" for iteration in iterations):
             return None
         return iterations
@@ -3403,7 +3404,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         cache_creation_input_tokens: int = 0
         cache_read_input_tokens: int = 0
         reported_iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
-        iterations: Final = self._summable_iterations(_usage)
+        iterations: Final = self._summable_iterations(reported_iterations)
         usage_cache_creation: Final[_AnthropicCacheCreation | None] = _usage.get("cache_creation")
         cache_creation_token_details: Final = self._resolve_cache_creation_token_details(
             iterations, usage_cache_creation

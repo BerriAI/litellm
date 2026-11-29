@@ -39,8 +39,8 @@ def cost_per_token(
     ``model`` is the model name without provider prefix, ``service_tier`` the tier the response was served at and
     ``model_info`` the deployment's effective prices when they override the public rates.
     """
-    iterations: Final = _USAGE_ITERATIONS.validate_python(getattr(usage, "iterations", None) or ())
-    served_by: Final = tuple(attempt for attempt in iterations if attempt.get("type") == "fallback_message")
+    iterations: Final = _usage_iterations(usage)
+    served_by: Final = _fallback_messages(iterations)
     if not served_by:
         return _single_model_cost_per_token(model, usage, service_tier, model_info)
     # Pricing by any model other than the one that answered means the deployment set its own prices or base_model
@@ -57,6 +57,19 @@ def cost_per_token(
         for attempt in _billed_fallback_attempts(iterations, usage)
     )
     return sum(prompt_cost for prompt_cost, _ in costs), sum(completion_cost for _, completion_cost in costs)
+
+
+def has_server_side_fallback(usage: "Usage") -> bool:
+    """``usage`` reports a server-side fallback chain, which ``cost_per_token`` prices one attempt at a time."""
+    return bool(_fallback_messages(_usage_iterations(usage)))
+
+
+def _usage_iterations(usage: "Usage") -> Sequence[Mapping[str, object]]:
+    return _USAGE_ITERATIONS.validate_python(getattr(usage, "iterations", None) or ())
+
+
+def _fallback_messages(iterations: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    return tuple(attempt for attempt in iterations if attempt.get("type") == "fallback_message")
 
 
 def _billed_fallback_attempts(
