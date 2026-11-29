@@ -3129,13 +3129,13 @@ class TestHTMLIntegration:
         from litellm.proxy.common_utils.html_forms.cli_sso_success import render_cli_sso_success_page
         from litellm.proxy.management_endpoints.ui_sso import _render_cli_sso_verification_page
 
-        branding = CliSsoBranding(
+        branding: Final = CliSsoBranding(
             platform_name='Gateway <b>"A & B"</b>',
             logo_url='https://example.com/logo.png?a=1&b="2"',
             logo_url_dark='https://example.com/dark.png?a=1&b="2"',
             favicon_url='https://example.com/icon.ico?a=1&b="2"',
         )
-        html = (
+        html: Final = (
             _render_cli_sso_verification_page("/complete", "token", branding=branding)
             if page == "verification"
             else render_cli_sso_success_page(branding=branding)

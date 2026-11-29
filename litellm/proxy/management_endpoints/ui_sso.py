@@ -107,7 +107,11 @@ from litellm.proxy.common_utils.admin_ui_utils import (
     is_admin_ui_disabled,
     show_missing_vars_in_env,
 )
-from litellm.proxy.common_utils.html_forms.cli_sso_branding import CliSsoBranding, resolve_cli_sso_branding
+from litellm.proxy.common_utils.html_forms.cli_sso_branding import (
+    DEFAULT_CLI_SSO_BRANDING,
+    CliSsoBranding,
+    resolve_cli_sso_branding,
+)
 from litellm.proxy.common_utils.html_forms.jwt_display_template import (
     jwt_display_template,
 )
@@ -711,7 +715,7 @@ async def _cli_sso_branding(request: Request) -> CliSsoBranding:
             section: Final = as_str_mapping(record.param_value) if record is not None else None
             saved: Final = as_str_mapping(section.get("ui_theme_config")) if section is not None else None
             if saved is not None:
-                return resolve_cli_sso_branding(saved, asset_base_url, use_environment=False)
+                return resolve_cli_sso_branding(saved, asset_base_url, environment=proxy_config.environment_before_db())
 
     theme: Final = as_str_mapping(settings.get("ui_theme_config")) or {}
     return resolve_cli_sso_branding(theme, asset_base_url)
@@ -723,7 +727,7 @@ def _render_cli_sso_verification_page(
     prefill_user_code: str | None = None,
     team_choices: Sequence[tuple[str, str]] = (),
     *,
-    branding: CliSsoBranding = CliSsoBranding(),
+    branding: CliSsoBranding = DEFAULT_CLI_SSO_BRANDING,
 ) -> str:
     escaped_verify_url: Final = escape(verify_url, quote=True)
     escaped_browser_complete_token: Final = escape(browser_complete_token, quote=True)

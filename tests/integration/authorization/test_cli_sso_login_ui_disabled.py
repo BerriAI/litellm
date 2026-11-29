@@ -355,6 +355,42 @@ def test_cli_login_pages_use_the_admin_ui_theme(ui_disabled: OwnedProxy, idp: Id
         assert reset.status_code == 200, reset.text
 
 
+def test_cli_login_pages_keep_startup_assets_with_a_saved_platform_name(idp: Idp, tmp_path: Path) -> None:
+    startup_assets: Final = {
+        "UI_LOGO_PATH": "https://branding.example.com/startup-light.png",
+        "UI_LOGO_PATH_DARK": "https://branding.example.com/startup-dark.png",
+        "LITELLM_FAVICON_URL": "https://branding.example.com/startup-icon.ico",
+    }
+    with (
+        gateway_from_environment() as rig,
+        owned_proxy_process(
+            rig, tmp_path, {**_sso_environment(idp.wire.url), **startup_assets}, remove_environment=("PROXY_BASE_URL",)
+        ) as owned,
+    ):
+        proxy: Final = owned.gateway
+        name: Final = "Name-only Theme"
+        saved: Final = proxy.request("PATCH", "/update/ui_theme_settings", {"cli_platform_name": name})
+        assert saved.status_code == 200, saved.text
+        session: Final = _start_lite_login(proxy)
+        with _browser() as browser:
+            authorize: Final = _assert_idp_redirect(
+                proxy, idp, browser.get(_cli_link(proxy, session.login_id)), session.login_id
+            )
+            verification: Final = _walk_idp(browser, authorize)
+            assert verification.status_code == 200, verification.text
+            token: Final = COMPLETE_TOKEN_FIELD.search(verification.text)
+            action: Final = COMPLETE_FORM_ACTION.search(verification.text)
+            assert token is not None and action is not None, verification.text
+            success: Final = browser.post(
+                action.group(1), data={"user_code": session.user_code, "browser_complete_token": token.group(1)}
+            )
+            assert success.status_code == 200, success.text
+        for page in (verification, success):
+            for value in (name, *startup_assets.values()):
+                assert value in page.text, value
+        _ready_key(proxy, session)
+
+
 def test_lite_login_completes_and_the_key_serves_messages(
     ui_disabled: OwnedProxy, idp: Idp, provider: SharedProvider
 ) -> None:

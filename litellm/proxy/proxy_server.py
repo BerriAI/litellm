@@ -8582,7 +8582,7 @@ class ProxyConfig:
             verbose_proxy_logger.info("'store_model_in_db' is not True, skipping db updates")
             return config
 
-        environment_before_db: Final = self._captured_environment_before_db()
+        environment_before_db: Final = self.environment_before_db()
         environment_read: Final = next(self._environment_read_numbers)
         sections: Final = tuple(self._settings_stores)
         responses: Final = await asyncio.gather(*(get_config_param(prisma_client, section) for section in sections))
@@ -8770,7 +8770,7 @@ class ProxyConfig:
         )
         self._sso_environment_removals = frozenset()
 
-    def _captured_environment_before_db(self) -> Mapping[str, str]:
+    def environment_before_db(self) -> Mapping[str, str]:
         if self._environment_before_db is None:
             self._environment_before_db = MappingProxyType(dict(os.environ))
         return self._environment_before_db

@@ -1,10 +1,10 @@
 from typing import Final
 
 from litellm.proxy.common_utils.banner import LITELLM_BANNER
-from litellm.proxy.common_utils.html_forms.cli_sso_branding import CliSsoBranding
+from litellm.proxy.common_utils.html_forms.cli_sso_branding import DEFAULT_CLI_SSO_BRANDING, CliSsoBranding
 
 
-def render_cli_sso_success_page(*, branding: CliSsoBranding = CliSsoBranding()) -> str:
+def render_cli_sso_success_page(*, branding: CliSsoBranding = DEFAULT_CLI_SSO_BRANDING) -> str:
     """
     Renders the CLI SSO authentication success page with minimal styling
 
