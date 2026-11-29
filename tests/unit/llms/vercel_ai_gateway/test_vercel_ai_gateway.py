@@ -3,16 +3,15 @@ Mock tests for vercel_ai_gateway provider
 """
 
 import json
+import math
 from unittest.mock import MagicMock, patch
 
 import pytest
-import respx
 
 import litellm
 from litellm import completion
-from litellm.llms.vercel_ai_gateway.chat.transformation import VercelAIGatewayConfig
 from litellm.cost_calculator import cost_per_token
-import math
+from litellm.llms.vercel_ai_gateway.chat.transformation import VercelAIGatewayConfig
 
 
 @pytest.fixture
@@ -297,3 +296,79 @@ def test_vercel_ai_gateway_glm46_cost_math():
     assert math.isclose(
         completion_cost, 500 * info["output_cost_per_token"], rel_tol=1e-12
     )
+
+
+def test_vercel_ai_gateway_streaming_prompt_tokens_details_preserved():
+    """Regression test for #37485: verify streaming chunks preserve prompt_tokens_details in _hidden_params."""
+    from litellm.litellm_core_utils.streaming_handler import calculate_total_usage
+    from litellm.types.utils import ModelResponseStream
+
+    chunk1 = ModelResponseStream(id="chatcmpl-1")
+    chunk2 = ModelResponseStream(id="chatcmpl-1")
+    chunk2._hidden_params = {
+        "usage": {
+            "prompt_tokens": 33121,
+            "completion_tokens": 42,
+            "total_tokens": 33163,
+            "prompt_tokens_details": {"cached_tokens": 32000},
+        }
+    }
+
+    usage = calculate_total_usage([chunk1, chunk2])
+    assert usage.prompt_tokens == 33121
+    assert usage.completion_tokens == 42
+    assert usage.total_tokens == 33163
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 32000
+
+
+@pytest.mark.asyncio
+async def test_vercel_ai_gateway_streaming_e2e_preserves_cached_tokens(
+    respx_mock, monkeypatch
+):
+    """End-to-end regression test for #37485: verify streaming preserves prompt_tokens_details.cached_tokens."""
+    import httpx
+
+    monkeypatch.setenv("VERCEL_AI_GATEWAY_API_KEY", "test-api-key")
+    litellm.disable_aiohttp_transport = True
+
+    chunks = [
+        (
+            b'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1677652288,'
+            b'"model":"openai/gpt-3.5-turbo",'
+            b'"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}\n\n'
+        ),
+        (
+            b'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1677652288,'
+            b'"model":"openai/gpt-3.5-turbo","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+        ),
+        (
+            b'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1677652288,'
+            b'"model":"openai/gpt-3.5-turbo","choices":[],"usage":{"prompt_tokens":33121,'
+            b'"completion_tokens":42,"total_tokens":33163,"prompt_tokens_details":{"cached_tokens":32000}}}\n\n'
+        ),
+        b"data: [DONE]\n\n",
+    ]
+    respx_mock.post("https://ai-gateway.vercel.sh/v1/chat/completions").respond(
+        status_code=200,
+        headers={"content-type": "text/event-stream"},
+        stream=httpx.ByteStream(b"".join(chunks)),
+    )
+
+    response = await litellm.acompletion(
+        model="vercel_ai_gateway/openai/gpt-3.5-turbo",
+        messages=[{"role": "user", "content": "Hello"}],
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    all_chunks = [c async for c in response]
+    assert len(all_chunks) == 3
+    final_chunk = all_chunks[-1]
+    assert final_chunk.usage is not None
+    assert final_chunk.usage.prompt_tokens == 33121
+    assert final_chunk.usage.completion_tokens == 42
+    assert final_chunk.usage.total_tokens == 33163
+    assert final_chunk.usage.prompt_tokens_details is not None
+    assert final_chunk.usage.prompt_tokens_details.cached_tokens == 32000
+
+

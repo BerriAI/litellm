@@ -1413,6 +1413,7 @@ class BaseLLMHTTPHandler:
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 logging_obj=logging_obj,
+                stream_options=optional_params.get("stream_options"),
                 _response_headers=headers,
             )
 
@@ -1583,6 +1584,7 @@ class BaseLLMHTTPHandler:
             model=model,
             custom_llm_provider=custom_llm_provider,
             logging_obj=logging_obj,
+            stream_options=optional_params.get("stream_options"),
             _response_headers=_response_headers,
         )
         return streamwrapper

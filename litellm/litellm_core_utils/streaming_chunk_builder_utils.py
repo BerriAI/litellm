@@ -932,11 +932,27 @@ class ChunkProcessor:
                 completion_tokens_details = CompletionTokensDetails(**usage_chunk.completion_tokens_details)
             elif isinstance(usage_chunk.completion_tokens_details, CompletionTokensDetails):
                 completion_tokens_details = usage_chunk.completion_tokens_details
+            elif hasattr(usage_chunk.completion_tokens_details, "model_dump"):
+                completion_tokens_details = CompletionTokensDetails(
+                    **usage_chunk.completion_tokens_details.model_dump()
+                )
+            elif hasattr(usage_chunk.completion_tokens_details, "dict"):
+                completion_tokens_details = CompletionTokensDetails(**usage_chunk.completion_tokens_details.dict())
+            elif hasattr(usage_chunk.completion_tokens_details, "__dict__"):
+                completion_tokens_details = CompletionTokensDetails(**usage_chunk.completion_tokens_details.__dict__)
         if hasattr(usage_chunk, "prompt_tokens_details"):
             if isinstance(usage_chunk.prompt_tokens_details, dict):
                 prompt_tokens_details = PromptTokensDetailsWrapper(**usage_chunk.prompt_tokens_details)
             elif isinstance(usage_chunk.prompt_tokens_details, PromptTokensDetailsWrapper):
                 prompt_tokens_details = usage_chunk.prompt_tokens_details
+            elif hasattr(usage_chunk.prompt_tokens_details, "model_dump"):
+                prompt_tokens_details = PromptTokensDetailsWrapper(
+                    **usage_chunk.prompt_tokens_details.model_dump()
+                )
+            elif hasattr(usage_chunk.prompt_tokens_details, "dict"):
+                prompt_tokens_details = PromptTokensDetailsWrapper(**usage_chunk.prompt_tokens_details.dict())
+            elif hasattr(usage_chunk.prompt_tokens_details, "__dict__"):
+                prompt_tokens_details = PromptTokensDetailsWrapper(**usage_chunk.prompt_tokens_details.__dict__)
 
         return {
             "prompt_tokens": prompt_tokens,
