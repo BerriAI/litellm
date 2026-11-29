@@ -7,7 +7,7 @@ from typing import Final
 
 from litellm.litellm_core_utils import fallback_generalizations, model_cost_table
 from litellm.litellm_core_utils.core_helpers import as_object_list
-from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, Landing
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 
 
 def entry(fields: Mapping[str, object], names: tuple[str, ...]) -> AliasedCostEntry:
@@ -55,20 +55,6 @@ def known_names() -> tuple[frozenset[str], frozenset[str]]:
     return frozenset(LlmProvidersSet), frozenset({**litellm.azure_llms, **litellm.azure_embedding_models})
 
 
-def registration_key(key: str) -> str:
-    """The ``litellm.model_cost`` row a ``register_model`` write of ``key`` lands on."""
-    from litellm.utils import model_cost_registration_key
-
-    return model_cost_registration_key(key)
-
-
-def registration_mode(key: str, provider: object) -> object:
-    """The mode of the row a ``register_model`` write of ``key`` with this ``litellm_provider`` merges onto."""
-    from litellm.utils import model_cost_registration_row
-
-    return model_cost_registration_row(key, provider).get("mode")
-
-
 def provider_cost_key(model: str, provider: str) -> str | None:
     """``provider``'s own ``litellm.model_cost`` key for ``model`` (``get_model_cost_key``), ``None`` for a provider
     without one."""
@@ -81,20 +67,43 @@ def provider_cost_key(model: str, provider: str) -> str | None:
     return model_info.get_model_cost_key(model) if model_info is not None else None
 
 
-def resolve(
-    rows: Mapping[str, Mapping[str, object]] | None,
-    key: str,
-    registration: Mapping[str, object],
-    custom_llm_provider: str | None,
-) -> Landing | None:
-    """Where a ``register_model`` entry lands in ``rows`` and the row it starts from, ``None`` when ``rows`` is no
-    longer the published table. ``rows`` of ``None`` is the published table."""
-    import litellm
-    from litellm.utils import registration_base
+def capability_fields(name: str) -> Mapping[str, object] | None:
+    """The ``model_info`` of every capability rule matching ``name``, later rules winning."""
+    return fallback_generalizations.match_capability_generalizations(name)
 
-    if rows is not None and rows is not litellm.model_cost:
+
+def filling_fields(key: str, provider: str) -> Mapping[str, object] | None:
+    """The capability rules flagged to fill ``provider``'s rows that match ``key``."""
+    return fallback_generalizations.match_fill_missing_generalizations(key, provider)
+
+
+def inferred_provider(model: str) -> tuple[str, str] | None:
+    """The split model and provider ``get_llm_provider`` reads ``model`` as, ``None`` when it raises."""
+    from litellm.utils import get_llm_provider
+
+    try:
+        split_model, provider, _, _ = get_llm_provider(model=model)
+    except Exception:  # noqa: BLE001  # get_potential_model_names treats any failure as no provider
         return None
-    return registration_base(key, registration, custom_llm_provider)
+    return split_model, provider
+
+
+def azure_model(model: str) -> str | None:
+    """The model an Azure deployment name stands for."""
+    import litellm
+
+    return {**litellm.azure_llms, **litellm.azure_embedding_models}.get(model)
+
+
+def vertex_models() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """The Vertex Llama 3, Mistral and AI21 model names a bare Vertex name is read as."""
+    import litellm
+
+    return (
+        frozenset(litellm.vertex_llama3_models),
+        frozenset(litellm.vertex_mistral_models),
+        frozenset(litellm.vertex_ai_ai21_models),
+    )
 
 
 def merged(

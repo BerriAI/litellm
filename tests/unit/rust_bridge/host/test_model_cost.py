@@ -8,7 +8,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     set_fallback_generalizations,
 )
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, write
-from litellm.rust_bridge.host.model_cost import generation, kept, merged, published, resolve
+from litellm.rust_bridge.host.model_cost import generation, kept, merged, published
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
 
@@ -37,13 +37,6 @@ def test_generation_moves_when_the_generalization_rules_are_installed_again() ->
 
     assert len({before[1], replaced[1], reinstalled[1]}) == 3
     assert replaced[2][2] == rules
-
-
-def test_resolve_lands_on_the_row_a_lookup_in_the_published_table_resolves() -> None:
-    landing: Final = resolve(litellm.model_cost, "openai/gpt-4o", {"input_cost_per_token": 1.0}, None)
-
-    assert landing is not None
-    assert (landing.key, landing.matched_builtin) == ("gpt-4o", True)
 
 
 def test_merged_keeps_the_alias_names_and_adds_only_the_fields_a_registration_set() -> None:

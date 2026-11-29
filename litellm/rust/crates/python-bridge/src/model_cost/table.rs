@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
 
-use super::host::{self, Landing};
+use super::host;
 
 const ALIASES: &str = "aliases";
 
@@ -139,14 +139,16 @@ pub(crate) fn registered_keys<'a>(
         .collect()
 }
 
-/// Writes `registration` over the row under `landing.key`, and under every name that shares that row object
+/// Writes `registration` over the row under `key`, starting from `base`, and under every name that shares that row
+/// object
 pub(crate) fn write<'py>(
     rows: &Bound<'py, PyDict>,
-    landing: &Landing<'py>,
+    key: &str,
+    base: &Bound<'py, PyAny>,
     registration: &Bound<'py, PyAny>,
 ) -> PyResult<()> {
-    let current = rows.get_item(&landing.key)?;
-    let row = host::merged(current.as_ref(), landing, registration)?;
+    let current = rows.get_item(key)?;
+    let row = host::merged(current.as_ref(), base, registration)?;
     let names: Vec<String> = row.getattr("names")?.extract()?;
     let sharing: Vec<&String> = names
         .iter()
@@ -158,7 +160,7 @@ pub(crate) fn write<'py>(
         })
         .collect();
     let written = PyDict::new(rows.py());
-    written.set_item(&landing.key, &row)?;
+    written.set_item(key, &row)?;
     sharing
         .into_iter()
         .try_for_each(|name| written.set_item(name, &row))?;

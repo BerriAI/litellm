@@ -61,6 +61,22 @@ pub fn bedrock_base_model(model: &str) -> &str {
     }
 }
 
+/// Whether `model` is only a cross-region prefix (`us`, `bedrock/global`), which names no model. Python's
+/// `get_bedrock_base_model` raises for it
+pub fn names_only_a_cross_region(model: &str) -> bool {
+    let unrouted = ROUTE_PREFIXES
+        .into_iter()
+        .find_map(|prefix| model.strip_prefix(prefix))
+        .unwrap_or(model);
+    if unrouted.starts_with("nova-2/") || unrouted.starts_with("nova/") {
+        return false;
+    }
+    let named = without_throughput_suffix(bedrock_model_name_from_arn(
+        strip_bedrock_routing_prefix(model),
+    ));
+    !named.contains('.') && CROSS_REGION_INFERENCE_PREFIXES.contains(&named)
+}
+
 pub fn split_bedrock_region_path(model: &str) -> (Option<&str>, &str) {
     let stripped = strip_bedrock_routing_prefix(model);
     match stripped.split_once('/') {

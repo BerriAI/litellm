@@ -1,5 +1,7 @@
 //! Calls into `litellm.rust_bridge.host.model_cost`
 
+use std::collections::HashSet;
+
 use litellm_model_catalog::KnownNames;
 use pyo3::call::PyCallArgs;
 use pyo3::prelude::*;
@@ -8,17 +10,6 @@ use pyo3::types::{PyDict, PyTuple};
 use super::snapshot::Generation;
 
 pub(crate) const MODULE: &str = "litellm.rust_bridge.host.model_cost";
-
-/// Where a registration lands in the published table and the row it starts from
-#[derive(FromPyObject)]
-pub(crate) struct Landing<'py> {
-    #[pyo3(attribute)]
-    pub(crate) key: String,
-    #[pyo3(attribute)]
-    pub(crate) base: Bound<'py, PyAny>,
-    #[pyo3(attribute)]
-    pub(crate) matched_builtin: bool,
-}
 
 fn call<'py>(
     py: Python<'py>,
@@ -37,33 +28,13 @@ pub(crate) fn entry<'py>(
     call(py, "entry", (fields, PyTuple::new(py, names)?))
 }
 
-/// Where `registration` lands in `rows`, `None` when `rows` is no longer the published table. `rows` of `None` is the
-/// published table
-pub(crate) fn resolve<'py>(
-    rows: Option<&Bound<'py, PyDict>>,
-    key: &str,
-    registration: &Bound<'py, PyAny>,
-    custom_llm_provider: Option<&str>,
-) -> PyResult<Option<Landing<'py>>> {
-    call(
-        registration.py(),
-        "resolve",
-        (rows, key, registration, custom_llm_provider),
-    )?
-    .extract()
-}
-
-/// The row `registration` writes over `current`
+/// The row `registration` writes over `current`, starting from `base`
 pub(crate) fn merged<'py>(
     current: Option<&Bound<'py, PyAny>>,
-    landing: &Landing<'py>,
+    base: &Bound<'py, PyAny>,
     registration: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    call(
-        registration.py(),
-        "merged",
-        (current, &landing.base, registration),
-    )
+    call(registration.py(), "merged", (current, base, registration))
 }
 
 /// The registration kept for a key: `registration` merged into the one kept before it
@@ -119,22 +90,6 @@ pub(crate) fn known_names(py: Python<'_>) -> PyResult<KnownNames> {
     })
 }
 
-/// The mode of the row a `register_model` write of `key` with this `litellm_provider` merges onto, `None` when it
-/// has none
-pub(crate) fn registration_mode<'py>(
-    py: Python<'py>,
-    key: &str,
-    provider: &Bound<'py, PyAny>,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let mode = call(py, "registration_mode", (key, provider))?;
-    Ok((!mode.is_none()).then_some(mode))
-}
-
-/// The row a `register_model` write of `key` lands on
-pub(crate) fn registration_key(py: Python<'_>, key: &str) -> PyResult<String> {
-    call(py, "registration_key", (key,))?.extract()
-}
-
 /// `provider`'s own cost map key for `model`, `None` for a provider without one
 pub(crate) fn provider_cost_key(
     py: Python<'_>,
@@ -142,6 +97,51 @@ pub(crate) fn provider_cost_key(
     provider: &str,
 ) -> PyResult<Option<String>> {
     call(py, "provider_cost_key", (model, provider))?.extract()
+}
+
+/// `match_capability_generalizations(name)`
+pub(crate) fn capability_fields<'py>(
+    py: Python<'py>,
+    name: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let fields = call(py, "capability_fields", (name,))?;
+    Ok((!fields.is_none()).then_some(fields))
+}
+
+/// `match_fill_missing_generalizations(key, provider)`
+pub(crate) fn filling_fields<'py>(
+    py: Python<'py>,
+    key: &str,
+    provider: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let fields = call(py, "filling_fields", (key, provider))?;
+    Ok((!fields.is_none()).then_some(fields))
+}
+
+/// `get_llm_provider(model)` as the split model and provider, `None` when it raises
+pub(crate) fn inferred_provider(py: Python<'_>, model: &str) -> PyResult<Option<(String, String)>> {
+    call(py, "inferred_provider", (model,))?.extract()
+}
+
+/// The model an Azure deployment name stands for, `None` for any other name
+pub(crate) fn azure_model(py: Python<'_>, model: &str) -> PyResult<Option<String>> {
+    call(py, "azure_model", (model,))?.extract()
+}
+
+/// The Vertex model names the lookup reads a bare one as
+pub(crate) struct VertexModels {
+    pub(crate) llama3: HashSet<String>,
+    pub(crate) mistral: HashSet<String>,
+    pub(crate) ai21: HashSet<String>,
+}
+
+pub(crate) fn vertex_models(py: Python<'_>) -> PyResult<VertexModels> {
+    let (llama3, mistral, ai21) = call(py, "vertex_models", ())?.extract()?;
+    Ok(VertexModels {
+        llama3,
+        mistral,
+        ai21,
+    })
 }
 
 pub(crate) fn published(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {

@@ -1,112 +1,13 @@
 //! A deployment's shared backend rows over the published table, written and taken back through model-catalog's
 //! placement rule
 
-use std::collections::HashSet;
-
 use indexmap::IndexMap;
-use litellm_model_catalog::{Backend, Entry, FieldValue, PlacementSource, SHARED_ONLY_WHEN_TRUE};
+use litellm_model_catalog::{Backend, Entry, SHARED_ONLY_WHEN_TRUE};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyMapping, PyString};
+use pyo3::types::{PyDict, PyList, PyMapping, PyString};
 
+use super::published::{Field, Published, dict, fields};
 use super::{NativeModelCostMap, host};
-
-#[derive(Clone)]
-struct Field<'py>(Bound<'py, PyAny>);
-
-impl FieldValue for Field<'_> {
-    fn is_true(&self) -> bool {
-        self.0.cast::<PyBool>().is_ok_and(|flag| flag.is_true())
-    }
-
-    fn text(&self) -> Option<String> {
-        self.0
-            .cast::<PyString>()
-            .ok()
-            .map(|text| text.to_string_lossy().into_owned())
-    }
-}
-
-struct Published<'a, 'py> {
-    py: Python<'py>,
-    map: &'a NativeModelCostMap,
-    /// Read only when the deployment declares no provider, the one case placement asks
-    providers: Option<HashSet<String>>,
-}
-
-impl<'py> PlacementSource<Field<'py>> for Published<'_, 'py> {
-    type Error = PyErr;
-
-    fn is_provider(&self, name: &str) -> PyResult<bool> {
-        Ok(self
-            .providers
-            .as_ref()
-            .is_some_and(|providers| providers.contains(name)))
-    }
-
-    fn provider_cost_key(&self, model: &str, provider: &str) -> PyResult<Option<String>> {
-        host::provider_cost_key(self.py, model, provider)
-    }
-
-    fn catalog_field(&self, key: &str, field: &str) -> PyResult<Option<Option<Field<'py>>>> {
-        let Some(row) = self.map.registered_row(self.py, key)? else {
-            return Ok(None);
-        };
-        Ok(Some(
-            row.get_item(field)?
-                .filter(|value| !value.is_none())
-                .map(Field),
-        ))
-    }
-
-    fn registration_key(&self, key: &str) -> PyResult<String> {
-        host::registration_key(self.py, key)
-    }
-
-    fn published_sets_true(&self, row_key: &str, field: &str) -> PyResult<bool> {
-        let Some(row) = host::published(self.py)?.get_item(row_key)? else {
-            return Ok(false);
-        };
-        let Ok(row) = row.cast::<PyDict>() else {
-            return Ok(false);
-        };
-        Ok(row
-            .get_item(field)?
-            .is_some_and(|value| Field(value).is_true()))
-    }
-
-    fn registered_mode(
-        &self,
-        key: &str,
-        provider: Option<&Field<'py>>,
-    ) -> PyResult<Option<Field<'py>>> {
-        let provider = match provider {
-            Some(provider) => provider.0.clone(),
-            None => PyString::new(self.py, "").into_any(),
-        };
-        Ok(host::registration_mode(self.py, key, &provider)?.map(Field))
-    }
-}
-
-impl<'a, 'py> Published<'a, 'py> {
-    fn new(map: &'a NativeModelCostMap, py: Python<'py>, reads_providers: bool) -> PyResult<Self> {
-        let providers = match reads_providers {
-            true => Some(host::known_names(py)?.providers),
-            false => None,
-        };
-        Ok(Self { py, map, providers })
-    }
-}
-
-fn fields<'py>(mapping: &Bound<'py, PyMapping>) -> PyResult<IndexMap<String, Field<'py>>> {
-    Ok(mapping
-        .items()?
-        .iter()
-        .filter_map(|item| {
-            let (field, value): (Bound<'py, PyAny>, Bound<'py, PyAny>) = item.extract().ok()?;
-            Some((field.cast::<PyString>().ok()?.to_string(), Field(value)))
-        })
-        .collect())
-}
 
 /// `entry[section]` when it is a mapping, the way `_entry_section` reads a router entry
 fn section<'py>(
@@ -166,11 +67,7 @@ pub(super) fn withdrawal<'py>(
     served: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let removed = entry(removed)?;
-    let reads_providers = removed
-        .backend
-        .as_ref()
-        .is_some_and(|backend| backend.custom_llm_provider.is_none());
-    let source = Published::new(map, py, reads_providers)?;
+    let source = Published::new(map, host::published(py)?);
     let replacement = replacement.map(entry).transpose()?;
     let served = || served.try_iter()?.map(|item| entry(&item?)).collect();
     let restored =
@@ -189,17 +86,13 @@ pub(super) fn shared_registrations<'py>(
     custom_llm_provider: Option<&str>,
     registered: &Bound<'py, PyDict>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let source = Published::new(map, py, custom_llm_provider.is_none())?;
+    let source = Published::new(map, host::published(py)?);
     let fields = fields(registered.as_mapping())?;
     let placed =
         litellm_model_catalog::shared_registrations(model, custom_llm_provider, &fields, &source)?;
     let written = PyDict::new(py);
     for (key, fields) in placed {
-        let row = PyDict::new(py);
-        for (field, value) in fields {
-            row.set_item(field, value.0)?;
-        }
-        written.set_item(key, row)?;
+        written.set_item(key, dict(py, fields)?)?;
     }
     Ok(written)
 }

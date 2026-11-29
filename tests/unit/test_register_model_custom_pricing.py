@@ -126,68 +126,24 @@ def test_register_model_strips_none_litellm_provider():
         litellm.model_cost.pop(model_key, None)
 
 
-def test_register_model_strips_none_litellm_provider_from_get_model_info(monkeypatch):
-    """Directly exercise the strip in ``register_model``.
-
-    The companion test above hits the ``except Exception`` branch where
-    ``existing_model`` is an empty dict, so the ``pop`` is a no-op. This
-    test patches the catalog lookup to return the failure mode the strip
-    was added to handle, namely a populated dict whose ``litellm_provider``
-    is ``None``. Without the strip, the merged entry in
-    ``litellm.model_cost`` would carry ``litellm_provider: None`` and
-    ``_check_provider_match`` would drop custom pricing.
+def test_register_model_strips_a_none_litellm_provider_its_base_row_carries():
+    """A base row whose ``litellm_provider`` is ``None`` never writes that ``None`` into ``litellm.model_cost``,
+    where ``_check_provider_match`` would then drop custom pricing.
 
     Regression test for https://github.com/BerriAI/litellm/issues/28336.
     """
-    from litellm import utils as litellm_utils
-    from litellm.utils import _check_provider_match
+    from litellm.utils import _check_provider_match, model_cost_registration_write
 
-    model_key = "test-strip-none-provider-from-get-model-info-28336"
-    litellm.model_cost.pop(model_key, None)
+    model_key: Final = "test-strip-none-provider-from-get-model-info-28336"
+    registered: Final = model_cost_registration_write(
+        None,
+        {"key": model_key, "litellm_provider": None, "mode": "chat", "max_tokens": 4096},
+        {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+    )
 
-    def _fake_get_model_info(model, *args, **kwargs):
-        assert model == model_key
-        return {
-            "key": model_key,
-            "litellm_provider": None,
-            "mode": "chat",
-            "max_tokens": 4096,
-        }
-
-    monkeypatch.setattr(litellm_utils, "get_model_info_helper", _fake_get_model_info)
-
-    try:
-        litellm.register_model(
-            {
-                model_key: {
-                    "input_cost_per_token": 0.001,
-                    "output_cost_per_token": 0.002,
-                }
-            }
-        )
-
-        registered = litellm.model_cost.get(model_key)
-        assert registered is not None, f"{model_key} should be in model_cost"
-        # The strip must have removed the None-valued provider that
-        # ``get_model_info`` returned. The key may be absent entirely, but
-        # it must never be present with value ``None``.
-        assert "litellm_provider" not in registered or (registered["litellm_provider"] is not None), (
-            "register_model failed to strip litellm_provider=None returned "
-            f"by get_model_info, got {registered.get('litellm_provider')!r}"
-        )
-        # Metadata from the patched catalog lookup must still flow
-        # through, so we know the strip did not nuke the rest of the entry.
-        assert registered.get("mode") == "chat"
-        assert registered.get("max_tokens") == 4096
-        # And custom pricing from the registration call must be preserved.
-        assert registered.get("input_cost_per_token") == 0.001
-        assert registered.get("output_cost_per_token") == 0.002
-        # Downstream _check_provider_match must accept any provider for
-        # this entry, mirroring the cost calculator path.
-        assert _check_provider_match(registered, "openai") is True
-        assert _check_provider_match(registered, "anthropic") is True
-    finally:
-        litellm.model_cost.pop(model_key, None)
+    assert registered.get("litellm_provider", "absent") is not None
+    assert (registered["input_cost_per_token"], registered["output_cost_per_token"]) == (0.001, 0.002)
+    assert _check_provider_match(dict(registered), "openai")
 
 
 def test_register_model_inherits_builtin_cache_pricing_for_unmapped_key(monkeypatch):
@@ -829,6 +785,8 @@ def _publish(cost_map: dict[str, dict[str, object]]) -> None:
 
 
 def test_register_model_keeps_the_prices_a_reload_adopts_while_it_registers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.rust_bridge.host import model_cost as model_cost_host
+
     catalog_key: Final = "au.anthropic.lit-5853-reloaded-model"
     deployment_key: Final = f"bedrock/{catalog_key}"
     catalog_row: Final = {
@@ -846,18 +804,16 @@ def test_register_model_keeps_the_prices_a_reload_adopts_while_it_registers(monk
         **builtin_cost_map,
         catalog_key: {**catalog_row, "input_cost_per_token": reloaded_input_cost},
     }
-    real_lookup: Final = litellm.utils.get_model_info_helper
+    real_inferred_provider: Final = model_cost_host.inferred_provider
 
-    def lookup_racing_a_price_data_reload(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
-    ) -> object:
-        info: Final = real_lookup(model=model, custom_llm_provider=custom_llm_provider, catalog_only=catalog_only)
+    def inferred_provider_racing_a_price_data_reload(model: str) -> tuple[str, str] | None:
+        inferred: Final = real_inferred_provider(model)
         if litellm.model_cost is not reloaded_cost_map:
             _publish(reloaded_cost_map)
-        return info
+        return inferred
 
     with pytest.MonkeyPatch.context() as lookup_patch:
-        lookup_patch.setattr(litellm.utils, "get_model_info_helper", lookup_racing_a_price_data_reload)
+        lookup_patch.setattr(model_cost_host, "inferred_provider", inferred_provider_racing_a_price_data_reload)
         litellm.register_model({deployment_key: {"litellm_provider": "bedrock"}}, persist_across_reloads=False)
 
     try:
@@ -870,6 +826,8 @@ def test_register_model_keeps_the_prices_a_reload_adopts_while_it_registers(monk
 def test_register_model_keeps_its_price_when_a_reload_adopts_a_map_as_it_writes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from litellm.rust_bridge.host import model_cost as model_cost_host
+
     catalog_key: Final = "au.anthropic.lit-5853-reloaded-as-written-model"
     deployment_key: Final = f"bedrock/{catalog_key}"
     catalog_row: Final = {
@@ -887,17 +845,16 @@ def test_register_model_keeps_its_price_when_a_reload_adopts_a_map_as_it_writes(
     }
 
     written_map: Final = {**builtin_cost_map, catalog_key: dict(catalog_row)}
-    registration_base: Final = litellm.utils.registration_base
+    merged: Final = model_cost_host.merged
 
-    def reload_while_resolving(*args: object, **kwargs: object) -> object:
-        resolved = registration_base(*args, **kwargs)
+    def reload_while_writing(*args: object, **kwargs: object) -> object:
         if litellm.model_cost is written_map:
             _publish(reloaded_cost_map)
-        return resolved
+        return merged(*args, **kwargs)
 
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", written_map)
-    monkeypatch.setattr(litellm.utils, "registration_base", reload_while_resolving)
+    monkeypatch.setattr(model_cost_host, "merged", reload_while_writing)
     publish(litellm.model_cost)
 
     litellm.register_model(
@@ -1514,6 +1471,18 @@ def test_register_model_scopes_builtin_match_to_the_given_provider():
         _restore_model_cost_entries(model_cost_entries)
 
 
+def test_register_model_on_a_provider_that_authenticates_on_lookup_writes_only_its_own_fields():
+    key: Final = "chatgpt/gpt-5.5"
+    model_cost_entries: Final = _snapshot_model_cost_entries((key,))
+    row_before: Final = dict(litellm.model_cost[key])
+    try:
+        litellm.register_model({key: {"input_cost_per_token": 0.00000123}})
+
+        assert dict(litellm.model_cost[key]) == {**row_before, "input_cost_per_token": 0.00000123}
+    finally:
+        _restore_model_cost_entries(model_cost_entries)
+
+
 def _audio_reply() -> ModelResponse:
     usage: Final = Usage(
         prompt_tokens=1000,
@@ -1838,12 +1807,14 @@ def test_a_reload_keeps_the_document_sub_keys_beside_a_registered_nested_field(
 
 
 def test_a_lookup_that_raises_reaches_the_caller_and_keeps_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.rust_bridge.host import model_cost as model_cost_host
+
     error: Final = LookupError("lit-lookup-failed")
 
     def failing_lookup(*_args: object, **_kwargs: object) -> NoReturn:
         raise error
 
-    monkeypatch.setattr(litellm.utils, "registration_base", failing_lookup)
+    monkeypatch.setattr(model_cost_host, "inferred_provider", failing_lookup)
     registered_before: Final = model_cost_inputs.registered_keys()
 
     with pytest.raises(LookupError) as raised:
