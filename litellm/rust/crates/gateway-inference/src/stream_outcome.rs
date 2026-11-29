@@ -1,26 +1,32 @@
 //! How a served stream went, told to the router as soon as it is known. A streamed attempt is
 //! served deferred: the router counted its request and hears the rest here, a success with the
 //! tokens the stream counted once it ends, or a failure the moment the stream breaks or carries
-//! the provider's error. A stream the client stops reading reports neither.
+//! the provider's error. A stream the client drops before its end is a success with what it
+//! counted so far, as Python logs the chunks it read when its client disconnects, unless it was
+//! dropped before anything of it was read.
+//!
+//! A provider's error event is the failure the same error is before a stream opens, with the
+//! same status, so the cooldown rules read both alike. The Python proxy differs: it records a
+//! stream that goes out with an error event as served, unless another attempt took it over.
 
-use std::future::Future;
+use std::{future::Future, sync::Arc};
 
 use bytes::Bytes;
 use futures_util::{
     StreamExt, TryStreamExt,
     stream::{self, BoxStream},
 };
-use litellm_framer::sse::{self, SseBlock};
-use litellm_host::{call::CallOutput, protocol::Protocol};
+use litellm_framer::sse::SseBlock;
+use litellm_host::{call::CallOutput, interceptors::Cost, protocol::Protocol};
 use litellm_inference::Error as InferenceError;
-use litellm_router_core::{AttemptError, Deployment, FailureKind, FailureReport, SuccessReport};
-use serde::Deserialize;
-use serde_json::{Map, Value};
+use litellm_router_core::{
+    AttemptError, Deployment, FailureKind, FailureReport, Router, RouterCache, SuccessReport,
+};
 
-use crate::{Gateway, routing};
-
-/// The status litellm gives a provider's error event, which arrives after a 200.
-const ERROR_EVENT_STATUS: u16 = 500;
+use crate::{
+    Gateway, routing,
+    stream_event::{Counts, Kind, Read, Reading},
+};
 
 /// What a hosted call ran to, a stream of it as the blocks it was read in.
 pub(crate) type Streamed<P> = CallOutput<
@@ -44,78 +50,8 @@ pub(crate) fn bytes<R, H, E: 'static>(
     }
 }
 
-/// What a stream's own events said so far.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Told {
-    /// The usage the events carried, a later event's counts over an earlier one's.
-    usage: Map<String, Value>,
-    /// The provider's error event, as it was sent.
-    error: Option<String>,
-}
-
-impl Told {
-    fn with_usage(self, usage: Value) -> Self {
-        let Value::Object(counts) = usage else {
-            return self;
-        };
-        Self {
-            usage: self
-                .usage
-                .into_iter()
-                .chain(counts)
-                .filter(|(_, count)| !count.is_null())
-                .collect(),
-            ..self
-        }
-    }
-
-    fn with_error(self, sent: &str) -> Self {
-        Self {
-            error: Some(sent.to_owned()),
-            ..self
-        }
-    }
-}
-
-/// Reads the data of one event of a protocol's stream into what the stream said so far.
-pub(crate) type Read = fn(Told, &str) -> Told;
-
-/// The part of an event that carries its counts.
-#[derive(Default, Deserialize)]
-struct Counted {
-    #[serde(default)]
-    usage: Value,
-}
-
-/// An Anthropic Messages event: `message_start` counts the input, `message_delta` the output.
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum MessagesEvent {
-    MessageStart {
-        #[serde(default)]
-        message: Counted,
-    },
-    MessageDelta(Counted),
-    MessageStop(Counted),
-    Error,
-    #[serde(other)]
-    Other,
-}
-
-pub(crate) fn messages_event(told: Told, data: &str) -> Told {
-    match serde_json::from_str(data) {
-        Ok(
-            MessagesEvent::MessageStart { message: counted }
-            | MessagesEvent::MessageDelta(counted)
-            | MessagesEvent::MessageStop(counted),
-        ) => told.with_usage(counted.usage),
-        Ok(MessagesEvent::Error) => told.with_error(data),
-        Ok(MessagesEvent::Other) | Err(_) => told,
-    }
-}
-
-/// How a stream went: the tokens it counted, or the failure that ended it.
-pub(crate) type Outcome = Result<u64, AttemptError>;
+/// How a stream went: what it counted, or the failure that ended it.
+pub(crate) type Outcome = Result<Counts, AttemptError>;
 
 fn lost_connection() -> AttemptError {
     AttemptError::new(FailureKind::ApiConnection, None)
@@ -131,14 +67,45 @@ pub(crate) fn broke(error: &litellm_host_http::Error<InferenceError>) -> Attempt
     }
 }
 
-struct Watched<E> {
+/// A stream being watched, with whom to tell how it went.
+struct Watched<E, R, F>
+where
+    E: Send + 'static,
+    R: Fn(Outcome) -> F + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
     blocks: BoxStream<'static, Result<SseBlock, E>>,
-    /// What a stream whose outcome is not known yet said so far.
-    told: Option<Told>,
+    /// What a stream whose outcome is not known yet counted so far, a later event's count over
+    /// an earlier one's.
+    counted: Option<Counts>,
+    /// A block of the stream arrived.
+    read: bool,
+    report: R,
+}
+
+/// A stream dropped before its outcome was known, after some of it was read, reports what it
+/// counted as a success. Whatever it wraps is dropped first, so a meter inside it has settled by
+/// the time the report runs.
+impl<E, R, F> Drop for Watched<E, R, F>
+where
+    E: Send + 'static,
+    R: Fn(Outcome) -> F + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn drop(&mut self) {
+        let Some(counted) = self.counted.take().filter(|_| self.read) else {
+            return;
+        };
+        drop(std::mem::replace(&mut self.blocks, stream::empty().boxed()));
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        litellm_call_scope::spawn_in_call_on(&runtime, (self.report)(Ok(counted)));
+    }
 }
 
 /// `blocks` as they are, with `report` told how the stream went: once, and never for a stream
-/// that is dropped before its outcome is known.
+/// that is dropped before any of it was read.
 pub(crate) fn watched<E, R, F>(
     blocks: BoxStream<'static, Result<SseBlock, E>>,
     read: Read,
@@ -148,104 +115,105 @@ pub(crate) fn watched<E, R, F>(
 where
     E: Send + 'static,
     R: Fn(Outcome) -> F + Send + Sync + 'static,
-    F: Future<Output = ()> + Send,
+    F: Future<Output = ()> + Send + 'static,
 {
     let watched = Watched {
         blocks,
-        told: Some(Told::default()),
+        counted: Some(Counts::default()),
+        read: false,
+        report,
     };
-    stream::unfold((watched, report), move |(watched, report)| async move {
-        let Watched { mut blocks, told } = watched;
-        let block = blocks.next().await;
-        let (told, outcome) = match (&block, told) {
-            (_, None) => (None, None),
-            (Some(Ok(block)), Some(told)) => {
-                let told = match &block.event {
-                    Some(event) => read(told, &event.data),
-                    None => told,
-                };
-                match &told.error {
-                    Some(sent) => (
-                        None,
-                        Some(Err(AttemptError::from_provider(
-                            ERROR_EVENT_STATUS,
-                            sent,
-                            None,
-                        ))),
-                    ),
-                    None => (Some(told), None),
+    stream::unfold(watched, move |mut watched| async move {
+        let block = watched.blocks.next().await;
+        let outcome = match (&block, watched.counted) {
+            (_, None) => None,
+            (Some(Ok(block)), Some(counted)) => {
+                watched.read = true;
+                match block.event.as_ref().map(|event| read(&event.data)) {
+                    Some(Reading {
+                        kind: Kind::Failed { status, answer },
+                        ..
+                    }) => Some(Err(AttemptError::from_provider(status, &answer, None))),
+                    Some(Reading {
+                        usage: Some(usage), ..
+                    }) => {
+                        watched.counted = Some(usage.over(counted));
+                        None
+                    }
+                    Some(Reading { usage: None, .. }) | None => None,
                 }
             }
-            (Some(Err(error)), Some(_)) => (None, Some(Err(broke(error)))),
-            (None, Some(told)) => {
-                let usage = Value::Object(told.usage);
-                (None, Some(Ok(routing::total_tokens(Some(&usage)))))
-            }
+            (Some(Err(error)), Some(_)) => Some(Err(broke(error))),
+            (None, Some(counted)) => Some(Ok(counted)),
         };
         if let Some(outcome) = outcome {
-            report(outcome).await;
+            watched.counted = None;
+            (watched.report)(outcome).await;
         }
-        Some((block?, (Watched { blocks, told }, report)))
+        Some((block?, watched))
     })
     .boxed()
 }
 
-/// `chunks` of a stream `deployment` serves, as the blocks they carry, the stream's outcome
-/// reported to the router.
+/// A stream's failure after its attempt returned it, recorded against `deployment` as Python's
+/// `report_stream_failure` records it: counted, and cooled down by the rules for the
+/// deployment's own `cooldown_time`.
+async fn record_failure<C: RouterCache>(
+    router: &Router,
+    cache: &C,
+    deployment: &Deployment,
+    failure: &AttemptError,
+) {
+    let report = FailureReport {
+        deployment_cooldown: true,
+        cooldown_time: deployment.cooldown_time(),
+        ..FailureReport::default()
+    };
+    if let Err(error) = router
+        .report_failure(cache, &deployment.id, failure, report)
+        .await
+    {
+        tracing::warn!(deployment_id = %deployment.id, %error, "stream failure was not recorded");
+    }
+}
+
+/// `blocks` of a stream `deployment` serves, the stream's outcome reported to the router. `cost`
+/// is what the attempt settled the stream's cost as, whose meter may count the output of a stream
+/// that ended before its final usage.
 pub(crate) fn reporting_outcome<H: routing::Host>(
     gateway: &Gateway<H>,
-    deployment: &Deployment,
-    chunks: BoxStream<'static, Result<Bytes, litellm_host_http::Error<InferenceError>>>,
+    deployment: &Arc<Deployment>,
+    blocks: routing::RouteChunks,
     read: Read,
-) -> BoxStream<'static, Result<SseBlock, litellm_host_http::Error<InferenceError>>> {
+    cost: Option<Cost>,
+) -> routing::RouteChunks {
     let router = gateway.router.clone();
     let routing = gateway.routing.clone();
-    let deployment_id = deployment.id.clone();
-    let cooldown_time = deployment.model_info.cooldown_time.or_else(|| {
-        deployment
-            .raw_params
-            .get("cooldown_time")
-            .and_then(Value::as_f64)
-    });
-    watched(
-        sse::blocks(chunks).boxed(),
-        read,
-        broke,
-        move |outcome: Outcome| {
-            let (router, routing, deployment_id) =
-                (router.clone(), routing.clone(), deployment_id.clone());
-            async move {
-                let recorded = match outcome {
-                    Ok(total_tokens) => router
-                        .report_success(
-                            &*routing,
-                            &deployment_id,
-                            total_tokens as f64,
-                            0.0,
-                            SuccessReport::default(),
-                        )
-                        .await
-                        .map(|_| ()),
-                    Err(failure) => router
-                        .report_failure(
-                            &*routing,
-                            &deployment_id,
-                            &failure,
-                            FailureReport {
-                                deployment_cooldown: true,
-                                cooldown_time,
-                                ..FailureReport::default()
-                            },
-                        )
-                        .await
-                        .map(|_| ()),
-                };
-                if let Err(error) = recorded {
-                    tracing::warn!(%deployment_id, %error, "stream outcome was not recorded");
+    let deployment = deployment.clone();
+    watched(blocks, read, broke, move |outcome: Outcome| {
+        let (router, routing, deployment) = (router.clone(), routing.clone(), deployment.clone());
+        let outcome = outcome.map(|counted| counted.recounted(cost.as_ref()));
+        async move {
+            let total_tokens = match outcome {
+                Ok(counted) => counted.total(),
+                Err(failure) => {
+                    return record_failure(&router, &*routing, &deployment, &failure).await;
                 }
+            };
+            let recorded = router
+                .report_success(
+                    &*routing,
+                    &deployment.id,
+                    total_tokens as f64,
+                    0.0,
+                    SuccessReport::default(),
+                )
+                .await;
+            if let Err(error) = recorded {
+                tracing::warn!(deployment_id = %deployment.id, %error, "stream outcome was not recorded");
             }
-        },
-    )
+        }
+    })
 }
 
 #[cfg(test)]
@@ -253,10 +221,12 @@ mod tests {
     use std::sync::Arc;
 
     use futures_util::stream;
+    use litellm_framer::sse;
     use parking_lot::Mutex;
     use rstest::rstest;
 
     use super::*;
+    use crate::messages::read_event;
 
     const START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n";
     const DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":5}}\n\n";
@@ -284,8 +254,11 @@ mod tests {
             stream::iter(chunks).map(|chunk| chunk.map(|text| Bytes::from_static(text.as_bytes())));
         let blocks = sse::blocks(chunks).boxed();
         let delivered = watched(blocks, read, dropped, move |outcome: Outcome| {
-            sink.lock()
-                .push(outcome.map_err(|failure| (failure.status, failure.kind)));
+            sink.lock().push(
+                outcome
+                    .map(Counts::total)
+                    .map_err(|failure| (failure.status, failure.kind)),
+            );
             async {}
         })
         .take(take)
@@ -298,18 +271,18 @@ mod tests {
     #[rstest]
     #[case::messages_counts_input_and_final_output(
         vec![Ok(START), Ok(DELTA), Ok(STOP)],
-        messages_event as Read,
+        read_event as Read,
         vec![Ok(12)]
     )]
-    #[case::a_stream_without_usage_counts_nothing(vec![Ok(STOP)], messages_event as Read, vec![Ok(0)])]
-    #[case::messages_error_event_fails_once(
+    #[case::a_stream_without_usage_counts_nothing(vec![Ok(STOP)], read_event as Read, vec![Ok(0)])]
+    #[case::an_overloaded_messages_provider_fails_once_as_its_529(
         vec![Ok(START), Ok(OVERLOADED), Ok(STOP)],
-        messages_event as Read,
-        vec![Err((Some(500), FailureKind::InternalServer))]
+        read_event as Read,
+        vec![Err((Some(529), FailureKind::InternalServer))]
     )]
     #[case::a_break_fails_once_and_the_rest_passes_through(
         vec![Ok(START), Err(Dropped), Ok(STOP)],
-        messages_event as Read,
+        read_event as Read,
         vec![Err((None, FailureKind::ApiConnection))]
     )]
     #[tokio::test]
@@ -328,21 +301,36 @@ mod tests {
         let (head, tail) = DELTA.split_at(40);
 
         assert_eq!(
-            heard(
-                vec![Ok(START), Ok(head), Ok(tail)],
-                messages_event,
-                usize::MAX
-            )
-            .await,
+            heard(vec![Ok(START), Ok(head), Ok(tail)], read_event, usize::MAX).await,
             (2, vec![Ok(12)])
         );
     }
 
+    /// A stream the client drops reports once, as a success with what it counted when it was
+    /// dropped, unless nothing of it was read or it had already reported how it went.
+    #[rstest]
+    #[case::dropped_after_its_final_usage(vec![Ok(START), Ok(DELTA), Ok(STOP)], 2, vec![Ok(12)])]
+    #[case::dropped_before_its_final_usage(vec![Ok(START), Ok(DELTA), Ok(STOP)], 1, vec![Ok(8)])]
+    #[case::dropped_before_anything_was_read(vec![Ok(START), Ok(DELTA), Ok(STOP)], 0, vec![])]
+    #[case::dropped_after_its_end(vec![Ok(START), Ok(DELTA), Ok(STOP)], 4, vec![Ok(12)])]
+    #[case::dropped_after_the_providers_error(
+        vec![Ok(START), Ok(OVERLOADED), Ok(STOP)],
+        2,
+        vec![Err((Some(529), FailureKind::InternalServer))]
+    )]
+    #[case::dropped_after_it_broke(
+        vec![Ok(START), Err(Dropped), Ok(STOP)],
+        2,
+        vec![Err((None, FailureKind::ApiConnection))]
+    )]
     #[tokio::test]
-    async fn a_stream_the_client_stops_reading_reports_nothing() {
-        assert_eq!(
-            heard(vec![Ok(START), Ok(DELTA), Ok(STOP)], messages_event, 2).await,
-            (2, vec![])
-        );
+    async fn a_stream_the_client_drops_reports_what_it_counted_once(
+        #[case] chunks: Vec<Result<&'static str, Dropped>>,
+        #[case] take: usize,
+        #[case] expected: Vec<Heard>,
+    ) {
+        let (_, reports) = heard(chunks, read_event, take).await;
+
+        assert_eq!(reports, expected);
     }
 }
