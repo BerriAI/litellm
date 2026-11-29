@@ -8,6 +8,8 @@ OA001  no request body schema (the handler reads ``request.body()`` and never to
        what is in it, see ``inline_request_body`` in custom_openapi_spec.py for the fix)
 OA002  no description (the handler has no docstring and the route no ``description=``)
 OA003  neither a 200 nor a 201 response has a schema
+
+Request bodies and responses may define content inline or reuse local OpenAPI components.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import json
 import sys
 from collections.abc import Iterator, Mapping
 from typing import Final, NamedTuple
+from urllib.parse import unquote
 
 GATED_METHODS: Final = frozenset({"post"})
 SCHEMA_MEDIA_TYPES: Final = (
@@ -46,25 +49,46 @@ def _content_schema(container: object) -> object:
     )
 
 
-def _operation_codes(operation: Mapping[str, object]) -> Iterator[str]:
-    if not _content_schema(operation.get("requestBody")):
+def _schema_container(container: object, components: Mapping[str, object], kind: str) -> Mapping[str, object]:
+    current = _as_mapping(container)  # rebind-ok: follow each reference in the component chain
+    prefix: Final = f"#/components/{kind}/"
+    group: Final = _as_mapping(components.get(kind))
+    visited: Final[set[str]] = set()
+    while "$ref" in current:
+        ref = current["$ref"]
+        if not isinstance(ref, str) or not ref.startswith("#/"):
+            return {}
+        pointer = unquote(ref)
+        if not pointer.startswith(prefix):
+            return {}
+        key = pointer.removeprefix(prefix)
+        if not key or "/" in key or key in visited:
+            return {}
+        visited.add(key)
+        current = _as_mapping(group.get(key))  # rebind-ok: advance to the referenced component
+    return current
+
+
+def _operation_codes(operation: Mapping[str, object], components: Mapping[str, object]) -> Iterator[str]:
+    if not _content_schema(_schema_container(operation.get("requestBody"), components, "requestBodies")):
         yield "OA001"
     description: Final = operation.get("description")
     if not isinstance(description, str) or not description.strip():
         yield "OA002"
     responses: Final = _as_mapping(operation.get("responses"))
-    if not any(_content_schema(responses.get(status)) for status in ("200", "201")):
+    if not any(_content_schema(_schema_container(responses.get(status), components, "responses")) for status in ("200", "201")):
         yield "OA003"
 
 
 def violations(spec: Mapping[str, object]) -> tuple[Violation, ...]:
     paths: Final = _as_mapping(spec.get("paths"))
+    components: Final = _as_mapping(spec.get("components"))
     return tuple(
         Violation(method.upper(), path, code)
         for path, operations in sorted(paths.items())
         for method, operation in sorted(_as_mapping(operations).items())
         if method in GATED_METHODS
-        for code in _operation_codes(_as_mapping(operation))
+        for code in _operation_codes(_as_mapping(operation), components)
     )  # comprehension-ok: one pass over path, method and code is the whole scan
 
 
