@@ -61,9 +61,7 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost_calculator import base_model_for_pricing, bedrock_profile_pricing, cost_map_key_declared_prices
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
-from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     prompt_management_callback_names,
@@ -79,7 +77,6 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
-from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -133,10 +130,7 @@ from litellm.types.router import (
 )
 from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders
 from litellm.utils import (
-    ModelInfoLookupMiss,
-    base_fields_replaced_by,
     get_secret,
-    lookup_model_info_for_registration,
 )
 
 if TYPE_CHECKING:
@@ -160,21 +154,6 @@ _BACKEND_NEUTRAL_PARAMS: Final = frozenset(
     {"tpm", "rpm", "max_parallel_requests", "input_cost_per_token", "output_cost_per_token"}
 )
 
-
-_CLIP_RATE_FIELDS: Final = ("input_cost_per_audio_per_second", "input_cost_per_video_per_second")
-_CACHE_PRICING_FIELDS: Final = (
-    "cache_creation_input_token_cost",
-    "cache_creation_input_token_cost_above_1hr",
-    "cache_creation_input_token_cost_above_200k_tokens",
-    "cache_read_input_token_cost",
-    "cache_read_input_token_cost_above_200k_tokens",
-)
-_OFF_PEAK_BASE_RATE_FIELDS: Final = (
-    "input_cost_per_token",
-    "input_cost_per_second",
-    "cost_per_second",
-    "tiered_pricing",
-)
 
 # A stored model_list entry: the live dict the router core keeps.
 UntypedEntry: TypeAlias = dict[str, object]
@@ -274,134 +253,6 @@ def model_info_is_active_for_environment(model_info: Mapping[str, object] | None
 # -- pricing written into litellm.model_cost -----------------------------------------------------
 
 
-def _backend_model_info(
-    host: "PythonHost", backend_model: str, custom_llm_provider: str | None
-) -> Mapping[str, object]:
-    """``get_model_info`` for the backend model; raises like it for an unmapped model."""
-    info: Final = host.invoke("get_model_info")(model=backend_model, custom_llm_provider=custom_llm_provider)
-    return _MODEL_INFO_ADAPTER.validate_python(info)
-
-
-def _backend_cost_entry(
-    host: "PythonHost", backend_model: str, custom_llm_provider: str | None
-) -> Mapping[str, object] | None:
-    """The backend model's raw ``litellm.model_cost`` entry, or None when it has none."""
-    try:
-        info: Final = _backend_model_info(host, backend_model, custom_llm_provider)
-    except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
-        return None
-    entry: Final[object] = host.dynamic().model_cost.get(str(info.get("key") or ""))
-    return _MODEL_INFO_ADAPTER.validate_python(entry) if isinstance(entry, dict) else None
-
-
-def _inherited_cache_pricing(
-    host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
-) -> Mapping[str, object]:
-    """The cache prices a custom-priced entry inherits (``_inherit_builtin_cache_pricing``)."""
-    inherited_fields: Final = (
-        _CACHE_PRICING_FIELDS
-        if model_info.get("cache_read_input_token_cost") is not None
-        else (*_CACHE_PRICING_FIELDS, "explicit_cache_read_input_token_cost")
-    )
-    missing_fields: Final = tuple(field for field in inherited_fields if model_info.get(field) is None)
-    if not missing_fields:
-        return {}
-    try:
-        backend_info: Final = _backend_model_info(host, backend_model, provider)
-    except Exception:  # noqa: BLE001  # an unmapped backend model contributes nothing
-        return {}
-    return {field: backend_info[field] for field in missing_fields if backend_info.get(field) is not None}
-
-
-def _inherited_clip_rates(
-    host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None, region: object
-) -> Mapping[str, object]:
-    """The per-second audio and video input rates a token-priced entry inherits, from the region's own cost map entry
-    when it has one. A clip is billed by its length and has no tokens, so a token price alone would bill it at
-    nothing."""
-    if not model_info.get("input_cost_per_token"):
-        return {}
-    missing_fields: Final = tuple(field for field in _CLIP_RATE_FIELDS if model_info.get(field) is None)
-    if not missing_fields:
-        return {}
-    prefix, _, unprefixed_model = backend_model.partition("/")
-    regional_key: Final = (
-        f"{provider}/{region}/{backend_model.removeprefix(f'{provider}/')}"
-        if provider
-        else f"{prefix}/{region}/{unprefixed_model}"
-    )
-    regional_entry: Final[object] = host.dynamic().model_cost.get(regional_key)
-    try:
-        backend_info: Final = (
-            _MODEL_INFO_ADAPTER.validate_python(regional_entry)
-            if isinstance(regional_entry, dict)
-            else _backend_model_info(host, backend_model, provider)
-        )
-    except Exception:  # noqa: BLE001  # an unmapped backend model contributes nothing
-        return {}
-    return {field: backend_info[field] for field in missing_fields if backend_info.get(field) is not None}
-
-
-def _inherited_service_tier_pricing(
-    host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
-) -> Mapping[str, object]:
-    """The service-tier rates a custom-priced entry inherits (``_inherit_builtin_service_tier_pricing``)."""
-    if ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled():
-        return {}
-    if all(model_info.get(field) is None for field in ("input_cost_per_token", "output_cost_per_token")):
-        return {}
-    backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
-    if backend_entry is None:
-        return {}
-    return {
-        field: copy.deepcopy(value)
-        for field, value in backend_entry.items()
-        if field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) and model_info.get(field) is None and value is not None
-    }
-
-
-def _inherited_off_peak_base_rates(
-    host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
-) -> Mapping[str, object]:
-    """The whole backend entry an off-peak-only entry copies (``_inherit_builtin_base_rates_for_off_peak``)."""
-    if not model_info.get("off_peak_pricing"):
-        return {}
-    if any(model_info.get(field) is not None for field in _OFF_PEAK_BASE_RATE_FIELDS):
-        return {}
-    backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
-    if backend_entry is None:
-        return {}
-    superseded: Final = base_fields_replaced_by(model_info)
-    return {
-        field: copy.deepcopy(value)
-        for field, value in backend_entry.items()
-        if model_info.get(field) is None and value is not None and field not in superseded
-    }
-
-
-def _inherited_tiered_output_rate(
-    host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
-) -> Mapping[str, object]:
-    """The flat output rate a tier table without one inherits (``_inherit_builtin_tiered_output_rate``)."""
-    tiers: Final = model_info.get("tiered_pricing")
-    if not isinstance(tiers, list) or not tiers:
-        return {}
-    if model_info.get("output_cost_per_token") is not None:
-        return {}
-    if all(isinstance(tier, dict) and "output_cost_per_token" in tier for tier in tiers):  # pyright: ignore[reportUnknownVariableType]  # a configured tier table
-        return {}
-    try:
-        backend_info: Final = _backend_model_info(host, backend_model, provider)
-    except Exception:  # noqa: BLE001  # an unmapped backend model contributes nothing
-        return {}
-    backend_rate: Final = backend_info.get("output_cost_per_token")
-    return {"output_cost_per_token": backend_rate} if backend_rate else {}
-
-
-def _bedrock_profile(params: Mapping[str, object], model: str) -> bool:
-    return params.get("custom_llm_provider") == "bedrock" or model.startswith("bedrock/")
-
-
 def _declared_upstream(params: Mapping[str, object]) -> tuple[str, str | None] | None:
     model: Final = params.get("model")
     provider: Final = params.get("custom_llm_provider")
@@ -435,73 +286,23 @@ def _search_tool_support(deployment: Mapping[str, object]) -> bool | None:
     return True if chat_config_builds_anthropic_request(chat_config) else None
 
 
+def _dumped(deployment: Deployment) -> tuple[dict[str, object], dict[str, object]]:  # mutable-ok: dicts native reads
+    """A deployment's ``model_info`` and ``litellm_params`` as their models dump them without ``None``s."""
+    return (
+        dict(_MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))),
+        dict(_LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))),
+    )
+
+
 def cost_map_backend_model(deployment: Deployment) -> str:
     """The model a deployment's prices are inherited from (``_cost_map_backend_model``)."""
-    model_info_base_model: Final = base_model_for_pricing(deployment.model_info.base_model)
-    if model_info_base_model:
-        return model_info_base_model
-    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
-    params_base_model: Final = base_model_for_pricing(params.get("base_model"))
-    if params_base_model:
-        return params_base_model
-    model: Final = deployment.litellm_params.model
-    invoked_model: Final = params.get("model_id")
-    if isinstance(invoked_model, str) and invoked_model and _bedrock_profile(params, model):
-        profile_model: Final = invoked_model if invoked_model.startswith("bedrock/") else f"bedrock/{invoked_model}"
-        profile_info: Final = lookup_model_info_for_registration(
-            model=invoked_model.removeprefix("bedrock/"), custom_llm_provider="bedrock"
-        )
-        if not isinstance(profile_info, ModelInfoLookupMiss) and cost_map_key_declared_prices(profile_info["key"]):
-            return profile_model
-    return model
+    return model_cost_inputs.backend_model(*_dumped(deployment))
 
 
-def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) -> Mapping[str, object]:
+def deployment_model_cost_payload(deployment: Deployment) -> Mapping[str, object]:
     """The ``model_info`` a deployment contributes to ``litellm.model_cost``
     (``_deployment_model_cost_payload``): its model_info, its custom pricing, then the inherited rates."""
-    declared: Final = dict(_MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True)))
-    custom_pricing: Final = {
-        field: value
-        for field in CustomPricingLiteLLMParams.model_fields
-        if (value := deployment.litellm_params.get(field)) is not None
-    }
-    backend_model: Final = cost_map_backend_model(deployment)
-    provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider
-    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
-    priced: Final = {**declared, **custom_pricing}
-    profile_backend: Final = bool(
-        params.get("model_id")
-        and backend_model != deployment.litellm_params.model
-        and _bedrock_profile(params, deployment.litellm_params.model)
-    )
-    profile_pricing: Final[Mapping[str, object]] = (
-        _bedrock_profile_pricing(backend_model, priced) if profile_backend else {}
-    )
-    rates_model: Final = (
-        deployment.litellm_params.model if profile_backend and contains_bedrock_arn(backend_model) else backend_model
-    )
-    with_profile: Final = {**priced, **profile_pricing}
-    off_peak: Final = {**with_profile, **_inherited_off_peak_base_rates(host, with_profile, rates_model, provider)}
-    cached: Final = (
-        {**off_peak, **_inherited_cache_pricing(host, off_peak, rates_model, provider)}
-        if off_peak.get("input_cost_per_token") is not None
-        else off_peak
-    )
-    tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
-    tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
-    return {
-        **tiered_output,
-        **_inherited_clip_rates(host, tiered_output, rates_model, provider, params.get("aws_region_name")),
-    }
-
-
-def _bedrock_profile_pricing(backend_model: str, priced: Mapping[str, object]) -> Mapping[str, object]:
-    profile_info: Final = lookup_model_info_for_registration(
-        model=backend_model.removeprefix("bedrock/"), custom_llm_provider="bedrock"
-    )
-    if isinstance(profile_info, ModelInfoLookupMiss):
-        return {}
-    return bedrock_profile_pricing(profile_info["key"], _MODEL_INFO_ADAPTER.validate_python(priced))
+    return model_cost_inputs.deployment_payload(*_dumped(deployment))
 
 
 def register_deployment_in_model_cost(
@@ -540,7 +341,7 @@ def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> N
     register_deployment_in_model_cost(
         host,
         model_id=deployment.model_info.id,
-        model_info=deployment_model_cost_payload(host, deployment),
+        model_info=deployment_model_cost_payload(deployment),
         model=deployment.litellm_params.model,
         custom_llm_provider=deployment.litellm_params.custom_llm_provider,
         pricing_provider=deployment.model_info.pricing_provider,

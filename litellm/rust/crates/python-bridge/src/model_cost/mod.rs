@@ -1,6 +1,7 @@
 mod fetch;
 mod host;
 mod live;
+mod payload;
 mod placement;
 mod published;
 mod snapshot;
@@ -398,6 +399,27 @@ impl NativeModelCostMap {
         registered: &Bound<'py, PyDict>,
     ) -> PyResult<Bound<'py, PyDict>> {
         placement::shared_registrations(self, py, model, custom_llm_provider, registered)
+    }
+
+    /// The `model_info` the router writes under the id of the deployment `model_info` and `litellm_params` describe,
+    /// each dumped without `None`s
+    fn deployment_payload<'py>(
+        &self,
+        py: Python<'py>,
+        model_info: &Bound<'py, PyDict>,
+        litellm_params: &Bound<'py, PyDict>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        payload::deployment_payload(self, py, model_info, litellm_params)
+    }
+
+    /// The model the deployment `model_info` and `litellm_params` describe inherits its rates from
+    fn backend_model(
+        &self,
+        py: Python<'_>,
+        model_info: &Bound<'_, PyDict>,
+        litellm_params: &Bound<'_, PyDict>,
+    ) -> PyResult<String> {
+        payload::backend_model(self, py, model_info, litellm_params)
     }
 
     /// The entries to withdraw shared flags for one at a time, one per backend and set of flags
