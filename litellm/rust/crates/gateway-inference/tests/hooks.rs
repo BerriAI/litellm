@@ -43,7 +43,12 @@ struct Recording {
     answer: Answer,
 }
 
-const ENDED: [Field; 3] = [Field::Outcome, Field::Usage, Field::LoggedModelGroup];
+const ENDED: [Field; 4] = [
+    Field::Outcome,
+    Field::Usage,
+    Field::LoggedModelGroup,
+    Field::Cost,
+];
 
 impl Recording {
     fn answering(answer: Answer) -> Arc<Self> {
@@ -227,6 +232,56 @@ async fn a_stream_is_logged_when_its_body_ends_and_never_reaches_post_call_succe
     );
 }
 
+/// `test-model` at rates this test sets, so the price follows from the counts the answer reports.
+fn pricing_test_model() -> Value {
+    json!({"test-model": {"litellm_provider": "anthropic", "mode": "chat",
+        "input_cost_per_token": 0.001, "output_cost_per_token": 0.01,
+        "cache_read_input_token_cost": 0.0001}})
+}
+
+#[rstest]
+#[case::a_complete_answer(false, pricing_test_model(), Some(8.0 * 0.001 + 100.0 * 0.0001 + 14.0 * 0.01))]
+#[case::a_stream_read_to_its_end(true, pricing_test_model(), Some(3.0 * 0.001 + 5.0 * 0.01))]
+#[case::a_model_the_cost_map_does_not_price(
+    false,
+    json!({"other-model": {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.01}}),
+    None
+)]
+#[tokio::test]
+async fn the_success_log_reads_the_price_of_what_the_call_used(
+    #[case] stream: bool,
+    #[case] rows: Value,
+    #[case] expected: Option<f64>,
+) {
+    let upstream = answering(match stream {
+        true => ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream"),
+        false => message(),
+    })
+    .await;
+    let recording = Recording::silent();
+    let callback: Arc<dyn ErasedCallback> = recording.clone();
+    let (app, gateway) = support::app_and_gateway_with_callbacks(
+        "anthropic/test-model",
+        &upstream.uri(),
+        vec![callback],
+    );
+    gateway.install(support::cost_map(rows));
+
+    let response = ask(app, stream).await;
+    to_bytes(response.into_body(), 4096).await.unwrap();
+
+    let seen = recording.seen(if stream { 3 } else { 4 }).await;
+    let (hook, read) = seen.last().unwrap();
+    let nanodollars = |cost: f64| (cost * 1e9).round();
+    let cost = read
+        .get("Cost")
+        .and_then(|cost| cost["response_cost"].as_f64());
+    assert_eq!(
+        (*hook, cost.map(nanodollars)),
+        (Hook::AttemptEnded, expected.map(nanodollars))
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_stream_the_client_drops_before_its_end_tells_neither_log() {
@@ -396,12 +451,13 @@ async fn every_route_asks_the_pre_call_hook_before_it_reaches_a_provider(#[case]
     );
 }
 
-const FACTS: [Field; 5] = [
+const FACTS: [Field; 6] = [
     Field::KeyIdentity,
     Field::LoggedKeyIdentity,
     Field::Deployment,
     Field::AttemptTiming,
     Field::SpendLogId,
+    Field::SpendLogInput,
 ];
 
 /// A callback that keeps what the success log hands it of the call: the facts of `FACTS` and the
@@ -520,6 +576,45 @@ async fn the_success_log_is_told_who_called_which_deployment_answered_when_and_u
             json!("msg_1"),
             true,
         )
+    );
+}
+
+/// Python tags a call's spend log row with the client its `user-agent` names and then the header
+/// whole, read as Starlette decodes a header, so bytes that are UTF-8 on the wire are logged as
+/// the Latin-1 characters they decode to.
+#[rstest]
+#[tokio::test]
+async fn a_served_calls_spend_log_is_tagged_with_the_requests_user_agent() {
+    let upstream = answering(
+        ResponseTemplate::new(200).set_body_json(json!({"type": "message",
+        "role": "assistant", "model": "test-model", "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn", "usage": {"input_tokens": 8, "output_tokens": 14}})),
+    )
+    .await;
+    let facts = Arc::new(Facts::default());
+    let callback: Arc<dyn ErasedCallback> = facts.clone();
+    let app = support::app_with_callbacks("anthropic/test-model", &upstream.uri(), vec![callback]);
+    let body = json!({"model": "public/model", "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 16});
+    let request = Request::post("/v1/messages")
+        .header("content-type", "application/json")
+        .header(
+            "user-agent",
+            axum::http::HeaderValue::from_bytes("probe/1.0 (café)".as_bytes()).unwrap(),
+        )
+        .body(Body::from(body.to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    to_bytes(response.into_body(), 4096).await.unwrap();
+    let (read, _) = facts.seen().await;
+
+    assert_eq!(
+        read["SpendLogInput"]["row"]["row"]["metadata"]["tags"],
+        json!([
+            "User-Agent: probe",
+            "User-Agent: probe/1.0 (caf\u{c3}\u{a9})"
+        ])
     );
 }
 

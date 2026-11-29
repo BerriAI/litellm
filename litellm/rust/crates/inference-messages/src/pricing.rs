@@ -198,7 +198,7 @@ impl CallPricing {
 
     /// The billed quantities of `usage` on an answer that stopped as `stop` says
     fn billed(&self, usage: &MessagesUsage, stop: &Stop, context: UsageContext) -> Option<Billed> {
-        let metered = metered(usage, context)?;
+        let metered = metered(usage, context).ok()?;
         let output_tokens = metered.usage.output.text + metered.usage.reasoning;
         let attempts = usage.iterations.as_deref().map_or(0, <[_]>::len);
         if self.provider == "anthropic" && attempts <= 1 && stop.is_unbilled_refusal(output_tokens)
@@ -219,7 +219,6 @@ impl CallPricing {
 
     /// The cost of a message body
     pub(crate) fn message(&self, message: &MessagesResponse) -> Cost {
-        let thinking = message.content.iter().any(is_thinking_block);
         let stop = Stop {
             stop_reason: message.stop_reason.clone(),
             stop_details: message.extra.get("stop_details").cloned(),
@@ -228,15 +227,14 @@ impl CallPricing {
             .usage
             .clone()
             .and_then(|usage| serde_json::from_value::<MessagesUsage>(usage).ok())
-            .and_then(|usage| self.billed(&usage, &stop, self.context(thinking)))
+            .and_then(|usage| self.billed(&usage, &stop, self.context()))
             .and_then(|metered| self.priced(metered, Some(message.model.clone())))
             .map_or(Cost::Deferred, |priced| Cost::Priced(Box::new(priced)))
     }
 
-    fn context(&self, thinking: bool) -> UsageContext {
+    fn context(&self) -> UsageContext {
         UsageContext {
             requested_fast: self.requested_fast,
-            thinking,
         }
     }
 
@@ -254,7 +252,6 @@ impl CallPricing {
             codec: SseCodec::default(),
             usage: Map::new(),
             response_model: None,
-            thinking: false,
             stop: Stop::default(),
             delta_last: false,
         };
@@ -300,21 +297,12 @@ pub fn billable_tier(requested: Option<&str>, served: Option<&str>) -> Option<St
     }
 }
 
-fn is_thinking_block(block: &Value) -> bool {
-    matches!(
-        block.get("type").and_then(Value::as_str),
-        Some("thinking" | "redacted_thinking")
-    )
-}
-
 /// The Anthropic stream events the meter reads
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum StreamEvent {
     #[serde(rename = "message_start")]
     MessageStart { message: StartedMessage },
-    #[serde(rename = "content_block_start")]
-    ContentBlockStart { content_block: Value },
     #[serde(rename = "content_block_delta")]
     ContentBlockDelta {},
     #[serde(rename = "content_block_stop")]
@@ -349,7 +337,6 @@ struct StreamWatch {
     codec: SseCodec,
     usage: Map<String, Value>,
     response_model: Option<String>,
-    thinking: bool,
     stop: Stop,
     /// The last event of the stream's terminal region was a `message_delta`. Main re-tokenizes a stream that ended
     /// anywhere else (`_stream_was_interrupted`), so only such a stream is priced here
@@ -391,9 +378,6 @@ impl StreamWatch {
                 self.merge(message.usage);
                 self.delta_last = false;
             }
-            StreamEvent::ContentBlockStart { content_block } => {
-                self.thinking |= is_thinking_block(&content_block);
-            }
             StreamEvent::ContentBlockDelta {} | StreamEvent::ContentBlockStop {} => {
                 self.delta_last = false;
             }
@@ -422,7 +406,7 @@ impl StreamWatch {
             .ok()
             .and_then(|usage| {
                 self.pricing
-                    .billed(&usage, &self.stop, self.pricing.context(self.thinking))
+                    .billed(&usage, &self.stop, self.pricing.context())
             })
             .and_then(|billed| {
                 self.pricing.priced(
@@ -474,7 +458,7 @@ impl StreamWatch {
     }
 
     /// The event with its usage's cost, for a `message_delta` whose own usage prices. Main reads that usage alone,
-    /// without the request's speed or the stream's thinking, and names the requested model as the response's
+    /// without the request's speed, and names the requested model as the response's
     fn priced_event(&self, event: &Value) -> Option<String> {
         let Value::Object(fields) = event else {
             return None;
@@ -528,6 +512,7 @@ mod tests {
 
     use futures_util::TryStreamExt;
     use rstest::{fixture, rstest};
+    use serde_json::json;
 
     use super::*;
 
@@ -626,8 +611,6 @@ mod tests {
     #[case::anthropic_cache_ttl_fast_geo_priority("anthropic_cache_ttl_fast_geo_priority")]
     #[case::anthropic_requested_fast("anthropic_requested_fast")]
     #[case::anthropic_iterations("anthropic_iterations")]
-    #[case::anthropic_thinking_without_counts("anthropic_thinking_without_counts")]
-    #[case::anthropic_web_search("anthropic_web_search")]
     #[case::bedrock_invoke("bedrock_invoke")]
     #[case::bedrock_claude_platform_geo("bedrock_claude_platform_geo")]
     #[case::bedrock_mantle("bedrock_mantle")]
@@ -673,7 +656,6 @@ mod tests {
     #[case::anthropic_cumulative_delta("anthropic_stream_cumulative_delta")]
     #[case::anthropic_requested_fast("anthropic_stream_requested_fast")]
     #[case::anthropic_geo_speed_tier("anthropic_stream_geo_speed_tier")]
-    #[case::anthropic_thinking("anthropic_stream_thinking")]
     #[case::anthropic_interrupted("anthropic_stream_interrupted")]
     #[case::bedrock_invoke_metrics_folded("bedrock_invoke_stream_metrics_folded")]
     #[case::bedrock_mantle("bedrock_mantle_stream")]
@@ -925,6 +907,186 @@ mod tests {
         assert_eq!(injected["usage"]["cost"].as_f64().unwrap() > 0.0, billed);
     }
 
+    /// Prices over the bundled cost map, as the gateway's `CostMapPricing` does
+    struct Bundled(litellm_model_catalog::CostMap);
+
+    impl Pricing for Bundled {
+        fn price(&self, call: &PricedCall) -> Option<Receipt> {
+            let context = litellm_model_catalog::PricingContext::default();
+            let lookup = litellm_model_catalog::CostLookup::new(self.0.catalog(), &context);
+            price_call(&lookup, call, jiff::Timestamp::now())
+        }
+    }
+
+    const MODEL: &str = "claude-opus-5-5";
+
+    fn opus(inject_stream_cost: bool) -> Arc<CallPricing> {
+        Arc::new(CallPricing::new(
+            Arc::new(Bundled(litellm_model_catalog::CostMap::bundled())),
+            PricingIdentity::default(),
+            "anthropic".into(),
+            MODEL.into(),
+            RequestedPricing {
+                inject_stream_cost,
+                ..RequestedPricing::default()
+            },
+        ))
+    }
+
+    fn thinking() -> Value {
+        json!({"type": "thinking", "thinking": "Let me work this out.", "signature": "EqQBCgIYAhIM"})
+    }
+
+    fn searched() -> Value {
+        json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "weather"}})
+    }
+
+    fn text() -> Value {
+        json!({"type": "text", "text": "Hello there"})
+    }
+
+    /// A message body answering `block` with 1000 input tokens and `usage` on top
+    fn body(block: Value, usage: Value) -> MessagesResponse {
+        let usage: Map<String, Value> = [("input_tokens".to_owned(), json!(1000))]
+            .into_iter()
+            .chain(usage.as_object().unwrap().clone())
+            .collect();
+        serde_json::from_value(json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": MODEL,
+            "content": [block], "stop_reason": "end_turn", "stop_sequence": null, "usage": usage,
+        }))
+        .unwrap()
+    }
+
+    /// A stream answering `block` whose `message_start` reports 1000 input tokens and whose final
+    /// `message_delta` reports `usage`
+    fn stream(block: Value, usage: Value) -> String {
+        [
+            json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": MODEL, "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 1000, "output_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": block}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": usage}),
+            json!({"type": "message_stop"}),
+        ]
+        .iter()
+        .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+        .collect()
+    }
+
+    /// `python` is what main charged for the same answer on 2026-11-28 with the bundled cost map's
+    /// `claude-opus-5-5` row: `litellm.completion_cost(completion_response=<the body>, model=MODEL,
+    /// custom_llm_provider="anthropic", call_type="anthropic_messages")`. Main bills thinking as output
+    /// whatever share of it it estimates as reasoning, and a search only where the usage counts it
+    #[rstest]
+    #[case::thinking_without_counts(thinking(), json!({"output_tokens": 100}), 0.006)]
+    #[case::thinking_with_counts(
+        thinking(),
+        json!({"output_tokens": 100, "output_tokens_details": {"thinking_tokens": 60}}),
+        0.006
+    )]
+    #[case::no_web_search(text(), json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 0}}), 0.006)]
+    #[case::one_web_search(searched(), json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 1}}), 0.016)]
+    #[case::several_web_searches(
+        searched(),
+        json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 3}}),
+        0.036
+    )]
+    #[case::web_search_without_a_count(searched(), json!({"output_tokens": 100}), 0.006)]
+    fn a_message_body_with_thinking_or_web_search_costs_what_main_charges(
+        #[case] block: Value,
+        #[case] usage: Value,
+        #[case] python: f64,
+    ) {
+        let cost = opus(false).message(&body(block, usage));
+
+        let Cost::Priced(priced) = cost else {
+            panic!("expected a priced body, got {cost:?}");
+        };
+        assert!(
+            (priced.receipt.total - python).abs() < 1e-12,
+            "{} != {python}",
+            priced.receipt.total
+        );
+    }
+
+    /// `python` is what main charged for the same stream on 2026-11-28 with the bundled cost map's
+    /// `claude-opus-5-5` row: the stream assembled by `AnthropicPassthroughLoggingHandler.
+    /// _build_streaming_response_for_logging` and priced by its `_compute_response_cost`
+    #[rstest]
+    #[case::thinking_without_counts(thinking(), json!({"output_tokens": 100}), 0.006)]
+    #[case::thinking_with_counts(
+        thinking(),
+        json!({"output_tokens": 100, "output_tokens_details": {"thinking_tokens": 60}}),
+        0.006
+    )]
+    #[case::no_web_search(text(), json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 0}}), 0.006)]
+    #[case::one_web_search(searched(), json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 1}}), 0.016)]
+    #[case::several_web_searches(
+        searched(),
+        json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 3}}),
+        0.036
+    )]
+    #[case::web_search_without_a_count(searched(), json!({"output_tokens": 100}), 0.006)]
+    #[tokio::test]
+    async fn a_stream_with_thinking_or_web_search_costs_what_main_charges(
+        #[case] block: Value,
+        #[case] usage: Value,
+        #[case] python: f64,
+        #[values(false, true)] inject_stream_cost: bool,
+    ) {
+        let meter = StreamMeter::default();
+
+        read(
+            opus(inject_stream_cost),
+            meter.clone(),
+            &stream(block, usage),
+        )
+        .await;
+
+        let total = meter.settled().map(|priced| priced.receipt.total);
+        assert!(
+            total.is_some_and(|total| (total - python).abs() < 1e-12),
+            "{total:?} != {python}"
+        );
+    }
+
+    /// `python` is the `usage.cost` main's `ProxyBaseLLMRequestProcessing._inject_cost_into_sse_frame_str`
+    /// wrote into the same `message_delta` frame on 2026-11-28, pricing its usage alone over the bundled
+    /// cost map's `claude-opus-5-5` row
+    #[rstest]
+    #[case::one_web_search(json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 1}}), 0.012)]
+    #[case::several_web_searches(json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 3}}), 0.032)]
+    #[tokio::test]
+    async fn a_usage_event_with_web_searches_carries_the_cost_main_injects(
+        #[case] usage: Value,
+        #[case] python: f64,
+    ) {
+        let sse = stream(searched(), usage);
+        let frames: Vec<Result<Bytes, Error>> = sse
+            .split_inclusive("\n\n")
+            .map(|frame| Ok(Bytes::from(frame.to_owned())))
+            .collect();
+
+        let delivered: Vec<Bytes> = opus(true)
+            .metered_stream(
+                StreamMeter::default(),
+                futures_util::stream::iter(frames).boxed(),
+            )
+            .try_collect()
+            .await
+            .unwrap();
+
+        let injected: Option<f64> = delivered
+            .iter()
+            .filter_map(|frame| std::str::from_utf8(frame).ok()?.split_once("data: "))
+            .filter_map(|(_, data)| serde_json::from_str::<Value>(data.trim()).ok())
+            .find_map(|event| event["usage"]["cost"].as_f64());
+        assert!(
+            injected.is_some_and(|cost| (cost - python).abs() < 1e-12),
+            "{injected:?} != {python}"
+        );
+    }
+
     #[rstest]
     #[case::the_request_decides_when_the_usage_is_silent(Some("priority"), None, Some("priority"))]
     #[case::a_served_priced_tier_wins(Some("flex"), Some("Priority"), Some("priority"))]
@@ -954,26 +1116,12 @@ mod tests {
     /// The proxy's Python injector prices every usage event that reaches it without `usage.cost`, so an event the
     /// route cannot price must reach it untouched
     #[rstest]
-    #[case::web_search("anthropic_stream", Arc::new(Recording::default()) as Arc<dyn Pricing>, true)]
-    #[case::declined_bedrock_row("bedrock_invoke_stream_metrics_folded", Arc::new(Declining) as Arc<dyn Pricing>, false)]
     #[tokio::test]
-    async fn a_usage_event_the_route_cannot_price_passes_through_for_python_to_price(
-        #[case] name: &str,
-        #[case] pricing: Arc<dyn Pricing>,
-        #[case] web_search: bool,
-    ) {
-        let case = case(name);
+    async fn a_usage_event_the_route_cannot_price_passes_through_for_python_to_price() {
+        let case = case("bedrock_invoke_stream_metrics_folded");
         let sse = case.sse.unwrap();
-        let sse = match web_search {
-            true => sse.replace(
-                "\"usage\": {\"output_tokens\": 120}",
-                "\"usage\": {\"output_tokens\": 120, \"server_tool_use\": {\"web_search_requests\": 2}}",
-            ),
-            false => sse,
-        };
-        assert!(sse.contains("web_search_requests\": 2") == web_search);
         let call = Arc::new(CallPricing::new(
-            pricing,
+            Arc::new(Declining),
             PricingIdentity::default(),
             case.provider.clone(),
             "requested-model".into(),
