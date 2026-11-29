@@ -8,6 +8,11 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY, SVG_AUTHOR_DEPLOYMENT_METADATA_KEY
+from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # its litellm_params is an untyped dict
+    is_clientside_credential,
+)
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
@@ -173,9 +178,22 @@ def _upstream_account(params: _DeploymentParams) -> tuple[object, ...]:
     )
 
 
+def _params_for_request(params: _DeploymentParams, body: Mapping[str, object]) -> _DeploymentParams | None:
+    if not is_clientside_credential(body):
+        return params
+    try:
+        dynamic: Final = get_dynamic_litellm_params(litellm_params=params.model_dump(), request_kwargs=body)
+        return _DeploymentParams.model_validate(
+            {**dynamic, "api_base": dynamic.get("api_base") or dynamic.get("base_url")}
+        )
+    except (BadRequestError, ValidationError):
+        return None
+
+
 def _image_deployments_billed_like(
     author: _Deployment, body: Mapping[str, object], team_id: str | None, llm_router: "Router | None"
 ) -> tuple[str, ...]:
+    """Image deployments whose call, with any credentials the request brings, runs on the author's account."""
     image_group: Final = body.get("model")
     if not isinstance(image_group, str):
         return ()
@@ -183,7 +201,9 @@ def _image_deployments_billed_like(
     return tuple(
         deployment.model_info.id
         for deployment in _deployments(image_group, team_id, llm_router)
-        if deployment.model_info.id is not None and _upstream_account(deployment.litellm_params) == author_account
+        if deployment.model_info.id is not None
+        and (serving := _params_for_request(deployment.litellm_params, body)) is not None
+        and _upstream_account(serving) == author_account
     )
 
 

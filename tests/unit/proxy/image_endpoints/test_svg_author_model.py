@@ -303,6 +303,24 @@ async def test_author_on_another_upstream_account_is_sent_but_not_priced_by_its_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_credentials", "priced"),
+    [
+        ({"api_key": "sk-caller-account"}, False),
+        ({"api_base": "https://caller.example.com/v1"}, False),
+        ({"api_key": "sk-test"}, True),
+    ],
+)
+async def test_author_price_follows_the_account_the_callers_own_credentials_send_the_image_call_to(
+    caller_credentials: Mapping[str, object], priced: bool, router: Router
+) -> None:
+    body: Final = {**_request(_svg_top_level, "my-nano"), **caller_credentials}
+    authorized: Final = await _authorize(body, UserAPIKeyAuth(), router)
+    assert _author_sent(authorized) == "gpt-5-nano"
+    assert (_price_stamp(authorized) is not None) is priced
+
+
+@pytest.mark.asyncio
 async def test_author_price_covers_only_image_deployments_on_the_authors_account() -> None:
     two_accounts: Final = Router(
         model_list=[
