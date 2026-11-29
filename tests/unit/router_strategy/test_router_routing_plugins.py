@@ -5,9 +5,12 @@ before the routing decision is made, narrowing the candidate deployment pool.
 Discussion: https://github.com/BerriAI/litellm/discussions/32168
 """
 
+from typing import Final
+
 import pytest
 
 from litellm import Router
+from litellm.router_rust.invoke.prompt_management import is_prompt_management_model
 from litellm.types.router import RoutingContext
 
 
@@ -204,6 +207,19 @@ async def test_prompt_management_model_still_runs_the_plugin_pipeline():
             messages=[{"role": "user", "content": "hi"}],
             litellm_call_id="lit-7039",
         )
+
+
+def test_router_does_not_classify_lens_as_a_prompt_management_prefix() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "local-model",
+                "litellm_params": {"model": "lens/local-model", "custom_llm_provider": "openai"},
+            }
+        ],
+    )
+
+    assert not is_prompt_management_model(router._core, "local-model")
 
 
 @pytest.mark.asyncio

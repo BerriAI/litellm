@@ -10,8 +10,9 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from opentelemetry.sdk.trace import TracerProvider
 
+import litellm
 from litellm.integrations.lens.sdk_callback import LensLogger
-from litellm.litellm_core_utils.litellm_logging import build_custom_logger_compatible_class
+from litellm.litellm_core_utils.litellm_logging import Logging, build_custom_logger_compatible_class
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 
@@ -66,6 +67,58 @@ def test_lens_callback_without_credentials_is_not_registered(
 
     assert callback is None
     assert "Set LENS_URL and LENS_TRACING_KEY to use the Lens callback" in caplog.text
+
+
+@pytest.mark.parametrize(("setting", "value"), (("message_logging", False), ("turn_off_message_logging", True)))
+def test_lens_callback_does_not_export_content_when_disabled(
+    setting: str, value: bool, monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker
+) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_AND_EVENT")
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    monkeypatch.setattr(litellm, "callback_settings", {"lens": {setting: value}})
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [])
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = build_custom_logger_compatible_class("lens", internal_usage_cache=None, llm_router=None)
+    assert isinstance(callback, LensLogger)
+
+    callback.log_success_event(
+        {
+            "litellm_params": {"metadata": {}},
+            "standard_logging_object": {"metadata": {}},
+            "messages": [{"role": "user", "content": "lens-private-prompt"}],
+            "additional_args": {"complete_input_dict": {"prompt": "lens-private-prompt"}},
+            "original_response": '{"text": "lens-private-response"}',
+        },
+        None,
+        datetime(2026, 1, 1, tzinfo=timezone.utc),
+        datetime(2026, 1, 1, second=1, tzinfo=timezone.utc),
+    )
+
+    assert callback._tracer_provider.force_flush()
+    assert endpoint.call_count == 1
+    assert b"lens-private-prompt" not in endpoint.last_request.body
+    assert b"lens-private-response" not in endpoint.last_request.body
+    batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
+    assert tuple(span.name for span in _spans_in_batch(batch)) == ("litellm_request",)
+
+
+def test_lens_model_prefix_does_not_select_a_prompt_manager(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [])
+    logger: Final = Logging(
+        model="lens/custom-model",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp(),
+        litellm_call_id="test-lens-model",
+        function_id="test-function",
+    )
+
+    assert logger.get_custom_logger_for_prompt_management("lens/custom-model", {}) is None
 
 
 @pytest.mark.asyncio
