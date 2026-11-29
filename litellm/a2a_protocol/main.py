@@ -83,6 +83,7 @@ from litellm.a2a_protocol.card_resolver import (
     resolve_a2a_protocol_version,
 )
 from litellm.a2a_protocol.exception_mapping_utils import (
+    A2A_UNREADABLE_V1_REPLY,
     handle_a2a_localhost_retry,
     map_a2a_exception,
 )
@@ -295,11 +296,30 @@ def _to_core_send_message_request(request: "SendMessageRequest") -> "CoreSendMes
     return conversions.to_core_send_message_request(request)
 
 
+def _is_unreadable_as_v1(event: "CoreStreamResponse") -> bool:
+    from a2a.types import Role, TaskState
+
+    match event.WhichOneof("payload"):
+        case "task":
+            return event.task.status.state == TaskState.TASK_STATE_UNSPECIFIED
+        case "status_update":
+            return event.status_update.status.state == TaskState.TASK_STATE_UNSPECIFIED
+        case "message":
+            return event.message.role == Role.ROLE_UNSPECIFIED
+        case "artifact_update":
+            return False
+        case _:
+            return True
+
+
 def _to_compat_stream_response(
     event: "CoreStreamResponse", request_id: str | int
 ) -> "SendStreamingMessageSuccessResponse":
     from a2a.compat.v0_3 import conversions
 
+    # a2a-sdk>=1.3 drops unknown fields and enum values, so a 0.3-dialect reply arrives with no state or role
+    if _is_unreadable_as_v1(event):
+        raise ValueError(A2A_UNREADABLE_V1_REPLY)
     return conversions.to_compat_stream_response(event, request_id=request_id)
 
 

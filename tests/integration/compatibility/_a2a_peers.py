@@ -29,7 +29,7 @@ HINT: Final = (
     "(the agent replied in the A2A 0.3 dialect while its card declares 1.0; "
     'set litellm_params.a2a_protocol_version: "0.3" on this agent)'
 )
-KIND_ERROR: Final = 'has no field named "kind"'
+DIALECT_ERROR: Final = "A2A agent reply has no task state or message role that A2A 1.0 defines"
 
 
 @dataclass(slots=True)

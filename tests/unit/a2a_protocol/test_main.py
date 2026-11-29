@@ -14,6 +14,9 @@ from pydantic import BaseModel, ConfigDict
 
 pytest.importorskip("a2a.compat.v0_3.conversions")
 
+from types import SimpleNamespace
+from uuid import uuid4
+
 from a2a.compat.v0_3 import conversions as _conv
 from a2a.compat.v0_3.types import (
     MessageSendParams,
@@ -22,7 +25,8 @@ from a2a.compat.v0_3.types import (
 )
 
 import litellm
-from litellm.integrations.custom_logger import CustomLogger
+from litellm.a2a_protocol.exception_mapping_utils import A2A_UNREADABLE_V1_REPLY
+from litellm.a2a_protocol.exceptions import A2AError
 from litellm.a2a_protocol.main import (
     _send_message,
     _stream_messages,
@@ -30,17 +34,15 @@ from litellm.a2a_protocol.main import (
     asend_message,
     create_a2a_client,
 )
-from litellm.a2a_protocol.exceptions import A2AError
 from litellm.a2a_protocol.utils import A2ARequestUtils
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import DEFAULT_A2A_AGENT_TIMEOUT
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-from types import SimpleNamespace
-from uuid import uuid4
 
 
 def _request() -> SendMessageRequest:
@@ -66,6 +68,7 @@ def _status_update_stream_response():
     sr = _conv.pb2_v10.StreamResponse()
     sr.status_update.task_id = "t1"
     sr.status_update.context_id = "c1"
+    sr.status_update.status.state = _conv.pb2_v10.TaskState.TASK_STATE_WORKING
     return sr
 
 
@@ -483,8 +486,7 @@ async def test_lowercase_protocol_binding_card_round_trips_the_langgraph_dialect
     """LangGraph Platform serves cards with protocolBinding "jsonrpc" and answers in the
     A2A 0.3 JSON dialect ("kind"-discriminated) while declaring protocolVersion "1.0".
     Without binding normalization client creation raises ValueError("no compatible
-    transports found."); without the version downgrade the SDK's strict v1 transport
-    rejects the reply with 'Message type "lf.a2a.v1.Task" has no field named "kind"'."""
+    transports found."); without the version downgrade the SDK's v1 transport cannot read the reply."""
     await _seed_shared_a2a_client(card=_LOWERCASE_BINDING_CARD, rpc_reply=_LANGGRAPH_TASK_REPLY)
 
     a2a_client = await create_a2a_client(base_url="http://127.0.0.1:9")
@@ -497,15 +499,44 @@ async def test_lowercase_protocol_binding_card_round_trips_the_langgraph_dialect
     assert interface.protocol_version == "0.3"
 
 
+_LANGGRAPH_V1_ENVELOPE_REPLY = {**_LANGGRAPH_TASK_REPLY, "result": {"task": _LANGGRAPH_TASK_REPLY["result"]}}
+
+
+@pytest.mark.parametrize("reply", [_LANGGRAPH_TASK_REPLY, _LANGGRAPH_V1_ENVELOPE_REPLY], ids=["bare", "v1-envelope"])
 @pytest.mark.asyncio
-async def test_uppercase_binding_card_without_override_fails_with_actionable_hint(isolated_client_cache):
-    await _seed_shared_a2a_client(card=_UPPERCASE_BINDING_CARD, rpc_reply=_LANGGRAPH_TASK_REPLY)
+async def test_uppercase_binding_card_without_override_fails_with_actionable_hint(reply, isolated_client_cache):
+    """A 0.3-dialect task must fail with the hint, not come back with its state turned into "unknown"."""
+    await _seed_shared_a2a_client(card=_UPPERCASE_BINDING_CARD, rpc_reply=reply)
 
     with pytest.raises(A2AError) as error:
         await asend_message(request=_send_request("uppercase-default"), api_base="http://127.0.0.1:9")
 
-    assert 'has no field named "kind"' in str(error.value)
-    assert "a2a_protocol_version" in str(error.value)
+    assert 'set litellm_params.a2a_protocol_version: "0.3" on this agent' in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_v1_agent_reply_with_an_unrecognized_field_is_relayed(isolated_client_cache):
+    """A2A spec section 5.7: a receiver ignores fields it does not know, such as Task.generation from A2A 1.1."""
+    reply: Final = {
+        "jsonrpc": "2.0",
+        "id": "reply",
+        "result": {
+            "task": {
+                "id": "t-future",
+                "contextId": "c-future",
+                "generation": 1,
+                "status": {"state": "TASK_STATE_COMPLETED"},
+                "artifacts": [{"artifactId": "a1", "parts": [{"text": "hello from 1.1"}]}],
+            }
+        },
+    }
+    await _seed_shared_a2a_client(card=_UPPERCASE_BINDING_CARD, rpc_reply=reply)
+
+    a2a_client = await create_a2a_client(base_url="http://127.0.0.1:9")
+    task = (await _send_message(a2a_client, _send_request("future"))).root.result
+
+    assert task.status.state.value == "completed"
+    assert task.artifacts[0].parts[0].root.text == "hello from 1.1"
 
 
 @pytest.mark.parametrize("card", [_LOWERCASE_BINDING_CARD, _UPPERCASE_BINDING_CARD])
@@ -561,7 +592,7 @@ async def test_uppercase_binding_card_stream_without_override_fails(isolated_cli
         ),
     )
 
-    with pytest.raises(Exception, match='has no field named "kind"'):
+    with pytest.raises(ValueError, match=A2A_UNREADABLE_V1_REPLY):
         async for _ in _stream_messages(a2a_client, request):
             pass
 
