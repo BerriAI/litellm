@@ -1319,9 +1319,7 @@ class HostRegistry(HostModelInfo):
         litellm_params: Final[UntypedEntry] = (
             configured_params if priced_params is configured_params else dict(priced_params)
         )
-        info_dict: Final[UntypedEntry] = (
-            configured_info if priced_info is configured_info else dict(priced_info)
-        )
+        info_dict: Final[UntypedEntry] = configured_info if priced_info is configured_info else dict(priced_info)
         entry: Final = _BuildEntry(
             extras=model,
             model_name=str(model_name),

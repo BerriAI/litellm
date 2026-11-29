@@ -271,14 +271,16 @@ describe("modelEditPayload", () => {
       updatedModelInfo,
     };
 
-    const payload = modelEditPayload(usdEdit);
-
-    expect(payload).toEqual({
+    const expected = {
       kind: "ready",
       litellmParams: updatedLitellmParams,
       modelInfo: updatedModelInfo,
       refetchesAfterSave: false,
-    });
+    };
+
+    const payload = modelEditPayload(usdEdit);
+
+    expect(payload).toEqual(expected);
   });
 
   it("asks for the saved prices to be read back from the server after a currency price edit", () => {

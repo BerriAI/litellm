@@ -129,7 +129,10 @@ const resentEntries = (input: CurrencyEditInput, shownInfo: Section): { params: 
       ...shownPrices(input.values, Object.keys(input.source?.litellm_params ?? {})),
     },
     info: {
-      ...pick(shownInfo, configuredInfo.filter((key) => key !== PTU_RATE_KEY)),
+      ...pick(
+        shownInfo,
+        configuredInfo.filter((key) => key !== PTU_RATE_KEY),
+      ),
       ...(resendsPtuRate ? { [PTU_RATE_KEY]: ptuRate } : {}),
     },
   };
@@ -176,7 +179,7 @@ interface ModelEditPayloadInput {
 }
 
 export const modelEditPayload = (input: ModelEditPayloadInput): ModelEditPayload => {
-  const edit = currencyEdit({
+  const editInput: CurrencyEditInput = {
     values: input.values,
     isFieldTouched: input.isFieldTouched,
     source: readPricingSource(input.localModelData?.model_info),
@@ -185,7 +188,8 @@ export const modelEditPayload = (input: ModelEditPayloadInput): ModelEditPayload
     litellmParams: input.updatedLitellmParams,
     modelInfo: asRecord(input.updatedModelInfo),
     modelInfoEdited: input.values.model_info !== undefined,
-  });
+  };
+  const edit = currencyEdit(editInput);
   if (edit.kind === "refused") {
     return { kind: "refused", messageKey: `modelInfoView.toasts.pricing.${edit.reason}`, fields: edit.keys.join(", ") };
   }
