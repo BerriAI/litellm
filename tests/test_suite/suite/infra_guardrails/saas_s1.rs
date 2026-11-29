@@ -175,7 +175,7 @@ pub(super) fn at(vendor: &FakeGuardrailVendor, rest: &str) -> String {
 }
 
 pub(super) fn body(request: &Received) -> Value {
-    serde_json::from_slice(&request.body).unwrap()
+    request.json().unwrap()
 }
 
 fn lakera_config(vendor: &FakeGuardrailVendor, extra: &Value) -> Value {

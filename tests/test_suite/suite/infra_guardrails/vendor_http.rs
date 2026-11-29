@@ -170,3 +170,37 @@ fn the_registry_resolves_every_registered_name_and_refuses_duplicates() {
         Some(DuplicateDriverName("vendor".to_owned()))
     );
 }
+
+#[tokio::test]
+async fn a_request_body_cut_off_mid_way_is_recorded_as_an_error_not_as_an_empty_body() {
+    use tokio::io::AsyncWriteExt;
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let base = vendor.base().unwrap();
+    let addr = format!("{}:{}", base.host_str().unwrap(), base.port().unwrap());
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"POST /api/check HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"a\":")
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+    drop(stream);
+    let cut = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(first) = vendor.requests().into_iter().next() {
+                return first;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the vendor recorded the request");
+    assert!(cut.body_error.is_some(), "{cut:?}");
+    assert!(cut.body.is_empty());
+    assert!(cut.json().is_err(), "a cut body is never read as JSON");
+
+    vendor.always(Behavior::Json(json!({"action": "NONE"})));
+    call(&vendor, &json!({"texts": ["whole"]})).await.unwrap();
+    let whole = vendor.requests().into_iter().last().unwrap();
+    assert!(whole.body_error.is_none());
+    assert_eq!(whole.json().unwrap(), json!({"texts": ["whole"]}));
+}
