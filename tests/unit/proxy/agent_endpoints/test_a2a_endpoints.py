@@ -1927,7 +1927,10 @@ class _StreamedIdsRecorder(CustomLogger):
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        self.ids = (*self.ids, _StreamedSpend.model_validate(kwargs["standard_logging_object"]).id)
+        spend: Final = _StreamedSpend.model_validate(kwargs["standard_logging_object"])
+        if spend.call_type != "asend_message_streaming":
+            return
+        self.ids = (*self.ids, spend.id)
         if len(self.ids) == 2:
             self.both_logged.set()
 
