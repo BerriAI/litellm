@@ -7312,6 +7312,15 @@ def build_custom_logger_compatible_class(
         _levo_otel_logger: Final = LevoLogger(config=otel_config, callback_name="levo")
         _in_memory_loggers.append(_levo_otel_logger)
         return _levo_otel_logger
+    elif logging_integration == "lens":
+        from litellm.integrations.lens.sdk_callback import LensLogger
+
+        for callback in _in_memory_loggers:
+            if isinstance(callback, LensLogger):
+                return callback
+        lens_logger: Final = LensLogger()
+        _in_memory_loggers.append(lens_logger)
+        return lens_logger
     elif logging_integration == "otel":
         # Gate the new typed V2 adapter behind LITELLM_OTEL_V2. When off,
         # the legacy 3,227-line god-class is used unchanged. The two are
@@ -8051,6 +8060,12 @@ def get_custom_logger_compatible_class(
         elif logging_integration == "langfuse":
             for callback in _in_memory_loggers:
                 if isinstance(callback, LangfusePromptManagement):
+                    return callback
+        elif logging_integration == "lens":
+            from litellm.integrations.lens.sdk_callback import LensLogger
+
+            for callback in _in_memory_loggers:
+                if isinstance(callback, LensLogger):
                     return callback
         elif logging_integration == "otel":
             from litellm.integrations.opentelemetry import OpenTelemetry

@@ -111,6 +111,7 @@ _custom_logger_compatible_callbacks_literal = Literal[
     "langsmith",
     "prometheus",
     "otel",
+    "lens",
     "datadog",
     "datadog_metrics",
     "datadog_llm_observability",
