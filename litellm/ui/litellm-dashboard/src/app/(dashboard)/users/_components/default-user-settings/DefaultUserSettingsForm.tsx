@@ -45,11 +45,6 @@ const RATE_LIMIT_FIELDS = [
     labelKey: "users.editView.fields.rpmLimit",
     descriptionKey: "users.defaultSettings.fields.rpmLimitDescription",
   },
-  {
-    name: "max_parallel_requests",
-    labelKey: "users.defaultSettings.fields.maxParallelRequests",
-    descriptionKey: "users.defaultSettings.fields.maxParallelRequestsDescription",
-  },
 ] as const;
 
 const BUDGET_DURATION_OPTIONS: readonly { value: string; labelKey: ParseKeys }[] = [

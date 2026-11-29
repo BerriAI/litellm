@@ -1136,7 +1136,7 @@ def _push_schema() -> None:
 
 
 def test_default_user_settings_show_rate_limits_from_config(gateway: Gateway, tmp_path: Path) -> None:
-    limits: Final = {"tpm_limit": 12000, "rpm_limit": 120, "max_parallel_requests": 4}
+    limits: Final = {"tpm_limit": 12000, "rpm_limit": 120}
     config: Final = tmp_path / "default-user-rate-limits.yaml"
     config.write_text(
         json.dumps(
@@ -1162,7 +1162,7 @@ def test_default_user_settings_show_rate_limits_from_config(gateway: Gateway, tm
 
 
 def test_default_user_settings_save_rate_limits_for_new_users(gateway: Gateway, tmp_path: Path) -> None:
-    limits: Final = {"tpm_limit": 12000, "rpm_limit": 120, "max_parallel_requests": 4}
+    limits: Final = {"tpm_limit": 12000, "rpm_limit": 120}
     with scratch_database("default_user_rate_limits") as database_url:
         environment: Final = {"DATABASE_URL": database_url}
         with owned_proxy(gateway, tmp_path / "save", environment, workers=2) as proxy:

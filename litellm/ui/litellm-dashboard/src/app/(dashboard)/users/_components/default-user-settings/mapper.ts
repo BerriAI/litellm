@@ -38,7 +38,6 @@ const serverValuesShape = {
   budget_duration: z.string().nullish().catch(null),
   tpm_limit: z.number().nullish().catch(null),
   rpm_limit: z.number().nullish().catch(null),
-  max_parallel_requests: z.number().nullish().catch(null),
   models: z.array(z.string()).nullish().catch(null),
   teams: z.array(teamRowFromServer).nullish().catch(null),
 };
@@ -54,7 +53,6 @@ export const settingsToForm = (values: InternalUserSettings["values"]): DefaultU
     budget_duration: parsed.budget_duration ?? "",
     tpm_limit: parsed.tpm_limit?.toString() ?? "",
     rpm_limit: parsed.rpm_limit?.toString() ?? "",
-    max_parallel_requests: parsed.max_parallel_requests?.toString() ?? "",
     models: parsed.models ?? [],
     teams: parsed.teams ?? [],
   };
@@ -83,7 +81,6 @@ export const buildBody = (values: DefaultUserSettingsSubmitValues): DefaultInter
   budget_duration: textOrNull(values.budget_duration),
   tpm_limit: numberOrNull(values.tpm_limit),
   rpm_limit: numberOrNull(values.rpm_limit),
-  max_parallel_requests: numberOrNull(values.max_parallel_requests),
   models: listOrNull(values.models),
   teams: listOrNull(values.teams.map(toTeamBody)),
 });

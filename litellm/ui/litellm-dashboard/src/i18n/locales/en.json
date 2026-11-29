@@ -20961,8 +20961,6 @@
         "resetBudgetDescription": "How often the default budget resets",
         "tpmLimitDescription": "Default tokens per minute for new users",
         "rpmLimitDescription": "Default requests per minute for new users",
-        "maxParallelRequests": "Max Parallel Requests",
-        "maxParallelRequestsDescription": "Default maximum concurrent requests for new users",
         "models": "Default Models",
         "modelsDescription": "Models new users can access",
         "teams": "Default Teams"

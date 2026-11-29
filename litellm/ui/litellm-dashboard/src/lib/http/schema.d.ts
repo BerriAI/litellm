@@ -35110,11 +35110,6 @@ export interface components {
              */
             max_budget?: number | null;
             /**
-             * Max Parallel Requests
-             * @description Default maximum number of concurrent requests for new users
-             */
-            max_parallel_requests?: number | null;
-            /**
              * Models
              * @description Default list of models that new users can access
              */

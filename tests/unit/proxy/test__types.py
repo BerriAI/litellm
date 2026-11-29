@@ -39,7 +39,7 @@ from litellm.proxy._types import (
 
 
 def test_default_internal_user_params_preserve_configured_limits() -> None:
-    limits: Final = {"tpm_limit": 12000, "rpm_limit": 120, "max_parallel_requests": 0}
+    limits: Final = {"tpm_limit": 12000, "rpm_limit": 0}
     defaults: Final = DefaultInternalUserParams.model_validate(limits)
     assert defaults.model_dump(exclude_unset=True) == limits
 

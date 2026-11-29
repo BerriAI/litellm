@@ -52,7 +52,6 @@ const SETTINGS: InternalUserSettings = {
     max_budget: 100,
     tpm_limit: 12000,
     rpm_limit: 120,
-    max_parallel_requests: 4,
     budget_duration: "30d",
     models: ["gpt-5.2"],
     teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
@@ -65,7 +64,6 @@ const SAVED_BODY = {
   max_budget: 100,
   tpm_limit: 12000,
   rpm_limit: 120,
-  max_parallel_requests: 4,
   budget_duration: "30d",
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
@@ -201,19 +199,16 @@ describe("DefaultUserSettingsForm", () => {
   it("loads, edits, and clears default user rate limits", async () => {
     const user = userEvent.setup();
     const { updateSettings } = renderForm();
-    const expectedBody = { ...SAVED_BODY, tpm_limit: 0, rpm_limit: null, max_parallel_requests: 6 };
+    const expectedBody = { ...SAVED_BODY, tpm_limit: 0, rpm_limit: null };
 
     await enterEditMode(user);
     const tpm = screen.getByRole("spinbutton", { name: "TPM Limit" });
     const rpm = screen.getByRole("spinbutton", { name: "RPM Limit" });
-    const parallel = screen.getByRole("spinbutton", { name: "Max Parallel Requests" });
     expect(tpm).toHaveValue(12000);
     expect(rpm).toHaveValue(120);
-    expect(parallel).toHaveValue(4);
 
     fireEvent.change(tpm, { target: { value: "0" } });
     fireEvent.change(rpm, { target: { value: "" } });
-    fireEvent.change(parallel, { target: { value: "6" } });
     await user.click(await saveButton());
 
     await waitFor(() => expect(updateSettings).toHaveBeenCalledWith(expectedBody));

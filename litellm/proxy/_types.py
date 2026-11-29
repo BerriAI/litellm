@@ -5611,9 +5611,6 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
     )
     tpm_limit: int | None = Field(default=None, ge=0, description="Default tokens per minute limit for new users")
     rpm_limit: int | None = Field(default=None, ge=0, description="Default requests per minute limit for new users")
-    max_parallel_requests: int | None = Field(
-        default=None, ge=0, description="Default maximum number of concurrent requests for new users"
-    )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 
     teams: list[str] | list[NewUserRequestTeam] | None = Field(

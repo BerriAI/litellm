@@ -39,7 +39,6 @@ const defaultUserSettingsShape = {
   budget_duration: z.string(),
   tpm_limit: rateLimitOrEmpty,
   rpm_limit: rateLimitOrEmpty,
-  max_parallel_requests: rateLimitOrEmpty,
   models: z.array(z.string()),
   teams: z.array(defaultTeamRowSchema),
 };
