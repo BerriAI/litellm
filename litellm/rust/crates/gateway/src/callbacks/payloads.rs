@@ -194,7 +194,9 @@ mod tests {
             record::write(|entries| {
                 entries.call_type = Some(CallType::AnthropicMessages);
                 entries.call_id = Some("call-1".to_owned());
-                entries.hold(Map::from_iter([("model".to_owned(), json!("claude"))]));
+                entries.hold(litellm_gateway_inference::ClientBody::new(Map::from_iter(
+                    [("model".to_owned(), json!("claude"))],
+                )));
                 entries.release();
                 entries.fail(CallFailure::ClientDisconnected, None);
                 LoggingPayloads::default().build(entries)
