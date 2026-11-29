@@ -181,6 +181,7 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
         model = model
         # Like the OpenAI SDK, merge `extra_body` into the request body instead of sending it as a literal key.
         # `model` and `input` stay authoritative: guardrails and model access checks only see the top-level values.
+        # Empty values are dropped, as for the rest of the body.
         extra_body: Final = optional_params.get("extra_body")
         data: Final = {
             "model": model,
@@ -191,7 +192,7 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
                 if k not in ("extra_headers", "extra_body") and v not in (None, "")
             },
             **(
-                {k: v for k, v in extra_body.items() if k not in ("model", "input")}
+                {k: v for k, v in extra_body.items() if k not in ("model", "input") and v not in (None, "")}
                 if isinstance(extra_body, dict)
                 else {}
             ),
