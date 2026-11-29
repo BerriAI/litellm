@@ -808,6 +808,21 @@ def test_a_second_zstd_frame_is_named_in_the_rejection_log(monkeypatch: pytest.M
     assert "a second zstd frame" in logged[0]
 
 
+def test_a_second_gzip_member_is_named_a_multi_member_body(monkeypatch: pytest.MonkeyPatch):
+    logged: Final = _captured_rejection_logs(monkeypatch)
+
+    response: Final = _post(
+        _client(max_decompressed_body_size_mb=50.0),
+        gzip.compress(REQUEST_JSON, mtime=0) + gzip.compress(REQUEST_JSON, mtime=0),
+        ("gzip",),
+    )
+
+    assert response.status_code == 400
+    assert "a second gzip member, from a multi-member body" in response.json()["error"]["message"]
+    assert len(logged) == 1
+    assert "a second gzip member" in logged[0]
+
+
 def test_a_body_decoding_past_the_cap_logs_the_sizes(monkeypatch: pytest.MonkeyPatch):
     logged: Final = _captured_rejection_logs(monkeypatch)
     decoded: Final = _low_entropy_text(2 * int(CAP_MB * MIB))

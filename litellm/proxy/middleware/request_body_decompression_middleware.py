@@ -95,7 +95,7 @@ def _trailing_data_hint(trailing: bytes) -> str:
     if trailing.startswith(ZSTD_FRAME_MAGIC):
         return "a second zstd frame, from a body compressed as multiple frames"
     if trailing.startswith(GZIP_MAGIC):
-        return "a gzip member, from a body encoded twice"
+        return "a second gzip member, from a multi-member body"
     if len(trailing) >= 4 and trailing[0] & 0xF0 == 0x50 and trailing[1:4] == ZSTD_SKIPPABLE_FRAME_MAGIC_HIGH_BYTES:
         return "a zstd skippable metadata frame"
     return "unrecognized bytes"
