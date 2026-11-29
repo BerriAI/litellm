@@ -9292,11 +9292,8 @@ def get_standard_logging_object_payload(
             else raw_usage_dict
         )
 
-        id = (
-            kwargs.get("litellm_call_id")
-            if call_type in A2A_CALL_TYPES
-            else response_obj.get("id") or kwargs.get("litellm_call_id")
-        )
+        litellm_call_id: Final = kwargs.get("litellm_call_id")
+        id = litellm_call_id if call_type in A2A_CALL_TYPES else response_obj.get("id") or litellm_call_id
 
         _model_id: Final = metadata.get("model_info", {}).get("id", "")
         _model_group: Final = metadata.get("model_group", "")
