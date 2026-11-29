@@ -762,7 +762,6 @@ def update_kwargs_with_deployment(
             KUBERNETES_POD_ROUTING_KEY: routing,
         }
     )
-    _stamp_selected_price_entry(deployment, kwargs, metadata)
     other_bucket: Final = "metadata" if metadata_variable_name == "litellm_metadata" else "litellm_metadata"
     other_bucket_metadata: Final = kwargs.get(other_bucket)
     if isinstance(other_bucket_metadata, Mapping) and KUBERNETES_POD_ROUTING_KEY in other_bucket_metadata:
@@ -833,6 +832,7 @@ def update_kwargs_with_deployment(
             STREAM_USAGE_INJECTED_FIELD
         ] = True
     update_kwargs_with_default_litellm_params(shaping, kwargs, metadata_variable_name, caller_only_keys)
+    _stamp_selected_price_entry(deployment, kwargs, metadata)
     pinned_model_id: Final = deployment_model_id_pin(deployment_params)
     if pinned_model_id is not None:
         kwargs["model_id"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them

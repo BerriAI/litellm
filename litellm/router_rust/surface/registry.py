@@ -673,8 +673,9 @@ def _maintained_decisions_rates(
     itself. A Decisions call folds them over the held entry, so a plain rate the registration inherited from the
     catalog never hides the maintained Decisions rate.
 
-    The Decisions query rate also records which query price outranks token prices: the deployment's own query price,
-    else the catalog's Decisions one, and none (None) when the deployment prices tokens itself."""
+    The Decisions query rate also records which query price outranks token prices: the deployment's own query price
+    while none of its own token rates is above zero, else none (None) when the deployment prices tokens itself, free
+    ones included, else the catalog's Decisions one."""
     row: Final = as_str_mapping(host.dynamic().model_cost.get(str(catalog.get("key") or ""))) or {}
     params: Final = deployment.litellm_params.model_dump(exclude_none=True)
     info: Final = _MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
@@ -689,12 +690,23 @@ def _maintained_decisions_rates(
         for field, rate in decisions_pricing_fields(row).items()
         if field not in priced_by_deployment
     }
-    params_query: Final = deployment.litellm_params.input_cost_per_query
-    deployment_query: Final = info.get(_QUERY_RATE) if params_query is None else params_query
+    litellm_params: Final = deployment.litellm_params
+    deployment_query: Final = _configured_rate(litellm_params.input_cost_per_query, info, _QUERY_RATE)
+    configured_tokens: Final = (
+        _configured_rate(litellm_params.input_cost_per_token, info, "input_cost_per_token"),
+        _configured_rate(litellm_params.output_cost_per_token, info, "output_cost_per_token"),
+    )
+    if deployment_query is not None and not any(configured_tokens):
+        return {**rates, _DECISIONS_QUERY_RATE: deployment_query}
     names_a_query: Final = deployment_query is not None or _QUERY_RATE in row or _DECISIONS_QUERY_RATE in row
     if names_a_query and any(field in priced_by_deployment for field in _TOKEN_RATES):
         return {**rates, _DECISIONS_QUERY_RATE: None}
-    return rates if deployment_query is None else {**rates, _DECISIONS_QUERY_RATE: deployment_query}
+    return rates
+
+
+def _configured_rate(params_rate: float | None, model_info: Mapping[str, object], field: str) -> object:
+    """A rate the deployment configures, from litellm_params over model_info as its cost-map payload overlays them."""
+    return model_info.get(field) if params_rate is None else params_rate
 
 
 def _selected_catalog_entry(

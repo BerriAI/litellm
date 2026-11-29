@@ -257,7 +257,7 @@ def _plain(value: object) -> object:
             return entry
         if id(entry) in ancestors:
             raise ValueError("a price value contains itself")
-        target: Final = dict[str, object]() if isinstance(entry, Mapping) else list[object]()
+        target: Final = dict[str, object]() if _is_table(entry) else list[object]()
         pending.append((entry, target, ancestors | {id(entry)}))
         return target
 

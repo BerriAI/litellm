@@ -548,7 +548,12 @@ def _shaped_deployments(router: Router, *deployment_ids: str) -> tuple[dict[str,
     return tuple(_served(router, deployment_id).to_json(exclude_none=True) for deployment_id in deployment_ids)
 
 
-def _routed_decisions_cost(deployments: tuple[dict[str, object], ...], request_prices: dict[str, object]) -> float:
+def _routed_decisions_cost(
+    deployments: tuple[dict[str, object], ...],
+    request_prices: dict[str, object],
+    shaping: Shaping = SHAPING,
+    caller_only_keys: frozenset[str] = frozenset(),
+) -> float:
     from datetime import datetime
 
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -556,7 +561,7 @@ def _routed_decisions_cost(deployments: tuple[dict[str, object], ...], request_p
 
     kwargs: Final[dict[str, object]] = {**request_prices, "metadata": {}}
     for deployment in deployments:
-        update_kwargs_with_deployment(SHAPING, deployment, kwargs, usage=None)
+        update_kwargs_with_deployment(shaping, deployment, kwargs, usage=None, caller_only_keys=caller_only_keys)
     served_params: Final = deployments[-1]["litellm_params"]
     assert isinstance(served_params, dict)
     logging_obj: Final = Logging(
@@ -683,3 +688,175 @@ def test_a_routed_decisions_call_bills_the_litellm_params_query_price_over_the_m
     )
 
     assert billed == pytest.approx(params_query_price)
+
+
+_FREE_TOKENS: Final = {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
+_DEPLOYMENT_QUERY: Final = {"input_cost_per_query": 0.05}
+
+
+@pytest.mark.parametrize(
+    ("catalog", "params_prices", "model_info_prices", "billed"),
+    [
+        pytest.param(_DECISIONS_QUERY, {**_FREE_TOKENS, **_DEPLOYMENT_QUERY}, {}, 0.05, id="free-tokens-beside-query"),
+        pytest.param(
+            {**_CATALOG_TOKENS, "input_cost_per_query": 0.02},
+            {**_FREE_TOKENS, **_DEPLOYMENT_QUERY},
+            {},
+            0.05,
+            id="free-tokens-beside-query-over-catalog-plain-query",
+        ),
+        pytest.param(
+            _CATALOG_TOKENS,
+            {**_FREE_TOKENS, **_DEPLOYMENT_QUERY},
+            {},
+            0.05,
+            id="free-tokens-beside-query-over-catalog-tokens",
+        ),
+        pytest.param(
+            _DECISIONS_QUERY,
+            {},
+            {**_FREE_TOKENS, **_DEPLOYMENT_QUERY},
+            0.05,
+            id="free-tokens-beside-query-in-model-info",
+        ),
+        pytest.param(
+            _DECISIONS_QUERY, _FREE_TOKENS, _DEPLOYMENT_QUERY, 0.05, id="free-params-tokens-model-info-query"
+        ),
+        pytest.param(
+            _DECISIONS_QUERY, {"input_cost_per_token": 0.0, **_DEPLOYMENT_QUERY}, {}, 0.05, id="free-input-beside-query"
+        ),
+        pytest.param(
+            _DECISIONS_QUERY,
+            {"output_cost_per_token": 0.0, **_DEPLOYMENT_QUERY},
+            {},
+            0.05,
+            id="free-output-beside-query",
+        ),
+        pytest.param(
+            _DECISIONS_QUERY,
+            {"input_cost_per_token": 0.0, "output_cost_per_token": 6e-06, **_DEPLOYMENT_QUERY},
+            {},
+            0.003,
+            id="priced-output-beside-query",
+        ),
+        pytest.param(_DECISIONS_QUERY, _FREE_TOKENS, {}, 0.0, id="free-tokens-over-catalog-decisions-query"),
+        pytest.param(
+            {**_CATALOG_TOKENS, "input_cost_per_query": 0.02},
+            _FREE_TOKENS,
+            {},
+            0.0,
+            id="free-tokens-over-catalog-plain-query",
+        ),
+        pytest.param(_DECISIONS_QUERY, {"input_cost_per_token": 0.0}, {}, 0.001, id="free-input-keeps-catalog-output"),
+    ],
+)
+def test_a_routed_decisions_call_bills_a_deployment_query_unless_the_deployment_prices_tokens_above_zero(
+    monkeypatch, catalog, params_prices, model_info_prices, billed
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "parallel_ai/held-decider",
+        {"litellm_provider": "parallel_ai", "mode": "decisions", **catalog},
+    )
+    router: Final = Router(model_list=[_decider("eur-decider", params_prices, model_info_prices)])
+
+    assert _routed_decisions_cost(_shaped_deployments(router, "eur-decider"), {}) == pytest.approx(billed)
+
+
+def test_a_routed_decisions_call_whose_request_prices_tokens_free_bills_nothing_beside_its_query(monkeypatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "parallel_ai/held-decider",
+        {"litellm_provider": "parallel_ai", "mode": "decisions", **_DECISIONS_QUERY},
+    )
+    router: Final = Router(model_list=[_decider("eur-decider", _DEPLOYMENT_QUERY)])
+
+    billed: Final = _routed_decisions_cost(
+        _shaped_deployments(router, "eur-decider"), {**_FREE_TOKENS, "input_cost_per_query": 0.07}
+    )
+
+    assert billed == pytest.approx(0.0)
+
+
+def _shaping_with_defaults(default_litellm_params: dict[str, object]) -> Shaping:
+    return Shaping(
+        default_litellm_params=default_litellm_params,
+        timeout=None,
+        explicit_timeout=None,
+        request_timeout=None,
+        stream_timeout=None,
+        cache_responses=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("deployment_prices", "default_prices", "request_prices", "caller_only_keys", "billed"),
+    [
+        pytest.param({}, _CATALOG_TOKENS, {}, frozenset(), 0.002, id="default-tokens-equal-to-catalog"),
+        pytest.param({}, _DEPLOYMENT_TOKENS, {}, frozenset(), 0.006, id="default-tokens-different-from-catalog"),
+        pytest.param({}, _FREE_TOKENS, {}, frozenset(), 0.0, id="free-default-tokens"),
+        pytest.param({}, {"input_cost_per_token": None}, {}, frozenset(), 0.02, id="none-default"),
+        pytest.param(
+            {},
+            _CATALOG_TOKENS,
+            {"input_cost_per_query": 0.07},
+            frozenset(),
+            0.002,
+            id="default-tokens-beside-caller-query",
+        ),
+        pytest.param(
+            _DEPLOYMENT_TOKENS, _DEPLOYMENT_QUERY, {}, frozenset(), 0.05, id="default-query-over-deployment-tokens"
+        ),
+        pytest.param(
+            _DEPLOYMENT_TOKENS,
+            {"input_cost_per_query": 0.0},
+            {},
+            frozenset(),
+            0.0,
+            id="free-default-query-over-deployment-tokens",
+        ),
+        pytest.param({}, _DEPLOYMENT_TOKENS, _REQUEST_TOKENS, frozenset(), 0.0135, id="caller-tokens-over-defaults"),
+        pytest.param(
+            _DEPLOYMENT_TOKENS,
+            _DEPLOYMENT_QUERY,
+            {"input_cost_per_query": 0.07},
+            frozenset(),
+            0.07,
+            id="caller-query-over-default-query",
+        ),
+        pytest.param(
+            _DEPLOYMENT_TOKENS,
+            _DEPLOYMENT_QUERY,
+            {"input_cost_per_query": None},
+            frozenset(),
+            0.006,
+            id="caller-none-blocks-default-query",
+        ),
+        pytest.param(
+            _DEPLOYMENT_TOKENS,
+            _DEPLOYMENT_QUERY,
+            {},
+            frozenset({"input_cost_per_query"}),
+            0.006,
+            id="caller-only-default-query",
+        ),
+    ],
+)
+def test_a_routed_decisions_call_reads_router_default_prices_as_part_of_its_request(
+    monkeypatch, deployment_prices, default_prices, request_prices, caller_only_keys, billed
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "parallel_ai/held-decider",
+        {"litellm_provider": "parallel_ai", "mode": "decisions", **_DECISIONS_QUERY},
+    )
+    router: Final = Router(model_list=[_decider("eur-decider", deployment_prices)])
+
+    cost: Final = _routed_decisions_cost(
+        _shaped_deployments(router, "eur-decider"),
+        request_prices,
+        _shaping_with_defaults(default_prices),
+        caller_only_keys,
+    )
+
+    assert cost == pytest.approx(billed)
