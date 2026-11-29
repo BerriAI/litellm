@@ -51,6 +51,7 @@ import {
 interface PtuEditField {
   name: string;
   label: ParseKeys;
+  labelBeforeCurrency?: ParseKeys;
   input: "number" | "datetime";
   placeholder?: ParseKeys;
   isCount?: boolean;
@@ -67,6 +68,7 @@ const PTU_EDIT_FIELDS: PtuEditField[] = [
   {
     name: PTU_RATE_FIELD,
     label: "modelInfoEditForm.fields.ptuRate.label",
+    labelBeforeCurrency: "modelInfoEditForm.fields.ptuRate.labelBeforeCurrency",
     input: "number",
     placeholder: "modelInfoEditForm.fields.ptuRate.placeholder",
   },
@@ -198,6 +200,8 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
   const pricingCurrency: PricingCurrency = useWatch({ control: form.control, name: "pricing_currency" }) ?? "USD";
   const priceLabel = (label: string) =>
     pricingCurrency === "USD" ? label : t("modelInfoEditForm.priceInCurrency", { label, currency: pricingCurrency });
+  const ptuFieldLabel = ({ label, labelBeforeCurrency }: PtuEditField) =>
+    pricingCurrency === "USD" || labelBeforeCurrency === undefined ? t(label) : priceLabel(t(labelBeforeCurrency));
   const choosePricingCurrency = (set: (currency: PricingCurrency) => void) => (currency: PricingCurrency | null) => {
     if (currency === null) return;
     markTouched("pricing_currency");
@@ -364,7 +368,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
               PTU_EDIT_FIELDS.map((ptuField) => (
                 <div key={ptuField.name}>
                   <FieldLabel htmlFor={ptuField.name}>
-                    {ptuField.name === PTU_RATE_FIELD ? priceLabel(t(ptuField.label)) : t(ptuField.label)}
+                    {ptuFieldLabel(ptuField)}
                   </FieldLabel>
                   {isEditing ? (
                     <FormField control={form.control} name={ptuField.name as ModelEditFieldName}>

@@ -29,6 +29,7 @@ const renderForm = ({
   isEditing = true,
   litellmParams = { model: "gpt-4o" } as Record<string, unknown>,
   modelInfo = {} as Record<string, unknown>,
+  ptuCostAttributionEnabled = false,
 } = {}) =>
   render(
     <ModelInfoEditForm
@@ -43,7 +44,7 @@ const renderForm = ({
       isEditing={isEditing}
       isSaving={false}
       isWildcardModel={false}
-      ptuCostAttributionEnabled={false}
+      ptuCostAttributionEnabled={ptuCostAttributionEnabled}
       showCacheControl={false}
       setShowCacheControl={vi.fn()}
       onCancel={vi.fn()}
@@ -193,6 +194,47 @@ describe("ModelInfoEditForm currency switch", () => {
     expect(values).toMatchObject({ pricing_currency: "HUF", usd_per_currency_unit: "0.003" });
     expect(isFieldTouched("pricing_currency")).toBe(true);
     expect(screen.getByLabelText("Input Cost (per 1M tokens) in HUF")).toBeInTheDocument();
+  });
+});
+
+describe("ModelInfoEditForm PTU rate label", () => {
+  const ptuModelInfo = { ptu_count: 1, cost_per_ptu_per_hour: 2 };
+
+  it("labels the rate in the recorded currency without also calling it USD", () => {
+    renderForm({
+      ptuCostAttributionEnabled: true,
+      modelInfo: {
+        ptu_count: 1,
+        cost_per_ptu_per_hour: 2.4,
+        pricing_source: {
+          currency: "EUR",
+          usd_per_currency_unit: "1.2",
+          litellm_params: {},
+          model_info: { cost_per_ptu_per_hour: 2 },
+          revision: "r1",
+        },
+      },
+    });
+
+    expect(screen.getByLabelText("Cost per PTU / Hour in EUR")).toBeInTheDocument();
+    expect(screen.queryByText(/Cost per PTU \/ Hour.*USD/)).not.toBeInTheDocument();
+  });
+
+  it("relabels the rate in a newly picked currency", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    renderForm({ ptuCostAttributionEnabled: true, modelInfo: ptuModelInfo });
+
+    await user.click(screen.getByRole("combobox", { name: /^Price Currency/ }));
+    await user.click(await screen.findByRole("option", { name: "HUF" }));
+
+    expect(await screen.findByLabelText("Cost per PTU / Hour in HUF")).toBeInTheDocument();
+    expect(screen.queryByText(/Cost per PTU \/ Hour.*USD/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the USD label for a USD-priced deployment", () => {
+    renderForm({ ptuCostAttributionEnabled: true, modelInfo: ptuModelInfo });
+
+    expect(screen.getByLabelText("Cost per PTU / Hour (USD)")).toBeInTheDocument();
   });
 });
 

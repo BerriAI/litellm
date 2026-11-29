@@ -20360,6 +20360,7 @@
       },
       "ptuRate": {
         "label": "每 PTU 每小时成本（USD）",
+        "labelBeforeCurrency": "每 PTU 每小时成本",
         "placeholder": "例如 2.00"
       },
       "ptuEffectiveFrom": {

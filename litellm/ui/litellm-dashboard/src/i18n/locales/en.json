@@ -20360,6 +20360,7 @@
       },
       "ptuRate": {
         "label": "Cost per PTU / Hour (USD)",
+        "labelBeforeCurrency": "Cost per PTU / Hour",
         "placeholder": "e.g. 2.00"
       },
       "ptuEffectiveFrom": {
