@@ -3,16 +3,18 @@ settings from `families.json`, which this checks against the logger as it is now
 
 import json
 import math
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import Final, get_args
 
 import prometheus_client
 import pytest
-from prometheus_client import REGISTRY, CollectorRegistry
+from prometheus_client import REGISTRY
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.integrations.prometheus_helpers.forwarding_store import PrometheusKind
+from litellm.integrations.prometheus_helpers.rust_store import RustStore
 from litellm.types.integrations.prometheus import DEFINED_PROMETHEUS_METRICS, PrometheusMetricLabels
 
 DEFAULT_BUCKETS: Final = prometheus_client.Histogram.DEFAULT_BUCKETS
@@ -36,7 +38,11 @@ def _declared(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, object]:
     monkeypatch.setattr(litellm, "custom_prometheus_metadata_labels", [probe])
     captured: Final[list[Mapping[str, object]]] = []
 
-    def recording(metric_class: type, kind: str) -> type:
+    original: Final = RustStore.factory
+
+    def factory(self: RustStore, kind: PrometheusKind, logger: object, shares: bool) -> Callable[..., object]:
+        made: Final = original(self, kind, logger, shares)  # pyright: ignore[reportArgumentType]  # the logger passes itself
+
         def construct(*args: object, **kwargs: object) -> object:
             labelnames: Final = kwargs.get("labelnames")
             names: Final = tuple(map(str, labelnames)) if isinstance(labelnames, Sequence) else ()
@@ -54,12 +60,11 @@ def _declared(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, object]:
                 bounds: Final = kwargs.get("buckets", DEFAULT_BUCKETS)
                 entry["buckets"] = [float(bound) for bound in bounds if not math.isinf(float(bound))]  # pyright: ignore[reportGeneralTypeIssues]  # buckets is iterable
             captured.append(entry)
-            return metric_class(*args, **{**kwargs, "registry": CollectorRegistry()})
+            return made(*args, **kwargs)
 
-        return construct  # pyright: ignore[reportReturnType]  # stands in for the class at its call sites
+        return construct
 
-    for name, kind in (("Counter", "counter"), ("Gauge", "gauge"), ("Histogram", "histogram")):
-        monkeypatch.setattr(prometheus_client, name, recording(getattr(prometheus_client, name), kind))
+    monkeypatch.setattr(RustStore, "factory", factory)
     logger: Final = PrometheusLogger()
     metric_labels: Final[Mapping[str, Sequence[str]]] = {
         metric: [name for name in logger.get_labels_for_metric(metric) if name != probe]

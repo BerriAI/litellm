@@ -5,6 +5,7 @@ import os
 import shutil
 import time
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import Final, TypeAlias
 
@@ -21,6 +22,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy.prometheus_cleanup import prometheus_scrape_configured
 from litellm.proxy.proxy_cli import ProxyInitializationHelpers
 from litellm.proxy.rust_forward.supervisor.prometheus import shared_multiproc_dir
+from tests.unit.integrations.prometheus_rust_support import rust_success, standard_payload
 
 SETTINGS: Final = (
     "prometheus_metrics_export_mode",
@@ -303,17 +305,28 @@ def test_export_mode_is_stored_before_callbacks_whatever_the_yaml_key_order(monk
 
 
 @pytest.mark.parametrize("mode", ["otlp", "both"])
-def test_end_user_series_evicted_by_the_end_user_cap_are_not_pushed(
+async def test_end_user_series_evicted_by_the_end_user_cap_are_not_pushed(
     monkeypatch: pytest.MonkeyPatch, pushing_logger: PushingLogger, mode: str
 ) -> None:
+    monkeypatch.setattr(litellm, "enable_end_user_cost_tracking_prometheus_only", True)
     monkeypatch.setattr(litellm, "prometheus_end_user_metrics_max_series_per_metric", 2)
     logger, exporter = pushing_logger(mode)
     name: Final = "litellm_proxy_total_requests_metric"
+    now: Final = datetime(2026, 1, 1)  # noqa: DTZ001  # callback timestamps use the legacy naive contract
 
     for index in range(50):
-        labels: Final = _label_values(logger, name, end_user=f"end-user-{index}")
-        logger.litellm_proxy_total_requests_metric.labels(**labels).inc()
-        logger._track_end_user_metric_series(logger.litellm_proxy_total_requests_metric, name, labels)
+        end_user = f"end-user-{index}"
+        await rust_success(
+            logger,
+            {
+                "model": "gpt-4",
+                "litellm_params": {"metadata": {"user_api_key_end_user_id": end_user}},
+                "standard_logging_object": standard_payload({"user_api_key_end_user_id": end_user}, end_user=end_user),
+                "start_time": now,
+                "end_time": now,
+            },
+            None,
+        )
     logger.otlp_metrics_pusher.push()
 
     assert sorted(attributes["end_user"] for attributes, _ in _points(exporter.pushes[0], name)) == [

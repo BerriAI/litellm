@@ -1,6 +1,5 @@
 from unittest.mock import patch
 
-import pytest_asyncio
 from prometheus_client import REGISTRY
 
 try:
@@ -25,6 +24,12 @@ from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import BudgetConfig, GenericBudgetConfigType
+from tests.unit.integrations.prometheus_rust_support import enable_rust_prometheus
+
+
+@pytest.fixture(autouse=True)
+def rust_prometheus(monkeypatch):
+    enable_rust_prometheus(monkeypatch)
 
 
 def compare_metrics(func):
@@ -146,9 +151,7 @@ async def test_prometheus_metric_tracking():
     # Setup provider budget limiting
     provider_budget = RouterBudgetLimiting(
         dual_cache=DualCache(),
-        provider_budget_config={
-            "openai": BudgetConfig(budget_duration="1d", max_budget=100)
-        },
+        provider_budget_config={"openai": BudgetConfig(budget_duration="1d", max_budget=100)},
     )
 
     litellm._async_success_callback = [mock_prometheus]
@@ -210,9 +213,7 @@ class CustomPrometheusLogger(PrometheusLogger):
         api_base: str,
         api_provider: str,
     ):
-        self.deployment_complete_outages.append(
-            [litellm_model_name, model_id, api_base, api_provider]
-        )
+        self.deployment_complete_outages.append([litellm_model_name, model_id, api_base, api_provider])
 
     def increment_deployment_cooled_down(
         self,
@@ -222,9 +223,7 @@ class CustomPrometheusLogger(PrometheusLogger):
         api_provider: str,
         exception_status: str,
     ):
-        self.deployment_cooled_downs.append(
-            [litellm_model_name, model_id, api_base, api_provider, exception_status]
-        )
+        self.deployment_cooled_downs.append([litellm_model_name, model_id, api_base, api_provider, exception_status])
 
 
 @pytest.mark.asyncio
