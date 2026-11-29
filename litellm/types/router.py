@@ -93,6 +93,7 @@ class FallbackSkipReason(str, enum.Enum):
     NOT_AUTHORIZED = "not_authorized"
     OVER_BUDGET = "over_budget"
     RATE_LIMITED = "rate_limited"
+    NOT_PASS_THROUGH = "not_pass_through"
 
 
 @dataclass(frozen=True, slots=True)
