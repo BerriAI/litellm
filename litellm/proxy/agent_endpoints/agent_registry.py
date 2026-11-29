@@ -89,6 +89,9 @@ class AgentRecord(Protocol):
     def kill_switch(self) -> Mapping[str, object] | None: ...
 
     @property
+    def static_headers(self) -> Mapping[str, object] | None: ...
+
+    @property
     def spend(self) -> float: ...
 
     def model_dump(self) -> AgentRecordDump: ...
@@ -302,7 +305,7 @@ def serialize_agent_kill_switch(incoming: object, existing: object) -> str:
     return safe_dumps(restored.model_dump() if restored is not None else None)
 
 
-_STATIC_HEADERS_ADAPTER: Final[TypeAdapter[dict[str, str]]] = TypeAdapter(dict[str, str])
+_STATIC_HEADERS_ADAPTER: Final[TypeAdapter[Mapping[str, str]]] = TypeAdapter(Mapping[str, str])
 _EMPTY_STATIC_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 
 
