@@ -98,11 +98,6 @@ impl Endpoint for OcrAttempt<'_> {
         output.get("id").and_then(Value::as_str).map(str::to_owned)
     }
 
-    /// OCR never streams.
-    fn stream_response_id(_data: &str) -> Option<String> {
-        None
-    }
-
     fn streamed(_: &Map<String, Value>) -> bool {
         false
     }
