@@ -1041,7 +1041,8 @@ async def invoke_agent_a2a(
                 _existing_guardrails = [_existing_guardrails]
             data["guardrails"] = _existing_guardrails + [g for g in _agent_guardrails if g not in _existing_guardrails]
 
-        call_metadata: Final = as_str_mapping(data.get("metadata")) or {}
+        call_data: Final = as_str_mapping(data) or {}
+        call_metadata: Final = as_str_mapping(call_data.get("metadata")) or {}
         seal: Final = partial(
             seal_push_config,
             context=PushContext.model_validate(
@@ -1049,7 +1050,7 @@ async def invoke_agent_a2a(
                     "agent_id": agent.agent_id,
                     "model": f"a2a_agent/{agent_name}",
                     "served_version": served_version,
-                    "guardrails": data.get("guardrails"),
+                    "guardrails": call_data.get("guardrails"),
                     "metadata_guardrails": call_metadata.get("guardrails"),
                     "tags": call_metadata.get("tags") or (),
                 }
