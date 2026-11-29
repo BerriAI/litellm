@@ -14,7 +14,9 @@ from starlette.routing import Route
 
 pytest.importorskip("a2a.compat.v0_3.types")
 
+import litellm
 from litellm.a2a_protocol.utils import scope_session_to_principal
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.a2a.context_scope import ContextScope, ContextScopeRefusal, scope_context, unscope_context_ids
 from litellm.types.agents import AgentResponse
@@ -30,7 +32,8 @@ DAVE_JWT = UserAPIKeyAuth(api_key=None, user_id="dave")
 class MemoryAgent:
     """An A2A 0.3 agent that keeps one conversation per contextId and trusts the message's contextId over its task's."""
 
-    def __init__(self) -> None:
+    def __init__(self, task_get_method: str = "tasks/get") -> None:
+        self.task_get_method = task_get_method
         self.turns: dict[str, list[str]] = {}
         self.tasks: dict[str, dict[str, Any]] = {}
         self.methods: list[str] = []
@@ -81,7 +84,7 @@ class MemoryAgent:
                 "final": True,
             }
             return _sse(rpc_id, [task, status_event])
-        if method == "tasks/get":
+        if method == self.task_get_method:
             return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "result": self.tasks[params["id"]]})
         if method == "tasks/list":
             wanted = params.get("contextId")
@@ -133,15 +136,17 @@ class UpstreamHandler:
 
 
 class Proxy:
-    def __init__(self, scope_context_id_to_key: bool | None) -> None:
-        self.memory = MemoryAgent()
+    def __init__(
+        self, scope_context_id_to_key: bool | None, *, protocol_version: str = "0.3", task_get_method: str = "tasks/get"
+    ) -> None:
+        self.memory = MemoryAgent(task_get_method)
         params: dict[str, object] = {}
         if scope_context_id_to_key is not None:
             params["scope_context_id_to_key"] = scope_context_id_to_key
         self.agent = AgentResponse(
             agent_id="memory-agent",
             agent_name="memory-agent",
-            agent_card_params={"url": f"{UPSTREAM_BASE}/", "name": "memory-agent", "protocolVersion": "0.3"},
+            agent_card_params={"url": f"{UPSTREAM_BASE}/", "name": "memory-agent", "protocolVersion": protocol_version},
             litellm_params=params,
         )
 
@@ -397,6 +402,67 @@ async def test_another_keys_task_cannot_be_reached_by_its_id(method: str, params
 
     assert [reply.get("error", {}).get("code") for reply in replies] == [-32001], replies
     assert proxy.memory.calls_after_lookup(method) == []
+
+
+@pytest.mark.asyncio
+async def test_a_second_spelling_of_the_task_id_cannot_slip_past_the_ownership_check():
+    proxy = Proxy(scope_context_id_to_key=True, protocol_version="1.0")
+    alice_task = await proxy.send(ALICE, "alice secret", contextId="ctx-a")
+    bob_task = await proxy.send(BOB, "bob", contextId="ctx-b")
+    message = {"role": "ROLE_USER", "messageId": "m-1", "parts": [{"text": "bob again"}]}
+    both_ids = {**message, "taskId": bob_task["task"]["id"], "task_id": alice_task["task"]["id"]}
+
+    await proxy.call(BOB, "SendMessage", {"message": both_ids})
+
+    assert sorted(proxy.memory.turns.values()) == [["alice secret"], ["bob", "bob again"]]
+
+
+@pytest.mark.asyncio
+async def test_a_task_on_an_agent_that_only_knows_get_task_can_still_be_continued():
+    proxy = Proxy(scope_context_id_to_key=True, task_get_method="GetTask")
+    alice_task = await proxy.send(ALICE, "one", contextId="ctx-a")
+
+    follow_up = await proxy.send(ALICE, "two", taskId=alice_task["id"])
+    message = {
+        "role": "user",
+        "messageId": "m-1",
+        "parts": [{"kind": "text", "text": "bob"}],
+        "taskId": alice_task["id"],
+    }
+    [bob] = await proxy.call(BOB, "message/send", {"message": message})
+
+    assert _said(follow_up) == "one | two"
+    assert bob["error"]["code"] == -32001, bob
+
+
+@pytest.mark.asyncio
+async def test_a_refused_task_request_is_reported_to_the_failure_hooks(monkeypatch: pytest.MonkeyPatch):
+    failures: list[Exception] = []
+
+    class FailureRecorder(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, Any],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            failures.append(original_exception)
+
+    proxy = Proxy(scope_context_id_to_key=True)
+    alice_task = await proxy.send(ALICE, "alice secret", contextId="ctx-a")
+    monkeypatch.setattr(litellm, "callbacks", [FailureRecorder()])
+    message = {
+        "role": "user",
+        "messageId": "m-1",
+        "parts": [{"kind": "text", "text": "bob"}],
+        "taskId": alice_task["id"],
+    }
+
+    [reply] = await proxy.call(BOB, "message/send", {"message": message})
+
+    assert reply["error"]["code"] == -32001, reply
+    assert [getattr(failure, "status_code", None) for failure in failures] == [404]
 
 
 def test_another_keys_context_id_comes_back_still_scoped():

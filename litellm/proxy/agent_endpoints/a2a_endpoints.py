@@ -427,11 +427,21 @@ async def _foreign_task_refusal(
     task_id: Final = named_task_id(params, method)
     if principal is None or task_id is None or not isinstance(agent_url, str):
         return None
-    lookup: Final = {"jsonrpc": "2.0", "id": request_id, "method": "tasks/get", "params": {"id": task_id}}
-    task: Final = await _forward_jsonrpc(agent_url, lookup, extra_headers=extra_headers)
-    if owns_task(task.get("result"), principal):
+    if owns_task(await _agent_task(agent_url, task_id, request_id, extra_headers), principal):
         return None
     return _jsonrpc_error(request_id, -32001, "Task not found", 404)
+
+
+async def _agent_task(
+    agent_url: str, task_id: str, request_id: str | int | None, extra_headers: Mapping[str, str] | None
+) -> object:
+    lookup: Final[Mapping[str, object]] = {"jsonrpc": "2.0", "id": request_id, "params": {"id": task_id}}
+    legacy: Final = await _forward_jsonrpc(agent_url, {**lookup, "method": "tasks/get"}, extra_headers=extra_headers)
+    if "result" in legacy:
+        return legacy["result"]
+    # An A2A 1.0 agent may only know the method by its 1.0 name.
+    current: Final = await _forward_jsonrpc(agent_url, {**lookup, "method": "GetTask"}, extra_headers=extra_headers)
+    return current.get("result")
 
 
 async def _a2a_sse_event_source(
@@ -1078,6 +1088,11 @@ async def invoke_agent_a2a(
             agent_extra_headers,
         )
         if foreign_task is not None:
+            await proxy_logging_obj.post_call_failure_hook(
+                user_api_key_dict=user_api_key_auth_for_call,
+                original_exception=HTTPException(status_code=404, detail="Task not found"),
+                request_data=data,
+            )
             return foreign_task
 
         # Route through SDK functions

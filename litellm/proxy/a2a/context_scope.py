@@ -21,7 +21,7 @@ SCOPE_CONTEXT_ID_TO_KEY_PARAM: Final = "scope_context_id_to_key"
 
 # a2a-sdk parses the protobuf field name as well as the JSON name, so a caller could pick either.
 _CONTEXT_ID_KEYS: Final = ("contextId", "context_id")
-_SCOPED_METHODS: Final = frozenset({"message/send", "message/stream", "tasks/list"})
+_TASK_ID_KEYS: Final = ("taskId", "task_id")
 # Message parts and metadata are the caller's and the agent's own data, never protocol ids.
 _OPAQUE_KEYS: Final = frozenset({"parts", "metadata"})
 
@@ -47,16 +47,20 @@ def scope_context(
     principal: Final = caller.api_key or (f"user:{caller.user_id}" if caller.user_id else None)
     if principal is None:
         return ContextScopeRefusal(-32000, 403, "This agent keeps conversations per caller and needs a key or a user")
-    if method not in _SCOPED_METHODS or not is_str_keyed_dict(params):
+    if not is_str_keyed_dict(params):
         return ContextScope(principal=principal, params=params)
     if method == "tasks/list":
         return _scoped_task_list(params, principal)
+    # The task ownership check reads one task id, so the request must not carry a second spelling the agent prefers.
+    if method == "tasks/pushNotificationConfig/set":
+        return ContextScope(principal=principal, params=_with_one_key(params, _TASK_ID_KEYS))
     message: Final = params.get("message")
-    if not is_str_keyed_dict(message):
+    if method not in ("message/send", "message/stream") or not is_str_keyed_dict(message):
         return ContextScope(principal=principal, params=params)
+    one_task_message: Final = _with_one_key(message, _TASK_ID_KEYS)
     # An agent infers the context of a task it already holds, so only a fresh conversation needs a new id.
-    is_fresh_conversation: Final = not message.get("taskId") and not message.get("task_id")
-    scoped_message: Final = _with_scoped_context_id(message, principal, new_context=is_fresh_conversation)
+    is_fresh_conversation: Final = _first_str(one_task_message, _TASK_ID_KEYS) is None
+    scoped_message: Final = _with_scoped_context_id(one_task_message, principal, new_context=is_fresh_conversation)
     return ContextScope(principal=principal, params={**params, "message": scoped_message})
 
 
@@ -88,9 +92,9 @@ def named_task_id(params: object, method: str | None) -> str | None:
         return None
     if method in ("message/send", "message/stream"):
         message: Final = params.get("message")
-        return _first_str(message, ("taskId", "task_id")) if is_str_keyed_dict(message) else None
+        return _first_str(message, _TASK_ID_KEYS) if is_str_keyed_dict(message) else None
     if method == "tasks/pushNotificationConfig/set":
-        return _first_str(params, ("taskId", "task_id"))
+        return _first_str(params, _TASK_ID_KEYS)
     if method is not None and method.startswith("tasks/") and method != "tasks/list":
         return _first_str(params, ("id",))
     return None
@@ -109,6 +113,12 @@ def _scoped_task_list(params: Mapping[str, object], principal: str) -> ContextSc
 
 def _sent_context_id(fields: Mapping[str, object]) -> str | None:
     return _first_str(fields, _CONTEXT_ID_KEYS)
+
+
+def _with_one_key(fields: Mapping[str, object], keys: tuple[str, ...]) -> Mapping[str, object]:
+    value: Final = _first_str(fields, keys)
+    others: Final = {key: field for key, field in fields.items() if key not in keys}
+    return others if value is None else {**others, keys[0]: value}
 
 
 def _first_str(fields: Mapping[str, object], keys: tuple[str, ...]) -> str | None:
