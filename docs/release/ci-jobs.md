@@ -6,7 +6,7 @@ Status of the commands. `xtask zero-python` exists. `xtask strict-scan`, `xtask 
 
 ## Rules that hold for every job
 
-Every cargo command uses `--profile release-fast`. The only test entry is `cargo test --profile release-fast --test test_suite`. The runner is Linux x86_64, because the G7 and G8 samplers read `/proc` and the adr_007 baseline is a Linux topology.
+Every cargo command uses `--release`. The only test entry is `cargo test --release --test test_suite`. The runner is Linux x86_64, because the G7 and G8 samplers read `/proc` and the adr_007 baseline is a Linux topology.
 
 Nobody adds a parameter to `release-gate` to make a job pass. A failing job is fixed in the code, the recordings or the environment. A waiver goes through `docs/parity/waivers.toml` and its approver rules, never through a flag.
 
@@ -39,7 +39,7 @@ Freshness of evidence at cut-over is 72 hours for ordinary live cases and 7 days
 Not a gate. It produces replay samples.
 
 ```
-LITELLM_TEST_MODE=record cargo test --profile release-fast --test test_suite
+LITELLM_TEST_MODE=record cargo test --release --test test_suite
 ```
 
 `record` is as strict as `release` about missing dependencies. The difference is what the live cases do. In `release` mode the replay upstream serves the stored exchanges. In `record` mode the live cases call the real provider and the gateway keeps every outbound request and the raw upstream response. One batch is one provider on one dedicated credential in one closed window (adr_010 section 3). The output is imported with `xtask replay-import`, scanned with `xtask replay-scan`, and reviewed by someone other than the recorder before it counts.

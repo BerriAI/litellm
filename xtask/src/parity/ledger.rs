@@ -113,14 +113,23 @@ fn validate_evidence(evidence: &Evidence) -> Result<(), XtaskError> {
         return Err(invalid("evidence", "empty id"));
     }
     if evidence.rows.is_empty() || evidence.rows.iter().any(|row| blank(row)) {
-        return Err(invalid(&evidence.id, "rows must be a non-empty list of row ids"));
+        return Err(invalid(
+            &evidence.id,
+            "rows must be a non-empty list of row ids",
+        ));
     }
     if evidence.kind.lists_tests() {
         if evidence.tests.is_empty() || evidence.tests.iter().any(|test| blank(test)) {
-            return Err(invalid(&evidence.id, "this kind of evidence must list test ids"));
+            return Err(invalid(
+                &evidence.id,
+                "this kind of evidence must list test ids",
+            ));
         }
     } else if !present(&evidence.artifact) {
-        return Err(invalid(&evidence.id, "this kind of evidence must name an artifact"));
+        return Err(invalid(
+            &evidence.id,
+            "this kind of evidence must name an artifact",
+        ));
     }
     Ok(())
 }
@@ -135,7 +144,10 @@ impl Ledger {
         for evidence in &raw.evidence {
             validate_evidence(evidence)?;
             if !seen.insert(evidence.id.as_str()) {
-                return Err(invalid("ledger", format!("duplicate evidence id `{}`", evidence.id)));
+                return Err(invalid(
+                    "ledger",
+                    format!("duplicate evidence id `{}`", evidence.id),
+                ));
             }
         }
         Ok(Ledger {
@@ -157,16 +169,24 @@ impl Ledger {
             let mut ids: BTreeSet<&String> = BTreeSet::new();
             for entry in &evidence.rows {
                 if let Some(prefix) = entry.strip_suffix('*') {
-                    if !prefix.ends_with(':') || !present(&evidence.reviewer) || !present(&evidence.note) {
+                    if !prefix.ends_with(':')
+                        || !present(&evidence.reviewer)
+                        || !present(&evidence.note)
+                    {
                         return Err(invalid(
                             &evidence.id,
-                            format!("selector `{entry}` needs a `<domain>:*` form with a reviewer and a note"),
+                            format!(
+                                "selector `{entry}` needs a `<domain>:*` form with a reviewer and a note"
+                            ),
                         ));
                     }
                     let before = ids.len();
                     ids.extend(inventory_ids.iter().filter(|id| id.starts_with(prefix)));
                     if ids.len() == before {
-                        return Err(invalid(&evidence.id, format!("selector `{entry}` matches no row")));
+                        return Err(invalid(
+                            &evidence.id,
+                            format!("selector `{entry}` matches no row"),
+                        ));
                     }
                 } else if let Some(id) = inventory_ids.get(entry) {
                     ids.insert(id);
@@ -185,14 +205,26 @@ impl Ledger {
 pub fn parse_waivers(text: &str) -> Result<Vec<Waiver>, XtaskError> {
     let raw: RawWaivers = toml::from_str(text).map_err(|err| invalid("waivers", err))?;
     for waiver in &raw.waiver {
-        let fields = [&waiver.row, &waiver.reason, &waiver.proposer, &waiver.approver, &waiver.anchor];
+        let fields = [
+            &waiver.row,
+            &waiver.reason,
+            &waiver.proposer,
+            &waiver.approver,
+            &waiver.anchor,
+        ];
         if fields.iter().any(|field| blank(field)) {
-            return Err(invalid("waivers", format!("waiver for `{}` has an empty field", waiver.row)));
+            return Err(invalid(
+                "waivers",
+                format!("waiver for `{}` has an empty field", waiver.row),
+            ));
         }
         if waiver.proposer == waiver.approver {
             return Err(invalid(
                 "waivers",
-                format!("waiver for `{}` is proposed and approved by the same person", waiver.row),
+                format!(
+                    "waiver for `{}` is proposed and approved by the same person",
+                    waiver.row
+                ),
             ));
         }
     }
@@ -215,7 +247,10 @@ pub fn parse_approvers(text: &str, strict: bool) -> Result<Approvers, XtaskError
         }
     }
     if strict && raw.approvers.is_empty() {
-        return Err(invalid("approvers", "the approver list is empty and strict mode fails closed"));
+        return Err(invalid(
+            "approvers",
+            "the approver list is empty and strict mode fails closed",
+        ));
     }
     Ok(Approvers(raw.approvers))
 }

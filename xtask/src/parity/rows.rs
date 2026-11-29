@@ -174,8 +174,16 @@ fn a1_rows(design: &str) -> Result<Vec<Row>, XtaskError> {
         .rows
         .iter()
         .map(|cells| {
-            let [provider, _family, _endpoints, _auth, _diff, _krate, credentials, status] =
-                cells.as_slice()
+            let [
+                provider,
+                _family,
+                _endpoints,
+                _auth,
+                _diff,
+                _krate,
+                credentials,
+                status,
+            ] = cells.as_slice()
             else {
                 return Err(XtaskError::Parity(format!(
                     "appendix A.1 row has {} cells instead of 8",
@@ -213,7 +221,9 @@ fn a2_domain_chunks<'a>(lines: &[&'a str]) -> Vec<(&'a str, Vec<&'a str>)> {
     chunks
 }
 
-fn a2_rows(lines: &[&str]) -> Result<(Vec<Row>, Vec<(u8, usize)>), XtaskError> {
+type DomainCounts = Vec<(u8, usize)>;
+
+fn a2_rows(lines: &[&str]) -> Result<(Vec<Row>, DomainCounts), XtaskError> {
     let mut rows = Vec::new();
     let mut counts = Vec::new();
     for (heading, body) in a2_domain_chunks(lines) {
@@ -263,7 +273,9 @@ pub fn extract_a1_a2(design: &str) -> Result<Inventory, XtaskError> {
                 .and_then(|(_, rest)| rest.split_once('`'))
                 .map(|(commit, _)| commit.to_owned())
         })
-        .ok_or_else(|| XtaskError::Parity("appendix A.2 does not name a baseline commit".to_owned()))?;
+        .ok_or_else(|| {
+            XtaskError::Parity("appendix A.2 does not name a baseline commit".to_owned())
+        })?;
     Ok(Inventory {
         rows,
         a2_domain_counts,
