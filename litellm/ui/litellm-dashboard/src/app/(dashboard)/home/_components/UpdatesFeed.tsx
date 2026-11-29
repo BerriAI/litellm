@@ -11,9 +11,7 @@ export const BLOG_URL = "https://docs.litellm.ai/blog";
 const MAX_ROWS = 6;
 const DAY_MS = 86_400_000;
 
-const relativeTime = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
-
-export const formatRelativeDate = (isoDate: string, now: Date = new Date()): string => {
+const formatRelativeDate = (isoDate: string, relativeTime: Intl.RelativeTimeFormat, now: Date = new Date()): string => {
   const published = new Date(`${isoDate}T00:00:00`);
   if (Number.isNaN(published.getTime())) return isoDate;
   const days = Math.max(0, Math.round((now.getTime() - published.getTime()) / DAY_MS));
@@ -34,12 +32,13 @@ const Row = ({ children }: { children: React.ReactNode }) => (
 
 /** Latest posts from the LiteLLM blog RSS feed, via /public/litellm_blog_posts, one row per post. */
 export default function UpdatesFeed({ className }: { className?: string }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const disabled = useDisableBlogPosts();
   const { data, isLoading, isError, refetch } = useBlogPosts();
   if (disabled) return null;
 
   const posts = data?.posts.slice(0, MAX_ROWS) ?? [];
+  const relativeTime = new Intl.RelativeTimeFormat(i18n.language, { numeric: "auto" });
 
   return (
     <section aria-labelledby="home-updates-title" data-testid="home-updates" className={className}>
@@ -78,7 +77,7 @@ export default function UpdatesFeed({ className }: { className?: string }) {
         <ol className="m-0 list-none p-0">
           {posts.map((post: BlogPost) => (
             <Row key={post.url}>
-              <span className="text-xs text-muted-foreground">{formatRelativeDate(post.date)}</span>
+              <span className="text-xs text-muted-foreground">{formatRelativeDate(post.date, relativeTime)}</span>
               <a
                 href={post.url}
                 target="_blank"

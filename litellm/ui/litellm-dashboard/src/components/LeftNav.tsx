@@ -768,7 +768,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
           <ChevronRight
             className={cn(
               "size-4 shrink-0 transition-transform group-data-[collapsible=icon]:hidden",
-              open && "rotate-90",
+              open ? "rotate-90" : "rtl:rotate-180",
             )}
           />
         </CollapsibleTrigger>
@@ -799,7 +799,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
         <SidebarGroup className="gap-1 px-3 pt-3 pb-1">
           <ViewSwitcher
             collapsed={collapsed}
-            className="h-9 w-full max-w-none justify-start shadow-none group-data-[collapsible=icon]:size-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 [&_[data-slot=workspace-label]]:flex-1 [&_[data-slot=workspace-label]]:text-left group-data-[collapsible=icon]:[&_[data-slot=workspace-label]]:hidden"
+            className="h-9 w-full max-w-none justify-start shadow-none group-data-[collapsible=icon]:size-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 [&_[data-slot=workspace-label]]:flex-1 [&_[data-slot=workspace-label]]:text-start group-data-[collapsible=icon]:[&_[data-slot=workspace-label]]:hidden"
           />
           {!inLensWorkspace && <AriaSidebarLink active={currentRoute === "aria"} />}
         </SidebarGroup>

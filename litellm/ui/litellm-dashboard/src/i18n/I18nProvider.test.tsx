@@ -5,7 +5,7 @@ import { I18nextProvider, initReactI18next, useTranslation } from "react-i18next
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LanguageGate } from "./I18nProvider";
-import { Locales, Messages } from "./languages";
+import { LOCALES, Locales, Messages } from "./languages";
 import en from "./locales/en.json";
 
 const JAPANESE_LOGOUT = "ログアウト";
@@ -50,6 +50,7 @@ const renderGate = (stored: string | null, locales: Locales) => {
 
 afterEach(() => {
   document.documentElement.lang = "en";
+  document.documentElement.removeAttribute("dir");
   vi.restoreAllMocks();
 });
 
@@ -61,6 +62,15 @@ describe("LanguageGate", () => {
     expect(screen.getByTestId("logout-read-once")).toHaveTextContent(JAPANESE_LOGOUT);
     expect(screen.getByTestId("change-password")).toHaveTextContent(en.shell.sidebarAccountMenu.changePassword);
     expect(document.documentElement.lang).toBe("ja");
+    expect(document.documentElement.dir).toBe("ltr");
+  });
+
+  it("loads Egyptian Arabic and switches the document to right-to-left", async () => {
+    renderGate("ar-EG", LOCALES);
+
+    expect(await screen.findByTestId("logout")).toHaveTextContent("سجّل خروج");
+    expect(document.documentElement.lang).toBe("ar-EG");
+    expect(document.documentElement.dir).toBe("rtl");
   });
 
   it.each([null, "en", "fr"])("shows English without loading anything when the stored value is %j", (stored) => {
@@ -70,6 +80,7 @@ describe("LanguageGate", () => {
     expect(screen.getByTestId("logout")).toHaveTextContent(en.shell.sidebarAccountMenu.logout);
     expect(load).not.toHaveBeenCalled();
     expect(document.documentElement.lang).toBe("en");
+    expect(document.documentElement).not.toHaveAttribute("dir");
   });
 
   it("falls back to English when the translations fail to load", async () => {
@@ -78,5 +89,6 @@ describe("LanguageGate", () => {
 
     expect(await screen.findByTestId("logout")).toHaveTextContent(en.shell.sidebarAccountMenu.logout);
     expect(document.documentElement.lang).toBe("en");
+    expect(document.documentElement).not.toHaveAttribute("dir");
   });
 });

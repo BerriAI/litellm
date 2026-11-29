@@ -1,5 +1,6 @@
 "use client";
 
+import { DirectionProvider } from "@base-ui/react/direction-provider";
 import type { i18n as I18n } from "i18next";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { I18nextProvider } from "react-i18next";
@@ -37,12 +38,17 @@ export function LanguageGate({ i18n, locales, store, children }: LanguageGatePro
       })
       .then(() => {
         document.documentElement.lang = language;
+        document.documentElement.dir = i18n.dir(language);
       })
       .catch((error: unknown) => console.warn(`Couldn't load the "${language}" translations`, error))
       .finally(() => setSettled(language));
   }, [i18n, language, locales]);
 
-  return language === settled ? children : <LoadingScreen />;
+  return language === settled ? (
+    <DirectionProvider direction={i18n.dir()}>{children}</DirectionProvider>
+  ) : (
+    <LoadingScreen />
+  );
 }
 
 export default function I18nProvider({ children }: { children: React.ReactNode }) {

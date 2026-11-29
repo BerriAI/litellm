@@ -166,7 +166,7 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
       <PopoverTrigger
         className={cn(
           "flex w-full items-center rounded-lg border border-transparent transition-colors hover:bg-sidebar-accent",
-          collapsed ? "justify-center px-0 py-1" : "gap-2.5 px-2 py-1.5 text-left",
+          collapsed ? "justify-center px-0 py-1" : "gap-2.5 px-2 py-1.5 text-start",
         )}
         aria-label={triggerLabel}
         title={collapsed ? displayName : undefined}

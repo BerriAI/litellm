@@ -1,11 +1,14 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import i18next from "i18next";
+import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DailyActivityAggregatedResponse } from "@/components/UsagePage/dailyActivityApi";
 import { EMPTY_DAILY_ACTIVITY_METADATA } from "@/components/UsagePage/dailyActivityApi";
 import { all_admin_roles } from "@/utils/roles";
 import { LiteAdminFrame } from "@/components/liteadmin/LiteAdmin";
+import ar from "@/i18n/locales/ar-EG.json";
 import HomePage from "./HomePage";
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
@@ -105,10 +108,10 @@ const activity: DailyActivityAggregatedResponse = {
   },
 };
 
-const renderHome = () =>
+const renderHome = (page = <HomePage />) =>
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-      <HomePage />
+      {page}
     </QueryClientProvider>,
   );
 
@@ -123,6 +126,7 @@ describe("HomePage", () => {
     vi.stubGlobal("fetch", vi.fn(fakeFetch));
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -234,5 +238,20 @@ describe("HomePage", () => {
     const updates = screen.getByTestId("home-updates");
     expect(await within(updates).findByRole("link", { name: /post one/i })).toHaveAttribute("href", "https://x/1");
     expect(fetch).toHaveBeenCalledWith("http://proxy.test/public/litellm_blog_posts");
+  });
+
+  it("formats update dates in the chosen dashboard language", async () => {
+    vi.setSystemTime(new Date(2026, 9, 12, 9));
+    blogPosts.posts = [post("Post one", "2026-10-09")];
+    const locale = i18next.createInstance();
+    await locale.init({ lng: "ar-EG", resources: { "ar-EG": { translation: ar } } });
+    renderHome(
+      <I18nextProvider i18n={locale}>
+        <HomePage />
+      </I18nextProvider>,
+    );
+
+    const elapsed = new Intl.RelativeTimeFormat("ar-EG", { numeric: "auto" }).format(-3, "day");
+    expect(await within(screen.getByTestId("home-updates")).findByText(elapsed)).toBeInTheDocument();
   });
 });

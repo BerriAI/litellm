@@ -26,6 +26,10 @@ describe("supportedLanguages", () => {
 });
 
 describe("language names", () => {
+  it("names Egyptian Arabic in Arabic", () => {
+    expect(nativeName("ar-EG")).toBe("العربية (مصر)");
+  });
+
   it("names a language in itself, starting with a capital letter", () => {
     const spanish = nativeName("es");
 
