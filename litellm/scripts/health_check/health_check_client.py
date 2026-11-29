@@ -390,14 +390,8 @@ class LiteLLMHealthCheckClient:
         print(f"Unhealthy: {unhealthy_count}", file=sys.stderr)
         print(f"{'='*60}\n", file=sys.stderr)
 
-        # Exit with non-zero code if any models are unhealthy
-        if unhealthy_count > 0:
-            sys.exit(1)
-        else:
-            sys.exit(0)
 
-
-async def main():
+async def main() -> int:
     """Main entry point."""
     base_url = os.environ.get("LITELLM_BASE_URL", "http://localhost:4000")
     api_key = os.environ["LITELLM_API_KEY"]
@@ -450,7 +444,8 @@ async def main():
 
     results = await client.run_health_checks(models=models, models_only=models_only)
     client.print_results(results, json_output=json_output)
+    return int(any(not result.get("healthy") for result in results.values()))
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))
