@@ -946,9 +946,7 @@ class ChunkProcessor:
             elif isinstance(usage_chunk.prompt_tokens_details, PromptTokensDetailsWrapper):
                 prompt_tokens_details = usage_chunk.prompt_tokens_details
             elif hasattr(usage_chunk.prompt_tokens_details, "model_dump"):
-                prompt_tokens_details = PromptTokensDetailsWrapper(
-                    **usage_chunk.prompt_tokens_details.model_dump()
-                )
+                prompt_tokens_details = PromptTokensDetailsWrapper(**usage_chunk.prompt_tokens_details.model_dump())
             elif hasattr(usage_chunk.prompt_tokens_details, "dict"):
                 prompt_tokens_details = PromptTokensDetailsWrapper(**usage_chunk.prompt_tokens_details.dict())
             elif hasattr(usage_chunk.prompt_tokens_details, "__dict__"):
