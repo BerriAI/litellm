@@ -7,6 +7,7 @@
 mod asked;
 mod caching;
 mod checked;
+pub mod deployment_row;
 mod error;
 mod group_usage;
 mod headers;
