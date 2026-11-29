@@ -1,8 +1,9 @@
 //! Whether an MCP server the proxy stores forwards a caller's header upstream through its
 //! `extra_headers`, which Python's `upstream_credential_headers` then drops from every logged copy
-//! of a request's headers. The native app logs those headers as sent, so `admit` leaves s3_v2 to
-//! Python while one does. It is read at boot and again on `reload_mcp_servers_job`'s interval, and
-//! a read that fails counts as forwarding.
+//! of a request's headers. The native app logs those headers as sent, so `admit` leaves a callback
+//! that reads `HostFact::McpHeaderNames` to Python while one does. It is read at boot and again on
+//! `reload_mcp_servers_job`'s interval. A read that fails counts as forwarding, and so does a
+//! database the gateway cannot read at all.
 
 use std::{
     sync::{
@@ -19,6 +20,7 @@ use crate::periodic::PeriodicJob;
 /// What the last read found, shared by every `admit` built over the same state.
 #[derive(Clone, Default)]
 pub struct McpServers {
+    /// Whether a stored server forwards a header, or may, since the servers could not be read.
     forwards_headers: Arc<AtomicBool>,
     refresh: Option<Arc<PeriodicJob>>,
 }
@@ -49,6 +51,15 @@ impl McpServers {
         }
     }
 
+    /// Over a database the proxy reads and the gateway cannot, so what its servers forward is
+    /// never known.
+    pub(crate) fn unread() -> Self {
+        Self {
+            forwards_headers: Arc::new(AtomicBool::new(true)),
+            refresh: None,
+        }
+    }
+
     /// As though the last read found `forwards_headers`, with nothing read again.
     #[cfg(test)]
     pub(crate) fn found(forwards_headers: bool) -> Self {
@@ -58,6 +69,7 @@ impl McpServers {
         }
     }
 
+    /// Whether a stored server forwards a header, or might.
     pub(crate) fn forward_headers(&self) -> bool {
         self.forwards_headers.load(Ordering::Relaxed)
     }
@@ -75,7 +87,7 @@ async fn any_server_forwards_headers(repository: &McpServerRepository) -> bool {
         .any_server_forwards_headers()
         .await
         .inspect_err(|error| {
-            tracing::warn!(%error, "the stored MCP servers could not be read, so s3_v2 goes to Python");
+            tracing::warn!(%error, "the stored MCP servers could not be read, so a callback that logs headers goes to Python");
         })
         .unwrap_or(true)
 }

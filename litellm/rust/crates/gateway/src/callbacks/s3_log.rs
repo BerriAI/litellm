@@ -1,7 +1,9 @@
 //! The config's `s3_v2` callback, `S3Logger` of litellm/integrations/s3_v2.py: the
 //! `litellm-callbacks-s3-log` sink Python runs behind it, built here from `litellm.s3_callback_params`
 //! and the constants `S3Logger()` reads from litellm/constants.py, and flushed every
-//! `DEFAULT_S3_FLUSH_INTERVAL_SECONDS` as its `_periodic_flush` does, and at shutdown.
+//! `DEFAULT_S3_FLUSH_INTERVAL_SECONDS` as its `_periodic_flush` does, and at shutdown. The sink is
+//! held by the [`FlushSupervisor`] under what it was built from, so a reload that changes none of
+//! it keeps the sink and its queue.
 //!
 //! What only the Python host answers is named by [`python_hosted`], so admit sends a config that
 //! sets it to Python: a web identity token, which Python reads through `get_secret`, the base64
@@ -23,7 +25,11 @@ use litellm_secrets::SecretResolver;
 use litellm_tracing::Logger;
 use serde_json::{Map, Value};
 
-use super::{Registered, RetiredFlushes};
+use super::{
+    Registered,
+    flushing::{BatchedSink, FlushSupervisor, SinkKey},
+    registration::{Batching, Registration, S3_LOG_READS, S3_LOG_SPELLINGS},
+};
 use crate::{Error, Resources};
 
 /// The `litellm_settings` key `S3Logger()` reads its params from.
@@ -49,20 +55,37 @@ impl Host for GatewayHost {
     }
 }
 
-/// Whether the config's `callbacks` names `s3_v2`, and how often.
-fn named(config: &Config) -> usize {
-    config
-        .litellm_settings
-        .callbacks
-        .iter()
-        .flatten()
-        .filter(|callback| callback.as_str() == Some(NAME))
-        .count()
+/// How long a sink a reload replaced is given to send what it still queues.
+const DRAIN_WITHIN: Duration = Duration::from_secs(30);
+
+pub(crate) fn registration(environment: &Environment) -> Registration {
+    Registration {
+        spellings: S3_LOG_SPELLINGS,
+        reads: S3_LOG_READS,
+        batching: Some(Batching {
+            every: Duration::from_secs(environment.s3_flush_interval_seconds().max(1)),
+            drain_within: DRAIN_WITHIN,
+        }),
+    }
 }
 
-/// Whether the config's callbacks name `s3_v2`, which logs each call's payload.
-pub(crate) fn is_named(config: &Config) -> bool {
-    named(config) > 0
+/// How often the config names the `s3_v2` the gateway serves.
+fn named(config: &Config) -> usize {
+    registration(&Environment::default()).named(config)
+}
+
+impl BatchedSink for S3Log {
+    fn flush(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        ErasedCallback::flush(self)
+    }
+
+    fn queued(&self) -> usize {
+        self.queued_keys().len()
+    }
+
+    fn callback(self: Arc<Self>) -> Arc<dyn ErasedCallback> {
+        self
+    }
 }
 
 /// `litellm.s3_callback_params` as `_resolved_params` reads it, an empty mapping when it is unset.
@@ -177,19 +200,34 @@ async fn region_from_environment(
         .map(|region| region.expose().to_owned()))
 }
 
-/// The `s3_v2` callback of a config that names it, flushed on its interval, and nothing for any
-/// other config.
+/// The `s3_v2` callback of a config that names it, and nothing for any other config. The sink is
+/// the one `flushes` already holds when a config before this one built it from the same params,
+/// constants, region, HTTP settings and `environment_variables`.
 pub(crate) async fn build(
     config: &Config,
     resources: &Resources,
     environment: &Environment,
-    retired: &RetiredFlushes,
+    flushes: &FlushSupervisor,
 ) -> Result<Option<Registered>, Error> {
     if named(config) == 0 {
         return Ok(None);
     }
     let params = params(config).unwrap_or_default();
     let constants = constants(environment);
+    let region_from_environment = region_from_environment(&params, &resources.secrets).await?;
+    let Some(batching) = registration(environment).batching else {
+        return Ok(None);
+    };
+    let key = SinkKey {
+        name: NAME,
+        settings: format!(
+            "{params:?}{constants:?}{region_from_environment:?}{batching:?}{:?}{:?}",
+            resources.http, config.environment_variables
+        ),
+    };
+    if let Some(held) = flushes.held(&key) {
+        return Ok(Some(Registered::batched(held)));
+    }
     let client = |connect_timeout_seconds: f64| {
         resources.core.pool.client(
             &HttpClientConfig {
@@ -209,15 +247,10 @@ pub(crate) async fn build(
         backoff: Arc::new(python_backoff),
         host: Arc::new(GatewayHost),
         cold_storage_is_s3_v2: false,
-        region_from_environment: region_from_environment(&params, &resources.secrets).await?,
+        region_from_environment,
         logger: Logger::current(),
     });
-    let every = Duration::from_secs(environment.s3_flush_interval_seconds().max(1));
-    Ok(Some(Registered::flushed_every(
-        sink as Arc<dyn ErasedCallback>,
-        every,
-        retired,
-    )))
+    Ok(Some(Registered::batched(flushes.hold(key, sink, batching))))
 }
 
 #[cfg(test)]
@@ -317,7 +350,7 @@ mod tests {
             &config,
             &resources,
             &Environment::default(),
-            &RetiredFlushes::default(),
+            &FlushSupervisor::default(),
         )
         .await
         .unwrap();

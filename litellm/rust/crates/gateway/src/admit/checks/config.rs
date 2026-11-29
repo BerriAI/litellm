@@ -3,11 +3,9 @@
 //! key the config types do not name is always named.
 
 use axum::http::request::Parts;
-use litellm_callbacks_model_capacity::NAME as MODEL_CAPACITY;
-use litellm_callbacks_s3_log::NAME as S3_LOG;
 use litellm_config::{
     Config, Environment, GeneralSettings, LiteLlmSettings, PriorityReservationSettings,
-    RouterSettings, Value,
+    RouterSettings,
     db::switches::{DbObject, SupportedDbObjects},
 };
 
@@ -15,7 +13,14 @@ use super::{
     Admit, Reason, Refused,
     fields::{IsSet, other, unknown},
 };
-use crate::{StoredConfig, callbacks::s3_log, stored::holds};
+use crate::{
+    StoredConfig,
+    callbacks::{
+        registration::{self, HostFact},
+        s3_log,
+    },
+    stored::holds,
+};
 
 const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
@@ -79,11 +84,12 @@ fn stored_objects(admit: &Admit) -> impl Iterator<Item = Box<str>> + '_ {
         })
 }
 
-/// s3_v2 while a stored MCP server forwards a caller's header upstream, which Python drops from the
-/// headers s3_v2 logs and the native app does not know to, unless
+/// A callback that reads `HostFact::McpHeaderNames` while a stored MCP server forwards a caller's
+/// header upstream, or may in a database the gateway cannot read. Python drops such a header from
+/// the headers the callback logs and the native app does not know to, unless
 /// `general_settings.supported_db_objects` leaves the stored servers out.
 fn forwarded_mcp_headers(admit: &Admit) -> Option<Box<str>> {
-    (s3_log::is_named(&admit.config)
+    (registration::reads(&admit.config, HostFact::McpHeaderNames)
         && admit.mcp_servers.forward_headers()
         && SupportedDbObjects::of(&admit.config.general_settings).loads(DbObject::Mcp))
     .then(|| "LiteLLM_MCPServerTable.extra_headers".into())
@@ -112,6 +118,7 @@ fn unhonored<'a>(
         .chain(general(config))
         .chain(router(&config.router_settings))
         .chain(litellm(config))
+        .chain(registration::unserved(config))
         .chain(s3_log::python_hosted(config, environment))
         .chain(sections(config))
 }
@@ -388,14 +395,6 @@ fn unkept(config: &Config) -> bool {
             || config.router_settings.request_timeout.is_some())
 }
 
-/// A callback other than `dynamic_rate_limiter_v3` and `s3_v2`, the ones the native app runs.
-fn other_callbacks(callbacks: &Option<Vec<Value>>) -> bool {
-    callbacks
-        .iter()
-        .flatten()
-        .any(|callback| !matches!(callback.as_str(), Some(MODEL_CAPACITY | S3_LOG)))
-}
-
 /// A per-model limit that borrows a model's idle capacity, which the dynamic rate limiter holds
 /// tokens for before the call. The native app serves no caller that holds one.
 fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
@@ -409,10 +408,10 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 
 /// `drop_params` and `reasoning_auto_summary` are honored whichever of the config and its
 /// variable set them, `request_timeout` unless it is [`unkept`], and
-/// `use_chat_completions_url_for_anthropic_messages` is [`messages_only`]. `callbacks` is honored
-/// when it names only the dynamic rate limiter, which reads `priority_reservation` and its
-/// settings, and `s3_v2`, whose `s3_callback_params` are honored unless
-/// [`s3_log::python_hosted`] names them. The others the native app does not read only shape
+/// `use_chat_completions_url_for_anthropic_messages` is [`messages_only`]. The three callback
+/// lists are left to [`registration::unserved`]. The dynamic rate limiter reads
+/// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
+/// unless [`s3_log::python_hosted`] names them. The others the native app does not read only shape
 /// another route or the UI.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
@@ -443,9 +442,9 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         num_retries,
         cache,
         cache_params,
-        callbacks,
-        success_callback,
-        failure_callback,
+        callbacks: _,
+        success_callback: _,
+        failure_callback: _,
         anthropic_prompt_caching_ttl,
         model_cost_map_url,
         anthropic_beta_headers_url,
@@ -456,14 +455,11 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         [
             num_retries,
             cache_params,
-            success_callback,
-            failure_callback,
             anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
         ],
         on: [cache, modify_params, enable_anthropic_prompt_caching],
         by: [
-            callbacks => other_callbacks,
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
             model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config)
@@ -551,27 +547,37 @@ mod tests {
     #[rstest]
     #[case::s3_v2_beside_a_forwarding_server(
         "litellm_settings:\n  callbacks: [s3_v2]\n",
-        true,
+        McpServers::found(true),
         Some("LiteLLM_MCPServerTable.extra_headers")
     )]
     #[case::s3_v2_beside_servers_forwarding_nothing(
         "litellm_settings:\n  callbacks: [s3_v2]\n",
-        false,
+        McpServers::found(false),
         None
     )]
-    #[case::no_s3_v2("model_list: []\n", true, None)]
+    #[case::s3_v2_over_a_database_the_gateway_cannot_read(
+        "litellm_settings:\n  callbacks: [s3_v2]\n",
+        McpServers::unread(),
+        Some("LiteLLM_MCPServerTable.extra_headers")
+    )]
+    #[case::s3_v2_with_no_database(
+        "litellm_settings:\n  callbacks: [s3_v2]\n",
+        McpServers::default(),
+        None
+    )]
+    #[case::no_s3_v2("model_list: []\n", McpServers::found(true), None)]
     #[case::stored_servers_left_out(
         "litellm_settings:\n  callbacks: [s3_v2]\ngeneral_settings:\n  supported_db_objects: [models]\n",
-        true,
+        McpServers::found(true),
         None
     )]
     fn a_stored_mcp_server_forwarding_headers_sends_s3_v2_to_python(
         #[case] yaml: &str,
-        #[case] forwards_headers: bool,
+        #[case] mcp_servers: McpServers,
         #[case] over: Option<&str>,
     ) {
         let admit = Admit {
-            mcp_servers: McpServers::found(forwards_headers),
+            mcp_servers,
             ..Admit::over(&Config::from_yaml(yaml).unwrap(), vec![])
         };
         assert_eq!(forwarded_mcp_headers(&admit).as_deref(), over);

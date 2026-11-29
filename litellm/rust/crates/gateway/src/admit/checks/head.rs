@@ -8,7 +8,7 @@ use axum::http::{
 use litellm_config::LiteLlmSettings;
 
 use super::{Admit, Reason, Refused, config::messages_only};
-use crate::callbacks::s3_log;
+use crate::callbacks::registration::{self, HostFact};
 
 const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
@@ -27,7 +27,8 @@ pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
 /// With `use_x_forwarded_for` off, the client's address is the one Python's server resolved, which
 /// reads `x-forwarded-for` from a peer the operator trusts, and the native app does not know that
 /// trust. So a request that sends the header is left to Python when its address decides
-/// anything: the address `allowed_ips` checks, or the `requester_ip_address` `s3_v2` logs.
+/// anything: the address `allowed_ips` checks, or the one a callback that reads
+/// `HostFact::TrustedClientAddress` logs.
 pub(super) fn forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
     if admit.config.general_settings.use_x_forwarded_for
         || !request.headers.contains_key(FORWARDED_FOR)
@@ -40,7 +41,7 @@ pub(super) fn forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
             "general_settings.allowed_ips",
         ));
     }
-    s3_log::is_named(&admit.config)
+    registration::reads(&admit.config, HostFact::TrustedClientAddress)
         .then(|| Reason::new(Refused::Headers, "litellm_settings.callbacks"))
 }
 

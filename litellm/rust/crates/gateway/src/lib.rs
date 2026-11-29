@@ -23,8 +23,9 @@ mod stored;
 mod test_support;
 pub use admit::{Admit, Reason, Refused};
 pub use callbacks::{
-    Callbacks, Registered, RetiredFlushes, Unregistrable,
+    Callbacks, Registered, Unregistrable,
     budget_check::BudgetCheck,
+    flushing::FlushSupervisor,
     model_capacity::{self, ModelCapacity},
     parallel_request_limiter::{self, KeyLimiter},
     spend_log::{SpendLog, SpendLogs},
@@ -122,15 +123,15 @@ pub async fn build_inference(
         redis,
         counters,
         spend_log,
-        &RetiredFlushes::default(),
+        &FlushSupervisor::default(),
     )
     .await
 }
 
 /// [`build_inference`] over the routing state and the limiters' counters a previous config's
 /// inference counted in, and its spend log callback, so a new config keeps its cooldowns, rate
-/// limit windows and queued spend logs. The last flush of a batching callback this config
-/// registers is kept in `retired` once the config is replaced.
+/// limit windows and queued spend logs. A batching callback this config registers is flushed by
+/// `flushes`, which keeps its sink for the next config that builds the same one.
 #[expect(
     clippy::too_many_arguments,
     reason = "what a new config keeps of the previous one"
@@ -143,7 +144,7 @@ pub(crate) async fn inference_over(
     redis: &RedisClients,
     counters: Arc<RateLimits>,
     spend_log: Option<&SpendLog>,
-    retired: &RetiredFlushes,
+    flushes: &FlushSupervisor,
 ) -> Result<Inference, Error> {
     let catalog = Catalog::parse(BUNDLED_REGISTRY)?.value;
     let router = boot::router(config).await?;
@@ -161,7 +162,7 @@ pub(crate) async fn inference_over(
         ModelCapacity::new(read, counters, active, router.clone())
     });
     let budget_check = spend_log.map(|spend_log| spend_log.budget_check(free));
-    let s3_log = callbacks::s3_log::build(config, resources, variables, retired).await?;
+    let s3_log = callbacks::s3_log::build(config, resources, variables, flushes).await?;
     let configured = in_config_order(
         config,
         model_capacity

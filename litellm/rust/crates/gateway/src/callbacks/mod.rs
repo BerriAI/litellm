@@ -9,19 +9,18 @@
 pub mod budget_check;
 pub(crate) mod budgets;
 mod fields;
+pub mod flushing;
 pub mod hosted;
 pub mod model_capacity;
 pub mod parallel_request_limiter;
 pub mod payloads;
+pub mod registration;
 pub mod s3_log;
 pub mod spend_log;
 mod spend_log_input;
 pub mod standard_logging;
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
 use axum::http::StatusCode;
 use litellm_callbacks::{
@@ -36,13 +35,12 @@ use litellm_gateway_inference::{
 };
 use litellm_router_core::Router;
 use litellm_standard_logging::StandardLoggingPayload;
-use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use strum::VariantArray;
-use tokio::{sync::oneshot, task::JoinHandle};
 
 use self::{
     fields::FROM_THE_PAYLOAD,
+    flushing::Held,
     hosted::Answers,
     payloads::{Logged, LoggingPayloads},
 };
@@ -126,84 +124,8 @@ pub struct Registered {
     from_caller: Option<FromCaller>,
     /// What answers the callback's host calls, for a callback that makes them.
     host: Option<Arc<dyn Answers>>,
-    /// The schedule a callback that batches what it logs is flushed on, for as long as it is
-    /// registered.
-    _flushing: Option<FlushLoop>,
-}
-
-/// Flushes a callback every interval from when it is made, and once more when it is dropped, so
-/// what the callback still holds of the calls of a config the gateway no longer serves is sent.
-/// That last flush is handed to `retired`, which shutdown waits out.
-struct FlushLoop {
-    stop: Option<oneshot::Sender<()>>,
-    flushing: Option<JoinHandle<()>>,
-    retired: RetiredFlushes,
-}
-
-impl FlushLoop {
-    fn start(callback: Arc<dyn ErasedCallback>, every: Duration, retired: RetiredFlushes) -> Self {
-        let (stop, mut stopped) = oneshot::channel::<()>();
-        let flushing = litellm_call_scope::spawn_detached(async move {
-            loop {
-                tokio::select! {
-                    () = tokio::time::sleep(every) => callback.flush().await,
-                    _ = &mut stopped => {
-                        callback.flush().await;
-                        return;
-                    }
-                }
-            }
-        });
-        Self {
-            stop: Some(stop),
-            flushing: Some(flushing),
-            retired,
-        }
-    }
-}
-
-impl Drop for FlushLoop {
-    fn drop(&mut self) {
-        drop(self.stop.take());
-        if let Some(flushing) = self.flushing.take() {
-            self.retired.retire(flushing);
-        }
-    }
-}
-
-/// How long shutdown waits for the last flushes of the callbacks a replaced config registered.
-const RETIRED_FLUSH_DEADLINE: Duration = Duration::from_secs(30);
-
-/// The last flushes of the callbacks of every config the gateway replaced, kept for the life of
-/// the process so shutdown waits for them as it waits for the current config's own flush.
-#[derive(Clone, Default)]
-pub struct RetiredFlushes(Arc<Mutex<Vec<JoinHandle<()>>>>);
-
-impl RetiredFlushes {
-    fn retire(&self, flushing: JoinHandle<()>) {
-        let mut retired = self.0.lock();
-        retired.retain(|flushing| !flushing.is_finished());
-        retired.push(flushing);
-    }
-
-    /// Waits for every retired flush to finish, for up to [`RETIRED_FLUSH_DEADLINE`].
-    pub async fn finish(&self) {
-        self.finish_within(RETIRED_FLUSH_DEADLINE).await;
-    }
-
-    async fn finish_within(&self, deadline: Duration) {
-        let retired = std::mem::take(&mut *self.0.lock());
-        let pending = retired.len();
-        if tokio::time::timeout(deadline, futures_util::future::join_all(retired))
-            .await
-            .is_err()
-        {
-            tracing::error!(
-                pending,
-                "shutdown gave up on the last flush of a replaced config's callbacks"
-            );
-        }
-    }
+    /// The sink a batching callback logs to, held for as long as this config is served.
+    _held: Option<Arc<Held>>,
 }
 
 impl Registered {
@@ -212,20 +134,15 @@ impl Registered {
             callback,
             from_caller: None,
             host: Some(host),
-            _flushing: None,
+            _held: None,
         }
     }
 
-    /// `callback`, flushed every `every` while it is registered and once more after, as the
-    /// proxy's `CustomBatchLogger` runs `periodic_flush`. That last flush is kept in `retired`.
-    pub fn flushed_every(
-        callback: Arc<dyn ErasedCallback>,
-        every: Duration,
-        retired: &RetiredFlushes,
-    ) -> Self {
+    /// The callback of a sink the [`FlushSupervisor`] flushes.
+    pub fn batched(held: Arc<Held>) -> Self {
         Self {
-            _flushing: Some(FlushLoop::start(callback.clone(), every, retired.clone())),
-            ..Self::from(callback)
+            _held: Some(held.clone()),
+            ..Self::from(held.callback())
         }
     }
 
@@ -238,7 +155,7 @@ impl Registered {
             callback,
             from_caller: Some(Box::new(move |identity| Arc::new(state(identity)))),
             host: None,
-            _flushing: None,
+            _held: None,
         }
     }
 }
@@ -249,7 +166,7 @@ impl From<Arc<dyn ErasedCallback>> for Registered {
             callback,
             from_caller: None,
             host: None,
-            _flushing: None,
+            _held: None,
         }
     }
 }
@@ -301,17 +218,6 @@ impl Callbacks {
             payloads: LoggingPayloads::over(router),
             ..self
         }
-    }
-
-    /// Flushes what each callback still batches, as the proxy's shutdown runs
-    /// `flush_rust_loggers`.
-    pub async fn flush(&self) {
-        futures_util::future::join_all(
-            self.callbacks
-                .iter()
-                .map(|registered| registered.callback.flush()),
-        )
-        .await;
     }
 
     pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<NativeRows>) -> Call {
@@ -507,11 +413,11 @@ mod tests {
         Selection, typed,
     };
     use litellm_gateway_inference::{Charge, ServedCall};
-    use parking_lot::Mutex;
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+    use parking_lot::Mutex;
 
     type Log = Arc<Mutex<Vec<String>>>;
 
@@ -974,68 +880,5 @@ mod tests {
                 hook: Hook::PostCallFailure
             })
         );
-    }
-
-    /// A callback whose flush takes `takes` and then counts itself in `flushed`.
-    struct SlowFlush {
-        manifest: Manifest,
-        takes: Duration,
-        flushed: Arc<AtomicU32>,
-    }
-
-    impl Callback for SlowFlush {
-        type State = ();
-
-        fn manifest(&self) -> &Manifest {
-            &self.manifest
-        }
-
-        fn handle<'a>(
-            &'a self,
-            _input: &'a HookInput,
-            _state: Option<&'a ()>,
-        ) -> BoxFuture<'a, HookOutput> {
-            Box::pin(async { Ok(None) })
-        }
-
-        fn flush(&self) -> BoxFuture<'_, ()> {
-            Box::pin(async {
-                tokio::time::sleep(self.takes).await;
-                self.flushed.fetch_add(1, Ordering::SeqCst);
-            })
-        }
-    }
-
-    #[rstest]
-    #[case::within_the_deadline(Duration::from_millis(50), Duration::from_secs(5), 1)]
-    #[case::past_the_deadline(Duration::from_secs(5), Duration::from_millis(50), 0)]
-    #[tokio::test]
-    async fn shutdown_waits_out_the_last_flush_of_a_replaced_configs_callbacks(
-        #[case] takes: Duration,
-        #[case] deadline: Duration,
-        #[case] expected: u32,
-    ) {
-        let flushed = Arc::new(AtomicU32::new(0));
-        let callback: Arc<dyn ErasedCallback> = Arc::new(SlowFlush {
-            manifest: Manifest {
-                selection: Selection::named("slow"),
-                subscriptions: Vec::new(),
-                has_request_state: false,
-            },
-            takes,
-            flushed: flushed.clone(),
-        });
-        let retired = RetiredFlushes::default();
-        let replaced = Callbacks::new(vec![Registered::flushed_every(
-            callback,
-            Duration::from_secs(3600),
-            &retired,
-        )])
-        .unwrap();
-
-        drop(replaced);
-        retired.finish_within(deadline).await;
-
-        assert_eq!(flushed.load(Ordering::SeqCst), expected);
     }
 }
