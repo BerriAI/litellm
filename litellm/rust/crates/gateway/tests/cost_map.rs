@@ -142,16 +142,7 @@ async fn the_native_app_reads_the_remote_cost_map_once_a_refresh_installs_it() {
         .run(native.state.clone())
         .await;
 
-    assert_eq!(
-        bundled,
-        (
-            Err(
-                "unpriced model_list.litellm_params.model anthropic/claude-refresh-test-latest"
-                    .to_owned()
-            ),
-            Some(json!(0.5))
-        )
-    );
+    assert_eq!(bundled, (Ok(()), Some(json!(0.5))));
     assert_eq!(
         (
             native.admitted("aliased").await,
@@ -188,13 +179,7 @@ async fn a_refused_remote_cost_map_leaves_the_bundled_one_in_use() {
             native.admitted("aliased").await,
             native.sent_temperature("sampled").await,
         ),
-        (
-            Err(
-                "unpriced model_list.litellm_params.model anthropic/claude-refresh-test-latest"
-                    .to_owned()
-            ),
-            Some(json!(0.5))
-        )
+        (Ok(()), Some(json!(0.5)))
     );
     native.state.close().await;
 }

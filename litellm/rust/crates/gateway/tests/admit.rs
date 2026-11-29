@@ -556,10 +556,7 @@ general_settings:
     assert_eq!(
         (before, after),
         (
-            Err(
-                "unpriced model_list.litellm_params.model anthropic/claude-installed-latest"
-                    .to_owned()
-            ),
+            Ok(()),
             Err("model_list.litellm_params.model alias claude-installed-latest".to_owned())
         )
     );

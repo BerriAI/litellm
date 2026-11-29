@@ -189,6 +189,7 @@ fn over_budget(spend: &str) -> String {
 #[rstest]
 #[case::at_its_budget(json!({"max_budget": 10.0, "spend": 10.0}), PRICED, "10.0")]
 #[case::over_its_budget(json!({"max_budget": 10.0, "spend": 12.5}), PRICED, "12.5")]
+#[case::over_its_budget_on_a_model_the_cost_map_does_not_name(json!({"max_budget": 10.0, "spend": 12.5}), UNKNOWN, "12.5")]
 #[case::over_a_budget_that_resets(
     json!({"max_budget": 10.0, "spend": 12.5, "budget_duration": "30d", "budget_reset_at": "2100-01-01T00:00:00"}),
     PRICED,
@@ -228,6 +229,8 @@ fn thinking() -> Value {
 )]
 #[case::with_a_max_budget_asking_for_thinking(json!({"max_budget": 10.0, "spend": 9.5}), PRICED, thinking())]
 #[case::with_a_max_budget_asking_for_web_search(json!({"max_budget": 10.0, "spend": 9.5}), PRICED, web_search())]
+#[case::without_a_budget_on_a_model_the_cost_map_does_not_name(json!({}), UNKNOWN, json!({}))]
+#[case::with_a_max_budget_on_a_model_the_cost_map_does_not_name(json!({"max_budget": 10.0, "spend": 9.5}), UNKNOWN, json!({}))]
 #[case::without_a_budget_asking_for_web_search(json!({}), PRICED, web_search())]
 #[case::with_a_max_budget_on_a_model_without_a_search_price(json!({"max_budget": 10.0, "spend": 9.5}), NO_SEARCH_PRICE, json!({}))]
 #[tokio::test(flavor = "multi_thread")]
@@ -245,18 +248,11 @@ async fn a_key_under_its_budget_is_served_natively(
     );
 }
 
-/// A call to a model the native route does not price would record no cost, so it goes to Python
-/// before anything reaches the provider, whether or not the key has a budget or is over it. So does
-/// a call offering web search to a model whose row has no search price.
+/// A call offering web search to a model whose row has no search price would record no cost for the
+/// search, so it goes to Python before anything reaches the provider, whether or not the key has a
+/// budget. A model the cost map does not name is priced at nothing from the row the router
+/// registers for it, as Python prices it, so a call to it is served natively.
 #[rstest]
-#[case::without_a_budget_on_a_model_the_cost_map_does_not_name(json!({}), UNKNOWN, json!({}), "model")]
-#[case::on_a_model_the_cost_map_does_not_name(json!({"max_budget": 10.0, "spend": 9.5}), UNKNOWN, json!({}), "model")]
-#[case::over_its_budget_on_a_model_the_cost_map_does_not_name(
-    json!({"max_budget": 10.0, "spend": 12.5}),
-    UNKNOWN,
-    json!({}),
-    "model"
-)]
 #[case::asking_a_model_without_a_search_price_for_web_search(
     json!({"max_budget": 10.0, "spend": 9.5}),
     NO_SEARCH_PRICE,
