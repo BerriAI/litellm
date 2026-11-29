@@ -4248,6 +4248,7 @@ dependencies = [
  "litellm-callbacks-spend-log",
  "litellm-callbacks-spend-logger",
  "litellm-circuit-breaker",
+ "litellm-claude",
  "litellm-config",
  "litellm-config-load",
  "litellm-core-utils",

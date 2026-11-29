@@ -5,10 +5,12 @@
 //! of checks in `checks`. This is the only part that does IO: it authenticates the caller before
 //! the `CALLER` stage, reads the body with `body` before the `BODY` stage, or before it
 //! authenticates when the caller presents a JWT, and reads the end user the body names once every
-//! check has passed.
+//! check has passed. A body that names a model id listed for Claude Code is read as naming the route
+//! the id stands for, so authentication, every check and the native call see that route.
 
 mod body;
 mod checks;
+mod claude_code;
 
 use std::sync::Arc;
 
@@ -295,6 +297,22 @@ impl Admit {
         }))
     }
 
+    /// [`body::parsed`], with a Claude Code model id read as the route it stands for.
+    async fn fields(&self, parts: &Parts, body: Body, limit: usize) -> (Body, Option<Fields>) {
+        let (body, fields) = body::parsed(parts, body, limit).await;
+        let Some(mut fields) = fields else {
+            return (body, None);
+        };
+        let route = fields
+            .get("model")
+            .and_then(Value::as_str)
+            .and_then(|model| claude_code::read_back(&self.router.registry(), model));
+        if let Some(route) = route {
+            fields.insert("model".to_owned(), Value::String(route));
+        }
+        (body, Some(fields))
+    }
+
     /// The body is read only for a request that passes every other check, and parsed once: an
     /// admitted request carries it parsed, as the [`JsonObject`] the route takes. A refused request
     /// keeps the bytes the client sent and carries nothing more. A JWT is the one caller whose
@@ -326,7 +344,10 @@ impl Admit {
         }
         let body_first = self.auth.reads_model(&parts);
         let (body, read_first) = match body_first {
-            true => body::parsed(&parts, body, self.unauthenticated_body_limit).await,
+            true => {
+                self.fields(&parts, body, self.unauthenticated_body_limit)
+                    .await
+            }
             false => (body, None),
         };
         let model = read_first.as_ref().map_or(Model::Unread, named);
@@ -339,7 +360,7 @@ impl Admit {
         }
         let (body, fields) = match read_first {
             Some(fields) => (body, Some(fields)),
-            None => body::parsed(&parts, body, MAX_BODY_BYTES).await,
+            None => self.fields(&parts, body, MAX_BODY_BYTES).await,
         };
         let Some(mut fields) = fields else {
             return Err(refused(
