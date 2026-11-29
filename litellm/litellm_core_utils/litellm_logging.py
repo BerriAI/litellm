@@ -7313,13 +7313,14 @@ def build_custom_logger_compatible_class(
         _in_memory_loggers.append(_levo_otel_logger)
         return _levo_otel_logger
     elif logging_integration == "lens":
-        from litellm.integrations.lens.sdk_callback import LensLogger
+        from litellm.integrations.lens.sdk_callback import LensLogger, build_lens_logger
 
         for callback in _in_memory_loggers:
             if isinstance(callback, LensLogger):
                 return callback
-        lens_logger: Final = LensLogger()
-        _in_memory_loggers.append(lens_logger)
+        lens_logger: Final = build_lens_logger()
+        if lens_logger is not None:
+            _in_memory_loggers.append(lens_logger)
         return lens_logger
     elif logging_integration == "otel":
         # Gate the new typed V2 adapter behind LITELLM_OTEL_V2. When off,

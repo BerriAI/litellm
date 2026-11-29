@@ -52,6 +52,22 @@ def test_lens_callback_exports_authenticated_otlp_without_replacing_global_provi
     assert batch.resource_spans[0].scope_spans[0].spans[0].name == "lens-test"
 
 
+@pytest.mark.parametrize("missing", ("LENS_URL", "LENS_TRACING_KEY"))
+def test_lens_callback_without_credentials_is_not_registered(
+    missing: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    monkeypatch.delenv(missing)
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [])
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        callback: Final = build_custom_logger_compatible_class("lens", internal_usage_cache=None, llm_router=None)
+
+    assert callback is None
+    assert "Set LENS_URL and LENS_TRACING_KEY to use the Lens callback" in caplog.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_hook", (False, True))
 @pytest.mark.parametrize("failed", (False, True))
@@ -60,13 +76,10 @@ async def test_lens_callback_respects_authenticated_export_policy(
     async_hook: bool,
     failed: bool,
     enabled: bool,
-    monkeypatch: pytest.MonkeyPatch,
     requests_mock: requests_mock.Mocker,
 ) -> None:
-    monkeypatch.setenv("LENS_URL", "https://lens.example")
-    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
     endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
-    callback: Final = LensLogger()
+    callback: Final = LensLogger("https://lens.example", "test-tracing-key")
     kwargs: Final = {
         "litellm_params": {
             "metadata": {"user_api_key_auth": UserAPIKeyAuth(metadata={"lens_enabled": enabled})},
@@ -88,13 +101,10 @@ async def test_lens_callback_respects_authenticated_export_policy(
 
 @pytest.mark.asyncio
 async def test_lens_callback_skips_proxy_failure_export_for_an_opted_out_team(
-    monkeypatch: pytest.MonkeyPatch,
     requests_mock: requests_mock.Mocker,
 ) -> None:
-    monkeypatch.setenv("LENS_URL", "https://lens.example")
-    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
     endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
-    callback: Final = LensLogger()
+    callback: Final = LensLogger("https://lens.example", "test-tracing-key")
     provider: Final = TracerProvider()
     with provider.get_tracer("proxy").start_as_current_span("proxy-request") as parent:
         auth: Final = UserAPIKeyAuth(parent_otel_span=parent, team_metadata={"lens_enabled": False})
@@ -111,12 +121,10 @@ async def test_lens_callback_queues_async_exports_until_flushed(
     requests_mock: requests_mock.Mocker,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setenv("LENS_URL", "https://lens.example")
-    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
     monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "3600000")
     endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
     with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
-        callback: Final = LensLogger()
+        callback: Final = LensLogger("https://lens.example", "test-tracing-key")
         await callback.async_log_success_event(
             {"litellm_params": {"metadata": {}}, "standard_logging_object": {"metadata": {}}},
             None,
@@ -137,11 +145,9 @@ def test_lens_callback_exports_request_span_under_a_foreign_parent(
     monkeypatch: pytest.MonkeyPatch,
     requests_mock: requests_mock.Mocker,
 ) -> None:
-    monkeypatch.setenv("LENS_URL", "https://lens.example")
-    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
     monkeypatch.delenv("USE_OTEL_LITELLM_REQUEST_SPAN", raising=False)
     endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
-    callback: Final = LensLogger()
+    callback: Final = LensLogger("https://lens.example", "test-tracing-key")
     provider: Final = TracerProvider()
     log: Final = callback.log_failure_event if failed else callback.log_success_event
     with provider.get_tracer("app").start_as_current_span("app-request") as parent:
