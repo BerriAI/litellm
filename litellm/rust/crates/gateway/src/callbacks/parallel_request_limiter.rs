@@ -344,10 +344,14 @@ impl Caller {
                     metadata.model_tpm_limit.as_ref(),
                 )
             }),
-            end_user_models: ModelRateLimits::of(
-                Some(&end_user.budget_extras.model_rpm_limit),
-                Some(&end_user.budget_extras.model_tpm_limit),
-            ),
+            end_user_models: end_user
+                .as_ref()
+                .map_or_else(ModelRateLimits::default, |end_user| {
+                    ModelRateLimits::of(
+                        Some(&end_user.budget_extras.model_rpm_limit),
+                        Some(&end_user.budget_extras.model_tpm_limit),
+                    )
+                }),
         }
     }
 

@@ -112,7 +112,7 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
         user_email: holder
             .user()
             .and_then(Named::stored)
-            .and_then(|user| user.user_email.clone()),
+            .and_then(|user| user.record.user_email.clone()),
         team: holder.team().map(Team::label),
         org: org.as_ref().map(Named::label),
         project: project.as_ref().map(Named::label),
@@ -559,10 +559,15 @@ mod tests {
                 value: serde_json::to_value(reservation).unwrap(),
             };
             let held = |entries: &CallState| {
-                input(entries, hook, FieldSet::of(&[Field::BudgetReservation]))
-                    .fields
-                    .get::<litellm_callbacks::typed::BudgetReservation>()
-                    .unwrap()
+                input(
+                    entries,
+                    hook,
+                    FieldSet::of(&[Field::BudgetReservation]),
+                    None,
+                )
+                .fields
+                .get::<litellm_callbacks::typed::BudgetReservation>()
+                .unwrap()
             };
             write(entries, patch(&reservation)).unwrap();
             assert_eq!(held(entries), Some(reservation.clone()));

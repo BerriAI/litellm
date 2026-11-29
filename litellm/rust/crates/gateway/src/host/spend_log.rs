@@ -838,7 +838,7 @@ mod tests {
                 (request_id, call_type, api_key, team_id, spend, "startTime", "endTime", updated_at)
             VALUES ('window', 'messages', 'key', 'team', 3.5, '2026-01-03', '2026-01-03', '2026-01-03');
         "#).await;
-        let host = RustSpendLogHost::new(Some(Arc::new(Rows::new(held.database()))));
+        let host = RustSpendLogHost::new(Some(Arc::new(Rows::new(held.database()))), None);
 
         let request = json!({"counters": [{
             "source": "window",

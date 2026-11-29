@@ -332,7 +332,12 @@ fn entities(identity: &Authenticated<RustRows>, counter: &SpendCounter) -> Vec<E
             }
         }
         SpendCounter::User(user_id) => vec![Entity::User(user_id)],
-        SpendCounter::EndUser(end_user_id) if identity.end_user.found => {
+        SpendCounter::EndUser(end_user_id)
+            if identity
+                .end_user
+                .as_ref()
+                .is_some_and(|end_user| end_user.found) =>
+        {
             vec![Entity::EndUser(end_user_id)]
         }
         SpendCounter::Org(org_id) => vec![Entity::Organization(org_id)],
@@ -357,7 +362,7 @@ fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
             })
         })
         .collect();
-    if let (Credential::Key { key }, Some(hash)) = (&identity.credential, identity.hash()) {
+    if let (Credential::Key { key, .. }, Some(hash)) = (&identity.credential, identity.hash()) {
         held.extend(
             key.budget_windows()
                 .iter()
@@ -375,11 +380,9 @@ fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
     if holder.team().is_none()
         && let Some(user) = holder.user().and_then(Named::as_stored)
     {
-        held.extend(
-            user.budget_limits.iter().filter_map(|window| {
-                held_window(windows::Entity::User, &user.user_id, window, now)
-            }),
-        );
+        held.extend(user.record.budget_limits.iter().filter_map(|window| {
+            held_window(windows::Entity::User, &user.record.user_id, window, now)
+        }));
     }
     let customers = identity
         .customer_hierarchy
@@ -1290,7 +1293,7 @@ mod tests {
                 router: crate::boot::router(&config).await.unwrap(),
                 prices: Arc::new(ArcSwap::from_pointee(CostMap::bundled())),
                 budgets: Arc::new(Budgets::new(store.clone())),
-                host: Arc::new(crate::host::RustSpendLogHost::new(None)),
+                host: Arc::new(crate::host::RustSpendLogHost::new(None, None)),
             },
         );
         let callbacks = Arc::new(Callbacks::new(vec![check.registered()]).unwrap());
@@ -1341,22 +1344,28 @@ mod tests {
 
             let actual = match outcome {
                 Outcome::Success => {
+                    let deployment = litellm_gateway_inference::record::test_deployment("metered");
+                    let amount = serde_json::Number::from_f64(0.25).unwrap();
                     record::write(|entries| {
-                        entries.attempt = Some(litellm_gateway_inference::record::AttemptRecord {
-                            cost: Some(litellm_host::interceptors::Cost::Reported {
-                                amount: serde_json::Number::from_f64(0.25).unwrap(),
-                            }),
-                            ..Default::default()
+                        let mut attempt = litellm_gateway_inference::record::AttemptRecord::on(
+                            deployment.clone(),
+                        );
+                        attempt.cost = Some(litellm_host::interceptors::Cost::Reported {
+                            amount: amount.clone(),
+                        });
+                        entries.attempt = Some(attempt);
+                        entries.serve(litellm_gateway_inference::ServedCall {
+                            model_group: "metered".to_owned(),
+                            deployment,
+                            response_id: None,
+                            charge: litellm_gateway_inference::Charge {
+                                cost: Some(litellm_host::interceptors::Cost::Reported { amount }),
+                                ..Default::default()
+                            },
+                            first_event: None,
                         });
                     });
-                    call.succeeded(litellm_gateway_inference::ServedCall {
-                        model_group: "metered".to_owned(),
-                        deployment: None,
-                        response_id: None,
-                        usage: None,
-                        first_event: None,
-                    })
-                    .await;
+                    call.succeeded().await;
                     0.25
                 }
                 Outcome::Failure => {

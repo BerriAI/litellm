@@ -550,9 +550,9 @@ mod tests {
         #[case] expected: Option<f64>,
     ) {
         let mut owner = user(base);
-        owner.rollover_max_budget = ceiling;
-        owner.budget_duration = duration.map(str::to_owned);
-        owner.rollover_credit = credit;
+        owner.record.rollover_max_budget = ceiling;
+        owner.record.budget_duration = duration.map(str::to_owned);
+        owner.record.rollover_credit = credit;
         let identity = caller(Holder::User(Named::Stored(owner)), EndUserRecord::default());
         let owned = planned(&identity, Settings::default())
             .into_iter()

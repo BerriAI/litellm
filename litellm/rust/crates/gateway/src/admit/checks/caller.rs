@@ -100,8 +100,7 @@ fn unserved_key_holder(holder: &Holder<RustRows>) -> Option<&'static str> {
 fn unserved_held(holder: &Holder<RustRows>) -> Option<&'static str> {
     let team = holder.team();
     let user = holder.user().and_then(Named::as_stored);
-    team
-        .and_then(unserved_team_column)
+    team.and_then(unserved_team_column)
         .or_else(|| user.and_then(|user| unserved_user(&user.record)))
         .or_else(|| holder.membership().and_then(unserved_membership))
         .or_else(|| match (team, user) {

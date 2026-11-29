@@ -83,7 +83,8 @@ impl<A: RouteAttempt> RouterHost for RustRouterHost<'_, A> {
         facts.allowed_model_region = self
             .identity
             .end_user
-            .allowed_model_region
+            .as_ref()
+            .and_then(|end_user| end_user.allowed_model_region)
             .map(|region| serde_json::Value::from(<&'static str>::from(region)));
         Ok(facts)
     }

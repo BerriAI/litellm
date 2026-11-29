@@ -2,13 +2,6 @@
 //! field by field, so a new field does not compile until it is honored (`field: _`) or named. A
 //! key the config types do not name is always named.
 
-use axum::http::request::Parts;
-use litellm_config::{
-    Config, Environment, GeneralSettings, LiteLlmSettings, PriorityReservationSettings,
-    RouterSettings,
-    db::switches::{DbObject, SupportedDbObjects},
-};
-
 use super::{
     Admit, Reason, Refused,
     fields::{IsSet, other, unknown},
@@ -20,6 +13,12 @@ use crate::{
         s3_log,
     },
     stored::holds,
+};
+use axum::http::request::Parts;
+use litellm_config::{
+    Config, Environment, GeneralSettings, LiteLlmSettings, PriorityReservationSettings,
+    RouterSettings,
+    db::switches::{DbObject, SupportedDbObjects},
 };
 
 const STORE_MODEL_IN_DB: &str = "store_model_in_db";
@@ -494,7 +493,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             key.as_str() != "budget_rollover"
                 || additional_fields
                     .get(key)
-                    .and_then(Value::as_bool)
+                    .and_then(|value| value.as_bool())
                     .is_none()
         }),
         &[s3_log::PARAMS],

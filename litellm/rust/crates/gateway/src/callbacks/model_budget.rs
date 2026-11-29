@@ -73,10 +73,10 @@ fn entities(identity: &Authenticated<NativeRows>) -> Vec<Entity<'_>> {
         _ => None,
     });
     let key = match &identity.credential {
-        Credential::Key { key } => identity
+        Credential::Key { key, .. } => identity
             .hash()
             .and_then(|hash| Entity::new(Scope::Key, hash.as_str(), key.model_max_budget())),
-        Credential::MasterKey => None,
+        Credential::MasterKey | Credential::Jwt { .. } => None,
     };
     let user = holder.user().and_then(Named::stored);
     let member = user.zip(team).and_then(|(user, team)| {
@@ -85,8 +85,8 @@ fn entities(identity: &Authenticated<NativeRows>) -> Vec<Entity<'_>> {
             Scope::TeamMember,
             format!(
                 "{}:{}:{}",
-                user.user_id.chars().count(),
-                user.user_id,
+                user.record.user_id.chars().count(),
+                user.record.user_id,
                 team.team_id
             ),
             entries,
@@ -95,18 +95,20 @@ fn entities(identity: &Authenticated<NativeRows>) -> Vec<Entity<'_>> {
     [
         key,
         user.and_then(|user| {
-            Entity::new(Scope::User, user.user_id.as_str(), &user.model_max_budget)
+            Entity::new(
+                Scope::User,
+                user.record.user_id.as_str(),
+                &user.record.model_max_budget,
+            )
         }),
         team.and_then(|team| {
             Entity::new(Scope::Team, team.team_id.as_str(), &team.model_max_budget)
         }),
         member,
-        identity.end_user.end_user_id.as_deref().and_then(|id| {
-            Entity::new(
-                Scope::EndUser,
-                id,
-                &identity.end_user.budget_extras.model_max_budget,
-            )
+        identity.end_user.as_ref().and_then(|end_user| {
+            end_user.end_user_id.as_deref().and_then(|id| {
+                Entity::new(Scope::EndUser, id, &end_user.budget_extras.model_max_budget)
+            })
         }),
     ]
     .into_iter()
@@ -337,8 +339,9 @@ impl ModelBudget {
             let served = entries.served()?;
             let model = served
                 .deployment
-                .as_ref()
-                .and_then(|deployment| deployment.model_info.team_public_model_name.as_deref())
+                .model_info
+                .team_public_model_name
+                .as_deref()
                 .filter(|name| !name.is_empty() && !name.contains('*'))
                 .or_else(|| entries.routing().and_then(|routing| routing.served_name()))
                 .unwrap_or(&served.model_group);
