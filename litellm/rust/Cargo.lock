@@ -4038,6 +4038,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-claude"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "rstest",
+]
+
+[[package]]
 name = "litellm-config"
 version = "0.1.0"
 dependencies = [
@@ -4900,6 +4908,7 @@ dependencies = [
  "litellm-callbacks-spend-log",
  "litellm-callbacks-spend-logger",
  "litellm-circuit-breaker",
+ "litellm-claude",
  "litellm-config",
  "litellm-core-utils",
  "litellm-coroutine",
