@@ -576,6 +576,8 @@ async fn start(
         recovery_hooks,
         life.tasks(),
     );
+    let probe_providers = Arc::clone(&providers.registry);
+    let probe_credentials = Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>;
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
@@ -629,6 +631,8 @@ async fn start(
         snapshot: &snapshot,
         prompt_limits: cfg.prompts.engine_limits(),
         search_providers: search_providers.clone(),
+        providers: probe_providers,
+        provider_credentials: probe_credentials,
     });
     let search_routes = serving.as_ref().map(|inference| {
         p9_wiring::search_routes(

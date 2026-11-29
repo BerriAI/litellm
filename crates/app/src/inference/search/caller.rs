@@ -178,7 +178,62 @@ fn units_of(queries: u64) -> Usage {
     usage
 }
 
-fn api_base(tool: &StoredSearchTool) -> Option<Url> {
+pub(super) fn price_version(snapshot: &SnapshotHandle) -> Result<PriceVersion, AppError> {
+    let snapshot = snapshot.load();
+    let catalog = snapshot
+        .global
+        .active_catalog
+        .as_ref()
+        .ok_or(AppError::Admission(
+            crate::admission::AdmissionFailure::NotReady,
+        ))?;
+    Ok(PriceVersion {
+        catalog: catalog.id,
+        overrides: OverridesRevision(snapshot.global.overrides_revision),
+    })
+}
+
+/// The upper bound of `queries` under the tool's catalog price. A provider the catalog does not
+/// price, or prices in bands the request cannot select, is refused before any reservation: the
+/// data plane is never reachable unpriced.
+pub(super) fn priced(
+    prices: &dyn PriceLookup,
+    tool: &StoredSearchTool,
+    version: &PriceVersion,
+    queries: u64,
+    at: jiff::Timestamp,
+) -> Result<(UpperBound, OwnedPricing), AppError> {
+    let unpriced = |reason: &'static str| {
+        AppError::Admission(crate::admission::AdmissionFailure::Unboundable(
+            Unboundable {
+                unit: "search_queries",
+                reason,
+            },
+        ))
+    };
+    let entry = prices
+        .model(
+            version,
+            &ProviderId(tool.provider.clone()),
+            SEARCH_PRICE_MODEL,
+        )
+        .ok_or_else(|| unpriced("price_missing"))?;
+    let ctx = PricingContext {
+        at,
+        explicit_cache: false,
+        price_version: *version,
+    };
+    let bound = price_upper_bound(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &units_of(queries),
+        &ctx,
+    )
+    .map_err(|error| unpriced(error.reason))?;
+    Ok((bound, OwnedPricing::new(Some(entry.as_ref()), at, *version)))
+}
+
+pub(super) fn api_base(tool: &StoredSearchTool) -> Option<Url> {
     tool.params
         .get(API_BASE)
         .and_then(serde_json::Value::as_str)
@@ -187,7 +242,7 @@ fn api_base(tool: &StoredSearchTool) -> Option<Url> {
 
 /// The one deployment a tool stands for: never stored, built for the call from the tool, so a
 /// tool cannot be reached as a model and carries no host identity of an organization.
-fn deployment_of(tool: &StoredSearchTool, base_url: Url) -> DeploymentRow {
+pub(super) fn deployment_of(tool: &StoredSearchTool, base_url: Url) -> DeploymentRow {
     DeploymentRow {
         id: DeploymentId::new(tool.id.ulid()),
         model_group_id: ModelGroupId::new(tool.id.ulid()),
@@ -241,21 +296,6 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
         SearchCaller { p: Arc::new(p) }
     }
 
-    fn price_version(&self) -> Result<PriceVersion, AppError> {
-        let snapshot = self.p.snapshot.load();
-        let catalog = snapshot
-            .global
-            .active_catalog
-            .as_ref()
-            .ok_or(AppError::Admission(
-                crate::admission::AdmissionFailure::NotReady,
-            ))?;
-        Ok(PriceVersion {
-            catalog: catalog.id,
-            overrides: OverridesRevision(snapshot.global.overrides_revision),
-        })
-    }
-
     async fn tool_for(
         &self,
         principal: &Principal,
@@ -266,48 +306,6 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
             .resolve_for_caller(scope_of(principal), &principal.search_tools, name)
             .await
             .map_err(tool_error)
-    }
-
-    /// The upper bound of `queries` under the tool's catalog price. A provider the catalog does
-    /// not price, or prices in bands the request cannot select, is refused before any
-    /// reservation: the data plane is never reachable unpriced.
-    fn priced(
-        &self,
-        tool: &StoredSearchTool,
-        version: &PriceVersion,
-        queries: u64,
-        at: jiff::Timestamp,
-    ) -> Result<(UpperBound, OwnedPricing), AppError> {
-        let unpriced = |reason: &'static str| {
-            AppError::Admission(crate::admission::AdmissionFailure::Unboundable(
-                Unboundable {
-                    unit: "search_queries",
-                    reason,
-                },
-            ))
-        };
-        let entry = self
-            .p
-            .prices
-            .model(
-                version,
-                &ProviderId(tool.provider.clone()),
-                SEARCH_PRICE_MODEL,
-            )
-            .ok_or_else(|| unpriced("price_missing"))?;
-        let ctx = PricingContext {
-            at,
-            explicit_cache: false,
-            price_version: *version,
-        };
-        let bound = price_upper_bound(
-            &entry.lowered.prices,
-            &entry.lowered.adjustments,
-            &units_of(queries),
-            &ctx,
-        )
-        .map_err(|error| unpriced(error.reason))?;
-        Ok((bound, OwnedPricing::new(Some(entry.as_ref()), at, *version)))
     }
 
     fn plan(&self, tool: &StoredSearchTool, key: OperationKey, bound: UpperBound) -> CallPlan {
@@ -382,9 +380,15 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
         if row.endpoint.validate(tool.owner_org.is_none()).is_err() {
             return Err(unavailable("search_tool_base_refused"));
         }
-        let version = self.price_version()?;
+        let version = price_version(&self.p.snapshot)?;
         let queries = request.query_count();
-        let (bound, pricing) = self.priced(&tool, &version, queries, self.p.clock.now())?;
+        let (bound, pricing) = priced(
+            &*self.p.prices,
+            &tool,
+            &version,
+            queries,
+            self.p.clock.now(),
+        )?;
         let key = OperationKey {
             request_id,
             attempt_index: 0,

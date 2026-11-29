@@ -6,6 +6,7 @@
 //! dispatch and settlement run for real.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 use futures_util::future::BoxFuture;
@@ -17,8 +18,9 @@ use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::CredentialResolver;
 use litellm_app::inference::search::{
-    CreateSearchTool, SearchCallConfig, SearchCallParts, SearchCaller, SearchCalls, SearchReply,
-    SearchRequest, SearchToolService,
+    CreateSearchTool, ProbeCheck, ProbeError, ProbeReport, SearchCallConfig, SearchCallParts,
+    SearchCaller, SearchCalls, SearchReply, SearchRequest, SearchToolError, SearchToolProbe,
+    SearchToolProbes, SearchToolService,
 };
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::RequestId;
@@ -32,7 +34,7 @@ use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{FamilyPorts, ProviderPorts, ProviderRegistry, ResolvedCredentials};
 use litellm_ports::tenancy::Actor;
 use litellm_protocol::search;
-use litellm_test_suite::stubs::{StubBound, StubSearch};
+use litellm_test_suite::stubs::{StubBound, StubCountingSearch, StubSearch};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -393,4 +395,235 @@ async fn the_tool_listing_shows_only_usable_tools() {
     let names: Vec<_> = listed.iter().map(|tool| tool.name.as_str()).collect();
     assert_eq!(names, ["web"]);
     w.rig.close().await;
+}
+
+struct Refused;
+
+impl CredentialResolver for Refused {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a DeploymentRow,
+        _: Option<&'a litellm_util::secret::SecretValue>,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
+        Box::pin(std::future::ready(Err(AppError::Internal(
+            "the credential cannot be opened",
+        ))))
+    }
+}
+
+struct Probing {
+    w: World,
+    probe: SearchToolProbe<PgSearchToolRepo, UlidGen>,
+    port: Arc<StubCountingSearch>,
+}
+
+async fn probing(case: &str, credentials: Arc<dyn CredentialResolver>) -> Probing {
+    let w = world(case, Some(1)).await;
+    let services = w.rig.services();
+    let port = |id: &'static str, default_base: Option<&'static str>| {
+        Arc::new(StubCountingSearch {
+            id,
+            default_base,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    };
+    let priced = port(PRICED, Some("https://search.example.com"));
+    let unpriced = port(UNPRICED, Some("http://127.0.0.1:9"));
+    let ports = |id: &'static str, search: Arc<StubCountingSearch>| ProviderPorts {
+        chat: None,
+        messages: None,
+        responses: None,
+        completions: None,
+        embeddings: None,
+        count_tokens: None,
+        models: None,
+        families: FamilyPorts {
+            search: Some(search),
+            ..FamilyPorts::default()
+        },
+        bound: Arc::new(StubBound { id }),
+    };
+    let registry = ProviderRegistry::new([
+        ports(PRICED, Arc::clone(&priced)),
+        ports(UNPRICED, unpriced),
+    ])
+    .unwrap();
+    let probe = SearchToolProbe::new(
+        Arc::clone(&w.tools),
+        Arc::new(registry),
+        credentials,
+        Arc::new(SnapshotPrices::new(services.snapshot.clone())),
+        services.snapshot.clone(),
+        Arc::clone(&services.clock),
+    );
+    Probing {
+        w,
+        probe,
+        port: priced,
+    }
+}
+
+async fn tool_id(w: &World, name: &str) -> litellm_domain::ids::SearchToolId {
+    w.tools
+        .list(&w.org_admin)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|tool| tool.name == name)
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn a_priced_tool_is_ready_and_no_query_reaches_the_provider() {
+    let p = probing("search_probe_ready", Arc::new(NoCredentials)).await;
+    p.w.tool("web", PRICED).await;
+    let id = tool_id(&p.w, "web").await;
+    let report = p.probe.probe(&p.w.org_admin, id).await.unwrap();
+    assert_eq!(
+        report,
+        ProbeReport::Ready {
+            provider: PRICED.to_owned(),
+            base_host: "search.example.com".to_owned(),
+        }
+    );
+    assert_eq!(p.port.calls.load(Ordering::SeqCst), 0);
+    assert!(p.w.settled().is_empty());
+    p.w.rig.close().await;
+}
+
+#[tokio::test]
+async fn a_provider_the_catalog_does_not_price_fails_the_price_check() {
+    let p = probing("search_probe_unpriced", Arc::new(NoCredentials)).await;
+    p.w.tool("cheap", UNPRICED).await;
+    let id = tool_id(&p.w, "cheap").await;
+    let report = p.probe.probe(&p.w.org_admin, id).await.unwrap();
+    assert_eq!(
+        report,
+        ProbeReport::Failed {
+            check: ProbeCheck::Price
+        }
+    );
+    p.w.rig.close().await;
+}
+
+#[tokio::test]
+async fn a_credential_that_cannot_be_opened_fails_the_credential_check() {
+    let p = probing("search_probe_credential", Arc::new(Refused)).await;
+    p.w.tool("web", PRICED).await;
+    let id = tool_id(&p.w, "web").await;
+    let report = p.probe.probe(&p.w.org_admin, id).await.unwrap();
+    assert_eq!(
+        report,
+        ProbeReport::Failed {
+            check: ProbeCheck::Credential
+        }
+    );
+    p.w.rig.close().await;
+}
+
+#[tokio::test]
+async fn a_second_check_of_the_same_tool_is_rate_limited() {
+    let p = probing("search_probe_rate", Arc::new(NoCredentials)).await;
+    p.w.tool("web", PRICED).await;
+    let id = tool_id(&p.w, "web").await;
+    p.probe.probe(&p.w.org_admin, id).await.unwrap();
+    let second = p.probe.probe(&p.w.org_admin, id).await.unwrap_err();
+    assert!(
+        matches!(second, ProbeError::RateLimited { retry_after_seconds } if retry_after_seconds >= 1),
+        "{second:?}"
+    );
+    p.w.rig.close().await;
+}
+
+#[tokio::test]
+async fn an_actor_who_cannot_manage_the_tool_cannot_check_it() {
+    let p = probing("search_probe_authz", Arc::new(NoCredentials)).await;
+    p.w.tool("web", PRICED).await;
+    let id = tool_id(&p.w, "web").await;
+    let stranger = Actor {
+        subject: Subject {
+            caller: Caller::Session {
+                user: p.w.rig.stack.fx.owner,
+            },
+            grants: Vec::new(),
+        },
+        audit_id: "test".to_owned(),
+    };
+    let refused = p.probe.probe(&stranger, id).await.unwrap_err();
+    assert_eq!(refused, ProbeError::Tool(SearchToolError::NotFound));
+    p.w.rig.close().await;
+}
+
+fn platform_actor(w: &World, role: Role) -> Actor {
+    Actor {
+        subject: Subject {
+            caller: Caller::Session {
+                user: w.rig.stack.fx.owner,
+            },
+            grants: vec![RoleGrant {
+                role,
+                scope: RoleScope::Platform,
+            }],
+        },
+        audit_id: "test".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_viewer_who_can_read_a_tool_cannot_check_it() {
+    let p = probing("search_probe_viewer", Arc::new(NoCredentials)).await;
+    let admin = platform_actor(&p.w, Role::PlatformAdmin);
+    let created =
+        p.w.tools
+            .create(
+                &admin,
+                CreateSearchTool {
+                    owner_org: None,
+                    name: "global".to_owned(),
+                    provider: PRICED.to_owned(),
+                    credential: None,
+                    params: Map::from_iter([(
+                        "api_base".to_owned(),
+                        Value::String("https://search.example.com".to_owned()),
+                    )]),
+                    info: Map::new(),
+                },
+            )
+            .await
+            .unwrap();
+    let viewer = platform_actor(&p.w, Role::PlatformViewer);
+    p.w.tools.get(&viewer, created.id).await.unwrap();
+    let refused = p.probe.probe(&viewer, created.id).await.unwrap_err();
+    assert_eq!(refused, ProbeError::Tool(SearchToolError::Forbidden));
+    p.w.rig.close().await;
+}
+
+#[tokio::test]
+async fn an_org_private_tool_that_falls_back_to_an_internal_default_base_fails_the_base_url_check()
+{
+    let p = probing("search_probe_internal", Arc::new(NoCredentials)).await;
+    p.w.tools
+        .create(
+            &p.w.org_admin,
+            CreateSearchTool {
+                owner_org: Some(p.w.rig.org()),
+                name: "internal".to_owned(),
+                provider: UNPRICED.to_owned(),
+                credential: None,
+                params: Map::new(),
+                info: Map::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let id = tool_id(&p.w, "internal").await;
+    let report = p.probe.probe(&p.w.org_admin, id).await.unwrap();
+    assert_eq!(
+        report,
+        ProbeReport::Failed {
+            check: ProbeCheck::BaseUrl
+        }
+    );
+    p.w.rig.close().await;
 }

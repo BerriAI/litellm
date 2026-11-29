@@ -8,15 +8,16 @@ use axum::Router;
 use litellm_api_http::admin::{policies, prompts, sandbox, search_tools};
 use litellm_api_http::inference::Edge;
 use litellm_api_http::search::{self, SearchApi};
-use litellm_app::UlidGen;
 use litellm_app::agents::SnapshotAgentCredentials;
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::identity::api_auth::ApiAuthentication;
-use litellm_app::inference::PipelineServices;
 use litellm_app::inference::search::{
-    SearchAllowances, SearchCallConfig, SearchCallParts, SearchCaller, SearchToolService,
+    SearchAllowances, SearchCallConfig, SearchCallParts, SearchCaller, SearchToolProbe,
+    SearchToolService,
 };
+use litellm_app::inference::{CredentialResolver, PipelineServices};
+use litellm_app::{SystemClock, UlidGen};
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 
 use futures_util::future::BoxFuture;
@@ -128,6 +129,8 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) snapshot: &'a SnapshotHandle,
     pub(crate) prompt_limits: EngineLimits,
     pub(crate) search_providers: BTreeSet<String>,
+    pub(crate) providers: Arc<ProviderRegistry>,
+    pub(crate) provider_credentials: Arc<dyn CredentialResolver>,
 }
 
 /// The P9 management routes, behind the authentication of the identity side. A search tool may
@@ -141,13 +144,24 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         snapshot,
         prompt_limits,
         search_providers,
+        providers,
+        provider_credentials,
     } = parts;
-    let search = search_tools::router(
+    let tools = Arc::new(SearchToolService::new(
+        PgSearchToolRepo::new(pools),
+        UlidGen,
+        search_providers,
+    ));
+    let search = search_tools::router(identity.admin_auth(), Arc::clone(&tools), identity.edge());
+    let probe_routes = search_tools::probe_router(
         identity.admin_auth(),
-        Arc::new(SearchToolService::new(
-            PgSearchToolRepo::new(pools),
-            UlidGen,
-            search_providers,
+        Arc::new(SearchToolProbe::new(
+            tools,
+            providers,
+            provider_credentials,
+            Arc::new(SnapshotPrices::new(snapshot.clone())),
+            snapshot.clone(),
+            Arc::new(SystemClock),
         )),
         identity.edge(),
     );
@@ -184,6 +198,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         identity.edge(),
     );
     search
+        .merge(probe_routes)
         .merge(allowance_routes)
         .merge(prompt_routes)
         .merge(sandbox_routes)

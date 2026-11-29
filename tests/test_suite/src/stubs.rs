@@ -287,6 +287,7 @@ stub_identity!(
     StubFiles,
     StubJobs,
     StubSearch,
+    StubCountingSearch,
     StubRefusing
 );
 
@@ -1034,5 +1035,24 @@ pub struct StubSearch {
 impl SearchProvider for StubSearch {
     fn search<'a>(&'a self, _: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
         Box::pin(async move { Ok((self.response.clone(), self.usage.clone())) })
+    }
+}
+
+/// Counts the searches it is asked to serve and refuses them.
+pub struct StubCountingSearch {
+    pub id: &'static str,
+    pub default_base: Option<&'static str>,
+    pub calls: std::sync::atomic::AtomicUsize,
+}
+
+impl SearchProvider for StubCountingSearch {
+    fn default_base_url(&self) -> Option<url::Url> {
+        self.default_base
+            .and_then(|base| url::Url::parse(base).ok())
+    }
+
+    fn search<'a>(&'a self, _: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        refuse!()
     }
 }
