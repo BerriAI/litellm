@@ -44,7 +44,7 @@ const FULL_ROW: &str = concat!(
     r#""mcp_access_groups":["group"],"mcp_tool_permissions":{"server": ["tool"]},"#,
     r#""vector_stores":["store"],"agents":["agent"],"agent_access_groups":["agents"],"#,
     r#""models":["claude"],"blocked_tools":["shell"],"mcp_toolsets":["toolset"],"#,
-    r#""search_tools":["search"],"mcp_tool_search_enabled":true,"skills":["skill"]},"#,
+    r#""search_tools":["search"],"mcp_tool_search_enabled":true,"skills":["skill"],"mcp_auth_profiles":null},"#,
     r#""blocked":true}"#,
 );
 const FULL_ENTRY: &str = concat!(
@@ -71,7 +71,7 @@ const BARE_PERMISSION_ROW: &str = concat!(
     r#""object_permission_id":"bare","object_permission":{"object_permission_id":"bare","#,
     r#""mcp_servers":[],"mcp_access_groups":[],"mcp_tool_permissions":null,"vector_stores":[],"#,
     r#""agents":[],"agent_access_groups":[],"models":[],"blocked_tools":[],"mcp_toolsets":[],"#,
-    r#""search_tools":[],"mcp_tool_search_enabled":null,"skills":[]},"blocked":false}"#,
+    r#""search_tools":[],"mcp_tool_search_enabled":null,"skills":[],"mcp_auth_profiles":null},"blocked":false}"#,
 );
 const BARE_PERMISSION_ENTRY: &str = concat!(
     r#"{"user_id": "bare_permission", "blocked": false, "alias": null, "spend": 0.0,"#,

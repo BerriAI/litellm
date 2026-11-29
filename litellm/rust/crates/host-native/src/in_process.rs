@@ -133,6 +133,9 @@ where
             Boundary::Complete(complete) => return Ok(complete),
             Boundary::Open(head) => stream.open_stream(head).await,
             Boundary::Chunk(chunk) => stream.send_chunk(chunk).await,
+            Boundary::Stream(..) => {
+                unreachable!("a driver from `Driver::new` declines every stream it is offered")
+            }
         };
         demand = match delivered {
             Ok(demand) => demand,
