@@ -14,11 +14,13 @@ from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
+from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token, encrypt_bearer_token
 
 if TYPE_CHECKING:
@@ -41,6 +43,22 @@ class _PushTarget(BaseModel):
     url: str
     token: str | None = None
     authorization: str | None = None
+
+
+class _PushNotification(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class _PushDelivery(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    delivered: bool
+
+
+_PUSH_NOTIFICATION_BODY: Final = inline_request_body(
+    _PushNotification,
+    {"id": "task-1", "contextId": "ctx-1", "kind": "task", "status": {"state": "completed"}},
+)
 
 
 def validate_push_notification_url(url: str) -> tuple[str, str]:
@@ -197,9 +215,17 @@ async def _deliver(post: Callable[[], Awaitable[int | None]], delays: tuple[floa
     return await _deliver(post, delays[1:])
 
 
-@push_router.post("/a2a/{agent_id}/push", tags=["[beta] A2A Agents"])
-async def relay_push_notification(agent_id: str, request: Request) -> Response:
-    """Receive a push notification from an agent and post it to the webhook the client registered."""
+@push_router.post(
+    "/a2a/{agent_id}/push",
+    tags=["[beta] A2A Agents"],
+    openapi_extra={"requestBody": _PUSH_NOTIFICATION_BODY},
+    responses={200: {"model": _PushDelivery}, 502: {"model": _PushDelivery}},
+)
+async def relay_push_notification(agent_id: str, request: Request) -> JSONResponse:
+    """Receive a push notification from an agent and post it to the webhook the client registered.
+
+    The agent authenticates with the ``X-A2A-Notification-Token`` the proxy gave it, not a virtual key.
+    """
     target: Final = _open(request.headers.get(NOTIFICATION_TOKEN_HEADER, ""))
     if target is None or target.agent_id != agent_id:
         raise HTTPException(status_code=401, detail="Invalid push notification token")
@@ -211,4 +237,6 @@ async def relay_push_notification(agent_id: str, request: Request) -> Response:
     verbose_proxy_logger.info(
         "A2A push: agent %s -> client webhook %s, status %s", agent_id, urlparse(target.url).netloc, status
     )
-    return Response(status_code=200 if delivered else 502)
+    return JSONResponse(
+        _PushDelivery(delivered=delivered).model_dump(mode="json"), status_code=200 if delivered else 502
+    )
