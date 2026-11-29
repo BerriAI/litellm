@@ -137,6 +137,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     is_expected_client_error,
     native_messages_reported_cost,
+    prompt_management_callback_names,
     provider_reported_usage_cost,
     proxy_stamped_kubernetes_pod_routing,
     proxy_stamped_used_client_oauth_token,
@@ -2096,7 +2097,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> CustomLogger | None:
         # First check if model starts with a known custom logger compatible callback
         # This takes precedence for backward compatibility
-        for callback_name in litellm._known_custom_logger_compatible_callbacks:
+        for callback_name in prompt_management_callback_names(litellm._known_custom_logger_compatible_callbacks):
             if model.startswith(callback_name):
                 custom_logger = _init_custom_logger_compatible_class(
                     logging_integration=callback_name,
@@ -7312,6 +7313,18 @@ def build_custom_logger_compatible_class(
         _levo_otel_logger: Final = LevoLogger(config=otel_config, callback_name="levo")
         _in_memory_loggers.append(_levo_otel_logger)
         return _levo_otel_logger
+    elif logging_integration == "lens":
+        from litellm.integrations.lens.sdk_callback import LensLogger, build_lens_logger
+
+        for callback in _in_memory_loggers:
+            if isinstance(callback, LensLogger):
+                return callback
+        lens_logger: Final = build_lens_logger(
+            _get_custom_logger_settings_from_proxy_server(callback_name=logging_integration),  # pyright: ignore[reportUnknownArgumentType]  # legacy config reader leaves dict parameters untyped
+        )
+        if lens_logger is not None:
+            _in_memory_loggers.append(lens_logger)
+        return lens_logger
     elif logging_integration == "otel":
         # Gate the new typed V2 adapter behind LITELLM_OTEL_V2. When off,
         # the legacy 3,227-line god-class is used unchanged. The two are
@@ -8051,6 +8064,12 @@ def get_custom_logger_compatible_class(
         elif logging_integration == "langfuse":
             for callback in _in_memory_loggers:
                 if isinstance(callback, LangfusePromptManagement):
+                    return callback
+        elif logging_integration == "lens":
+            from litellm.integrations.lens.sdk_callback import LensLogger
+
+            for callback in _in_memory_loggers:
+                if isinstance(callback, LensLogger):
                     return callback
         elif logging_integration == "otel":
             from litellm.integrations.opentelemetry import OpenTelemetry
