@@ -47,6 +47,10 @@ else:
 _CODEX_CLIENT_PREFIX_RE: Final = re.compile(r"^codex[-_ /]", re.IGNORECASE)
 
 
+def prompt_management_callback_names(callbacks: Iterable[str]) -> Iterator[str]:
+    return (callback for callback in callbacks if callback != "lens")
+
+
 def _camel_case(key: str) -> str:
     head, *rest = key.split("_")
     return head + "".join(part[:1].upper() + part[1:] for part in rest)

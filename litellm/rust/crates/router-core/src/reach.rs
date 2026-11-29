@@ -16,6 +16,7 @@ use crate::{
     config::RouterDynamicConfig,
     fallback::{FallbackTarget, Fallbacks},
     registry::{Deployment, DeploymentFilter, Registry, ResolveKind},
+    resolve,
     settings::Settings,
     strategy::{StrategyScope, implemented, routing_context},
 };
@@ -273,14 +274,30 @@ impl Router {
     /// The group `name` resolves to, then every group its fallbacks reach, in the order reached.
     /// `None` when `name` is no model group, itself or through an alias.
     pub fn reach(&self, name: &str) -> Option<Vec<Reached>> {
+        self.reach_for_team(name, None)
+    }
+
+    /// Where a request can be served when it acts for a selected team.
+    pub fn reach_for_team(&self, name: &str, team_id: Option<&str>) -> Option<Vec<Reached>> {
         let snapshot = self.core.snapshot.load();
         let registry = &snapshot.registry;
-        let serves = |group: &str| {
-            registry
-                .group(group)
-                .is_some_and(|deployments| !deployments.is_empty())
+        let deployment_groups = |group: &str| -> BTreeSet<String> {
+            if team_id.is_some() {
+                resolve::all_deployments(registry, group, team_id)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|deployment| deployment.model_name.clone())
+                    .collect()
+            } else {
+                registry
+                    .group(group)
+                    .filter(|deployments| !deployments.is_empty())
+                    .map(|_| group.to_owned())
+                    .into_iter()
+                    .collect()
+            }
         };
-        if !serves(registry.alias_of(name).unwrap_or(name)) {
+        if deployment_groups(registry.alias_of(name).unwrap_or(name)).is_empty() {
             return None;
         }
         let mut names = vec![name.to_owned()];
@@ -290,21 +307,27 @@ impl Router {
             next += 1;
             let chains = chains(&snapshot.settings.dynamic, &[&written, name]);
             let group = registry.alias_of(&written).unwrap_or(&written);
-            let served = serves(group);
+            let groups = deployment_groups(group);
+            let served = !groups.is_empty();
             let steps = steps(registry, &snapshot.settings, group, served, &chains);
-            match reached.iter_mut().find(|seen| seen.group == group) {
-                Some(seen) => {
-                    for step in steps {
-                        if !seen.steps.contains(&step) {
-                            seen.steps.push(step);
+            for group in groups
+                .into_iter()
+                .chain((!served).then(|| group.to_owned()))
+            {
+                match reached.iter_mut().find(|seen| seen.group == group) {
+                    Some(seen) => {
+                        for step in &steps {
+                            if !seen.steps.contains(step) {
+                                seen.steps.push(step.clone());
+                            }
                         }
                     }
+                    None => reached.push(Reached {
+                        group,
+                        served,
+                        steps: steps.clone(),
+                    }),
                 }
-                None => reached.push(Reached {
-                    group: group.to_owned(),
-                    served,
-                    steps,
-                }),
             }
             for target in chains.iter().flat_map(|(_, chain)| chain) {
                 if let Some(target) = target.model()
