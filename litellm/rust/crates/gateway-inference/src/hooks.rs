@@ -327,6 +327,7 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
         deployment,
     } = served;
     let Some((chunks, read)) = E::held(outcome) else {
+        E::keep_output(outcome);
         hooks.post_call_success().await?;
         hooks.response_headers().await;
         return Ok(PostCall {

@@ -118,6 +118,12 @@ pub trait RouteAttempt: Send + Sync {
         let _ = data;
         None
     }
+
+    /// Keeps in the call's record what its logging payload's `response` is built from of one
+    /// event of the stream that served it, the event's `data` as sent.
+    fn keep_event(data: &str) {
+        let _ = data;
+    }
 }
 
 /// The prompt a request carries, in the format its route reads it in. A route only hands it over,
@@ -145,7 +151,15 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
         let total_tokens = A::counts(&output).map_or(0, Counts::total);
         return Ok(Served::new((output, recorded), total_tokens));
     };
-    let unreported = std::mem::replace(chunks, stream::empty().boxed());
+    let unreported = std::mem::replace(chunks, stream::empty().boxed())
+        .inspect(|block| {
+            if let Ok(block) = block
+                && let Some(event) = &block.event
+            {
+                A::keep_event(&event.data);
+            }
+        })
+        .boxed();
     *chunks = stream_outcome::reporting_outcome(
         gateway,
         &attempt.deployment,
@@ -412,7 +426,10 @@ where
         // Python closes the attempt a take-over supersedes before the take-over runs.
         let own = ended_on(failed.closed());
         let closed = routed.output.response.1.clone();
-        record::write(|entries| entries.failed_attempts.push(closed));
+        record::write(|entries| {
+            entries.served_message = None;
+            entries.failed_attempts.push(closed);
+        });
         let routing = Some(Routing::served(&routed));
         let answered = match take_over {
             Some(take_over) => take_over.run(host, op.clone()).await,
