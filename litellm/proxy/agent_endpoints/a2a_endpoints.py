@@ -427,10 +427,10 @@ async def _foreign_task_refusal(
     task_ids: Final = named_task_ids(params, method)
     if principal is None or not task_ids or not isinstance(agent_url, str):
         return None
-    tasks: Final = [await _agent_task(agent_url, task_id, request_id, extra_headers) for task_id in task_ids]
-    if all(owns_task(task, principal) for task in tasks):
-        return None
-    return _jsonrpc_error(request_id, -32001, "Task not found", 404)
+    for task_id in task_ids:
+        if not owns_task(await _agent_task(agent_url, task_id, request_id, extra_headers), principal):
+            return _jsonrpc_error(request_id, -32001, "Task not found", 404)
+    return None
 
 
 async def _agent_task(

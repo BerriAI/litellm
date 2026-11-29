@@ -23,6 +23,8 @@ SCOPE_CONTEXT_ID_TO_KEY_PARAM: Final = "scope_context_id_to_key"
 _CONTEXT_ID_KEYS: Final = ("contextId", "context_id")
 _TASK_ID_KEYS: Final = ("taskId", "task_id")
 _REFERENCE_TASK_IDS_KEYS: Final = ("referenceTaskIds", "reference_task_ids")
+# Every named task costs one lookup at the agent, so a request may name only a few.
+MAX_NAMED_TASKS: Final = 16
 # Message parts and metadata are the caller's and the agent's own data, never protocol ids.
 _OPAQUE_KEYS: Final = frozenset({"parts", "metadata"})
 
@@ -59,6 +61,8 @@ def scope_context(
     if method not in ("message/send", "message/stream") or not is_str_keyed_dict(message):
         return ContextScope(principal=principal, params=params)
     one_task_message: Final = _with_one_key(_with_one_key(message, _TASK_ID_KEYS), _REFERENCE_TASK_IDS_KEYS)
+    if len(_message_task_ids(one_task_message)) > MAX_NAMED_TASKS:
+        return ContextScopeRefusal(-32602, 400, f"Invalid params: a message may name at most {MAX_NAMED_TASKS} tasks")
     # An agent infers the context of a task it already holds, so only a fresh conversation needs a new id.
     is_fresh_conversation: Final = _first_str(one_task_message, _TASK_ID_KEYS) is None
     scoped_message: Final = _with_scoped_context_id(one_task_message, principal, new_context=is_fresh_conversation)
@@ -104,7 +108,7 @@ def named_task_ids(params: object, method: str | None) -> tuple[str, ...]:
 def _message_task_ids(message: Mapping[str, object]) -> tuple[str, ...]:
     references: Final = as_object_list(_first_present(message, _REFERENCE_TASK_IDS_KEYS)) or ()
     referenced: Final = tuple(reference for reference in references if isinstance(reference, str))
-    return (*_as_ids(_first_str(message, _TASK_ID_KEYS)), *referenced)
+    return tuple(dict.fromkeys((*_as_ids(_first_str(message, _TASK_ID_KEYS)), *referenced)))
 
 
 def _as_ids(task_id: str | None) -> tuple[str, ...]:

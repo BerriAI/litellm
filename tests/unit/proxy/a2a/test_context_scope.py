@@ -18,7 +18,13 @@ import litellm
 from litellm.a2a_protocol.utils import scope_session_to_principal
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.a2a.context_scope import ContextScope, ContextScopeRefusal, scope_context, unscope_context_ids
+from litellm.proxy.a2a.context_scope import (
+    MAX_NAMED_TASKS,
+    ContextScope,
+    ContextScopeRefusal,
+    scope_context,
+    unscope_context_ids,
+)
 from litellm.types.agents import AgentResponse
 
 UPSTREAM_BASE = "http://testserver"
@@ -424,6 +430,31 @@ async def test_another_keys_task_cannot_be_referenced(reference_key: str):
 
     assert "error" not in own, own
     assert foreign["error"]["code"] == -32001, foreign
+
+
+@pytest.mark.asyncio
+async def test_each_named_task_is_looked_up_once_and_a_message_naming_too_many_is_refused():
+    proxy = Proxy(scope_context_id_to_key=True)
+    bob_task = await proxy.send(BOB, "bob", contextId="ctx-b")
+    message = {
+        "role": "user",
+        "messageId": "m-1",
+        "parts": [{"kind": "text", "text": "bob again"}],
+        "contextId": "ctx-b",
+    }
+    lookups_before = proxy.memory.methods.count("tasks/get")
+
+    [repeated] = await proxy.call(
+        BOB, "message/send", {"message": {**message, "referenceTaskIds": [bob_task["id"]] * 50}}
+    )
+    lookups = proxy.memory.methods.count("tasks/get") - lookups_before
+    too_many = [f"task-{n}" for n in range(MAX_NAMED_TASKS + 1)]
+    [refused] = await proxy.call(BOB, "message/send", {"message": {**message, "referenceTaskIds": too_many}})
+
+    assert "error" not in repeated, repeated
+    assert lookups == 1
+    assert refused["error"]["code"] == -32602, refused
+    assert proxy.memory.methods.count("tasks/get") - lookups_before == 1
 
 
 @pytest.mark.asyncio
