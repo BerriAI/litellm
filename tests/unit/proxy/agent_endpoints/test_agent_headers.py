@@ -330,8 +330,10 @@ _CALLER_CREDENTIALS: Final = {
     "x-a2a-my-agent-proxy-authorization": "Basic forged",
     "x-a2a-agent-123-Cookie": "session=forged",
     "x-a2a-agent-123-x-api-key": "forged-key",
+    "x-a2a-my-agent-api-key": "forged-azure-key",
+    "X-A2A-Agent-123-X-Goog-Api-Key": "forged-gemini-key",
 }
-_CREDENTIAL_NAMES: Final = ("authorization", "proxy-authorization", "cookie", "x-api-key")
+_CREDENTIAL_NAMES: Final = ("authorization", "proxy-authorization", "cookie", "x-api-key", "api-key", "x-goog-api-key")
 
 
 async def _headers_the_agent_receives(
@@ -412,6 +414,8 @@ async def test_convention_credential_headers_are_forwarded_when_the_agent_allows
         "proxy-authorization": "Basic forged",
         "cookie": "session=forged",
         "x-api-key": "forged-key",
+        "api-key": "forged-azure-key",
+        "x-goog-api-key": "forged-gemini-key",
         "x-request-id": "req-1",
     }
     assert received == (expected, expected)
