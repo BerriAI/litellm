@@ -331,7 +331,10 @@ class BaseVectorStoreConfig:
     def calculate_vector_store_cost(
         self,
         response: VectorStoreSearchResponse,
+        held_model_info: Mapping[str, object] | None = None,
     ) -> tuple[float, float]:
+        """``held_model_info`` is the price entry the router held for a currency-priced deployment, which a provider
+        that bills searches reads instead of the live catalog."""
         return 0.0, 0.0
 
 

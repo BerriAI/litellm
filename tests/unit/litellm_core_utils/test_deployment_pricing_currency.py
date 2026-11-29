@@ -1,5 +1,8 @@
+import functools
 import json
+import sys
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -301,6 +304,52 @@ def test_a_detached_price_entry_is_unaffected_by_later_changes_to_its_source():
     assert PRICING_SOURCE_KEY not in detached
 
 
+def test_a_detached_price_entry_copies_read_only_and_tuple_containers_into_json_shapes_and_keeps_other_values():
+    opaque: Final = object()
+    windows: Final = ({"hours_utc": (0, 6), "input_cost_per_token": 1e-06},)
+    entry: Final = MappingProxyType({"off_peak_pricing": MappingProxyType({"windows": windows}), "opaque": opaque})
+
+    detached: Final = detached_price_entry(entry)
+
+    off_peak: Final = detached["off_peak_pricing"]
+    assert isinstance(off_peak, dict)
+    assert off_peak == {"windows": [{"hours_utc": [0, 6], "input_cost_per_token": 1e-06}]}
+    assert detached["opaque"] is opaque
+
+
+def test_a_price_table_shared_by_two_fields_is_copied_for_each_of_them():
+    shared: Final = [{"range": [0, 10], "input_cost_per_token": 1e-06}]
+
+    detached: Final = detached_price_entry({"tiered_pricing": shared, "mirror": {"tiered_pricing": shared}})
+    shared[0]["input_cost_per_token"] = 9.0
+
+    copied: Final = [{"range": [0, 10], "input_cost_per_token": 1e-06}]
+    assert (detached["tiered_pricing"], detached["mirror"]) == (copied, {"tiered_pricing": copied})
+
+
+def test_a_price_value_that_contains_itself_is_refused_instead_of_walked_forever():
+    tiers: Final = list[object]([{"range": [0, 10], "input_cost_per_token": 1e-06}])
+    tiers.append(tiers)
+
+    with pytest.raises(ValueError, match="contains itself"):
+        detached_price_entry({"tiered_pricing": tiers})
+
+
+def _only_item(level: object, _: int) -> object:
+    assert isinstance(level, list) and len(level) == 1
+    return level[0]
+
+
+def test_a_price_value_nested_deeper_than_the_interpreter_recursion_limit_is_still_copied():
+    depth: Final = sys.getrecursionlimit() * 2
+    nested: Final = functools.reduce(lambda inner, _: [inner], range(depth), 1e-06)
+
+    detached: Final = detached_price_entry({"tiered_pricing": nested})
+
+    assert detached["tiered_pricing"] is not nested
+    assert functools.reduce(_only_item, range(depth), detached["tiered_pricing"]) == 1e-06
+
+
 EUR_DEPLOYMENT: Final = {"model": "openai/on-prem", "input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
 
 
@@ -501,6 +550,24 @@ def test_a_currency_record_that_cannot_be_trusted_is_refused(tampered):
     assert error.kind == "invalid_source"
 
 
+def test_a_rehashed_currency_record_whose_entered_prices_no_longer_convert_is_refused():
+    from litellm.litellm_core_utils.deployment_pricing_currency import PricingCurrency, _Record, _revision
+
+    stored_params, stored_info = _eur_stored()
+    entered: Final = {"input_cost_per_token": 1e300}
+    record: Final = {
+        **stored_info["pricing_source"],
+        "usd_per_currency_unit": "1e10",
+        "litellm_params": entered,
+        "model_info": {},
+        "revision": _revision(PricingCurrency.EUR, "1e10", _Record(entered, {})),
+    }
+
+    error: Final = _refused(stored_params, {**stored_info, "pricing_source": record})
+
+    assert error.kind == "invalid_source"
+
+
 def test_clearing_a_price_on_a_record_with_an_unusable_rate_is_refused():
     stored_params, stored_info = _eur_stored()
     broken: Final = {**stored_info, "pricing_source": {**stored_info["pricing_source"], "usd_per_currency_unit": "abc"}}
@@ -516,8 +583,16 @@ def test_clearing_a_price_on_a_record_with_an_unusable_rate_is_refused():
         ({**EUR_AT_1_2, "input_cost_per_widget": 1e-06}, {}, "unsupported_field"),
         ({}, {**EUR_AT_1_2, "output_cost_per_widget": 1e-06}, "unsupported_field"),
         ({**EUR_AT_1_2, "input_cost_per_token": -1}, {}, "invalid_price"),
+        ({"input_cost_per_widget": 1e-06}, {}, "unsupported_field"),
+        ({}, {"cost_per_ptu_per_hour": 15}, "currency_required"),
     ],
-    ids=["unknown-params-price", "unknown-model-info-price", "negative-price"],
+    ids=[
+        "unknown-params-price",
+        "unknown-model-info-price",
+        "negative-price",
+        "unknown-params-price-without-currency",
+        "model-info-price-changed-without-currency",
+    ],
 )
 def test_an_edit_with_an_unusable_price_is_refused(patch_params, patch_info, kind):
     edit: Final = _edit(_eur_stored(), patch_params, patch_info)

@@ -13795,3 +13795,124 @@ def test_completion_cost_keeps_its_positional_parameter_order():
 
     assert tuple(bound.arguments) == released_order
     assert all(name == value for name, value in bound.arguments.items())
+
+
+_HELD_DECISIONS_ENTRY: Final = {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 3e-06,
+    "output_cost_per_token": 5e-06,
+}
+
+
+def test_a_held_decisions_call_is_billed_at_its_held_rates_not_the_live_catalog(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "held-decisions-backend",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-05,
+            "output_cost_per_token": 2e-05,
+            "output_cost_per_token_decisions": 7e-05,
+        },
+    )
+
+    costs: Final = cost_per_token(
+        model="held-decisions-backend",
+        custom_llm_provider="openai",
+        call_type="adecisions",
+        prompt_tokens=1000,
+        completion_tokens=500,
+        requested_model_info_override=_HELD_DECISIONS_ENTRY,
+        override_priced_by_call_type=True,
+    )
+
+    assert costs == (pytest.approx(1000 * 3e-06), pytest.approx(500 * 5e-06))
+
+
+def test_a_held_decisions_call_for_a_backend_the_catalog_does_not_know_is_still_priced():
+    costs: Final = cost_per_token(
+        model="deployment-only-decider",
+        custom_llm_provider="openai",
+        call_type="asystemone",
+        prompt_tokens=1000,
+        completion_tokens=500,
+        requested_model_info_override=_HELD_DECISIONS_ENTRY,
+        override_priced_by_call_type=True,
+    )
+
+    assert costs == (pytest.approx(1000 * 3e-06), pytest.approx(500 * 5e-06))
+
+
+def test_a_held_query_priced_decisions_call_is_billed_its_held_query_price():
+    costs: Final = cost_per_token(
+        model="parallel_ai/decision",
+        custom_llm_provider="parallel_ai",
+        call_type="adecisions",
+        prompt_tokens=1000,
+        completion_tokens=500,
+        requested_model_info_override={
+            "litellm_provider": "parallel_ai",
+            "mode": "evaluation",
+            "input_cost_per_query": 0.02,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        },
+        override_priced_by_call_type=True,
+    )
+
+    assert costs == (0.02, 0.0)
+
+
+def test_a_decisions_call_with_a_plain_price_override_keeps_the_generic_token_pricing():
+    costs: Final = cost_per_token(
+        model="deployment-only-decider",
+        custom_llm_provider="openai",
+        call_type="adecisions",
+        prompt_tokens=1000,
+        completion_tokens=500,
+        requested_model_info_override=_HELD_DECISIONS_ENTRY,
+        override_priced_by_call_type=False,
+    )
+
+    assert costs == (pytest.approx(1000 * 3e-06), pytest.approx(500 * 5e-06))
+
+
+_SEARCH_RESPONSE: Final = {"object": "vector_store.search_results.page", "search_query": "q", "data": []}
+
+
+def _vector_search_cost(
+    model: str, provider: str, held: Mapping[str, object] | None, override_priced_by_call_type: bool
+) -> tuple[float, float]:
+    return cost_per_token(
+        model=model,
+        custom_llm_provider=provider,
+        call_type="vector_store_search",
+        response=_SEARCH_RESPONSE,
+        requested_model_info_override=held,
+        override_priced_by_call_type=override_priced_by_call_type,
+    )
+
+
+def _catalog_search_price() -> object:
+    return litellm.model_cost["vertex_ai/search_api"]["input_cost_per_query"]
+
+
+@pytest.mark.parametrize("held_query_price", [0.02, 0.0], ids=["priced", "free"])
+def test_a_held_vertex_search_is_billed_its_held_query_price_rather_than_the_catalog_one(held_query_price: float):
+    assert _catalog_search_price() != held_query_price
+
+    costs: Final = _vector_search_cost(
+        "vertex_ai/search_api", "vertex_ai", {"input_cost_per_query": held_query_price}, True
+    )
+
+    assert costs == (held_query_price, 0.0)
+
+
+def test_a_vertex_search_without_held_prices_keeps_the_catalog_query_price():
+    assert _vector_search_cost("vertex_ai/search_api", "vertex_ai", None, False) == (_catalog_search_price(), 0.0)
+
+
+def test_a_held_search_on_a_provider_that_does_not_bill_searches_stays_free():
+    assert _vector_search_cost("openai/vs_on_prem", "openai", {"input_cost_per_query": 0.02}, True) == (0.0, 0.0)

@@ -243,12 +243,29 @@ def _converted(field: str, value: object, rate: Decimal) -> object:
 
 
 def _plain(value: object) -> object:
-    """``value`` as JSON reads it back, so stored and freshly converted prices compare equal."""
-    if isinstance(value, Mapping):
-        return {key: _plain(entry) for key, entry in _STR_MAPPING.validate_python(value).items()}
-    if isinstance(value, list | tuple):
-        return [_plain(entry) for entry in _ITEMS.validate_python(value)]
-    return value
+    """``value`` as JSON reads it back, so stored and freshly converted prices compare equal: each mapping a new dict,
+    each list or tuple a new list, any other value kept as it is. An explicit stack walks the containers, so nesting
+    costs no Python frames, and a container inside itself is refused, as JSON refuses it."""
+    pending: Final = list[tuple[object, dict[str, object] | list[object], frozenset[int]]]()
+
+    def copied(entry: object, ancestors: frozenset[int]) -> object:
+        if not isinstance(entry, Mapping | list | tuple):
+            return entry
+        if id(entry) in ancestors:
+            raise ValueError("a price value contains itself")
+        target: Final = dict[str, object]() if isinstance(entry, Mapping) else list[object]()
+        pending.append((entry, target, ancestors | {id(entry)}))
+        return target
+
+    root: Final = copied(value, frozenset())
+    while pending:
+        source, target, ancestors = pending.pop()
+        if isinstance(target, dict):
+            entries = _STR_MAPPING.validate_python(source).items()
+            target.update({key: copied(entry, ancestors) for key, entry in entries})
+        else:
+            target.extend(copied(entry, ancestors) for entry in _ITEMS.validate_python(source))
+    return root
 
 
 def _same(left: object, right: object) -> bool:

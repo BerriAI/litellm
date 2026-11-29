@@ -66,10 +66,12 @@ from litellm.litellm_core_utils.access_windows import access_windows_config_erro
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, set_item, subscript, without
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.decisions_pricing import DECISIONS_PRICING_SUFFIX, decisions_pricing_fields
 from litellm.litellm_core_utils.deployment_pricing_currency import (
     PRICING_SOURCE_KEY,
     PricingCurrencyError,
     detached_price_entry,
+    is_price_key,
     normalize_deployment_pricing,
     pricing_source,
 )
@@ -634,7 +636,30 @@ def selected_price_entry(host: "PythonHost", deployment: Mapping[str, object]) -
     backend_model: Final = cost_map_backend_model(built)
     provider: Final = built.model_info.pricing_provider or built.litellm_params.custom_llm_provider
     catalog: Final = _selected_catalog_entry(host, backend_model, provider)
-    return detached_price_entry({**catalog, **deployment_model_cost_payload(host, built)})
+    return detached_price_entry(
+        {**catalog, **deployment_model_cost_payload(host, built), **_maintained_decisions_rates(host, catalog, built)}
+    )
+
+
+def _maintained_decisions_rates(
+    host: "PythonHost", catalog: Mapping[str, object], deployment: Deployment
+) -> Mapping[str, object]:
+    """The backend row's ``_decisions`` rates, under their own names, for every field the deployment does not price
+    itself. A Decisions call folds them over the held entry, so a plain rate the registration inherited from the
+    catalog never hides the maintained Decisions rate."""
+    row: Final = as_str_mapping(host.dynamic().model_cost.get(str(catalog.get("key") or ""))) or {}
+    params: Final = deployment.litellm_params.model_dump(exclude_none=True)
+    priced_by_deployment: Final = frozenset(
+        {
+            *(field for field in CustomPricingLiteLLMParams.model_fields if field in params),
+            *(field for field in deployment.model_info.model_dump(exclude_none=True) if is_price_key(field)),
+        }
+    )
+    return {
+        f"{field}{DECISIONS_PRICING_SUFFIX}": rate
+        for field, rate in decisions_pricing_fields(row).items()
+        if field not in priced_by_deployment
+    }
 
 
 def _selected_catalog_entry(

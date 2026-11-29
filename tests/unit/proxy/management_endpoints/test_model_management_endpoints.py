@@ -12533,3 +12533,71 @@ async def test_a_rate_edit_that_keeps_a_ptu_rate_within_its_cap_converts_it_and_
     source: Final = row.model_info["pricing_source"]
     assert (source["currency"], source["usd_per_currency_unit"]) == ("EUR", "1.5")
     assert source["model_info"]["cost_per_ptu_per_hour"] == 600_000
+
+
+_PTU_FIELDS_CLEARED: Final = {
+    "ptu_count": None,
+    "cost_per_ptu_per_hour": None,
+    "ptu_shares": None,
+    "ptu_effective_from": None,
+}
+
+
+def _clearing_ptu(litellm_params: Mapping[str, object]) -> Callable[[], Awaitable[object]]:
+    return lambda: patch_model(
+        model_id=_PTU_EUR_ROW_ID,
+        patch_data=updateDeployment(
+            litellm_params=updateLiteLLMParams(**litellm_params),
+            model_info=ModelInfo.model_validate({"id": _PTU_EUR_ROW_ID, **_PTU_FIELDS_CLEARED}),
+        ),
+        user_api_key_dict=_ADMIN,
+    )
+
+
+def _served_after_reload(row: LiteLLM_ProxyModelTable) -> Deployment | None:
+    router: Final = Router(
+        model_list=[{"model_name": row.model_name, "litellm_params": row.litellm_params, "model_info": row.model_info}]
+    )
+    return router.registry().deployment(_PTU_EUR_ROW_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "litellm_params",
+    [{}, {"pricing_currency": "EUR", "usd_per_currency_unit": "1.5"}],
+    ids=["without-currency", "with-currency"],
+)
+async def test_taking_a_currency_priced_deployment_off_ptu_drops_its_hourly_rate_from_the_record_and_it_reloads(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: Mapping[str, object]
+):
+    from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
+
+    monkeypatch.setenv(PTU_COST_ATTRIBUTION_ENV_VAR, "true")
+    stored: Final = _ptu_eur_row()
+    db: Final = _RowLockedModelDb(_stored_row(stored), readers=1)
+
+    cleared: Final = await _race(stored, (_clearing_ptu(litellm_params),), db)
+
+    assert set(_PTU_FIELDS_CLEARED).isdisjoint(cleared.model_info)
+    assert "pricing_source" not in cleared.model_info
+    assert _served_after_reload(cleared) is not None
+    followed_up: Final = await _race(stored, (_patching(_PTU_EUR_ROW_ID, {"tpm": 5}),), db)
+    assert followed_up.litellm_params["tpm"] == 5
+    assert _served_after_reload(followed_up) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_ptu_clear_while_ptu_cost_attribution_is_off_leaves_the_rate_and_its_record_alone(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
+
+    monkeypatch.delenv(PTU_COST_ATTRIBUTION_ENV_VAR, raising=False)
+    stored: Final = _ptu_eur_row()
+    db: Final = _RowLockedModelDb(_stored_row(stored), readers=1)
+
+    row: Final = await _race(stored, (_clearing_ptu({}),), db)
+
+    assert (row.model_info["ptu_count"], row.model_info["cost_per_ptu_per_hour"]) == (1, 600_000)
+    assert row.model_info["pricing_source"] == stored.model_info.model_dump(mode="json")["pricing_source"]
+    assert _served_after_reload(row) is not None

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { asRecord, pricesInSourceCurrency, type PricingSource } from "./pricingCurrency";
+import {
+  asRecord,
+  isPositiveUsdRate,
+  pricesInSourceCurrency,
+  readPricingSource,
+  type PricingSource,
+} from "./pricingCurrency";
 
 const halfRateSource: PricingSource = {
   currency: "EUR",
@@ -90,5 +96,25 @@ describe("asRecord", () => {
 
     expect(asRecord(section)).toEqual(section);
     expect(asRecord(section)).not.toBe(section);
+  });
+});
+
+describe("readPricingSource", () => {
+  it.each([null, undefined, "text", 3])("reads no currency record from model info %j", (modelInfo) => {
+    expect(readPricingSource(modelInfo)).toBeNull();
+  });
+
+  it("reads the currency record of a model info object", () => {
+    expect(readPricingSource({ id: "m1", pricing_source: halfRateSource })).toEqual(halfRateSource);
+  });
+});
+
+describe("isPositiveUsdRate", () => {
+  it.each([null, undefined, "", "  ", "0", "-1", "abc", "Infinity"])("refuses %j as a USD rate", (rate) => {
+    expect(isPositiveUsdRate(rate)).toBe(false);
+  });
+
+  it.each(["1.2", " 0.003 ", 1e-300, "1e300"])("accepts %j as a USD rate", (rate) => {
+    expect(isPositiveUsdRate(rate)).toBe(true);
   });
 });

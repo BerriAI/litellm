@@ -456,7 +456,11 @@ class VertexSearchAPIVectorStoreConfig(BaseVectorStoreConfig, VertexBase):
     def calculate_vector_store_cost(
         self,
         response: VectorStoreSearchResponse,
+        held_model_info: Mapping[str, object] | None = None,
     ) -> tuple[float, float]:
+        if held_model_info is not None:
+            held_price: Final = held_model_info.get("input_cost_per_query")
+            return (float(held_price) if isinstance(held_price, int | float) else 0.0), 0.0
         model_info: Final = get_model_info(
             model="vertex_ai/search_api",
         )

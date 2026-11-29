@@ -295,3 +295,56 @@ def _assert_served_at(
     registered: Final = litellm.model_cost[DEPLOYMENT_ID]
     assert (registered["input_cost_per_token"], registered["output_cost_per_token"]) == usd_prices
     assert served.model_info.model_dump(exclude_none=True, mode="json")[PRICING_SOURCE_KEY] == stored_source
+
+
+def test_a_strategy_router_deployment_holds_no_price_entry_so_its_target_deployment_prices_the_call():
+    from litellm.router_rust.surface.registry import selected_price_entry
+
+    router: Final = Router(model_list=[_eur_entry()])
+    served: Final = _served(router).to_json(exclude_none=True)
+    strategy_router: Final = {
+        **served,
+        "litellm_params": {**served["litellm_params"], "model": "auto_router/complexity_router"},
+    }
+
+    assert selected_price_entry(PythonHost(), served) is not None
+    assert selected_price_entry(PythonHost(), strategy_router) is None
+
+
+def test_a_held_entry_keeps_the_backend_decisions_rates_only_for_the_prices_the_deployment_does_not_set(
+    monkeypatch,
+):
+    from litellm.router_rust.surface.registry import selected_price_entry
+
+    backend_row: Final = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token": 1e-06,
+        "output_cost_per_token": 2e-06,
+        "input_cost_per_token_decisions": 6e-06,
+        "output_cost_per_token_decisions": 7e-06,
+    }
+    monkeypatch.setitem(litellm.model_cost, "decisions-backend", backend_row)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "decider",
+                "litellm_params": {
+                    "model": "openai/decisions-backend",
+                    "api_key": "sk-test",
+                    "input_cost_per_token": 2.5e-06,
+                    "pricing_currency": "EUR",
+                    "usd_per_currency_unit": "1.2",
+                },
+                "model_info": {"id": "eur-decider"},
+            }
+        ]
+    )
+
+    held: Final = selected_price_entry(PythonHost(), _served(router, "eur-decider").to_json(exclude_none=True))
+    monkeypatch.setitem(backend_row, "output_cost_per_token_decisions", 7e-05)
+
+    assert held is not None
+    assert held["input_cost_per_token"] == pytest.approx(3e-06)
+    assert "input_cost_per_token_decisions" not in held
+    assert held["output_cost_per_token_decisions"] == 7e-06

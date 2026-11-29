@@ -1,0 +1,73 @@
+from collections.abc import Callable
+from typing import Final
+
+import pytest
+
+import litellm
+from litellm.litellm_core_utils.per_call_pricing import held_price_model_info, per_call_model_info
+
+_DEPLOYMENT_ID: Final = "override-priced-deployment"
+
+
+def _without_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(litellm.model_cost, _DEPLOYMENT_ID, raising=False)
+
+
+def _with_unreadable_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(litellm.model_cost, _DEPLOYMENT_ID, "not a price row")
+
+
+@pytest.mark.parametrize(
+    "register",
+    [_without_registration, _with_unreadable_registration],
+    ids=["unregistered-deployment", "unreadable-registration"],
+)
+def test_a_request_price_override_prices_a_call_whose_deployment_registration_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, register: Callable[[pytest.MonkeyPatch], None]
+):
+    register(monkeypatch)
+
+    entry: Final = per_call_model_info(
+        "on-prem-model",
+        "openai",
+        {"input_cost_per_token": 3e-06, "metadata": {"model_info": {"id": _DEPLOYMENT_ID}}},
+        "chat",
+    )
+
+    assert entry is not None
+    assert entry["input_cost_per_token"] == 3e-06
+
+
+_HELD_WITH_DECISIONS_RATE: Final = {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 3e-06,
+    "output_cost_per_token": 4e-06,
+    "output_cost_per_token_decisions": 5e-06,
+}
+
+
+def _held_call(**request_prices: float) -> dict[str, object]:
+    return {
+        **request_prices,
+        "metadata": {"model_info": {"id": _DEPLOYMENT_ID}, "deployment_price_entry": _HELD_WITH_DECISIONS_RATE},
+    }
+
+
+@pytest.mark.parametrize(
+    ("decisions_call", "output_rate"), [(True, 5e-06), (False, 4e-06)], ids=["decisions-call", "other-call"]
+)
+def test_only_a_decisions_call_prices_from_the_held_maintained_decisions_rate(decisions_call: bool, output_rate: float):
+    entry: Final = held_price_model_info("on-prem-model", "openai", _held_call(), "chat", decisions_call=decisions_call)
+
+    assert entry is not None
+    assert (entry["input_cost_per_token"], entry["output_cost_per_token"]) == (3e-06, output_rate)
+
+
+def test_a_request_price_override_outranks_the_held_maintained_decisions_rate():
+    entry: Final = held_price_model_info(
+        "on-prem-model", "openai", _held_call(output_cost_per_token=9e-06), "chat", decisions_call=True
+    )
+
+    assert entry is not None
+    assert entry["output_cost_per_token"] == 9e-06

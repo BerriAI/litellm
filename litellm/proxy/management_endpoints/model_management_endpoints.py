@@ -1786,6 +1786,7 @@ def update_db_model(
                 *_param_keys_to_remove(updated_patch),
                 *_explicit_nulls(patched_params, NULL_CLEARABLE_LITELLM_PARAMS),
                 *_explicit_nulls(patched_info, frozenset(SPECIAL_MODEL_INFO_PARAMS)),
+                *_explicitly_cleared_ptu_fields(updated_patch.model_info),
             }
         ),
         opts_out=_opts_out_of_currency(patched_params, patched_info),

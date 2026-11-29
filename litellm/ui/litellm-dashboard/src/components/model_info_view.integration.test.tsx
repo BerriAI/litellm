@@ -2039,6 +2039,44 @@ describe("ModelInfoView", () => {
         expect(payload.litellm_params).not.toHaveProperty("usd_per_currency_unit");
         expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token");
       });
+
+      it("refuses a currency change that would drop an entered Model Info price and never calls the API", async () => {
+        const enteredOffPeak = { hours_utc: "00:00-06:00", input_cost_per_token: 0.000001 };
+        mockUseModelsInfo.mockReturnValue({
+          data: {
+            data: [
+              {
+                ...eurPriced,
+                model_info: {
+                  ...eurPriced.model_info,
+                  off_peak_pricing: { hours_utc: "00:00-06:00", input_cost_per_token: 0.0000012 },
+                  pricing_source: {
+                    ...eurPriced.model_info.pricing_source,
+                    model_info: { off_peak_pricing: enteredOffPeak },
+                  },
+                },
+              },
+            ],
+          },
+          isLoading: false,
+          error: null,
+        });
+        const user = userEvent.setup();
+        await enterEditMode(user);
+        const modelInfoEditor = screen.getByPlaceholderText('{"gpt-4": 100, "claude-v1": 200}') as HTMLTextAreaElement;
+        const { off_peak_pricing: _dropped, ...withoutOffPeak } = JSON.parse(modelInfoEditor.value);
+
+        fireEvent.change(modelInfoEditor, { target: { value: JSON.stringify(withoutOffPeak) } });
+        await user.click(screen.getByRole("combobox", { name: /^Price Currency/ }));
+        await user.click(await screen.findByRole("option", { name: "HUF" }));
+        fireEvent.change(await screen.findByLabelText("USD per 1 HUF"), { target: { value: "0.003" } });
+        await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+        await waitFor(() =>
+          expect(mockToast.fromError).toHaveBeenCalledWith(expect.stringContaining("off_peak_pricing")),
+        );
+        expect(mockModelPatchUpdateCall).not.toHaveBeenCalled();
+      });
     });
 
     describe("1 hour cache write tier", () => {

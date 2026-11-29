@@ -6,6 +6,7 @@ from typing import Final, Literal
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm.litellm_core_utils.decisions_pricing import apply_decisions_pricing
 from litellm.litellm_core_utils.deployment_pricing_currency import DEPLOYMENT_PRICE_ENTRY_METADATA
 from litellm.litellm_core_utils.ptu_pricing import zeroed_ptu_pricing
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
@@ -50,17 +51,28 @@ def held_price_entry(kwargs: Mapping[str, object]) -> Mapping[str, object] | Non
 
 
 def held_price_model_info(
-    model: str, custom_llm_provider: str, kwargs: Mapping[str, object], mode: Literal["chat", "embedding"]
+    model: str,
+    custom_llm_provider: str,
+    kwargs: Mapping[str, object],
+    mode: Literal["chat", "embedding"],
+    *,
+    decisions_call: bool = False,
 ) -> ModelInfo | None:
     """The call's full price entry when the router held one for it, with the call's own price overrides applied the
-    way ``per_call_model_info`` applies them, and None for any other call."""
+    way ``per_call_model_info`` applies them, and None for any other call. A Decisions call prices from the held
+    entry's maintained ``_decisions`` rates wherever the deployment set no price of its own."""
     if held_price_entry(kwargs) is None:
         return None
-    return per_call_model_info(model, custom_llm_provider, kwargs, mode)
+    return per_call_model_info(model, custom_llm_provider, kwargs, mode, decisions_call=decisions_call)
 
 
 def per_call_model_info(
-    model: str, custom_llm_provider: str, kwargs: Mapping[str, object], mode: Literal["chat", "embedding"]
+    model: str,
+    custom_llm_provider: str,
+    kwargs: Mapping[str, object],
+    mode: Literal["chat", "embedding"],
+    *,
+    decisions_call: bool = False,
 ) -> ModelInfo | None:
     """The full price entry for one call, or None when the cost map (or the Router's registered deployment entry)
     already prices it. The cost map row for the model is overlaid with the registered deployment entry and then with
@@ -70,7 +82,8 @@ def per_call_model_info(
     on that entry alone instead of the live catalog and registration, so neither an edit of the deployment nor a
     catalog update while the call runs changes its prices."""
     deployment: Final = _router_deployment_model_info(kwargs)
-    held: Final = held_price_entry(kwargs)
+    selected: Final = held_price_entry(kwargs)
+    held: Final = apply_decisions_pricing(selected) if selected is not None and decisions_call else selected
     registered: Final = (
         held if held is not None else _registered_row(str(deployment["id"])) if deployment is not None else None
     )

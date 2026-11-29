@@ -3149,6 +3149,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def deployment_price_entry(self) -> ModelInfo | None:
         """The call's own full price entry: the one its custom pricing set, else the USD prices the router held for
         the deployment it routed this attempt to. None prices the call from ``litellm.model_cost``."""
+        from litellm.litellm_core_utils.decisions_pricing import is_decisions_call_type
         from litellm.litellm_core_utils.per_call_pricing import held_price_model_info
 
         if self.custom_model_info is not None:
@@ -3158,6 +3159,9 @@ class Logging(LiteLLMLoggingBaseClass):
             str(getattr(self, "custom_llm_provider", None) or ""),
             _LITELLM_PARAMS.validate_python(getattr(self, "litellm_params", None) or {}),
             "chat",
+            decisions_call=is_decisions_call_type(
+                self.call_type.value if isinstance(self.call_type, CallTypes) else str(self.call_type)
+            ),
         )
 
     def custom_pricing_for(self, result: object) -> bool:

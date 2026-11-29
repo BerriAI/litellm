@@ -691,6 +691,18 @@ def cost_per_token(
     ):  # Option 3. if user passed model="bedrock/anthropic.claude-3", use model="anthropic.claude-3"
         model = model_without_prefix
 
+    if is_decisions_call_type(call_type) and branch_model_info is not None:
+        held_request_price: Final = decisions_request_price(branch_model_info, {})
+        if held_request_price is not None:
+            return held_request_price, 0.0
+        return generic_cost_per_token(
+            model=model,
+            usage=usage_block,
+            custom_llm_provider=custom_llm_provider,
+            service_tier=service_tier,
+            data_residency=data_residency,
+            model_info=branch_model_info,
+        )
     if is_decisions_call_type(call_type):
         decisions_model_info: Final = cached_model_info_for_call(model, custom_llm_provider, api_base, api_key)
         decisions_overrides: Final = decisions_pricing_fields(
@@ -767,6 +779,7 @@ def cost_per_token(
             model=model,
             custom_llm_provider=custom_llm_provider,
             response=cast(VectorStoreSearchResponse, response),
+            held_model_info=branch_model_info,
         )
     elif call_type == "ocr" or call_type == "aocr":
         return ocr_cost(
@@ -3416,6 +3429,7 @@ def vector_store_search_cost(
     model: str | None,
     custom_llm_provider: str,
     response: VectorStoreSearchResponse,
+    held_model_info: ModelInfo | None = None,
 ) -> tuple[float, float]:
     """
     Returns
@@ -3441,6 +3455,7 @@ def vector_store_search_cost(
 
     return config.calculate_vector_store_cost(
         response=response,
+        held_model_info=held_model_info,
     )
 
 

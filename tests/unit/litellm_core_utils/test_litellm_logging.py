@@ -18615,3 +18615,26 @@ def test_a_free_currency_priced_call_reports_its_zero_cost_with_every_cost_heade
     headers: Final = cost_headers(prepared.amount, logging_obj)
     assert headers["x-litellm-response-cost"] == "0.0"
     assert {"x-litellm-response-cost-input", "x-litellm-response-cost-output"} <= set(headers)
+
+
+def test_a_free_call_without_held_prices_reports_its_zero_cost_from_the_cost_map(monkeypatch):
+    from litellm.proxy.common_request_processing import cost_headers
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "on-prem-model",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+    )
+    logging_obj: Final = _routed_call_logging({"metadata": {}})
+    response: Final = ModelResponse(
+        model="on-prem-model",
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content="hi"))],
+        usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+
+    prepared: Final = logging_obj.prepare_response_cost(response, datetime_unit_test(2026, 1, 1, 12, 0, 1))
+
+    assert logging_obj.holds_deployment_prices() is False
+    assert prepared is not None
+    assert (prepared.amount, prepared.price_known) == (0.0, True)
+    assert cost_headers(prepared.amount, logging_obj)["x-litellm-response-cost"] == "0.0"
