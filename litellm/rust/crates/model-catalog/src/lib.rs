@@ -46,6 +46,7 @@ mod fallback;
 mod lower;
 mod model;
 mod model_info;
+mod placement;
 mod pricing;
 mod register;
 mod resolve;
@@ -64,6 +65,10 @@ pub use fallback::*;
 pub use lower::{BilledPrices, billed_prices};
 pub use model::*;
 pub use model_info::*;
+pub use placement::{
+    Backend, Entry, FieldValue, PlacementSource, SHARED_ONLY_WHEN_TRUE, distinct_withdrawals,
+    shared_registrations, withdrawal,
+};
 pub use register::*;
 pub use resolve::*;
 pub use store::*;

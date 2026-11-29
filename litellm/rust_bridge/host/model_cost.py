@@ -55,6 +55,32 @@ def known_names() -> tuple[frozenset[str], frozenset[str]]:
     return frozenset(LlmProvidersSet), frozenset({**litellm.azure_llms, **litellm.azure_embedding_models})
 
 
+def registration_key(key: str) -> str:
+    """The ``litellm.model_cost`` row a ``register_model`` write of ``key`` lands on."""
+    from litellm.utils import model_cost_registration_key
+
+    return model_cost_registration_key(key)
+
+
+def registration_mode(key: str, provider: object) -> object:
+    """The mode of the row a ``register_model`` write of ``key`` with this ``litellm_provider`` merges onto."""
+    from litellm.utils import model_cost_registration_row
+
+    return model_cost_registration_row(key, provider).get("mode")
+
+
+def provider_cost_key(model: str, provider: str) -> str | None:
+    """``provider``'s own ``litellm.model_cost`` key for ``model`` (``get_model_cost_key``), ``None`` for a provider
+    without one."""
+    from litellm.types.utils import LlmProviders, LlmProvidersSet
+    from litellm.utils import ProviderConfigManager
+
+    if provider not in LlmProvidersSet:
+        return None
+    model_info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=LlmProviders(provider))
+    return model_info.get_model_cost_key(model) if model_info is not None else None
+
+
 def resolve(
     rows: Mapping[str, Mapping[str, object]] | None,
     key: str,

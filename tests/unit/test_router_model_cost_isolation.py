@@ -928,9 +928,7 @@ async def test_a_team_openrouter_wildcard_listing_info_shows_each_concrete_model
 
     await _refresh_against(router, _openrouter_catalog_response)
 
-    listing_info: Final = router.registry().group(
-        "openrouter/vendor/capped", field="listing_info", team_id="team-1"
-    )
+    listing_info: Final = router.registry().group("openrouter/vendor/capped", field="listing_info", team_id="team-1")
     assert listing_info == DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=1024)
 
 
@@ -2566,7 +2564,12 @@ def test_bedrock_unpriced_profile_as_base_model_keeps_the_served_region_price(
         "model_cost",
         {
             **litellm.model_cost,
-            model: {"litellm_provider": "bedrock", "mode": "chat", "input_cost_per_token": 0.01, "output_cost_per_token": 0.02},
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.01,
+                "output_cost_per_token": 0.02,
+            },
             f"bedrock/us-gov-west-1/{model}": {
                 "litellm_provider": "bedrock",
                 "mode": "chat",
@@ -3427,38 +3430,105 @@ def test_add_deployment_does_not_leak_custom_metadata_to_shared_backend_key():
         _restore_model_cost_entries(model_keys)
 
 
-def test_shared_backend_model_info_keeps_schema_fields_and_drops_the_rest():
-    """Unit test of the whitelist helper: cost-map schema fields survive,
-    custom pricing overrides and per-deployment metadata do not.
-    """
-    from litellm.types.utils import shared_backend_model_info
+_KEPT_PER_DEPLOYMENT: Final = frozenset(
+    {
+        "off_peak_pricing",
+        "supports_regex_lookaround",
+        "supports_assistant_prefill",
+        "supports_bedrock_native_structured_output",
+        "supports_bedrock_native_structured_output_by_default",
+        "supports_per_turn_control",
+        "supports_server_side_fallback",
+        "supports_pdf_input",
+        "supports_continuation",
+        "reasoning_modes",
+        "reasoning_contexts",
+        "token_count_framing",
+        "token_count_tool_framing",
+        "token_count_responses_framing",
+        "token_count_responses_tool_framing",
+        "token_count_model",
+    }
+)
 
-    filtered = shared_backend_model_info(
-        {
-            "mode": "chat",
-            "litellm_provider": "openai",
+
+def test_every_model_info_schema_field_but_prices_and_deployment_facts_reaches_the_shared_row() -> None:
+    """A field added to ``ModelInfoBase`` either reaches the shared backend row or is listed as a price or a
+    deployment fact, so the native placement rule cannot fall behind Python's schema."""
+    from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
+    from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfoBase
+
+    schema: Final = frozenset(ModelInfoBase.__required_keys__ | ModelInfoBase.__optional_keys__)
+    registered: Final = {
+        **{field: True for field in schema | frozenset(CustomPricingLiteLLMParams.model_fields)},
+        "mode": "completion",
+        "litellm_provider": "openai",
+        "id": "deployment-a",
+        "access_via_team_ids": ["team-a"],
+    }
+
+    shared: Final = model_cost_inputs.shared_registrations("schema-drift-model", "openai", registered)
+
+    assert set(shared) == {"openai/schema-drift-model"}
+    assert frozenset(shared["openai/schema-drift-model"]) == (
+        schema - frozenset(CustomPricingLiteLLMParams.model_fields) - _KEPT_PER_DEPLOYMENT
+    )
+
+
+def test_a_deployment_writes_its_schema_facts_but_not_its_prices_or_metadata_to_the_shared_row() -> None:
+    model: Final = "openai/shared-row-fields-model"
+    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (model, "deploy-a")}
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "shared-row-fields",
+                    "litellm_params": {"model": model, "api_key": "sk-test"},
+                    "model_info": {
+                        "id": "deploy-a",
+                        "mode": "completion",
+                        "max_tokens": 128000,
+                        "supports_vision": True,
+                        "supported_endpoints": ["/v1/responses"],
+                        "use_openai_responses_path": True,
+                        "input_cost_per_token": 0.99,
+                        "output_cost_per_token": 0.99,
+                        "db_model": False,
+                        "access_via_team_ids": ["team-a"],
+                        "base_model": "gpt-4o-mini",
+                        "supports_assistant_prefill": True,
+                    },
+                }
+            ]
+        )
+        shared_entry: Final = litellm.model_cost[model]
+
+        assert {
+            field: shared_entry.get(field)
+            for field in ("mode", "max_tokens", "supports_vision", "supported_endpoints", "use_openai_responses_path")
+        } == {
+            "mode": "completion",
             "max_tokens": 128000,
             "supports_vision": True,
             "supported_endpoints": ["/v1/responses"],
             "use_openai_responses_path": True,
-            "input_cost_per_token": 0.99,
-            "output_cost_per_token": 0.99,
-            "id": "deploy-a",
-            "db_model": False,
-            "access_via_team_ids": ["team-a"],
-            "additionalProp1": {"restricted": True},
-            "base_model": "gpt-4o-mini",
         }
-    )
-
-    assert filtered == {
-        "mode": "chat",
-        "litellm_provider": "openai",
-        "max_tokens": 128000,
-        "supports_vision": True,
-        "supported_endpoints": ["/v1/responses"],
-        "use_openai_responses_path": True,
-    }
+        leaked: Final = [
+            field
+            for field in (
+                "id",
+                "input_cost_per_token",
+                "output_cost_per_token",
+                "db_model",
+                "access_via_team_ids",
+                "base_model",
+                "supports_assistant_prefill",
+            )
+            if field in shared_entry
+        ]
+        assert not leaked, f"{leaked} leaked onto the shared row {model}: {shared_entry}"
+    finally:
+        _restore_model_cost_entries(model_keys)
 
 
 def test_capability_flags_propagate_from_deployment_model_info_to_shared_key():

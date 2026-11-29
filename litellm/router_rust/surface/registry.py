@@ -78,6 +78,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     is_registered_custom_provider,
     resolve_model_and_provider_for_metadata,
 )
+from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
@@ -105,7 +106,6 @@ from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import RouterUsage, RouterUsageStore, UsageCounter
-from litellm.responses.bridge_check import keep_registered_mode
 from litellm.router_api import RouterRegistry, deployment_id
 from litellm.router_rust.invoke.shaping import ROUTER_CLIENTS_TARGET
 from litellm.router_rust.surface.indexes import HostedIndexes
@@ -131,22 +131,12 @@ from litellm.types.router import (
     holds_secret_pointer,
     validate_litellm_params_strictly,
 )
-from litellm.types.utils import (
-    DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
-    SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
-    CustomPricingLiteLLMParams,
-    LlmProviders,
-    LlmProvidersSet,
-    shared_backend_model_info,
-)
+from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders
 from litellm.utils import (
     ModelInfoLookupMiss,
     base_fields_replaced_by,
-    catalog_with_runtime_registrations,
-    get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
-    model_cost_registration_key,
 )
 
 if TYPE_CHECKING:
@@ -514,63 +504,6 @@ def _bedrock_profile_pricing(backend_model: str, priced: Mapping[str, object]) -
     return bedrock_profile_pricing(profile_info["key"], _MODEL_INFO_ADAPTER.validate_python(priced))
 
 
-def _backend_cost_map_keys(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
-    """The ``litellm.model_cost`` keys a deployment's shared backend info is registered under."""
-    backend_key: Final = model if custom_llm_provider is None else f"{custom_llm_provider}/{model}"
-    if "responses/" in backend_key:
-        return (backend_key, backend_key.replace("responses/", ""))
-    return (backend_key,)
-
-
-def _catalog_entry_has_token_limit(catalog_entry: Mapping[str, object], field: str) -> bool:
-    return catalog_entry.get(field) is not None or (
-        field == "max_tokens" and catalog_entry.get("max_output_tokens") is not None
-    )
-
-
-def _shared_backend_model_info_for_keys(
-    catalog: Mapping[str, Mapping[str, object]],
-    backend_keys: tuple[str, ...],
-    shared_model_info: Mapping[str, object],
-) -> Mapping[str, object]:
-    """``shared_model_info`` without a deployment's token limit the catalog already sets on one of
-    ``backend_keys`` (``_shared_backend_model_info_for_keys``)."""
-    catalog_token_limit_fields: Final = frozenset(
-        field
-        for field in DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS
-        if any(_catalog_entry_has_token_limit(catalog.get(key) or {}, field) for key in backend_keys)
-    )
-    return {field: value for field, value in shared_model_info.items() if field not in catalog_token_limit_fields}
-
-
-def _catalog_backend_keys(
-    model: str, custom_llm_provider: str | None, backend_keys: tuple[str, ...]
-) -> tuple[str, ...]:
-    """Every name the catalog may list the backend model under. The provider is the declared one:
-    resolving it would reach provider auth (``catalog_backend_keys``)."""
-    model_provider_prefix: Final = model.partition("/")[0]
-    catalog_provider: Final = (
-        custom_llm_provider
-        if custom_llm_provider is not None
-        else model_provider_prefix
-        if model_provider_prefix in LlmProvidersSet
-        else None
-    )
-    if catalog_provider is None:
-        return (*backend_keys, model)
-    potential_names: Final = get_potential_model_names(model, catalog_provider)
-    return (
-        *backend_keys,
-        model,
-        potential_names["split_model"],
-        potential_names["stripped_model_name"],
-        potential_names["combined_model_name"],
-        potential_names["combined_stripped_model_name"],
-        potential_names["provider_prefixed_model_name"],
-        potential_names["region_free_combined_model_name"],
-    )
-
-
 def register_deployment_in_model_cost(
     host: "PythonHost",
     *,
@@ -596,14 +529,8 @@ def register_deployment_in_model_cost(
             custom_llm_provider=pricing_provider or custom_llm_provider,
             add_to_provider_model_sets=False,
         )
-    backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
-    shared_model_info: Final = _shared_backend_model_info_for_keys(
-        catalog=catalog_with_runtime_registrations(),
-        backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
-        shared_model_info=shared_backend_model_info(registered),
-    )
     register_model(
-        model_cost={key: keep_registered_mode(key, shared_model_info) for key in backend_keys},
+        model_cost=model_cost_inputs.shared_registrations(model, custom_llm_provider, registered),
         persist_across_reloads=False,
     )
 
@@ -620,93 +547,17 @@ def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> N
     )
 
 
-def _entry_section(entry: Mapping[str, object], section: str) -> Mapping[str, object]:
-    value: Final = entry.get(section)
-    return _MODEL_INFO_ADAPTER.validate_python(value) if isinstance(value, Mapping) else {}
-
-
-def _entry_backend(entry: Mapping[str, object]) -> tuple[str, str | None] | None:
-    params: Final = _entry_section(entry, "litellm_params")
-    model: Final = params.get("model")
-    provider: Final = params.get("custom_llm_provider")
-    return (model, provider if isinstance(provider, str) else None) if isinstance(model, str) else None
-
-
-def _entry_backend_keys(entry: Mapping[str, object]) -> frozenset[str]:
-    backend: Final = _entry_backend(entry)
-    return frozenset() if backend is None else frozenset(_backend_cost_map_keys(*backend))
-
-
-def _entry_row_keys(entry: Mapping[str, object]) -> frozenset[str]:
-    return frozenset(model_cost_registration_key(key) for key in _entry_backend_keys(entry))
-
-
-def _shared_capabilities_set_true(entry: Mapping[str, object]) -> frozenset[str]:
-    model_info: Final = _entry_section(entry, "model_info")
-    return frozenset(field for field in SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS if model_info.get(field) is True)
-
-
-def _distinct_withdrawals(entries: Iterable[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    return tuple(
-        {(_entry_backend_keys(entry), _shared_capabilities_set_true(entry)): entry for entry in entries}.values()
-    )
-
-
-def _row_sets_true(host: "PythonHost", key: str, fields: frozenset[str]) -> bool:
-    row: Final[object] = host.dynamic().model_cost.get(model_cost_registration_key(key))
-    return isinstance(row, dict) and any(
-        _MODEL_INFO_ADAPTER.validate_python(row).get(field) is True for field in fields
-    )
-
-
-def _catalog_sets_true(catalog: Mapping[str, Mapping[str, object]], catalog_keys: tuple[str, ...], field: str) -> bool:
-    entry: Final = next((catalog[key] for key in catalog_keys if key in catalog), None)
-    return entry is not None and entry.get(field) is True
-
-
 def withdraw_shared_capabilities(
     host: "PythonHost",
     removed: Mapping[str, object],
     replacement: Mapping[str, object] | None,
     served: Iterable[Mapping[str, object]],
 ) -> None:
-    """For each ``SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS`` flag ``removed`` set ``True``, set the shared
-    ``litellm.model_cost`` row(s) ``removed`` registers onto that still hold it ``True`` to whether ``replacement``,
-    a ``served`` deployment registering onto one of them, or the catalog still sets it ``True``."""
-    backend: Final = _entry_backend(removed)
-    set_true: Final = _shared_capabilities_set_true(removed)
-    if backend is None or not set_true:
-        return
-    row_keys: Final = _entry_row_keys(removed)
-    kept: Final = (
-        _shared_capabilities_set_true(replacement)
-        if replacement is not None and _entry_row_keys(replacement) == row_keys
-        else frozenset[str]()
-    )
-    withdrawn: Final = set_true - kept
-    held: Final = tuple(key for key in _entry_backend_keys(removed) if _row_sets_true(host, key, withdrawn))
-    if not held:
-        return
-    candidates: Final = tuple(
-        entry for entry in served if not withdrawn.isdisjoint(_shared_capabilities_set_true(entry))
-    )
-    rows_by_backend: Final = {
-        keys: frozenset(model_cost_registration_key(key) for key in keys)
-        for keys in frozenset(_entry_backend_keys(entry) for entry in candidates)
-    }
-    siblings_set_true: Final = frozenset(
-        itertools.chain.from_iterable(
-            _shared_capabilities_set_true(entry) & withdrawn
-            for entry in candidates
-            if not rows_by_backend[_entry_backend_keys(entry)].isdisjoint(row_keys)
-        )
-    )
-    catalog: Final = catalog_with_runtime_registrations()
-    catalog_keys: Final = _catalog_backend_keys(*backend, _backend_cost_map_keys(*backend))
-    restored: Final = {
-        field: field in siblings_set_true or _catalog_sets_true(catalog, catalog_keys, field) for field in withdrawn
-    }
-    host.invoke("register_model")(model_cost={key: restored for key in held}, persist_across_reloads=False)
+    """Set the shared ``litellm.model_cost`` rows ``removed`` registered a shared-only-when-true flag onto back to
+    whether anything else still sets it ``True``."""
+    restored: Final = model_cost_inputs.withdrawal(removed, replacement, served)
+    if restored:
+        host.invoke("register_model")(model_cost=restored, persist_across_reloads=False)
 
 
 # -- the registry --------------------------------------------------------------------------------
@@ -1134,7 +985,7 @@ class HostRegistry(HostModelInfo):
     def _withdraw_shared_capabilities(
         self, entries: Iterable[Mapping[str, object]], served: Sequence[Mapping[str, object]]
     ) -> None:
-        for entry in _distinct_withdrawals(entries):
+        for entry in model_cost_inputs.distinct_withdrawals(entries):
             withdraw_shared_capabilities(self._host, entry, None, served)
 
     def _replace_model_list(self, build: _Build) -> None:
