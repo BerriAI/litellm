@@ -406,11 +406,7 @@ fn evaluate_measurement(measurement: &Measurement, used: &Calibration) -> Evalua
             G6B_MIN_EVENTS_PER_S as f64,
         )),
         Measurement::G6c { p50_ms, p99_ms } => metrics.extend(quantile_pair(
-            "g6c.lag",
-            *p50_ms,
-            *p99_ms,
-            G6C_P50_MS,
-            G6C_P99_MS,
+            "g6c.lag", *p50_ms, *p99_ms, G6C_P50_MS, G6C_P99_MS,
         )),
         Measurement::G7 { max_rss_bytes } => metrics.push(less_than(
             "g7.max_rss_bytes",
@@ -418,7 +414,11 @@ fn evaluate_measurement(measurement: &Measurement, used: &Calibration) -> Evalua
             G7_MAX_RSS_BYTES as f64,
         )),
         Measurement::G8 { max_startup_s } => {
-            metrics.push(less_than("g8.max_startup_s", *max_startup_s, G8_MAX_STARTUP_S));
+            metrics.push(less_than(
+                "g8.max_startup_s",
+                *max_startup_s,
+                G8_MAX_STARTUP_S,
+            ));
         }
         Measurement::G9 {
             uncertain,
@@ -440,11 +440,7 @@ fn evaluate_measurement(measurement: &Measurement, used: &Calibration) -> Evalua
     }
 }
 
-fn traffic_checks(
-    measurement: &Measurement,
-    traffic: Option<&Traffic>,
-    evaluated: &mut Evaluated,
-) {
+fn traffic_checks(measurement: &Measurement, traffic: Option<&Traffic>, evaluated: &mut Evaluated) {
     match traffic {
         Some(traffic) if traffic.requests == 0 => evaluated
             .problems
@@ -620,7 +616,10 @@ pub fn evaluate(inputs: &VerdictInputs) -> Result<Verdict, XtaskError> {
         })
         .collect();
     let aggregate = g6_aggregate(&gates);
-    let position = gates.iter().position(|gate| gate.gate == "g6c").map_or(gates.len(), |i| i + 1);
+    let position = gates
+        .iter()
+        .position(|gate| gate.gate == "g6c")
+        .map_or(gates.len(), |i| i + 1);
     gates.insert(position, aggregate);
     let calibration = inputs
         .runs

@@ -16,7 +16,10 @@ pub struct Delta {
 
 fn worst_metrics(verdict: &Verdict, gate: &str) -> BTreeMap<String, Metric> {
     let mut worst: BTreeMap<String, Metric> = BTreeMap::new();
-    let runs = verdict.gate(gate).map(|g| g.runs.as_slice()).unwrap_or_default();
+    let runs = verdict
+        .gate(gate)
+        .map(|g| g.runs.as_slice())
+        .unwrap_or_default();
     for metric in runs.iter().flat_map(|run| run.metrics.iter()) {
         match worst.get(&metric.name) {
             Some(known) if known.margin() <= metric.margin() => {}
