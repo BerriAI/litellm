@@ -8,7 +8,7 @@ use axum::http::Uri;
 use litellm_config::{LitellmParams, Model, Spelled};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_inference::provider::resolve_llm_provider;
-use litellm_model_catalog::Catalog;
+use litellm_model_catalog::{CUSTOM_PRICING_FIELDS, Catalog};
 use litellm_router_core::{Reached, registry::DeploymentFilter};
 use serde_json::{Map, Value};
 
@@ -298,7 +298,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         "model_list.litellm_params.",
         extra.iter().filter_map(|(key, value)| {
             let off = *value == Value::Bool(false) && OFF_BY_DEFAULT_PARAMS.contains(&key.as_str());
-            (!off).then_some(key)
+            (!off && !CUSTOM_PRICING_FIELDS.contains(&key.as_str())).then_some(key)
         }),
         &HONORED_EXTRA_PARAMS,
     ))
@@ -321,7 +321,7 @@ fn deployment(model: &Model) -> Vec<Box<str>> {
             model_info.iter().filter_map(|(key, value)| {
                 let off = *value == litellm_config::Value::Bool(false)
                     && OFF_BY_DEFAULT_MODEL_INFO.contains(&key.as_str());
-                (!off).then_some(key)
+                (!off && !CUSTOM_PRICING_FIELDS.contains(&key.as_str())).then_some(key)
             }),
             &HONORED_MODEL_INFO,
         ))
