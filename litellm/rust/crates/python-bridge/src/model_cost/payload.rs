@@ -63,10 +63,6 @@ impl<'py> PayloadSource<Field<'py>> for Published<'_, 'py> {
     fn attributes_ptu_cost(&self, model_info: &IndexMap<String, Field<'py>>) -> PyResult<bool> {
         host::attributes_ptu_cost(self.py(), &dict(self.py(), model_info.clone())?)
     }
-
-    fn fields_replaced_by(&self, value: &IndexMap<String, Field<'py>>) -> PyResult<Vec<String>> {
-        host::fields_replaced_by(self.py(), &dict(self.py(), value.clone())?)
-    }
 }
 
 /// The `model_info` a deployment writes under its id, over the published table

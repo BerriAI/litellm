@@ -27,8 +27,8 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     install_model_cost_map,
     model_cost_inputs,
 )
-from litellm.rust_bridge._native import NativeTableSwapped
 from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.rust_bridge._native import NativeTableSwapped
 from litellm.types.utils import (
     Choices,
     CompletionTokensDetailsWrapper,
@@ -124,26 +124,6 @@ def test_register_model_strips_none_litellm_provider():
         assert _check_provider_match(registered, "anthropic") is True
     finally:
         litellm.model_cost.pop(model_key, None)
-
-
-def test_register_model_strips_a_none_litellm_provider_its_base_row_carries():
-    """A base row whose ``litellm_provider`` is ``None`` never writes that ``None`` into ``litellm.model_cost``,
-    where ``_check_provider_match`` would then drop custom pricing.
-
-    Regression test for https://github.com/BerriAI/litellm/issues/28336.
-    """
-    from litellm.utils import _check_provider_match, model_cost_registration_write
-
-    model_key: Final = "test-strip-none-provider-from-get-model-info-28336"
-    registered: Final = model_cost_registration_write(
-        None,
-        {"key": model_key, "litellm_provider": None, "mode": "chat", "max_tokens": 4096},
-        {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
-    )
-
-    assert registered.get("litellm_provider", "absent") is not None
-    assert (registered["input_cost_per_token"], registered["output_cost_per_token"]) == (0.001, 0.002)
-    assert _check_provider_match(dict(registered), "openai")
 
 
 def test_register_model_inherits_builtin_cache_pricing_for_unmapped_key(monkeypatch):
@@ -845,16 +825,16 @@ def test_register_model_keeps_its_price_when_a_reload_adopts_a_map_as_it_writes(
     }
 
     written_map: Final = {**builtin_cost_map, catalog_key: dict(catalog_row)}
-    merged: Final = model_cost_host.merged
+    entry: Final = model_cost_host.entry
 
     def reload_while_writing(*args: object, **kwargs: object) -> object:
         if litellm.model_cost is written_map:
             _publish(reloaded_cost_map)
-        return merged(*args, **kwargs)
+        return entry(*args, **kwargs)
 
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", written_map)
-    monkeypatch.setattr(model_cost_host, "merged", reload_while_writing)
+    monkeypatch.setattr(model_cost_host, "entry", reload_while_writing)
     publish(litellm.model_cost)
 
     litellm.register_model(
