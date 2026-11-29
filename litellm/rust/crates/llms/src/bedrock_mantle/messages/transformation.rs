@@ -17,7 +17,7 @@ use litellm_auth_aws::{
 use litellm_host::interceptors::RetriedRequest;
 use litellm_llms_types::{
     formats::messages::{MessagesOptionalParams, MessagesRequest, MessagesResponse},
-    providers::anthropic::BetaProvider,
+    providers::{anthropic::BetaProvider, bedrock::BedrockRegion},
     recognized::Recognized,
 };
 use litellm_router_types::LitellmParams;
@@ -65,32 +65,6 @@ const MANTLE_OPENAI_BASE_SUFFIXES: [&str; 2] = ["/openai/v1", "/v1"];
 const DEFAULT_ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const MANTLE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 1] = ["service_tier"];
 const BEDROCK_MANTLE_DEFAULT_REGION: &str = "us-east-1";
-/// Python's `AmazonBedrockGlobalConfig().get_all_regions()`, which `BEDROCK_REGIONS` freezes.
-const BEDROCK_REGIONS: [&str; 23] = [
-    "us-east-1",
-    "us-east-2",
-    "us-west-1",
-    "us-west-2",
-    "us-gov-east-1",
-    "us-gov-west-1",
-    "eu-west-1",
-    "eu-west-2",
-    "eu-west-3",
-    "eu-central-1",
-    "eu-central-2",
-    "eu-south-1",
-    "eu-south-2",
-    "eu-north-1",
-    "ap-northeast-1",
-    "ap-northeast-2",
-    "ap-northeast-3",
-    "ap-south-1",
-    "ap-south-2",
-    "ap-southeast-1",
-    "ap-southeast-2",
-    "ca-central-1",
-    "sa-east-1",
-];
 const REGION_ENVS: [&str; 3] = ["BEDROCK_MANTLE_REGION", "AWS_REGION_NAME", "AWS_REGION"];
 const KEY_ENVS: [&str; 2] = ["BEDROCK_MANTLE_API_KEY", AWS_BEARER_TOKEN_BEDROCK];
 const BEDROCK_MANTLE_SECRET_NAMES: [&str; 6] = [
@@ -279,7 +253,7 @@ fn has_route_prefix(model: &str, prefix: &str) -> bool {
 /// Python's `split_mantle_region_prefix`, which `get_llm_provider` applies before the config sees the model.
 fn split_mantle_region_prefix(model: &str) -> (Option<&str>, &str) {
     match model.split_once('/') {
-        Some((head, tail)) if BEDROCK_REGIONS.contains(&head) => (Some(head), tail),
+        Some((head, tail)) if head.parse::<BedrockRegion>().is_ok() => (Some(head), tail),
         _ => (None, model),
     }
 }
