@@ -29,19 +29,27 @@ const MESSAGES_PROVIDERS: [LlmProviders; 5] = [
 ];
 
 /// The `litellm_params` beyond the typed ones that the router or the messages call reads as
-/// Python's does.
-const HONORED_EXTRA_PARAMS: [&str; 3] = ["weight", "additional_drop_params", "request_timeout"];
+/// Python's does. `base_model` names the model whose prices, context window and capabilities the
+/// deployment takes.
+const HONORED_EXTRA_PARAMS: [&str; 4] = [
+    "weight",
+    "additional_drop_params",
+    "request_timeout",
+    "base_model",
+];
 
 /// The `model_info` keys the router reads as Python's does. `access_groups` only decides which
 /// models a caller other than the master key may call, and `max_input_tokens` is the context
 /// window the pre-call checks hold a prompt to. `db_model` only marks a model the database stores,
-/// and `blocked`, which boot copies from its row, is honored while it is `false`.
-const HONORED_MODEL_INFO: [&str; 5] = [
+/// and `blocked`, which boot copies from its row, is honored while it is `false`. `base_model`
+/// names the model whose prices and context window the deployment takes.
+const HONORED_MODEL_INFO: [&str; 6] = [
     "id",
     "access_groups",
     "max_input_tokens",
     "db_model",
     "blocked",
+    "base_model",
 ];
 const BLOCKED: &str = "blocked";
 
@@ -541,8 +549,8 @@ mod tests {
         "model_list.litellm_params.request_timeout"
     )]
     #[case::model_info_beyond_the_id(
-        "    model_info:\n      id: claude-a\n      base_model: claude-haiku-5-5\n",
-        "model_list.model_info.base_model"
+        "    model_info:\n      id: claude-a\n      ptu_count: 1\n",
+        "model_list.model_info.ptu_count"
     )]
     #[case::an_unknown_model_key("    guardrails: [pii]\n", "model_list.guardrails")]
     fn a_deployment_the_native_app_does_not_honor_names_its_group(

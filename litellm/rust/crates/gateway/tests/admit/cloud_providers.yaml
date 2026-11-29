@@ -34,11 +34,11 @@ config:
         aws_region_name: us-east-1
     - model_name: bedrock-mantle-route
       litellm_params:
-        model: bedrock/mantle/anthropic.claude-opus-4-5
+        model: bedrock/mantle/anthropic.claude-opus-5-5
         aws_region_name: us-east-1
     - model_name: mantle-claude
       litellm_params:
-        model: bedrock_mantle/anthropic.claude-opus-4-5
+        model: bedrock_mantle/anthropic.claude-opus-5-5
         aws_region_name: us-east-1
     - model_name: mantle-gpt
       litellm_params:
@@ -65,7 +65,7 @@ config:
         aws_region_name: us-west-2
     - model_name: cloud-claude-pool
       litellm_params:
-        model: bedrock/mantle/anthropic.claude-opus-4-5
+        model: bedrock/mantle/anthropic.claude-opus-5-5
         aws_region_name: us-east-1
     - model_name: claude-with-mantle
       litellm_params:
@@ -73,7 +73,7 @@ config:
         aws_region_name: us-west-2
     - model_name: claude-with-mantle
       litellm_params:
-        model: bedrock_mantle/anthropic.claude-opus-4-5
+        model: bedrock_mantle/anthropic.claude-opus-5-5
         aws_region_name: us-east-1
     - model_name: vertex-claude-backed
       litellm_params:

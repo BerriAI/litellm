@@ -343,6 +343,7 @@ impl Sent {
 #[case::virtual_key_token_limits("virtual_key_token_limits")]
 #[case::dynamic_rate_limiter("dynamic_rate_limiter")]
 #[case::dynamic_rate_limiter_borrowing("dynamic_rate_limiter_borrowing")]
+#[case::deployment_pricing("deployment_pricing")]
 #[case::messages_settings("messages_settings")]
 #[case::request_timeout_float_refuses("request_timeout_float_refuses")]
 #[case::request_timeout_beside_router_timeout("request_timeout_beside_router_timeout")]
@@ -552,7 +553,10 @@ general_settings:
     assert_eq!(
         (before, after),
         (
-            Ok(()),
+            Err(
+                "unpriced model_list.litellm_params.model anthropic/claude-installed-latest"
+                    .to_owned()
+            ),
             Err("model_list.litellm_params.model alias claude-installed-latest".to_owned())
         )
     );

@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use crate::{
     AppState, Gateway, McpServers, StoredConfig,
-    callbacks::{budgets, parallel_request_limiter},
+    callbacks::parallel_request_limiter,
     host::{self, NativeHost, NativeRows, auth::AuthStore},
     middleware::{body_limit, request_allowlist},
 };
@@ -229,17 +229,14 @@ impl Admit {
             .then(|| Reason::new(Refused::Credential, "model_access_group_budget"))
     }
 
-    /// A caller with a budget is charged what the native route prices its call at, so a call the
-    /// route leaves unpriced would charge it nothing and never bring it nearer its budget. Such a
-    /// call goes to Python, which prices it: a body asking for what the route leaves unpriced, or a
-    /// model group the call can be served by, its fallbacks' too, with a deployment the route does
-    /// not price the body at, such as one whose row has no search price for a body offering web
-    /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
-    /// call to Python on purpose, since that is the safe direction for budgets.
+    /// A call the native route leaves unpriced records no cost, and nothing in the gateway prices
+    /// it later. Such a call goes to Python, which prices it, whoever the caller is: a body asking
+    /// for what the route leaves unpriced, or a model group the call can be served by, its
+    /// fallbacks' too, with a deployment the route does not price the body at, such as one whose
+    /// row has no search price for a body offering web search, or whose `base_model` the cost map
+    /// does not price. One unpriced deployment anywhere in the group or its fallbacks sends the
+    /// whole call to Python on purpose, since the router picks the deployment after admit.
     fn unpriced(&self, caller: &Authenticated<NativeRows>, fields: &Fields) -> Option<Reason> {
-        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
-            return None;
-        }
         if let Some(unpriced) = litellm_inference_messages::unpriced(fields) {
             let over = format!("unpriced {}", <&str>::from(unpriced));
             return Some(Reason::new(Refused::Body, over));
