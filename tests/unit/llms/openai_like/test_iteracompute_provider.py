@@ -155,7 +155,7 @@ def test_missing_provider_key_never_sends_openai_credentials(
     monkeypatch.delenv("ITERACOMPUTE_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "unrelated-env-openai-key")
     monkeypatch.setattr(litellm, "openai_key", global_openai_key)
-    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "api_key", "unrelated-global-api-key")
     with respx.mock(assert_all_called=False) as upstream:
         route: Final = upstream.post("https://api.iteracompute.com/v1/chat/completions").respond(200, json=_COMPLETION)
         with pytest.raises(litellm.AuthenticationError, match="ITERACOMPUTE_API_KEY"):
