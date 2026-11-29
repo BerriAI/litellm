@@ -12479,6 +12479,7 @@ def _ptu_eur_row() -> Deployment:
                     {
                         "id": _PTU_EUR_ROW_ID,
                         "ptu_count": 1,
+                        "ptu_shares": {"team-a": 1},
                         "cost_per_ptu_per_hour": 600_000,
                         "ptu_effective_from": datetime(2026, 1, 1, tzinfo=timezone.utc),
                         "pricing_currency": "EUR",
@@ -12528,6 +12529,7 @@ async def test_a_rate_edit_that_keeps_a_ptu_rate_within_its_cap_converts_it_and_
     row: Final = await _race(stored, (rate_edit("1.5"),), _RowLockedModelDb(_stored_row(stored), readers=1))
 
     assert row.model_info["cost_per_ptu_per_hour"] == 900_000
+    assert (row.model_info["ptu_count"], row.model_info["ptu_shares"]) == (1, {"team-a": 1})
     source: Final = row.model_info["pricing_source"]
     assert (source["currency"], source["usd_per_currency_unit"]) == ("EUR", "1.5")
     assert source["model_info"]["cost_per_ptu_per_hour"] == 600_000
