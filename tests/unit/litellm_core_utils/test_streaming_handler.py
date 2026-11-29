@@ -27,6 +27,16 @@ from litellm import verbose_logger
 from litellm._logging import session_id_var, trace_id_var
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import (
+    Activation,
+    CallContext,
+    CustomLoggerV2,
+    Hook,
+    RequestSelection,
+    Selection,
+    on,
+)
+from litellm.integrations.custom_logger_v2.host import request_scope
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
@@ -1799,6 +1809,7 @@ async def test_stream_failure_hook_gets_the_attempt_and_mapped_error(
     model: Final = "gpt-4o"
     messages: Final = [{"role": "user", "content": "Start the answer"}]
     recorded: queue.SimpleQueue[tuple[object, ...]] = queue.SimpleQueue()
+    selected: queue.SimpleQueue[None] = queue.SimpleQueue()
 
     class Probe(CustomLogger):
         async def async_post_call_failure_deployment_hook(
@@ -1808,7 +1819,16 @@ async def test_stream_failure_hook_gets_the_attempt_and_mapped_error(
                 (request_data["messages"], request_data["model_info"], type(exception), call_type, fallback_depth)
             )
 
-    monkeypatch.setattr(litellm, "callbacks", [Probe()])
+    monkeypatch.setattr(CustomLoggerV2, "declared_hooks", CustomLoggerV2.declared_hooks)
+
+    class RequestProbe(CustomLoggerV2):
+        selection = Selection("stream-failure-probe", activation=Activation.opt_in)
+
+        @on(Hook.post_deployment_failure, may_abort=True)
+        async def record(self, view: object, ctx: CallContext[object]) -> None:
+            selected.put(None)
+
+    monkeypatch.setattr(litellm, "callbacks", [Probe(), RequestProbe()])
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     frames: Final = (
         {
@@ -1836,7 +1856,10 @@ async def test_stream_failure_hook_gets_the_attempt_and_mapped_error(
             "fallback_depth": 2,
         }
         response: Final = await litellm.acompletion(**kwargs) if async_stream else litellm.completion(**kwargs)
-        with pytest.raises(MidStreamFallbackError) as failed:
+        with (
+            request_scope(RequestSelection(requested=frozenset({"stream-failure-probe"}))),
+            pytest.raises(MidStreamFallbackError) as failed,
+        ):
             _ = [chunk async for chunk in response] if async_stream else list(response)
 
     assert failed.value.generated_content == "Partial answer"
@@ -1850,6 +1873,9 @@ async def test_stream_failure_hook_gets_the_attempt_and_mapped_error(
         2,
     )
     assert recorded.empty(), "The failed deployment reported its failure more than once"
+    assert not selected.empty(), "The request-selected deployment callback was skipped"
+    assert selected.get_nowait() is None
+    assert selected.empty(), "The request-selected deployment callback fired more than once"
 
 
 def _transport_provider(transport: str) -> str:

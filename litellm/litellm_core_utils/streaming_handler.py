@@ -8,6 +8,7 @@ import threading
 import time
 import traceback
 from collections.abc import AsyncIterator, Callable, Container, Iterable, Iterator, Mapping, Sequence, Sized
+from contextvars import copy_context
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, Protocol, TypeVar, cast, runtime_checkable
@@ -706,8 +707,14 @@ class CustomStreamWrapper:
             verbose_logger.debug("Error in streamed deployment failure hook: %s", hook_error)
 
     def _report_deployment_failure_sync(self, error: Exception) -> None:
-        if self._deployment_failure_context is not None and not self._deployment_failure_reported:
-            run_async_function(self._report_deployment_failure, error)
+        if self._deployment_failure_context is None or self._deployment_failure_reported:
+            return
+        context: Final = copy_context()
+
+        async def report() -> None:
+            await context.run(asyncio.create_task, self._report_deployment_failure(error))
+
+        run_async_function(report)
 
     def _check_max_streaming_duration(self) -> None:
         """Raise litellm.Timeout if the stream has exceeded LITELLM_MAX_STREAMING_DURATION_SECONDS."""

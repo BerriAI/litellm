@@ -152,16 +152,15 @@ def test_deployment_hook_reports_a_post_content_stream_failure_once(
     )
     assert calls == ((_PRIMARY, _SECONDARY) if group == _PRIMARY else (_SECONDARY,)), calls
 
-    observed: tuple[dict[str, JsonValue], ...] = ()
+    observed: Final[list[dict[str, JsonValue]]] = []
 
     def failure_records() -> tuple[dict[str, JsonValue], ...]:
-        nonlocal observed
-        observed += tuple(
+        observed.extend(
             record
             for request in sink.drain()
             if (record := JSON_OBJECT.validate_json(request.body))["messages"] == messages
         )
-        return observed
+        return tuple(observed)
 
     failures: Final = eventually(
         failure_records,
