@@ -6288,6 +6288,260 @@ async def test_azure_streaming_role_preserved_with_include_usage(sync_mode: bool
     )
 
 
+# Regression tests for https://github.com/BerriAI/litellm/issues/55033:
+# an Anthropic stream that sends `message_start` and then an `error` event,
+# with no content in between, must not be retried: the upstream already
+# accepted the request when it sent `message_start`.
+
+
+def _anthropic_message_start_chunk() -> ModelResponseStream:
+    from litellm.litellm_core_utils.hidden_params import set_hidden_params
+
+    chunk = ModelResponseStream(
+        id="msg_01",
+        created=1742056047,
+        model="claude-haiku-4-5-20251001",
+        choices=[
+            StreamingChoices(
+                finish_reason=None,
+                index=0,
+                delta=Delta(content=""),
+            )
+        ],
+        usage=Usage(prompt_tokens=10, completion_tokens=1, total_tokens=11),
+    )
+    set_hidden_params(chunk, {"anthropic_message_start": True})
+    return chunk
+
+
+def _anthropic_content_chunk(text: str) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="msg_01",
+        created=1742056047,
+        model="claude-haiku-4-5-20251001",
+        choices=[
+            StreamingChoices(
+                finish_reason=None,
+                index=0,
+                delta=Delta(content=text, role="assistant"),
+            )
+        ],
+        usage=None,
+    )
+
+
+def _anthropic_overloaded_error() -> Exception:
+    from litellm.llms.anthropic.common_utils import AnthropicError
+
+    return AnthropicError(message="Overloaded", status_code=500)
+
+
+async def _async_stream_then_error(chunks, error):
+    for chunk in chunks:
+        yield chunk
+    raise error
+
+
+def _sync_stream_then_error(chunks, error):
+    yield from chunks
+    raise error
+
+
+def _anthropic_stream_wrapper(completion_stream) -> CustomStreamWrapper:
+    return CustomStreamWrapper(
+        completion_stream=completion_stream,
+        model="anthropic/claude-sonnet-4-5",
+        custom_llm_provider="anthropic",
+        logging_obj=Logging(
+            model="anthropic/claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "Hi"}],
+            stream=True,
+            call_type="completion",
+            start_time=time.time(),
+            litellm_call_id="55033",
+            function_id="55033",
+        ),
+    )
+
+
+async def _collect_stream_chunks(stream, sync_mode: bool, received: list) -> None:
+    if sync_mode:
+        for chunk in stream:
+            received.append(chunk)
+        return
+    async for chunk in stream:
+        received.append(chunk)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_anthropic_message_start_then_error_is_post_first_chunk(sync_mode: bool):
+    """
+    Regression test for https://github.com/BerriAI/litellm/issues/55033
+
+    Upstream sends `message_start` (it accepted the request and reported
+    input tokens) and then an `error` event with no content in between. The
+    consumer must receive the `message_start` chunk, and the error must be
+    reported as past the first chunk so the router does not retry or fall
+    back. `message_start` must not consume the first-chunk flag: the MCP
+    list-tools injection still belongs to the first chunk with real content.
+    """
+    from litellm.litellm_core_utils.add_retry_fallback_headers import (
+        get_hidden_params_dict,
+    )
+
+    error = _anthropic_overloaded_error()
+    stream = (
+        _sync_stream_then_error([_anthropic_message_start_chunk()], error)
+        if sync_mode
+        else _async_stream_then_error([_anthropic_message_start_chunk()], error)
+    )
+    wrapper = _anthropic_stream_wrapper(stream)
+
+    received = []
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        await _collect_stream_chunks(wrapper, sync_mode, received)
+
+    assert len(received) == 1, f"Expected the message_start chunk first, got {received}"
+    assert get_hidden_params_dict(received[0]).get("anthropic_message_start") is True, (
+        f"First chunk is not the message_start chunk: {received[0]}"
+    )
+    assert excinfo.value.is_pre_first_chunk is False
+    assert isinstance(excinfo.value.original_exception, litellm.InternalServerError)
+    assert wrapper.received_message_start is True
+    assert wrapper.sent_first_chunk is False
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_anthropic_content_then_error_is_post_first_chunk(sync_mode: bool):
+    """Control for #55033: content before the error keeps its behavior."""
+    error = _anthropic_overloaded_error()
+    stream = (
+        _sync_stream_then_error([_anthropic_content_chunk("Hi")], error)
+        if sync_mode
+        else _async_stream_then_error([_anthropic_content_chunk("Hi")], error)
+    )
+    wrapper = _anthropic_stream_wrapper(stream)
+
+    received = []
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        await _collect_stream_chunks(wrapper, sync_mode, received)
+
+    assert len(received) == 1
+    assert received[0].choices[0].delta.content == "Hi"
+    assert excinfo.value.is_pre_first_chunk is False
+    assert wrapper.sent_first_chunk is True
+
+
+@pytest.mark.asyncio
+async def test_router_anthropic_message_start_then_error_requests_upstream_once():
+    """Regression test for https://github.com/BerriAI/litellm/issues/55033
+
+    At the router level, a start-then-error stream must reach the upstream
+    exactly once: the `message_start` the upstream already sent means the
+    request was accepted, so no retry may re-issue it. The upstream here is
+    a loopback server because litellm builds its httpx client with an
+    explicit transport, which respx does not intercept.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from litellm import Router
+    from litellm.litellm_core_utils.add_retry_fallback_headers import (
+        get_hidden_params_dict,
+    )
+
+    def _sse(event: str, payload: dict) -> bytes:
+        return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+
+    body = b"".join(
+        [
+            _sse(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_01",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-haiku-4-5-20251001",
+                        "content": [],
+                        "stop_reason": None,
+                        "usage": {"input_tokens": 10, "output_tokens": 1},
+                    },
+                },
+            ),
+            _sse(
+                "error",
+                {
+                    "type": "error",
+                    "error": {"type": "overloaded_error", "message": "Overloaded"},
+                },
+            ),
+        ]
+    )
+
+    class _CountingUpstream(BaseHTTPRequestHandler):
+        requests_seen = 0
+
+        def do_POST(self):
+            type(self).requests_seen += 1
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CountingUpstream)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "claude-sonnet-4-5",
+                    "litellm_params": {
+                        "model": "anthropic/claude-sonnet-4-5",
+                        "api_base": f"http://127.0.0.1:{port}",
+                        "api_key": "test-key",
+                    },
+                }
+            ]
+        )
+
+        received = []
+
+        async def _collect_response() -> None:
+            response = await router.acompletion(
+                model="claude-sonnet-4-5",
+                messages=[{"role": "user", "content": "Hi"}],
+                max_tokens=16,
+                stream=True,
+            )
+            async for chunk in response:
+                received.append(chunk)
+
+        with pytest.raises(litellm.InternalServerError):
+            await _collect_response()
+
+        assert _CountingUpstream.requests_seen == 1, (
+            f"Upstream was hit {_CountingUpstream.requests_seen} times"
+        )
+        assert len(received) == 1, f"Expected the message_start chunk first, got {received}"
+        assert get_hidden_params_dict(received[0]).get("anthropic_message_start") is True, (
+            f"First chunk is not the message_start chunk: {received[0]}"
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 _BRIDGED_MODEL: Final = "gpt-6.1-sol"
 _BRIDGED_RESPONSE: Final = MappingProxyType(
     {"id": "resp_1", "object": "response", "created_at": 1, "model": _BRIDGED_MODEL, "status": "in_progress"}
