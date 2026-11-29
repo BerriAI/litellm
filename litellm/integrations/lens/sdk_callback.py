@@ -13,7 +13,7 @@ class LensLogger(OpenTelemetry):
         if not url or not key:
             raise ValueError("Set LENS_URL and LENS_TRACING_KEY to use the Lens callback")
         endpoint: Final = f"{url.removesuffix('/v1/traces')}/v1/traces"
-        super().__init__(  # pyright: ignore[reportUnknownMemberType]
+        super().__init__(  # pyright: ignore[reportUnknownMemberType]  # Legacy base has untyped optional kwargs.
             config=OpenTelemetryConfig(
                 exporter=OTLPSpanExporter(endpoint=endpoint, headers={"Authorization": f"Bearer {key}"}),
                 skip_set_global=True,
