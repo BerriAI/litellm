@@ -1862,6 +1862,7 @@ async def test_message_stream_names_the_agent_by_its_card_name():
 class _StreamedSpend(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    id: str
     call_type: str
     model: str
     response_cost: float
@@ -1909,9 +1910,41 @@ async def test_handle_stream_message_bills_a_bridge_agent_under_its_name(monkeyp
     _ = [chunk async for chunk in response.body_iterator]
 
     await asyncio.wait_for(recorder.logged.wait(), timeout=10)
-    assert recorder.spend == _StreamedSpend(
-        call_type="asend_message_streaming", model="a2a_agent/trip-planner", response_cost=0.25
+    assert recorder.spend is not None
+    assert recorder.spend.model_dump(exclude={"id"}) == {
+        "call_type": "asend_message_streaming",
+        "model": "a2a_agent/trip-planner",
+        "response_cost": 0.25,
+    }
+
+
+@pytest.mark.skipif(importlib.util.find_spec("a2a") is None, reason="needs the optional a2a-sdk")
+@pytest.mark.asyncio
+async def test_handle_stream_message_logs_under_the_proxy_call_id_and_returns_it(monkeypatch: pytest.MonkeyPatch):
+    """SpendLogs keys rows on this id and drops duplicates, so a stream must not be logged under
+    the caller's JSON-RPC id, which clients reuse (#49424)."""
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _handle_stream_message
+
+    recorder: Final = _StreamedSpendRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "success_callback", [recorder])
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+
+    response: Final = await _handle_stream_message(
+        api_base=None,
+        request_id="1",
+        params=dict(_HELLO_MESSAGE_PARAMS),
+        litellm_params={"custom_llm_provider": "langgraph", "model": "agent", "mock_response": "pong"},
+        agent_id="agent-1",
+        agent_name="trip-planner",
+        litellm_call_id="proxy-call-id",
+        litellm_trace_id="proxy-trace-id",
     )
+    _ = [chunk async for chunk in response.body_iterator]
+
+    await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    assert recorder.spend is not None and recorder.spend.id == "proxy-call-id"
+    assert response.headers["x-litellm-call-id"] == "proxy-call-id"
 
 
 @pytest.mark.asyncio

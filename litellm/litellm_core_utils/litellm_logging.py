@@ -54,6 +54,7 @@ from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import (
+    A2A_CALL_TYPES,
     DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT,
     DEFAULT_MOCK_RESPONSE_PROMPT_TOKEN_COUNT,
     EMPTY_MAPPING,
@@ -9291,7 +9292,11 @@ def get_standard_logging_object_payload(
             else raw_usage_dict
         )
 
-        id = response_obj.get("id") or kwargs.get("litellm_call_id")
+        id = (
+            kwargs.get("litellm_call_id")
+            if call_type in A2A_CALL_TYPES
+            else response_obj.get("id") or kwargs.get("litellm_call_id")
+        )
 
         _model_id: Final = metadata.get("model_info", {}).get("id", "")
         _model_group: Final = metadata.get("model_group", "")

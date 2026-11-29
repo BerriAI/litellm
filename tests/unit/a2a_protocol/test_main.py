@@ -159,6 +159,8 @@ def test_streaming_logging_obj_carries_call_type_into_model_call_details():
         request=request,
         agent_name="some-agent",
         agent_id=None,
+        litellm_call_id="call-id",
+        litellm_trace_id="trace-id",
         litellm_params=None,
         metadata=None,
         proxy_server_request=None,
@@ -727,6 +729,73 @@ async def test_streamed_send_is_timed_from_before_the_agent_card_fetch(
     assert logger.payload["startTime"] <= card_recorder.card_served_at.timestamp()
 
 
+class _LoggedIdRecorder(CustomLogger):
+    def __init__(self, expected: int) -> None:
+        super().__init__()
+        self.expected: Final = expected
+        self.ids: tuple[str, ...] = ()
+        self.all_logged: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.ids = (*self.ids, kwargs["standard_logging_object"]["id"])
+        if len(self.ids) == self.expected:
+            self.all_logged.set()
+
+
+@pytest.fixture
+def logged_ids(monkeypatch: pytest.MonkeyPatch) -> _LoggedIdRecorder:
+    recorder: Final = _LoggedIdRecorder(expected=2)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "success_callback", [recorder])
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    return recorder
+
+
+@pytest.mark.asyncio
+async def test_streams_that_reuse_a_jsonrpc_id_are_logged_and_traced_under_their_own_ids(
+    isolated_client_cache: LLMClientCache, logged_ids: _LoggedIdRecorder
+):
+    """SpendLogs keys rows on the logged id and drops duplicates, so a client that numbers its
+    requests "1" every time lost every stream after the first (#49424)."""
+    from litellm.a2a_protocol import main as a2a_main
+
+    agent: Final = await _seed_shared_a2a_client(rpc_stream_events=_LANGGRAPH_STREAM_EVENTS)
+    request: Final = SendStreamingMessageRequest(
+        id="1",
+        params=MessageSendParams(
+            message={"messageId": "m-user", "role": "user", "parts": [{"kind": "text", "text": "hi"}]}
+        ),
+    )
+
+    for _ in range(2):
+        _ = [chunk async for chunk in a2a_main.asend_message_streaming(request=request, api_base="http://127.0.0.1:9")]
+    await asyncio.wait_for(logged_ids.all_logged.wait(), timeout=10)
+
+    trace_ids: Final = [headers["x-litellm-trace-id"] for headers in agent.rpc_requests]
+    assert len(set(logged_ids.ids)) == 2 and "1" not in logged_ids.ids, logged_ids.ids
+    assert len(set(trace_ids)) == 2 and "1" not in trace_ids, trace_ids
+
+
+@pytest.mark.asyncio
+async def test_sends_that_reuse_a_jsonrpc_id_are_logged_under_their_own_ids(logged_ids: _LoggedIdRecorder):
+    reply: Final = _conv.pb2_v10.StreamResponse()
+    reply.message.message_id = "reply-1"
+    reply.message.role = _conv.pb2_v10.Role.ROLE_AGENT
+    reply.message.parts.add().text = "pong"
+    request: Final = SendMessageRequest(
+        id="1",
+        params=MessageSendParams(
+            message={"messageId": "m1", "role": "user", "parts": [{"kind": "text", "text": "hi"}]}
+        ),
+    )
+
+    responses: Final = [await asend_message(a2a_client=_FakeClient(reply), request=request) for _ in range(2)]
+    await asyncio.wait_for(logged_ids.all_logged.wait(), timeout=10)
+
+    assert [response.id for response in responses] == ["1", "1"]
+    assert len(set(logged_ids.ids)) == 2 and "1" not in logged_ids.ids, logged_ids.ids
+
+
 @pytest.mark.asyncio
 async def test_asend_message_counts_usage_off_the_event_loop(monkeypatch):
     from tests.unit.litellm_core_utils.event_loop_lag import (
@@ -780,6 +849,8 @@ def test_streaming_logging_obj_keeps_agent_credentials_out_of_logging_params():
         request=request,
         agent_name="foundry-agent",
         agent_id="agent-1",
+        litellm_call_id="call-id",
+        litellm_trace_id="trace-id",
         litellm_params={
             "client_secret": "sp-secret",
             "azure_ad_token": "entra-token",
@@ -1217,10 +1288,12 @@ class MockA2AResponse:
     def model_dump(self, mode="json", exclude_none=True):
         return self._payload
 
+
 class MockA2AStreamingChunk(MockA2AResponse):
     def __init__(self, text: str, state: str):
         super().__init__(text=text)
         self._payload["result"]["status"] = {"state": state}
+
 
 class MockA2AClient:
     def __init__(self):
@@ -1237,6 +1310,7 @@ class MockA2AClient:
             message.parts.add().text = text
             yield event
 
+
 @pytest.fixture
 def mock_a2a_client(monkeypatch):
     import litellm.a2a_protocol.main as a2a_main
@@ -1247,6 +1321,7 @@ def mock_a2a_client(monkeypatch):
         return MockA2AClient()
 
     monkeypatch.setattr(a2a_main, "create_a2a_client", _fake_create_a2a_client)
+
 
 @pytest.mark.asyncio
 async def test_a2a_non_streaming(mock_a2a_client):
@@ -1273,6 +1348,7 @@ async def test_a2a_non_streaming(mock_a2a_client):
 
     assert response is not None
     print(f"\nNon-streaming response: {response}")
+
 
 @pytest.mark.asyncio
 async def test_a2a_streaming(mock_a2a_client):

@@ -617,6 +617,8 @@ def _build_streaming_logging_obj(
     request: "SendStreamingMessageRequest",
     agent_name: str,
     agent_id: str | None,
+    litellm_call_id: str,
+    litellm_trace_id: str,
     litellm_params: dict[str, object] | None,
     metadata: dict[str, object] | None,
     proxy_server_request: dict[str, object] | None,
@@ -631,8 +633,9 @@ def _build_streaming_logging_obj(
         stream=False,
         call_type="asend_message_streaming",
         start_time=start_time,
-        litellm_call_id=str(request.id),
-        function_id=str(request.id),
+        litellm_call_id=litellm_call_id,
+        litellm_trace_id=litellm_trace_id,
+        function_id=litellm_call_id,
     )
     logging_obj.model = model
     logging_obj.custom_llm_provider = "a2a_agent"
@@ -665,6 +668,8 @@ async def asend_message_streaming(
     proxy_server_request: dict[str, object] | None = None,
     agent_extra_headers: dict[str, str] | None = None,
     agent_name: str | None = None,
+    litellm_call_id: str | None = None,
+    litellm_trace_id: str | None = None,
     **kwargs: object,
 ) -> AsyncIterator["SendStreamingMessageResponse | Mapping[str, object]"]:
     """
@@ -681,6 +686,8 @@ async def asend_message_streaming(
         metadata: Optional metadata dict (contains user_api_key, user_id, team_id, etc.)
         proxy_server_request: Optional proxy server request data
         agent_name: Agent name logged as a2a_agent/<agent_name> for completion bridge agents
+        litellm_call_id: Id the call is logged under, a new UUID when omitted
+        litellm_trace_id: Trace id sent to the agent, a new UUID when omitted
 
     Yields:
         SendStreamingMessageResponse chunks from the agent
@@ -708,6 +715,12 @@ async def asend_message_streaming(
     called_at: Final = datetime.datetime.now()
     litellm_params = litellm_params or {}
     custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
+    _raw_logging_obj: Final = kwargs.get("litellm_logging_obj")
+    caller_logging_obj: Final = _raw_logging_obj if isinstance(_raw_logging_obj, Logging) else None
+    call_id: Final = litellm_call_id or str(uuid.uuid4())
+    trace_id: Final = (
+        (caller_logging_obj.litellm_trace_id if caller_logging_obj else None) or litellm_trace_id or str(uuid.uuid4())
+    )
 
     # Route through completion bridge if custom_llm_provider is set
     if custom_llm_provider:
@@ -733,19 +746,16 @@ async def asend_message_streaming(
             api_base=api_base,
             agent_extra_headers=agent_extra_headers,
         )
-        caller_logging_obj: Final = kwargs.get("litellm_logging_obj")
-        bridge_logging_obj: Final = (
-            caller_logging_obj
-            if isinstance(caller_logging_obj, Logging)
-            else _build_streaming_logging_obj(
-                request=request,
-                agent_name=agent_name or "unknown",
-                agent_id=agent_id,
-                litellm_params=litellm_params,
-                metadata=metadata,
-                proxy_server_request=proxy_server_request,
-                start_time=called_at,
-            )
+        bridge_logging_obj: Final = caller_logging_obj or _build_streaming_logging_obj(
+            request=request,
+            agent_name=agent_name or "unknown",
+            agent_id=agent_id,
+            litellm_call_id=call_id,
+            litellm_trace_id=trace_id,
+            litellm_params=litellm_params,
+            metadata=metadata,
+            proxy_server_request=proxy_server_request,
+            start_time=called_at,
         )
         _set_litellm_params_on_logging_obj(kwargs=kwargs, litellm_params=litellm_params)
         _set_agent_id_on_logging_obj(kwargs=kwargs, agent_id=agent_id)
@@ -767,14 +777,9 @@ async def asend_message_streaming(
     if request is None:
         raise ValueError("request is required")
 
-    _raw_logging_obj: Final = kwargs.get("litellm_logging_obj")
-    logging_obj: Logging | None = _raw_logging_obj if isinstance(_raw_logging_obj, Logging) else None
-
     if a2a_client is None:
         if api_base is None:
             raise ValueError("Either a2a_client or api_base is required for standard A2A flow")
-        logging_trace_id: Final = getattr(logging_obj, "litellm_trace_id", None) if logging_obj else None
-        trace_id: Final = logging_trace_id or (str(request.id) if request.id else str(uuid.uuid4()))
         extra_headers: Final[dict[str, str]] = {"X-LiteLLM-Trace-Id": trace_id}
         if agent_id:
             extra_headers["X-LiteLLM-Agent-Id"] = agent_id
@@ -792,16 +797,17 @@ async def asend_message_streaming(
 
     card_agent_name: Final = _get_a2a_model_info(a2a_client, kwargs)
 
-    if logging_obj is None:
-        logging_obj = _build_streaming_logging_obj(
-            request=request,
-            agent_name=card_agent_name,
-            agent_id=agent_id,
-            litellm_params=litellm_params,
-            metadata=metadata,
-            proxy_server_request=proxy_server_request,
-            start_time=called_at,
-        )
+    logging_obj: Final = caller_logging_obj or _build_streaming_logging_obj(
+        request=request,
+        agent_name=card_agent_name,
+        agent_id=agent_id,
+        litellm_call_id=call_id,
+        litellm_trace_id=trace_id,
+        litellm_params=litellm_params,
+        metadata=metadata,
+        proxy_server_request=proxy_server_request,
+        start_time=called_at,
+    )
 
     verbose_logger.info("A2A send_message_streaming request_id=%s, agent=%s", request.id, card_agent_name)
 
