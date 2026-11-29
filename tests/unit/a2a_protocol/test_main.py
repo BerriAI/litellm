@@ -346,6 +346,8 @@ class _RequestRecorder:
         if request.method == "GET":
             self.card_requests.append(headers)
             self.card_urls.append(str(request.url))
+            if self.card == "timeout":
+                raise httpx.ReadTimeout("card fetch timed out", request=request)
             if isinstance(self.card, int):
                 return httpx.Response(self.card)
             return httpx.Response(200, json=self.card)
@@ -709,21 +711,20 @@ async def test_agent_serving_no_card_without_a_registered_card_still_fails_disco
     assert recorder.rpc_bodies == []
 
 
-@pytest.mark.parametrize("card_status", [401, 503])
+@pytest.mark.parametrize("card", [401, 503, "timeout"])
 @pytest.mark.asyncio
 async def test_card_fetch_failing_for_another_reason_than_a_missing_card_is_not_papered_over(
-    card_status, isolated_client_cache
+    card, isolated_client_cache
 ):
-    recorder = await _seed_shared_a2a_client(card=card_status)
+    recorder = await _seed_shared_a2a_client(card=card)
 
-    with pytest.raises(A2AAgentCardDiscoveryError) as discovery_error:
+    with pytest.raises(A2AAgentCardDiscoveryError):
         await asend_message(
             request=_send_request("card-fetch-refused"),
             api_base="http://127.0.0.1:9",
             registered_agent_card=_registered_card("1.0", streaming=False),
         )
 
-    assert discovery_error.value.status_code == card_status
     assert recorder.rpc_bodies == []
 
 

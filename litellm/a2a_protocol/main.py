@@ -80,6 +80,7 @@ from litellm.a2a_protocol.card_resolver import (
     AGENT_CARD_PATH_PARAM,
     LiteLLMA2ACardResolver,
     get_agent_card_url,
+    no_card_served,
     normalize_agent_card_interfaces,
     resolve_a2a_protocol_version,
 )
@@ -852,7 +853,7 @@ async def _resolve_agent_card(
     try:
         return await resolver.get_agent_card(relative_card_path=relative_card_path, http_kwargs=http_kwargs)
     except A2AAgentCardDiscoveryError as e:
-        if not registered_agent_card or e.status_code != 404:
+        if not registered_agent_card or not no_card_served(e):
             raise
         verbose_logger.info("No agent card served at %s, using the registered agent card", base_url)
         # The saved card's interfaces advertise the proxy's own endpoint, so only the agent's url is reachable.
