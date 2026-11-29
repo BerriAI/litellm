@@ -3849,6 +3849,185 @@ def test_completion_cost_service_tier_priority(_local_model_cost_map):
     )
 
 
+@pytest.mark.parametrize("request_tier_source", ["service_tier_kwarg", "optional_params"])
+@pytest.mark.parametrize(
+    ("requested", "served", "expected_cost"),
+    [
+        ("priority", "default", 1000 * 1e-6 + 100 * 2e-6),
+        ("default", "priority", 1000 * 2e-6 + 100 * 4e-6),
+        ("priority", "priority", 1000 * 2e-6 + 100 * 4e-6),
+        ("default", "default", 1000 * 1e-6 + 100 * 2e-6),
+        ("priority", None, 1000 * 2e-6 + 100 * 4e-6),
+        (None, None, 1000 * 1e-6 + 100 * 2e-6),
+    ],
+)
+def test_responses_api_cost_bills_the_served_service_tier_over_the_requested_one(
+    _local_model_cost_map: None,
+    request_tier_source: str,
+    requested: str | None,
+    served: str | None,
+    expected_cost: float,
+) -> None:
+    model: Final = "cc-responses-served-tier"
+    litellm.register_model(
+        model_cost={
+            model: {
+                "litellm_provider": "openai",
+                "mode": "responses",
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "input_cost_per_token_priority": 2e-6,
+                "output_cost_per_token_priority": 4e-6,
+            }
+        }
+    )
+    response: Final = ResponsesAPIResponse(
+        id="resp_served_tier",
+        created_at=0,
+        model=model,
+        object="response",
+        output=[],
+        usage={"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100},
+        service_tier=served,
+    )
+    request_tier: Final = (
+        {"service_tier": requested}
+        if request_tier_source == "service_tier_kwarg"
+        else {"optional_params": {"service_tier": requested}}
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response, model=model, custom_llm_provider="openai", **request_tier
+    )
+
+    assert cost == pytest.approx(expected_cost), (
+        f"requested={requested} via {request_tier_source}, served={served}: got {cost}, want {expected_cost}"
+    )
+
+
+def _register_tiered_model(monkeypatch: pytest.MonkeyPatch, provider: str) -> str:
+    model: Final = f"{provider}/offline-served-tier-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": provider,
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_token_priority": 2e-6,
+            "output_cost_per_token_priority": 4e-6,
+            "input_cost_per_token_ultrafast": 6e-6,
+            "output_cost_per_token_ultrafast": 12e-6,
+        },
+    )
+    return model
+
+
+def _response_with_served_tier(model: str, api: str, served: str | None) -> ModelResponse | ResponsesAPIResponse:
+    if api == "responses":
+        return ResponsesAPIResponse(
+            id="resp-offline-test",
+            created_at=0,
+            model=model,
+            object="response",
+            output=[],
+            status="completed",
+            usage={"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100},
+            service_tier=served,
+        )
+    response: Final = ModelResponse(
+        model=model, usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+    )
+    if served is not None:
+        response.service_tier = served
+    return response
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("request_tier_source", ["service_tier_kwarg", "optional_params"])
+@pytest.mark.parametrize(
+    ("requested", "served", "expected_cost", "expected_breakdown_tier"),
+    [
+        ("ultrafast", "default", 1000 * 1e-6 + 100 * 2e-6, None),
+        ("default", "ultrafast", 1000 * 6e-6 + 100 * 12e-6, "ultrafast"),
+        ("priority", "default", 1000 * 1e-6 + 100 * 2e-6, None),
+        ("default", "fast", 1000 * 2e-6 + 100 * 4e-6, "fast"),
+    ],
+)
+def test_completion_cost_bills_the_served_tier_when_it_differs_from_the_requested_one(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    api: str,
+    request_tier_source: str,
+    requested: str,
+    served: str,
+    expected_cost: float,
+    expected_breakdown_tier: str | None,
+) -> None:
+    model: Final = _register_tiered_model(monkeypatch, provider)
+    logging_obj: Final = Logging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="responses" if api == "responses" else "completion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="offline-tier-test",
+        function_id="offline-tier-test",
+    )
+    request_tier: Final = (
+        {"service_tier": requested}
+        if request_tier_source == "service_tier_kwarg"
+        else {"optional_params": {"service_tier": requested}}
+    )
+
+    cost: Final = completion_cost(
+        completion_response=_response_with_served_tier(model, api, served),
+        model=model,
+        custom_llm_provider=provider,
+        litellm_logging_obj=logging_obj,
+        **request_tier,
+    )
+
+    assert cost == pytest.approx(expected_cost), (
+        f"{provider} {api} requested={requested} via {request_tier_source}, served={served}: got {cost}"
+    )
+    assert logging_obj.cost_breakdown["total_cost"] == pytest.approx(expected_cost), logging_obj.cost_breakdown
+    assert logging_obj.cost_breakdown["service_tier"] == expected_breakdown_tier, logging_obj.cost_breakdown
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize(
+    ("requested", "expected_cost"),
+    [
+        ("default", 1000 * 1e-6 + 100 * 2e-6),
+        ("fast", 1000 * 2e-6 + 100 * 4e-6),
+        ("ultrafast", 1000 * 6e-6 + 100 * 12e-6),
+    ],
+)
+def test_completion_cost_bills_the_requested_tier_when_the_provider_reports_none(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    api: str,
+    requested: str,
+    expected_cost: float,
+) -> None:
+    model: Final = _register_tiered_model(monkeypatch, provider)
+
+    cost: Final = completion_cost(
+        completion_response=_response_with_served_tier(model, api, None),
+        model=model,
+        custom_llm_provider=provider,
+        optional_params={"service_tier": requested},
+    )
+
+    assert cost == pytest.approx(expected_cost), f"{provider} {api} requested={requested}: got {cost}"
+
+
 def test_completion_cost_service_tier_for_bedrock(_local_model_cost_map):
     """Test that Bedrock cost calculation applies service_tier-specific pricing."""
     from litellm import completion_cost

@@ -2234,14 +2234,13 @@ def completion_cost(
         )
         rerank_billed_units: RerankBilledUnits | None = None
 
-        explicit_tier: Final = _normalize_service_tier(service_tier)
-        if explicit_tier is not None:
-            service_tier = explicit_tier
-        else:
-            service_tier = _resolve_billable_service_tier(  # rebind-ok: resolved from request then response
-                requested=optional_params.get("service_tier") if optional_params is not None else None,
-                served=_served_service_tier(completion_response, cost_per_token_usage_object),
-            )
+        requested_tier: Final = _normalize_service_tier(service_tier) or (
+            optional_params.get("service_tier") if optional_params is not None else None
+        )
+        service_tier = _resolve_billable_service_tier(  # rebind-ok: resolved from request then response
+            requested=requested_tier,
+            served=_served_service_tier(completion_response, cost_per_token_usage_object),
+        )
 
         priced_base_model: Final = base_model_for_pricing(base_model)
         explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
