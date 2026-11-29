@@ -112,6 +112,7 @@ async fn gateway(python: SocketAddr, admits: bool, root_path: &str) -> SocketAdd
                 gateway_requests_flush: None,
                 flushes: litellm_gateway::FlushSupervisor::default(),
                 mcp_servers: litellm_gateway::McpServers::default(),
+                metrics: None,
             },
             &config,
         ),
@@ -250,8 +251,11 @@ async fn configured_gateway(python: SocketAddr, config: &str) -> SocketAddr {
 async fn holding_keys(python: SocketAddr, config: &str, keys: Option<AuthStore>) -> SocketAddr {
     litellm_gateway::install_crypto_provider();
     let config = Config::from_yaml(config).unwrap();
+    let upstream = format!("http://{python}");
+    let in_front_of_python =
+        move |name: &str| (name == "LITELLM_FORWARD_UPSTREAM").then(|| upstream.clone());
     let resources =
-        litellm_gateway::Resources::over(&config, Arc::new(|_: &str| None::<String>)).unwrap();
+        litellm_gateway::Resources::over(&config, Arc::new(in_front_of_python)).unwrap();
     let state = litellm_gateway::AppState::over(&config, &Environment::default(), &resources)
         .await
         .unwrap();

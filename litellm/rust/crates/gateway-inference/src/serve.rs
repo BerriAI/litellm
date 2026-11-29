@@ -231,6 +231,7 @@ fn error_response<H: Host, E: Endpoint>(
             .timeout
         });
     ErrorResponse {
+        status: error.status().as_u16(),
         in_handler: error.in_handler(),
         timeout,
         provider_headers: error.provider_headers(),

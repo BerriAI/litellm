@@ -7,6 +7,8 @@ use std::time::Duration;
 use litellm_callbacks_model_capacity::NAME as MODEL_CAPACITY;
 use litellm_callbacks_s3_log::NAME as S3_LOG;
 use litellm_config::{Config, Value};
+
+use super::prometheus::NAME as PROMETHEUS;
 use strum::{IntoStaticStr, VariantArray};
 
 /// The `litellm_settings` list a callback is named in.
@@ -36,6 +38,10 @@ impl List {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Serving {
     Rust,
+    /// Served here only when nothing stands behind the gateway, as a callback whose state is
+    /// read back from the process, such as the metrics `/metrics` writes, has to hold every call
+    /// the process answers.
+    Standalone,
     /// Python runs the callback differently under this spelling, so the config goes to Python.
     Python,
 }
@@ -85,11 +91,11 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// How often `config` names this callback under a spelling served here.
+    /// How often `config` names this callback under a spelling served here, standalone or not.
     pub(crate) fn named(&self, config: &Config) -> usize {
         self.spellings
             .iter()
-            .filter(|spelling| spelling.serving == Serving::Rust)
+            .filter(|spelling| spelling.serving != Serving::Python)
             .map(|spelling| {
                 spelling
                     .list
@@ -127,6 +133,26 @@ pub(crate) const S3_LOG_SPELLINGS: &[Spelling] = &[
     },
 ];
 
+/// `callbacks: [prometheus]` is the logger built here. Listed as a success or failure callback it
+/// logs only those, which Python runs.
+pub(crate) const PROMETHEUS_SPELLINGS: &[Spelling] = &[
+    Spelling {
+        list: List::Callbacks,
+        name: PROMETHEUS,
+        serving: Serving::Standalone,
+    },
+    Spelling {
+        list: List::SuccessCallback,
+        name: PROMETHEUS,
+        serving: Serving::Python,
+    },
+    Spelling {
+        list: List::FailureCallback,
+        name: PROMETHEUS,
+        serving: Serving::Python,
+    },
+];
+
 pub(crate) const S3_LOG_READS: &[HostFact] =
     &[HostFact::TrustedClientAddress, HostFact::McpHeaderNames];
 
@@ -143,6 +169,11 @@ const TABLE: &[Registration] = &[
         reads: S3_LOG_READS,
         batching: None,
     },
+    Registration {
+        spellings: PROMETHEUS_SPELLINGS,
+        reads: &[HostFact::TrustedClientAddress],
+        batching: None,
+    },
 ];
 
 fn spelling(list: List, written: &Value) -> Option<&'static Spelling> {
@@ -153,12 +184,14 @@ fn spelling(list: List, written: &Value) -> Option<&'static Spelling> {
 }
 
 /// What `config` names that the gateway does not serve, each as the config spells it: a spelling
-/// the table leaves to Python by its own name, and anything the table does not hold by its list.
-pub(crate) fn unserved(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
+/// the table leaves to Python by its own name, one served only standalone when Python stands
+/// behind the gateway, and anything the table does not hold by its list.
+pub(crate) fn unserved(config: &Config, standalone: bool) -> impl Iterator<Item = Box<str>> + '_ {
     List::VARIANTS.iter().flat_map(move |list| {
         list.of(config)
             .filter_map(move |written| match spelling(*list, written) {
                 Some(spelling) if spelling.serving == Serving::Rust => None,
+                Some(spelling) if spelling.serving == Serving::Standalone && standalone => None,
                 Some(spelling) => Some(spelling.path()),
                 None => Some(format!("litellm_settings.{}", <&str>::from(*list)).into()),
             })
@@ -196,7 +229,23 @@ mod tests {
         #[case] litellm_settings: &str,
         #[case] refused: &[&str],
     ) {
-        let unserved: Vec<Box<str>> = unserved(&config(litellm_settings)).collect();
+        let unserved: Vec<Box<str>> = unserved(&config(litellm_settings), false).collect();
+        assert_eq!(
+            unserved.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+            refused
+        );
+    }
+
+    #[rstest]
+    #[case::standalone("  callbacks: [prometheus]\n", true, &[])]
+    #[case::in_front_of_python("  callbacks: [prometheus]\n", false, &["litellm_settings.callbacks.prometheus"])]
+    #[case::success_only("  success_callback: [prometheus]\n", true, &["litellm_settings.success_callback.prometheus"])]
+    fn the_metrics_logger_is_served_only_standalone(
+        #[case] litellm_settings: &str,
+        #[case] standalone: bool,
+        #[case] refused: &[&str],
+    ) {
+        let unserved: Vec<Box<str>> = unserved(&config(litellm_settings), standalone).collect();
         assert_eq!(
             unserved.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
             refused

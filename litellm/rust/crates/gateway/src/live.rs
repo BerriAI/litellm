@@ -51,6 +51,11 @@ impl Served {
         let Some(admit) = self.admit.clone() else {
             return Err((Box::new(request), Refused::Configuration));
         };
+        if admit.scrape(&request) {
+            let mut scrape = request;
+            scrape.extensions_mut().insert(AdmittedBy(self));
+            return Ok(scrape);
+        }
         let mut admitted = admit
             .admit(request)
             .await

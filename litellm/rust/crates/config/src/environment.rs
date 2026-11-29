@@ -83,6 +83,8 @@ pub struct Environment {
     pub s3_upload_attempt_timeout_seconds: Option<u64>,
     pub aws_web_identity_token: Option<String>,
     pub litellm_mcp_client_side_auth_header_name: Option<String>,
+    /// Set by the Python supervisor when it starts the gateway in front of its proxy.
+    pub litellm_forward_upstream: Option<String>,
 }
 
 /// `DEFAULT_BATCH_SIZE`'s default in litellm/constants.py.
@@ -111,6 +113,11 @@ impl Environment {
             Some((variable, value))
         });
         Ok(envy::from_iter(set)?)
+    }
+
+    /// Whether the gateway runs in front of the Python proxy, which answers what it does not.
+    pub fn in_front_of_python(&self) -> bool {
+        self.litellm_forward_upstream.is_some()
     }
 
     /// `DEFAULT_S3_BATCH_SIZE or DEFAULT_BATCH_SIZE`, the batch size `S3Logger()` is built with.

@@ -23,9 +23,9 @@ use serde_json::Value;
 
 use crate::{
     AppState, Gateway, McpServers, StoredConfig,
-    callbacks::{budgets, parallel_request_limiter},
+    callbacks::{budgets, parallel_request_limiter, prometheus},
     host::{self, NativeHost, NativeRows, auth::AuthStore},
-    middleware::{body_limit, request_allowlist},
+    middleware::{body_limit, request_allowlist, root_path},
 };
 use checks::Fields;
 pub use checks::Reason;
@@ -95,6 +95,8 @@ pub struct Admit {
     inference: Option<Arc<Gateway>>,
     /// Whether a stored MCP server forwards a caller's header upstream.
     mcp_servers: McpServers,
+    /// Whether the native app serves `/metrics`, which it authenticates itself.
+    metrics: bool,
 }
 
 /// Where the end user a body names is read from.
@@ -179,6 +181,7 @@ impl Admit {
             host: state.inference.host().clone(),
             inference: Some(state.inference.clone()),
             mcp_servers: state.mcp_servers.clone(),
+            metrics: state.metrics.is_some() && prometheus::named(config),
             ..Self::built(config, state.inference.router.clone(), deployed)
         }
     }
@@ -202,7 +205,19 @@ impl Admit {
             host: NativeHost::default(),
             inference: None,
             mcp_servers: McpServers::default(),
+            metrics: false,
         }
+    }
+
+    /// A scrape of `/metrics` the native app answers itself, which no other check reads.
+    pub fn scrape(&self, request: &Request) -> bool {
+        self.metrics
+            && request.method() == axum::http::Method::GET
+            && matches!(
+                root_path::Settings::from_environment(&self.environment)
+                    .route(request.uri().path()),
+                "/metrics" | "/metrics/"
+            )
     }
 
     /// A caller whose model lists do not reach the model it asks for goes to Python, which
@@ -418,6 +433,34 @@ mod tests {
             ("gpt".to_owned(), Ok(LlmProviders::Openai)),
         ];
         Arc::new(Admit::over(&config, deployed))
+    }
+
+    #[rstest]
+    #[case::bare("", "/metrics", true)]
+    #[case::trailing_slash("", "/metrics/", true)]
+    #[case::under_the_root_path("/api", "/api/metrics/", true)]
+    #[case::root_path_without_it("/api", "/metrics", true)]
+    #[case::another_route("/api", "/api/v1/messages", false)]
+    fn a_scrape_is_matched_on_the_path_without_the_root_path(
+        #[case] server_root_path: &str,
+        #[case] path: &str,
+        #[case] scraped: bool,
+    ) {
+        let config = Config::from_yaml(CONFIG).unwrap();
+        let admit = Admit {
+            environment: Environment {
+                server_root_path: server_root_path.to_owned(),
+                ..Environment::default()
+            },
+            metrics: true,
+            ..Admit::over(&config, Vec::new())
+        };
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(admit.scrape(&request), scraped);
     }
 
     const VIRTUAL_KEY: (&str, &str) = ("authorization", "Bearer sk-virtual");

@@ -28,6 +28,7 @@ pub use callbacks::{
     flushing::FlushSupervisor,
     model_capacity::{self, ModelCapacity},
     parallel_request_limiter::{self, KeyLimiter},
+    prometheus::{self, Metrics},
     spend_log::{SpendLog, SpendLogs},
     standard_logging,
 };
@@ -125,6 +126,7 @@ pub async fn build_inference(
         counters,
         spend_log,
         &FlushSupervisor::default(),
+        None,
     )
     .await
 }
@@ -132,7 +134,8 @@ pub async fn build_inference(
 /// [`build_inference`] over the routing state and the limiters' counters a previous config's
 /// inference counted in, and its spend log callback, so a new config keeps its cooldowns, rate
 /// limit windows and queued spend logs. A batching callback this config registers is flushed by
-/// `flushes`, which keeps its sink for the next config that builds the same one.
+/// `flushes`, which keeps its sink for the next config that builds the same one. `metrics`, kept
+/// for the life of the process, records each call when the config names the Prometheus logger.
 #[expect(
     clippy::too_many_arguments,
     reason = "what a new config keeps of the previous one"
@@ -146,6 +149,7 @@ pub(crate) async fn inference_over(
     counters: Arc<RateLimits>,
     spend_log: Option<&SpendLog>,
     flushes: &FlushSupervisor,
+    metrics: Option<&Arc<Metrics>>,
 ) -> Result<Inference, Error> {
     let catalog = Catalog::parse(BUNDLED_REGISTRY)?.value;
     let router = boot::router(config).await?;
@@ -175,6 +179,11 @@ pub(crate) async fn inference_over(
                 )
             })
             .chain(s3_log.map(|s3_log| (litellm_callbacks_s3_log::NAME, s3_log)))
+            .chain(
+                metrics
+                    .filter(|_| prometheus::named(config))
+                    .map(|metrics| (prometheus::NAME, metrics.registered(router.clone()))),
+            )
             .collect(),
     );
     let callbacks = Callbacks::new(
@@ -254,7 +263,16 @@ pub fn router(state: AppState, config: &Config) -> Router {
         inference,
         middleware::request_allowlist::Settings::from_general(&config.general_settings),
     );
-    middleware::inference(inference).merge(health::router(state))
+    let metrics = state
+        .metrics
+        .clone()
+        .filter(|_| prometheus::named(config))
+        .map(|metrics| prometheus::router(metrics, state.auth(config), config));
+    let app = middleware::inference(inference).merge(health::router(state));
+    match metrics {
+        Some(metrics) => app.merge(metrics),
+        None => app,
+    }
 }
 
 #[cfg(test)]
