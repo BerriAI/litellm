@@ -2381,7 +2381,7 @@ class RustBudgetRepository:
 
 @final
 class RustCustomerHierarchyRepository:
-    def __new__(cls, database: NativeDatabase) -> RustCustomerHierarchyRepository: ...
+    def __new__(cls, database: RustDatabase) -> RustCustomerHierarchyRepository: ...
     def member(self, customer_member_id: str) -> Future[str | None]: ...
     def organizations(self, alias: str) -> Future[list[str]]: ...
 
@@ -2845,11 +2845,11 @@ __all__ = [
     "RustCallContext",
     "RustClaimIdentity",
     "RustClickHouseSpendStorage",
+    "RustCustomerHierarchyRepository",
     "RustDatabase",
     "RustDatabaseFailure",
     "RustDenial",
     "RustDocumentFetchError",
-    "RustCustomerHierarchyRepository",
     "RustEndUserRepository",
     "RustFetchFailed",
     "RustFetched",
