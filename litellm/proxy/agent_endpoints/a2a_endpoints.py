@@ -32,6 +32,7 @@ from litellm.llms.azure.common_utils import caused_by_entra_rejection
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.a2a.agent_card import point_agent_card_at_proxy
+from litellm.proxy.a2a.context_scope import context_scope_principal, scope_request_params, unscope_context_ids
 from litellm.proxy.a2a.version_convert import (
     A2AVersion,
     normalize_agent_card,
@@ -124,6 +125,8 @@ _PASCAL_TO_WIRE: Final[Mapping[str, str]] = {
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
+
+_CONTEXT_SCOPED_METHODS: Final = frozenset({"message/send", "message/stream", "tasks/list"})
 
 
 def _httpx_url(url: object) -> str | httpx.URL:
@@ -498,6 +501,7 @@ async def _forward_jsonrpc_sse(
     user_api_key_dict: UserAPIKeyAuth | None = None,
     request_data: dict[str, object] | None = None,
     served_version: A2AVersion = "0.3",
+    context_principal: str | None = None,
 ) -> StreamingResponse:
     event_source: Final = _a2a_sse_event_source(
         agent_url,
@@ -508,7 +512,7 @@ async def _forward_jsonrpc_sse(
     )
 
     def _serialize_chunk(chunk: object) -> str:
-        return f"data: {json.dumps(chunk)}\n\n"
+        return f"data: {json.dumps(unscope_context_ids(chunk, context_principal))}\n\n"
 
     def _serialize_error(proxy_exc: object) -> str:
         return (
@@ -568,6 +572,7 @@ async def _handle_stream_message(
     request_data: dict[str, object] | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     served_version: A2AVersion = "0.3",
+    context_principal: str | None = None,
 ) -> StreamingResponse:
     """Handle message/stream method via SDK functions.
 
@@ -621,7 +626,7 @@ async def _handle_stream_message(
         obj = _to_jsonrpc_object(chunk)
         if isinstance(obj, dict):
             obj = normalize_stream_event(obj, served_version, request_id=request_id)
-        return _sse_event(obj)
+        return _sse_event(unscope_context_ids(obj, context_principal))
 
     async def stream_response():
         try:
@@ -928,6 +933,10 @@ async def invoke_agent_a2a(
                 A2A_USER_API_KEY_HASH_PARAM: user_api_key_dict.api_key,
             }
 
+        context_principal: Final = context_scope_principal(litellm_params, user_api_key_dict.api_key)
+        if context_principal is not None and method in _CONTEXT_SCOPED_METHODS and is_str_keyed_dict(params):
+            params = scope_request_params(params, context_principal, method=method)
+
         # URL is required unless using completion bridge with a provider that derives endpoint from model
         # (e.g., bedrock/agentcore derives endpoint from ARN in model string)
         if not agent_url and not custom_llm_provider:
@@ -1090,10 +1099,9 @@ async def invoke_agent_a2a(
                 else {}
             )
             return JSONResponse(
-                content=normalize_jsonrpc_response(
-                    response_dict,
-                    served_version,
-                    method="message/send",
+                content=unscope_context_ids(
+                    normalize_jsonrpc_response(response_dict, served_version, method="message/send"),
+                    context_principal,
                 )
             )
 
@@ -1112,6 +1120,7 @@ async def invoke_agent_a2a(
                 request_data=data,
                 proxy_logging_obj=proxy_logging_obj,
                 served_version=served_version,
+                context_principal=context_principal,
             )
         elif method in {
             "tasks/get",
@@ -1170,6 +1179,9 @@ async def invoke_agent_a2a(
                     result["result"] = normalize_agent_card(card, served_version)
             else:
                 result = normalize_jsonrpc_response(result, served_version, method=method)
+            unscoped_result: Final = unscope_context_ids(result, context_principal)
+            if is_str_keyed_dict(unscoped_result):
+                result = unscoped_result
             from litellm.types.agents import LiteLLMSendMessageResponse
 
             response = LiteLLMSendMessageResponse.from_dict(result, request_id=request_id)
@@ -1205,6 +1217,7 @@ async def invoke_agent_a2a(
                 user_api_key_dict=user_api_key_auth_for_call,
                 request_data=data,
                 served_version=served_version,
+                context_principal=context_principal,
             )
 
         else:
