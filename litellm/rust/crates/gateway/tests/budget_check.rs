@@ -357,6 +357,61 @@ fn started_with(input_tokens: u64, output_tokens: u64) -> String {
     )
 }
 
+/// Thinking whose count tells the tokenizer apart: `litellm.token_counter(text=THOUGHT,
+/// count_response_tokens=True)`, which counts with no model as main counts thinking, gives 52 and
+/// the same under `model="claude-haiku-5-5"` gives 51, on main at bec9523a8b1.
+const THOUGHT: &str = "The quick brown fox jumps over the lazy dog. \u{dc}n\u{ef}c\u{f8}d\u{e9} and code: `fn main() { println!(\"hi\"); }` with numbers 1234567890 and JSON {\"a\": [1, 2, 3]}.";
+
+/// A thinking block cut short in its thinking.
+fn thought() -> Vec<String> {
+    vec![
+        message_start(),
+        frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        ),
+        frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": THOUGHT}}),
+        ),
+    ]
+}
+
+/// A web search, its result and text cut short.
+fn searched() -> Vec<String> {
+    vec![
+        message_start(),
+        frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "server_tool_use", "id": "srvtoolu_01", "name": "web_search", "input": {}}}),
+        ),
+        frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"query\": \"weather in Paris\"}"}}),
+        ),
+        frame(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_01", "content": [{"type": "web_search_result", "url": "https://example.com", "title": "Paris weather", "encrypted_content": "abc", "page_age": null}]}}),
+        ),
+        frame(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 1}),
+        ),
+        frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}}),
+        ),
+        frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": CUT_TEXT}}),
+        ),
+    ]
+}
+
 fn text_block() -> Vec<String> {
     vec![
         frame(
@@ -677,6 +732,11 @@ fn current_cost(answered: &Answered) -> Option<f64> {
     let Answered::Native(_, body) = answered else {
         return None;
     };
+    current_cost_in(body)
+}
+
+/// The spend a refusal's body says the key holds.
+fn current_cost_in(body: &str) -> Option<f64> {
     let message: Value = serde_json::from_str(body).ok()?;
     message["error"]["message"]
         .as_str()?
@@ -741,5 +801,45 @@ async fn a_budgeted_key_is_charged_for_thinking_and_web_search_and_refused_past_
             true
         ),
         "served {served}, sent {sent}, charged {charged}"
+    );
+}
+
+/// A budgeted key's stream with thinking or a web search, cut short before its final usage, charges
+/// what Python charges for it, so the key's next call is refused. `cost` is what main at bec9523a8b1
+/// charged for the same frames on 2026-11-29 with the bundled cost map:
+/// `AnthropicPassthroughLoggingHandler._compute_response_cost` of
+/// `_build_streaming_response_for_logging(all_chunks=<the frames>, model="claude-haiku-5-5")`, which
+/// is the input with 52 output tokens for the thinking and 46 for the search and its text.
+#[rstest]
+#[case::dropped_mid_thinking(
+    Streamed::stalling(thought()),
+    Reading::DroppedAfter("thinking_delta"),
+    0.004026
+)]
+#[case::cut_short_by_its_provider_mid_thinking(
+    Streamed::ending(thought()),
+    Reading::ToTheEnd,
+    0.004026
+)]
+#[case::cut_short_after_a_web_search_and_its_text(
+    Streamed::ending(searched()),
+    Reading::ToTheEnd,
+    0.004023
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thinking_or_web_search_stream_cut_short_charges_what_python_charges(
+    #[case] streamed: Streamed,
+    #[case] reading: Reading,
+    #[case] cost: f64,
+) {
+    let probed = charged(streamed, reading).await;
+
+    let charged = match &probed {
+        Probed::Refused(body) => current_cost_in(body),
+        Probed::Served => None,
+    };
+    assert!(
+        charged.is_some_and(|charged| (charged - cost).abs() < 1e-12),
+        "{probed:?}"
     );
 }

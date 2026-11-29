@@ -269,7 +269,10 @@ enum StreamEvent<'a> {
         delta: Option<BlockDelta<'a>>,
     },
     #[serde(rename = "content_block_stop")]
-    ContentBlockStop {},
+    ContentBlockStop {
+        #[serde(default)]
+        index: Option<u64>,
+    },
     #[serde(rename = "message_delta")]
     MessageDelta {
         #[serde(default)]
@@ -296,6 +299,11 @@ enum BlockDelta<'a> {
     ToolInput {
         #[serde(borrow)]
         partial_json: Cow<'a, str>,
+    },
+    #[serde(rename = "thinking_delta")]
+    Thinking {
+        #[serde(borrow)]
+        thinking: Cow<'a, str>,
     },
     #[serde(other)]
     Other,
@@ -391,10 +399,16 @@ impl StreamWatch {
                             output.tool_input(index, &partial_json, recount)
                         });
                     }
+                    Some(BlockDelta::Thinking { thinking }) => {
+                        self.keep(|output, recount| output.thinking(&thinking, recount))
+                    }
                     Some(BlockDelta::Other) | None => {}
                 }
             }
-            StreamEvent::ContentBlockStop {} => self.delta_last = false,
+            StreamEvent::ContentBlockStop { index } => {
+                self.delta_last = false;
+                self.keep(|output, _| output.stop_block(index));
+            }
             StreamEvent::MessageDelta { usage } => {
                 self.merge(usage);
                 self.delta_last = true;
@@ -1143,6 +1157,12 @@ mod tests {
     const PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
     const OVERLOADED: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
     const WHOLE: [&str; 6] = [STARTED, TEXT_BLOCK, HELLO, WORLD, FINAL_USAGE, STOPPED];
+    const THINKING_BLOCK: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n";
+    const THOUGHT: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me see\"}}\n\n";
+    const SEARCH_BLOCK: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\"input\":{}}}\n\n";
+    const SEARCH_INPUT: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\": 1}\"}}\n\n";
+    const SEARCH_STOP: &str =
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
 
     /// The meter of a stream of `frames`, one chunk each, that its reader drops after `read` chunks, or reads to its
     /// end, with the output tokens a settled price was priced at
@@ -1182,6 +1202,17 @@ mod tests {
     #[rstest]
     #[case::dropped_after_content(frames(&WHOLE), 4, Some((1_022e-6, Some(11))))]
     #[case::dropped_after_message_start(frames(&WHOLE), 1, Some((1_000e-6, Some(0))))]
+    #[case::dropped_mid_thinking(frames(&[STARTED, THINKING_BLOCK, THOUGHT]), usize::MAX, Some((1_020e-6, Some(10))))]
+    #[case::ended_after_a_server_tool_call_stopped(
+        frames(&[STARTED, SEARCH_BLOCK, SEARCH_INPUT, SEARCH_STOP]),
+        usize::MAX,
+        Some((1_190e-6, Some(95)))
+    )]
+    #[case::ended_before_a_server_tool_call_stopped(
+        frames(&[STARTED, SEARCH_BLOCK, SEARCH_INPUT]),
+        usize::MAX,
+        Some((1_000e-6, Some(0)))
+    )]
     #[case::ended_by_its_provider_after_content(frames(&WHOLE[..4]), usize::MAX, Some((1_022e-6, Some(11))))]
     #[case::dropped_after_its_final_usage_before_message_stop(frames(&WHOLE), 5, Some((1_100e-6, Some(50))))]
     #[case::read_to_its_end(frames(&WHOLE), usize::MAX, Some((1_100e-6, Some(50))))]
