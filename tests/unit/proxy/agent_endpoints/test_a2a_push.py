@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
+    LiteLLM_ProjectTableCachedObj,
     LiteLLM_TeamTableCachedObj,
     LiteLLM_UserTable,
     UserAPIKeyAuth,
@@ -151,6 +152,8 @@ async def test_token_sealed_for_another_agent_is_refused(respx_mock: respx.MockR
         pytest.param({"expires": datetime(2020, 1, 1, tzinfo=timezone.utc)}, None, 401, id="expired-key"),
         pytest.param({"team_id": "team-1"}, False, 200, id="live-team"),
         pytest.param({"team_id": "team-1"}, True, 403, id="team-blocked-after-the-key-was-cached"),
+        pytest.param({"project_id": "project-1"}, False, 200, id="live-project"),
+        pytest.param({"project_id": "project-1"}, True, 403, id="project-blocked-after-the-key-was-cached"),
         pytest.param(
             {"object_permission": LiteLLM_ObjectPermissionTable(object_permission_id="p", agents=["agent-1"])},
             None,
@@ -180,6 +183,10 @@ async def test_registering_key_must_still_be_live_and_allowed_the_agent(
     if team_blocked is not None:
         await cache.async_set_cache(
             key=AuthObject.team("team-1"), value=LiteLLM_TeamTableCachedObj(team_id="team-1", blocked=team_blocked)
+        )
+        await cache.async_set_cache(
+            key=AuthObject.project("project-1"),
+            value=LiteLLM_ProjectTableCachedObj(project_id="project-1", blocked=team_blocked),
         )
 
     response: Final = await _notify(await _sealed_token(key_hash), cache=cache)

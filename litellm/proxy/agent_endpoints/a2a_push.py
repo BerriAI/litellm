@@ -190,17 +190,26 @@ async def _with_owner_role(key: "UserAPIKeyAuth") -> "UserAPIKeyAuth":
     return key.model_copy(update={"user_role": get_user_role(user_obj=owner)})
 
 
-async def _refuse_if_team_blocked(key: "UserAPIKeyAuth") -> None:
-    if key.team_id is None:
-        return
-    from litellm.proxy.auth.auth_checks import get_team_object
+async def _refuse_if_team_or_project_blocked(key: "UserAPIKeyAuth") -> None:
+    from litellm.proxy.auth.auth_checks import get_project_object, get_team_object
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
-    team: Final = await get_team_object(
-        team_id=key.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+    team: Final = (
+        await get_team_object(team_id=key.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache)
+        if key.team_id is not None
+        else None
     )
-    if team.blocked:
+    if team is not None and team.blocked:
         raise HTTPException(status_code=403, detail="The team that registered this push notification is blocked")
+    project: Final = (
+        await get_project_object(
+            project_id=key.project_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+        )
+        if key.project_id is not None
+        else None
+    )
+    if project is not None and project.blocked:
+        raise HTTPException(status_code=403, detail="The project that registered this push notification is blocked")
 
 
 async def _admitted_key(target: _PushTarget) -> "UserAPIKeyAuth":
@@ -208,7 +217,7 @@ async def _admitted_key(target: _PushTarget) -> "UserAPIKeyAuth":
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
     reloaded: Final = await MCPRequestHandler._reload_admitted_key(target.key_hash)  # pyright: ignore[reportPrivateUsage]  # the authoritative key reload has no public seam
-    await _refuse_if_team_blocked(reloaded)
+    await _refuse_if_team_or_project_blocked(reloaded)
     key: Final = await _with_owner_role(reloaded)
     if not await AgentRequestHandler.is_agent_allowed(agent_id=target.context.agent_id, user_api_key_auth=key):
         raise HTTPException(status_code=403, detail="The key that registered this push notification lost access")
