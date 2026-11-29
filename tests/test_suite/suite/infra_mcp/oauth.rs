@@ -49,6 +49,7 @@ use litellm_ports::secrets::{
 };
 use litellm_test_suite::browser::Browser;
 use litellm_test_suite::keycloak::{KeycloakAdmin, OidcClientSpec, UserSpec};
+use litellm_test_suite::live;
 use litellm_test_suite::oauth_fixture::{FakeIdTokenVerifier, FakeOAuthConfig, FakeOAuthServer};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_test_suite::redis::TestRedis;
@@ -3367,19 +3368,26 @@ async fn idjag_refusals_and_malformed_assertions_are_classified_and_not_cached()
 
 #[tokio::test]
 async fn live_okta_or_entra_token_exchange() {
-    let read = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let (Some(endpoint), Some(client_id), Some(secret), Some(subject_token)) = (
-        read("LITELLM_TEST_IDP_EXCHANGE_URL"),
-        read("LITELLM_TEST_IDP_CLIENT_ID"),
-        read("LITELLM_TEST_IDP_CLIENT_SECRET"),
-        read("LITELLM_TEST_IDP_SUBJECT_TOKEN"),
-    ) else {
+    let Some(settings) = live::require(
+        "infra_mcp::oauth::live_okta_or_entra_token_exchange",
+        &[
+            "LITELLM_TEST_IDP_EXCHANGE_URL",
+            "LITELLM_TEST_IDP_CLIENT_ID",
+            "LITELLM_TEST_IDP_CLIENT_SECRET",
+            "LITELLM_TEST_IDP_SUBJECT_TOKEN",
+        ],
+    )
+    .unwrap() else {
         return;
     };
+    let endpoint = settings["LITELLM_TEST_IDP_EXCHANGE_URL"].clone();
+    let client_id = settings["LITELLM_TEST_IDP_CLIENT_ID"].clone();
+    let secret = settings["LITELLM_TEST_IDP_CLIENT_SECRET"].clone();
+    let subject_token = settings["LITELLM_TEST_IDP_SUBJECT_TOKEN"].clone();
     let rig = Rig::new("oauth_exchange_live").await;
     let endpoint = Url::parse(&endpoint).unwrap();
-    let audience = read("LITELLM_TEST_IDP_AUDIENCE").unwrap_or_default();
-    let profile = if read("LITELLM_TEST_IDP_PROFILE").as_deref() == Some("entra_obo") {
+    let audience = live::optional("LITELLM_TEST_IDP_AUDIENCE").unwrap_or_default();
+    let profile = if live::optional("LITELLM_TEST_IDP_PROFILE").as_deref() == Some("entra_obo") {
         ExchangeProfile::EntraObo
     } else {
         ExchangeProfile::Rfc8693
