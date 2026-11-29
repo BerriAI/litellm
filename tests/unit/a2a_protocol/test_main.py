@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import copy
 import datetime
 import json
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator, Mapping
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict
 
 pytest.importorskip("a2a.compat.v0_3.conversions")
 
+from a2a.client.errors import AgentCardResolutionError
 from a2a.compat.v0_3 import conversions as _conv
 from a2a.compat.v0_3.types import (
     MessageSendParams,
@@ -28,9 +30,10 @@ from litellm.a2a_protocol.main import (
     _stream_messages,
     aget_agent_card,
     asend_message,
+    asend_message_streaming,
     create_a2a_client,
 )
-from litellm.a2a_protocol.exceptions import A2AError
+from litellm.a2a_protocol.exceptions import A2AAgentCardDiscoveryError, A2AError
 from litellm.a2a_protocol.utils import A2ARequestUtils
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import DEFAULT_A2A_AGENT_TIMEOUT
@@ -333,6 +336,7 @@ class _RequestRecorder:
         self.rpc_stream_events = rpc_stream_events
         self.card_requests = []
         self.card_urls = []
+        self.rpc_urls = []
         self.rpc_requests = []
         self.rpc_bodies = []
         self.client = None
@@ -342,8 +346,11 @@ class _RequestRecorder:
         if request.method == "GET":
             self.card_requests.append(headers)
             self.card_urls.append(str(request.url))
+            if self.card is None:
+                return httpx.Response(404)
             return httpx.Response(200, json=self.card)
         self.rpc_requests.append(headers)
+        self.rpc_urls.append(str(request.url))
         self.rpc_bodies.append(json.loads(request.content))
         if self.rpc_stream_events is not None:
             body = "".join(f"data: {json.dumps(event)}\n\n" for event in self.rpc_stream_events)
@@ -644,6 +651,114 @@ async def test_agent_card_path_param_fetches_that_path_with_the_agents_headers(i
 
     assert recorder.card_urls == ["http://127.0.0.1:9/agentCard/v1.0"]
     assert recorder.card_requests[-1]["x-agent-token"] == "token-for-a"
+
+
+def _registered_card(protocol_version: str, streaming: bool) -> dict[str, object]:
+    """Shaped like the card POST /v1/agents stores: url is the agent, the interface is the proxy itself."""
+    return {
+        "protocolVersion": protocol_version,
+        "name": "registered-agent",
+        "url": "http://127.0.0.1:9/",
+        "version": "1.0.0",
+        "capabilities": {"streaming": streaming},
+        "defaultInputModes": ["text"],
+        "defaultOutputModes": ["text"],
+        "skills": [],
+        "supportsAuthenticatedExtendedCard": True,
+        "supportedInterfaces": [
+            {"url": "http://proxy.invalid/a2a/agent-id", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+        ],
+        "additionalInterfaces": [{"url": "http://elsewhere.invalid/", "transport": "JSONRPC"}],
+    }
+
+
+def _stream_request(request_id: str) -> SendStreamingMessageRequest:
+    return SendStreamingMessageRequest(
+        id=request_id,
+        params=MessageSendParams(
+            message={"messageId": request_id, "role": "user", "parts": [{"kind": "text", "text": "hi"}]}
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_agent_serving_no_card_is_reached_through_its_registered_card(isolated_client_cache):
+    recorder = await _seed_shared_a2a_client(card=None)
+    registered = _registered_card("0.3", streaming=False)
+    registered_before_call = copy.deepcopy(registered)
+
+    response = await asend_message(
+        request=_send_request("no-card"),
+        api_base="http://127.0.0.1:9",
+        registered_agent_card=registered,
+    )
+
+    assert response.result["parts"][0]["text"] == "pong"
+    assert recorder.rpc_urls == ["http://127.0.0.1:9"]
+    assert recorder.rpc_bodies[-1]["method"] == "message/send"
+    assert registered == registered_before_call
+
+
+@pytest.mark.asyncio
+async def test_agent_serving_no_card_without_a_registered_card_still_fails_discovery(isolated_client_cache):
+    recorder = await _seed_shared_a2a_client(card=None)
+
+    with pytest.raises(A2AAgentCardDiscoveryError):
+        await asend_message(request=_send_request("no-card-anywhere"), api_base="http://127.0.0.1:9")
+
+    assert recorder.rpc_bodies == []
+
+
+@pytest.mark.asyncio
+async def test_agent_serving_no_card_streams_through_its_registered_card(isolated_client_cache):
+    recorder = await _seed_shared_a2a_client(card=None, rpc_stream_events=_LANGGRAPH_STREAM_EVENTS)
+
+    chunks = [
+        chunk
+        async for chunk in asend_message_streaming(
+            request=_stream_request("no-card-stream"),
+            api_base="http://127.0.0.1:9",
+            registered_agent_card=_registered_card("0.3", streaming=True),
+        )
+    ]
+
+    assert len(chunks) == len(_LANGGRAPH_STREAM_EVENTS)
+    assert recorder.rpc_urls == ["http://127.0.0.1:9"]
+    assert recorder.rpc_bodies[-1]["method"] == "message/stream"
+
+
+@pytest.mark.asyncio
+async def test_served_card_still_decides_protocol_and_streaming_over_the_registered_card(isolated_client_cache):
+    """The registered card is the one the proxy serves to its own callers, so its protocolVersion and
+    streaming flag say nothing about the upstream. The live card has to keep deciding both."""
+    recorder = await _seed_shared_a2a_client(rpc_stream_events=_LANGGRAPH_STREAM_EVENTS)
+
+    chunks = [
+        chunk
+        async for chunk in asend_message_streaming(
+            request=_stream_request("live-card-stream"),
+            api_base="http://127.0.0.1:9",
+            registered_agent_card=_registered_card("1.0", streaming=False),
+        )
+    ]
+
+    assert len(chunks) == len(_LANGGRAPH_STREAM_EVENTS)
+    assert recorder.rpc_bodies[-1]["method"] == "message/stream"
+
+
+@pytest.mark.asyncio
+async def test_agent_card_path_that_serves_nothing_is_not_replaced_by_the_registered_card(isolated_client_cache):
+    recorder = await _seed_shared_a2a_client(card=None)
+
+    with pytest.raises(AgentCardResolutionError):
+        await asend_message(
+            request=_send_request("explicit-path"),
+            api_base="http://127.0.0.1:9",
+            litellm_params={"agent_card_path": "agentCard/v1.0"},
+            registered_agent_card=_registered_card("0.3", streaming=False),
+        )
+
+    assert recorder.rpc_bodies == []
 
 
 @pytest.mark.asyncio
@@ -1217,10 +1332,12 @@ class MockA2AResponse:
     def model_dump(self, mode="json", exclude_none=True):
         return self._payload
 
+
 class MockA2AStreamingChunk(MockA2AResponse):
     def __init__(self, text: str, state: str):
         super().__init__(text=text)
         self._payload["result"]["status"] = {"state": state}
+
 
 class MockA2AClient:
     def __init__(self):
@@ -1237,6 +1354,7 @@ class MockA2AClient:
             message.parts.add().text = text
             yield event
 
+
 @pytest.fixture
 def mock_a2a_client(monkeypatch):
     import litellm.a2a_protocol.main as a2a_main
@@ -1247,6 +1365,7 @@ def mock_a2a_client(monkeypatch):
         return MockA2AClient()
 
     monkeypatch.setattr(a2a_main, "create_a2a_client", _fake_create_a2a_client)
+
 
 @pytest.mark.asyncio
 async def test_a2a_non_streaming(mock_a2a_client):
@@ -1273,6 +1392,7 @@ async def test_a2a_non_streaming(mock_a2a_client):
 
     assert response is not None
     print(f"\nNon-streaming response: {response}")
+
 
 @pytest.mark.asyncio
 async def test_a2a_streaming(mock_a2a_client):

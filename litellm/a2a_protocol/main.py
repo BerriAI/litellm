@@ -10,6 +10,7 @@ Provides standalone functions with @client decorator for LiteLLM logging integra
 """
 
 import asyncio
+import copy
 import datetime
 import uuid
 from collections.abc import AsyncIterator, Coroutine, Mapping
@@ -86,7 +87,7 @@ from litellm.a2a_protocol.exception_mapping_utils import (
     handle_a2a_localhost_retry,
     map_a2a_exception,
 )
-from litellm.a2a_protocol.exceptions import A2ALocalhostURLError
+from litellm.a2a_protocol.exceptions import A2AAgentCardDiscoveryError, A2ALocalhostURLError
 
 # Use our custom resolver instead of the default A2A SDK resolver
 A2ACardResolver: Final = LiteLLMA2ACardResolver
@@ -446,6 +447,7 @@ async def asend_message(
     litellm_params: dict[str, object] | None = None,
     agent_id: str | None = None,
     agent_extra_headers: dict[str, str] | None = None,
+    registered_agent_card: Mapping[str, object] | None = None,
     **kwargs: object,
 ) -> LiteLLMSendMessageResponse:
     """
@@ -460,6 +462,7 @@ async def asend_message(
         api_base: API base URL (required for completion bridge, optional for standard A2A)
         litellm_params: Optional dict with custom_llm_provider, model, etc. for completion bridge
         agent_id: Optional agent ID for tracking in SpendLogs
+        registered_agent_card: Agent card saved at registration, used only when the agent serves no card
         **kwargs: Additional arguments passed to the client decorator
 
     Returns:
@@ -545,6 +548,7 @@ async def asend_message(
             extra_headers=extra_headers,
             relative_card_path=_agent_card_path(litellm_params),
             protocol_version=_agent_protocol_version(litellm_params),
+            registered_agent_card=registered_agent_card,
         )
 
     # Type assertion: a2a_client is guaranteed to be non-None here
@@ -665,6 +669,7 @@ async def asend_message_streaming(
     proxy_server_request: dict[str, object] | None = None,
     agent_extra_headers: dict[str, str] | None = None,
     agent_name: str | None = None,
+    registered_agent_card: Mapping[str, object] | None = None,
     **kwargs: object,
 ) -> AsyncIterator["SendStreamingMessageResponse | Mapping[str, object]"]:
     """
@@ -681,6 +686,7 @@ async def asend_message_streaming(
         metadata: Optional metadata dict (contains user_api_key, user_id, team_id, etc.)
         proxy_server_request: Optional proxy server request data
         agent_name: Agent name logged as a2a_agent/<agent_name> for completion bridge agents
+        registered_agent_card: Agent card saved at registration, used only when the agent serves no card
 
     Yields:
         SendStreamingMessageResponse chunks from the agent
@@ -786,6 +792,7 @@ async def asend_message_streaming(
             streaming=True,
             relative_card_path=_agent_card_path(litellm_params),
             protocol_version=_agent_protocol_version(litellm_params),
+            registered_agent_card=registered_agent_card,
         )
 
     assert a2a_client is not None
@@ -833,6 +840,28 @@ async def asend_message_streaming(
         raise
 
 
+async def _resolve_agent_card(
+    resolver: LiteLLMA2ACardResolver,
+    base_url: str,
+    relative_card_path: str | None,
+    http_kwargs: Mapping[str, object] | None,
+    registered_agent_card: Mapping[str, object] | None,
+) -> "AgentCard":
+    from a2a.client.card_resolver import parse_agent_card
+
+    try:
+        return await resolver.get_agent_card(relative_card_path=relative_card_path, http_kwargs=http_kwargs)
+    except A2AAgentCardDiscoveryError:
+        if not registered_agent_card:
+            raise
+        verbose_logger.info("No agent card served at %s, using the registered agent card", base_url)
+        # The saved card's interfaces advertise the proxy's own endpoint, so only the agent's url is reachable.
+        upstream_card: Final = {
+            key: copy.deepcopy(value) for key, value in registered_agent_card.items() if key != "supportedInterfaces"
+        }
+        return parse_agent_card({**upstream_card, "url": base_url})
+
+
 async def create_a2a_client(
     base_url: str,
     timeout: float = DEFAULT_A2A_AGENT_TIMEOUT,
@@ -840,6 +869,7 @@ async def create_a2a_client(
     streaming: bool = False,
     relative_card_path: str | None = None,
     protocol_version: str | None = None,
+    registered_agent_card: Mapping[str, object] | None = None,
 ) -> "A2AClientType":
     """
     Create an A2A client for the given agent URL.
@@ -854,6 +884,9 @@ async def create_a2a_client(
         relative_card_path: Optional card path relative to ``base_url`` (e.g. ``agentCard/v1.0`` for a
             Microsoft Foundry agent); when None the well-known paths are probed in order
         protocol_version: Optional per-agent protocol version override for supported interfaces
+        registered_agent_card: Optional agent card saved at registration. It is used, pointed at ``base_url``,
+            only when no card is found at any probed path, since the live card says which protocol version and
+            features the agent has
 
     Returns:
         An initialized a2a.client.A2AClient instance
@@ -887,9 +920,12 @@ async def create_a2a_client(
 
     resolver: Final = A2ACardResolver(httpx_client=httpx_client, base_url=base_url)
     agent_card: Final = normalize_agent_card_interfaces(
-        await resolver.get_agent_card(
+        await _resolve_agent_card(
+            resolver=resolver,
+            base_url=base_url,
             relative_card_path=relative_card_path,
             http_kwargs=_card_http_kwargs(extra_headers),
+            registered_agent_card=registered_agent_card,
         ),
         protocol_version=protocol_version,
     )
