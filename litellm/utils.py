@@ -82,7 +82,6 @@ from litellm.constants import (
     MINIMUM_PROMPT_CACHE_TOKEN_COUNT_OVERRIDE,
     NON_INFERENCE_CALL_TYPES,
     OPENAI_EMBEDDING_PARAMS,
-    PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
@@ -4341,100 +4340,18 @@ def _convert_stringified_numbers(value: object):
     return value
 
 
-_BEDROCK_REGION_PREFIXES: Final = (
-    "us.",
-    "eu.",
-    "apac.",
-    "jp.",
-    "au.",
-    "us-gov.",
-    "global.",
-    "ap-northeast-1.",
-)
-
-_TOKEN_COST_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
-
-
 def _builtin_cost_map() -> dict[str, Mapping[str, object]]:
     return cast(dict[str, Mapping[str, object]], litellm.model_cost)
 
 
-def _without_synthesized_costs(
-    model_info: Mapping[str, object], key: str, value: Mapping[str, object]
-) -> Mapping[str, object]:
-    """``_get_model_info_helper`` synthesizes ``input_cost_per_token`` / ``output_cost_per_token`` = 0 when the raw
-    entry has neither (#30198). Persisting those zeros would turn a name-priced entry into a free one and make
-    ``_is_cost_explicitly_configured`` disable budget enforcement on the next re-registration."""
-    builtin_cost_map: Final = _builtin_cost_map()
-    raw_fields: Final = frozenset(builtin_cost_map.get(str(model_info["key"]), builtin_cost_map.get(key, {})))
-    return MappingProxyType(
-        {
-            name: field_value
-            for name, field_value in model_info.items()
-            if name not in _TOKEN_COST_FIELDS or name in raw_fields or name in value
-        }
-    )
-
-
-_DIRECTION_RATE_FIELDS: Final = MappingProxyType(
-    {
-        "input_cost_per_token": ("input_cost_per_token",),
-        "output_cost_per_token": ("output_cost_per_token", "output_cost_per_reasoning_token"),
-    }
-)
 _RATE_TABLE: Final = TypeAdapter(Mapping[str, object])
-_RATE_TIERS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
-
-
-def _is_overridden_rate(name: str, overridden_fields: tuple[str, ...]) -> bool:
-    is_variant: Final = name.startswith(tuple(f"{rate_field}_" for rate_field in overridden_fields))
-    return name in overridden_fields or (is_variant and "_cache_" not in name)
-
-
-def _without_overridden_rates(rates: Mapping[str, object], overridden_fields: tuple[str, ...]) -> Mapping[str, object]:
-    return MappingProxyType(
-        {name: rate for name, rate in rates.items() if not _is_overridden_rate(name, overridden_fields)}
-    )
-
-
-def _rate_table_with_flat_prices(
-    name: str, table: object, overridden_fields: tuple[str, ...], flat_prices: Mapping[str, object]
-) -> object:
-    try:
-        if name == "tiered_pricing":
-            return [
-                {**_without_overridden_rates(tier, overridden_fields), **flat_prices}
-                for tier in _RATE_TIERS.validate_python(table)
-            ]
-        if name == "off_peak_pricing":
-            return dict(_without_overridden_rates(_RATE_TABLE.validate_python(table), overridden_fields))
-    except ValidationError:
-        return table
-    return table
 
 
 def _without_overridden_price_variants(
     entry: Mapping[str, object], value: Mapping[str, object]
 ) -> Mapping[str, object]:
-    """A caller's flat ``input_cost_per_token`` / ``output_cost_per_token`` is that direction's price above every
-    token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
-    inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
-    each tier carries the flat price instead."""
-    flat_prices: Final = MappingProxyType(
-        {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
-    )
-    overridden_fields: Final = tuple(
-        itertools.chain.from_iterable(_DIRECTION_RATE_FIELDS[cost_field] for cost_field in flat_prices)
-    )
-    if not overridden_fields:
-        return entry
-    return MappingProxyType(
-        {
-            name: _rate_table_with_flat_prices(name, field_value, overridden_fields, flat_prices)
-            for name, field_value in entry.items()
-            if not _is_overridden_rate(name, overridden_fields)
-        }
-    )
+    """``entry`` without the rate variants a caller's flat token prices in ``value`` stand in for."""
+    return MappingProxyType(model_cost_inputs.without_overridden_price_variants(entry, value))
 
 
 def pricing_with_overrides(
@@ -4460,70 +4377,11 @@ class ModelInfoLookupMiss:
     tripped: bool
 
 
-@dataclass(frozen=True, slots=True)
-class _FallbackRegistration:
-    entry: Mapping[str, object]
-    matched_builtin: bool
-
-
-def _fallback_registration(key: str, provider: str, value: Mapping[str, object]) -> _FallbackRegistration:
-    """The key keeps its own entry, seeded from the capability rules an unregistered lookup resolves it to, with the
-    matched built-in entry on top. The matched row's provider stays behind, since the key's own lookup can reject it
-    (an ``azure_ai/`` key never resolves to an ``openai`` entry), and the key keeps the provider its caller gave."""
-    match: Final = _resolve_builtin_model_cost_entry(key=key, provider=provider)
-    generalized: Final[Mapping[str, object]] = match_capability_generalizations(key) or {}
-    if match is None:
-        return _FallbackRegistration(entry=generalized, matched_builtin=False)
-    inherited: Final = match.entry if match.names_the_row else _without_overridden_price_variants(match.entry, value)
-    own_fields: Final = {name: field_value for name, field_value in inherited.items() if name != "litellm_provider"}
-    return _FallbackRegistration(entry={**generalized, **own_fields}, matched_builtin=True)
-
-
 def _resolve_builtin_model_cost_entry(key: str, provider: str) -> _BuiltinCostMatch | None:
-    """Best-effort lookup of a built-in ``model_cost`` entry for a custom key
-    whose shape ``get_model_info`` cannot resolve (repeated provider prefixes
-    like ``bedrock/bedrock/bedrock/us.anthropic.claude-sonnet-4-6`` or region
-    aliases), or whose lookup tripped.
-
-    The key itself is tried first, then the key behind its provider prefixes
-    and bedrock route, so a catalog row whose lookup tripped inherits from
-    itself rather than from a region-stripped sibling priced at the base rate.
-    ``names_the_row`` is set when the match is the row the key names, which
-    ``get_model_info`` resolves it to, so the caller keeps that row's rates as
-    an untripped registration does. Returns ``None`` when no candidate exists
-    under a provider ``get_model_info`` would accept for ``provider``, or, when
-    the value names none, for the provider prefix the key itself carries,
-    which is what ``get_model_info`` derives when it reads the key back.
-    """
-    from litellm.llms.bedrock.common_utils import strip_bedrock_routing_prefix
-
-    segments: Final = key.split("/")
-    match_provider: Final = provider or (segments[0] if len(segments) > 1 and segments[0] in LlmProvidersSet else "")
-    provider_prefix_count: Final = next(
-        (idx for idx, segment in enumerate(segments[:-1]) if segment not in LlmProvidersSet), len(segments) - 1
-    )
-    prefix_stripped: Final = tuple("/".join(segments[idx:]) for idx in range(1, provider_prefix_count + 1))
-    prefix_free: Final = prefix_stripped[-1] if prefix_stripped else key
-    base: Final = (
-        strip_bedrock_routing_prefix(prefix_free) if match_provider in ("bedrock", "bedrock_converse") else prefix_free
-    )
-    region_stripped: Final = tuple(
-        base[len(region_prefix) :] for region_prefix in _BEDROCK_REGION_PREFIXES if base.startswith(region_prefix)
-    )
-    stripped: Final = _strip_model_name(model=base, custom_llm_provider=match_provider) if match_provider else base
-    row_names: Final = (key, *prefix_stripped, base, stripped)
-    candidates: Final = (key, *prefix_stripped, base, *region_stripped, stripped)
-
-    builtin_cost_map: Final = _builtin_cost_map()
-    for candidate in candidates:
-        entry = builtin_cost_map.get(candidate)
-        if (
-            entry is not None
-            and entry.get("litellm_provider") is not None
-            and _check_provider_match(dict(entry), match_provider)
-        ):
-            return _BuiltinCostMatch(key=candidate, entry=dict(entry), names_the_row=candidate in row_names)
-    return None
+    """The built-in ``model_cost`` row a custom key ``get_model_info`` cannot resolve falls back to, ``None`` when
+    there is none."""
+    found: Final = model_cost_inputs.builtin_match(key, provider)
+    return None if found is None else _BuiltinCostMatch(key=found[0], entry=found[1], names_the_row=found[2])
 
 
 def is_generalized_model_info(model_info: ModelInfoBase) -> bool:
@@ -4565,59 +4423,9 @@ def lookup_catalog_model_info(model: str, custom_llm_provider: str | None) -> Mo
     )
 
 
-def _get_builtin_model_info_for_registration(
-    model: str, custom_llm_provider: str | None
-) -> ModelInfoBase | ModelInfoLookupMiss:
-    """Resolve ``model`` to its built-in cost-map entry for registration merging.
-
-    Misses when the lookup cannot map the model or resolved it via a
-    fallback-generalization capability rule, since a rule-derived entry carries no
-    pricing. A lookup that raised anything else, such as a concurrent registration
-    changing the map mid-walk, is retried, so a transient failure registers exactly
-    where the untripped lookup would.
-    """
-    lookups: Final = (lookup_catalog_model_info(model, custom_llm_provider) for _ in range(_REGISTRATION_ATTEMPTS))
-    return next(
-        (lookup for lookup in lookups if not (isinstance(lookup, ModelInfoLookupMiss) and lookup.tripped)),
-        ModelInfoLookupMiss(tripped=True),
-    )
-
-
-def _skips_builtin_registration_lookup(key: str, provider: object) -> bool:
-    return provider in PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO or any(
-        key.startswith(f"{p}/") for p in PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO
-    )
-
-
-def model_cost_registration_row(key: str, provider: object) -> Mapping[str, object]:
-    """The row a ``register_model`` write of a ``key`` entry with this ``litellm_provider`` merges onto: the
-    ``litellm.model_cost`` row it resolves to (``openai/o3-pro`` lands on ``o3-pro``), else the row it seeds ``key``
-    with from the built-in entry it falls back to (an OpenAI fine-tune takes its base model's row)."""
-    base: Final = registration_base(key, {"litellm_provider": provider}, custom_llm_provider=None)
-    return _builtin_cost_map().get(base.key) or base.base
-
-
-def model_cost_registration_key(key: str) -> str:
-    """The ``litellm.model_cost`` row a ``register_model`` write of ``key`` lands on (``typesafe/typesafe/jev-1.13.0``
-    lands on ``typesafe/jev-1.13.0``)."""
-    return registration_base(key, {}, custom_llm_provider=None).key
-
-
 def registration_base(key: str, value: Mapping[str, object], custom_llm_provider: str | None) -> Landing:
-    provider: Final = str(value.get("litellm_provider") or "")
-    if _skips_builtin_registration_lookup(key, provider):
-        return Landing(key=key, base=dict(_builtin_cost_map().get(key, {})), matched_builtin=True)
-    builtin_model_info: Final = _get_builtin_model_info_for_registration(
-        model=key, custom_llm_provider=custom_llm_provider
-    )
-    if not isinstance(builtin_model_info, ModelInfoLookupMiss):
-        return Landing(
-            key=builtin_model_info["key"],
-            base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
-            matched_builtin=True,
-        )
-    fallback: Final = _fallback_registration(key=key, provider=provider, value=value)
-    return Landing(key=key, base=dict(fallback.entry), matched_builtin=fallback.matched_builtin)
+    landed_key, base, matched_builtin = model_cost_inputs.registration_base(key, value, custom_llm_provider)
+    return Landing(key=landed_key, base=base, matched_builtin=matched_builtin)
 
 
 def _prices_tokens_without_cache_pricing(value: Mapping[str, object]) -> bool:

@@ -1,14 +1,23 @@
 mod bedrock;
 mod image;
+mod landing;
+mod model_info_of;
 mod names;
 #[cfg(test)]
 mod tests;
 
 pub use bedrock::{
     bedrock_base_model, bedrock_model_name_from_arn, is_bedrock_cross_region_profile_of,
-    split_bedrock_region_path, strip_bedrock_routing_prefix,
+    names_only_a_cross_region, split_bedrock_region_path, strip_bedrock_routing_prefix,
 };
 pub use image::*;
+pub use landing::{
+    BuiltinMatch, Landing, builtin_match, registration_base, without_overridden_price_variants,
+};
+pub use model_info_of::{
+    CatalogModelInfo, CatalogSource, HostValue, InferredProvider, ModelInfoOf, Refusal,
+    model_info_of,
+};
 
 use serde_json::Value;
 
@@ -153,7 +162,7 @@ fn generalization<V: CatalogView + ?Sized>(
 }
 
 /// Port of main's `_check_provider_match`: a row without a `litellm_provider` matches every provider
-fn provider_matches(entry_provider: Option<&str>, provider: &str) -> bool {
+pub(crate) fn provider_matches(entry_provider: Option<&str>, provider: &str) -> bool {
     let Some(entry_provider) = entry_provider else {
         return true;
     };
