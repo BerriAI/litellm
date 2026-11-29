@@ -372,6 +372,11 @@
     },
     "supported_endpoints": ["/v1/chat/completions"]
   },
+  "lunomi": {
+    "base_url": "https://api.lunomi.io/v1",
+    "api_key_env": "LUNOMI_API_KEY",
+    "api_base_env": "LUNOMI_API_BASE"
+  },
   "huawei_maas": {
     "base_url": "https://api-ap-southeast-1.modelarts-maas.com/openai/v1",
     "api_key_env": "HUAWEI_MAAS_API_KEY",
