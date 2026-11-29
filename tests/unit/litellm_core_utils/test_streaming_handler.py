@@ -1802,6 +1802,17 @@ def _aborted_stream_wrapper(transport: str, client: OpenAI | AsyncOpenAI, loggin
     return _chat_stream_wrapper(transport, raw_response, client, logging_obj)
 
 
+class _RequestSelectedFailureProbe(CustomLoggerV2):
+    selection = Selection("stream-failure-probe", activation=Activation.opt_in)
+
+    def __init__(self, selected: queue.SimpleQueue[None]) -> None:
+        self.selected: Final = selected
+
+    @on(Hook.post_deployment_failure, may_abort=True)
+    async def record(self, view: object, ctx: CallContext[object]) -> None:
+        self.selected.put(None)
+
+
 @pytest.mark.parametrize("async_stream", [False, True], ids=["sync", "async"])
 async def test_stream_failure_hook_gets_the_attempt_and_mapped_error(
     async_stream: bool, monkeypatch: pytest.MonkeyPatch
@@ -1819,16 +1830,7 @@ async def test_stream_failure_hook_gets_the_attempt_and_mapped_error(
                 (request_data["messages"], request_data["model_info"], type(exception), call_type, fallback_depth)
             )
 
-    monkeypatch.setattr(CustomLoggerV2, "declared_hooks", CustomLoggerV2.declared_hooks)
-
-    class RequestProbe(CustomLoggerV2):
-        selection = Selection("stream-failure-probe", activation=Activation.opt_in)
-
-        @on(Hook.post_deployment_failure, may_abort=True)
-        async def record(self, view: object, ctx: CallContext[object]) -> None:
-            selected.put(None)
-
-    monkeypatch.setattr(litellm, "callbacks", [Probe(), RequestProbe()])
+    monkeypatch.setattr(litellm, "callbacks", [Probe(), _RequestSelectedFailureProbe(selected)])
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     frames: Final = (
         {

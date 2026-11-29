@@ -23,6 +23,8 @@ _PRIMARY: Final = "primary"
 _SECONDARY: Final = "secondary"
 _CONTINUE: Final = "Continue after the first stream fails"
 _CONTINUATION: Final = "Partial continuation from the fallback"
+_UNFINISHED: Final = "End without a finish reason"
+_FINISHED: Final = "End with a finish reason"
 _CAPTURE: Final = """
 import os
 
@@ -64,6 +66,25 @@ def _provider(request: Request) -> Reply:
         return Reply(status=429, body=b'{"error": {"message": "scripted rate limit", "type": "rate_limit_error"}}')
     assert model in (_PRIMARY, _SECONDARY), model
     content: Final = _CONTINUATION if continuation and model == _SECONDARY else _PARTIAL
+    ending: Final = object_value(list_value(body["messages"])[0]).get("content")
+    tail: Final = (
+        ()
+        if ending == _UNFINISHED
+        else (
+            _frame(
+                {
+                    "id": "chatcmpl-synthetic",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+            ),
+            b"data: [DONE]\n\n",
+        )
+        if ending == _FINISHED
+        else (_frame({"error": {"message": _ERROR, "type": "server_error", "code": "500"}}),)
+    )
     return Reply(
         content_type="text/event-stream",
         chunks=(
@@ -76,7 +97,7 @@ def _provider(request: Request) -> Reply:
                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}}],
                 }
             ),
-            _frame({"error": {"message": _ERROR, "type": "server_error", "code": "500"}}),
+            *tail,
         ),
     )
 
@@ -212,3 +233,39 @@ def test_each_failed_stream_in_a_continuation_reports_its_deployment(
             "call_type": "acompletion",
         },
     )
+
+
+@pytest.mark.parametrize(
+    ("prompt", "failed"), [(_UNFINISHED, True), (_FINISHED, False)], ids=["unfinished", "finished"]
+)
+def test_deployment_hook_distinguishes_unfinished_and_finished_streams(
+    hook_proxy: tuple[Gateway, Wire, Wire], prompt: str, failed: bool
+) -> None:
+    proxy, upstream, sink = hook_proxy
+    messages: Final = [{"role": "user", "content": prompt}]
+    response: Final = proxy.request(
+        "POST", "/v1/chat/completions", {"model": _SECONDARY, "messages": messages, "stream": True}
+    )
+    assert response.status_code == 200, response.text
+    assert _PARTIAL in response.text, response.text
+    assert ('"error":' in response.text) is failed, response.text
+    assert ('"finish_reason":"stop"' in response.text) is not failed, response.text
+    assert tuple(
+        JSON_OBJECT.validate_json(request.body)["messages"]
+        for request in upstream.drain()
+        if request.target.endswith("/chat/completions")
+    ) == (messages,)
+    expected: Final = (
+        (
+            {
+                "deployment": _SECONDARY,
+                "exception": "APIConnectionError",
+                "depth": None,
+                "messages": messages,
+                "call_type": "acompletion",
+            },
+        )
+        if failed
+        else ()
+    )
+    assert tuple(JSON_OBJECT.validate_json(request.body) for request in sink.drain()) == expected
