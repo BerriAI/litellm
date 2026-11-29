@@ -3446,7 +3446,7 @@ def vector_store_search_cost(
 
     config: Final = ProviderConfigManager.get_provider_vector_stores_config(
         provider=LlmProviders(custom_llm_provider),
-        api_type=api_type,
+        api_type=_held_vector_store_api_type(held_model_info, custom_llm_provider) or api_type,
     )
 
     if config is None:
@@ -3457,6 +3457,16 @@ def vector_store_search_cost(
         response=response,
         held_model_info=held_model_info,
     )
+
+
+def _held_vector_store_api_type(held_model_info: ModelInfo | None, custom_llm_provider: str) -> str | None:
+    """The vector store API of the backend the router selected, read from the catalog key it held: a call priced from
+    held prices may name its deployment rather than its backend, as ``vertex_ai/<deployment id>``."""
+    backend: Final = None if held_model_info is None else held_model_info.get("key")
+    if not isinstance(backend, str):
+        return None
+    provider, _, api_type = backend.partition("/")
+    return api_type if provider == custom_llm_provider and api_type else None
 
 
 def _has_registered_rerank_price(call_type: str | None, model: str | None, custom_llm_provider: str | None) -> bool:

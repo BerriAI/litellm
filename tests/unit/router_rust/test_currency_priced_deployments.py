@@ -348,3 +348,66 @@ def test_a_held_entry_keeps_the_backend_decisions_rates_only_for_the_prices_the_
     assert held["input_cost_per_token"] == pytest.approx(3e-06)
     assert "input_cost_per_token_decisions" not in held
     assert held["output_cost_per_token_decisions"] == 7e-06
+
+
+def _seed_vertex_search_price(monkeypatch, price: float) -> None:
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "vertex_ai/search_api",
+        {"input_cost_per_query": price, "litellm_provider": "vertex_ai", "mode": "vector_store"},
+    )
+    changed_in_place()
+
+
+@pytest.mark.parametrize("entered_query_price", [0.01, 0.0], ids=["priced", "free"])
+def test_a_routed_vertex_search_is_billed_the_query_price_held_when_it_was_routed(monkeypatch, entered_query_price):
+    from litellm.cost_calculator import cost_per_token
+    from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+    from litellm.router_rust.surface.registry import selected_price_entry
+
+    _seed_vertex_search_price(monkeypatch, 0.5)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "search",
+                "litellm_params": {
+                    "model": "vertex_ai/search_api",
+                    "vertex_project": "on-prem-project",
+                    "vertex_location": "global",
+                    "input_cost_per_query": entered_query_price,
+                    "pricing_currency": "EUR",
+                    "usd_per_currency_unit": "1.2",
+                },
+                "model_info": {"id": "vertex-search-deployment"},
+            }
+        ]
+    )
+    served: Final = _served(router, "vertex-search-deployment").to_json(exclude_none=True)
+    held: Final = selected_price_entry(PythonHost(), served)
+    assert held is not None
+    assert held["key"] == "vertex_ai/search_api"
+
+    _seed_vertex_search_price(monkeypatch, 0.9)
+    call_prices: Final = per_call_model_info(
+        "vertex-search-deployment",
+        "vertex_ai",
+        {
+            "metadata": {
+                "model_info": {"id": "vertex-search-deployment"},
+                DEPLOYMENT_PRICE_ENTRY_METADATA: dict(held),
+            }
+        },
+        "chat",
+    )
+    costs: Final = cost_per_token(
+        model="vertex_ai/vertex-search-deployment",
+        custom_llm_provider="vertex_ai",
+        call_type="vector_store_search",
+        response={"object": "vector_store.search_results.page", "search_query": "q", "data": []},
+        requested_model_info_override=call_prices,
+        override_priced_by_call_type=True,
+    )
+
+    assert costs == (pytest.approx(entered_query_price * 1.2), 0.0)

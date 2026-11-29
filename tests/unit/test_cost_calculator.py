@@ -13895,24 +13895,40 @@ def _vector_search_cost(
     )
 
 
-def _catalog_search_price() -> object:
-    return litellm.model_cost["vertex_ai/search_api"]["input_cost_per_query"]
+def _seed_catalog_search_price(monkeypatch: pytest.MonkeyPatch, price: float) -> None:
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "vertex_ai/search_api",
+        {"input_cost_per_query": price, "litellm_provider": "vertex_ai", "mode": "vector_store"},
+    )
+    changed_in_place()
 
 
 @pytest.mark.parametrize("held_query_price", [0.02, 0.0], ids=["priced", "free"])
-def test_a_held_vertex_search_is_billed_its_held_query_price_rather_than_the_catalog_one(held_query_price: float):
-    assert _catalog_search_price() != held_query_price
+@pytest.mark.parametrize(
+    "model", ["vertex_ai/search_api", "vertex_ai/vertex-search-deployment"], ids=["backend-name", "deployment-id"]
+)
+def test_a_held_vertex_search_is_billed_its_held_query_price_after_the_catalog_price_changes(
+    monkeypatch: pytest.MonkeyPatch, model: str, held_query_price: float
+):
+    held: Final = {"key": "vertex_ai/search_api", "input_cost_per_query": held_query_price}
+    _seed_catalog_search_price(monkeypatch, 0.5)
+    before_edit: Final = _vector_search_cost(model, "vertex_ai", held, True)
 
-    costs: Final = _vector_search_cost(
-        "vertex_ai/search_api", "vertex_ai", {"input_cost_per_query": held_query_price}, True
-    )
+    _seed_catalog_search_price(monkeypatch, 0.9)
 
-    assert costs == (held_query_price, 0.0)
+    assert before_edit == _vector_search_cost(model, "vertex_ai", held, True) == (held_query_price, 0.0)
 
 
-def test_a_vertex_search_without_held_prices_keeps_the_catalog_query_price():
-    assert _vector_search_cost("vertex_ai/search_api", "vertex_ai", None, False) == (_catalog_search_price(), 0.0)
+def test_a_vertex_search_without_held_prices_keeps_the_catalog_query_price(monkeypatch: pytest.MonkeyPatch):
+    _seed_catalog_search_price(monkeypatch, 0.5)
+
+    assert _vector_search_cost("vertex_ai/search_api", "vertex_ai", None, False) == (0.5, 0.0)
 
 
 def test_a_held_search_on_a_provider_that_does_not_bill_searches_stays_free():
-    assert _vector_search_cost("openai/vs_on_prem", "openai", {"input_cost_per_query": 0.02}, True) == (0.0, 0.0)
+    held: Final = {"key": "openai/vs_on_prem", "input_cost_per_query": 0.02}
+
+    assert _vector_search_cost("openai/vs_on_prem", "openai", held, True) == (0.0, 0.0)
