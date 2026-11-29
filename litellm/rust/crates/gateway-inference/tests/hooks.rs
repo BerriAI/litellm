@@ -15,6 +15,7 @@ use litellm_callbacks::{
     Abort, Callback, CallbackError, ErasedCallback, Field, FieldSet, Hook, HookInput, HookOutput,
     Manifest, Patch, Selection, Subscription, Verdict,
 };
+use litellm_gateway_inference::{RateLimited, refused_before_body};
 use parking_lot::Mutex;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
@@ -484,6 +485,87 @@ async fn a_call_that_fails_tells_the_failure_hooks_how_it_failed(
         vec![
             (Hook::PostCallFailure, json!("failure"), json!(class)),
             (Hook::AttemptEnded, json!("failure"), json!(class))
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_body_that_cannot_be_read_tells_the_failure_hooks() {
+    let upstream = answering(message()).await;
+    let recording = Recording::silent();
+
+    let response = app(&upstream, &recording)
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from("{not json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let seen = recording.seen(2).await;
+    assert_eq!(
+        (
+            response.status().is_client_error(),
+            hooks(&seen),
+            seen.iter()
+                .map(|(_, read)| read["Outcome"].clone())
+                .collect::<Vec<_>>(),
+            upstream.received_requests().await.unwrap().len()
+        ),
+        (
+            true,
+            vec![Hook::PostCallFailure, Hook::AttemptEnded],
+            vec![json!("failure"), json!("failure")],
+            0
+        )
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_call_a_limit_refuses_before_its_body_tells_the_failure_hooks_of_the_refusal() {
+    let recording = Recording::silent();
+    let callback: Arc<dyn ErasedCallback> = recording.clone();
+    let (_, gateway) = support::app_and_gateway_with_callbacks(
+        "anthropic/test-model",
+        "http://127.0.0.1:9",
+        vec![callback],
+    );
+    let limited = RateLimited {
+        message: "over".to_owned(),
+        headers: Vec::new(),
+    };
+
+    refused_before_body(
+        &gateway,
+        &support::master_key(),
+        "/v1/messages",
+        limited.into(),
+    )
+    .await;
+
+    let told: Vec<(Hook, Value, Value)> = recording
+        .seen(2)
+        .await
+        .into_iter()
+        .map(|(hook, read)| (hook, read["Outcome"].clone(), read["FailedWith"].clone()))
+        .collect();
+    assert_eq!(
+        told,
+        vec![
+            (
+                Hook::PostCallFailure,
+                json!("failure"),
+                json!("ProxyRateLimitError")
+            ),
+            (
+                Hook::AttemptEnded,
+                json!("failure"),
+                json!("ProxyRateLimitError")
+            )
         ]
     );
 }

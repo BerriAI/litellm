@@ -101,7 +101,7 @@ pub(crate) trait Endpoint: RouteAttempt {
 }
 
 /// Serves `body` as one call of the route `build` makes of it. A body that could not be read is
-/// answered here too, so it is told in the route's error format.
+/// answered here too, so it is told in the route's error format and ends as any other failure.
 pub(crate) async fn run<H, E, B>(
     call: &Call<H>,
     body: Result<Map<String, Value>, Error>,
@@ -158,30 +158,22 @@ where
             .get(USER_AGENT)
             .map(|agent| decode_latin1(agent.as_bytes()));
     });
-    let record_failure = |ended: &mut Ended| record_failure::<H, E>(gateway, ended);
-    let served = match body {
-        Ok(body) => hooks::around(gateway, identity, body, serve, record_failure).await,
-        Err(error) => {
-            let mut ended = Ended::from(error);
-            record_failure(&mut ended);
-            Err(ended)
-        }
-    };
-    served.unwrap_or_else(|ended| ended.response(E::ERRORS, call.request_id.as_deref()))
+    let raised = |ended: &mut Ended| raised::<H, E>(gateway, ended);
+    hooks::around(gateway, identity, body, serve, raised)
+        .await
+        .unwrap_or_else(|ended| ended.response(E::ERRORS, call.request_id.as_deref()))
 }
 
-/// Writes to the call's record how the call of route `E` that `ended` failed and how it is
-/// responded to, before the failure hooks read it.
-fn record_failure<H: Host, E: Endpoint>(gateway: &Gateway<H>, ended: &mut Ended) {
+/// How the call of route `E` that `ended` failed, as the exception Python raises for it. How it
+/// is responded to goes into the call's record here, since only the response reads that.
+fn raised<H: Host, E: Endpoint>(gateway: &Gateway<H>, ended: &mut Ended) -> CallFailure {
     let routing = ended.routing.take();
     let raised_on = ended.raised_on.as_deref();
     let error = error_response::<H, E>(gateway, raised_on, &ended.error);
     let provider = failed_provider(gateway, raised_on);
     let failure = CallFailure::raised(&ended.error, provider.as_deref(), error.timeout);
-    record::write(|entries| {
-        entries.respond_with_error(routing, error);
-        entries.failure = Some(failure);
-    });
+    record::write(|entries| entries.respond_with_error(routing, error));
+    failure
 }
 
 /// Charges a call dropped while `routing::call` holds its stream, or before `hooks::post_call`

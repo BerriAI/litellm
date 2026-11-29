@@ -24,7 +24,7 @@ use litellm_callbacks::{
 use litellm_error::{Report, Source};
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_inference::{
-    CallHooks, HookError, Refusal, ServedCall,
+    CallHooks, HookError, Refusal,
     record::{self, CallState, Charged},
 };
 use serde_json::{Map, Value};
@@ -331,13 +331,16 @@ impl CallHooks for Call {
         let _ = self.run(Point::ResponseHeaders).await;
     }
 
-    async fn succeeded(&self, served: ServedCall) {
-        record::write(|entries| entries.serve(served));
+    async fn succeeded(&self) {
         let _ = self.run(Point::AttemptEnded).await;
     }
 
     async fn failed(&self) {
-        record::write(CallState::fail);
+        record::write(|entries| {
+            if entries.charged == Charged::default() {
+                entries.charged = self.charged.clone();
+            }
+        });
         let _ = self.run(Point::PostCallFailure).await;
         let _ = self.run(Point::AttemptEnded).await;
     }
@@ -351,6 +354,7 @@ mod tests {
     use litellm_callbacks::{
         Callback, Field, FieldSet, HookInput, HookOutput, Manifest, Patch, Selection,
     };
+    use litellm_gateway_inference::{Charge, ServedCall};
     use parking_lot::Mutex;
     use rstest::rstest;
     use serde_json::json;
@@ -489,7 +493,7 @@ mod tests {
             model_group: "claude".to_owned(),
             deployment: litellm_gateway_inference::record::test_deployment("d1"),
             response_id: None,
-            usage: None,
+            charge: Charge::default(),
             first_event: None,
         }
     }
@@ -516,7 +520,8 @@ mod tests {
         .await;
         let admitted = in_call(async {
             let admitted = call.pre_call(body()).await;
-            call.succeeded(served()).await;
+            record::write(|entries| entries.serve(served()));
+            call.succeeded().await;
             admitted
         })
         .await;

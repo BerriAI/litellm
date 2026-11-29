@@ -7,7 +7,11 @@ use litellm_gateway_auth_core::record::Label;
 use serde_json::{Map, Value};
 
 use super::{AttemptRecord, CallFailure, RequestFacts, ServedDeployment, ServedMessage};
-use crate::{CallType, ServedCall, headers::Routing, hooks::HeldStream};
+use crate::{
+    CallType, ServedCall,
+    headers::Routing,
+    hooks::{Charge, HeldStream},
+};
 
 const MODEL: &str = "model";
 const STREAM: &str = "stream";
@@ -126,6 +130,8 @@ pub struct CallState {
     pub rate_limit_statuses: Option<Value>,
     response_headers: ResponseHeaders,
     served: Option<ServedCall>,
+    /// What a stream that broke part way had counted.
+    broke: Option<Charge>,
     ended: Option<Ended>,
     routing: Option<Routing>,
     /// The deployment that served the call, which `CallState::routed` writes.
@@ -182,6 +188,7 @@ impl CallState {
             rate_limit_statuses: None,
             response_headers: ResponseHeaders::default(),
             served: None,
+            broke: None,
             ended: None,
             routing: None,
             served_deployment: None,
@@ -350,9 +357,18 @@ impl CallState {
         self.ended = Some(Ended::Served);
     }
 
-    pub fn fail(&mut self) {
+    /// The call failed as `failure` says, `charge` being what its stream had counted, if any.
+    pub fn fail(&mut self, failure: CallFailure, charge: Option<Charge>) {
         self.end = Some(SystemTime::now());
+        self.failure = Some(failure);
+        self.broke = charge;
         self.ended = Some(Ended::Failed);
+    }
+
+    /// What a stream that broke part way had counted by then. Nothing is charged for it yet, as
+    /// a failed call writes no spend.
+    pub fn broke(&self) -> Option<&Charge> {
+        self.broke.as_ref()
     }
 
     pub fn served(&self) -> Option<&ServedCall> {
