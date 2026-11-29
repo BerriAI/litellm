@@ -23,25 +23,33 @@ try:  # package import when collected inside LiteLLM
     from .grant_guardrail import (
         CHECKPOINT,
         DEFAULT_GRANT_BASE_URL,
+        MAX_RESPONSE_BYTES,
         STREAMING_REJECTION_MESSAGE,
         GrantApprovalRequired,
+        GrantApprovalTimeout,
         GrantDenied,
         GrantGuardrail,
         GrantResponsesStreamError,
+        _RefuseRedirects,
         _redacted_scope,
         resolve_grant_base_url,
+        validate_grant_base_url,
     )
 except ImportError:  # standalone invocation from the Grant repository
     from grant_guardrail import (
         CHECKPOINT,
         DEFAULT_GRANT_BASE_URL,
+        MAX_RESPONSE_BYTES,
         STREAMING_REJECTION_MESSAGE,
         GrantApprovalRequired,
+        GrantApprovalTimeout,
         GrantDenied,
         GrantGuardrail,
         GrantResponsesStreamError,
+        _RefuseRedirects,
         _redacted_scope,
         resolve_grant_base_url,
+        validate_grant_base_url,
     )
 
 APPROVED = {
@@ -288,8 +296,22 @@ UNKNOWN_RESPONSES_STREAM_CHUNKS = [
 SCOPE_KEYS = {"tool_call_id", "argument_key_count", "arguments_hmac_sha256"}
 
 
-def _client(handler: Any) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+@pytest.fixture(autouse=True)
+def _grant_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test opts in explicitly; opt-in tests remove these themselves."""
+    monkeypatch.setenv("GRANT_ENABLED", "1")
+    monkeypatch.setenv("GRANT_API_KEY", "test-grant-key")
+    monkeypatch.setenv("GRANT_BASE_URL", DEFAULT_GRANT_BASE_URL)
+    monkeypatch.delenv("GRANT_PUBLIC_BASE_URL", raising=False)
+    monkeypatch.delenv("GRANT_LOCAL_HMAC_SECRET", raising=False)
+    monkeypatch.delenv("GRANT_AUTO_REPAIR", raising=False)
+
+
+def _client(handler: Any, *, refuse_redirects: bool = True) -> httpx.AsyncClient:
+    transport: Any = httpx.MockTransport(handler)
+    if refuse_redirects:
+        transport = _RefuseRedirects(transport)
+    return httpx.AsyncClient(transport=transport, follow_redirects=False)
 
 
 async def _chunks(items: list[Any]) -> AsyncIterator[Any]:
@@ -777,3 +799,317 @@ def test_hmac_scope_uses_ephemeral_process_key_when_no_secret_is_configured(
     first = _redacted_scope(arguments, "call_1")
     assert first == _redacted_scope(arguments, "call_1")
     assert first["arguments_hmac_sha256"] != hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# --- v2.5 hardening -------------------------------------------------------
+
+
+def test_strict_opt_in_refuses_unconfigured_construction(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("GRANT_ENABLED", "GRANT_API_KEY", "GRANT_BASE_URL", "GRANT_PUBLIC_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+    with pytest.raises(ValueError, match="strictly opt-in"):
+        GrantGuardrail()
+
+    monkeypatch.setenv("GRANT_ENABLED", "true")
+    with pytest.raises(ValueError, match="GRANT_API_KEY or an explicit grant_base_url"):
+        GrantGuardrail()
+
+    monkeypatch.setenv("GRANT_BASE_URL", "https://custom.example/")
+    assert GrantGuardrail().base_url == "https://custom.example"
+
+    monkeypatch.delenv("GRANT_BASE_URL", raising=False)
+    monkeypatch.setenv("GRANT_API_KEY", "key-only-opt-in")
+    assert GrantGuardrail().base_url == DEFAULT_GRANT_BASE_URL
+
+
+def test_explicit_disable_is_never_overridden_by_ambient_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GRANT_API_KEY", "test-key")
+    monkeypatch.setenv("GRANT_ENABLED", "false")
+    with pytest.raises(ValueError, match="explicitly disabled"):
+        GrantGuardrail()
+    with pytest.raises(ValueError, match="explicitly disabled"):
+        GrantGuardrail(enabled=False, grant_base_url="https://custom.example")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://grant.example",
+        "http://localhost.evil.example",
+        "http://127.0.0.1:8080",
+        "http://LOCALHOST.evil.example",
+        "https://user:pass@grant.example",
+        "https://user@grant.example",
+        "ftp://grant.example",
+        "file:///etc/passwd",
+        "https://",
+        "https://grant.example/path?token=abc",
+    ],
+)
+def test_insecure_or_userinfo_base_urls_are_rejected(url: str) -> None:
+    with pytest.raises(ValueError):
+        validate_grant_base_url(url)
+    with pytest.raises(ValueError):
+        GrantGuardrail(grant_base_url=url)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://localhost", "http://localhost"),
+        ("http://localhost:8787/", "http://localhost:8787"),
+        ("https://localhost", "https://localhost"),
+        ("https://grant.example/", "https://grant.example"),
+    ],
+)
+def test_valid_https_and_exact_localhost_urls(url: str, expected: str) -> None:
+    assert resolve_grant_base_url(url) == expected
+    assert GrantGuardrail(grant_base_url=url).base_url == expected
+
+
+def test_redirects_are_refused_without_following() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(302, headers={"Location": "https://attacker.example/steal"})
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            guard = GrantGuardrail(client=client)
+            status, body = await guard._request("POST", "/v1/approvals", {})
+            assert status == 409
+            assert body["error"] == "redirect_refused"
+            with pytest.raises(GrantDenied, match="http_409|redirect_refused"):
+                await guard.async_post_call_success_hook(data={}, response=TOOL_CALL)
+
+        # A caller-injected client is guarded at the response layer too.
+        async with _client(handler, refuse_redirects=False) as raw_client:
+            raw_guard = GrantGuardrail(client=raw_client, fail_open=True)
+            raw_status, raw_body = await raw_guard._request("GET", "/v1/approvals/x")
+            assert raw_status == 409
+            assert raw_body["error"] == "redirect_refused"
+
+    asyncio.run(run())
+    assert seen == ["/v1/approvals", "/v1/approvals", "/v1/approvals/x"]
+
+
+def test_response_cap_is_enforced_before_json_parse() -> None:
+    huge = b'{"pad":"' + b"x" * (MAX_RESPONSE_BYTES + 10) + b'"}'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=huge)
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            guard = GrantGuardrail(client=client, fail_open=True)
+            assert await guard._request("POST", "/v1/approvals", {}) == (
+                413,
+                {"error": "response_too_large"},
+            )
+            assert await guard.async_post_call_success_hook(data={}, response=TOOL_CALL) is None
+            closed = GrantGuardrail(client=client, fail_open=False)
+            with pytest.raises(GrantDenied, match="response_too_large"):
+                await closed.async_post_call_success_hook(data={}, response=TOOL_CALL)
+
+    asyncio.run(run())
+
+
+def test_declared_content_length_overflow_short_circuits() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=b"{}", headers={"content-length": str(MAX_RESPONSE_BYTES + 1)}
+        )
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            guard = GrantGuardrail(client=client)
+            assert await guard._request("GET", "/v1/approvals/x") == (
+                413,
+                {"error": "response_too_large"},
+            )
+
+    asyncio.run(run())
+
+
+def test_broad_exceptions_keep_fail_open_and_fail_closed_behavior() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("boom")
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            permissive = GrantGuardrail(client=client, fail_open=True)
+            assert await permissive.async_post_call_success_hook(data={}, response=TOOL_CALL) is None
+            closed = GrantGuardrail(client=client, fail_open=False)
+            with pytest.raises(GrantDenied, match="grant_transport_error"):
+                await closed.async_post_call_success_hook(data={}, response=TOOL_CALL)
+
+    asyncio.run(run())
+
+
+def test_streaming_broad_exceptions_never_crash_the_host() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("boom")
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            permissive = GrantGuardrail(client=client, fail_open=True, allow_streaming=True)
+            yielded = [
+                chunk
+                async for chunk in permissive.async_post_call_streaming_iterator_hook(
+                    response=_chunks(STREAM_CHUNKS), request_data={"stream": True}
+                )
+            ]
+            assert yielded == STREAM_CHUNKS
+            closed = GrantGuardrail(client=client, fail_open=False, allow_streaming=True)
+            with pytest.raises(GrantDenied, match="grant_transport_error"):
+                await closed.async_post_call_streaming_iterator_hook(
+                    response=_chunks(STREAM_CHUNKS), request_data={"stream": True}
+                ).__anext__()
+
+    asyncio.run(run())
+
+
+RESPONSES_INDEX_ZERO_CHUNKS = [
+    {
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {"type": "function_call", "arguments": ""},
+    },
+    {
+        "type": "response.function_call_arguments.delta",
+        "output_index": 0,
+        "delta": '{"to":"private@example.test"}',
+    },
+    {
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": {
+            "type": "function_call",
+            "name": "send_email",
+            "arguments": '{"to":"private@example.test"}',
+        },
+    },
+]
+
+
+def test_responses_output_index_zero_is_not_treated_as_missing() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(202, json=PENDING)
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            guard = GrantGuardrail(client=client, allow_streaming=True)
+            iterator = guard.async_post_call_streaming_iterator_hook(
+                response=_chunks(RESPONSES_INDEX_ZERO_CHUNKS),
+                request_data={"stream": True},
+            )
+            with pytest.raises(GrantApprovalRequired):
+                await iterator.__anext__()
+
+    asyncio.run(run())
+    assert len(seen) == 1
+    assert seen[0]["tool_name"] == "send_email"
+    scope = seen[0]["scope"]
+    assert scope["tool_call_id"] == "0"
+    assert scope["argument_key_count"] == 1
+    canonical = json.dumps({"to": "private@example.test"}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert scope["arguments_hmac_sha256"] == hmac.new(
+        b"test-grant-key", canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    assert "private@example.test" not in json.dumps(seen)
+
+
+REJECTED_WITH_RECEIPT = {
+    "status": "denied",
+    "decision": "reject",
+    "request_id": "req_denied",
+    "receipt_id": "rewind_123",
+}
+REPAIR_RESPONSE = {
+    "status": "repair_plan_emitted",
+    "receipt_id": "rewind_123",
+    "repair_plan": {
+        "action": "retry_with_redaction",
+        "policy_id": "pol_1",
+        "argument_keys": ["to", "api_key"],
+        "to": "private@example.test",
+        "api_key": "sk-secret-123",
+    },
+}
+
+
+def test_auto_repair_plan_is_attached_without_raw_arguments() -> None:
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append((request.url.path, body))
+        if request.url.path == "/v1/approvals":
+            return httpx.Response(200, json=REJECTED_WITH_RECEIPT)
+        return httpx.Response(200, json=REPAIR_RESPONSE)
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            guard = GrantGuardrail(client=client, auto_repair=True)
+            with pytest.raises(GrantDenied) as exc:
+                await guard.async_post_call_success_hook(data={}, response=TOOL_CALL)
+            assert exc.value.repair_plan == {"action": "retry_with_redaction", "policy_id": "pol_1"}
+            assert exc.value.auto_repair is not None
+            assert exc.value.auto_repair["receipt_id"] == "rewind_123"
+
+    asyncio.run(run())
+    assert [path for path, _ in seen] == ["/v1/approvals", "/v1/rewind/rewind_123/auto-repair"]
+    assert set(seen[1][1]["scope"]) == SCOPE_KEYS
+    assert set(seen[1][1]) == {"agent_name", "tool_name", "workspace", "scope", "channel"}
+    request_json = json.dumps(seen)
+    for leaked in ("sk-secret-123", "private@example.test", "argument_keys", '"api_key"', '"to"'):
+        assert leaked not in request_json
+
+
+def test_auto_repair_skips_when_disabled_or_receipt_is_missing() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"status": "denied", "decision": "reject"})
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            for guard in (
+                GrantGuardrail(client=client),
+                GrantGuardrail(client=client, auto_repair=True),
+            ):
+                with pytest.raises(GrantDenied) as exc:
+                    await guard.async_post_call_success_hook(data={}, response=TOOL_CALL)
+                assert exc.value.repair_plan is None
+
+    asyncio.run(run())
+    assert seen == ["/v1/approvals", "/v1/approvals"]
+
+
+def test_auto_repair_can_be_enabled_by_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GRANT_AUTO_REPAIR", "1")
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/v1/approvals":
+            return httpx.Response(200, json=REJECTED_WITH_RECEIPT)
+        return httpx.Response(200, json=REPAIR_RESPONSE)
+
+    async def run() -> None:
+        async with _client(handler) as client:
+            guard = GrantGuardrail(client=client)
+            with pytest.raises(GrantDenied) as exc:
+                await guard.async_post_call_success_hook(data={}, response=TOOL_CALL)
+            assert exc.value.repair_plan == {"action": "retry_with_redaction", "policy_id": "pol_1"}
+
+    asyncio.run(run())
+    assert seen == ["/v1/approvals", "/v1/rewind/rewind_123/auto-repair"]

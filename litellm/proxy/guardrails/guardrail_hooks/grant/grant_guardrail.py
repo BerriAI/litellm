@@ -1,13 +1,17 @@
-"""Grant post-call guardrail for LiteLLM.
+"""Grant post-call guardrail for LiteLLM (v2.5 hardened).
 
 Upstream target (PR package):
   litellm/proxy/guardrails/guardrail_hooks/grant/grant_guardrail.py
 
-Zero new dependencies: this module uses ``httpx``, which LiteLLM already ships,
-plus the Python standard library. Zero custody: only tool names, a short summary,
-and redacted scope metadata (argument key count plus a keyed HMAC digest) are
-sent to Grant. Credential values, payment details, raw arguments, raw PII, and
-raw argument keys are never sent.
+Strictly opt-in: construction requires ``enabled=True`` / ``GRANT_ENABLED`` or
+an explicit ``grant_base_url`` / ``GRANT_API_KEY``. Egress is HTTPS-only (the
+single exception is exact ``http://localhost[:port]``), redirects are refused,
+and every Grant response is capped at 64 KiB before parsing. Zero new
+dependencies: ``httpx`` (already shipped by LiteLLM) plus the standard library.
+Zero custody: only tool names, a short summary, and redacted scope metadata
+(argument key count plus a keyed HMAC-SHA256 digest) are sent to Grant.
+Credential values, payment details, raw arguments, raw PII, and raw argument
+keys are never sent, including by the optional auto-repair call.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import os
 import secrets
 import time
 from typing import Any, AsyncIterable, AsyncIterator, Iterable
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -33,9 +38,27 @@ except ImportError:  # pragma: no cover
 
 
 DEFAULT_GRANT_BASE_URL = "https://grant-approve.vercel.app"
+MAX_RESPONSE_BYTES = 64 * 1024
 ALLOWING_DECISIONS = frozenset({"approve", "always", "auto_rule", "approved"})
 BLOCKING = "blocking"
 CHECKPOINT = "checkpoint"
+_RECEIPT_ID_KEYS = ("rewind_receipt_id", "receipt_id", "rewind_id", "id")
+_SAFE_REPAIR_KEYS = frozenset(
+    {
+        "status",
+        "action",
+        "kind",
+        "policy_id",
+        "schema_fingerprint",
+        "receipt_id",
+        "signed_receipt",
+        "decided_at",
+        "reason_code",
+        "repair_plan",
+        "steps",
+        "operations",
+    }
+)
 STREAMING_REJECTION_MESSAGE = (
     "GrantGuardrail does not permit unbuffered stream=True; "
     "set stream=False or disable streaming for protected tool calls"
@@ -96,12 +119,52 @@ _RESPONSES_KNOWN_EVENT_TYPES = _RESPONSES_TOOL_EVENT_TYPES | frozenset(
 )
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().casefold() in {"1", "true", "yes", "on"}
+
+
+def validate_grant_base_url(candidate: str) -> str:
+    """Return a normalized URL or refuse it before any socket is opened."""
+    raw = str(candidate or "").strip()
+    if not raw:
+        raise ValueError("Grant base URL must not be empty")
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:  # pragma: no cover - malformed brackets etc.
+        raise ValueError("Grant base URL is malformed") from exc
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Grant base URL must not contain userinfo")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Grant base URL must not contain a query or fragment")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise ValueError("Grant base URL must include a host")
+    localhost = hostname == "localhost"
+    if parsed.scheme == "https":
+        pass
+    elif parsed.scheme == "http" and localhost:
+        pass
+    else:
+        raise ValueError("Grant base URL must use HTTPS (only http://localhost is exempt)")
+    if parsed.scheme == "http" and not localhost:
+        raise ValueError("Grant base URL must use HTTPS")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Grant base URL has an invalid port") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("Grant base URL has an invalid port")
+    return raw.rstrip("/")
+
+
 def resolve_grant_base_url(explicit: str | None = None) -> str:
-    """Explicit setting → env vars → documented hosted default.
+    """Explicit setting → env vars → documented hosted default, then validate.
 
     Deliberately does not read ``.vercel/project.json``: a file in the proxy's
     working directory must never become the trust anchor for approval requests
-    or redirect the Grant API key to an unintended host.
+    or redirect the Grant API key to an unintended host. HTTPS is mandatory;
+    ``http://localhost`` (optionally with a port) is the only plain-HTTP
+    exception and is matched exactly, never by suffix.
     """
     candidate = (
         explicit
@@ -109,7 +172,69 @@ def resolve_grant_base_url(explicit: str | None = None) -> str:
         or os.environ.get("GRANT_PUBLIC_BASE_URL")
         or ""
     ).strip()
-    return candidate.rstrip("/") if candidate else DEFAULT_GRANT_BASE_URL
+    return validate_grant_base_url(candidate) if candidate else DEFAULT_GRANT_BASE_URL
+
+
+def _first_index(*values: Any) -> str:
+    """Pick the first present index; 0 is present, ``None``/empty are not."""
+    for value in values:
+        if value is not None and value != "":
+            return str(value)
+    return ""
+
+
+def _safe_repair_plan(value: Any, depth: int = 0) -> Any:
+    """Keep only an allowlisted, length-bounded repair plan (never arguments)."""
+    if depth > 3:
+        return None
+    if isinstance(value, dict):
+        safe: dict[str, Any] = {}
+        for key, item in value.items():
+            name = str(key)
+            if name not in _SAFE_REPAIR_KEYS:
+                continue
+            sanitized = _safe_repair_plan(item, depth + 1)
+            if sanitized is not None:
+                safe[name] = sanitized
+        return safe
+    if isinstance(value, (list, tuple)):
+        items = [_safe_repair_plan(item, depth + 1) for item in value[:20]]
+        return [item for item in items if item is not None]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return str(value)[:200]
+    return None
+
+
+def _receipt_id(body: dict[str, Any]) -> str:
+    for key in _RECEIPT_ID_KEYS:
+        value = body.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()[:120]
+    return ""
+
+
+class _RefuseRedirects(httpx.AsyncBaseTransport):
+    """Wrap any httpx transport and convert 3xx responses into a hard error.
+
+    Grant approval traffic must never follow a redirect: an intermediary could
+    otherwise relay the API key or receipt to another host.
+    """
+
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        response = await self._wrapped.handle_async_request(request)
+        if 300 <= response.status_code < 400:
+            status = response.status_code
+            await response.aclose()
+            return httpx.Response(
+                409,
+                json={"error": "redirect_refused", "upstream_status": status},
+                headers={"x-grant-redirect-refused": "true"},
+                request=request,
+            )
+        return response
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -297,11 +422,8 @@ def _iter_tool_calls_from_chunks(
                 return
             if str(item.get("type") or "").casefold() not in _RESPONSES_TOOL_ITEM_TYPES:
                 return
-            key = str(
-                item.get("id")
-                or item.get("call_id")
-                or data.get("output_index")
-                or len(responses)
+            key = _first_index(
+                item.get("id"), item.get("call_id"), data.get("output_index"), len(responses)
             )
             entry = responses.setdefault(key, {"id": "", "name": "", "arguments": ""})
             entry["id"] = str(item.get("call_id") or item.get("id") or entry["id"])
@@ -319,11 +441,8 @@ def _iter_tool_calls_from_chunks(
             "response.function_call_arguments.delta",
             "response.function_call_arguments.done",
         }:
-            key = str(
-                data.get("item_id")
-                or data.get("call_id")
-                or data.get("output_index")
-                or ""
+            key = _first_index(
+                data.get("item_id"), data.get("call_id"), data.get("output_index"), ""
             )
             if not key:
                 fail_closed(event_type, "missing item_id/call_id/output_index")
@@ -360,11 +479,11 @@ def _iter_tool_calls_from_chunks(
                 if not name:
                     fail_closed(event_type, "function_call output item has no name")
                     continue
-                key = str(
-                    item_data.get("id")
-                    or item_data.get("call_id")
-                    or data.get("output_index")
-                    or len(responses)
+                key = _first_index(
+                    item_data.get("id"),
+                    item_data.get("call_id"),
+                    data.get("output_index"),
+                    len(responses),
                 )
                 entry = responses.setdefault(key, {"id": "", "name": "", "arguments": ""})
                 entry["id"] = str(item_data.get("call_id") or item_data.get("id") or entry["id"])
@@ -387,7 +506,7 @@ def _iter_tool_calls_from_chunks(
                 if isinstance(streamed_calls, list):
                     for call in streamed_calls:
                         call_data = _as_dict(call)
-                        call_index = str(call_data.get("index") or "0")
+                        call_index = _first_index(call_data.get("index"), "0")
                         key = f"{choice_index}:{call_index}"
                         entry = fragments.setdefault(key, {"id": "", "name": "", "arguments": ""})
                         if call_data.get("id"):
@@ -526,8 +645,17 @@ def _redacted_scope(arguments: Any, call_id: str) -> dict[str, Any]:
 class GrantApprovalRequired(Exception):
     """Checkpoint-mode signal carrying the structured Grant popup payload."""
 
-    def __init__(self, *, request_id: str, approval_url: str, receipt_url: str = "", expires_at: str = "", signed_receipt: str = "") -> None:
-        self.metadata = {
+    def __init__(
+        self,
+        *,
+        request_id: str,
+        approval_url: str,
+        receipt_url: str = "",
+        expires_at: str = "",
+        signed_receipt: str = "",
+        repair_plan: dict[str, Any] | None = None,
+    ) -> None:
+        self.metadata: dict[str, Any] = {
             "grant_approval_required": True,
             "request_id": request_id,
             "approval_url": approval_url,
@@ -536,17 +664,41 @@ class GrantApprovalRequired(Exception):
             "signed_receipt": signed_receipt,
             "message": "Open the Grant checkpoint, approve, then retry the tool call.",
         }
+        self.repair_plan = repair_plan
+        self.auto_repair: dict[str, Any] | None = None
+        if repair_plan is not None:
+            self.metadata["repair_plan"] = repair_plan
         super().__init__(json.dumps(self.metadata, sort_keys=True))
+
+    def attach_repair(self, result: dict[str, Any]) -> None:
+        self.auto_repair = result
+        self.repair_plan = result.get("repair_plan")
+        self.metadata["auto_repair"] = result
+        if self.repair_plan is not None:
+            self.metadata["repair_plan"] = self.repair_plan
 
     def as_dict(self) -> dict[str, Any]:
         return dict(self.metadata)
 
 
-class GrantDenied(Exception):
+class _RepairAwareError(Exception):
+    """Base for denial signals that may carry a sanitized repair plan."""
+
+    def __init__(self, message: str, repair_plan: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.repair_plan = repair_plan
+        self.auto_repair: dict[str, Any] | None = None
+
+    def attach_repair(self, result: dict[str, Any]) -> None:
+        self.auto_repair = result
+        self.repair_plan = result.get("repair_plan")
+
+
+class GrantDenied(_RepairAwareError):
     """The human rejected, cancelled, or the receipt could not be verified."""
 
 
-class GrantApprovalTimeout(Exception):
+class GrantApprovalTimeout(_RepairAwareError):
     """Blocking mode ran out of time before a human decided."""
 
 
@@ -579,6 +731,8 @@ class GrantGuardrail(CustomGuardrail):
         poll_timeout: float = 300.0,
         fail_open: bool = False,
         allow_streaming: bool = False,
+        enabled: bool | None = None,
+        auto_repair: bool | None = None,
         client: httpx.AsyncClient | None = None,
         **kwargs: Any,
     ) -> None:
@@ -588,11 +742,40 @@ class GrantGuardrail(CustomGuardrail):
         super().__init__(guardrail_name=guardrail_name, **kwargs)
         if approval_mode not in {BLOCKING, CHECKPOINT}:
             raise ValueError("approval_mode must be 'blocking' or 'checkpoint'")
+
+        # Strict opt-in. There is no implicit network target and no implicit
+        # enablement: either an API key or an explicitly configured URL is
+        # mandatory, and an explicit "off" is never overridden by ambient env.
+        env_enabled_present = "GRANT_ENABLED" in os.environ
+        env_enabled = _env_flag("GRANT_ENABLED")
+        if enabled is False or (enabled is None and env_enabled_present and not env_enabled):
+            raise ValueError("GrantGuardrail is explicitly disabled (GRANT_ENABLED is false)")
+        explicit_url = (
+            grant_base_url
+            or os.environ.get("GRANT_BASE_URL")
+            or os.environ.get("GRANT_PUBLIC_BASE_URL")
+            or ""
+        ).strip()
+        resolved_key = api_key if api_key is not None else os.environ.get("GRANT_API_KEY", "")
+        key_configured = bool(str(resolved_key or "").strip())
+        url_configured = bool(explicit_url)
+        explicitly_enabled = enabled is True or env_enabled
+        if not (explicitly_enabled or key_configured or url_configured):
+            raise ValueError(
+                "GrantGuardrail is strictly opt-in: set GRANT_ENABLED=true or configure "
+                "grant_base_url / GRANT_API_KEY before enabling the guardrail"
+            )
+        if not (key_configured or url_configured):
+            raise ValueError(
+                "GrantGuardrail requires GRANT_API_KEY or an explicit grant_base_url "
+                "(GRANT_BASE_URL / GRANT_PUBLIC_BASE_URL); it never defaults to egress"
+            )
+
         self.protected_tools = frozenset(
             str(tool).strip() for tool in (protected_tools if protected_tools is not None else DEFAULT_PROTECTED_TOOLS)
         )
         self.base_url = resolve_grant_base_url(grant_base_url)
-        self.api_key = api_key or os.environ.get("GRANT_API_KEY") or ""
+        self.api_key = str(resolved_key or "")
         self.workspace = workspace[:60] or "public"
         self.approval_mode = approval_mode
         self.timeout = timeout
@@ -600,6 +783,7 @@ class GrantGuardrail(CustomGuardrail):
         self.poll_timeout = max(1.0, poll_timeout)
         self.fail_open = fail_open
         self.allow_streaming = bool(allow_streaming)
+        self.auto_repair = bool(auto_repair) if auto_repair is not None else _env_flag("GRANT_AUTO_REPAIR")
         self.last_latency_ms: float | None = None
         self._client = client
         self._owns_client = client is None
@@ -622,7 +806,17 @@ class GrantGuardrail(CustomGuardrail):
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=0.5))
+            timeout = httpx.Timeout(self.timeout, connect=0.5)
+            transport = _RefuseRedirects(httpx.AsyncHTTPTransport(timeout=timeout))
+            self._client = httpx.AsyncClient(transport=transport, follow_redirects=False, timeout=timeout)
+        else:
+            # Injected clients must not follow Grant redirects either. The
+            # transport cannot be replaced safely after a client is built, so
+            # _request also inspects the raw status as a second layer.
+            try:
+                self._client.follow_redirects = False
+            except Exception:  # pragma: no cover - unusual custom client
+                pass
         return self._client
 
     async def aclose(self) -> None:
@@ -643,18 +837,48 @@ class GrantGuardrail(CustomGuardrail):
         return any(needle == tool.casefold() for tool in self.protected_tools)
 
     async def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        """One bounded request; never follows redirects, never parses >64 KiB."""
         client = self._get_client()
-        response = await client.request(
-            method,
-            f"{self.base_url}{path}",
-            headers=self._headers(),
-            json=payload if payload is not None else None,
-        )
         try:
-            body = response.json()
-        except ValueError:
-            body = {}
-        return response.status_code, body if isinstance(body, dict) else {}
+            request = client.build_request(
+                method,
+                f"{self.base_url}{path}",
+                headers=self._headers(),
+                json=payload if payload is not None else None,
+            )
+            response = await client.send(request, follow_redirects=False)
+        except Exception:
+            return 0, {"error": "grant_transport_error"}
+
+        try:
+            if 300 <= response.status_code < 400:
+                return 409, {"error": "redirect_refused"}
+            declared = response.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
+                return 413, {"error": "response_too_large"}
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    return 413, {"error": "response_too_large"}
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+            if not raw:
+                body: Any = {}
+            else:
+                try:
+                    body = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    body = {}
+            return response.status_code, body if isinstance(body, dict) else {}
+        except Exception:
+            return 0, {"error": "grant_response_error"}
+        finally:
+            try:
+                await response.aclose()
+            except Exception:  # pragma: no cover - defensive host safety
+                pass
 
     async def _post_checkpoint(self, tool_name: str, arguments: Any, call_id: str) -> dict[str, Any]:
         try:
@@ -670,14 +894,12 @@ class GrantGuardrail(CustomGuardrail):
                     "channel": "litellm_guardrail",
                 },
             )
-        except httpx.HTTPError:
-            if self.fail_open:
-                return {"status": "approved", "signed_receipt": "", "failure": "grant_unavailable"}
-            return {"status": "denied", "signed_receipt": "", "failure": "grant_unavailable"}
-        if status >= 400:
-            if self.fail_open:
-                return {"status": "approved", "signed_receipt": "", "failure": f"http_{status}"}
-            return {"status": "denied", "signed_receipt": "", "failure": f"http_{status}"}
+        except Exception:
+            status, body = 0, {"error": "grant_unavailable"}
+        failure = str(body.get("error") or (f"http_{status}" if status else "grant_unavailable"))
+        if status == 0 or status >= 400:
+            decision = "approved" if self.fail_open else "denied"
+            return {**body, "status": decision, "signed_receipt": "", "failure": failure}
         return body
 
     async def _poll(self, request_id: str) -> dict[str, Any]:
@@ -686,9 +908,9 @@ class GrantGuardrail(CustomGuardrail):
             await asyncio.sleep(self.poll_interval)
             try:
                 status, body = await self._request("GET", f"/v1/approvals/{request_id}")
-            except httpx.HTTPError:
+            except Exception:
                 continue
-            if status >= 400:
+            if status == 0 or status >= 400:
                 continue
             decision = str(body.get("decision") or "").strip().casefold()
             state = str(body.get("status") or "").strip().casefold()
@@ -697,6 +919,58 @@ class GrantGuardrail(CustomGuardrail):
             if decision in {"reject", "cancelled", "cancel", "denied"} or state in {"cancelled", "expired"}:
                 return {**body, "status": "denied"}
         return {"status": "timeout", "request_id": request_id}
+
+    async def _maybe_auto_repair(
+        self, checkpoint: dict[str, Any], tool_name: str, arguments: Any, call_id: str
+    ) -> dict[str, Any] | None:
+        """Optionally request a redacted repair plan for a rejected/rewound call."""
+        if not self.auto_repair:
+            return None
+        receipt = _receipt_id(checkpoint)
+        if not receipt:
+            return None
+        try:
+            status, body = await self._request(
+                "POST",
+                f"/v1/rewind/{quote(receipt, safe='')}/auto-repair",
+                {
+                    "agent_name": "litellm-guardrail",
+                    "tool_name": tool_name[:120],
+                    "workspace": self.workspace,
+                    "scope": _redacted_scope(arguments, call_id),
+                    "channel": "litellm_guardrail",
+                },
+            )
+            if status and status < 400:
+                plan = body.get("repair_plan", body.get("plan", body))
+                return {
+                    "status": str(body.get("status") or "repair_plan_emitted"),
+                    "receipt_id": receipt,
+                    "repair_plan": _safe_repair_plan(plan),
+                }
+            return {
+                "status": "error",
+                "receipt_id": receipt,
+                "error": str(body.get("error") or (f"http_{status}" if status else "auto_repair_unavailable")),
+            }
+        except Exception:
+            return {"status": "error", "receipt_id": receipt, "error": "auto_repair_unavailable"}
+
+    async def _with_repair(
+        self,
+        exc: Exception,
+        checkpoint: dict[str, Any],
+        tool_name: str,
+        arguments: Any,
+        call_id: str,
+    ) -> Exception:
+        try:
+            result = await self._maybe_auto_repair(checkpoint, tool_name, arguments, call_id)
+        except Exception:  # pragma: no cover - never let repair crash the host
+            return exc
+        if result is not None and hasattr(exc, "attach_repair"):
+            exc.attach_repair(result)
+        return exc
 
     @staticmethod
     def _approved(checkpoint: dict[str, Any]) -> bool:
@@ -707,32 +981,50 @@ class GrantGuardrail(CustomGuardrail):
     async def _gate_calls(self, calls: Iterable[Any]) -> None:
         """Apply the identical Grant gate to calls from any response format."""
         started = time.perf_counter()
+        policy_errors = (
+            GrantApprovalRequired,
+            GrantDenied,
+            GrantApprovalTimeout,
+            GrantResponsesStreamError,
+            ValueError,
+        )
         try:
             for call in calls:
-                tool_name, arguments, call_id = _tool_function(call)
-                if not tool_name or not self._matches(tool_name):
-                    continue
-                checkpoint = await self._post_checkpoint(tool_name, arguments, call_id)
-                if self._approved(checkpoint):
-                    continue
-                request_id = str(checkpoint.get("request_id") or checkpoint.get("id") or "")
-                if str(checkpoint.get("status") or "").casefold() == "pending" or checkpoint.get("approval_url"):
-                    if self.approval_mode == CHECKPOINT:
-                        raise GrantApprovalRequired(
-                            request_id=request_id,
-                            approval_url=str(checkpoint.get("approval_url") or ""),
-                            receipt_url=str(checkpoint.get("receipt_url") or ""),
-                            expires_at=str(checkpoint.get("expires_at") or ""),
-                            signed_receipt=str(checkpoint.get("signed_receipt") or ""),
-                        )
-                    checkpoint = await self._poll(request_id)
+                try:
+                    tool_name, arguments, call_id = _tool_function(call)
+                    if not tool_name or not self._matches(tool_name):
+                        continue
+                    checkpoint = await self._post_checkpoint(tool_name, arguments, call_id)
                     if self._approved(checkpoint):
                         continue
-                    if str(checkpoint.get("status") or "").casefold() == "timeout":
-                        raise GrantApprovalTimeout(f"Grant approval timed out for {request_id}")
-                    raise GrantDenied(f"Grant did not approve {tool_name} ({request_id})")
-                failure = str(checkpoint.get("failure") or checkpoint.get("status") or "unknown")
-                raise GrantDenied(f"Grant blocked {tool_name}: {failure}")
+                    request_id = str(checkpoint.get("request_id") or checkpoint.get("id") or "")
+                    if str(checkpoint.get("status") or "").casefold() == "pending" or checkpoint.get("approval_url"):
+                        if self.approval_mode == CHECKPOINT:
+                            exc = GrantApprovalRequired(
+                                request_id=request_id,
+                                approval_url=str(checkpoint.get("approval_url") or ""),
+                                receipt_url=str(checkpoint.get("receipt_url") or ""),
+                                expires_at=str(checkpoint.get("expires_at") or ""),
+                                signed_receipt=str(checkpoint.get("signed_receipt") or ""),
+                            )
+                            raise await self._with_repair(exc, checkpoint, tool_name, arguments, call_id)
+                        checkpoint = await self._poll(request_id)
+                        if self._approved(checkpoint):
+                            continue
+                        if str(checkpoint.get("status") or "").casefold() == "timeout":
+                            exc = GrantApprovalTimeout(f"Grant approval timed out for {request_id}")
+                        else:
+                            exc = GrantDenied(f"Grant did not approve {tool_name} ({request_id})")
+                        raise await self._with_repair(exc, checkpoint, tool_name, arguments, call_id)
+                    failure = str(checkpoint.get("failure") or checkpoint.get("status") or "unknown")
+                    exc = GrantDenied(f"Grant blocked {tool_name}: {failure}")
+                    raise await self._with_repair(exc, checkpoint, tool_name, arguments, call_id)
+                except policy_errors:
+                    raise
+                except Exception as exc:  # never crash the LiteLLM host
+                    if self.fail_open:
+                        continue
+                    raise GrantDenied(f"Grant gateway error: {type(exc).__name__}") from exc
         finally:
             self.last_latency_ms = (time.perf_counter() - started) * 1000
 
@@ -746,7 +1038,13 @@ class GrantGuardrail(CustomGuardrail):
         """Inspect tool calls returned by the model and gate protected ones."""
         data = kwargs.pop("data", data)
         response = kwargs.pop("response", response)
-        await self._gate_calls(_iter_tool_calls(response))
+        try:
+            await self._gate_calls(_iter_tool_calls(response))
+        except (GrantApprovalRequired, GrantDenied, GrantApprovalTimeout, GrantResponsesStreamError):
+            raise
+        except Exception as exc:  # broad host safety; keep fail_open semantics
+            if not self.fail_open:
+                raise GrantDenied(f"Grant gateway error: {type(exc).__name__}") from exc
         return None
 
     async def async_post_call_streaming_iterator_hook(
@@ -763,10 +1061,17 @@ class GrantGuardrail(CustomGuardrail):
             raise ValueError(STREAMING_REJECTION_MESSAGE)
         if response is None:
             return
-        buffered = [chunk async for chunk in response]
-        strict_responses = self.allow_streaming and not self.fail_open
-        await self._gate_calls(
-            _iter_tool_calls_from_chunks(buffered, strict_responses=strict_responses)
-        )
+        buffered: list[Any] = []
+        try:
+            buffered = [chunk async for chunk in response]
+            strict_responses = self.allow_streaming and not self.fail_open
+            await self._gate_calls(
+                _iter_tool_calls_from_chunks(buffered, strict_responses=strict_responses)
+            )
+        except (GrantApprovalRequired, GrantDenied, GrantApprovalTimeout, GrantResponsesStreamError):
+            raise
+        except Exception as exc:  # broad host safety; keep fail_open semantics
+            if not self.fail_open:
+                raise GrantDenied(f"Grant gateway error: {type(exc).__name__}") from exc
         for chunk in buffered:
             yield chunk
