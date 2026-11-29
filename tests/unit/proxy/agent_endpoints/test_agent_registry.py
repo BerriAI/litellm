@@ -9,6 +9,7 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
 from prisma.models import LiteLLM_AgentsTable
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
@@ -746,6 +747,27 @@ async def test_add_agent_to_db_drops_a_sentinel_value_instead_of_storing_the_pla
     stored_params: Final = json.loads(mock_create.call_args.kwargs["data"]["litellm_params"])
     assert "aws_secret_access_key" not in stored_params
     assert stored_params["model"] == "bedrock/agentcore/my-agent"
+
+
+@pytest.mark.asyncio
+async def test_add_agent_to_db_rejects_a_masked_static_header_instead_of_storing_the_placeholder():
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_agentstable.create = AsyncMock()
+
+    with pytest.raises(HTTPException) as rejected:
+        await AgentRegistry().add_agent_to_db(
+            agent={
+                "agent_name": "Test Agent",
+                "agent_card_params": _sample_agent_card_params(),
+                "static_headers": {"Authorization": REDACTED_BY_LITELM_STRING, "X-Region": "eu"},
+            },
+            prisma_client=mock_prisma,
+            created_by="test-user",
+        )
+
+    assert rejected.value.status_code == 400
+    assert "Authorization" in rejected.value.detail
+    mock_prisma.db.litellm_agentstable.create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
