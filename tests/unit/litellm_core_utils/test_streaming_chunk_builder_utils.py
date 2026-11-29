@@ -3114,14 +3114,15 @@ def _streamed_text(content: str) -> ModelResponseStream:
     )
 
 
-_RAW_FRAMES_CARRYING_NO_CHUNK: Final = (
+_RAW_FRAMES_CARRYING_NO_OUTPUT: Final = (
     pytest.param(b": keepalive\n\n", id="comment"),
     pytest.param(b"event: ping\n\n", id="event_only"),
+    pytest.param(": note\r\n\r\n", id="crlf_str"),
 )
 
 
 @pytest.mark.parametrize("position", [0, 1, 2])
-@pytest.mark.parametrize("frame", _RAW_FRAMES_CARRYING_NO_CHUNK)
+@pytest.mark.parametrize("frame", _RAW_FRAMES_CARRYING_NO_OUTPUT)
 def test_stream_chunk_builder_assembles_the_parsed_chunks_beside_a_raw_frame(frame: str | bytes, position: int) -> None:
     parsed: Final = [_streamed_text("Hello"), _streamed_text(" world")]
 
@@ -3131,7 +3132,14 @@ def test_stream_chunk_builder_assembles_the_parsed_chunks_beside_a_raw_frame(fra
     assert built.choices[0].message.content == "Hello world"
 
 
-@pytest.mark.parametrize("frames", [[b"data: [DONE]\n\n"], ["data: [DONE]\n\n"], [b"data: [DONE]\n\n", "data: [DONE]\n\n"]])
+@pytest.mark.parametrize(
+    "frames",
+    [
+        pytest.param([b"data: [DONE]\n\n"], id="bytes"),
+        pytest.param(["data: [DONE]\n\n"], id="str"),
+        pytest.param([b"data: [DONE]\r\n\r\n", ": bye\n\n"], id="then_a_comment"),
+    ],
+)
 def test_stream_chunk_builder_assembles_the_parsed_chunks_before_the_end_marker(frames: list[str | bytes]) -> None:
     built: Final = stream_chunk_builder(chunks=[_streamed_text("Hello"), _streamed_text(" world"), *frames])
 
@@ -3139,28 +3147,12 @@ def test_stream_chunk_builder_assembles_the_parsed_chunks_before_the_end_marker(
     assert built.choices[0].message.content == "Hello world"
 
 
-@pytest.mark.parametrize(
-    "tail",
-    [
-        pytest.param([b"data: [DONE]\n\n", _streamed_text("0")], id="parsed_chunk"),
-        pytest.param([b"data: [DONE]\n\n", b'data: {"choices":[{"index":0,"delta":{"content":"0"}}]}\n\n'], id="frame"),
-        pytest.param([b'data: [DONE]\n\ndata: {"choices":[{"index":0,"delta":{"content":"0"}}]}\n\n'], id="same_frame"),
-    ],
-)
-def test_stream_chunk_builder_fails_on_output_after_the_end_marker(tail: list[object]) -> None:
+@pytest.mark.parametrize("position", [0, 1])
+def test_stream_chunk_builder_fails_on_output_after_the_end_marker(position: int) -> None:
+    parsed: Final = [_streamed_text("SSN: 123-45-6789"), _streamed_text("0")]
+
     with pytest.raises(litellm.APIError):
-        stream_chunk_builder(chunks=[_streamed_text("SSN: 123-45-6789"), *tail])
-
-
-def test_stream_chunk_builder_reads_the_chunk_a_raw_frame_carries() -> None:
-    carried: Final = _data_line(
-        {**_SECRET_CHUNK, "choices": [{"index": 0, "delta": {"content": " there"}, "finish_reason": None}]}
-    )
-
-    built: Final = stream_chunk_builder(chunks=[_streamed_text("Hello"), carried.encode(), _streamed_text(" world")])
-
-    assert built is not None
-    assert built.choices[0].message.content == "Hello there world"
+        stream_chunk_builder(chunks=[*parsed[:position], b"data: [DONE]\n\n", *parsed[position:]])
 
 
 _SECRET_CHUNK: Final[dict[str, object]] = {
@@ -3176,92 +3168,19 @@ def _data_line(payload: Mapping[str, object]) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
-@pytest.mark.parametrize("line_break", ["\r", "\r\n"])
-def test_stream_chunk_builder_reads_a_data_line_after_a_cr_or_crlf_line_break(line_break: str) -> None:
-    frame: Final = f"event: message{line_break}{_data_line(_SECRET_CHUNK)}".encode()
-
-    built: Final = stream_chunk_builder(chunks=[_streamed_text("Hello"), frame, _streamed_text(" world")])
-
-    assert built is not None
-    assert built.choices[0].message.content == "HelloLEAKED-SECRET world"
-
-
-def _received_text(content: str, created_at: float) -> ModelResponseStream:
-    chunk: Final = _streamed_text(content)
-    chunk._hidden_params = {"created_at": created_at}
-    return chunk
-
-
-@pytest.mark.parametrize(
-    "carried_fields",
-    [
-        pytest.param({}, id="frame_without_a_timestamp"),
-        pytest.param({"_hidden_params": {"created_at": 0}}, id="frame_with_an_upstream_timestamp"),
-    ],
-)
-def test_stream_chunk_builder_keeps_a_raw_frame_where_it_arrived(carried_fields: Mapping[str, object]) -> None:
-    carried: Final = _data_line(
-        {**_SECRET_CHUNK, **carried_fields, "choices": [{"index": 0, "delta": {"content": "45-"}}]}
-    )
-
-    built: Final = stream_chunk_builder(
-        chunks=[_received_text("SSN: 123-", created_at=1.0), carried.encode(), _received_text("6789.", created_at=2.0)]
-    )
-
-    assert built is not None
-    assert built.choices[0].message.content == "SSN: 123-45-6789."
-
-
-def test_stream_chunk_builder_reads_every_choice_a_raw_frame_carries() -> None:
-    carried: Final = _data_line(
-        {
-            **_SECRET_CHUNK,
-            "choices": [{"index": 0, "delta": {"content": " there"}}, {"index": 1, "delta": {"content": "other"}}],
-        }
-    )
-
-    built: Final = stream_chunk_builder(chunks=[_streamed_text("Hello"), carried.encode(), _streamed_text(" world")])
-
-    assert built is not None
-    assert [choice.message.content for choice in built.choices] == ["Hello there world", "other"]
-
-
 @pytest.mark.parametrize(
     "frame",
     [
+        pytest.param(_data_line(_SECRET_CHUNK), id="chunk_str"),
+        pytest.param(_data_line(_SECRET_CHUNK).encode(), id="chunk_bytes"),
+        pytest.param(f"data: [DONE]\n\n{_data_line(_SECRET_CHUNK)}", id="chunk_after_done"),
+        pytest.param(f"event: message\r{_data_line(_SECRET_CHUNK)}", id="data_line_after_a_cr"),
+        pytest.param(_data_line({**_SECRET_CHUNK, "choices": [{"index": "1", "delta": {}}]}), id="string_index"),
         pytest.param(b'data: {"error": {"message": "blocked", "code": 400}}\n\n', id="error_payload"),
-        pytest.param(b'data: {"type": "content_block_delta"}\n\n', id="payload_that_is_not_a_chat_chunk"),
         pytest.param(b"data: not json\n\n", id="payload_that_is_not_json"),
-        pytest.param(_data_line({**_SECRET_CHUNK, "error": {"message": "blocked"}}), id="chunk_and_error"),
-        pytest.param(
-            _data_line({**_SECRET_CHUNK, "choices": [{"text": "LEAKED-SECRET"}]}), id="choice_without_a_delta"
-        ),
-        pytest.param(
-            _data_line({**_SECRET_CHUNK, "choices": [{"message": {"content": "LEAKED-SECRET"}}]}),
-            id="choice_with_a_message",
-        ),
-        *(
-            pytest.param(
-                _data_line({**_SECRET_CHUNK, "choices": [{"index": 0, "delta": {}, field: value}]}),
-                id=f"delta_beside_a_choice_{field}",
-            )
-            for field, value in (("message", {"content": "LEAKED-SECRET"}), ("text", "LEAKED-SECRET"))
-        ),
-        *(
-            pytest.param(
-                _data_line({**_SECRET_CHUNK, "choices": [{"index": 0, "delta": {"content": content}}]}),
-                id=f"delta_content_{name}",
-            )
-            for name, content in (
-                ("list", [{"type": "text", "text": "LEAKED-SECRET"}]),
-                ("int", 7),
-                ("dict", {"text": "LEAKED-SECRET"}),
-            )
-        ),
-        pytest.param(_data_line(_SECRET_CHUNK).replace("LEAKED", "LEAK\u2028ED"), id="line_break_inside_the_json"),
         pytest.param(_data_line(_SECRET_CHUNK).replace("data:", " data:"), id="data_field_after_a_space"),
         *(
-            pytest.param(f": note{line_break}{_data_line(_SECRET_CHUNK)}", id=f"data_line_after_{name}_in_a_comment")
+            pytest.param(f": note{line_break}data: [DONE]\n\n", id=f"comment_broken_by_{name}")
             for name, line_break in (
                 ("vertical_tab", "\x0b"),
                 ("form_feed", "\x0c"),
@@ -3271,28 +3190,21 @@ def test_stream_chunk_builder_reads_every_choice_a_raw_frame_carries() -> None:
                 ("paragraph_separator", "\u2029"),
             )
         ),
-        *(
-            pytest.param(
-                _data_line({**_SECRET_CHUNK, "choices": [first, {"index": 0, "delta": {"content": "LEAKED-SECRET"}}]}),
-                id=f"second_choice_at_index_0_{name}",
-            )
-            for name, first in (
-                ("after_index_0", {"index": 0, "delta": {"content": "safe"}}),
-                ("after_no_index", {"delta": {"content": "safe"}}),
-            )
-        ),
         pytest.param(json.dumps(_SECRET_CHUNK), id="chunk_without_a_data_field"),
         pytest.param("a plain text frame", id="plain_text_str"),
-        pytest.param(b"a plain text frame", id="plain_text_bytes"),
+        pytest.param(b"a plain text frame\n\n", id="plain_text_bytes"),
         pytest.param("[DONE]", id="bare_done"),
         pytest.param(b"data\n\n", id="bare_data_field"),
+        pytest.param(b"data:\n\n", id="empty_data_field"),
+        pytest.param(b"data: [DONE]\n", id="done_without_the_blank_line"),
+        pytest.param(b": note", id="comment_without_a_line_end"),
         pytest.param(b"\xef\xbb\xbfdata: [DONE]\n\n", id="byte_order_mark"),
         pytest.param(bytearray(b"data: [DONE]\n\n"), id="bytearray"),
     ],
 )
-def test_stream_chunk_builder_still_fails_on_a_raw_frame_it_cannot_account_for(frame: bytes | str) -> None:
+def test_stream_chunk_builder_still_fails_on_a_raw_frame_that_could_carry_output(frame: bytes | str) -> None:
     with pytest.raises(litellm.APIError):
-        stream_chunk_builder(chunks=[_streamed_text("Hello"), frame])
+        stream_chunk_builder(chunks=[_streamed_text("Hello"), _streamed_text(" world"), frame])
 
 
 def test_stream_chunk_builder_keeps_a_rejected_payload_out_of_the_error_and_the_log(
@@ -3341,7 +3253,7 @@ def test_stream_chunk_builder_still_fails_on_a_stream_of_raw_frames_only(frames:
 
 
 @pytest.mark.parametrize("frames", [1, 3])
-def test_stream_chunk_builder_warns_with_the_number_of_raw_frames_it_unpacks(
+def test_stream_chunk_builder_warns_with_the_number_of_raw_frames_it_drops(
     frames: int, caplog: pytest.LogCaptureFixture
 ) -> None:
     stream: Final = [_streamed_text("Hello"), *[b": keepalive\n\n"] * frames, _streamed_text(" world")]
@@ -3351,7 +3263,7 @@ def test_stream_chunk_builder_warns_with_the_number_of_raw_frames_it_unpacks(
 
     assert built is not None
     assert [record.getMessage() for record in caplog.records if "raw SSE frame" in record.getMessage()] == [
-        f"stream_chunk_builder: unpacking {frames} raw SSE frame(s) found among parsed chunks"
+        f"stream_chunk_builder: dropping {frames} raw SSE frame(s) found among parsed chunks"
     ]
 
 

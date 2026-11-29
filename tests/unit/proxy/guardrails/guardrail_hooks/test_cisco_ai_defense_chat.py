@@ -3190,21 +3190,10 @@ class TestCiscoAIDefenseRawFramesInAStream:
         post_mock.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_a_data_line_after_a_carriage_return_is_inspected_and_delivered(self):
-        g = _make_guardrail(event_hook=["pre_call", "post_call"])
-        parsed = _make_streaming_chunks(["Hello", " world"])
-        carried = '{"created": 1, "model": "m", "choices": [{"index": 0, "delta": {"content": " LEAKED-SECRET"}}]}'
-        stream = [parsed[0], f"event: message\rdata: {carried}\n\n".encode(), parsed[1]]
-
-        received, post_mock = await _streaming_setup(g, stream, cisco_response=_safe_response())
-
-        inspected = [message["content"] for message in post_mock.call_args.kwargs["json"]["messages"]]
-        delivered = "".join(chunk.choices[0].delta.content or "" for chunk in received)
-        assert delivered == "Hello LEAKED-SECRET world"
-        assert delivered in inspected
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("frame", [b"LEAKED-SECRET", b'data: {"choices": [{"text": "LEAKED-SECRET"}]}\n\n'])
+    @pytest.mark.parametrize(
+        "frame",
+        [b"LEAKED-SECRET", b'event: message\rdata: {"choices": [{"index": 0, "delta": {"content": "LEAKED-SECRET"}}]}\n\n'],
+    )
     async def test_a_frame_that_cannot_be_read_is_not_inspected_or_delivered(self, frame):
         g = _make_guardrail(event_hook=["pre_call", "post_call"])
         post_mock = AsyncMock(return_value=_safe_response())
