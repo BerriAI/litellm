@@ -108,18 +108,14 @@ def _with_client_context(
     request_data: dict[str, object], requester_ip: str | None, user_agent: str | None
 ) -> dict[str, object]:
     """Auth gate rejections are raised before `add_litellm_data_to_request` records the
-    caller IP and User-Agent, so their failure logs would otherwise carry neither."""
+    caller IP and User-Agent, so their failure logs would otherwise carry neither. Any value
+    already there came from the client's body, so the request's own replaces it."""
     key: Final = "litellm_metadata" if "litellm_metadata" in request_data else "metadata"
     metadata: Final = request_data.get(key)
     base: Final[Mapping[str, object]] = metadata if isinstance(metadata, Mapping) else EMPTY_MAPPING
-    stamped: Final = {
-        name: value
-        for name, value in (("requester_ip_address", requester_ip), ("user_agent", user_agent))
-        if value and not base.get(name)
-    }
-    if not stamped:
-        return request_data
-    return {**request_data, key: {**base, **stamped}}
+    known: Final = {"requester_ip_address": requester_ip, "user_agent": user_agent}
+    kept: Final = {name: value for name, value in base.items() if name not in known}
+    return {**request_data, key: {**kept, **{name: value for name, value in known.items() if value}}}
 
 
 def _metadata_bucket(request_data: Mapping[str, object], key: str) -> Mapping[str, object]:
