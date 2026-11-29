@@ -263,6 +263,30 @@ def test_trace_agent_exports_only_the_type_of_an_escaping_exception(monkeypatch:
     assert span.events == ()
 
 
+@pytest.mark.asyncio
+async def test_trace_agent_marks_cancelled_async_run_as_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    callback: Final = OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter), tracer_provider=provider)
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+
+    async def pipeline() -> None:
+        async with litellm.trace_agent("pipeline"):
+            task: Final = asyncio.current_task()
+            assert task is not None
+            task.cancel("sensitive cancellation marker")
+            await asyncio.sleep(0)
+
+    with pytest.raises(asyncio.CancelledError, match="sensitive cancellation marker"):
+        await asyncio.create_task(pipeline())
+
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description == "CancelledError"
+    assert span.events == ()
+
+
 @pytest.mark.parametrize("registry", ("success_callback", "_async_success_callback"))
 def test_trace_agent_uses_otel_configured_only_for_success_events(
     registry: str, monkeypatch: pytest.MonkeyPatch

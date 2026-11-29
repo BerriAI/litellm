@@ -88,7 +88,7 @@ def _agent_span(name: str) -> Generator[Span]:
         token: Final = _agent_scope.set(True)
         try:
             yield span
-        except Exception as error:
+        except BaseException as error:
             span.set_status(Status(StatusCode.ERROR, type(error).__name__))
             raise
         finally:
