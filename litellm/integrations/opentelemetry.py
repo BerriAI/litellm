@@ -424,6 +424,7 @@ class OpenTelemetryConfig:
     # Prometheus-style include/exclude control over which attributes are stamped
     # on emitted metrics, to cap metric cardinality.
     attributes: OTELMetricAttributeFilter | None = None
+    always_create_request_span: bool = False
 
     def __post_init__(self) -> None:
         # If endpoint is specified but exporter is still the default "console",
@@ -1528,7 +1529,11 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # Decide whether to create a primary span
         # Always create if no parent span exists (backward compatibility)
         # OR if USE_OTEL_LITELLM_REQUEST_SPAN is explicitly enabled
-        should_create_primary_span: Final = parent_span is None or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        should_create_primary_span: Final = (
+            parent_span is None
+            or self.config.always_create_request_span
+            or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        )
 
         if should_create_primary_span:
             # Create a new litellm_request span
@@ -2328,7 +2333,11 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # Decide whether to create a primary span
         # Always create if no parent span exists (backward compatibility)
         # OR if USE_OTEL_LITELLM_REQUEST_SPAN is explicitly enabled
-        should_create_primary_span: Final = parent_otel_span is None or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        should_create_primary_span: Final = (
+            parent_otel_span is None
+            or self.config.always_create_request_span
+            or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        )
         failure_kwargs: Final = _JSON_OBJECT.validate_python(kwargs)
 
         span = None

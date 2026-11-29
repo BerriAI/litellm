@@ -1,12 +1,15 @@
+from datetime import datetime, timezone
 from typing import Final
 
 import pytest
 import requests_mock
 from opentelemetry import trace
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.sdk.trace import TracerProvider
 
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.litellm_core_utils.litellm_logging import build_custom_logger_compatible_class
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 
 @pytest.mark.parametrize(
@@ -32,8 +35,115 @@ def test_lens_callback_exports_authenticated_otlp_without_replacing_global_provi
     assert isinstance(callback, LensLogger)
     with callback.tracer.start_as_current_span("lens-test"):
         pass
+    assert callback._tracer_provider.force_flush()
     assert trace.get_tracer_provider() is global_provider
     assert endpoint.call_count == 1
     assert endpoint.last_request.headers["Authorization"] == f"Bearer {key}"
     batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
     assert batch.resource_spans[0].scope_spans[0].spans[0].name == "lens-test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_hook", (False, True))
+@pytest.mark.parametrize("failed", (False, True))
+@pytest.mark.parametrize("enabled", (False, True))
+async def test_lens_callback_respects_authenticated_export_policy(
+    async_hook: bool,
+    failed: bool,
+    enabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger()
+    kwargs: Final = {
+        "litellm_params": {
+            "metadata": {"user_api_key_auth": UserAPIKeyAuth(metadata={"lens_enabled": enabled})},
+        },
+        "standard_logging_object": {"metadata": {}},
+    }
+    start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    end: Final = datetime(2026, 1, 1, second=1, tzinfo=timezone.utc)
+    if async_hook:
+        log_async: Final = callback.async_log_failure_event if failed else callback.async_log_success_event
+        await log_async(kwargs, None, start, end)
+    else:
+        log_sync: Final = callback.log_failure_event if failed else callback.log_success_event
+        log_sync(kwargs, None, start, end)
+
+    assert callback._tracer_provider.force_flush()
+    assert bool(endpoint.call_count) is enabled
+
+
+@pytest.mark.asyncio
+async def test_lens_callback_skips_proxy_failure_export_for_an_opted_out_team(
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger()
+    provider: Final = TracerProvider()
+    with provider.get_tracer("proxy").start_as_current_span("proxy-request") as parent:
+        auth: Final = UserAPIKeyAuth(parent_otel_span=parent, team_metadata={"lens_enabled": False})
+        await callback.async_post_call_failure_hook({}, ValueError("test error"), auth)
+        assert parent.is_recording()
+
+    assert callback._tracer_provider.force_flush()
+    assert endpoint.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_lens_callback_queues_async_exports_until_flushed(
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "3600000")
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger()
+
+    await callback.async_log_success_event(
+        {"litellm_params": {"metadata": {}}, "standard_logging_object": {"metadata": {}}},
+        None,
+        datetime(2026, 1, 1, tzinfo=timezone.utc),
+        datetime(2026, 1, 1, second=1, tzinfo=timezone.utc),
+    )
+
+    assert endpoint.call_count == 0
+    assert callback._tracer_provider.force_flush()
+    assert endpoint.call_count == 1
+
+
+@pytest.mark.parametrize("failed", (False, True))
+def test_lens_callback_exports_request_span_under_a_foreign_parent(
+    failed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    monkeypatch.delenv("USE_OTEL_LITELLM_REQUEST_SPAN", raising=False)
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger()
+    provider: Final = TracerProvider()
+    log: Final = callback.log_failure_event if failed else callback.log_success_event
+    with provider.get_tracer("app").start_as_current_span("app-request") as parent:
+        log(
+            {"litellm_params": {"metadata": {}}, "standard_logging_object": {"metadata": {}}},
+            None,
+            datetime(2026, 1, 1, tzinfo=timezone.utc),
+            datetime(2026, 1, 1, second=1, tzinfo=timezone.utc),
+        )
+        parent_id: Final = parent.get_span_context().span_id.to_bytes(8, "big")
+
+    assert callback._tracer_provider.force_flush()
+    batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
+    spans: Final = tuple(
+        span for resource in batch.resource_spans for scope in resource.scope_spans for span in scope.spans
+    )
+    assert tuple(span.parent_span_id for span in spans if span.name == "litellm_request") == (parent_id,)
