@@ -376,6 +376,19 @@ class RelayOnlyBodyOpenAIError(OpenAIError, RelayOnlyBodyLLMException):
     pass
 
 
+def _stream_error_status_code(code: object) -> int:
+    if isinstance(code, bool):
+        return 500
+    if isinstance(code, int):
+        return code if 400 <= code < 600 else 500
+    if isinstance(code, str):
+        stripped: Final = code.strip()
+        if len(stripped) == 3 and stripped.isascii() and stripped.isdigit():
+            parsed: Final = int(stripped)
+            return parsed if 400 <= parsed < 600 else 500
+    return 500
+
+
 def stream_error_from_chunk(chunk: Mapping[str, object]) -> RelayOnlyBodyOpenAIError | None:
     """Extract an in-body SSE error payload from an OpenAI-compatible stream chunk.
 
@@ -390,8 +403,7 @@ def stream_error_from_chunk(chunk: Mapping[str, object]) -> RelayOnlyBodyOpenAIE
     if error_mapping is None:
         return RelayOnlyBodyOpenAIError(status_code=500, message=str(error))
     message: Final = error_mapping.get("message")
-    code: Final = error_mapping.get("code")
-    status_code: Final = code if isinstance(code, int) and 400 <= code < 600 else 500
+    status_code: Final = _stream_error_status_code(error_mapping.get("code"))
     return RelayOnlyBodyOpenAIError(
         status_code=status_code,
         message=message if isinstance(message, str) else json.dumps(dict(error_mapping)),

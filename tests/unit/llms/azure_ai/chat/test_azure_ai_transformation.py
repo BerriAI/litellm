@@ -2902,6 +2902,13 @@ async def test_azure_ai_stream_raises_bad_request_on_in_body_400_error_async(
             429,
             id="pre-first-chunk-429",
         ),
+        pytest.param(
+            {"message": "rate limit reached", "code": "429"},
+            False,
+            litellm.RateLimitError,
+            429,
+            id="pre-first-chunk-numeric-string-429",
+        ),
     ],
 )
 @pytest.mark.respx(assert_all_called=True)
@@ -3008,11 +3015,25 @@ async def test_azure_ai_stream_wraps_mid_stream_503_async(
             id="missing-message-falls-back-to-json",
         ),
         pytest.param(
-            {"error": {"message": "string code", "code": "429"}},
+            {"error": {"message": "string rate limit", "code": "429"}},
+            429,
+            "string rate limit",
+            {"message": "string rate limit", "code": "429"},
+            id="numeric-string-429",
+        ),
+        pytest.param(
+            {"error": {"message": "non-numeric string code", "code": "server_error"}},
             500,
-            "string code",
-            {"message": "string code", "code": "429"},
-            id="string-code-maps-to-500",
+            "non-numeric string code",
+            {"message": "non-numeric string code", "code": "server_error"},
+            id="non-numeric-string-code-maps-to-500",
+        ),
+        pytest.param(
+            {"error": {"message": "out of range string", "code": "600"}},
+            500,
+            "out of range string",
+            {"message": "out of range string", "code": "600"},
+            id="out-of-range-string-code-maps-to-500",
         ),
         pytest.param(
             {"error": {"message": "out of range", "code": 600}},
