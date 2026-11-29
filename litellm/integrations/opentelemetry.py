@@ -21,6 +21,7 @@ from litellm.integrations._types.open_inference import (
 from litellm.integrations._types.open_inference import (
     SpanAttributes as OpenInferenceSpanAttributes,
 )
+from litellm.integrations.agent_tracing import _agent_scope
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langtrace import LANGTRACE_TRACE_PATH
 from litellm.integrations.opentelemetry_utils.gen_ai_semconv import (
@@ -1528,7 +1529,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # Decide whether to create a primary span
         # Always create if no parent span exists (backward compatibility)
         # OR if USE_OTEL_LITELLM_REQUEST_SPAN is explicitly enabled
-        should_create_primary_span: Final = parent_span is None or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        should_create_primary_span: Final = (
+            parent_span is None or _agent_scope.get() or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        )
 
         if should_create_primary_span:
             # Create a new litellm_request span
@@ -2328,7 +2331,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # Decide whether to create a primary span
         # Always create if no parent span exists (backward compatibility)
         # OR if USE_OTEL_LITELLM_REQUEST_SPAN is explicitly enabled
-        should_create_primary_span: Final = parent_otel_span is None or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        should_create_primary_span: Final = (
+            parent_otel_span is None or _agent_scope.get() or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        )
         failure_kwargs: Final = _JSON_OBJECT.validate_python(kwargs)
 
         span = None

@@ -12,6 +12,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import litellm
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
 _OPENAI_URL: Final = "https://api.openai.com/v1/chat/completions"
 _EXPECTED_SPAN_NAMES: Final = ("litellm_request", "raw_gen_ai_request")
@@ -155,3 +156,45 @@ async def test_otel_callback_emits_the_request_and_raw_provider_spans(
     raw_attributes: Final = spans["raw_gen_ai_request"].attributes or {}
     expected_raw: Final = _RAW_STREAMING_ATTRIBUTES if streaming else _RAW_NON_STREAMING_ATTRIBUTES
     assert all(raw_attributes.get(name) is not None for name in expected_raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_context", [False, True])
+async def test_trace_agent_groups_calls_only_within_its_context(
+    async_context: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("USE_OTEL_LITELLM_REQUEST_SPAN", raising=False)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    callback: Final = OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter), tracer_provider=provider)
+    monkeypatch.setattr(litellm, "callbacks", ["otel"])
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [callback])
+    respx_mock.post(_OPENAI_URL).respond(json=_COMPLETION)
+
+    async def pipeline() -> None:
+        for _ in range(2):
+            await litellm.acompletion(
+                model="gpt-4.1-mini",
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="sk-unit-test",
+            )
+        await GLOBAL_LOGGING_WORKER.flush()
+
+    with callback.tracer.start_as_current_span("outer") as outer:
+        if async_context:
+            async with litellm.trace_agent("pipeline") as agent:
+                await pipeline()
+        else:
+            with litellm.trace_agent("pipeline") as agent:
+                await pipeline()
+        await pipeline()
+
+    spans: Final = exporter.get_finished_spans()
+    parent: Final = next(span for span in spans if span.name == "pipeline")
+    requests: Final = tuple(span for span in spans if span.name == "litellm_request")
+    assert len(requests) == 2
+    assert parent.attributes == {"openinference.span.kind": "AGENT", "gen_ai.agent.name": "pipeline"}
+    assert parent.parent == outer.get_span_context()
+    assert all(span.parent == agent.get_span_context() for span in requests)
