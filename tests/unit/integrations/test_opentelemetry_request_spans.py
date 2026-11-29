@@ -202,6 +202,49 @@ async def test_trace_agent_groups_calls_only_within_its_context(
     assert all(span.parent == agent.get_span_context() for span in requests)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_stream", [False, True])
+async def test_trace_agent_groups_streamed_calls(
+    async_stream: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("USE_OTEL_LITELLM_REQUEST_SPAN", raising=False)
+    exporter: Final = _SignallingExporter(asyncio.get_running_loop())
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    callback: Final = OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter), tracer_provider=provider)
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    respx_mock.post(_OPENAI_URL).respond(200, text=_STREAM, headers={"content-type": "text/event-stream"})
+
+    with litellm.trace_agent("streaming_pipeline") as agent:
+        if async_stream:
+            response: Final = await litellm.acompletion(
+                model="gpt-4.1-mini",
+                messages=[{"role": "user", "content": "hi"}],
+                user=_USER,
+                stream=True,
+                api_key="sk-unit-test",
+            )
+            assert [chunk async for chunk in response]
+        else:
+            sync_response: Final = litellm.completion(
+                model="gpt-4.1-mini",
+                messages=[{"role": "user", "content": "hi"}],
+                user=_USER,
+                stream=True,
+                api_key="sk-unit-test",
+            )
+            assert list(sync_response)
+    await asyncio.wait_for(exporter.request_span_exported.wait(), timeout=10)
+
+    spans: Final = exporter.get_finished_spans()
+    parent: Final = next(span for span in spans if span.name == "streaming_pipeline")
+    request: Final = next(span for span in spans if _is_our_request(span))
+    assert (parent.attributes or {})["openinference.span.kind"] == "AGENT"
+    assert request.parent == agent.get_span_context()
+    assert _trace_id(request) == _trace_id(parent)
+
+
 def test_trace_agent_exports_only_the_type_of_an_escaping_exception(monkeypatch: pytest.MonkeyPatch) -> None:
     exporter: Final = InMemorySpanExporter()
     provider: Final = TracerProvider()
