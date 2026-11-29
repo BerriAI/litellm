@@ -6,7 +6,7 @@
 use indexmap::IndexMap;
 use serde_json::Value;
 
-use crate::{CatalogSource, HostValue};
+use crate::{CatalogSource, HostValue, base_fields_replaced_by};
 
 /// `CustomPricingLiteLLMParams.model_fields`, in Python's order, the `litellm_params` a deployment sets its own prices
 /// in. `tests/unit/test_router_model_cost_isolation.py` fails when Python's schema drifts from it
@@ -246,8 +246,6 @@ pub trait PayloadSource<V>: CatalogSource<V> {
     ) -> Result<IndexMap<String, V>, Self::Error>;
     /// `ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled()`
     fn attributes_ptu_cost(&self, model_info: &IndexMap<String, V>) -> Result<bool, Self::Error>;
-    /// `base_fields_replaced_by(value)`: the base fields a write of `value` supersedes without naming them
-    fn fields_replaced_by(&self, value: &IndexMap<String, V>) -> Result<Vec<String>, Self::Error>;
 }
 
 /// The `model_info` the router writes under the id of the deployment `model_info` and `litellm_params` describe,
@@ -468,7 +466,7 @@ impl<S> Inherit<'_, S> {
         let Some(entry) = self.entry()? else {
             return Ok(IndexMap::new());
         };
-        let superseded = self.source.fields_replaced_by(priced)?;
+        let superseded = base_fields_replaced_by(priced);
         let copied: Vec<&str> = entry
             .keys()
             .map(String::as_str)
@@ -753,17 +751,6 @@ mod tests {
 
         fn attributes_ptu_cost(&self, _: &IndexMap<String, Value>) -> Result<bool, Infallible> {
             Ok(self.ptu_attributed)
-        }
-
-        fn fields_replaced_by(
-            &self,
-            value: &IndexMap<String, Value>,
-        ) -> Result<Vec<String>, Infallible> {
-            Ok((set(value, "cache_read_input_token_cost").is_some()
-                && set(value, EXPLICIT_CACHE_READ).is_none())
-            .then(|| EXPLICIT_CACHE_READ.to_owned())
-            .into_iter()
-            .collect())
         }
     }
 

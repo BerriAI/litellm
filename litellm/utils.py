@@ -4453,52 +4453,6 @@ def native_structured_output_support(model_info: Mapping[str, object]) -> bool |
     return declared if isinstance(declared, bool) else None
 
 
-def _sets_video_price_per_second(value: Mapping[str, object]) -> bool:
-    return any(value.get(name) is not None for name in ("output_cost_per_second", "output_cost_per_video_per_second"))
-
-
-def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
-    """Base-row fields a registration supersedes without naming them."""
-    explicit_cache_read: Final[frozenset[str]] = (
-        frozenset({"explicit_cache_read_input_token_cost"})
-        if value.get("cache_read_input_token_cost") is not None
-        and value.get("explicit_cache_read_input_token_cost") is None
-        else frozenset()
-    )
-    flat_video_price: Final[frozenset[str]] = (
-        frozenset({"output_cost_per_video"})
-        if value.get("output_cost_per_video") is None and _sets_video_price_per_second(value)
-        else frozenset()
-    )
-    return explicit_cache_read | flat_video_price
-
-
-def model_cost_registration_write(
-    current: Mapping[str, object] | None, base: Mapping[str, object], registration: Mapping[str, object]
-) -> AliasedCostEntry:
-    """The row a ``register_model`` entry writes over ``current``."""
-    # ``get_model_info`` returns ``litellm_provider: None`` when the
-    # provider is unknown (e.g. custom deployments registered via
-    # ``Router.add_deployment``). Persisting that None into
-    # ``litellm.model_cost`` causes ``_check_provider_match`` to drop
-    # custom pricing on subsequent cost lookups.
-    existing_model: Final = {
-        name: field_value for name, field_value in base.items() if name != "litellm_provider" or field_value is not None
-    }
-    entry: Final = {
-        **update_dictionary(existing_model, registration),
-        **dict.fromkeys(base_fields_replaced_by(registration)),
-    }
-    names: Final = current.names if isinstance(current, AliasedCostEntry) else ()
-    previous_fields: Final[frozenset[str]] = (
-        current.registered_fields if isinstance(current, AliasedCostEntry) else frozenset()
-    )
-    registered_fields: Final = previous_fields | frozenset(
-        name for name, value in registration.items() if value is not None
-    )
-    return AliasedCostEntry({**(current or {}), **entry}, names, registered_fields)
-
-
 def _register_on_current_map(
     entries: Mapping[str, Mapping[str, object]], persist: bool, custom_llm_provider: str | None
 ) -> Mapping[str, Mapping[str, object]]:

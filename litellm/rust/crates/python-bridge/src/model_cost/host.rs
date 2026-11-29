@@ -24,25 +24,18 @@ pub(crate) fn entry<'py>(
     fields: Bound<'py, PyAny>,
     names: &[String],
 ) -> PyResult<Bound<'py, PyAny>> {
-    let py = fields.py();
-    call(py, "entry", (fields, PyTuple::new(py, names)?))
+    entry_with(fields, names, &std::collections::BTreeSet::new())
 }
 
-/// The row `registration` writes over `current`, starting from `base`
-pub(crate) fn merged<'py>(
-    current: Option<&Bound<'py, PyAny>>,
-    base: &Bound<'py, PyAny>,
-    registration: &Bound<'py, PyAny>,
+/// The row object every name in `names` shares, with the fields registrations wrote to it
+pub(crate) fn entry_with<'py>(
+    fields: Bound<'py, PyAny>,
+    names: &[String],
+    registered_fields: &std::collections::BTreeSet<String>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    call(registration.py(), "merged", (current, base, registration))
-}
-
-/// The registration kept for a key: `registration` merged into the one kept before it
-pub(crate) fn kept<'py>(
-    previous: Option<&Bound<'py, PyDict>>,
-    registration: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
-    Ok(call(registration.py(), "kept", (previous, registration))?.cast_into::<PyDict>()?)
+    let py = fields.py();
+    let registered = pyo3::types::PyFrozenSet::new(py, registered_fields)?;
+    call(py, "entry", (fields, PyTuple::new(py, names)?, registered))
 }
 
 /// The published table, the generation a pricing snapshot of it is keyed on, and the Python-held state it reads
@@ -191,12 +184,4 @@ pub(crate) fn attributes_ptu_cost(
     model_info: &Bound<'_, PyDict>,
 ) -> PyResult<bool> {
     call(py, "attributes_ptu_cost", (model_info,))?.extract()
-}
-
-/// `base_fields_replaced_by(value)`
-pub(crate) fn fields_replaced_by(
-    py: Python<'_>,
-    value: &Bound<'_, PyDict>,
-) -> PyResult<Vec<String>> {
-    call(py, "fields_replaced_by", (value,))?.extract()
 }

@@ -4833,6 +4833,7 @@ dependencies = [
  "litellm-error",
  "litellm-python-compat",
  "macro_rules_attribute",
+ "num-traits",
  "rstest",
  "schemars 1.2.2",
  "serde",

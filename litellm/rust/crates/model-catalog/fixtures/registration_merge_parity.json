@@ -1,0 +1,205 @@
+{
+ "source": "main 6d8c2e009e5 model_cost_registration_write and the kept merge of rust_bridge/host/model_cost.py",
+ "writes": {
+  "a none provider in the base is left out": {
+   "current": null,
+   "base": {
+    "key": "m",
+    "litellm_provider": null,
+    "mode": "chat"
+   },
+   "registration": {
+    "input_cost_per_token": 0.001
+   },
+   "fields": {
+    "key": "m",
+    "mode": "chat",
+    "input_cost_per_token": 0.001
+   },
+   "registered_fields": [
+    "input_cost_per_token"
+   ]
+  },
+  "a cache read rate clears the explicit one": {
+   "current": null,
+   "base": {
+    "litellm_provider": "anthropic",
+    "cache_read_input_token_cost": 1e-07,
+    "explicit_cache_read_input_token_cost": 2e-07
+   },
+   "registration": {
+    "cache_read_input_token_cost": 3e-07
+   },
+   "fields": {
+    "litellm_provider": "anthropic",
+    "cache_read_input_token_cost": 3e-07,
+    "explicit_cache_read_input_token_cost": null
+   },
+   "registered_fields": [
+    "cache_read_input_token_cost"
+   ]
+  },
+  "a per second video rate clears the flat one": {
+   "current": null,
+   "base": {
+    "output_cost_per_video": 0.5
+   },
+   "registration": {
+    "output_cost_per_second": 0.01
+   },
+   "fields": {
+    "output_cost_per_video": null,
+    "output_cost_per_second": 0.01
+   },
+   "registered_fields": [
+    "output_cost_per_second"
+   ]
+  },
+  "numbers written as text": {
+   "current": null,
+   "base": {},
+   "registration": {
+    "input_cost_per_token": "1e-6",
+    "max_tokens": "8192",
+    "mode": "chat",
+    "output_cost_per_token": "1.5"
+   },
+   "fields": {
+    "input_cost_per_token": 1e-06,
+    "max_tokens": 8192,
+    "mode": "chat",
+    "output_cost_per_token": 1.5
+   },
+   "registered_fields": [
+    "input_cost_per_token",
+    "max_tokens",
+    "mode",
+    "output_cost_per_token"
+   ]
+  },
+  "a mapping over a mapping": {
+   "current": null,
+   "base": {
+    "search_context_cost_per_query": {
+     "search_context_size_low": 0.01,
+     "search_context_size_high": 0.03
+    }
+   },
+   "registration": {
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.05
+    }
+   },
+   "fields": {
+    "search_context_cost_per_query": {
+     "search_context_size_low": 0.01,
+     "search_context_size_high": 0.05
+    }
+   },
+   "registered_fields": [
+    "search_context_cost_per_query"
+   ]
+  },
+  "a none in the registration": {
+   "current": null,
+   "base": {
+    "input_cost_per_token": 0.001
+   },
+   "registration": {
+    "input_cost_per_token": null,
+    "output_cost_per_token": 0.002
+   },
+   "fields": {
+    "input_cost_per_token": 0.001,
+    "output_cost_per_token": 0.002
+   },
+   "registered_fields": [
+    "output_cost_per_token"
+   ]
+  },
+  "over a registered row": {
+   "current": {
+    "names": [
+     "m",
+     "alias-m"
+    ],
+    "registered": [
+     "input_cost_per_token"
+    ],
+    "fields": {
+     "input_cost_per_token": 0.001,
+     "only_in_current": true
+    }
+   },
+   "base": {
+    "mode": "chat"
+   },
+   "registration": {
+    "output_cost_per_token": 0.002
+   },
+   "fields": {
+    "input_cost_per_token": 0.001,
+    "only_in_current": true,
+    "mode": "chat",
+    "output_cost_per_token": 0.002
+   },
+   "registered_fields": [
+    "input_cost_per_token",
+    "output_cost_per_token"
+   ]
+  }
+ },
+ "kept": {
+  "the first registration": {
+   "previous": null,
+   "registration": {
+    "input_cost_per_token": "2e-6",
+    "mode": "chat"
+   },
+   "kept": {
+    "input_cost_per_token": 2e-06,
+    "mode": "chat"
+   }
+  },
+  "over a kept one, its superseded field dropped": {
+   "previous": {
+    "explicit_cache_read_input_token_cost": 2e-07,
+    "output_cost_per_token": 0.002
+   },
+   "registration": {
+    "cache_read_input_token_cost": 3e-07,
+    "output_cost_per_token": null
+   },
+   "kept": {
+    "output_cost_per_token": 0.002,
+    "cache_read_input_token_cost": 3e-07
+   }
+  },
+  "a per second video price drops a flat one kept before": {
+   "previous": {
+    "mode": "video_generation",
+    "output_cost_per_video": 0.37
+   },
+   "registration": {
+    "output_cost_per_second": 0.1
+   },
+   "kept": {
+    "mode": "video_generation",
+    "output_cost_per_second": 0.1
+   }
+  },
+  "a flat video price registered beside a per second one stays": {
+   "previous": {
+    "output_cost_per_video": 0.37
+   },
+   "registration": {
+    "output_cost_per_video": 0.4,
+    "output_cost_per_second": 0.1
+   },
+   "kept": {
+    "output_cost_per_video": 0.4,
+    "output_cost_per_second": 0.1
+   }
+  }
+ }
+}

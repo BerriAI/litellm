@@ -10,9 +10,11 @@ from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 
 
-def entry(fields: Mapping[str, object], names: tuple[str, ...]) -> AliasedCostEntry:
-    """The row object every name in ``names`` shares, the owner first."""
-    return AliasedCostEntry(fields, names)
+def entry(
+    fields: Mapping[str, object], names: tuple[str, ...], registered_fields: frozenset[str] = frozenset()
+) -> AliasedCostEntry:
+    """The row object every name in ``names`` shares, the owner first, with the fields registrations wrote to it."""
+    return AliasedCostEntry(fields, names, registered_fields)
 
 
 published: Final = model_cost_table.published
@@ -151,32 +153,3 @@ def attributes_ptu_cost(model_info: Mapping[str, object]) -> bool:
     from litellm.litellm_core_utils.ptu_pricing import is_ptu_cost_attribution_enabled, ptu_terms
 
     return ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled()
-
-
-def fields_replaced_by(value: Mapping[str, object]) -> tuple[str, ...]:
-    """The base row fields a write of ``value`` supersedes without naming them."""
-    from litellm.utils import base_fields_replaced_by
-
-    return tuple(base_fields_replaced_by(value))
-
-
-def merged(
-    current: Mapping[str, object] | None, base: Mapping[str, object], registration: Mapping[str, object]
-) -> AliasedCostEntry:
-    """The row a registration writes over ``current``, the row now under its landing key."""
-    from litellm.utils import model_cost_registration_write
-
-    return model_cost_registration_write(current, base, registration)
-
-
-def kept(previous: dict[str, object] | None, registration: Mapping[str, object]) -> dict[str, object]:
-    """The registration ``register_model(persist_across_reloads=True)`` keeps for a key: ``registration`` merged
-    into the one kept before it."""
-    from litellm.utils import base_fields_replaced_by, update_dictionary
-
-    replaced: Final = base_fields_replaced_by(registration)
-    return {
-        name: value
-        for name, value in update_dictionary(dict(previous or {}), registration).items()
-        if name not in replaced
-    }

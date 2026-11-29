@@ -8,7 +8,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     set_fallback_generalizations,
 )
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, write
-from litellm.rust_bridge.host.model_cost import generation, kept, merged, published
+from litellm.rust_bridge.host.model_cost import generation, published
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
 
@@ -39,24 +39,19 @@ def test_generation_moves_when_the_generalization_rules_are_installed_again() ->
     assert replaced[2][2] == rules
 
 
-def test_merged_keeps_the_alias_names_and_adds_only_the_fields_a_registration_set() -> None:
-    current: Final = AliasedCostEntry({"mode": "chat", "x": 1}, ("owner", "alias"), frozenset({"mode"}))
-
-    row: Final = merged(current, {"x": 2}, {"litellm_provider": "openai", "output_cost_per_token": None})
-
-    assert row == {"mode": "chat", "x": 2, "litellm_provider": "openai"}
-    assert (row.names, row.registered_fields) == (("owner", "alias"), frozenset({"mode", "litellm_provider"}))
-
-
-def test_kept_registration_drops_the_flat_video_price_a_later_per_second_price_replaced() -> None:
-    replayed: Final = kept({"mode": "video_generation", "output_cost_per_video": 0.37}, {"output_cost_per_second": 0.1})
-
-    assert replayed == {"mode": "video_generation", "output_cost_per_second": 0.1}
-
-
-def test_kept_registration_keeps_a_flat_video_price_registered_beside_a_per_second_price() -> None:
-    replayed: Final = kept(
-        {"output_cost_per_video": 0.37}, {"output_cost_per_video": 0.4, "output_cost_per_second": 0.1}
+def test_a_registration_over_a_shared_row_keeps_every_name_serving_the_written_row() -> None:
+    owner, names = next(
+        (key, row.names)
+        for key, row in litellm.model_cost.items()
+        if isinstance(row, AliasedCostEntry) and len(row.names) > 1
     )
+    saved: Final = litellm.model_cost[owner]
+    try:
+        litellm.register_model({owner: {"output_cost_per_token": 0.123}}, persist_across_reloads=False)
+        written: Final = litellm.model_cost[owner]
 
-    assert replayed == {"output_cost_per_video": 0.4, "output_cost_per_second": 0.1}
+        assert (written.names, "output_cost_per_token" in written.registered_fields) == (names, True)
+        assert all(litellm.model_cost[name] is written for name in names)
+        assert written["output_cost_per_token"] == 0.123
+    finally:
+        write(published(), dict.fromkeys(names, saved))
