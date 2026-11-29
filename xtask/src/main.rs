@@ -9,6 +9,9 @@ use litellm_infra_catalog::remote::DEFAULT_CATALOG_URL;
 use xtask::XtaskError;
 use xtask::bench_upstream::serve as serve_bench_upstream;
 use xtask::catalog_sync::{SyncOptions, SyncOutcome, run as run_catalog_sync};
+use xtask::coverage_gate::{
+    Thresholds, check as check_coverage, parse_exceptions as parse_coverage_exceptions,
+};
 use xtask::db::{DbKind, reset, sqlx_prepare, target_from_env};
 use xtask::deps::{CrateGraph, cargo_metadata, check};
 use xtask::gates::compare::{
@@ -16,17 +19,26 @@ use xtask::gates::compare::{
 };
 use xtask::gates::verdict::Verdict;
 use xtask::gen_integrations::run as run_gen_integrations;
-use xtask::k6_quantiles::compute as compute_k6_quantiles;
-use xtask::p8_guards::{exit_code as p8_guards_exit_code, run as run_p8_guards};
+use xtask::host_probe::{rss_samples, startup_runs};
+use xtask::k6_quantiles::{compute as compute_k6_quantiles, compute_shapes as compute_k6_shapes};
 use xtask::license_keys::{
     LicenseKeysError, SIGN_USAGE, SignArgs, VERIFY_USAGE, VerifyArgs, check as check_license_keys,
     pin_from_env, sign as sign_license_file, verify as verify_license_file,
 };
+use xtask::p8_guards::{exit_code as p8_guards_exit_code, run as run_p8_guards};
+use xtask::parity::cli::{
+    parse_args as parse_parity_args, print_report as print_parity_report,
+    report_json as parity_report_json, run as run_parity,
+};
+use xtask::parity::gate::Profile;
+use xtask::release::{Context as ReleaseContext, run_gate};
 use xtask::replay::{
     DEFAULT_FIXTURES, ImportArgs, exit_code as scan_exit_code, import as replay_import,
     parse_flags, scan as replay_scan,
 };
 use xtask::repo::{FileSet, list_files, workspace_root};
+use xtask::span_quantiles::compute as compute_span_quantiles;
+use xtask::strict_scan::scan as strict_scan;
 use xtask::ttfb_probe::{
     ProbeArgs, ProbeConfig, USAGE as TTFB_USAGE, run as run_ttfb_probe, write_report,
 };
@@ -48,6 +60,13 @@ fn main() -> ExitCode {
         Some("ttfb-probe") => ttfb_probe_command(args.get(1..).unwrap_or_default()),
         Some("k6-quantiles") => k6_quantiles_command(args.get(1..).unwrap_or_default()),
         Some("bench-compare") => bench_compare_command(args.get(1..).unwrap_or_default()),
+        Some("parity") => parity_command(args.get(1..).unwrap_or_default()),
+        Some("rss-sampler") => rss_sampler_command(args.get(1..).unwrap_or_default()),
+        Some("startup-probe") => startup_probe_command(args.get(1..).unwrap_or_default()),
+        Some("span-quantiles") => span_quantiles_command(args.get(1..).unwrap_or_default()),
+        Some("strict-scan") => strict_scan_command(args.get(1..).unwrap_or_default()),
+        Some("release-gate") => release_gate_command(args.get(1..).unwrap_or_default()),
+        Some("coverage-gate") => coverage_gate_command(args.get(1..).unwrap_or_default()),
         Some("license") => license_command(args.get(1..).unwrap_or_default()),
         Some("license-keys") => license_keys_command(args.get(1..).unwrap_or_default()),
         Some(name) => {
@@ -322,8 +341,11 @@ fn run_ttfb_probe_args(args: ProbeArgs) -> Result<(), XtaskError> {
 fn k6_quantiles_command(flags: &[String]) -> ExitCode {
     match flags {
         [flag, raw] if flag == "--raw" => finish("k6-quantiles", print_k6_quantiles(raw)),
+        [shapes, flag, raw] if shapes == "--shapes" && flag == "--raw" => {
+            finish("k6-quantiles", print_k6_shape_quantiles(raw))
+        }
         _ => {
-            eprintln!("usage: xtask k6-quantiles --raw <k6 --out json file>");
+            eprintln!("usage: xtask k6-quantiles [--shapes] --raw <k6 --out json file>");
             ExitCode::from(2)
         }
     }
@@ -345,7 +367,10 @@ fn bench_compare_command(flags: &[String]) -> ExitCode {
         [b, base, h, head, w, value]
             if b == "--base" && h == "--head" && w == "--warn-margin-shrink" =>
         {
-            value.parse::<f64>().ok().map(|threshold| (base, head, threshold))
+            value
+                .parse::<f64>()
+                .ok()
+                .map(|threshold| (base, head, threshold))
         }
         _ => None,
     };
@@ -523,4 +548,263 @@ fn run_replay_scan(path: Option<String>) -> Result<Vec<xtask::replay::Finding>, 
         return Ok(Vec::new());
     }
     replay_scan(&path)
+}
+
+fn parity_command(flags: &[String]) -> ExitCode {
+    let args = match parse_parity_args(flags) {
+        Ok(args) => args,
+        Err(err) => {
+            eprintln!("xtask parity: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = workspace_root().and_then(|root| {
+        let report = run_parity(&root, &args, jiff::Timestamp::now())?;
+        print_parity_report(&report);
+        if let Some(out) = &args.out {
+            std::fs::write(
+                out,
+                serde_json::to_vec_pretty(&parity_report_json(&report))?,
+            )?;
+        }
+        Ok(report)
+    });
+    match result {
+        Ok(report) if report.blocking() => ExitCode::from(1),
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("xtask parity: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn strict_scan_command(flags: &[String]) -> ExitCode {
+    if !flags.is_empty() {
+        eprintln!("usage: xtask strict-scan");
+        return ExitCode::from(2);
+    }
+    match workspace_root().and_then(|root| strict_scan(&root)) {
+        Ok(violations) if violations.is_empty() => ExitCode::SUCCESS,
+        Ok(violations) => {
+            for violation in &violations {
+                println!(
+                    "{}:{} {:?}",
+                    violation.path.display(),
+                    violation.line,
+                    violation.rule
+                );
+            }
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("xtask strict-scan: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+const RELEASE_GATE_USAGE: &str = "usage: xtask release-gate --profile rc|cutover --out <dir> [--runs <dir>...] [--rc-report <file>] [--images <tar>...]";
+
+fn parse_release_gate(flags: &[String], root: std::path::PathBuf) -> Option<ReleaseContext> {
+    let mut profile = None;
+    let mut out = None;
+    let mut runs = Vec::new();
+    let mut rc_report = None;
+    let mut images = Vec::new();
+    let mut iter = flags.iter();
+    while let Some(flag) = iter.next() {
+        let value = iter.next()?;
+        match flag.as_str() {
+            "--profile" => {
+                profile = Some(match value.as_str() {
+                    "rc" => Profile::Rc,
+                    "cutover" => Profile::Cutover,
+                    _ => return None,
+                });
+            }
+            "--out" => out = Some(root.join(value)),
+            "--runs" => runs.push(root.join(value)),
+            "--rc-report" => rc_report = Some(root.join(value)),
+            "--images" => images.push(root.join(value)),
+            _ => return None,
+        }
+    }
+    Some(ReleaseContext {
+        root,
+        profile: profile?,
+        out: out?,
+        runs,
+        rc_report,
+        images,
+    })
+}
+
+fn release_gate_command(flags: &[String]) -> ExitCode {
+    let root = match workspace_root() {
+        Ok(root) => root,
+        Err(err) => {
+            eprintln!("xtask release-gate: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let Some(ctx) = parse_release_gate(flags, root) else {
+        eprintln!("{RELEASE_GATE_USAGE}");
+        return ExitCode::from(2);
+    };
+    match run_gate(&ctx) {
+        Ok(stages) => {
+            for stage in &stages {
+                println!(
+                    "{} {} {}",
+                    stage.stage.name(),
+                    if stage.ok { "ok" } else { "FAILED" },
+                    stage.detail
+                );
+            }
+            ExitCode::from(u8::from(stages.iter().any(|stage| !stage.ok)))
+        }
+        Err(err) => {
+            eprintln!("xtask release-gate: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+const COVERAGE_GATE_USAGE: &str =
+    "usage: xtask coverage-gate --summary <llvm-cov json> [--exceptions <toml>]";
+
+fn coverage_gate_command(flags: &[String]) -> ExitCode {
+    let (summary, exceptions) = match flags {
+        [s, summary] if s == "--summary" => (summary, None),
+        [s, summary, e, exceptions] if s == "--summary" && e == "--exceptions" => {
+            (summary, Some(exceptions))
+        }
+        _ => {
+            eprintln!("{COVERAGE_GATE_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = (|| -> Result<Vec<xtask::parity::gate::ParityFinding>, XtaskError> {
+        let value = serde_json::from_slice(&std::fs::read(summary)?)?;
+        let exceptions = match exceptions {
+            Some(path) => parse_coverage_exceptions(&std::fs::read_to_string(path)?)?,
+            None => Vec::new(),
+        };
+        check_coverage(&value, &Thresholds::design_section_11(), &exceptions)
+    })();
+    match result {
+        Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
+        Ok(findings) => {
+            for finding in &findings {
+                println!("{}", finding.detail);
+            }
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("xtask coverage-gate: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn print_k6_shape_quantiles(raw: &str) -> Result<(), XtaskError> {
+    let file = std::io::BufReader::new(std::fs::File::open(raw)?);
+    println!("{:#}", compute_k6_shapes(file)?.to_json());
+    Ok(())
+}
+
+const SPAN_QUANTILES_USAGE: &str = "usage: xtask span-quantiles --file <jsonl> --span billing.session_turn_txn|outbox.sequencer_batch";
+const KNOWN_SPANS: [&str; 2] = ["billing.session_turn_txn", "outbox.sequencer_batch"];
+
+fn span_quantiles_command(flags: &[String]) -> ExitCode {
+    let [f, file, s, span] = flags else {
+        eprintln!("{SPAN_QUANTILES_USAGE}");
+        return ExitCode::from(2);
+    };
+    if f != "--file" || s != "--span" || !KNOWN_SPANS.contains(&span.as_str()) {
+        eprintln!("{SPAN_QUANTILES_USAGE}");
+        return ExitCode::from(2);
+    }
+    let result = std::fs::File::open(file)
+        .map_err(XtaskError::from)
+        .and_then(|handle| compute_span_quantiles(std::io::BufReader::new(handle), span));
+    match result {
+        Ok(quantiles) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "span": span,
+                    "count": quantiles.count,
+                    "p50_ms": quantiles.p50_ms,
+                    "p99_ms": quantiles.p99_ms,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("xtask span-quantiles: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn rss_sampler_command(flags: &[String]) -> ExitCode {
+    let [flag, pid] = flags else {
+        eprintln!("usage: xtask rss-sampler --pid <n>");
+        return ExitCode::from(2);
+    };
+    let Some(pid) = (flag == "--pid").then(|| pid.parse::<u32>().ok()).flatten() else {
+        eprintln!("usage: xtask rss-sampler --pid <n>");
+        return ExitCode::from(2);
+    };
+    match rss_samples(
+        pid,
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(1),
+    ) {
+        Ok(report) => {
+            println!(
+                "{}",
+                serde_json::json!({"samples": report.samples, "max_rss_bytes": report.max_rss_bytes})
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("xtask rss-sampler: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+const STARTUP_PROBE_USAGE: &str =
+    "usage: xtask startup-probe --bin <path> --config <file> --ready-url <url> --runs 20";
+
+fn startup_probe_command(flags: &[String]) -> ExitCode {
+    let [b, bin, c, config, r, ready_url, n, runs] = flags else {
+        eprintln!("{STARTUP_PROBE_USAGE}");
+        return ExitCode::from(2);
+    };
+    let Some(runs) = (b == "--bin" && c == "--config" && r == "--ready-url" && n == "--runs")
+        .then(|| runs.parse::<u32>().ok())
+        .flatten()
+    else {
+        eprintln!("{STARTUP_PROBE_USAGE}");
+        return ExitCode::from(2);
+    };
+    let args = vec!["--config".to_owned(), config.clone()];
+    match startup_runs(std::path::Path::new(bin), &args, ready_url, runs) {
+        Ok(report) => {
+            println!(
+                "{}",
+                serde_json::json!({"runs": report.seconds, "max_startup_s": report.max_s})
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("xtask startup-probe: {err}");
+            ExitCode::from(1)
+        }
+    }
 }
