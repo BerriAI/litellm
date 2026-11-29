@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,14 +57,10 @@ pub(super) async fn lookup_cached_response(
         model: model.to_owned(),
         provider: provider.as_str().to_string(),
     };
-    let Some((output, source)) = CallCache::<Messages>::new(
-        Some(cache),
-        context.cache,
-        CacheRequest::from_wire(identity.clone(), None),
-    )
-    .lookup()
-    .await
-    else {
+    let Ok(cache) = CallCache::<Messages>::new(Some(cache), context.cache, || {
+        Ok::<_, Infallible>(CacheRequest::from_wire(identity.clone(), None))
+    });
+    let Some((output, source)) = cache.lookup().await else {
         return Ok(None);
     };
     context
@@ -88,13 +85,10 @@ pub(super) async fn respond_with_mock(
         model,
         provider: provider.as_str().to_string(),
     };
-    CallCache::<Messages>::new(
-        Some(cache),
-        context.cache,
-        CacheRequest::from_wire(identity, None),
-    )
-    .finish(output, &ResultSource::Provider)
-    .await
+    let Ok(cache) = CallCache::<Messages>::new(Some(cache), context.cache, || {
+        Ok::<_, Infallible>(CacheRequest::from_wire(identity, None))
+    });
+    cache.finish(output, &ResultSource::Provider).await
 }
 
 pub(super) async fn respond_through_host(
@@ -120,11 +114,9 @@ pub(super) async fn deliver_response(
         model,
         provider: provider.as_str().to_string(),
     };
-    let cache = CallCache::<Messages>::new(
-        caller_keyed(route),
-        context.cache,
-        CacheRequest::from_wire(identity.clone(), None),
-    );
+    let Ok(cache) = CallCache::<Messages>::new(caller_keyed(route), context.cache, || {
+        Ok::<_, Infallible>(CacheRequest::from_wire(identity.clone(), None))
+    });
     context
         .result_ready(ExecutionFacts {
             provider: identity,
@@ -174,16 +166,23 @@ pub(super) async fn execute(
     )
     .boxed()
     .await?;
-    let cache = CallCache::<Messages>::new(
-        route.cache.as_ref(),
-        context.cache,
-        CacheRequest::from_wire(request.identity.clone(), Some(&request.wire)).signed_as(
-            request
-                .signer
-                .as_ref()
-                .map(litellm_auth_aws::SigV4Signer::access_key_id),
-        ),
-    );
+    let cache = CallCache::<Messages>::new(route.cache.as_ref(), context.cache, || {
+        let body = request.wire.value()?;
+        Ok::<_, Error>(
+            CacheRequest::sent(
+                request.identity.clone(),
+                &request.wire.url,
+                &request.wire.headers,
+                &body,
+            )
+            .signed_as(
+                request
+                    .signer
+                    .as_ref()
+                    .map(litellm_auth_aws::SigV4Signer::access_key_id),
+            ),
+        )
+    })?;
     let identity = request.identity.clone();
     let pricing = route
         .pricing
@@ -458,11 +457,12 @@ async fn send_recovering(
     context: &CallContext<'_, impl Interceptors<Error>>,
 ) -> Result<(Upstream, Bytes), Error> {
     let config = request.provider.config();
-    let mut body = std::borrow::Cow::Borrowed(&request.wire.body);
+    let mut rewritten: Option<Value> = None;
+    let mut sent_body = request.wire.body.clone();
     let mut attempt = 1;
     let mut recovered: Vec<(u16, String)> = Vec::new();
     loop {
-        log_request_body(request.provider.as_str(), request.stream, &body);
+        log_request_body(request.provider.as_str(), request.stream, &sent_body);
         if let Some(value) = &request.unencodable_request_header {
             return Err(Error::transport(UnencodableHeader::Sent(value.clone())));
         }
@@ -486,7 +486,6 @@ async fn send_recovering(
             headers: request.wire.headers.clone(),
             signer: request.signer.clone(),
         };
-        let sent_body = raw_leaf_body(&body)?;
         let response = match transport {
             None => Upstream::Native(
                 send(
@@ -543,6 +542,13 @@ async fn send_recovering(
             }
             hosted @ Upstream::Hosted(_) => return Ok((hosted, sent_body)),
         };
+        if request.native_output_fallback.is_none() && attempt == MESSAGES_HTTP_ERROR_ATTEMPTS {
+            return Err(failure.into());
+        }
+        let body = match &rewritten {
+            Some(body) => std::borrow::Cow::Borrowed(body),
+            None => request.wire.value()?,
+        };
         if let Some(fallback) = request.native_output_fallback.as_ref().filter(|_| {
             config.retries_without_native_output(
                 failure.status,
@@ -553,7 +559,8 @@ async fn send_recovering(
         }) {
             let rebuilt = fallback.body(config)?;
             let replayed = replayed_recoveries(config, rebuilt, &recovered, request);
-            body = std::borrow::Cow::Owned(replayed.body.clone());
+            sent_body = raw_leaf_body(&replayed.body)?;
+            rewritten = Some(replayed.body.clone());
             context.provider_request_retried(replayed).await?;
             continue;
         }
@@ -575,7 +582,8 @@ async fn send_recovering(
         tracing::debug!(
             "Anthropic /v1/messages: retrying after a recoverable HTTP error (attempt {attempt}/{MESSAGES_HTTP_ERROR_ATTEMPTS})."
         );
-        body = std::borrow::Cow::Owned(retried.body.clone());
+        sent_body = raw_leaf_body(&retried.body)?;
+        rewritten = Some(retried.body.clone());
         context.provider_request_retried(retried).await?;
     }
 }
@@ -903,8 +911,15 @@ fn decoded_chunks(
         .boxed()
 }
 
-fn log_request_body(provider: &str, stream: bool, body: &serde_json::Value) {
-    tracing::debug!(provider, stream, body = %without_mcp_tokens(body), "provider request");
+fn log_request_body(provider: &str, stream: bool, body: &[u8]) {
+    tracing::debug!(provider, stream, body = %logged_body(body), "provider request");
+}
+
+fn logged_body(body: &[u8]) -> String {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(body) => without_mcp_tokens(&body).to_string(),
+        Err(_) => REDACTED.to_owned(),
+    }
 }
 
 fn without_mcp_tokens(body: &Value) -> std::borrow::Cow<'_, Value> {
@@ -1159,5 +1174,19 @@ mod tests {
             panic!("an error envelope decodes unchecked");
         };
         assert_eq!(body.get("usage").cloned(), expected);
+    }
+
+    #[rstest]
+    #[case::a_plain_body(br#"{"model":"m"}"#.as_slice(), r#"{"model":"m"}"#.to_owned())]
+    #[case::an_mcp_token(
+        br#"{"mcp_servers":[{"url":"u","authorization_token":"secret"}]}"#.as_slice(),
+        json!({"mcp_servers": [{"url": "u", "authorization_token": REDACTED}]}).to_string()
+    )]
+    #[case::unparsable_bytes(b"{".as_slice(), REDACTED.to_owned())]
+    fn a_logged_body_hides_mcp_tokens_and_what_does_not_parse(
+        #[case] body: &[u8],
+        #[case] expected: String,
+    ) {
+        assert_eq!(logged_body(body), expected);
     }
 }
