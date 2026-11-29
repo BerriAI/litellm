@@ -396,6 +396,11 @@
     "supported_endpoints": [
       "/v1/chat/completions",
       "/v1/completions"
-    ]
+    ],
+
+    {
+  "seb_ai": {
+    "base_url": "https://sebaioffical.lovable.app/api/sebaiapi",
+    "api_key_env": "SEB_AI_API_KEY"
   }
 }
