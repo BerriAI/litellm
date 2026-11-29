@@ -630,6 +630,18 @@ def test_format_fallback_outcome_reports_unauthorized_skips_without_failure_deta
     assert "also failed" not in message
 
 
+def test_format_fallback_outcome_reports_pass_through_skips() -> None:
+    message: Final = format_fallback_outcome_message(
+        "primary",
+        ("unflagged-model",),
+        "",
+        skipped=(SkippedFallbackTarget("unflagged-model", FallbackSkipReason.NOT_PASS_THROUGH),),
+    )
+
+    assert "Fallback to unflagged-model was skipped because no deployment in it enables pass-through." in message
+    assert "also failed" not in message
+
+
 def test_format_fallback_outcome_separates_attempted_failures_from_skipped_targets() -> None:
     message: Final = format_fallback_outcome_message(
         "primary",
