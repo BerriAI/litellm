@@ -194,10 +194,11 @@ async def _upstream_version(
     extra_headers: Mapping[str, str] | None,
 ) -> A2AVersion:
     """The version the upstream agent speaks, picked from its card the way message/send's a2a-sdk client picks it."""
+    from a2a.client.errors import AgentCardResolutionError
     from a2a.compat.v0_3.versions import is_legacy_version
     from a2a.utils.constants import TransportProtocol
 
-    from litellm.a2a_protocol import aget_agent_card
+    from litellm.a2a_protocol import A2AAgentCardError, aget_agent_card
     from litellm.a2a_protocol.card_resolver import (
         A2A_PROTOCOL_VERSION_PARAM,
         AGENT_CARD_PATH_PARAM,
@@ -206,7 +207,7 @@ async def _upstream_version(
     )
 
     pinned: Final = resolve_a2a_protocol_version(litellm_params.get(A2A_PROTOCOL_VERSION_PARAM))
-    if pinned == "0.3" or pinned == "1.0":
+    if pinned in ("0.3", "1.0"):
         return pinned
     card_path: Final = litellm_params.get(AGENT_CARD_PATH_PARAM)
     try:
@@ -215,7 +216,7 @@ async def _upstream_version(
             extra_headers=dict(extra_headers) if extra_headers else None,
             relative_card_path=card_path if isinstance(card_path, str) and card_path else None,
         )
-    except Exception as e:
+    except (AgentCardResolutionError, A2AAgentCardError) as e:
         verbose_proxy_logger.warning("A2A card fetch for %s failed, forwarding task methods as 0.3: %s", agent_url, e)
         return "0.3"
     jsonrpc_versions: Final = tuple(
