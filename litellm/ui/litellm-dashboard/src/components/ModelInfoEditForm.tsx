@@ -198,10 +198,11 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
     defaultValues: toModelEditFormValues(localModelData, isWildcardModel),
   });
   const pricingCurrency: PricingCurrency = useWatch({ control: form.control, name: "pricing_currency" }) ?? "USD";
+  const labelCurrency: PricingCurrency = isEditing ? pricingCurrency : "USD";
   const priceLabel = (label: string) =>
-    pricingCurrency === "USD" ? label : t("modelInfoEditForm.priceInCurrency", { label, currency: pricingCurrency });
+    labelCurrency === "USD" ? label : t("modelInfoEditForm.priceInCurrency", { label, currency: labelCurrency });
   const ptuFieldLabel = ({ label, labelBeforeCurrency }: PtuEditField) =>
-    pricingCurrency === "USD" || labelBeforeCurrency === undefined ? t(label) : priceLabel(t(labelBeforeCurrency));
+    labelCurrency === "USD" || labelBeforeCurrency === undefined ? t(label) : priceLabel(t(labelBeforeCurrency));
   const choosePricingCurrency = (set: (currency: PricingCurrency) => void) => (currency: PricingCurrency | null) => {
     if (currency === null) return;
     markTouched("pricing_currency");

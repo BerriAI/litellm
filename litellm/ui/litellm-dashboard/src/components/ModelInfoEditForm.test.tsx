@@ -24,39 +24,40 @@ const credentialsList: CredentialItem[] = [
   },
 ];
 
-const renderForm = ({
+const formElement = ({
   onSubmit = vi.fn().mockResolvedValue(undefined),
   isEditing = true,
   litellmParams = { model: "gpt-4o" } as Record<string, unknown>,
   modelInfo = {} as Record<string, unknown>,
   ptuCostAttributionEnabled = false,
-} = {}) =>
-  render(
-    <ModelInfoEditForm
-      localModelData={{
-        model_name: "gpt-4o",
-        litellm_params: litellmParams,
-        model_info: modelInfo,
-      }}
-      modelData={{ model_info: {} }}
-      teamAlias={null}
-      accessToken="test-token"
-      isEditing={isEditing}
-      isSaving={false}
-      isWildcardModel={false}
-      ptuCostAttributionEnabled={ptuCostAttributionEnabled}
-      showCacheControl={false}
-      setShowCacheControl={vi.fn()}
-      onCancel={vi.fn()}
-      onSubmit={onSubmit}
-      modelAccessGroups={[]}
-      guardrailsList={[]}
-      tagsList={{}}
-      credentialsList={credentialsList}
-      healthCheckModelOptions={[]}
-      teams={[]}
-    />,
-  );
+} = {}) => (
+  <ModelInfoEditForm
+    localModelData={{
+      model_name: "gpt-4o",
+      litellm_params: litellmParams,
+      model_info: modelInfo,
+    }}
+    modelData={{ model_info: {} }}
+    teamAlias={null}
+    accessToken="test-token"
+    isEditing={isEditing}
+    isSaving={false}
+    isWildcardModel={false}
+    ptuCostAttributionEnabled={ptuCostAttributionEnabled}
+    showCacheControl={false}
+    setShowCacheControl={vi.fn()}
+    onCancel={vi.fn()}
+    onSubmit={onSubmit}
+    modelAccessGroups={[]}
+    guardrailsList={[]}
+    tagsList={{}}
+    credentialsList={credentialsList}
+    healthCheckModelOptions={[]}
+    teams={[]}
+  />
+);
+
+const renderForm = (options: Parameters<typeof formElement>[0] = {}) => render(formElement(options));
 
 describe("perMillionToPerToken", () => {
   it.each([
@@ -236,6 +237,58 @@ describe("ModelInfoEditForm PTU rate label", () => {
 
     expect(screen.getByLabelText("Cost per PTU / Hour (USD)")).toBeInTheDocument();
   });
+});
+
+describe("ModelInfoEditForm currency labels in read-only and edit modes", () => {
+  const sourcePriced = (currency: "EUR" | "HUF", rate: string, enteredInput: number, enteredPtuRate: number) => ({
+    ptuCostAttributionEnabled: true,
+    litellmParams: { model: "gpt-4o", input_cost_per_second: 0.012 },
+    modelInfo: {
+      ptu_count: 1,
+      cost_per_ptu_per_hour: 2.4,
+      pricing_source: {
+        currency,
+        usd_per_currency_unit: rate,
+        litellm_params: { input_cost_per_second: enteredInput },
+        model_info: { cost_per_ptu_per_hour: enteredPtuRate },
+        revision: "r1",
+      },
+    },
+  });
+
+  const expectReadOnlyUsd = (currency: string) => {
+    expect(screen.getByText("LiteLLM Params")).toBeInTheDocument();
+    expect(screen.queryByText(`LiteLLM Params in ${currency}`)).not.toBeInTheDocument();
+    expect(screen.getByText(/"input_cost_per_second": 0\.012\b/)).toBeInTheDocument();
+    expect(screen.getByText("Cost per PTU / Hour (USD)")).toBeInTheDocument();
+    expect(screen.getByText("2.4")).toBeInTheDocument();
+    expect(screen.queryByText(`Cost per PTU / Hour in ${currency}`)).not.toBeInTheDocument();
+  };
+
+  it.each([
+    { currency: "EUR" as const, rate: "1.2", enteredInput: 0.01, enteredPtuRate: 2 },
+    { currency: "HUF" as const, rate: "0.003", enteredInput: 4, enteredPtuRate: 800 },
+  ])(
+    "labels stored USD values as USD and entered $currency values in $currency only while editing",
+    ({ currency, rate, enteredInput, enteredPtuRate }) => {
+      const priced = sourcePriced(currency, rate, enteredInput, enteredPtuRate);
+      const { rerender } = renderForm({ ...priced, isEditing: false });
+
+      expectReadOnlyUsd(currency);
+
+      rerender(formElement({ ...priced, isEditing: true }));
+
+      expect(screen.getByText(`LiteLLM Params in ${currency}`)).toBeInTheDocument();
+      expect((screen.getByLabelText("LiteLLM Params") as HTMLTextAreaElement).value).toContain(
+        `"input_cost_per_second": ${enteredInput}`,
+      );
+      expect(screen.getByLabelText(`Cost per PTU / Hour in ${currency}`)).toHaveValue(enteredPtuRate);
+
+      rerender(formElement({ ...priced, isEditing: false }));
+
+      expectReadOnlyUsd(currency);
+    },
+  );
 });
 
 describe("ModelInfoEditForm existing-credentials picker", () => {
