@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import A2A_ALLOW_CONVENTION_CREDENTIAL_HEADERS_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, require_get
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
@@ -1002,7 +1003,7 @@ async def invoke_agent_a2a(
 
         # 2. Convention-based forwarding: x-a2a-{agent_id_or_name}-{header_name}
         #    Matches both agent_id (UUID) and agent_name (alias), case-insensitive.
-        allow_caller_credentials: Final = litellm_params.get("allow_convention_credential_headers") is True
+        allow_caller_credentials: Final = litellm_params.get(A2A_ALLOW_CONVENTION_CREDENTIAL_HEADERS_PARAM) is True
         for alias in (agent.agent_id.lower(), agent.agent_name.lower()):
             prefix = f"x-a2a-{alias}-"
             for key, val in normalized.items():

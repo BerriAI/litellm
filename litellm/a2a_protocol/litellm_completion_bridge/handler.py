@@ -22,7 +22,11 @@ from litellm.a2a_protocol.litellm_completion_bridge.transformation import (
     A2AStreamingContext,
 )
 from litellm.a2a_protocol.providers.config_manager import A2AProviderConfigManager
-from litellm.constants import A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS, A2A_COMPLETION_BRIDGE_WORKING_MESSAGE
+from litellm.constants import (
+    A2A_ALLOW_CONVENTION_CREDENTIAL_HEADERS_PARAM,
+    A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS,
+    A2A_COMPLETION_BRIDGE_WORKING_MESSAGE,
+)
 from litellm.interactions.agents.utils import merge_agent_headers
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -43,6 +47,7 @@ _AGENT_ONLY_PARAMS: Final = frozenset(
         AGENT_CARD_PATH_PARAM,
         A2A_PROTOCOL_VERSION_PARAM,
         A2A_USER_API_KEY_HASH_PARAM,
+        A2A_ALLOW_CONVENTION_CREDENTIAL_HEADERS_PARAM,
     }
 )
 
