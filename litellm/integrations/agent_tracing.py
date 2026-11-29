@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
     from types import TracebackType
 
     from opentelemetry.trace import Span, Tracer
@@ -23,7 +23,7 @@ def _get_agent_tracer() -> Tracer:
     from litellm.litellm_core_utils.litellm_logging import init_custom_logger_compatible_class
 
     for configured in litellm.callbacks:
-        callback: Final = (
+        callback = (
             init_custom_logger_compatible_class(configured, internal_usage_cache=None, llm_router=None)
             if isinstance(configured, str) and configured in ("otel", "lens")
             else configured
@@ -34,7 +34,7 @@ def _get_agent_tracer() -> Tracer:
 
 
 @contextmanager
-def _agent_span(name: str) -> Iterator[Span]:
+def _agent_span(name: str) -> Generator[Span]:
     with _get_agent_tracer().start_as_current_span(
         name, attributes={"openinference.span.kind": "AGENT", "gen_ai.agent.name": name}
     ) as span:
