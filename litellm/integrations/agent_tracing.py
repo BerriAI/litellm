@@ -14,6 +14,10 @@ if TYPE_CHECKING:
 _agent_scope: Final[ContextVar[bool]] = ContextVar("litellm_trace_agent_active", default=False)
 
 
+def is_agent_tracing_active() -> bool:
+    return _agent_scope.get()
+
+
 def _get_agent_tracer() -> Tracer:
     from opentelemetry import trace
 
@@ -45,9 +49,7 @@ def _agent_span(name: str) -> Generator[Span]:
             _agent_scope.reset(token)
 
 
-class TraceAgent:
-    """Trace a pipeline as one named agent run with per-call spans."""
-
+class _TraceAgent:
     def __init__(self, name: str) -> None:
         self._scope: Final = _agent_span(name)
 
@@ -66,3 +68,8 @@ class TraceAgent:
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> bool | None:
         return self.__exit__(exc_type, exc, traceback)
+
+
+def trace_agent(name: str) -> _TraceAgent:
+    """Trace a pipeline as one named agent run with per-call spans."""
+    return _TraceAgent(name)
