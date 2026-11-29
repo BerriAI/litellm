@@ -7877,8 +7877,7 @@ async def test_get_users_preserves_usernames_when_email_and_id_match_different_u
         'userName sw "jane"',
         'userName eq "unterminated',
         "not a filter",
-        "   ",
-        "",
+        "userName eq Jane Doe",
     ],
     ids=[
         "path-filter",
@@ -7887,8 +7886,7 @@ async def test_get_users_preserves_usernames_when_email_and_id_match_different_u
         "unsupported-operator",
         "unmatched-quote",
         "malformed",
-        "blank",
-        "empty",
+        "unquoted-multiword",
     ],
 )
 async def test_get_users_rejects_unparseable_and_unsupported_filters_with_invalid_filter(
@@ -7914,3 +7912,28 @@ async def test_get_users_rejects_unparseable_and_unsupported_filters_with_invali
     assert body["detail"]
     users.find_many.assert_not_awaited()
     users.count.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank_filter", ("", " \t "))
+async def test_get_users_lists_users_for_blank_filters(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    blank_filter: str,
+) -> None:
+    existing: Final = LiteLLM_UserTable(user_id="existing-user", user_email="existing@example.com", teams=[])
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[existing])
+    users.count = AsyncMock(return_value=1)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get("/scim/v2/Users", params={"filter": blank_filter})
+
+    assert response.status_code == 200, response.text
+    body: Final = response.json()
+    assert body["totalResults"] == 1
+    assert [(user["id"], user["userName"]) for user in body["Resources"]] == [("existing-user", "existing@example.com")]
+    assert users.find_many.call_args.kwargs["where"] == {}
+    assert users.count.call_args.kwargs["where"] == {}

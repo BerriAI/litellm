@@ -1788,7 +1788,7 @@ def _parse_scim_eq_filter(scim_filter: str) -> tuple[str, str] | None:
 
 
 def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, object], str | None]:
-    if scim_filter is None:
+    if scim_filter is None or not scim_filter.strip():
         return {}, None
     match _parse_scim_eq_filter(scim_filter):
         case ("username", value):

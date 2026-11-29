@@ -721,7 +721,7 @@ def test_okta_username_filter_finds_users_by_email_and_by_id(gateway: Gateway) -
 
 @pytest.mark.parametrize(
     "filter_value",
-    ('emails[type eq "work"].value eq "user@example.com"', 'externalId eq "example"', ""),
+    ('emails[type eq "work"].value eq "user@example.com"', 'externalId eq "example"', "userName eq Jane Doe"),
 )
 def test_user_list_rejects_an_invalid_filter(gateway: Gateway, filter_value: str) -> None:
     response: Final = gateway.request("GET", "/scim/v2/Users", params={"filter": filter_value})
@@ -732,3 +732,18 @@ def test_user_list_rejects_an_invalid_filter(gateway: Gateway, filter_value: str
     assert body["schemas"] == [SCIM_ERROR_SCHEMA], body
     assert body["status"] == "400", body
     assert body["scimType"] == "invalidFilter", body
+
+
+@pytest.mark.parametrize("filter_value", ("", " \t "))
+def test_user_list_treats_blank_filters_as_no_filter(gateway: Gateway, filter_value: str) -> None:
+    with gateway.scenario() as scenario:
+        existing: Final = scenario.user(user_role="internal_user")
+        unfiltered: Final = gateway.request("GET", "/scim/v2/Users", params={"count": "100"})
+        response: Final = gateway.request("GET", "/scim/v2/Users", params={"count": "100", "filter": filter_value})
+
+        assert unfiltered.status_code == 200, unfiltered.text
+        assert response.status_code == 200, response.text
+        assert response.headers.get_list("content-type") == unfiltered.headers.get_list("content-type"), response.headers
+        expected: Final = ScimListResponse.model_validate(unfiltered.json())
+        assert existing in {resource.id for resource in expected.Resources}, unfiltered.text
+        assert ScimListResponse.model_validate(response.json()) == expected, response.text
