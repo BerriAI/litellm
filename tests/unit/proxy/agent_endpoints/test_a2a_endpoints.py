@@ -1823,13 +1823,18 @@ async def test_pascal_method_names_normalize_to_wire_format(pascal_method: str, 
 async def test_build_message_send_params_accepts_wire_and_a2a_10(params):
     from litellm.proxy.agent_endpoints.a2a_endpoints import _build_message_send_params
 
+    from a2a.compat.v0_3.types import MessageSendParams
+
     result = await _build_message_send_params(params)
+    assert isinstance(result, MessageSendParams)
     assert result.message.role.value == "user"
     assert result.message.parts[0].root.text == "hello"
 
 
 @pytest.mark.asyncio
 async def test_build_message_send_params_proto_fallback_ignores_unknown_fields():
+    from a2a.compat.v0_3.types import MessageSendParams
+
     from litellm.proxy.agent_endpoints.a2a_endpoints import _build_message_send_params
 
     result = await _build_message_send_params(
@@ -1843,6 +1848,7 @@ async def test_build_message_send_params_proto_fallback_ignores_unknown_fields()
             "futureField": "ignored",
         }
     )
+    assert isinstance(result, MessageSendParams)
     assert result.message.role.value == "user"
 
 
@@ -1866,10 +1872,13 @@ def _inline_push_params(message: Mapping[str, object], config_key: str, url: str
 )
 @pytest.mark.asyncio
 async def test_build_message_send_params_keeps_a_public_https_inline_push_url(message, config_key):
+    from a2a.compat.v0_3.types import MessageSendParams
+
     from litellm.proxy.agent_endpoints.a2a_endpoints import _build_message_send_params
 
     result = await _build_message_send_params(_inline_push_params(message, config_key, "https://1.1.1.1/hook"))
 
+    assert isinstance(result, MessageSendParams)
     assert result.model_dump(by_alias=True)["configuration"]["pushNotificationConfig"]["url"] == "https://1.1.1.1/hook"
 
 
@@ -1885,7 +1894,7 @@ _UNSAFE_INLINE_PUSH_PARAMS: Final = (
 async def test_build_message_send_params_resolves_an_inline_push_host_off_the_event_loop():
     import threading
 
-    from litellm.proxy.agent_endpoints.a2a_endpoints import _build_message_send_params
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _build_message_send_params, _InvalidParams
 
     event_loop_thread: Final = threading.current_thread()
 
@@ -1897,10 +1906,12 @@ async def test_build_message_send_params_resolves_an_inline_push_host_off_the_ev
         "litellm.litellm_core_utils.url_utils.socket.getaddrinfo",
         side_effect=resolve_to_a_private_address,
     ):
-        with pytest.raises(ValueError, match="blocked address"):
-            await _build_message_send_params(
-                _inline_push_params(_WIRE_MESSAGE, "pushNotificationConfig", "https://webhook.example.com/hook")
-            )
+        result = await _build_message_send_params(
+            _inline_push_params(_WIRE_MESSAGE, "pushNotificationConfig", "https://webhook.example.com/hook")
+        )
+
+    assert isinstance(result, _InvalidParams)
+    assert "blocked address" in result.reason
 
 
 async def _jsonrpc_errors(response: object) -> list[_JsonRpcError]:
@@ -1922,7 +1933,7 @@ async def _jsonrpc_errors(response: object) -> list[_JsonRpcError]:
 class _FailureHookRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.refusals: tuple[str, ...] = ()
+        self.refusal_statuses: tuple[object, ...] = ()
 
     async def async_post_call_failure_hook(
         self,
@@ -1931,7 +1942,7 @@ class _FailureHookRecorder(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         traceback_str: str | None = None,
     ) -> None:
-        self.refusals = (*self.refusals, str(original_exception))
+        self.refusal_statuses = (*self.refusal_statuses, getattr(original_exception, "status_code", None))
 
 
 @pytest.mark.parametrize("method", ["message/send", "message/stream"])
@@ -1974,7 +1985,7 @@ async def test_an_unsafe_inline_push_url_is_refused_before_the_agent_is_called(
 
     assert [error.code for error in await _jsonrpc_errors(response)] == [-32602]
     assert not upstream.called
-    assert len(recorder.refusals) == 1
+    assert recorder.refusal_statuses == (400,)
 
 
 @pytest.mark.asyncio

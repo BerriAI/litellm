@@ -13,6 +13,7 @@ The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM
 import asyncio
 import json
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import urlparse
@@ -154,21 +155,40 @@ def _to_jsonrpc_object(chunk: object) -> object:
     return chunk
 
 
-async def _build_message_send_params(params: object) -> "MessageSendParams":
-    """Build MessageSendParams from wire (0.3) or A2A 1.0 JSON-RPC params.
+@dataclass(frozen=True, slots=True)
+class _InvalidParams:
+    reason: str
 
-    Raises ValueError when the inline push notification config points at a URL the proxy refuses.
-    """
-    built: Final = _parse_message_send_params(params)
+
+async def _build_message_send_params(params: object) -> "MessageSendParams | _InvalidParams":
+    """Build MessageSendParams from wire (0.3) or A2A 1.0 JSON-RPC params, or say why they are refused."""
+    try:
+        built: Final = _parse_message_send_params(params)
+    except (ValidationError, ValueError) as e:
+        return _InvalidParams(f"Invalid params: {e}")
     push_config: Final = built.configuration.push_notification_config if built.configuration else None
     url_error: Final = (
         await asyncio.to_thread(_push_notification_url_error, push_config.url)
         if push_config and push_config.url
         else None
     )
-    if url_error is not None:
-        raise ValueError(url_error)
-    return built
+    return built if url_error is None else _InvalidParams(f"Invalid params: {url_error}")
+
+
+async def _report_invalid_params(
+    invalid: _InvalidParams,
+    proxy_logging_obj: ProxyLogging | None,
+    user_api_key_dict: UserAPIKeyAuth | None,
+    request_data: dict[str, object] | None,
+) -> None:
+    """Free what the pre-call hooks reserved, reported as a 400 so it counts as a client error."""
+    if proxy_logging_obj is None or user_api_key_dict is None or request_data is None:
+        return
+    await proxy_logging_obj.post_call_failure_hook(
+        user_api_key_dict=user_api_key_dict,
+        original_exception=HTTPException(status_code=400, detail=invalid.reason),
+        request_data=request_data,
+    )
 
 
 def _parse_message_send_params(params: object) -> "MessageSendParams":
@@ -621,19 +641,10 @@ async def _handle_stream_message(
 
     use_proxy_hooks = user_api_key_dict is not None and request_data is not None and proxy_logging_obj is not None
 
-    try:
-        message_send_params: Final = await _build_message_send_params(params)
-    except (ValidationError, ValueError) as e:
-        if (
-            use_proxy_hooks
-            and proxy_logging_obj is not None
-            and user_api_key_dict is not None
-            and request_data is not None
-        ):
-            await proxy_logging_obj.post_call_failure_hook(
-                user_api_key_dict=user_api_key_dict, original_exception=e, request_data=request_data
-            )
-        invalid_params_message: Final = f"Invalid params: {e}"
+    message_send_params: Final = await _build_message_send_params(params)
+    if isinstance(message_send_params, _InvalidParams):
+        await _report_invalid_params(message_send_params, proxy_logging_obj, user_api_key_dict, request_data)
+        invalid_params_message: Final = message_send_params.reason
 
         async def _invalid_params_stream():
             yield _sse_event(
@@ -1075,13 +1086,10 @@ async def invoke_agent_a2a(
                 )
             from a2a.compat.v0_3.types import SendMessageRequest
 
-            try:
-                message_send_params: Final = await _build_message_send_params(_DECODED_JSON.validate_python(params))
-            except (ValidationError, ValueError) as e:
-                await proxy_logging_obj.post_call_failure_hook(
-                    user_api_key_dict=user_api_key_auth_for_call, original_exception=e, request_data=data
-                )
-                return _jsonrpc_error(request_id, -32602, f"Invalid params: {e}")
+            message_send_params: Final = await _build_message_send_params(_DECODED_JSON.validate_python(params))
+            if isinstance(message_send_params, _InvalidParams):
+                await _report_invalid_params(message_send_params, proxy_logging_obj, user_api_key_auth_for_call, data)
+                return _jsonrpc_error(request_id, -32602, message_send_params.reason)
 
             a2a_request: Final = SendMessageRequest(
                 id=request_id if request_id is not None else "",
