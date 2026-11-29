@@ -60,14 +60,14 @@ class AzureAICohereNativeEmbeddingConfig(CohereEmbeddingConfig):
 
     def validate_environment(
         self,
-        headers: Mapping[str, str],
+        headers: Mapping[str, object],
         model: str,
         messages: Sequence[AllMessageValues],
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict[str, str]:  # mutable-ok: BaseEmbeddingConfig requires a mutable header dictionary
+    ) -> dict[str, object]:  # mutable-ok: BaseEmbeddingConfig requires a mutable header dictionary
         return {
             "Content-Type": "application/json",
             **get_azure_ai_auth_headers(
