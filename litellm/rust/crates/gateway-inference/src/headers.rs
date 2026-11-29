@@ -97,6 +97,11 @@ impl Routing {
         }
     }
 
+    /// The deployment the call's last attempt ran on.
+    pub fn deployment_id(&self) -> &str {
+        &self.deployment_id
+    }
+
     /// The model group that served the call, an alias resolved, `None` for a call that ended on
     /// a failed attempt.
     pub(crate) fn counted_group(&self) -> Option<&str> {
@@ -801,7 +806,7 @@ mod tests {
                 api_base: Some("https://a.test/v1?key=s".to_owned()),
                 timeout: Some(Duration::from_secs(5)),
             }),
-            AttemptRecord::default(),
+            AttemptRecord::on(crate::record::test_deployment("d1")),
         );
         if stream {
             entries.stream_response = true;
@@ -898,7 +903,7 @@ mod tests {
                 started: Some(at(ms)),
                 head: Some(at(ms + 3000)),
                 wait: Some(Duration::from_millis(3000)),
-                ..AttemptRecord::default()
+                ..AttemptRecord::on(crate::record::test_deployment("d1"))
             }));
         let attempt = entries.attempt.as_mut().unwrap();
         attempt.started = served.map(at);
@@ -939,6 +944,7 @@ mod tests {
             },
             service_tier: None,
             data_residency: None,
+            output_tokens: None,
         }))
     }
 
