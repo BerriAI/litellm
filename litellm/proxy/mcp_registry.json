@@ -306,6 +306,20 @@
       ]
     },
     {
+      "name": "grounder",
+      "title": "Grounder - Licensed Meta Grounding Service",
+      "description": "Smart, high-quality web routing for AI agents, from sources chosen by hand",
+      "icon_url": "https://grounder.net/brand/grounder-icon-256.png",
+      "category": "Search",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/net.grounder%2Fsearch",
+      "transport": "http",
+      "url": "https://api.grounder.net/mcp",
+      "auth_type": "bearer_token",
+      "env_vars": [
+        {"name": "GROUNDER_API_KEY", "description": "Grounder API Key", "secret": true}
+      ]
+    },
+    {
       "name": "parallel_search",
       "title": "Parallel Search",
       "description": "AI-optimized web search and extraction for agents",
