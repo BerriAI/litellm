@@ -8,6 +8,7 @@
 
 mod attempt;
 mod entries;
+mod logged_request;
 mod request_facts;
 mod trace;
 
@@ -37,6 +38,7 @@ pub use self::attempt::test_deployment;
 pub use self::{
     attempt::{AttemptRecord, Recorder, ServedDeployment},
     entries::{CallState, Charged, Ended, ErrorResponse, HeadSent, unix},
+    logged_request::LoggedRequest,
     request_facts::{RequestFacts, SentCallId},
 };
 

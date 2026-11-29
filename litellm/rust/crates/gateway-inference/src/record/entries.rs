@@ -149,6 +149,8 @@ pub struct CallState {
     pub(crate) held: Option<HeldStream>,
     /// What the request told of its caller as it came in, which [`super::scoped`] writes.
     pub request_facts: RequestFacts,
+    /// What the standard logging payload logs of the request.
+    pub logged_request: super::LoggedRequest,
 }
 
 /// `at` in seconds since the Unix epoch.
@@ -188,6 +190,7 @@ impl CallState {
             callback_time: Duration::ZERO,
             held: None,
             request_facts: RequestFacts::default(),
+            logged_request: super::LoggedRequest::default(),
         }
     }
 
