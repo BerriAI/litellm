@@ -110,13 +110,28 @@ struct Metadata<'a> {
     user_api_key_request_route: &'static str,
     model_group: &'a str,
     model_info: ModelInfo<'a>,
-    deployment: Option<&'a str>,
+    deployment: &'a str,
+    /// The tags Python logs and charges the call under. A served request names none of its own,
+    /// since `admit` sends one that does to Python, so these are the tags of the deployments it
+    /// was attempted on, which Python adds as it picks each one, and then its user agent's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     status: &'static str,
+}
+
+/// `_get_user_agent_tags`: the client the header names before a `/`, when it names one, and then
+/// the header whole.
+fn user_agent_tags(user_agent: &str) -> impl Iterator<Item = String> {
+    let client = user_agent.split_once('/').map(|(client, _)| client);
+    client
+        .into_iter()
+        .chain([user_agent])
+        .map(|agent| format!("User-Agent: {agent}"))
 }
 
 #[derive(Serialize)]
 struct ModelInfo<'a> {
-    id: Option<&'a str>,
+    id: &'a str,
 }
 
 #[derive(Serialize)]
@@ -127,7 +142,7 @@ struct LitellmParams<'a> {
 
 #[derive(Serialize)]
 struct Kwargs<'a> {
-    model: Option<&'a str>,
+    model: &'a str,
     custom_llm_provider: Option<&'a str>,
     litellm_call_id: Option<&'a str>,
     litellm_trace_id: &'a str,
@@ -163,13 +178,15 @@ pub(super) struct Served<'a> {
     pub(super) start: SystemTime,
     pub(super) end: SystemTime,
     pub(super) provider: Option<&'a str>,
+    pub(super) user_agent: Option<&'a str>,
+    pub(super) deployment_tags: &'a [String],
     pub(super) call: &'a ServedCall,
 }
 
 /// The `spend_log_input` document of `served`.
 pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
-    let deployment = served.call.deployment.as_deref();
-    let model = deployment.map(|deployment| deployment.params.model.as_str());
+    let deployment = &served.call.deployment;
+    let model = deployment.params.model.as_str();
     let charged = served.charged;
     let now = SystemTime::now();
     let row = Row {
@@ -199,14 +216,18 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             user_api_key_end_user_id: charged.end_user_id.as_deref(),
             user_api_key_request_route: served.route,
             model_group: &served.call.model_group,
-            model_info: ModelInfo {
-                id: deployment.map(|deployment| deployment.id.as_str()),
-            },
+            model_info: ModelInfo { id: &deployment.id },
             deployment: model,
+            tags: served
+                .deployment_tags
+                .iter()
+                .cloned()
+                .chain(served.user_agent.into_iter().flat_map(user_agent_tags))
+                .collect(),
             status: "success",
         },
         litellm_params: LitellmParams {
-            api_base: deployment.and_then(|deployment| deployment.params.api_base.as_deref()),
+            api_base: deployment.params.api_base.as_deref(),
             litellm_call_id: served.call_id,
         },
         kwargs: Kwargs {
@@ -272,7 +293,7 @@ mod tests {
     fn call(first_event: Option<SystemTime>) -> ServedCall {
         ServedCall {
             model_group: "claude".to_owned(),
-            deployment: Some(deployment()),
+            deployment: deployment(),
             response_id: Some("msg_1".to_owned()),
             usage: Some(ChatCompletionsUsage {
                 prompt_tokens: 108,
@@ -297,6 +318,25 @@ mod tests {
     }
 
     fn input(charged: &Charged, call: &ServedCall, stream: bool) -> Value {
+        sent_by(None, charged, call, stream)
+    }
+
+    fn sent_by(
+        user_agent: Option<&str>,
+        charged: &Charged,
+        call: &ServedCall,
+        stream: bool,
+    ) -> Value {
+        tagged(&[], user_agent, charged, call, stream)
+    }
+
+    fn tagged(
+        deployment_tags: &[String],
+        user_agent: Option<&str>,
+        charged: &Charged,
+        call: &ServedCall,
+        stream: bool,
+    ) -> Value {
         success(&Served {
             call_type: CallType::AnthropicMessages,
             route: "/v1/messages",
@@ -307,6 +347,8 @@ mod tests {
             start: at(1_795_000_000, 250_000),
             end: at(1_795_000_002, 0),
             provider: Some("anthropic"),
+            user_agent,
+            deployment_tags,
             call,
         })
         .unwrap()
@@ -403,6 +445,33 @@ mod tests {
                 SpendLogStatus::Success,
             )
         );
+    }
+
+    #[rstest]
+    #[case::that_sent_none(None, "[]")]
+    #[case::that_names_a_client_and_its_version(
+        Some("claude-cli/2.1.0 (external, cli)"),
+        r#"["User-Agent: claude-cli", "User-Agent: claude-cli/2.1.0 (external, cli)"]"#
+    )]
+    #[case::that_names_only_a_client(Some("probe"), r#"["User-Agent: probe"]"#)]
+    fn a_served_calls_row_is_tagged_with_its_user_agent(
+        #[case] user_agent: Option<&str>,
+        #[case] logged: &str,
+    ) {
+        let row = row(&sent_by(user_agent, &key(), &call(None), false));
+        assert_eq!(row.request_tags, logged);
+    }
+
+    #[rstest]
+    #[case::alone(None, r#"["down", "up"]"#)]
+    #[case::before_its_user_agents(Some("probe"), r#"["down", "up", "User-Agent: probe"]"#)]
+    fn a_served_calls_row_carries_the_tags_of_the_deployments_it_was_attempted_on(
+        #[case] user_agent: Option<&str>,
+        #[case] logged: &str,
+    ) {
+        let tags = ["down".to_owned(), "up".to_owned()];
+        let row = row(&tagged(&tags, user_agent, &key(), &call(None), false));
+        assert_eq!(row.request_tags, logged);
     }
 
     #[rstest]
