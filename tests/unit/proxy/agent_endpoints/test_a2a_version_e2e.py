@@ -17,8 +17,8 @@ import httpx
 import pytest
 from httpx import ASGITransport
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse, StreamingResponse
-from starlette.routing import Route
+from starlette.responses import JSONResponse, RedirectResponse, StreamingResponse
+from starlette.routing import Mount, Route
 
 pytest.importorskip("a2a.compat.v0_3.types")
 
@@ -554,4 +554,33 @@ async def test_task_methods_stay_0_3_without_the_a2a_sdk():
     )
 
     assert body["result"]["id"] == "t1"
+    assert [(call["method"], call["a2a_version"]) for call in _TASK_CALLS] == [("tasks/get", None)]
+
+
+@pytest.mark.asyncio
+async def test_a_redirected_card_is_not_followed_with_the_agents_headers():
+    redirected_requests: list[dict[str, str]] = []
+
+    async def redirect(request: Any) -> RedirectResponse:
+        return RedirectResponse("/moved-card.json", status_code=302)
+
+    async def moved_card(request: Any) -> JSONResponse:
+        redirected_requests.append(dict(request.headers))
+        return JSONResponse(_card("1.0"))
+
+    upstream = Starlette(
+        routes=[
+            Route("/.well-known/agent-card.json", redirect, methods=["GET"]),
+            Route("/.well-known/agent.json", redirect, methods=["GET"]),
+            Route("/moved-card.json", moved_card, methods=["GET"]),
+            Mount("/", app=_strict_task_agent(None, "0.3")),
+        ]
+    )
+    agent = _make_agent(protocol_version="1.0")
+    agent.static_headers = {"x-api-key": "agent-secret"}
+
+    body = await _invoke_task_method(agent, upstream, "GetTask", {"id": "t1"}, _CLIENT_1_0)
+
+    assert body["result"]["id"] == "t1"
+    assert redirected_requests == []
     assert [(call["method"], call["a2a_version"]) for call in _TASK_CALLS] == [("tasks/get", None)]

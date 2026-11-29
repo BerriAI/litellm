@@ -222,6 +222,7 @@ async def _upstream_version(
             timeout=DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
             extra_headers=dict(extra_headers) if extra_headers else None,
             relative_card_path=card_path if isinstance(card_path, str) and card_path else None,
+            follow_redirects=False,
         )
     except (AgentCardResolutionError, A2AAgentCardError) as e:
         verbose_proxy_logger.warning("A2A card fetch for %s failed, forwarding task methods as 0.3: %s", agent_url, e)
