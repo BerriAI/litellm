@@ -9,13 +9,10 @@
 //! same status, so the cooldown rules read both alike. The Python proxy differs: it records a
 //! stream that goes out with an error event as served, unless another attempt took it over.
 
-use std::{future::Future, marker::PhantomData, sync::Arc};
+use std::{future::Future, sync::Arc};
 
 use bytes::Bytes;
-use futures_util::{
-    StreamExt, TryStreamExt,
-    stream::{self, BoxStream},
-};
+use futures_util::{StreamExt, TryStreamExt};
 use litellm_framer::sse::SseBlock;
 use litellm_host::{call::CallOutput, interceptors::Cost, protocol::Protocol};
 use litellm_inference::Error as InferenceError;
@@ -24,8 +21,10 @@ use litellm_router_core::{
 };
 
 use crate::{
-    Gateway, routing,
-    stream_event::{Counts, Kind, Read, Reading},
+    Gateway,
+    observed_stream::{Report, Stage},
+    routing,
+    stream_event::{Counts, Kind, Reading},
 };
 
 /// What a hosted call ran to, a stream of it as the blocks it was read in.
@@ -87,119 +86,113 @@ pub(crate) enum StreamFailure<'a, E> {
     Broke(&'a E),
 }
 
-/// A stream being watched, with whom to tell how it went.
-struct Watched<E, C, R, F, S>
-where
-    E: Send + 'static,
-    C: Send + 'static,
-    R: Fn(Outcome<C>) -> F + Send + Sync + 'static,
-    F: Future<Output = ()> + Send + 'static,
-    S: Fn(StreamFailure<'_, E>) -> C + Send + Sync + 'static,
-{
-    blocks: BoxStream<'static, Result<SseBlock, E>>,
+/// A stream stage which reports token usage and error information for a stream once it concludes.
+pub(crate) struct StreamReporter<E, Cause> {
     /// What a stream whose outcome is not known yet counted so far, a later event's count over
     /// an earlier one's.
     counted: Option<Counts>,
     /// A block of the stream arrived.
     read: bool,
-    report: R,
-    cause: S,
-    _kept: PhantomData<fn() -> C>,
+    broke: fn(&E) -> AttemptError,
+    report: ReportFn<Cause>,
+    cause: CauseFn<E, Cause>,
 }
 
-/// A stream dropped before its outcome was known reports that it was dropped, with what it
-/// counted once any of it was read. Whatever it wraps is dropped first, so a meter inside it has
-/// settled by the time the report runs.
-impl<E, C, R, F, S> Drop for Watched<E, C, R, F, S>
-where
-    E: Send + 'static,
-    C: Send + 'static,
-    R: Fn(Outcome<C>) -> F + Send + Sync + 'static,
-    F: Future<Output = ()> + Send + 'static,
-    S: Fn(StreamFailure<'_, E>) -> C + Send + Sync + 'static,
-{
-    fn drop(&mut self) {
-        let Some(counted) = self.counted.take() else {
-            return;
-        };
-        drop(std::mem::replace(&mut self.blocks, stream::empty().boxed()));
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let outcome = if self.read {
-            Outcome::Dropped(counted)
-        } else {
-            Outcome::Abandoned
-        };
-        litellm_call_scope::spawn_in_call_on(&runtime, (self.report)(outcome));
-    }
-}
+/// Tells how a stream went, as the report a [`StreamReporter`] hands back.
+type ReportFn<Cause> = Box<dyn Fn(Outcome<Cause>) -> Report + Send + Sync>;
 
-/// `blocks` as they are, with `report` told how the stream went, once. `cause` keeps what the
-/// report needs of a failure, whose error it is only lent.
-pub(crate) fn watched<E, C, R, F, S>(
-    blocks: BoxStream<'static, Result<SseBlock, E>>,
-    read: Read,
+/// Keeps what a report needs of a failure, whose error it is only lent.
+type CauseFn<E, Cause> = Box<dyn Fn(StreamFailure<'_, E>) -> Cause + Send + Sync>;
+
+/// The stage that tells `report` how the stream went, once. `cause` keeps what the report needs
+/// of a failure, whose error it is only lent.
+pub(crate) fn stream_reporter<E, Cause, R, F, S>(
     broke: fn(&E) -> AttemptError,
     cause: S,
     report: R,
-) -> BoxStream<'static, Result<SseBlock, E>>
+) -> StreamReporter<E, Cause>
 where
-    E: Send + 'static,
-    C: Send + 'static,
-    R: Fn(Outcome<C>) -> F + Send + Sync + 'static,
+    R: Fn(Outcome<Cause>) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
-    S: Fn(StreamFailure<'_, E>) -> C + Send + Sync + 'static,
+    S: Fn(StreamFailure<'_, E>) -> Cause + Send + Sync + 'static,
 {
-    let watched = Watched {
-        blocks,
+    StreamReporter {
         counted: Some(Counts::default()),
         read: false,
-        report,
-        cause,
-        _kept: PhantomData,
-    };
-    stream::unfold(watched, move |mut watched| async move {
-        let block = watched.blocks.next().await;
-        let outcome = match (&block, watched.counted) {
-            (_, None) => None,
-            (Some(Ok(block)), Some(counted)) => {
-                watched.read = true;
-                match block.event.as_ref().map(|event| read(&event.data)) {
-                    Some(Reading {
-                        kind: Kind::Failed { status, answer },
-                        ..
-                    }) => Some(Outcome::Failed {
-                        counted,
-                        error: AttemptError::from_provider(status, &answer, None),
-                        cause: (watched.cause)(StreamFailure::Event {
-                            status,
-                            answer: &answer,
-                        }),
-                    }),
-                    Some(Reading {
-                        usage: Some(usage), ..
-                    }) => {
-                        watched.counted = Some(usage.over(counted));
-                        None
-                    }
-                    Some(Reading { usage: None, .. }) | None => None,
-                }
-            }
-            (Some(Err(error)), Some(counted)) => Some(Outcome::Failed {
+        broke,
+        report: Box::new(move |outcome| Box::pin(report(outcome))),
+        cause: Box::new(cause),
+    }
+}
+
+impl<E, Cause> StreamReporter<E, Cause> {
+    fn told(
+        &mut self,
+        outcome: impl FnOnce(&mut Self, Counts) -> Outcome<Cause>,
+    ) -> Option<Report> {
+        let counted = self.counted.take()?;
+        let outcome = outcome(self, counted);
+        Some((self.report)(outcome))
+    }
+}
+
+impl<E, Cause> Stage<E> for StreamReporter<E, Cause>
+where
+    E: Send + 'static,
+    Cause: Send + 'static,
+{
+    fn reads(&self) -> bool {
+        true
+    }
+
+    fn block(&mut self, _: &SseBlock, reading: Option<&Reading>) -> Option<Report> {
+        let counted = self.counted?;
+        self.read = true;
+        match reading {
+            Some(Reading {
+                kind: Kind::Failed { status, answer },
+                ..
+            }) => self.told(|reporter, counted| Outcome::Failed {
                 counted,
-                error: broke(error),
-                cause: (watched.cause)(StreamFailure::Broke(error)),
+                error: AttemptError::from_provider(*status, answer, None),
+                cause: (reporter.cause)(StreamFailure::Event {
+                    status: *status,
+                    answer,
+                }),
             }),
-            (None, Some(counted)) => Some(Outcome::Ended(counted)),
-        };
-        if let Some(outcome) = outcome {
-            watched.counted = None;
-            (watched.report)(outcome).await;
+            Some(Reading {
+                usage: Some(usage), ..
+            }) => {
+                self.counted = Some(usage.over(counted));
+                None
+            }
+            Some(Reading { usage: None, .. }) | None => None,
         }
-        Some((block?, watched))
-    })
-    .boxed()
+    }
+
+    fn broke(&mut self, error: &E) -> Option<Report> {
+        self.told(|reporter, counted| Outcome::Failed {
+            counted,
+            error: (reporter.broke)(error),
+            cause: (reporter.cause)(StreamFailure::Broke(error)),
+        })
+    }
+
+    fn ended(&mut self) -> Option<Report> {
+        self.told(|_, counted| Outcome::Ended(counted))
+    }
+
+    /// A stream dropped before its outcome was known reports that it was dropped, with what it
+    /// counted once any of it was read.
+    fn dropped(&mut self) -> Option<Report> {
+        self.told(|reporter, counted| {
+            if reporter.read {
+                Outcome::Dropped(counted)
+            } else {
+                Outcome::Abandoned
+            }
+        })
+    }
 }
 
 /// A stream's failure after its attempt returned it, recorded against `deployment` as Python's
@@ -224,22 +217,18 @@ async fn record_failure<C: RouterCache>(
     }
 }
 
-/// `blocks` of a stream `deployment` serves, the stream's outcome reported to the router. `cost`
-/// is what the attempt settled the stream's cost as, whose meter may count the output of a stream
+/// The stage that reports the outcome of a stream `deployment` serves to the router. `cost` is
+/// what the attempt settled the stream's cost as, whose meter may count the output of a stream
 /// that ended before its final usage.
 pub(crate) fn reporting_outcome<H: routing::Host>(
     gateway: &Gateway<H>,
     deployment: &Arc<Deployment>,
-    blocks: routing::RouteChunks,
-    read: Read,
     cost: Option<Cost>,
-) -> routing::RouteChunks {
+) -> impl Stage<litellm_host_http::Error<InferenceError>> {
     let router = gateway.router.clone();
     let routing = gateway.routing.clone();
     let deployment = deployment.clone();
-    watched(
-        blocks,
-        read,
+    stream_reporter(
         broke,
         |_| {},
         move |outcome: Outcome<()>| {
@@ -287,6 +276,28 @@ mod tests {
 
     use super::*;
     use crate::messages::read_event;
+    use crate::{observed_stream::ObservedStream, stream_event::Read};
+    use futures_util::stream::BoxStream;
+
+    /// `blocks` as they are, with `report` told how the stream went, once.
+    fn watched<E, C, R, F, S>(
+        blocks: BoxStream<'static, Result<SseBlock, E>>,
+        read: Read,
+        broke: fn(&E) -> AttemptError,
+        cause: S,
+        report: R,
+    ) -> BoxStream<'static, Result<SseBlock, E>>
+    where
+        E: Send + 'static,
+        C: Send + 'static,
+        R: Fn(Outcome<C>) -> F + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+        S: Fn(StreamFailure<'_, E>) -> C + Send + Sync + 'static,
+    {
+        ObservedStream::new(blocks, read)
+            .with(stream_reporter(broke, cause, report))
+            .boxed()
+    }
 
     const START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n";
     const DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":5}}\n\n";

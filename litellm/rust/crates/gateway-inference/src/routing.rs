@@ -31,6 +31,7 @@ use crate::{
     error::{Ended, NoDeployments},
     headers::Routing,
     hooks::{CallHooks, HeldStream},
+    observed_stream,
     record::{self, AttemptRecord, ServedDeployment},
     stream_event::{Counts, Read},
     stream_hold::{self, Cause, Chunks, Held},
@@ -151,22 +152,19 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
         let total_tokens = A::counts(&output).map_or(0, Counts::total);
         return Ok(Served::new((output, recorded), total_tokens));
     };
-    let unreported = std::mem::replace(chunks, stream::empty().boxed())
-        .inspect(|block| {
-            if let Ok(block) = block
-                && let Some(event) = &block.event
-            {
-                A::keep_event(&event.data);
-            }
-        })
-        .boxed();
-    *chunks = stream_outcome::reporting_outcome(
-        gateway,
-        &attempt.deployment,
-        unreported,
-        read,
-        recorded.cost.clone(),
-    );
+    observed_stream::stage_in_place(chunks, read, |observed| {
+        observed
+            .on_block(|block| {
+                if let Some(event) = &block.event {
+                    A::keep_event(&event.data);
+                }
+            })
+            .with(stream_outcome::reporting_outcome(
+                gateway,
+                &attempt.deployment,
+                recorded.cost.clone(),
+            ))
+    });
     Ok(Served {
         deferred: true,
         ..Served::new((output, recorded), 0)

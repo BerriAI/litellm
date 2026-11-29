@@ -13,6 +13,7 @@ mod headers;
 mod hooks;
 pub mod messages;
 mod model_restamp;
+mod observed_stream;
 mod ocr;
 mod pricing;
 mod rate_limited;
