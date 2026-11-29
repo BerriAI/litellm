@@ -4989,6 +4989,7 @@ dependencies = [
  "fancy-regex 0.19.2",
  "proptest",
  "regex",
+ "regex-automata",
  "rstest",
  "serde_json",
 ]

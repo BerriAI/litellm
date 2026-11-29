@@ -1,5 +1,6 @@
 use std::{borrow::Cow, fmt, ops::Range};
 
+use aho_corasick::AhoCorasick;
 use fancy_regex::{NoExpand, Regex};
 
 pub const REDACTED: &str = "REDACTED";
@@ -7,28 +8,93 @@ pub const REDACTED: &str = "REDACTED";
 #[cfg(test)]
 const DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH: usize = 16;
 
-fn secret_patterns(minimum_custom_key_length: usize) -> String {
+/// How a secret pattern is searched for.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// No lookaround, so it runs on the regex crate's automata in one set with every other plain pattern.
+    Plain,
+    /// Written with lookaround, and searched on the regex crate's automata as `pattern`: the same matches with each
+    /// lookaround matched as `before` bytes ahead of the match or `after` bytes behind it, which are then left out.
+    /// With a gate it is only searched in text holding one of the gate's literals.
+    Rewritten {
+        pattern: &'static str,
+        before: usize,
+        after: usize,
+        gate: Option<Gate>,
+    },
+    /// Written with lookaround the automata cannot run, so it runs on `fancy_regex`'s backtracking matcher, and only
+    /// in text holding one of the gate's literals.
+    Around(Gate),
+}
+
+/// Literals of which every match of a pattern holds one, whatever the letters' case.
+type Gate = &'static [&'static str];
+
+/// A pattern written after `(?<=[?&])`, which matches the `?` or `&` instead.
+const fn after_query(pattern: &'static str) -> Shape {
+    Shape::Rewritten {
+        pattern,
+        before: 1,
+        after: 0,
+        gate: None,
+    }
+}
+
+/// The secret patterns in the order they take precedence: where two match at the same place the first one wins.
+fn secret_patterns(minimum_custom_key_length: usize) -> Vec<(Cow<'static, str>, Shape)> {
     let sk_suffix_length = minimum_custom_key_length.saturating_sub("sk-".len());
-    [
-        r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----",
-        r"\bya29\.[A-Za-z0-9_.~+/-]+",
-        r#"(?:client_secret|azure_password|azure_username)\s+[^\s,'"})\]{}>]+"#,
-        r"(?:AKIA|ASIA)[0-9A-Z]{16}",
-        r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*",
-        r"Basic\s+[A-Za-z0-9+/]{10,}={0,2}",
-        &format!(r"sk-[A-Za-z0-9\-_]{{{sk_suffix_length},}}"),
-        r#"(?<=[?&])(?:api[_-]?key|\w*(?:token|password|passwd|client_secret|secret_key|_secret))=[^\s&'"]+"#,
-        r#"(?:api[_-]?key)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]{8,}"#,
-        r#"(?:x-api-key|api-key)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
-        r"x-ak-[A-Za-z0-9\-_]{20,}",
-        r"AIza[0-9A-Za-z\-_]{35}",
-        r#"(?<=[?&])key=[^\s&'"]{8,}"#,
-        r#"(?:^|(?<=\W))\w*(?:password|passwd|client_secret|secret_key|_secret)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
-        r#"(?<=://)[^\s'":]{0,4096}:[^\s'"]{1,4096}(?=@)"#,
-        r"dapi[0-9a-f]{32}",
-        r#"litellm\.[A-Za-z0-9_]*_key['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
-        r#"private_key['"]?\s*[:=]\s*['"]?(?:-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----|[^\s,'"})\]{}>]+)"#,
-        concat!(
+    let plain = |pattern: &'static str| (Cow::Borrowed(pattern), Shape::Plain);
+    vec![
+        plain(r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----"),
+        plain(r"\bya29\.[A-Za-z0-9_.~+/-]+"),
+        plain(r#"(?:client_secret|azure_password|azure_username)\s+[^\s,'"})\]{}>]+"#),
+        plain(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+        plain(r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*"),
+        plain(r"Basic\s+[A-Za-z0-9+/]{10,}={0,2}"),
+        (
+            Cow::Owned(format!(r"sk-[A-Za-z0-9\-_]{{{sk_suffix_length},}}")),
+            Shape::Plain,
+        ),
+        (
+            Cow::Borrowed(
+                r#"(?<=[?&])(?:api[_-]?key|\w*(?:token|password|passwd|client_secret|secret_key|_secret))=[^\s&'"]+"#,
+            ),
+            after_query(
+                r#"[?&](?:api[_-]?key|\w*(?:token|password|passwd|client_secret|secret_key|_secret))=[^\s&'"]+"#,
+            ),
+        ),
+        plain(r#"(?:api[_-]?key)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]{8,}"#),
+        plain(r#"(?:x-api-key|api-key)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#),
+        plain(r"x-ak-[A-Za-z0-9\-_]{20,}"),
+        plain(r"AIza[0-9A-Za-z\-_]{35}"),
+        (
+            Cow::Borrowed(r#"(?<=[?&])key=[^\s&'"]{8,}"#),
+            after_query(r#"[?&]key=[^\s&'"]{8,}"#),
+        ),
+        (
+            Cow::Borrowed(
+                r#"(?:^|(?<=\W))\w*(?:password|passwd|client_secret|secret_key|_secret)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
+            ),
+            // Every match starts with a word character, so "at the start or after a non-word character" is a word
+            // boundary.
+            Shape::Rewritten {
+                pattern: r#"\b\w*(?:password|passwd|client_secret|secret_key|_secret)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
+                before: 0,
+                after: 0,
+                gate: Some(&["passw", "client_secret", "secret_key", "_secret"]),
+            },
+        ),
+        (
+            Cow::Borrowed(r#"(?<=://)[^\s'":]{0,4096}:[^\s'"]{1,4096}(?=@)"#),
+            // Its bounded repeats make an automaton past the regex crate's size limit.
+            Shape::Around(&["://"]),
+        ),
+        plain(r"dapi[0-9a-f]{32}"),
+        plain(r#"litellm\.[A-Za-z0-9_]*_key['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#),
+        plain(
+            r#"private_key['"]?\s*[:=]\s*['"]?(?:-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----|[^\s,'"})\]{}>]+)"#,
+        ),
+        plain(concat!(
             r"(?:master_key|xai_key|database_url|db_url|connection_string|",
             r"aws_secret_access_key|aws_session_token|aws_access_key_id|s3_secret_access_key|s3_access_key_id|",
             r"signing_key|encryption_key|",
@@ -37,17 +103,235 @@ fn secret_patterns(minimum_custom_key_length: usize) -> String {
             r"database_connection_string|",
             r"huggingface_token|jwt_secret)",
             r#"['"]?\s*[:=]\s*['"]?(?:(?:Bearer|Basic)\s+)?[^\s,'"})\]{}>]+"#,
+        )),
+        (
+            Cow::Borrowed(concat!(
+                r#"\bauthorization['"]\s*[:=]\s*['"]?"#,
+                r#"(?!(?:null|None|true|false)(?![^\s,'"})\]{}>])|(?:(?:Bearer|Basic)\s+)?[^\s,'"})\]{}>]*\*{3})"#,
+                r#"(?:(?:Bearer|Basic)\s+)?[^\s,'"})\]{}>]+"#,
+            )),
+            Shape::Around(&["authorization"]),
         ),
-        concat!(
-            r#"\bauthorization['"]\s*[:=]\s*['"]?"#,
-            r#"(?!(?:null|None|true|false)(?![^\s,'"})\]{}>])|(?:(?:Bearer|Basic)\s+)?[^\s,'"})\]{}>]*\*{3})"#,
-            r#"(?:(?:Bearer|Basic)\s+)?[^\s,'"})\]{}>]+"#,
+        plain(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"),
+        (
+            Cow::Borrowed(r"(?<=[?&])sig=[A-Za-z0-9%+/=]+"),
+            after_query(r"[?&]sig=[A-Za-z0-9%+/=]+"),
         ),
-        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*",
-        r"(?<=[?&])sig=[A-Za-z0-9%+/=]+",
-        r#"\{[^{}]*"type"\s*:\s*"service_account"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"#,
+        plain(r#"\{[^{}]*"type"\s*:\s*"service_account"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"#),
     ]
-    .join("|")
+}
+
+/// Letters outside ASCII that match an ASCII letter of a gate's literal when case is ignored: KELVIN SIGN for `k`
+/// and LATIN SMALL LETTER LONG S for `s`. Text holding one opens every gate, since the literal search reads ASCII.
+const FOLDS_TO_ASCII: [char; 2] = ['\u{212A}', '\u{017F}'];
+
+/// The secret patterns, searched in units on two engines with the match order of one alternation of them all.
+#[derive(Clone, Debug)]
+struct Patterns {
+    units: Vec<Engine>,
+    /// The units every text is searched with, as a bit per unit.
+    ungated: u64,
+    /// Every gate's literals, ASCII case ignored. A literal's pattern id indexes `opens`.
+    gates: AhoCorasick,
+    /// The units a gate literal opens.
+    opens: Vec<u64>,
+}
+
+#[derive(Clone, Debug)]
+enum Engine {
+    /// Patterns searched at once, each matching `before` bytes ahead of what it finds and `after` bytes behind it. A
+    /// match's pattern id indexes `precedence`.
+    Automata {
+        regex: regex_automata::meta::Regex,
+        precedence: Vec<usize>,
+        before: usize,
+        after: usize,
+    },
+    Backtracking {
+        regex: Regex,
+        precedence: usize,
+    },
+}
+
+/// The next match of a unit at or after some offset: its range and the precedence of its pattern, or that there is
+/// none.
+type Next = Option<(Range<usize>, usize)>;
+
+impl Engine {
+    fn next(&self, text: &str, from: usize) -> fancy_regex::Result<Next> {
+        Ok(match self {
+            Self::Automata {
+                regex,
+                precedence,
+                before,
+                after,
+            } => regex
+                .search(&regex_automata::Input::new(text).range(from.saturating_sub(*before)..))
+                .map(|found| {
+                    (
+                        found.start() + before..found.end() - after,
+                        precedence[found.pattern().as_usize()],
+                    )
+                }),
+            Self::Backtracking { regex, precedence } => regex
+                .find_from_pos(text, from)?
+                .map(|found| (found.range(), *precedence)),
+        })
+    }
+}
+
+/// Patterns that share an automaton: their trim and gate, and each one with its precedence.
+struct Group {
+    trim: (usize, usize),
+    gate: Option<Gate>,
+    patterns: Vec<(Cow<'static, str>, usize)>,
+}
+
+impl Patterns {
+    fn new(patterns: Vec<(Cow<'static, str>, Shape)>) -> Self {
+        let mut groups: Vec<Group> = Vec::new();
+        let mut around = Vec::new();
+        for (precedence, (pattern, shape)) in patterns.into_iter().enumerate() {
+            let (searched, trim, gate) = match shape {
+                Shape::Plain => (pattern, (0, 0), None),
+                Shape::Rewritten {
+                    pattern,
+                    before,
+                    after,
+                    gate,
+                } => (Cow::Borrowed(pattern), (before, after), gate),
+                Shape::Around(gate) => {
+                    around.push((pattern, precedence, gate));
+                    continue;
+                }
+            };
+            // A Unicode word boundary keeps a set of patterns off the DFA, so a pattern holding one is searched
+            // alone, where a literal in it is found first. A gated pattern is searched alone so that its gate closes
+            // only it.
+            let shares = gate.is_none() && !searched.contains(r"\b");
+            match groups
+                .iter_mut()
+                .find(|group| shares && group.gate.is_none() && group.trim == trim)
+            {
+                Some(group) => group.patterns.push((searched, precedence)),
+                None => groups.push(Group {
+                    trim,
+                    gate,
+                    patterns: vec![(searched, precedence)],
+                }),
+            }
+        }
+
+        let mut units = Vec::new();
+        let mut gated = Vec::new();
+        for group in groups {
+            if let Some(gate) = group.gate {
+                gated.push((units.len(), gate));
+            }
+            let (searched, precedence): (Vec<_>, Vec<_>) = group.patterns.into_iter().unzip();
+            units.push(Engine::Automata {
+                regex: regex_automata::meta::Regex::builder()
+                    .syntax(regex_automata::util::syntax::Config::new().case_insensitive(true))
+                    .build_many(&searched)
+                    .expect("secret redaction patterns compile"),
+                precedence,
+                before: group.trim.0,
+                after: group.trim.1,
+            });
+        }
+        for (pattern, precedence, gate) in around {
+            gated.push((units.len(), gate));
+            units.push(Engine::Backtracking {
+                regex: Regex::new(&format!("(?i){pattern}"))
+                    .expect("secret redaction patterns compile"),
+                precedence,
+            });
+        }
+        assert!(units.len() <= 64, "a gate opens at most 64 units");
+
+        let mut literals: Vec<&str> = Vec::new();
+        let mut opens = Vec::new();
+        let mut ungated = u64::MAX >> (64 - units.len());
+        for (unit, gate) in gated {
+            ungated &= !(1 << unit);
+            for literal in gate {
+                match literals.iter().position(|known| known == literal) {
+                    Some(known) => opens[known] |= 1 << unit,
+                    None => {
+                        literals.push(literal);
+                        opens.push(1 << unit);
+                    }
+                }
+            }
+        }
+        Self {
+            units,
+            ungated,
+            gates: AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(&literals)
+                .expect("gate literals build"),
+            opens,
+        }
+    }
+
+    /// The units that can match somewhere in `text`.
+    fn opened(&self, text: &str) -> u64 {
+        if !text.is_ascii() && text.contains(FOLDS_TO_ASCII) {
+            return u64::MAX;
+        }
+        let all = u64::MAX >> (64 - self.units.len());
+        let mut open = self.ungated;
+        for found in self.gates.find_overlapping_iter(text) {
+            open |= self.opens[found.pattern().as_usize()];
+            if open == all {
+                break;
+            }
+        }
+        open
+    }
+
+    /// Every match in `text`, in order and apart, as one alternation of the patterns would find them: the leftmost
+    /// match, and of those starting there the one whose pattern comes first.
+    fn cuts(&self, text: &str) -> fancy_regex::Result<Vec<Range<usize>>> {
+        let open = self.opened(text);
+        let mut next: Vec<Option<Next>> = (0..self.units.len())
+            .map(|unit| (open & (1 << unit) == 0).then_some(None))
+            .collect();
+        let mut cuts = Vec::new();
+        let mut from = 0;
+        while from <= text.len() {
+            for (unit, next) in self.units.iter().zip(&mut next) {
+                if stale(next, from) {
+                    *next = Some(unit.next(text, from)?);
+                }
+            }
+            let first = next
+                .iter()
+                .filter_map(|next| next.clone().flatten())
+                .min_by_key(|(range, precedence)| (range.start, *precedence));
+            let Some((range, _)) = first else {
+                break;
+            };
+            from = if range.is_empty() {
+                range.end + text[range.end..].chars().next().map_or(1, char::len_utf8)
+            } else {
+                range.end
+            };
+            cuts.push(range);
+        }
+        Ok(cuts)
+    }
+}
+
+/// Whether a unit's next match has to be searched for again from `from`. A match found from an earlier offset that
+/// starts at or after `from` is still the next one, and a unit with no match left has none later either.
+fn stale(next: &Option<Next>, from: usize) -> bool {
+    match next {
+        None => true,
+        Some(None) => false,
+        Some(Some((range, _))) => range.start < from,
+    }
 }
 
 /// Text as it reads with its secrets redacted: the text itself and the ranges of it that are written as `REDACTED`.
@@ -129,17 +413,13 @@ impl fmt::Display for Redacted<'_> {
 
 #[derive(Clone, Debug)]
 pub struct SecretRedactor {
-    pattern: Regex,
+    patterns: Patterns,
     internal_pattern: Regex,
 }
 
 impl SecretRedactor {
     pub fn new(minimum_custom_key_length: usize) -> Self {
-        let pattern = Regex::new(&format!(
-            "(?i){}",
-            secret_patterns(minimum_custom_key_length)
-        ))
-        .expect("secret redaction patterns compile");
+        let patterns = Patterns::new(secret_patterns(minimum_custom_key_length));
         let internal_pattern = Regex::new(concat!(
             r#"(?i)/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
             r#"[A-Za-z]:\\[^\s'"\)\]}>,]+|"#,
@@ -149,7 +429,7 @@ impl SecretRedactor {
         ))
         .expect("internal detail patterns compile");
         Self {
-            pattern,
+            patterns,
             internal_pattern,
         }
     }
@@ -168,12 +448,7 @@ impl SecretRedactor {
     /// Where `value` holds secrets, as a view over it that writes `REDACTED` over each one. Nothing is copied, and
     /// a value with no secret in it is written as it is.
     pub fn find<'a>(&self, value: &'a str) -> fancy_regex::Result<Redacted<'a>> {
-        let cuts = self
-            .pattern
-            .find_iter(value)
-            .map(|found| found.map(|found| found.range()))
-            .collect::<fancy_regex::Result<Vec<_>>>()?;
-        Ok(Redacted::new(value, cuts))
+        Ok(Redacted::new(value, self.patterns.cuts(value)?))
     }
 
     pub fn try_redact_structured(
@@ -298,10 +573,19 @@ mod tests {
         ));
     }
 
-    /// The redaction every caller got before the view: each match replaced in place.
-    fn replaced(redactor: &SecretRedactor, input: &str) -> String {
-        redactor
-            .pattern
+    /// The patterns as every caller got them before the split: one alternation on the backtracking matcher.
+    static JOINED: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        let joined = secret_patterns(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH)
+            .into_iter()
+            .map(|(pattern, _)| pattern)
+            .collect::<Vec<_>>()
+            .join("|");
+        Regex::new(&format!("(?i){joined}")).unwrap()
+    });
+
+    /// The redaction every caller got before the view and the split: each match of the alternation replaced in place.
+    fn replaced(_: &SecretRedactor, input: &str) -> String {
+        JOINED
             .try_replacen(input, 0, NoExpand(REDACTED))
             .unwrap()
             .into_owned()
@@ -373,6 +657,19 @@ mod tests {
         "\"type\": \"service_account\"",
         "ключ",
         "✓",
+        "\u{212A}",
+        "\u{017F}",
+        "pa\u{017F}\u{017F}word",
+        "secret_\u{212A}ey",
+        "x-api-\u{212A}ey: ",
+        "@",
+        "é",
+        "ß",
+        "٣",
+        "?api_key=",
+        "&key=",
+        "&sig=",
+        "db_password=",
     ];
 
     /// Compiling the patterns takes longer than matching, so the generated cases share one redactor.
