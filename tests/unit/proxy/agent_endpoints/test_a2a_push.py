@@ -1,4 +1,3 @@
-import json
 import socket
 from collections.abc import Mapping
 from contextlib import ExitStack
@@ -10,8 +9,11 @@ import httpx
 import pytest
 import respx
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.a2a_push import (
     push_router,
@@ -21,6 +23,7 @@ from litellm.proxy.agent_endpoints.a2a_push import (
 from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
 
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _MASTER_KEY: Final = "sk-push-master"
 _CLIENT_HOOK: Final = "https://1.1.1.1/hook"
 _AGENT_URL: Final = "http://backend-agent:10001"
@@ -34,7 +37,7 @@ _CLIENT_CONFIG: Final = {
 
 
 @pytest.fixture(autouse=True)
-def _proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt")
 
@@ -247,6 +250,14 @@ async def _add_proxy_data(data: dict[str, object], **kwargs: object) -> dict[str
     return {**data, "proxy_server_request": {"url": "http://proxy.test", "method": "POST", "headers": {}, "body": {}}}
 
 
+def _field(document: object, *path: str) -> object:
+    if not path:
+        return document
+    mapping: Final = as_str_mapping(document)
+    assert mapping is not None, document
+    return _field(mapping[path[0]], *path[1:])
+
+
 async def _invoke(method: str, params: Mapping[str, object]) -> object:
     from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 
@@ -268,7 +279,7 @@ async def _invoke(method: str, params: Mapping[str, object]) -> object:
                 new=AsyncMock(side_effect=_add_proxy_data),
             )
         )
-        stack.enter_context(patch("litellm.proxy.proxy_server.general_settings", {}))
+        stack.enter_context(patch("litellm.proxy.proxy_server.general_settings", dict[str, object]()))
         stack.enter_context(patch("litellm.proxy.proxy_server.proxy_config", MagicMock()))
         return await invoke_agent_a2a(
             agent_id="agent-1",
@@ -278,10 +289,11 @@ async def _invoke(method: str, params: Mapping[str, object]) -> object:
         )
 
 
-def _assert_agent_got_the_proxy_route(forwarded: Mapping[str, object]) -> None:
-    assert forwarded["url"] == _PUSH_URL
-    assert "authentication" not in forwarded
-    token: Final = forwarded["token"]
+def _assert_agent_got_the_proxy_route(forwarded: object) -> None:
+    config: Final = as_str_mapping(forwarded)
+    assert config is not None, forwarded
+    assert {key: value for key, value in config.items() if key != "token"} == {"id": "cfg-1", "url": _PUSH_URL}
+    token: Final = config["token"]
     assert isinstance(token, str)
     assert not any(secret in token for secret in ("1.1.1.1", "client-token", "client-secret"))
 
@@ -291,7 +303,7 @@ async def test_set_gives_the_agent_the_proxy_route_and_shows_the_client_its_own_
     respx_mock: respx.MockRouter,
 ):
     def echo_config(request: httpx.Request) -> httpx.Response:
-        sent: Final = json.loads(request.content)
+        sent: Final = _JSON_OBJECT.validate_json(request.content)
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": sent["id"], "result": sent["params"]})
 
     upstream: Final = respx_mock.post(_AGENT_URL).mock(side_effect=echo_config)
@@ -301,9 +313,10 @@ async def test_set_gives_the_agent_the_proxy_route_and_shows_the_client_its_own_
     )
 
     _assert_agent_got_the_proxy_route(
-        json.loads(upstream.calls.last.request.content)["params"]["pushNotificationConfig"]
+        _field(_JSON_OBJECT.validate_json(upstream.calls.last.request.content), "params", "pushNotificationConfig")
     )
-    assert json.loads(response.body)["result"]["pushNotificationConfig"] == {
+    assert isinstance(response, JSONResponse)
+    assert _field(_JSON_OBJECT.validate_json(bytes(response.body)), "result", "pushNotificationConfig") == {
         "id": "cfg-1",
         "url": _CLIENT_HOOK,
         "token": "client-token",
@@ -344,5 +357,11 @@ async def test_inline_push_config_on_message_send_reaches_the_agent_as_the_proxy
         },
     )
 
-    forwarded: Final = json.loads(upstream.calls.last.request.content)["params"]["configuration"]
-    _assert_agent_got_the_proxy_route(forwarded["pushNotificationConfig"])
+    _assert_agent_got_the_proxy_route(
+        _field(
+            _JSON_OBJECT.validate_json(upstream.calls.last.request.content),
+            "params",
+            "configuration",
+            "pushNotificationConfig",
+        )
+    )

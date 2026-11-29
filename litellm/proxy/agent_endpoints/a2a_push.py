@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token, encrypt_bearer_token
@@ -125,11 +126,13 @@ def _open(token: str) -> _PushTarget | None:
 
 
 def _restore(value: object, key_hash: str | None) -> object:
-    if isinstance(value, list):
-        return [_restore(item, key_hash) for item in value]
-    if not isinstance(value, dict):
+    listed: Final = as_object_list(value)
+    if listed is not None:
+        return [_restore(item, key_hash) for item in listed]
+    mapping: Final = as_str_mapping(value)
+    if mapping is None:
         return value
-    restored: Final = {key: _restore(item, key_hash) for key, item in value.items()}
+    restored: Final = {key: _restore(item, key_hash) for key, item in mapping.items()}
     token: Final = restored.get("token")
     target: Final = _open(token) if isinstance(token, str) else None
     if target is None:
@@ -184,7 +187,9 @@ async def _key_may_use_agent(target: _PushTarget) -> bool:
 
 
 async def _post_to_client(target: _PushTarget, body: bytes) -> int | None:
-    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.llms.custom_httpx.http_handler import (
+        get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params arg is a bare dict in http_handler
+    )
     from litellm.types.llms.custom_http import httpxSpecialProvider
 
     try:
@@ -198,9 +203,9 @@ async def _post_to_client(target: _PushTarget, body: bytes) -> int | None:
         **({NOTIFICATION_TOKEN_HEADER: target.token} if target.token else {}),
         **({"Authorization": target.authorization} if target.authorization else {}),
     }
-    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.A2A, params={"timeout": 30.0}).client
+    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.A2A).client
     try:
-        response: Final = await client.post(url, content=body, headers=headers, follow_redirects=False)
+        response: Final = await client.post(url, content=body, headers=headers, follow_redirects=False, timeout=30.0)
     except httpx.HTTPError as e:
         verbose_proxy_logger.warning("A2A push: client webhook unreachable: %s", e)
         return None
