@@ -291,6 +291,16 @@ impl Patterns {
         open
     }
 
+    fn is_match(&self, text: &str) -> fancy_regex::Result<bool> {
+        let open = self.opened(text);
+        for (index, unit) in self.units.iter().enumerate() {
+            if open & (1 << index) != 0 && unit.next(text, 0)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Every match in `text`, in order and apart, as one alternation of the patterns would find them: the leftmost
     /// match, and of those starting there the one whose pattern comes first.
     fn cuts(&self, text: &str) -> fancy_regex::Result<Vec<Range<usize>>> {
@@ -365,6 +375,14 @@ impl<'a> Redacted<'a> {
         Self {
             text,
             cuts: Vec::new(),
+        }
+    }
+
+    /// The text redacted whole, written as one `REDACTED`.
+    fn whole(text: &'a str) -> Self {
+        Self {
+            text,
+            cuts: std::iter::once(0..text.len()).collect(),
         }
     }
 
@@ -456,15 +474,25 @@ impl SecretRedactor {
         key: Option<&str>,
         value: &str,
     ) -> fancy_regex::Result<String> {
-        let scrubbed = self.try_redact(value)?;
-        if scrubbed != value || key.is_none() {
-            return Ok(scrubbed.into_owned());
-        }
-        let rendered = format!("'{}': '{value}'", key.unwrap_or_default());
-        Ok(if self.try_redact(&rendered)? != rendered {
-            REDACTED.to_owned()
+        self.find_structured(key, value)
+            .map(|found| found.into_cow().into_owned())
+    }
+
+    /// Where `value` holds secrets when it is logged under `key`: the secrets in it, or, when it holds none but
+    /// reads as one beside its key, such as any value under `api_key`, all of it.
+    pub fn find_structured<'a>(
+        &self,
+        key: Option<&str>,
+        value: &'a str,
+    ) -> fancy_regex::Result<Redacted<'a>> {
+        let found = self.find(value)?;
+        let Some(key) = key.filter(|_| found.is_clean()) else {
+            return Ok(found);
+        };
+        Ok(if self.patterns.is_match(&format!("'{key}': '{value}'"))? {
+            Redacted::whole(value)
         } else {
-            value.to_owned()
+            found
         })
     }
 
@@ -689,6 +717,17 @@ mod tests {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(2048))]
 
         #[test]
+        fn the_structured_view_matches_redacting_beside_the_key_on_any_text(
+            key in proptest::option::of(proptest::sample::select(KEYS)),
+            value in text(),
+        ) {
+            proptest::prop_assert_eq!(
+                REDACTOR.find_structured(key, &value).unwrap().to_string(),
+                replaced_beside_key(key, &value)
+            );
+        }
+
+        #[test]
         fn the_view_matches_replacing_in_place_on_any_text(input in text()) {
             let redactor = &*REDACTOR;
 
@@ -711,6 +750,55 @@ mod tests {
             );
         }
     }
+
+    /// The structured view writes what redacting the value, and then the value beside its key, wrote before it.
+    #[rstest::rstest]
+    #[case::secret_value(Some("note"), "Bearer abcdefghijklmnop")]
+    #[case::secret_key_name(Some("api_key"), "abcdefghij")]
+    #[case::short_value_under_a_secret_key_name(Some("api_key"), "abc")]
+    #[case::password_key_name(Some("db_password"), "hunter2")]
+    #[case::empty_value_under_a_secret_key_name(Some("master_key"), "")]
+    #[case::plain(Some("model"), "gpt-4o")]
+    #[case::no_key(None, "plain text")]
+    fn the_structured_view_writes_what_redacting_beside_the_key_wrote(
+        #[case] key: Option<&str>,
+        #[case] value: &str,
+    ) {
+        assert_eq!(
+            REDACTOR.find_structured(key, value).unwrap().to_string(),
+            replaced_beside_key(key, value)
+        );
+    }
+
+    /// What redacting a value logged under a key wrote before the view.
+    fn replaced_beside_key(key: Option<&str>, value: &str) -> String {
+        let scrubbed = replaced(&REDACTOR, value);
+        let Some(key) = key.filter(|_| scrubbed == value) else {
+            return scrubbed;
+        };
+        let rendered = format!("'{key}': '{value}'");
+        if replaced(&REDACTOR, &rendered) != rendered {
+            REDACTED.to_owned()
+        } else {
+            value.to_owned()
+        }
+    }
+
+    const KEYS: &[&str] = &[
+        "model",
+        "api_key",
+        "x-api-key",
+        "db_password",
+        "client_secret",
+        "authorization",
+        "Authorization",
+        "access_token",
+        "litellm.openai_key",
+        "private_key",
+        "url",
+        "messages",
+        "",
+    ];
 
     #[test]
     fn sk_threshold_follows_the_minimum_custom_key_length() {
