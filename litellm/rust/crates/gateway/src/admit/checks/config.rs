@@ -608,6 +608,10 @@ mod tests {
         "general_settings:\n  encryption_algorithm: aes-256-gcm\n  future_setting: true\n",
         "general_settings.future_setting"
     )]
+    #[case::a_safeguards_classifier_the_proxy_runs(
+        "general_settings:\n  safeguards_classifier_model: gpt-classifier\n",
+        "general_settings.safeguards_classifier_model"
+    )]
     #[case::a_pre_call_check_the_host_runs(
         "router_settings:\n  optional_pre_call_checks: [enforce_model_rate_limits, prompt_caching]\n",
         "router_settings.optional_pre_call_checks"
