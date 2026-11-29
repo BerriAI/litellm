@@ -1119,7 +1119,12 @@ def test_a_retired_creators_billed_cost_reaches_its_own_langfuse_project(gateway
 def test_a_creator_whose_langfuse_keys_resolve_to_nothing_is_still_billed_once(gateway: Gateway) -> None:
     unset: Final = f"os.environ/INTEGRATION_UNSET_LANGFUSE_{uuid.uuid4().hex.upper()}"
     with wire_server(langfuse_sink) as wire, gateway.scenario() as scenario:
-        key: Final = scenario.key(metadata=_logging_to(wire.url, langfuse_public_key=unset, langfuse_secret_key=unset))
+        key: Final = scenario.key()
+        legacy_metadata: Final = _logging_to(wire.url, langfuse_public_key=unset, langfuse_secret_key=unset)
+        write_rows(
+            'UPDATE "LiteLLM_VerificationToken" SET metadata = %s::jsonb WHERE token = %s',
+            (json.dumps(legacy_metadata), hashed(key)),
+        )
         upstream: Final = scripted_upstream(scenario, background_routes("completed"))
         response_id: Final = create_background_response(scenario, key, upstream.model)
         reads: Final = tuple(read_response(gateway, key, response_id) for _ in range(READS))
