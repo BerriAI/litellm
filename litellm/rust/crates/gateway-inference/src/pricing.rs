@@ -262,10 +262,11 @@ fn sets_prices(fields: &Map<String, Value>, wire: &EntryWire) -> bool {
 }
 
 /// What a call to `deployment` is priced with. `None`, so the call goes unpriced, for one Python
-/// prices another way: custom pricing in its params or `model_info`, a `pricing_provider`, or a
-/// Bedrock `model_id`. A Vertex AI deployment prices in the location the call is sent to, and a
-/// Bedrock Mantle one in its Mantle region, as Python's `resolve_vertex_location_for_cost` and
-/// `_resolve_mantle_region_for_cost` resolve them, with `env_lookup` as the environment.
+/// prices another way: off-peak rates in its `model_info`, a `pricing_provider`, or a Bedrock
+/// `model_id`. One with prices of its own in its params or `model_info` is priced from the row the
+/// router registered under its id. A Vertex AI deployment prices in the location the call is sent
+/// to, and a Bedrock Mantle one in its Mantle region, as Python's `resolve_vertex_location_for_cost`
+/// and `_resolve_mantle_region_for_cost` resolve them, with `env_lookup` as the environment.
 pub(crate) fn identity(
     deployment: &Deployment,
     catalog: &Catalog,
@@ -275,14 +276,16 @@ pub(crate) fn identity(
     let model_info = &deployment.model_info.raw;
     let set = |value: Option<&Value>| value.is_some_and(|value| !value.is_null());
     let model_info_prices = EntryWire::read(model_info);
-    let custom = sets_prices(
-        &deployment.raw_params,
-        &EntryWire::read(&deployment.raw_params),
-    ) || sets_prices(model_info, &model_info_prices)
-        || model_info_prices.off_peak.is_some();
-    if custom || set(params.extra.get("model_id")) || set(model_info.get("pricing_provider")) {
+    if model_info_prices.off_peak.is_some()
+        || set(params.extra.get("model_id"))
+        || set(model_info.get("pricing_provider"))
+    {
         return None;
     }
+    let custom_pricing = sets_prices(
+        &deployment.raw_params,
+        &EntryWire::read(&deployment.raw_params),
+    ) || sets_prices(model_info, &model_info_prices);
     let regional = regional(deployment);
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
     Some(PricingIdentity {
@@ -305,6 +308,7 @@ pub(crate) fn identity(
             _ => None,
         },
         data_residency: text(params.extra.get("data_residency")),
+        custom_pricing,
     })
 }
 
@@ -322,7 +326,7 @@ impl CostMapPricing {
 
 #[cfg(test)]
 mod tests {
-    use litellm_cost::query::{Modalities, TokenUsage, WebSearchUse};
+    use litellm_cost::query::{CacheReads, Modalities, TokenUsage, WebSearchUse};
     use litellm_model_catalog::IntegrityLimits;
     use rstest::rstest;
     use serde_json::json;
@@ -587,26 +591,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_cost_map_priced_deployment(json!({}), json!({}), Some(None))]
-    #[case::a_base_model_in_its_params(json!({"base_model": "claude-opus-5-5"}), json!({}), Some(Some("claude-opus-5-5")))]
-    #[case::a_base_model_in_its_model_info(json!({}), json!({"base_model": "claude-opus-5-5"}), Some(Some("claude-opus-5-5")))]
-    #[case::custom_pricing_in_its_params(json!({"input_cost_per_token": 0.000001}), json!({}), None)]
-    #[case::custom_pricing_in_its_model_info(json!({}), json!({"output_cost_per_token": 0.000002}), None)]
+    #[case::a_cost_map_priced_deployment(json!({}), json!({}), Some((None, false)))]
+    #[case::a_base_model_in_its_params(json!({"base_model": "claude-opus-5-5"}), json!({}), Some((Some("claude-opus-5-5"), false)))]
+    #[case::a_base_model_in_its_model_info(json!({}), json!({"base_model": "claude-opus-5-5"}), Some((Some("claude-opus-5-5"), false)))]
+    #[case::custom_pricing_in_its_params(json!({"input_cost_per_token": 0.000001}), json!({}), Some((None, true)))]
+    #[case::custom_pricing_in_its_model_info(json!({}), json!({"output_cost_per_token": 0.000002}), Some((None, true)))]
     #[case::off_peak_pricing_in_its_model_info(json!({}), json!({"off_peak_pricing": {}}), None)]
-    #[case::off_peak_pricing_in_its_params(json!({"off_peak_pricing": {}}), json!({}), Some(None))]
-    #[case::a_flex_image_output_rate(json!({"output_cost_per_image_token_flex": 0.000001}), json!({}), None)]
-    #[case::a_band_and_tier_combination(json!({}), json!({"input_cost_per_token_above_512k_tokens_priority": 0.000001}), None)]
-    #[case::tiered_pricing(json!({"tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 0.000001}]}), json!({}), None)]
-    #[case::an_uplift_multiplier(json!({}), json!({"fedramp_uplift_multiplier": 1.2}), None)]
-    #[case::a_cache_hit_rate(json!({"input_cost_per_token_cache_hit": 0.000001}), json!({}), None)]
-    #[case::a_rate_the_cost_map_has_no_meter_for(json!({}), json!({"search_queries_cost_per_query": 0.01}), None)]
-    #[case::a_custom_pricing_key_left_unset(json!({"input_cost_per_token": null}), json!({}), Some(None))]
+    #[case::off_peak_pricing_in_its_params(json!({"off_peak_pricing": {}}), json!({}), Some((None, false)))]
+    #[case::a_flex_image_output_rate(json!({"output_cost_per_image_token_flex": 0.000001}), json!({}), Some((None, true)))]
+    #[case::a_band_and_tier_combination(json!({}), json!({"input_cost_per_token_above_512k_tokens_priority": 0.000001}), Some((None, true)))]
+    #[case::tiered_pricing(json!({"tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 0.000001}]}), json!({}), Some((None, true)))]
+    #[case::an_uplift_multiplier(json!({}), json!({"fedramp_uplift_multiplier": 1.2}), Some((None, true)))]
+    #[case::a_cache_hit_rate(json!({"input_cost_per_token_cache_hit": 0.000001}), json!({}), Some((None, true)))]
+    #[case::a_rate_the_cost_map_has_no_meter_for(json!({}), json!({"search_queries_cost_per_query": 0.01}), Some((None, true)))]
+    #[case::a_custom_pricing_key_left_unset(json!({"input_cost_per_token": null}), json!({}), Some((None, false)))]
     #[case::a_pricing_provider(json!({}), json!({"pricing_provider": "anthropic"}), None)]
     #[case::an_invoked_bedrock_model_id(json!({"model_id": "arn:aws:bedrock:model"}), json!({}), None)]
     fn a_deployment_is_priced_unless_python_prices_it_another_way(
         #[case] params: Value,
         #[case] model_info: Value,
-        #[case] expected: Option<Option<&str>>,
+        #[case] expected: Option<(Option<&str>, bool)>,
     ) {
         let mut params = params.as_object().cloned().unwrap();
         params.insert("model".to_owned(), json!("anthropic/claude-opus-5-5"));
@@ -616,10 +620,50 @@ mod tests {
         assert_eq!(
             identity.as_ref().map(|identity| (
                 identity.deployment_id.as_deref(),
-                identity.base_model.as_deref()
+                identity.base_model.as_deref(),
+                identity.custom_pricing
             )),
-            expected.map(|base_model| (Some("deployment-1"), base_model))
+            expected.map(|(base_model, custom)| (Some("deployment-1"), base_model, custom))
         );
+    }
+
+    /// A deployment's own rates bill its call from the row registered under its id, and the cache
+    /// rate it does not set is its model's
+    #[rstest]
+    fn a_deployment_with_prices_of_its_own_is_billed_at_them() {
+        let listed = br#"{"claude-test-1": {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.01, "cache_read_input_token_cost": 0.0001}}"#;
+        let deployment = deployment(
+            json!({"model": "anthropic/claude-test-1", "api_key": "provider-key"}),
+            json!({"id": "deployment-1", "input_cost_per_token": 0.002, "output_cost_per_token": 0.02}),
+        );
+        let catalog = Catalog::parse(listed).unwrap().value;
+        let identity = identity(&deployment, &catalog, &|_| None).unwrap();
+        let pricing = CostMapPricing::new(
+            Arc::new(ArcSwap::from_pointee(
+                CostMap::read(listed, None, IntegrityLimits::UNCHECKED).unwrap(),
+            )),
+            Arc::new(crate::registrations::DeploymentRegistrations),
+            vec![deployment],
+        );
+        let call = PricedCall {
+            identity,
+            usage: TokenUsage {
+                input: Modalities {
+                    text: 800,
+                    ..Modalities::default()
+                },
+                cache_read: CacheReads {
+                    text: 200,
+                    ..CacheReads::default()
+                },
+                ..call("claude-test-1").usage
+            },
+            ..call("claude-test-1")
+        };
+
+        let receipt = pricing.price(&call).unwrap();
+
+        assert!((receipt.total - (800.0 * 0.002 + 200.0 * 0.0001 + 100.0 * 0.02)).abs() < 1e-9);
     }
 
     #[rstest]
