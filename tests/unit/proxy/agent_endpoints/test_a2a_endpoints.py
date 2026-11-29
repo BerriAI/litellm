@@ -848,6 +848,7 @@ async def test_task_methods_forward_jsonrpc(method: str, params: dict, monkeypat
     from litellm.proxy._types import UserAPIKeyAuth
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt")
+    monkeypatch.setenv("PROXY_BASE_URL", "http://proxy.test")
 
     upstream_response = {
         "jsonrpc": "2.0",
@@ -1748,6 +1749,7 @@ async def test_pascal_method_names_normalize_to_wire_format(
     from litellm.proxy._types import UserAPIKeyAuth
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt")
+    monkeypatch.setenv("PROXY_BASE_URL", "http://proxy.test")
     agent = _make_agent_mock()
     params: Final = (
         {"taskId": "task-1", "url": "https://1.1.1.1/hook"}

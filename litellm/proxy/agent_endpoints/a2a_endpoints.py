@@ -11,7 +11,7 @@ The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM
 """
 
 import json
-from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
@@ -58,7 +58,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
     coerce_keepalive_interval,
     wrap_sse_stream_with_keepalive_pings,
 )
-from litellm.proxy.utils import ProxyLogging, get_custom_url
+from litellm.proxy.utils import ProxyLogging, get_custom_url, get_proxy_base_url
 from litellm.types.utils import all_litellm_params
 
 if TYPE_CHECKING:
@@ -192,14 +192,15 @@ def _served_version(agent: "AgentResponse", request: Request, original_method: s
     return "1.0" if request.headers.get("a2a-version", "").startswith("1.") else "0.3"
 
 
-def _with_sealed_push_config(
-    params: "MessageSendParams", seal: Callable[["PushNotificationConfig"], "PushNotificationConfig"] | None
+async def _with_sealed_push_config(
+    params: "MessageSendParams",
+    seal: Callable[["PushNotificationConfig"], Awaitable["PushNotificationConfig"]] | None,
 ) -> "MessageSendParams":
     configuration: Final = params.configuration
     if seal is None or configuration is None or configuration.push_notification_config is None:
         return params
     sealed: Final = configuration.model_copy(
-        update={"push_notification_config": seal(configuration.push_notification_config)}
+        update={"push_notification_config": await seal(configuration.push_notification_config)}
     )
     return params.model_copy(update={"configuration": sealed})
 
@@ -572,7 +573,7 @@ async def _handle_stream_message(
     request_data: dict[str, object] | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     served_version: A2AVersion = "0.3",
-    seal_push_config: Callable[["PushNotificationConfig"], "PushNotificationConfig"] | None = None,
+    seal_push_config: Callable[["PushNotificationConfig"], Awaitable["PushNotificationConfig"]] | None = None,
 ) -> StreamingResponse:
     """Handle message/stream method via SDK functions.
 
@@ -607,7 +608,9 @@ async def _handle_stream_message(
     use_proxy_hooks = user_api_key_dict is not None and request_data is not None and proxy_logging_obj is not None
 
     try:
-        message_send_params: Final = _with_sealed_push_config(_build_message_send_params(params), seal_push_config)
+        message_send_params: Final = await _with_sealed_push_config(
+            _build_message_send_params(params), seal_push_config
+        )
     except (ValidationError, ValueError) as e:
         invalid_params_message: Final = f"Invalid params: {e}"
 
@@ -908,7 +911,9 @@ async def invoke_agent_a2a(
             seal_push_config,
             agent_id=agent.agent_id,
             key_hash=user_api_key_dict.api_key,
-            push_url=get_custom_url(str(request.base_url), route=f"a2a/{agent.agent_id}/push"),
+            push_url=get_custom_url(str(request.base_url), route=f"a2a/{agent.agent_id}/push")
+            if get_proxy_base_url()
+            else None,
         )
         strict_policy: Final = agent.identity_managed or bool(user_api_key_dict.requires_fresh_policy)
         user_api_key_auth_for_call: Final = await AgentRequestHandler.personal_key_agent_billing_auth(
@@ -1058,7 +1063,7 @@ async def invoke_agent_a2a(
             from a2a.compat.v0_3.types import SendMessageRequest
 
             try:
-                message_send_params: Final = _with_sealed_push_config(
+                message_send_params: Final = await _with_sealed_push_config(
                     _build_message_send_params(_DECODED_JSON.validate_python(params)), seal
                 )
             except (ValidationError, ValueError) as e:
@@ -1145,7 +1150,7 @@ async def invoke_agent_a2a(
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "method": method,
-                "params": seal_task_push_config(params, seal)
+                "params": await seal_task_push_config(params, seal)
                 if method == "tasks/pushNotificationConfig/set"
                 else params,
             }

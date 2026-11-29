@@ -9,7 +9,6 @@ token on every notification, checks the key, and posts the body to the client.
 import asyncio
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
@@ -80,13 +79,19 @@ def _authorization(config: "PushNotificationConfig") -> str | None:
     return f"{auth.schemes[0]} {auth.credentials}"
 
 
-def seal_push_config(
-    config: "PushNotificationConfig", *, agent_id: str, key_hash: str | None, push_url: str
+async def seal_push_config(
+    config: "PushNotificationConfig", *, agent_id: str, key_hash: str | None, push_url: str | None
 ) -> "PushNotificationConfig":
-    """The config the agent gets in place of the client's: it names the proxy's push route instead."""
+    """The config the agent gets in place of the client's: it names the proxy's push route instead.
+
+    ``push_url`` is None when ``PROXY_BASE_URL`` is unset, since a URL built from the request's Host
+    header would let the caller pick where the agent posts.
+    """
     if not key_hash:
         raise HTTPException(status_code=400, detail="Push notifications need a LiteLLM virtual key")
-    _ = validate_push_notification_url(config.url)
+    _ = await asyncio.to_thread(validate_push_notification_url, config.url)
+    if push_url is None:
+        raise HTTPException(status_code=400, detail="Set PROXY_BASE_URL on the proxy to use A2A push notifications")
     target: Final = _PushTarget(
         agent_id=agent_id,
         key_hash=key_hash,
@@ -103,8 +108,8 @@ def seal_push_config(
     )
 
 
-def seal_task_push_config(
-    params: object, seal: Callable[["PushNotificationConfig"], "PushNotificationConfig"]
+async def seal_task_push_config(
+    params: object, seal: Callable[["PushNotificationConfig"], Awaitable["PushNotificationConfig"]]
 ) -> Mapping[str, object]:
     from a2a.compat.v0_3.types import TaskPushNotificationConfig
 
@@ -112,7 +117,7 @@ def seal_task_push_config(
         config: Final[TaskPushNotificationConfig] = TaskPushNotificationConfig.model_validate(params)
     except ValidationError as e:
         raise HTTPException(status_code=400, detail=f"Invalid push notification config: {e}") from e
-    sealed: Final = config.model_copy(update={"push_notification_config": seal(config.push_notification_config)})
+    sealed: Final = config.model_copy(update={"push_notification_config": await seal(config.push_notification_config)})
     return sealed.model_dump(mode="json", exclude_none=True)
 
 
@@ -150,41 +155,40 @@ def restore_client_push_configs(response: Mapping[str, object], key_hash: str | 
     return MappingProxyType({key: _restore(value, key_hash) for key, value in response.items()})
 
 
-def _expired(expires: datetime | str | None) -> bool:
-    if expires is None:
-        return False
-    moment: Final = expires if isinstance(expires, datetime) else datetime.fromisoformat(expires)
-    aware: Final = moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
-    return aware < datetime.now(timezone.utc)
+async def _with_owner_role(key: "UserAPIKeyAuth") -> "UserAPIKeyAuth":
+    if key.user_role is not None or key.user_id is None:
+        return key
+    from litellm.proxy.auth.auth_checks import get_user_object, get_user_role
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
-
-async def _registered_key(key_hash: str) -> "UserAPIKeyAuth | None":
-    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-    from litellm.proxy.auth.auth_checks import get_key_object
-    from litellm.proxy.proxy_server import master_key, prisma_client, user_api_key_cache
-    from litellm.proxy.utils import hash_token
-
-    if isinstance(master_key, str) and secrets.compare_digest(key_hash, hash_token(master_key)):
-        return UserAPIKeyAuth(api_key=key_hash, user_role=LitellmUserRoles.PROXY_ADMIN)
-    try:
-        key: Final = await get_key_object(
-            hashed_token=key_hash, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
-        )
-    except Exception:  # noqa: BLE001  # get_key_object raises a bare Exception for a missing DB and ProxyException for a deleted key
-        verbose_proxy_logger.debug("A2A push: the registering key could not be loaded", exc_info=True)
-        return None
-    if key.blocked or key.team_blocked or _expired(key.expires):
-        return None
-    return key
-
-
-async def _key_may_use_agent(target: _PushTarget) -> bool:
-    from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
-
-    key: Final = await _registered_key(target.key_hash)
-    return key is not None and await AgentRequestHandler.is_agent_allowed(
-        agent_id=target.agent_id, user_api_key_auth=key
+    owner: Final = await get_user_object(
+        user_id=key.user_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache, user_id_upsert=False
     )
+    return key.model_copy(update={"user_role": get_user_role(user_obj=owner)})
+
+
+async def _refuse_if_team_blocked(key: "UserAPIKeyAuth") -> None:
+    if key.team_id is None:
+        return
+    from litellm.proxy.auth.auth_checks import get_team_object
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    team: Final = await get_team_object(
+        team_id=key.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+    )
+    if team.blocked:
+        raise HTTPException(status_code=403, detail="The team that registered this push notification is blocked")
+
+
+async def _refuse_unless_key_may_use_agent(target: _PushTarget) -> None:
+    from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    reloaded: Final = await MCPRequestHandler._reload_admitted_key(target.key_hash)  # pyright: ignore[reportPrivateUsage]  # the authoritative key reload has no public seam
+    await _refuse_if_team_blocked(reloaded)
+    key: Final = await _with_owner_role(reloaded)
+    if not await AgentRequestHandler.is_agent_allowed(agent_id=target.agent_id, user_api_key_auth=key):
+        raise HTTPException(status_code=403, detail="The key that registered this push notification lost access")
 
 
 async def _post_to_client(target: _PushTarget, body: bytes) -> int | None:
@@ -206,11 +210,13 @@ async def _post_to_client(target: _PushTarget, body: bytes) -> int | None:
     }
     client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.A2A).client
     try:
-        response: Final = await client.post(url, content=body, headers=headers, follow_redirects=False, timeout=30.0)
+        async with client.stream(
+            "POST", url, content=body, headers=headers, follow_redirects=False, timeout=30.0
+        ) as response:
+            return response.status_code
     except httpx.HTTPError as e:
         verbose_proxy_logger.warning("A2A push: client webhook unreachable: %s", e)
         return None
-    return response.status_code
 
 
 async def _deliver(post: Callable[[], Awaitable[int | None]], delays: tuple[float, ...]) -> int | None:
@@ -235,13 +241,12 @@ async def relay_push_notification(agent_id: str, request: Request) -> JSONRespon
     target: Final = _open(request.headers.get(NOTIFICATION_TOKEN_HEADER, ""))
     if target is None or target.agent_id != agent_id:
         raise HTTPException(status_code=401, detail="Invalid push notification token")
-    if not await _key_may_use_agent(target):
-        raise HTTPException(status_code=403, detail="The key that registered this push notification lost access")
+    await _refuse_unless_key_may_use_agent(target)
     body: Final = await request.body()
     status: Final = await _deliver(lambda: _post_to_client(target, body), _RETRY_DELAYS_SECONDS)
     delivered: Final = status is not None and 200 <= status < 300
     verbose_proxy_logger.info(
-        "A2A push: agent %s -> client webhook %s, status %s", agent_id, urlparse(target.url).netloc, status
+        "A2A push: agent %s -> client webhook %s, status %s", agent_id, urlparse(target.url).hostname, status
     )
     return JSONResponse(
         _PushDelivery(delivered=delivered).model_dump(mode="json"), status_code=200 if delivered else 502

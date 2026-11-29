@@ -14,7 +14,12 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_ObjectPermissionTable,
+    LiteLLM_TeamTableCachedObj,
+    LiteLLM_UserTable,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.agent_endpoints.a2a_push import (
     push_router,
     restore_client_push_configs,
@@ -40,23 +45,42 @@ _CLIENT_CONFIG: Final = {
 def proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt")
+    monkeypatch.setenv("PROXY_BASE_URL", "http://proxy.test")
 
 
-def _sealed_token(key_hash: str, agent_id: str = "agent-1", config: Mapping[str, object] = _CLIENT_CONFIG) -> str:
+async def _sealed_token(key_hash: str, agent_id: str = "agent-1", config: Mapping[str, object] = _CLIENT_CONFIG) -> str:
     from a2a.compat.v0_3.types import PushNotificationConfig
 
-    sealed: Final = seal_push_config(
+    sealed: Final = await seal_push_config(
         PushNotificationConfig.model_validate(config), agent_id=agent_id, key_hash=key_hash, push_url=_PUSH_URL
     )
     assert sealed.token is not None
     return sealed.token
 
 
-async def _notify(token: str | None, body: bytes = b'{"id":"task-1","kind":"task"}') -> httpx.Response:
+def _prisma_without_registered_agents() -> MagicMock:
+    prisma: Final = MagicMock()
+    prisma.configure_mock(**{"writer_db.litellm_agentstable.find_unique": AsyncMock(return_value=None)})
+    return prisma
+
+
+async def _notify(
+    token: str | None,
+    body: bytes = b'{"id":"task-1","kind":"task"}',
+    *,
+    cache: object | None = None,
+    general_settings: Mapping[str, object] | None = None,
+) -> httpx.Response:
     app: Final = FastAPI()
     app.include_router(push_router)
     headers: Final = {"X-A2A-Notification-Token": token} if token is not None else {}
-    with patch("litellm.proxy.proxy_server.master_key", _MASTER_KEY):
+    with ExitStack() as stack:
+        stack.enter_context(patch("litellm.proxy.proxy_server.master_key", _MASTER_KEY))
+        if cache is not None:
+            stack.enter_context(patch("litellm.proxy.proxy_server.prisma_client", _prisma_without_registered_agents()))
+            stack.enter_context(patch("litellm.proxy.proxy_server.user_api_key_cache", cache))
+        if general_settings is not None:
+            stack.enter_context(patch("litellm.proxy.proxy_server.general_settings", dict(general_settings)))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
             return await client.post("/a2a/agent-1/push", content=body, headers=headers)
 
@@ -66,7 +90,7 @@ async def test_notification_reaches_the_client_webhook_with_the_client_credentia
     hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
     body: Final = b'{"id":"task-1","kind":"task","status":{"state":"completed"}}'
 
-    response: Final = await _notify(_sealed_token(hash_token(_MASTER_KEY)), body)
+    response: Final = await _notify(await _sealed_token(hash_token(_MASTER_KEY)), body)
 
     assert response.status_code == 200
     delivered: Final = hook.calls.last.request
@@ -97,36 +121,37 @@ async def test_notification_without_a_proxy_sealed_token_is_refused(token: str |
 async def test_token_sealed_for_another_agent_is_refused(respx_mock: respx.MockRouter):
     hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
 
-    response: Final = await _notify(_sealed_token(hash_token(_MASTER_KEY), agent_id="agent-2"))
+    response: Final = await _notify(await _sealed_token(hash_token(_MASTER_KEY), agent_id="agent-2"))
 
     assert response.status_code == 401
     assert not hook.called
 
 
-@pytest.mark.asyncio
-async def test_notification_is_refused_once_the_registering_key_is_gone(respx_mock: respx.MockRouter):
-    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
-
-    with patch("litellm.proxy.proxy_server.prisma_client", None):
-        response: Final = await _notify(_sealed_token(hash_token("sk-deleted-key")))
-
-    assert response.status_code == 403
-    assert not hook.called
-
-
 @pytest.mark.parametrize(
-    ("key_fields", "may_use_agent", "relayed"),
+    ("key_fields", "team_blocked", "relayed"),
     [
-        pytest.param({}, True, 200, id="live-key"),
-        pytest.param({"blocked": True}, True, 403, id="blocked-key"),
-        pytest.param({"team_blocked": True}, True, 403, id="blocked-team"),
-        pytest.param({"expires": datetime(2020, 1, 1, tzinfo=timezone.utc)}, True, 403, id="expired-key"),
-        pytest.param({}, False, 403, id="agent-access-revoked"),
+        pytest.param({}, None, 200, id="live-key"),
+        pytest.param({"blocked": True}, None, 401, id="blocked-key"),
+        pytest.param({"expires": datetime(2020, 1, 1, tzinfo=timezone.utc)}, None, 401, id="expired-key"),
+        pytest.param({"team_id": "team-1"}, False, 200, id="live-team"),
+        pytest.param({"team_id": "team-1"}, True, 403, id="team-blocked-after-the-key-was-cached"),
+        pytest.param(
+            {"object_permission": LiteLLM_ObjectPermissionTable(object_permission_id="p", agents=["agent-1"])},
+            None,
+            200,
+            id="agent-granted",
+        ),
+        pytest.param(
+            {"object_permission": LiteLLM_ObjectPermissionTable(object_permission_id="p", agents=["other-agent"])},
+            None,
+            403,
+            id="agent-not-granted",
+        ),
     ],
 )
 @pytest.mark.asyncio
 async def test_registering_key_must_still_be_live_and_allowed_the_agent(
-    key_fields: Mapping[str, object], may_use_agent: bool, relayed: int, respx_mock: respx.MockRouter
+    key_fields: Mapping[str, object], team_blocked: bool | None, relayed: int, respx_mock: respx.MockRouter
 ):
     from litellm.proxy.proxy_server import UserApiKeyCache
 
@@ -136,19 +161,39 @@ async def test_registering_key_must_still_be_live_and_allowed_the_agent(
     await cache.async_set_cache(
         key=AuthObject.virtual_key(key_hash), value=UserAPIKeyAuth.model_validate({"token": key_hash, **key_fields})
     )
-
-    with ExitStack() as stack:
-        stack.enter_context(patch("litellm.proxy.proxy_server.prisma_client", MagicMock()))
-        stack.enter_context(patch("litellm.proxy.proxy_server.user_api_key_cache", cache))
-        stack.enter_context(
-            patch(
-                "litellm.proxy.agent_endpoints.auth.agent_permission_handler.AgentRequestHandler.is_agent_allowed",
-                new=AsyncMock(return_value=may_use_agent),
-            )
+    if team_blocked is not None:
+        await cache.async_set_cache(
+            key=AuthObject.team("team-1"), value=LiteLLM_TeamTableCachedObj(team_id="team-1", blocked=team_blocked)
         )
-        response: Final = await _notify(_sealed_token(key_hash))
 
-    assert response.status_code == relayed
+    response: Final = await _notify(await _sealed_token(key_hash), cache=cache)
+
+    assert response.status_code == relayed, response.text
+    assert hook.called is (relayed == 200)
+
+
+@pytest.mark.parametrize(("owner_role", "relayed"), [("proxy_admin", 200), ("internal_user", 403)])
+@pytest.mark.asyncio
+async def test_default_deny_lets_a_key_through_only_when_its_owner_is_an_admin(
+    owner_role: str, relayed: int, respx_mock: respx.MockRouter
+):
+    from litellm.proxy.proxy_server import UserApiKeyCache
+
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+    key_hash: Final = hash_token("sk-owned-key")
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.virtual_key(key_hash), value=UserAPIKeyAuth(token=key_hash, user_id="owner-1")
+    )
+    await cache.async_set_cache(
+        key=AuthObject.user("owner-1"), value=LiteLLM_UserTable(user_id="owner-1", user_role=owner_role)
+    )
+
+    response: Final = await _notify(
+        await _sealed_token(key_hash), cache=cache, general_settings={"agent_access_default_deny": True}
+    )
+
+    assert response.status_code == relayed, response.text
     assert hook.called is (relayed == 200)
 
 
@@ -166,7 +211,7 @@ async def test_delivery_retries_only_server_errors(
 ):
     hook: Final = respx_mock.post(_CLIENT_HOOK).mock(side_effect=[httpx.Response(status) for status in statuses])
 
-    response: Final = await _notify(_sealed_token(hash_token(_MASTER_KEY)))
+    response: Final = await _notify(await _sealed_token(hash_token(_MASTER_KEY)))
 
     assert response.status_code == relayed
     assert hook.call_count == attempts
@@ -180,7 +225,7 @@ async def test_webhook_that_now_resolves_to_a_private_address_is_not_called(resp
     config: Final = {**_CLIENT_CONFIG, "url": "https://hooks.example.com/a2a"}
 
     with patch("litellm.litellm_core_utils.url_utils.socket.getaddrinfo", return_value=public):
-        token: Final = _sealed_token(hash_token(_MASTER_KEY), config=config)
+        token: Final = await _sealed_token(hash_token(_MASTER_KEY), config=config)
     with patch("litellm.litellm_core_utils.url_utils.socket.getaddrinfo", return_value=private):
         response: Final = await _notify(token)
 
@@ -195,28 +240,31 @@ async def test_webhook_that_now_resolves_to_a_private_address_is_not_called(resp
         ("https://192.168.1.100/hook", "blocked address"),
     ],
 )
-def test_sealing_refuses_a_webhook_that_is_not_public_https(url: str, detail: str):
+@pytest.mark.asyncio
+async def test_sealing_refuses_a_webhook_that_is_not_public_https(url: str, detail: str):
     with pytest.raises(HTTPException) as refused:
-        _ = _sealed_token("key-hash", config={**_CLIENT_CONFIG, "url": url})
+        _ = await _sealed_token("key-hash", config={**_CLIENT_CONFIG, "url": url})
 
     assert refused.value.status_code == 400
     assert detail in str(refused.value.detail)
 
 
-def test_sealing_needs_a_virtual_key():
+@pytest.mark.asyncio
+async def test_sealing_needs_a_virtual_key():
     from a2a.compat.v0_3.types import PushNotificationConfig
 
     with pytest.raises(HTTPException) as refused:
-        _ = seal_push_config(
+        _ = await seal_push_config(
             PushNotificationConfig.model_validate(_CLIENT_CONFIG), agent_id="agent-1", key_hash=None, push_url=_PUSH_URL
         )
 
     assert refused.value.status_code == 400
 
 
-def test_listing_shows_the_owner_its_webhook_and_hides_other_keys_tokens():
-    mine: Final = _sealed_token("my-key")
-    theirs: Final = _sealed_token("their-key")
+@pytest.mark.asyncio
+async def test_listing_shows_the_owner_its_webhook_and_hides_other_keys_tokens():
+    mine: Final = await _sealed_token("my-key")
+    theirs: Final = await _sealed_token("their-key")
     listed: Final = {
         "jsonrpc": "2.0",
         "id": "req-1",
@@ -263,7 +311,7 @@ async def _invoke(method: str, params: Mapping[str, object]) -> object:
 
     request: Final = MagicMock()
     request.headers = {}
-    request.base_url = "http://proxy.test/"
+    request.base_url = "http://10.0.0.5:8080/"
     request.json = AsyncMock(return_value={"jsonrpc": "2.0", "id": "req-1", "method": method, "params": params})
     with ExitStack() as stack:
         stack.enter_context(patch("litellm.proxy.agent_endpoints.a2a_endpoints._get_agent", return_value=_agent()))
@@ -369,7 +417,7 @@ async def test_inline_push_config_on_message_send_reaches_the_agent_as_the_proxy
 
 @pytest.mark.asyncio
 async def test_list_through_the_proxy_shows_the_caller_its_own_webhook(respx_mock: respx.MockRouter):
-    stored: Final = {"id": "cfg-1", "url": _PUSH_URL, "token": _sealed_token(hash_token(_MASTER_KEY))}
+    stored: Final = {"id": "cfg-1", "url": _PUSH_URL, "token": await _sealed_token(hash_token(_MASTER_KEY))}
     _ = respx_mock.post(_AGENT_URL).mock(
         return_value=httpx.Response(
             200,
@@ -384,3 +432,20 @@ async def test_list_through_the_proxy_shows_the_caller_its_own_webhook(respx_moc
     assert _field(_JSON_OBJECT.validate_json(bytes(response.body)), "result") == [
         {"taskId": "task-1", "pushNotificationConfig": {"id": "cfg-1", "url": _CLIENT_HOOK, "token": "client-token"}}
     ]
+
+
+@pytest.mark.asyncio
+async def test_set_is_refused_without_a_configured_proxy_base_url(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.delenv("PROXY_BASE_URL")
+    upstream: Final = respx_mock.post(_AGENT_URL).mock(return_value=httpx.Response(200, json={}))
+
+    with pytest.raises(HTTPException) as refused:
+        _ = await _invoke(
+            "tasks/pushNotificationConfig/set", {"taskId": "task-1", "pushNotificationConfig": _CLIENT_CONFIG}
+        )
+
+    assert refused.value.status_code == 400
+    assert "PROXY_BASE_URL" in str(refused.value.detail)
+    assert not upstream.called
