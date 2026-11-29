@@ -748,7 +748,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 入站头、end_user 与 email 的来源 | 真实厂商往返用上面各行的变量 | 流水线已把入站头与 end_user 经 `BindCtx.caller` 交给绑定器（E-T45-10）：实例声明 `headers` 或 `identity` 且组织同意（组织自有实例视为同意）才进 `RequestFacts`，凭证类头名一律剔除。真实厂商是否收到 `request_headers`、`end_user_id` 需在上面各行的往返用例里补断言。`email` 在调用路径上仍没有来源（`Principal` 不带邮箱），恒为空 |
 | mTLS 客户端证书 | 无 | `EgressFactory` 没有客户端证书支持，V1 未实现（E-T45-8） |
 
-## 29. P8 阶段收尾登记（Task 72，2026-11-25）
+## 62. P8 阶段收尾登记（Task 72，2026-11-25）
 
 P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip，验收行保持"实现中"。各驱动的具体请求形态登记见第 8 节起各 P8 任务行，本节只列收尾时核对出的欠账与它们的依赖。
 
@@ -762,8 +762,10 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | Task 44：`apply` 与管理 API 的真实厂商往返 | 任一有价格的驱动账号（如 Bedrock） | `apply` 对有价格驱动的计费用例由类型化驱动验证，真实厂商返回的单元数与价格目录行的对账需 live |
 | G6 正式测量 | 符合 `adr_007` §2 的环境 | 本机测量按 `non_conforming` 只作冒烟（见 `adr_042`），正式环境测量登记为欠账 |
 | 覆盖率 | `cargo llvm-cov` 版本裁定 | 版本未裁定，本阶段未安装未运行，记 deferred（见 `adr_042` 与路线图 P8 节） |
+| `decision_model` 与 `semantic_guard` 的真实模型往返 | 一个带 decisions 与 embeddings 部署的网关 | 类型化桩验证了子操作记账与回答对齐，真实 decisions 模型返回的 `answers[].name` 是否回显、`probability` 的取值范围，以及真实 embeddings 模型的向量长度需 live |
+| `GuardrailMcpHooks` 的 MCP 端到端 | P7 的服务端 MCP 装配与一个真实上游 MCP 服务器 | 钩子的三个模式与描述扫描由真实快照与解析器验证，经 `ToolCallPipeline` 的 `-32001` 与 REST 403 映射、during 阻断对有副作用工具的 `aborted_by_plugin` 记录，需要服务端装配落地后验证（本分支没有） |
 
-## 30. P8 Python 参考驱动登记（2026-11-25，B 轨）
+## 63. P8 Python 参考驱动登记（2026-11-25，B 轨）
 
 这批驱动的线格式取自本仓库 Python 实现（文件路径见各驱动模块头），没有厂商公开文档，用例只对本地假厂商运行，真实厂商往返全部是 live 欠账。安全规则优先于 Python：未知或缺失的判定一律 fail closed，凭证只用实例绑定凭证，客户端头与请求体不上送。
 
