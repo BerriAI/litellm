@@ -378,6 +378,18 @@ def _card(protocol_version: str) -> dict[str, Any]:
     return {**_upstream_card_payload(), "protocolVersion": protocol_version}
 
 
+def _card_with_interfaces(*interfaces: tuple[str, str]) -> dict[str, Any]:
+    card = {key: value for key, value in _upstream_card_payload().items() if key not in ("protocolVersion", "url")}
+    return {
+        **card,
+        "description": "agent",
+        "version": "1.0.0",
+        "supportedInterfaces": [
+            {"url": url, "protocolBinding": "JSONRPC", "protocolVersion": version} for url, version in interfaces
+        ],
+    }
+
+
 def _handler_for(app: Starlette) -> MagicMock:
     client = httpx.AsyncClient(transport=ASGITransport(app), base_url=UPSTREAM_BASE)
     handler = MagicMock()
@@ -387,7 +399,13 @@ def _handler_for(app: Starlette) -> MagicMock:
 
 
 async def _invoke_task_method(
-    agent: MagicMock, upstream: Starlette, method: str, params: dict[str, Any], headers: dict[str, str]
+    agent: MagicMock,
+    upstream: Starlette,
+    method: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    *,
+    sdk_available: bool = True,
 ) -> Any:
     from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 
@@ -399,6 +417,7 @@ async def _invoke_task_method(
             "litellm.llms.custom_httpx.http_handler.get_async_httpx_client",
         ):
             stack.enter_context(patch(target, side_effect=lambda *a, **k: _handler_for(upstream)))
+        stack.enter_context(patch("litellm.a2a_protocol.main.A2A_SDK_AVAILABLE", sdk_available))
         response = await invoke_agent_a2a(
             agent_id="test-agent",
             request=_make_request(method, params, headers=headers),
@@ -447,6 +466,17 @@ _CLIENT_1_0: Final = {"a2a-version": "1.0"}
             id="pinned-1.0-without-card",
         ),
         pytest.param("1.0", None, "0.3", {}, "GetTask", _CLIENT_1_0, "tasks/get", None, id="no-card-stays-0.3"),
+        pytest.param(
+            "1.0",
+            _card_with_interfaces(("http://elsewhere/v1", "1.0"), (f"{UPSTREAM_BASE}/", "0.3")),
+            "0.3",
+            {},
+            "GetTask",
+            _CLIENT_1_0,
+            "tasks/get",
+            None,
+            id="version-of-the-interface-at-the-agent-url",
+        ),
     ],
 )
 async def test_get_task_reaches_the_agent_in_its_own_protocol_version(
@@ -514,3 +544,14 @@ async def test_push_config_url_in_config_envelope_is_validated_for_a_1_0_agent()
 
     assert exc_info.value.status_code == 400
     assert _TASK_CALLS == []
+
+
+@pytest.mark.asyncio
+async def test_task_methods_stay_0_3_without_the_a2a_sdk():
+    agent = _make_agent(protocol_version="1.0")
+    body = await _invoke_task_method(
+        agent, _strict_task_agent(_card("1.0"), "0.3"), "GetTask", {"id": "t1"}, _CLIENT_1_0, sdk_available=False
+    )
+
+    assert body["result"]["id"] == "t1"
+    assert [(call["method"], call["a2a_version"]) for call in _TASK_CALLS] == [("tasks/get", None)]

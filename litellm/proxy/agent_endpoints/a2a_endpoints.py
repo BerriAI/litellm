@@ -194,37 +194,48 @@ async def _upstream_version(
     extra_headers: Mapping[str, str] | None,
 ) -> A2AVersion:
     """The version the upstream agent speaks, picked from its card the way message/send's a2a-sdk client picks it."""
-    from a2a.client.errors import AgentCardResolutionError
-    from a2a.compat.v0_3.versions import is_legacy_version
-    from a2a.utils.constants import TransportProtocol
-
-    from litellm.a2a_protocol import A2AAgentCardError, aget_agent_card
     from litellm.a2a_protocol.card_resolver import (
         A2A_PROTOCOL_VERSION_PARAM,
         AGENT_CARD_PATH_PARAM,
         normalize_agent_card_interfaces,
         resolve_a2a_protocol_version,
     )
+    from litellm.a2a_protocol.main import A2A_SDK_AVAILABLE
 
     pinned: Final = resolve_a2a_protocol_version(litellm_params.get(A2A_PROTOCOL_VERSION_PARAM))
     if pinned in ("0.3", "1.0"):
         return pinned
+    if not A2A_SDK_AVAILABLE:
+        return "0.3"
+
+    from a2a.client.errors import AgentCardResolutionError
+    from a2a.compat.v0_3.versions import is_legacy_version
+    from a2a.utils.constants import TransportProtocol
+
+    from litellm.a2a_protocol import A2AAgentCardError, aget_agent_card
+    from litellm.proxy.a2a.discovery import DEFAULT_DISCOVERY_TIMEOUT_SECONDS
+
     card_path: Final = litellm_params.get(AGENT_CARD_PATH_PARAM)
     try:
         card: Final = await aget_agent_card(
             agent_url,
+            timeout=DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
             extra_headers=dict(extra_headers) if extra_headers else None,
             relative_card_path=card_path if isinstance(card_path, str) and card_path else None,
         )
     except (AgentCardResolutionError, A2AAgentCardError) as e:
         verbose_proxy_logger.warning("A2A card fetch for %s failed, forwarding task methods as 0.3: %s", agent_url, e)
         return "0.3"
-    jsonrpc_versions: Final = tuple(
-        interface.protocol_version
+    jsonrpc_interfaces: Final = tuple(
+        interface
         for interface in normalize_agent_card_interfaces(card).supported_interfaces
         if interface.protocol_binding == TransportProtocol.JSONRPC
     )
-    return "1.0" if any(not is_legacy_version(version) for version in jsonrpc_versions) else "0.3"
+    at_agent_url: Final = tuple(
+        interface for interface in jsonrpc_interfaces if interface.url.rstrip("/") == agent_url.rstrip("/")
+    )
+    candidates: Final = at_agent_url or jsonrpc_interfaces
+    return "1.0" if any(not is_legacy_version(interface.protocol_version) for interface in candidates) else "0.3"
 
 
 def _with_a2a_version_header(
