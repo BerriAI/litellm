@@ -5092,6 +5092,60 @@ def test_levanto_refuses_images_sage_cannot_read_before_http(
     assert len(respx_mock.calls) == 0
 
 
+# Sage's OpenAPI schema caps both /v1/systemone and /v1/decisions at 64 questions (api.levanto.ai, read 2026-11-29)
+def _levanto_questions_call(request_format: str, count: int) -> Callable[[], object]:
+    names: Final = tuple(f"q{index}" for index in range(count))
+    if request_format == "decisions":
+        return partial(
+            litellm.decisions,
+            model=_LEVANTO_MODEL,
+            input="Refund order 4411.",
+            questions=[{"type": "predicate", "name": name, "instructions": "Is it a refund?"} for name in names],
+        )
+    return partial(
+        litellm.systemone,
+        model=_LEVANTO_MODEL,
+        state="Refund order 4411.",
+        questions={name: {"type": "noul", "instructions": "Is it a refund?"} for name in names},
+    )
+
+
+def _levanto_answers(request_format: str, count: int) -> Mapping[str, object]:
+    names: Final = tuple(f"q{index}" for index in range(count))
+    if request_format == "decisions":
+        return {
+            **_LEVANTO_DECISION_RESPONSE,
+            "answers": [{"type": "predicate", "name": name, "probability": 0.5} for name in names],
+        }
+    return {**_LEVANTO_RESPONSE, "answers": {name: {"type": "noul", "noul": 0.5} for name in names}}
+
+
+@pytest.mark.parametrize(
+    ("request_format", "url"), (("decisions", _LEVANTO_DECISIONS_URL), ("systemone", _LEVANTO_DEFAULT_URL))
+)
+def test_levanto_sends_64_questions(
+    request_format: str, url: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("LEVANTO_API_KEY", "environment-key")
+    route: Final = respx_mock.post(url).respond(json=_levanto_answers(request_format, 64))
+
+    _levanto_questions_call(request_format, 64)()
+
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize("request_format", ("decisions", "systemone"))
+def test_levanto_refuses_a_65th_question_before_http(
+    request_format: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("LEVANTO_API_KEY", "environment-key")
+
+    with pytest.raises(litellm.BadRequestError, match="Levanto Sage takes at most 64 questions per request"):
+        _levanto_questions_call(request_format, 65)()
+
+    assert len(respx_mock.calls) == 0
+
+
 _BOX_QUESTION_REQUESTS: Final[tuple[tuple[str, Mapping[str, object]], ...]] = (
     (
         "decisions",
