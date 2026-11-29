@@ -12,6 +12,9 @@ from zipfile import ZipFile, ZipInfo
 
 PACKAGE_DIR: Final = "litellm/cli"
 PACKAGE_NAME: Final = "litellm_cli"
+_COPY_CHUNK_SIZE: Final = 1024 * 1024
+
+RecordRow = tuple[str, str, str]
 
 
 def editable_support(source: Path) -> tuple[tuple[str, bytes], ...]:
@@ -42,45 +45,55 @@ def _info(original: ZipInfo) -> ZipInfo:
     return mapped
 
 
-def _record(entries: tuple[tuple[ZipInfo, bytes], ...], record: str) -> bytes:
+def _record_row(name: str, digest: bytes, size: int) -> RecordRow:
+    return name, "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode(), str(size)
+
+
+def _record(rows: tuple[RecordRow, ...], record: str) -> bytes:
     buffer: Final = io.StringIO(newline="")
     writer: Final = csv.writer(buffer, lineterminator="\n")
-    writer.writerows(
-        (
-            info.filename,
-            "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode(),
-            str(len(data)),
-        )
-        for info, data in entries
-    )
+    writer.writerows(rows)
     writer.writerow((record, "", ""))
     return buffer.getvalue().encode()
 
 
+def _copy_member(source: ZipFile, destination: ZipFile, original: ZipInfo, mapped: ZipInfo) -> RecordRow:
+    digest: Final = hashlib.sha256()
+    with source.open(original) as reader, destination.open(mapped, "w") as writer:
+        while chunk := reader.read(_COPY_CHUNK_SIZE):
+            digest.update(chunk)
+            writer.write(chunk)
+    return _record_row(mapped.filename, digest.digest(), mapped.file_size)
+
+
 def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
-    with ZipFile(wheel) as archive:
-        records: Final = tuple(info for info in archive.infolist() if info.filename.endswith(".dist-info/RECORD"))
-        if len(records) != 1:
-            raise ValueError("A wheel must contain exactly one RECORD")
-        entries: Final = tuple(
-            (_info(info), archive.read(info))
-            for info in archive.infolist()
-            if info != records[0] and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
-        )
-    additions: Final = () if source is None else tuple((ZipInfo(name), data) for name, data in editable_support(source))
-    contents: Final = (*entries, *additions)
-    names: Final = tuple(info.filename for info, _ in contents)
-    if len(names) != len(frozenset(names)):
-        raise ValueError("The CLI package mapping would overwrite a wheel member")
-    if source is None and not any(name.startswith(f"{PACKAGE_NAME}/") for name in names):
-        raise ValueError("The wheel does not contain the CLI package")
     with NamedTemporaryFile(dir=wheel.parent, suffix=".whl", delete=False) as temporary:
         destination: Final = Path(temporary.name)
     try:
-        with ZipFile(destination, "w") as archive:
-            for info, data in contents:
-                archive.writestr(info, data)
-            archive.writestr(records[0], _record(contents, records[0].filename))
+        with ZipFile(wheel) as archive:
+            records: Final = tuple(info for info in archive.infolist() if info.filename.endswith(".dist-info/RECORD"))
+            if len(records) != 1:
+                raise ValueError("A wheel must contain exactly one RECORD")
+            record: Final = records[0]
+            entries: Final = tuple(
+                (info, _info(info))
+                for info in archive.infolist()
+                if info != record and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
+            )
+            additions: Final = () if source is None else editable_support(source)
+            names: Final = (*(mapped.filename for _, mapped in entries), *(name for name, _ in additions))
+            if len(names) != len(frozenset(names)):
+                raise ValueError("The CLI package mapping would overwrite a wheel member")
+            if source is None and not any(name.startswith(f"{PACKAGE_NAME}/") for name in names):
+                raise ValueError("The wheel does not contain the CLI package")
+            with ZipFile(destination, "w") as output:
+                copied: Final = tuple(_copy_member(archive, output, original, mapped) for original, mapped in entries)
+                for name, data in additions:
+                    output.writestr(name, data)
+                added: Final = tuple(
+                    _record_row(name, hashlib.sha256(data).digest(), len(data)) for name, data in additions
+                )
+                output.writestr(record, _record((*copied, *added), record.filename))
         os.replace(destination, wheel)
     finally:
         destination.unlink(missing_ok=True)

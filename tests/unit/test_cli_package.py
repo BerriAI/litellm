@@ -6,10 +6,11 @@ import importlib.util
 import io
 import runpy
 import sys
+import tracemalloc
 from pathlib import Path
 from types import ModuleType
 from typing import Final
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
@@ -57,6 +58,28 @@ def test_wheel_mapping_preserves_payload_and_records_installed_package_paths(tmp
     }
     assert {name: (digest, size) for name, digest, size in rows} == {**expected, record: ("", "")}
     assert set(contents) == {"litellm_cli/__init__.py", "litellm_cli/main.py", "litellm/__init__.py", record}
+
+
+def test_wheel_mapping_bounds_memory_for_large_members(tmp_path: Path) -> None:
+    member: Final = "litellm/cli/data.bin"
+    payload: Final = b"x" * (16 * 1024 * 1024)
+    wheel: Final = tmp_path / "litellm-1.0-py3-none-any.whl"
+    with ZipFile(wheel, "w", compression=ZIP_DEFLATED) as archive:
+        archive.writestr(member, payload)
+        archive.writestr("litellm-1.0.dist-info/RECORD", b"")
+    mapper: Final = _mapper()
+
+    tracemalloc.start()
+    try:
+        mapper.map_wheel(wheel)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < len(payload) // 2, f"Remapping used {peak} bytes for a {len(payload)}-byte member"
+    with ZipFile(wheel) as archive:
+        assert archive.read("litellm_cli/data.bin") == payload
+        assert archive.getinfo("litellm_cli/data.bin").compress_type == ZIP_DEFLATED
 
 
 def test_release_command_maps_each_produced_wheel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
