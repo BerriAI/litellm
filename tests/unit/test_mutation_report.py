@@ -9,6 +9,7 @@ are tested directly.
 import importlib.util
 import sys
 from pathlib import Path
+from typing import Final
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MODULE_PATH = _REPO_ROOT / "litellm/scripts" / "mutation_report.py"
@@ -137,3 +138,37 @@ def test_an_empty_mutmut_results_reports_nothing_rather_than_zero_survivors(monk
     monkeypatch.setattr(report.subprocess, "run", lambda *a, **k: _Proc())
 
     assert report.get_survivors() == report.MutmutResults(survivors=(), reported=0)
+
+
+def test_report_matches_class_mutants_to_their_own_source_and_trampolines(tmp_path, monkeypatch):
+    monkeypatch.setattr(report, "ROOT", tmp_path)
+    source: Final = tmp_path / "sample.py"
+    source.write_text(
+        "def score():\n    return 99\n\n"
+        "class First:\n    def score(self):\n        return 10\n\n"
+        "class Second:\n    def score(self):\n        return 20\n",
+        encoding="utf-8",
+    )
+    sandbox: Final = tmp_path / "mutants"
+    sandbox.mkdir()
+    (sandbox / "sample.py").write_text(
+        "class First:\n"
+        "    def xǁFirstǁscore__mutmut_orig(self):\n        return 10\n"
+        "    def xǁFirstǁscore__mutmut_1(self):\n        return 11\n\n"
+        "class Second:\n"
+        "    def xǁSecondǁscore__mutmut_orig(self):\n        return 20\n"
+        "    def xǁSecondǁscore__mutmut_1(self):\n        return 21\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(report, "get_mutmut_show", lambda _: "diff")
+    results: Final = report.MutmutResults(
+        survivors=("sample.xǁFirstǁscore__mutmut_1", "sample.xǁSecondǁscore__mutmut_1"),
+        reported=2,
+    )
+    rendered: Final = report.render({}, results, None)
+    _, first, second = rendered.split("### Original function")
+    assert "`sample.First.score`" in rendered
+    assert "`sample.Second.score`" in rendered
+    assert all(mark in first for mark in ("return 10", "# MUTANT START", "return 11"))
+    assert all(mark in second for mark in ("return 20", "# MUTANT START", "return 21"))
+    assert "return 99" not in rendered
