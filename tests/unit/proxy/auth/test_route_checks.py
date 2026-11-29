@@ -217,9 +217,7 @@ def test_user_banner_read_open_to_non_admin_roles(role):
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_latest_release_info_read_open_to_non_admin_roles(
-    role,
-):  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality-ok: allowed path returns None, not raising is the observable
     user_obj = LiteLLM_UserTable(
         user_id="test_user",
         user_email="test@example.com",
@@ -246,9 +244,7 @@ def test_latest_release_info_read_open_to_non_admin_roles(
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_reference_exchange_rates_read_open_to_non_admin_roles(
-    role: str,
-) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
     RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=LiteLLM_UserTable(user_id="test_user", user_email="test@example.com", user_role=role),
         _user_role=role,
@@ -1486,13 +1482,16 @@ def test_non_proxy_admin_allows_proxy_credential_pass_through_with_key_allowlist
         metadata={"allowed_passthrough_routes": [allowed_route]},
     )
 
-    RouteChecks.non_proxy_admin_allowed_routes_check(
-        user_obj=None,
-        _user_role=LitellmUserRoles.INTERNAL_USER.value,
-        route=route,
-        request=MagicMock(spec=Request),
-        valid_token=valid_token,
-        request_data={},
+    assert (
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER.value,
+            route=route,
+            request=MagicMock(spec=Request),
+            valid_token=valid_token,
+            request_data={},
+        )
+        is None
     )
 
 
