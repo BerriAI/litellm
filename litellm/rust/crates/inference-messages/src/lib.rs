@@ -3,13 +3,18 @@ mod constants;
 mod encoding;
 mod handler;
 mod host_answer;
+mod host_services;
+mod interrupted;
 mod pre_request;
+mod pricing;
 mod reads;
 mod relay;
+mod request;
 pub mod route;
 mod safeguards;
 mod transport;
 mod types;
+mod usage;
 mod workload_identity;
 
 use futures_util::FutureExt;
@@ -26,8 +31,14 @@ use crate::common_utils::messages_provider;
 pub use common_utils::merge_messages_header_sources;
 pub use encoding::DecodingError;
 pub use host_answer::HostAnswer;
+pub use host_services::{
+    CacheCall, MessagesHostCall, MessagesHostServices, SafeguardsCall, Sent, SentBody,
+    TransportCall,
+};
+pub use interrupted::OutputCount;
 pub use litellm_inference::Error;
 pub use pre_request::PreRequestHooks;
+pub use pricing::{PricedCall, Pricing, PricingIdentity, billable_tier, price_call};
 pub use safeguards::Safeguards;
 pub use transport::{
     Delivered, Transport, TransportRequest, TransportResponse, UnencodableHeader, UnsendableUrl,
@@ -36,6 +47,7 @@ pub use types::{
     MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings, MessagesShaping,
     VertexShaping, litellm_params, messages_body,
 };
+pub use usage::{Unpriced, unpriced};
 pub use workload_identity::WorkloadIdentity;
 
 #[derive(Clone)]
@@ -50,6 +62,8 @@ pub struct MessagesRoute {
     pre_request_hooks: Option<Arc<dyn PreRequestHooks>>,
     safeguards: Option<Arc<dyn Safeguards>>,
     host_answer: Option<Arc<dyn HostAnswer>>,
+    pricing: Option<Arc<dyn Pricing>>,
+    host_services: MessagesHostServices,
 }
 
 impl MessagesRoute {
@@ -69,6 +83,8 @@ impl MessagesRoute {
             pre_request_hooks: None,
             safeguards: None,
             host_answer: None,
+            pricing: None,
+            host_services: MessagesHostServices::default(),
         }
     }
 
@@ -119,6 +135,24 @@ impl MessagesRoute {
     pub fn with_host_answer(self, host_answer: Arc<dyn HostAnswer>) -> Self {
         Self {
             host_answer: Some(host_answer),
+            ..self
+        }
+    }
+
+    /// Prices each call that carries a pricing identity, see [`PricingIdentity`]
+    #[must_use]
+    pub fn with_pricing(self, pricing: Arc<dyn Pricing>) -> Self {
+        Self {
+            pricing: Some(pricing),
+            ..self
+        }
+    }
+
+    /// The services the host answers for each call the route's machine runs.
+    #[must_use]
+    pub fn with_host_services(self, host_services: MessagesHostServices) -> Self {
+        Self {
+            host_services,
             ..self
         }
     }
@@ -220,5 +254,157 @@ impl MessagesRoute {
             provider.model.to_owned(),
             <&'static str>::from(provider.provider),
         ))
+    }
+}
+
+/// Whether this route serves `model` of `custom_llm_provider` itself, as Python's
+/// `get_provider_anthropic_messages_config` decides: every Anthropic model, and elsewhere only the
+/// Claude models a provider serves through the Messages API. Python translates any other model.
+pub fn serves(model: &str, custom_llm_provider: Option<&str>) -> bool {
+    resolve_llm_provider(model, custom_llm_provider, "messages")
+        .ok()
+        .and_then(|provider| messages_provider(provider.provider, provider.model))
+        .is_some()
+}
+
+/// Whether `pricing` holds a price for `request` sent to `model` named and identified as the route names and
+/// identifies it when it prices the answer. A call it holds none for is left `Deferred`. A request offering web search
+/// needs a search price too, since a row without one leaves a call that searched `Deferred`
+pub fn priced(
+    pricing: &dyn Pricing,
+    model: &str,
+    custom_llm_provider: Option<&str>,
+    identity: PricingIdentity,
+    request: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let Some((provider, model)) = resolve_llm_provider(model, custom_llm_provider, "messages")
+        .ok()
+        .and_then(|resolved| {
+            Some((
+                messages_provider(resolved.provider, resolved.model)?,
+                resolved.model,
+            ))
+        })
+    else {
+        return false;
+    };
+    let one_token = litellm_cost::query::Modalities {
+        text: 1,
+        ..litellm_cost::query::Modalities::default()
+    };
+    pricing
+        .price(&PricedCall {
+            provider: provider.as_str().to_owned(),
+            request_model: provider.config().logged_model(model),
+            response_model: None,
+            identity,
+            usage: litellm_cost::query::TokenUsage {
+                prompt_tokens: 1,
+                input: one_token,
+                output: one_token,
+                web_search: usage::searches(request).then_some(litellm_cost::query::WebSearchUse {
+                    requests: 1,
+                    context: None,
+                }),
+                ..litellm_cost::query::TokenUsage::default()
+            },
+            service_tier: None,
+        })
+        .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+
+    #[rstest]
+    #[case::anthropic_any_model("anthropic/any-model", None, true)]
+    #[case::vertex_claude("vertex_ai/claude-opus-5-5", None, true)]
+    #[case::vertex_gemini("vertex_ai/gemini-3-pro", None, false)]
+    #[case::bedrock_invoke_claude("bedrock/us.anthropic.claude-opus-5-5-v1:0", None, true)]
+    #[case::bedrock_converse_claude("bedrock/converse/anthropic.claude-opus-5-5-v1:0", None, false)]
+    #[case::bedrock_nova("bedrock/amazon.nova-pro-v1:0", None, false)]
+    #[case::mantle_claude("bedrock_mantle/anthropic.claude-opus-5-5", None, true)]
+    #[case::mantle_gpt("bedrock_mantle/openai.gpt-oss-120b", None, false)]
+    #[case::azure_ai_claude("azure_ai/claude-haiku-5-5", None, true)]
+    #[case::azure_ai_gpt("azure_ai/gpt-5.5", None, false)]
+    #[case::provider_named_beside_a_bare_model("claude-opus-5-5", Some("vertex_ai"), true)]
+    #[case::unknown_provider("nowhere/claude-opus-5-5", None, false)]
+    fn serves_only_what_python_sends_to_the_native_route(
+        #[case] model: &str,
+        #[case] custom_llm_provider: Option<&str>,
+        #[case] served: bool,
+    ) {
+        assert_eq!(super::serves(model, custom_llm_provider), served);
+    }
+
+    struct PricesOnly(&'static str, &'static str);
+
+    impl super::Pricing for PricesOnly {
+        fn price(&self, call: &super::PricedCall) -> Option<litellm_cost::receipt::Receipt> {
+            (call.provider == self.0 && call.request_model == self.1)
+                .then(|| litellm_cost::receipt::Receipt::of_total(0.0))
+        }
+    }
+
+    #[rstest]
+    #[case::a_model_the_table_prices("anthropic/claude-opus-5-5", None, true)]
+    #[case::a_provider_named_beside_the_model("claude-opus-5-5", Some("anthropic"), true)]
+    #[case::a_model_the_table_does_not_price("anthropic/claude-unlisted-9", None, false)]
+    #[case::a_model_the_route_does_not_serve("openai/claude-opus-5-5", None, false)]
+    fn a_model_is_priced_only_when_the_table_prices_it_as_the_route_names_it(
+        #[case] model: &str,
+        #[case] custom_llm_provider: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        let pricing = PricesOnly("anthropic", "claude-opus-5-5");
+
+        assert_eq!(
+            super::priced(
+                &pricing,
+                model,
+                custom_llm_provider,
+                super::PricingIdentity::default(),
+                &serde_json::Map::new()
+            ),
+            expected
+        );
+    }
+
+    struct PricesNoSearch;
+
+    impl super::Pricing for PricesNoSearch {
+        fn price(&self, call: &super::PricedCall) -> Option<litellm_cost::receipt::Receipt> {
+            call.usage
+                .web_search
+                .is_none()
+                .then(|| litellm_cost::receipt::Receipt::of_total(0.0))
+        }
+    }
+
+    #[rstest]
+    #[case::no_tools(json!({}), true)]
+    #[case::a_tool_the_caller_runs(json!({"tools": [{"name": "get_weather", "input_schema": {"type": "object"}}]}), true)]
+    #[case::a_server_tool_priced_by_its_tokens(json!({"tools": [{"type": "web_fetch_20250910", "name": "web_fetch"}]}), true)]
+    #[case::web_search(json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}), false)]
+    #[case::a_later_web_search_beside_other_tools(
+        json!({"tools": [{"name": "get_weather", "input_schema": {"type": "object"}}, {"type": "web_search_20260318", "name": "web_search"}]}),
+        false
+    )]
+    fn a_request_offering_web_search_is_priced_only_where_its_searches_are(
+        #[case] request: serde_json::Value,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            super::priced(
+                &PricesNoSearch,
+                "anthropic/claude-haiku-4-5",
+                None,
+                super::PricingIdentity::default(),
+                request.as_object().unwrap()
+            ),
+            expected
+        );
     }
 }

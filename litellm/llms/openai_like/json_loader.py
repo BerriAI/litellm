@@ -5,51 +5,46 @@ JSON-based provider configuration loader for OpenAI-compatible providers.
 import json
 import os
 import platform
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Annotated, Final, Protocol, TypeAlias
 
-from pydantic import TypeAdapter
+from pydantic import Field, TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm._version import version as _LITELLM_VERSION
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes, subscript
 from litellm.types.utils import ProviderSpecificModelInfo
 
 _PROVIDER_INFO_ADAPTER: Final = TypeAdapter(ProviderSpecificModelInfo)
 _SPECIAL_HANDLING_ADAPTER: Final = TypeAdapter(Mapping[str, bool])
 _MODEL_ENDPOINTS_ADAPTER: Final = TypeAdapter(Mapping[str, tuple[str, ...]])
+_DECODED_JSON: Final = TypeAdapter(object)
+
 _MODEL_BASE_URLS_ADAPTER: Final = TypeAdapter(Mapping[str, str])
 _MODEL_SPECIAL_HANDLING_ADAPTER: Final = TypeAdapter(Mapping[str, Mapping[str, bool]])
 _STR_ADAPTER: Final = TypeAdapter(str)
+_STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
+AcceptedValue: TypeAlias = bool | int | float | str
+_ACCEPTED_VALUES_ADAPTER: Final = TypeAdapter(Mapping[str, tuple[AcceptedValue, ...]])
+_MODEL_UNRESTRICTED_PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, frozenset[str]])
+_API_KEY_ENV_ADAPTER: Final[TypeAdapter[str | tuple[str, ...]]] = TypeAdapter(
+    str | Annotated[tuple[str, ...], Field(min_length=1)]
+)
 
 _VERSION_PLACEHOLDER: Final = "{version}"
 _PYTHON_PLACEHOLDER: Final = "{python}"
 
 
-def _optional_str(value: object) -> str | None:
-    if isinstance(value, str):
-        return value
-    return None
+def _matching_model_key(keys: Collection[str], name: str) -> str | None:
+    if name in keys:
+        return name
+    return next((key for key in keys if key.endswith("/*") and name.startswith(key.removesuffix("*"))), None)
 
 
-_OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(Mapping[str, object])
-_EMPTY_MAPPING: Final[Mapping[str, object]] = MappingProxyType({})
-
-
-def _mapping(value: object) -> Mapping[str, object]:
-    if value is None:
-        return _EMPTY_MAPPING
-    return _OBJECT_MAPPING_ADAPTER.validate_python(value)
-
-
-_STRINGS_ADAPTER: Final = TypeAdapter(tuple[str, ...])
-
-
-def _string_sequence(value: object) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    return _STRINGS_ADAPTER.validate_python(value)
+class _ProviderEntries(Protocol):
+    def items(self) -> Iterable[tuple[str, object]]: ...
 
 
 _PROVIDERS_FILE_ADAPTER: Final = TypeAdapter(Mapping[str, Mapping[str, object]])
@@ -62,6 +57,8 @@ def _read_providers_file(path: str) -> Mapping[str, Mapping[str, object]]:
     try:
         with open(json_path) as handle:
             return _PROVIDERS_FILE_ADAPTER.validate_python(json.load(handle))
+    except FileNotFoundError:
+        raise
     except Exception as error:
         raise ValueError(f"Error loading providers file {path}: {error}") from error
 
@@ -69,20 +66,45 @@ def _read_providers_file(path: str) -> Mapping[str, Mapping[str, object]]:
 class SimpleProviderConfig:
     """Simple data class for JSON provider config"""
 
-    def __init__(self, slug: str, data: Mapping[str, object], *, external: bool = False):
+    def __init__(self, slug: str, data: dict, *, external: bool = False):
         self.slug = slug
         self.external = external
         self.base_url: str = _STR_ADAPTER.validate_python(data["base_url"])
-        self.api_key_env: str = _STR_ADAPTER.validate_python(data["api_key_env"])
-        self.api_base_env: str | None = _optional_str(data.get("api_base_env"))
-        self.base_class = _optional_str(data.get("base_class")) or "openai_gpt"
+        api_key_env: Final = _API_KEY_ENV_ADAPTER.validate_python(data["api_key_env"])
+        self.api_key_envs: Final[tuple[str, ...]] = (api_key_env,) if isinstance(api_key_env, str) else api_key_env
+        self.api_key_env: str = self.api_key_envs[0]
+        self.api_base_env: str | None = data.get("api_base_env")
+        self.base_class = data.get("base_class", "openai_gpt")
         self.user_agent: str | None = _STR_ADAPTER.validate_python(data["user_agent"]) if "user_agent" in data else None
-        self.param_mappings: Mapping[str, object] = _mapping(data.get("param_mappings"))
-        self.constraints: Mapping[str, object] = _mapping(data.get("constraints"))
+        self.param_mappings = data.get("param_mappings", {})
+        self.constraints = data.get("constraints", {})
         self.special_handling: Mapping[str, bool] = _SPECIAL_HANDLING_ADAPTER.validate_python(
             data.get("special_handling", {})
         )
-        self.supported_endpoints: Sequence[str] = _string_sequence(data.get("supported_endpoints"))
+        self.unsupported_params: Final[frozenset[str]] = frozenset(
+            _STR_TUPLE_ADAPTER.validate_python(data["unsupported_params"]) if "unsupported_params" in data else ()
+        )
+        self.extra_supported_params: Final[tuple[str, ...]] = (
+            _STR_TUPLE_ADAPTER.validate_python(data["extra_supported_params"])
+            if "extra_supported_params" in data
+            else ()
+        )
+        self.responses_unsupported_params: Final[frozenset[str]] = frozenset(
+            _STR_TUPLE_ADAPTER.validate_python(data["responses_unsupported_params"])
+            if "responses_unsupported_params" in data
+            else ()
+        )
+        self.accepted_values: Final[Mapping[str, tuple[AcceptedValue, ...]]] = (
+            _ACCEPTED_VALUES_ADAPTER.validate_python(data["accepted_values"])
+            if "accepted_values" in data
+            else MappingProxyType({})
+        )
+        self.model_unrestricted_params: Final[Mapping[str, frozenset[str]]] = (
+            _MODEL_UNRESTRICTED_PARAMS_ADAPTER.validate_python(data["model_unrestricted_params"])
+            if "model_unrestricted_params" in data
+            else MappingProxyType({})
+        )
+        self.supported_endpoints: Sequence[str] = data.get("supported_endpoints", [])
         self.model_supported_endpoints: Mapping[str, tuple[str, ...]] = _MODEL_ENDPOINTS_ADAPTER.validate_python(
             data.get("model_supported_endpoints", {})
         )
@@ -100,10 +122,13 @@ class SimpleProviderConfig:
             _PROVIDER_INFO_ADAPTER.validate_python(data["provider_info"]) if "provider_info" in data else {}
         )
 
+    def api_key_from(self, lookup: Callable[[str], str | None]) -> str | None:
+        return next(filter(None, map(lookup, self.api_key_envs)), None)
+
     def resolve_api_key(self, api_key: str | None) -> str | None:
         from litellm.secret_managers.main import get_secret_str
 
-        resolved: Final = api_key or get_secret_str(self.api_key_env)
+        resolved: Final = api_key or self.api_key_from(get_secret_str)
         if self.external and not resolved:
             raise ValueError(f"Provider {self.slug} requires an explicit api_key or the secret {self.api_key_env}")
         return resolved
@@ -114,10 +139,19 @@ class SimpleProviderConfig:
         return self.model_base_urls.get(model.removeprefix(f"{self.slug}/"), self.base_url)
 
     def special_handling_for(self, model: str) -> Mapping[str, bool]:
-        model_overrides: Final = self.model_special_handling.get(model.removeprefix(f"{self.slug}/"))
-        if model_overrides is None:
+        key: Final = _matching_model_key(self.model_special_handling, model.removeprefix(f"{self.slug}/"))
+        if key is None:
             return self.special_handling
-        return MappingProxyType({**self.special_handling, **model_overrides})
+        return MappingProxyType({**self.special_handling, **self.model_special_handling[key]})
+
+    def accepted_values_for(self, model: str) -> Mapping[str, tuple[AcceptedValue, ...]]:
+        key: Final = _matching_model_key(self.model_unrestricted_params, model.removeprefix(f"{self.slug}/"))
+        if key is None:
+            return self.accepted_values
+        unrestricted: Final = self.model_unrestricted_params[key]
+        return MappingProxyType(
+            {param: values for param, values in self.accepted_values.items() if param not in unrestricted}
+        )
 
     def get_attribution_headers(self) -> Mapping[str, str]:
         if not self.user_agent:
@@ -132,8 +166,12 @@ class SimpleProviderConfig:
         }
 
 
-def _provider_configs(parsed: Mapping[str, Mapping[str, object]]) -> dict[str, SimpleProviderConfig]:
-    return {slug: SimpleProviderConfig(slug, entry, external=True) for slug, entry in parsed.items()}
+def _provider_config(slug: str, config: object) -> SimpleProviderConfig:
+    mapping: Final = as_str_mapping(config)
+    if isinstance(mapping, dict):
+        return SimpleProviderConfig(slug, mapping)
+    subscript(config, "base_url")
+    return SimpleProviderConfig(slug, require_attributes(config, dict[str, object], "__getitem__"))
 
 
 class JSONProviderRegistry:
@@ -157,10 +195,10 @@ class JSONProviderRegistry:
 
         try:
             with open(json_path) as f:
-                data: Final = json.load(f)
+                data: Final = _DECODED_JSON.validate_python(json.load(f))
 
-            for slug, config in data.items():
-                cls._providers[slug] = SimpleProviderConfig(slug, config)
+            for slug, config in require_attributes(data, _ProviderEntries, "items").items():
+                cls._providers[slug] = _provider_config(slug, config)
 
             cls._loaded = True
         except Exception as e:
@@ -172,10 +210,13 @@ class JSONProviderRegistry:
         """Merge an external providers.json. Same shape as the bundled file. A repeated slug is replaced."""
         parsed: Final = _read_providers_file(path)
         try:
-            loaded: Final = _provider_configs(parsed)
+            loaded: Final = {
+                slug: SimpleProviderConfig(slug, dict(entry), external=True) for slug, entry in parsed.items()
+            }
         except Exception as error:
             raise ValueError(f"Error loading providers file {path}: {error}") from error
         cls._providers.update(loaded)
+        cls._loaded = True
 
     @classmethod
     def get(cls, slug: str) -> SimpleProviderConfig | None:
@@ -218,7 +259,7 @@ class JSONProviderRegistry:
         return endpoint in provider.supported_endpoints or endpoint in model_endpoints
 
     @classmethod
-    def list_providers(cls) -> list:
+    def list_providers(cls) -> list[str]:
         """List all registered provider slugs"""
         return list(cls._providers.keys())
 

@@ -2,7 +2,9 @@
 Dynamic configuration class generator for JSON-based providers.
 """
 
-from collections.abc import Coroutine, Mapping, Sequence
+import json
+from abc import ABC, abstractmethod
+from collections.abc import Collection, Coroutine, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, overload
 
@@ -18,20 +20,21 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts
 from litellm.litellm_core_utils.reasoning_effort_strength import nearest_declared_reasoning_effort
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
-from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.openai import AllMessageValues, ResponsesAPIOptionalRequestParams
 
-from .json_loader import JSONProviderRegistry, SimpleProviderConfig
+from .json_loader import AcceptedValue, JSONProviderRegistry, SimpleProviderConfig
 
 if TYPE_CHECKING:
     from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
+    from litellm.types.llms.openai import ChatCompletionToolParam
 
 _PAID_SEARCH_TOOLS: Final = frozenset({"web_search", "web_search_image", "image_search"})
 _PAYLOAD_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _TOOL_USAGE_ADAPTER: Final[TypeAdapter[Mapping[str, int]]] = TypeAdapter(Mapping[str, int])
+_PARAM_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 
 
 def web_search_requests_from_tool_usage(payload: object) -> int | None:
@@ -78,23 +81,125 @@ def _with_declared_reasoning_effort(
     return MappingProxyType({**params, "reasoning_effort": accepted})
 
 
-def _constraint_number(constraints: Mapping[str, object], key: str) -> float | None:
-    value: Final = constraints.get(key)
-    if isinstance(value, bool) or not isinstance(value, int | float):
+def _values_outside_accepted(
+    params: Mapping[str, object], accepted_values: Mapping[str, tuple[AcceptedValue, ...]]
+) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            param: value
+            for param, value in params.items()
+            if param in accepted_values and value not in accepted_values[param]
+        }
+    )
+
+
+def _describe(params: Mapping[str, object]) -> str:
+    return ", ".join(f"{param}={json.dumps(value)}" for param, value in params.items())
+
+
+def _describe_accepted(accepted_values: Mapping[str, tuple[AcceptedValue, ...]]) -> str:
+    return ", ".join(
+        f"{param}={' or '.join(json.dumps(value) for value in values)}" for param, values in accepted_values.items()
+    )
+
+
+def _as_mapping(value: object) -> Mapping[str, object] | None:
+    try:
+        return _PAYLOAD_ADAPTER.validate_python(value)
+    except ValidationError:
         return None
-    return float(value)
 
 
-def _clamped_temperature(temperature: float, constraints: Mapping[str, object], n_value: object) -> float:
-    temperature_max: Final = _constraint_number(constraints, "temperature_max")
-    temperature_min: Final = _constraint_number(constraints, "temperature_min")
-    temperature_floor: Final = _constraint_number(constraints, "temperature_min_with_n_gt_1")
-    capped: Final = min(temperature, temperature_max) if temperature_max is not None else temperature
-    floored: Final = max(capped, temperature_min) if temperature_min is not None else capped
-    n: Final = n_value if isinstance(n_value, int) and not isinstance(n_value, bool) else 1
-    if temperature_floor is not None and n > 1 and floored < temperature_floor:
-        return temperature_floor
-    return floored
+def _is_json_object_format(value: object) -> bool:
+    format_spec: Final = _as_mapping(value)
+    return format_spec is not None and format_spec.get("type") == "json_object"
+
+
+def _without_json_object_formats(params: Mapping[str, object]) -> Mapping[str, object]:
+    kept: Final = {
+        param: value
+        for param, value in params.items()
+        if not (param == "response_format" and _is_json_object_format(value))
+    }
+    text: Final = _as_mapping(kept.get("text"))
+    if text is None or not _is_json_object_format(text.get("format")):
+        return MappingProxyType(kept)
+    text_without_format: Final = {key: value for key, value in text.items() if key != "format"}
+    without_text: Final = {param: value for param, value in kept.items() if param != "text"}
+    return MappingProxyType({**without_text, "text": text_without_format} if text_without_format else without_text)
+
+
+def _params_the_provider_accepts(
+    params: Mapping[str, object],
+    provider: SimpleProviderConfig,
+    model: str,
+    drop_params: bool,
+    unsupported_params: frozenset[str] = frozenset(),
+    allowed_openai_params: Collection[str] = (),
+) -> Mapping[str, object]:
+    checked_params: Final = {param: value for param, value in params.items() if param not in allowed_openai_params}
+    accepted_values: Final = provider.accepted_values_for(model)
+    rejected_values: Final = _values_outside_accepted(checked_params, accepted_values)
+    rejected_params: Final = {param: value for param, value in checked_params.items() if param in unsupported_params}
+    if (rejected_values or rejected_params) and not drop_params:
+        accepted_note: Final = (
+            f"It only accepts {_describe_accepted({param: accepted_values[param] for param in rejected_values})}. "
+            if rejected_values
+            else ""
+        )
+        raise litellm.UnsupportedParamsError(
+            message=f"{provider.slug} does not support {_describe({**rejected_params, **rejected_values})}. "
+            f"{accepted_note}To drop unsupported openai params from the call, set `litellm.drop_params = True`",
+            llm_provider=provider.slug,
+            model=model,
+        )
+    kept: Final = MappingProxyType(
+        {
+            param: value
+            for param, value in params.items()
+            if param not in rejected_values and param not in rejected_params
+        }
+    )
+    if drop_params and provider.special_handling_for(model).get("rejects_json_object_response_format"):
+        return _without_json_object_formats(kept)
+    return kept
+
+
+def _model_info_reading_prompt_cache_breakpoints(model_info: object, provider_slug: str) -> Mapping[str, object]:
+    from litellm.integrations.anthropic_cache_control_hook import declared_prompt_cache_breakpoint, routed_model_info
+
+    declared: Final = routed_model_info(model_info) or MappingProxyType({})
+    if declared_prompt_cache_breakpoint(declared) is not None:
+        return declared
+    return MappingProxyType({"litellm_provider": provider_slug, **declared, "supports_prompt_cache_breakpoint": True})
+
+
+class MapsAllowedOpenAIParams(ABC):
+    @abstractmethod
+    def map_openai_params_allowing(
+        self,
+        non_default_params: dict[str, object],  # mutable-ok: same caller dicts map_openai_params takes
+        optional_params: dict[str, object],  # mutable-ok: filled in place like map_openai_params
+        model: str,
+        drop_params: bool,
+        allowed_openai_params: Collection[str],
+    ) -> dict[str, object]: ...  # mutable-ok: get_optional_params keeps building on the mapped params
+
+
+class MapsAllowedResponsesParams(ABC):
+    @abstractmethod
+    def map_openai_params_for_deployment(
+        self,
+        response_api_optional_params: ResponsesAPIOptionalRequestParams,
+        model: str,
+        drop_params: bool,
+        *,
+        declared_reasoning_efforts: Collection[str] | None,
+        allowed_openai_params: Collection[str] = (),
+    ) -> Mapping[str, object]: ...
+
+    def adjust_mapped_params(self, params: Mapping[str, object], model: str, drop_params: bool) -> Mapping[str, object]:
+        return params
 
 
 def create_config_class(provider: SimpleProviderConfig):
@@ -103,7 +208,7 @@ def create_config_class(provider: SimpleProviderConfig):
     # Choose base class
     base_class: Final[type] = OpenAIGPTConfig if provider.base_class == "openai_gpt" else OpenAILikeChatConfig
 
-    class JSONProviderConfig(base_class):
+    class JSONProviderConfig(base_class, MapsAllowedOpenAIParams):
         def get_attribution_headers(self) -> Mapping[str, str]:
             return provider.get_attribution_headers()
 
@@ -142,6 +247,33 @@ def create_config_class(provider: SimpleProviderConfig):
                 "preserve_cache_control", False
             ) or super()._should_preserve_cache_control_for_endpoint(custom_llm_provider, api_base)
 
+        def _messages_and_tools_in_cache_mark_dialect(
+            self,
+            model: str,
+            messages: Sequence[AllMessageValues],
+            tools: Sequence["ChatCompletionToolParam"] | None,
+            prompt_cache_options: object,
+            litellm_params: Mapping[str, object],
+            request_params: Mapping[str, object],
+        ) -> tuple[Sequence[AllMessageValues], Sequence["ChatCompletionToolParam"] | None]:
+            return super()._messages_and_tools_in_cache_mark_dialect(
+                model,
+                messages,
+                tools,
+                prompt_cache_options,
+                MappingProxyType(
+                    {
+                        **litellm_params,
+                        "model_info": _model_info_reading_prompt_cache_breakpoints(
+                            litellm_params.get("model_info"), provider.slug
+                        ),
+                    }
+                )
+                if provider.special_handling_for(model).get("reads_prompt_cache_breakpoint")
+                else litellm_params,
+                request_params,
+            )
+
         def _get_openai_compatible_provider_info(
             self, api_base: str | None, api_key: str | None
         ) -> tuple[str | None, str | None]:
@@ -170,19 +302,25 @@ def create_config_class(provider: SimpleProviderConfig):
             api_base: str | None,
             api_key: str | None,
             model: str,
-            optional_params: dict,
-            litellm_params: dict,
+            optional_params: Mapping[str, object],
+            litellm_params: Mapping[str, object],
             stream: bool | None = None,
         ) -> str:
             """Build complete URL for the API endpoint"""
             return ensure_api_route(api_base or provider.default_base_url(model), "chat/completions")
 
-        def get_supported_openai_params(self, model: str) -> list:
+        def get_supported_openai_params(self, model: str) -> list[str]:
             """Get supported OpenAI params, excluding tool-related params for models
             that don't support function calling."""
             from litellm.utils import supports_function_calling, supports_reasoning
 
-            supported_params: Final = super().get_supported_openai_params(model=model)
+            inherited_params: Final = _PARAM_NAMES_ADAPTER.validate_python(
+                super().get_supported_openai_params(model=model)
+            )
+            supported_params: Final = [
+                *(param for param in inherited_params if param not in provider.unsupported_params),
+                *(param for param in provider.extra_supported_params if param not in inherited_params),
+            ]
 
             _supports_fc: Final = supports_function_calling(model=model, custom_llm_provider=provider.slug)
 
@@ -209,12 +347,25 @@ def create_config_class(provider: SimpleProviderConfig):
 
             return supported_params
 
+        def map_openai_params_allowing(
+            self,
+            non_default_params: dict[str, object],  # mutable-ok: same caller dicts map_openai_params takes
+            optional_params: dict[str, object],  # mutable-ok: filled in place like map_openai_params
+            model: str,
+            drop_params: bool,
+            allowed_openai_params: Collection[str],
+        ) -> dict[str, object]:  # mutable-ok: get_optional_params keeps building on the mapped params
+            return self.map_openai_params(
+                non_default_params, optional_params, model, drop_params, allowed_openai_params=allowed_openai_params
+            )
+
         def map_openai_params(
             self,
-            non_default_params: dict,
+            non_default_params: Mapping[str, object],
             optional_params: dict,
             model: str,
             drop_params: bool,
+            allowed_openai_params: Collection[str] = (),
         ) -> dict:
             """Apply parameter mappings and constraints"""
 
@@ -230,20 +381,42 @@ def create_config_class(provider: SimpleProviderConfig):
                 if provider.special_handling_for(model).get("round_reasoning_effort_to_declared_levels")
                 else caller_params
             )
+            accepted_params: Final = _params_the_provider_accepts(
+                requested_params,
+                provider,
+                model,
+                drop_params or litellm.drop_params is True,
+                allowed_openai_params=allowed_openai_params,
+            )
 
             # Apply supported params
-            for param, value in requested_params.items():
-                mapped_name: Final = provider.param_mappings.get(param)
-                if isinstance(mapped_name, str):
-                    optional_params[mapped_name] = value
+            for param, value in accepted_params.items():
+                # Check parameter mappings first
+                if param in provider.param_mappings:
+                    optional_params[provider.param_mappings[param]] = value
                 elif param in supported_params:
                     optional_params[param] = value
 
-            raw_temperature: Final = optional_params.get("temperature")
-            if isinstance(raw_temperature, int | float) and not isinstance(raw_temperature, bool):
-                optional_params["temperature"] = _clamped_temperature(
-                    raw_temperature, provider.constraints, optional_params.get("n", 1)
-                )
+            # Apply temperature constraints if present
+            if "temperature" in optional_params:
+                temp = optional_params["temperature"]
+                constraints: Final = provider.constraints
+
+                # Clamp to max
+                if "temperature_max" in constraints:
+                    temp = min(temp, constraints["temperature_max"])
+
+                # Clamp to min
+                if "temperature_min" in constraints:
+                    temp = max(temp, constraints["temperature_min"])
+
+                # Special case: temperature_min_with_n_gt_1
+                if "temperature_min_with_n_gt_1" in constraints:
+                    n: Final = optional_params.get("n", 1)
+                    if n > 1 and temp < constraints["temperature_min_with_n_gt_1"]:
+                        temp = constraints["temperature_min_with_n_gt_1"]
+
+                optional_params["temperature"] = temp
 
             return optional_params
 
@@ -273,6 +446,9 @@ def create_config_class(provider: SimpleProviderConfig):
     return JSONProviderConfig
 
 
+_responses_config_cache: Final[dict[str, "type[OpenAILikeResponsesConfig]"]] = {}
+
+
 def provider_chat_config(
     *, model: str, custom_llm_provider: str | None, base_model: str | None = None
 ) -> BaseConfig | None:
@@ -295,9 +471,6 @@ def provider_chat_config(
     return create_config_class(loaded)()
 
 
-_responses_config_cache: Final[dict[str, "type[OpenAILikeResponsesConfig]"]] = {}
-
-
 def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenAILikeResponsesConfig]":
     """Generate a Responses API config class dynamically from JSON configuration.
 
@@ -307,23 +480,24 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
     if provider.slug in _responses_config_cache:
         return _responses_config_cache[provider.slug]
 
+    from litellm.integrations.anthropic_cache_control_hook import deployment_model_info
     from litellm.llms.openai_like.responses.transformation import (
         OpenAILikeResponsesConfig,
     )
     from litellm.types.llms.openai import ResponseInputParam
     from litellm.types.router import GenericLiteLLMParams
 
-    class JSONProviderResponsesConfig(OpenAILikeResponsesConfig):
+    class JSONProviderResponsesConfig(OpenAILikeResponsesConfig, MapsAllowedResponsesParams):
         @property
         def custom_llm_provider(self):
             return provider.slug
 
         def validate_environment(
             self,
-            headers: dict,
+            headers: dict[str, object],
             model: str,
             litellm_params: GenericLiteLLMParams | None,
-        ) -> dict:
+        ) -> dict[str, object]:
             litellm_params = litellm_params or GenericLiteLLMParams()
             api_key: Final = provider.resolve_api_key(litellm_params.api_key)
             if api_key:
@@ -333,7 +507,7 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
         def get_complete_url(
             self,
             api_base: str | None,
-            litellm_params: dict,
+            litellm_params: Mapping[str, object],
         ) -> str:
             resolved_base: Final = (
                 api_base
@@ -342,14 +516,62 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
             )
             return join_api_base(resolved_base, "responses")
 
+        def _reads_prompt_cache_breakpoints(
+            self, model: str, litellm_params: GenericLiteLLMParams, prompt_cache_options: object
+        ) -> bool:
+            return super()._reads_prompt_cache_breakpoints(
+                model,
+                litellm_params.model_copy(
+                    update={
+                        "model_info": dict(
+                            _model_info_reading_prompt_cache_breakpoints(
+                                deployment_model_info(litellm_params), provider.slug
+                            )
+                        )
+                    }
+                )
+                if provider.special_handling_for(model).get("reads_prompt_cache_breakpoint")
+                else litellm_params,
+                prompt_cache_options,
+            )
+
+        def map_openai_params_for_deployment(
+            self,
+            response_api_optional_params: ResponsesAPIOptionalRequestParams,
+            model: str,
+            drop_params: bool,
+            *,
+            declared_reasoning_efforts: Collection[str] | None,
+            allowed_openai_params: Collection[str] = (),
+        ) -> Mapping[str, object]:
+            return self.adjust_mapped_params(
+                {
+                    **_params_the_provider_accepts(
+                        super().map_openai_params_for_deployment(
+                            response_api_optional_params,
+                            model,
+                            drop_params,
+                            declared_reasoning_efforts=declared_reasoning_efforts,
+                        ),
+                        provider,
+                        model,
+                        drop_params or litellm.drop_params is True,
+                        provider.responses_unsupported_params,
+                        allowed_openai_params,
+                    )
+                },
+                model,
+                drop_params,
+            )
+
         def transform_responses_api_request(
             self,
             model: str,
             input: str | ResponseInputParam,
-            response_api_optional_request_params: dict,
+            response_api_optional_request_params: dict[str, object],
             litellm_params: GenericLiteLLMParams,
-            headers: dict,
-        ) -> dict:
+            headers: dict[str, object],
+        ) -> dict[str, object]:
             if provider.special_handling.get("force_store_false"):
                 response_api_optional_request_params["store"] = False
             return super().transform_responses_api_request(
