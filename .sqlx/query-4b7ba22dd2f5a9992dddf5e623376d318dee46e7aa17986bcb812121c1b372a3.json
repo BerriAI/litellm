@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE harness_sessions\n                SET billing_op = NULL, billing_event_at = NULL, billing_catalog = NULL,\n                    billing_overrides = NULL\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4b7ba22dd2f5a9992dddf5e623376d318dee46e7aa17986bcb812121c1b372a3"
+}

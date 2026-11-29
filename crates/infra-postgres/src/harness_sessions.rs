@@ -407,8 +407,9 @@ impl HarnessSessionRepo for PgHarnessSessionRepo {
         team: TeamId,
     ) -> Result<ParentGrants, HarnessRepoError> {
         let key = sqlx::query!(
-            "SELECT allowed_models, allowed_harnesses FROM api_keys
-              WHERE id = $1 AND deleted_at IS NULL",
+            r#"SELECT allowed_models, allowed_harnesses, (kind = 'sandbox_session') AS "session_key!"
+                 FROM api_keys
+                WHERE id = $1 AND deleted_at IS NULL"#,
             to_uuid(parent.ulid())
         )
         .fetch_optional(&self.pool)
@@ -427,7 +428,48 @@ impl HarnessSessionRepo for PgHarnessSessionRepo {
             key_models: key.allowed_models,
             key_harnesses: key.allowed_harnesses,
             team_harnesses,
+            session_key: key.session_key,
         })
+    }
+
+    async fn clear_billing(&self, id: HarnessSessionId) -> Result<(), HarnessRepoError> {
+        sqlx::query!(
+            "UPDATE harness_sessions
+                SET billing_op = NULL, billing_event_at = NULL, billing_catalog = NULL,
+                    billing_overrides = NULL
+              WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn billing_unsettled(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<StoredHarnessSession>, HarnessRepoError> {
+        let ids = sqlx::query_scalar!(
+            "SELECT id FROM harness_sessions
+              WHERE billing_op IS NOT NULL AND status IN ('terminated','lost','expired')
+              ORDER BY id
+              LIMIT $1",
+            i64::from(limit)
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        let mut sessions = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(session) =
+                load(&mut conn, HarnessSessionId::new(from_uuid(id)), false).await?
+            {
+                sessions.push(session);
+            }
+        }
+        Ok(sessions)
     }
 
     async fn record_billing(

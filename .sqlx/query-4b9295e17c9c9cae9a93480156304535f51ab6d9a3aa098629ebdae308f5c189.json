@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT allowed_models, allowed_harnesses FROM api_keys\n              WHERE id = $1 AND deleted_at IS NULL",
+  "query": "SELECT allowed_models, allowed_harnesses, (kind = 'sandbox_session') AS \"session_key!\"\n                 FROM api_keys\n                WHERE id = $1 AND deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -12,6 +12,11 @@
         "ordinal": 1,
         "name": "allowed_harnesses",
         "type_info": "TextArray"
+      },
+      {
+        "ordinal": 2,
+        "name": "session_key!",
+        "type_info": "Bool"
       }
     ],
     "parameters": {
@@ -21,8 +26,9 @@
     },
     "nullable": [
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "18745246177f7cef3aa5594386eb72af46614711b9a01a37d75882b8943d8ae8"
+  "hash": "4b9295e17c9c9cae9a93480156304535f51ab6d9a3aa098629ebdae308f5c189"
 }

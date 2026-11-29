@@ -15,7 +15,7 @@ use litellm_domain::ids::{
 };
 use litellm_domain::sandbox::harness::{PrecheckError, SessionRequest, precheck};
 use litellm_domain::sandbox::session::{
-    NoModelInCommon, SessionEvent, harness_permitted, session_models,
+    HarnessSessionState, NoModelInCommon, SessionEvent, harness_permitted, session_models,
 };
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
@@ -309,6 +309,9 @@ where
             .parent_grants(parent, principal.team)
             .await
             .map_err(repo_error)?;
+        if grants.session_key {
+            return Err(SessionError::Forbidden);
+        }
         if !harness_permitted(&grants.key_harnesses, &grants.team_harnesses, harness) {
             return Err(SessionError::Forbidden);
         }
@@ -473,7 +476,6 @@ where
         id: HarnessSessionId,
     ) -> Result<(), SessionError> {
         let session = self.visible_session(principal, id).await?;
-        self.settle_ended(&session, SessionEnd::Closed).await?;
         match self
             .sessions
             .apply(
@@ -488,6 +490,7 @@ where
             Err(HarnessRepoError::InvalidTransition(_)) => return Ok(()),
             Err(error) => return Err(repo_error(error)),
         }
+        self.settle_and_release(&session, SessionEnd::Closed).await;
         self.discard(id).await;
         Ok(())
     }
@@ -549,7 +552,7 @@ where
         session: &StoredHarnessSession,
         end: SessionEnd,
     ) -> Result<(), SessionError> {
-        if session.status.is_final() || session.billing.is_none() {
+        if session.billing.is_none() {
             return Ok(());
         }
         let terms = self.terms_of(session).await?;
@@ -557,6 +560,35 @@ where
             .settle_end(&terms, session, end)
             .await
             .map_err(billing_error)
+    }
+
+    /// Settles the reservation of a session that already ended and lets go of it. A failure is
+    /// logged and the reservation stays on the session, so the reaper settles it again.
+    async fn settle_and_release(&self, session: &StoredHarnessSession, end: SessionEnd) {
+        if let Err(error) = self.settle_ended(session, end).await {
+            tracing::error!(event = "harness_end_settlement_failed", session = %session.id, %error);
+            return;
+        }
+        if let Err(error) = self.sessions.clear_billing(session.id).await {
+            tracing::error!(event = "harness_billing_clear_failed", session = %session.id, %error);
+        }
+    }
+
+    async fn settle_unsettled(&self) -> Result<(), SessionError> {
+        let ended = self
+            .sessions
+            .billing_unsettled(RENEW_PAGE)
+            .await
+            .map_err(repo_error)?;
+        for session in ended {
+            let end = match session.status {
+                HarnessSessionState::Lost => SessionEnd::Lost,
+                HarnessSessionState::Expired => SessionEnd::Expired,
+                _ => SessionEnd::Closed,
+            };
+            self.settle_and_release(&session, end).await;
+        }
+        Ok(())
     }
 
     /// Starts a turn: the session must hold a reservation for it, and only one turn runs at a
@@ -589,6 +621,37 @@ where
         }
     }
 
+    /// The report with its seconds held to the time the gateway saw the turn run: the runner
+    /// cannot be paid for longer than the turn has been open.
+    fn bounded_by_turn_time(
+        &self,
+        session: &StoredHarnessSession,
+        report: &TurnReport,
+    ) -> TurnReport {
+        let in_flight =
+            session.status == HarnessSessionState::Running && report.turn == session.billed_turns;
+        let Some(started) = session.turn_started_at.filter(|_| in_flight) else {
+            return report.clone();
+        };
+        let open = u64::try_from(self.clock.now().duration_since(started).as_secs())
+            .unwrap_or(0)
+            .saturating_add(1);
+        if report.seconds <= open {
+            return report.clone();
+        }
+        tracing::warn!(
+            event = "sandbox_report_above_turn_time",
+            session = %session.id,
+            turn = report.turn,
+            reported = report.seconds,
+            open
+        );
+        TurnReport {
+            seconds: open,
+            ..report.clone()
+        }
+    }
+
     /// Settles the turn the runner reports and returns the session after it. A report that was
     /// settled before settles nothing again. A session whose hard budget cannot hold what is left
     /// ends here.
@@ -604,6 +667,8 @@ where
         }
         let terms = self.terms_of(&session).await?;
         let scope = BillingScope::of(principal, session.profile).map_err(billing_error)?;
+        let report = self.bounded_by_turn_time(&session, report);
+        let report = &report;
         let settlement = self
             .billing
             .settle_turn(&scope, &terms, &session, report)
@@ -671,10 +736,6 @@ where
             SessionEvent::DeadlineReached => SessionEnd::Expired,
             _ => SessionEnd::Closed,
         };
-        if let Err(error) = self.settle_ended(&session, reason).await {
-            tracing::error!(event = "harness_end_settlement_failed", session = %id, %error);
-            return Ok(false);
-        }
         match self
             .sessions
             .apply(
@@ -686,6 +747,7 @@ where
             .await
         {
             Ok(_) => {
+                self.settle_and_release(&session, reason).await;
                 self.discard(id).await;
                 Ok(true)
             }
@@ -713,6 +775,7 @@ where
     /// (`expired`). Two reapers never end one session twice: the second finds it already ended.
     pub async fn reap(&self) -> Result<usize, SessionError> {
         self.renew_reservations().await?;
+        self.settle_unsettled().await?;
         let now = self.clock.now();
         let silent_since = now
             .checked_sub(
