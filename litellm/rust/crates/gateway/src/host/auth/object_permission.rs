@@ -31,6 +31,7 @@ pub(super) fn record(
         mcp_tool_search_enabled,
         skills,
         apps,
+        mcp_auth_profiles: _,
         unread,
     } = row;
     if object_permission_id.is_empty() || id.is_some_and(|id| id != object_permission_id) {

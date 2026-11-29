@@ -254,6 +254,7 @@ mod tests {
                 org: None,
                 project: project.map(|id| Named::Unstored(id.to_owned())),
             },
+            customer_hierarchy: None,
             end_user: None,
         })
     }

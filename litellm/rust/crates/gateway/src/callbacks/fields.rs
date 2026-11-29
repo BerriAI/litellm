@@ -911,6 +911,7 @@ mod tests {
                 org: None,
                 project: None,
             },
+            customer_hierarchy: None,
             end_user: None,
         })
     }

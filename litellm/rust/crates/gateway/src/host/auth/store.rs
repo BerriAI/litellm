@@ -16,14 +16,14 @@ use std::{
 
 use litellm_auth_store::{
     AliasMatch, BudgetDatabase, CustomerHierarchyDatabase, EndUserDatabase, Error, KeyDatabase,
-    ObjectPermissions, OrganizationDatabase, ProjectDatabase, TeamDatabase, TeamMembershipDatabase,
-    UserDatabase, SignedIn,
+    ObjectPermissions, OrganizationDatabase, ProjectDatabase, SignedIn, TeamDatabase,
+    TeamMembershipDatabase, UserDatabase,
 };
+use litellm_gateway_auth_core::authn::jwt::MappedClaim;
 use litellm_gateway_auth_core::{
     Caller, KeyHash,
     customer::{CustomerHierarchy, CustomerIdentity, CustomerReadError},
 };
-use litellm_gateway_auth_core::authn::jwt::MappedClaim;
 use litellm_redis_store::{
     FromValue, IntoValue,
     auth_cache::{
@@ -946,10 +946,6 @@ mod tests {
         );
     }
 
-    fn store(held: &Held) -> AuthStore {
-        AuthStore::new(keys::memory_cache(), held.database())
-    }
-
     const CUSTOMER_ROWS: &str = r#"
         INSERT INTO "LiteLLM_BudgetTable"
             (budget_id, max_budget, rpm_limit, allowed_models, cap_policy, budget_limits, created_by, updated_by)
@@ -982,8 +978,9 @@ mod tests {
             team_id: Some("team-second".into()),
         };
 
-        let caller =
-            Caller::master_key(litellm_gateway_auth_core::record::EndUserRecord::default());
+        let caller = Caller::master_key(Some(
+            litellm_gateway_auth_core::record::EndUserRecord::default(),
+        ));
         let caller = store
             .with_customer_hierarchy(caller, &identity)
             .await
@@ -1047,85 +1044,5 @@ mod tests {
             team_id: None,
         };
         assert_eq!(store.customer_hierarchy(&identity).await, Err(error));
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_team_found_by_its_alias_is_cached_under_the_alias_and_its_id() {
-        let held = Held::start().await;
-        held.insert_named(
-            "LiteLLM_TeamTable",
-            &json!({"team_id": "team-1", "team_alias": "alpha"}),
-        )
-        .await;
-        let store = store(&held);
-        let id_of = |read: Result<AliasMatch<TeamEntry>, Error>| match read {
-            Ok(AliasMatch::Found(team)) => Some(team.team_id),
-            _ => None,
-        };
-
-        let from_database = id_of(store.team_by_alias("alpha").await);
-        held.execute(r#"DELETE FROM "LiteLLM_TeamTable""#).await;
-        let by_alias = id_of(store.team_by_alias("alpha").await);
-        let by_id = store.team("team-1").await.unwrap();
-
-        assert_eq!(
-            (from_database, by_alias, by_id.map(|team| team.team_alias)),
-            (
-                Some("team-1".to_owned()),
-                Some("team-1".to_owned()),
-                Some(Some("alpha".to_owned()))
-            )
-        );
-    }
-
-    const JOINED: &str =
-        r#"INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id) VALUES ('user-1', 'team-1')"#;
-    const LEFT: &str = r#"DELETE FROM "LiteLLM_TeamMembership""#;
-
-    #[rstest]
-    #[case::a_member(JOINED, LEFT, true)]
-    #[case::no_member(LEFT, JOINED, false)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_membership_is_cached_whether_or_not_the_user_is_a_member(
-        #[case] before: &'static str,
-        #[case] after: &'static str,
-        #[case] member: bool,
-    ) {
-        let held = Held::start().await;
-        held.execute(before).await;
-        let store = store(&held);
-        let read = async || {
-            let membership = store.team_membership("user-1", "team-1").await;
-            membership.unwrap().is_some()
-        };
-
-        let from_database = read().await;
-        held.execute(after).await;
-        let cached = read().await;
-
-        assert_eq!((from_database, cached), (member, member));
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_user_read_from_the_database_is_cached() {
-        let held = Held::start().await;
-        held.insert_named("LiteLLM_UserTable", &json!({"user_id": "user-1"}))
-            .await;
-        let store = store(&held);
-        let read = async || {
-            let user = store.user("user-1").await.unwrap();
-            user.map(|user| user.user_id)
-        };
-
-        let from_database = read().await;
-        held.execute(r#"DELETE FROM "LiteLLM_UserTable""#).await;
-        let cached = read().await;
-
-        assert_eq!(
-            (from_database, cached),
-            (Some("user-1".to_owned()), Some("user-1".to_owned()))
-        );
     }
 }

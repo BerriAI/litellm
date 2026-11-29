@@ -16,8 +16,8 @@ mod jwt_io;
 mod key;
 mod metadata;
 mod models;
-mod sign_in;
 mod object_permission;
+mod sign_in;
 mod store;
 
 use std::{convert::Infallible, sync::Arc, time::Duration};
@@ -573,7 +573,7 @@ impl AuthHost for RustAuthHost {
         let read = self.store("team")?.find_team(team_id).await;
         match unless_failed(read, "team")? {
             Some(team) => affiliation::team(&team)
-                .map(TeamRead::Found)
+                .map(|read| TeamRead::Found(read.team))
                 .or_else(decline),
             None if upsert => decline("team_id_upsert"),
             None => Ok(TeamRead::Absent),
@@ -588,7 +588,7 @@ impl AuthHost for RustAuthHost {
         let read = self.store("team_by_alias")?.find_team_by_alias(alias).await;
         match unless_failed(read, "team_by_alias")? {
             AliasMatch::Found(team) => affiliation::team(&team)
-                .map(AliasRead::Found)
+                .map(|read| AliasRead::Found(read.team))
                 .or_else(decline),
             AliasMatch::Absent => Ok(AliasRead::Absent),
             AliasMatch::Ambiguous => Ok(AliasRead::Ambiguous),
