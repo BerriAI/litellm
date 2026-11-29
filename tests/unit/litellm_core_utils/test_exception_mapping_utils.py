@@ -4511,3 +4511,43 @@ def test_bedrock_mantle_without_usable_aws_credentials_answers_401() -> None:
 
     assert excinfo.value.status_code == 401
     assert "github.com/BerriAI/litellm/issues/new" not in excinfo.value.message
+
+
+@pytest.mark.parametrize(
+    "provider",
+    ["openai", "anthropic", "vertex_ai"],
+)
+def test_remote_protocol_error_maps_to_non_retryable_api_connection_error(provider: str) -> None:
+    original: Final = httpx.RemoteProtocolError("Server disconnected without sending a response")
+    with pytest.raises(litellm.APIConnectionError) as excinfo:
+        exception_type(
+            model="gpt-4o",
+            original_exception=original,
+            custom_llm_provider=provider,
+        )
+    assert excinfo.value.num_retries == 0, (
+        "RemoteProtocolError must set num_retries=0: the server already read the request so retrying "
+        "would send it again, violating RFC 9110 section 9.2.2 for non-idempotent methods"
+    )
+
+
+def test_http2_goaway_remote_protocol_error_is_still_retryable() -> None:
+    try:
+        from h2.events import ConnectionTerminated
+    except ImportError:
+        pytest.skip("h2 not installed")
+
+    original: Final = httpx.RemoteProtocolError("connection terminated")
+    goaway_cause: Final = Exception("peer sent GOAWAY")
+    goaway_cause.args = (ConnectionTerminated(),)
+    original.__cause__ = goaway_cause  # pyright: ignore[reportAttributeAccessIssue]  # test-only setup
+
+    with pytest.raises(litellm.APIConnectionError) as excinfo:
+        exception_type(
+            model="gpt-4o",
+            original_exception=original,
+            custom_llm_provider="openai",
+        )
+    assert excinfo.value.num_retries != 0, (
+        "HTTP/2 GOAWAY means the server did not process this stream, so retrying is safe"
+    )

@@ -2901,6 +2901,17 @@ def _is_guardrail_block(original_exception: Exception) -> bool:
     return is_guardrail_intervention(original_exception)
 
 
+def _is_http2_goaway(error: httpx.RemoteProtocolError) -> bool:
+    try:
+        from h2.events import ConnectionTerminated
+    except ImportError:
+        return False
+    cause: Final = error.__cause__
+    if cause is None:
+        return False
+    return any(isinstance(arg, ConnectionTerminated) for arg in cause.args)
+
+
 def _carry_source_details(source: BaseException, mapped: Exception, custom_llm_provider: str | None) -> None:
     carry_agentic_followup_mark(source=source, mapped=mapped)
     _ = with_provider_reply(mapped, getattr(source, "response", None))
@@ -3004,6 +3015,19 @@ def exception_type(
                     response=_upstream_reply(
                         _without_credentials(_litellm_proxy_response(mappable_exception, custom_llm_provider)), 408
                     ),
+                )
+
+            if isinstance(original_exception, httpx.RemoteProtocolError) and not _is_http2_goaway(
+                original_exception
+            ):
+                exception_mapping_worked = True
+                raise APIConnectionError(
+                    message=f"APIConnectionError: {exception_provider} - Server closed the connection after receiving the request. Per RFC 9110 this request will not be retried: {error_str}",
+                    llm_provider=custom_llm_provider,
+                    model=model,
+                    litellm_debug_info=extra_information,
+                    num_retries=0,
+                    request=httpx.Request(method="POST", url="https://api.openai.com/v1/"),
                 )
 
             if (
