@@ -39,7 +39,8 @@ use litellm_domain::state::api_key::BlockReason;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, principal_id};
 use litellm_ports::keys::{
-    Issued, IssuedSecret, KeyError, KeyNetworkUse, KeyOwner, KeyRepo, KeyWrite, NewKey, StoredKey,
+    Issued, IssuedSecret, KeyError, KeyKind, KeyNetworkUse, KeyOwner, KeyRepo, KeyWrite, NewKey,
+    StoredKey,
 };
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::tenancy::{Actor, LimitTarget, TenancyError, TenancyRepo};
@@ -256,6 +257,7 @@ where
             rotation_interval: req.rotation_interval,
             allowed_cidrs,
             allowed_routes,
+            kind: KeyKind::Standard,
         };
         let (secret, s) = self.render()?;
         self.repo
@@ -591,32 +593,8 @@ where
         }
     }
 
-    /// A fresh `sk-<prefix8>-<secret32>` and its persisted form.
     fn render(&self) -> Result<(SecretValue, IssuedSecret), KeyError> {
-        for _ in 0..RENDER_ATTEMPTS {
-            let mut prefix = Zeroizing::new([0u8; PREFIX_BYTES]);
-            let mut secret = Zeroizing::new([0u8; SECRET_BYTES]);
-            self.rng.fill(prefix.as_mut_slice());
-            self.rng.fill(secret.as_mut_slice());
-            match render_key(prefix.as_slice(), secret.as_slice()) {
-                Ok((key, prefix)) => {
-                    let parsed = parse_key(key.expose())
-                        .map_err(|e| KeyError::Persistence(e.to_string()))?;
-                    let s = IssuedSecret {
-                        hash: parsed.hash,
-                        prefix,
-                    };
-                    return Ok((key, s));
-                }
-                Err(KeyFormatError::NotEnoughEntropy) => continue,
-                Err(e @ KeyFormatError::WrongShape) => {
-                    return Err(KeyError::Persistence(e.to_string()));
-                }
-            }
-        }
-        Err(KeyError::Persistence(
-            KeyFormatError::NotEnoughEntropy.to_string(),
-        ))
+        render_issued(&self.rng)
     }
 
     fn write(&self, actor: &Actor, now: Timestamp) -> KeyWrite {
@@ -873,4 +851,32 @@ fn entry(u: &KeyNetworkUse, feature: FeatureId, summary: &str) -> GatedConfigEnt
         object_id: u.key.to_string(),
         summary: summary.to_owned(),
     }
+}
+
+/// A fresh `sk-<prefix8>-<secret32>` and its persisted form.
+pub fn render_issued(rng: &impl SecretRng) -> Result<(SecretValue, IssuedSecret), KeyError> {
+    for _ in 0..RENDER_ATTEMPTS {
+        let mut prefix = Zeroizing::new([0u8; PREFIX_BYTES]);
+        let mut secret = Zeroizing::new([0u8; SECRET_BYTES]);
+        rng.fill(prefix.as_mut_slice());
+        rng.fill(secret.as_mut_slice());
+        match render_key(prefix.as_slice(), secret.as_slice()) {
+            Ok((key, prefix)) => {
+                let parsed =
+                    parse_key(key.expose()).map_err(|e| KeyError::Persistence(e.to_string()))?;
+                let s = IssuedSecret {
+                    hash: parsed.hash,
+                    prefix,
+                };
+                return Ok((key, s));
+            }
+            Err(KeyFormatError::NotEnoughEntropy) => continue,
+            Err(e @ KeyFormatError::WrongShape) => {
+                return Err(KeyError::Persistence(e.to_string()));
+            }
+        }
+    }
+    Err(KeyError::Persistence(
+        KeyFormatError::NotEnoughEntropy.to_string(),
+    ))
 }

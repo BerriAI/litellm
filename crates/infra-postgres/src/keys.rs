@@ -698,104 +698,7 @@ impl KeyRepo for PgKeyRepo {
     ) -> Result<(), KeyError> {
         let mut tx = begin(&self.pool).await?;
         take_slot(&mut tx, idem, k.id).await?;
-        let team = to_uuid(k.team.ulid());
-        let org = sqlx::query_scalar!("SELECT org_id FROM teams WHERE id = $1", team)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(persistence)?
-            .ok_or(KeyError::NotFound)?;
-        let (owner, user, sa, bound_role) = match k.owner {
-            KeyOwner::User(u) => {
-                let u = to_uuid(u.ulid());
-                (OwnerCols::User(u), Some(u), None, None)
-            }
-            KeyOwner::ServiceAccount(s, role) => {
-                let s = to_uuid(s.ulid());
-                (
-                    OwnerCols::ServiceAccount(s),
-                    None,
-                    Some(s),
-                    Some(role.name()),
-                )
-            }
-        };
-        let p = Parents {
-            org,
-            team,
-            project: k.project.map(|p| to_uuid(p.ulid())),
-            owner,
-        };
-        lock_parents(&mut tx, &p).await?;
-        let scopes: Vec<String> = k.scopes.iter().map(|s| s.name().to_owned()).collect();
-        let policy = k
-            .limit_policy
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(persistence)?;
-        let interval = k
-            .rotation_interval
-            .map(|d| i64::try_from(d.as_secs()))
-            .transpose()
-            .map_err(persistence)?;
-        let allowed_cidrs: Option<Vec<String>> = k
-            .allowed_cidrs
-            .as_ref()
-            .map(|nets| nets.iter().map(|net| net.trunc().to_string()).collect());
-        sqlx::query!(
-            "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, project_id, state,
-                                   owner_user_id, owner_service_account_id, bound_role, name,
-                                   key_hash, key_prefix, issued_at, scopes, allowed_models,
-                                   allowed_prompts, allowed_search_tools, policies, allowed_tags,
-                                   default_tags,
-                                   limit_policy, expires_at, rotation_interval_s,
-                                   next_rotation_at, allowed_cidrs, allowed_routes)
-             VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,
-                     timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
-                     $12, $13, $14, $23, $15, $16, $17, $18,
-                     timestamptz 'epoch' + $19::bigint * interval '1 microsecond', $20,
-                     timestamptz 'epoch' + $11::bigint * interval '1 microsecond'
-                       + $20::bigint * interval '1 second',
-                     $21::text[]::cidr[], $22)",
-            to_uuid(k.id.ulid()),
-            p.org,
-            p.team,
-            p.project,
-            user,
-            sa,
-            bound_role,
-            k.name,
-            &s.hash.0[..],
-            s.prefix.to_string(),
-            ts_to_micros(w.now),
-            &scopes,
-            &k.allowed_models,
-            &k.allowed_prompts,
-            &k.policies,
-            &k.allowed_tags,
-            &k.default_tags,
-            policy,
-            k.expires_at.map(ts_to_micros),
-            interval,
-            allowed_cidrs.as_deref(),
-            k.allowed_routes.as_deref(),
-            &k.allowed_search_tools
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(write_error)?;
-        let event = Lifecycle {
-            id: w.event,
-            org: p.org,
-            team: p.team,
-            key: k.id,
-            predecessor: None,
-            revoked: &[],
-            event: "create",
-            at: w.now,
-        };
-        lifecycle(&mut tx, event).await?;
-        audit_and_bump(&mut tx, w, "key.create", k.id, &p).await?;
+        insert_key(&mut tx, w, k, s).await?;
         commit(tx).await
     }
 
@@ -1047,25 +950,147 @@ impl PgKeyRepo {
         event_of: impl Fn(&ApiKeyState) -> ApiKeyEvent,
     ) -> Result<(), KeyError> {
         let mut tx = begin(&self.pool).await?;
-        let row = key_row(&mut tx, key).await?;
-        let id = to_uuid(key.ulid());
-        let locked = lock_keys(&mut tx, &[id]).await?;
-        let from = &find(&locked, id)?.state;
-        let event = event_of(from);
-        let to = moved(from, &event)?;
-        set_state(&mut tx, id, &to, None).await?;
-        let e = Lifecycle {
-            id: w.event,
-            org: row.parents.org,
-            team: row.parents.team,
-            key,
-            predecessor: row.predecessor.map(key_id),
-            revoked: &[],
-            event: event.name(),
-            at: w.now,
-        };
-        lifecycle(&mut tx, e).await?;
-        audit_and_bump(&mut tx, w, action, key, &row.parents).await?;
+        change_in(&mut tx, w, key, action, event_of).await?;
         commit(tx).await
     }
+}
+
+/// [`PgKeyRepo::change`] inside the caller's transaction.
+pub(crate) async fn change_in(
+    tx: &mut PgConnection,
+    w: &KeyWrite,
+    key: ApiKeyId,
+    action: &str,
+    event_of: impl Fn(&ApiKeyState) -> ApiKeyEvent,
+) -> Result<(), KeyError> {
+    let row = key_row(tx, key).await?;
+    let id = to_uuid(key.ulid());
+    let locked = lock_keys(tx, &[id]).await?;
+    let from = &find(&locked, id)?.state;
+    let event = event_of(from);
+    let to = moved(from, &event)?;
+    set_state(tx, id, &to, None).await?;
+    let e = Lifecycle {
+        id: w.event,
+        org: row.parents.org,
+        team: row.parents.team,
+        key,
+        predecessor: row.predecessor.map(key_id),
+        revoked: &[],
+        event: event.name(),
+        at: w.now,
+    };
+    lifecycle(tx, e).await?;
+    audit_and_bump(tx, w, action, key, &row.parents).await?;
+    Ok(())
+}
+
+/// Writes `k` as an `active` key with its `key_lifecycle` event and audit row inside the
+/// caller's transaction.
+pub(crate) async fn insert_key(
+    tx: &mut PgConnection,
+    w: &KeyWrite,
+    k: &NewKey,
+    s: &IssuedSecret,
+) -> Result<(), KeyError> {
+    let team = to_uuid(k.team.ulid());
+    let org = sqlx::query_scalar!("SELECT org_id FROM teams WHERE id = $1", team)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(KeyError::NotFound)?;
+    let (owner, user, sa, bound_role) = match k.owner {
+        KeyOwner::User(u) => {
+            let u = to_uuid(u.ulid());
+            (OwnerCols::User(u), Some(u), None, None)
+        }
+        KeyOwner::ServiceAccount(s, role) => {
+            let s = to_uuid(s.ulid());
+            (
+                OwnerCols::ServiceAccount(s),
+                None,
+                Some(s),
+                Some(role.name()),
+            )
+        }
+    };
+    let p = Parents {
+        org,
+        team,
+        project: k.project.map(|p| to_uuid(p.ulid())),
+        owner,
+    };
+    lock_parents(&mut *tx, &p).await?;
+    let scopes: Vec<String> = k.scopes.iter().map(|s| s.name().to_owned()).collect();
+    let policy = k
+        .limit_policy
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(persistence)?;
+    let interval = k
+        .rotation_interval
+        .map(|d| i64::try_from(d.as_secs()))
+        .transpose()
+        .map_err(persistence)?;
+    let allowed_cidrs: Option<Vec<String>> = k
+        .allowed_cidrs
+        .as_ref()
+        .map(|nets| nets.iter().map(|net| net.trunc().to_string()).collect());
+    sqlx::query!(
+        "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, project_id, state,
+                                   owner_user_id, owner_service_account_id, bound_role, name,
+                                   key_hash, key_prefix, issued_at, scopes, allowed_models,
+                                   allowed_prompts, allowed_search_tools, policies, allowed_tags,
+                                   default_tags,
+                                   limit_policy, expires_at, rotation_interval_s,
+                                   next_rotation_at, allowed_cidrs, allowed_routes, kind)
+             VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,
+                     timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
+                     $12, $13, $14, $23, $15, $16, $17, $18,
+                     timestamptz 'epoch' + $19::bigint * interval '1 microsecond', $20,
+                     timestamptz 'epoch' + $11::bigint * interval '1 microsecond'
+                       + $20::bigint * interval '1 second',
+                     $21::text[]::cidr[], $22, $24)",
+        to_uuid(k.id.ulid()),
+        p.org,
+        p.team,
+        p.project,
+        user,
+        sa,
+        bound_role,
+        k.name,
+        &s.hash.0[..],
+        s.prefix.to_string(),
+        ts_to_micros(w.now),
+        &scopes,
+        &k.allowed_models,
+        &k.allowed_prompts,
+        &k.policies,
+        &k.allowed_tags,
+        &k.default_tags,
+        policy,
+        k.expires_at.map(ts_to_micros),
+        interval,
+        allowed_cidrs.as_deref(),
+        k.allowed_routes.as_deref(),
+        &k.allowed_search_tools,
+        k.kind.name()
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(write_error)?;
+    let event = Lifecycle {
+        id: w.event,
+        org: p.org,
+        team: p.team,
+        key: k.id,
+        predecessor: None,
+        revoked: &[],
+        event: "create",
+        at: w.now,
+    };
+    lifecycle(&mut *tx, event).await?;
+    audit_and_bump(&mut *tx, w, "key.create", k.id, &p).await?;
+    Ok(())
 }

@@ -1580,3 +1580,169 @@ pub trait SearchAllowanceRepo: Send + Sync {
         value: bool,
     ) -> impl Future<Output = Result<(), SearchRepoError>> + Send;
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HarnessRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("the session cannot take this event: {0}")]
+    InvalidTransition(litellm_domain::state::InvalidTransition),
+    #[error("a referenced row does not exist")]
+    DanglingReference,
+    #[error("the session key could not be written: {0}")]
+    Key(String),
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewHarnessSession {
+    pub id: litellm_domain::ids::HarnessSessionId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub owner_principal: String,
+    pub parent_key: litellm_domain::ids::ApiKeyId,
+    pub harness: litellm_domain::sandbox::harness::Harness,
+    pub profile: SandboxProfileId,
+    pub model_group: Option<litellm_domain::ids::ModelGroupId>,
+    pub runner_id: String,
+    pub expires_at: jiff::Timestamp,
+    pub billing: SessionBillingState,
+}
+
+/// The ledger operation that holds a session's reservation: the one operation of the turn that
+/// is next to settle, with what its settlement must be priced under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionBillingState {
+    pub op: litellm_domain::ids::OperationId,
+    pub event_at: jiff::Timestamp,
+    pub price_version: litellm_domain::cost::version::PriceVersion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHarnessSession {
+    pub id: litellm_domain::ids::HarnessSessionId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub owner_principal: String,
+    pub parent_key: Option<litellm_domain::ids::ApiKeyId>,
+    pub session_key: Option<litellm_domain::ids::ApiKeyId>,
+    pub harness: litellm_domain::sandbox::harness::Harness,
+    pub profile: SandboxProfileId,
+    pub status: litellm_domain::sandbox::session::HarnessSessionState,
+    pub native_session_id: Option<String>,
+    pub runner_id: Option<String>,
+    pub workspace_ref: Option<String>,
+    pub created_at: jiff::Timestamp,
+    pub expires_at: jiff::Timestamp,
+    pub last_turn_at: Option<jiff::Timestamp>,
+    pub heartbeat_at: Option<jiff::Timestamp>,
+    pub turn_started_at: Option<jiff::Timestamp>,
+    pub billed_turns: u32,
+    pub billed_seconds: u64,
+    pub billing: Option<SessionBillingState>,
+}
+
+/// The models and harnesses the parent key, its team and its project authorize, as stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParentGrants {
+    pub key_models: Vec<String>,
+    pub key_harnesses: Vec<String>,
+    pub team_harnesses: Vec<String>,
+}
+
+/// A session the reaper must end, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DueSession {
+    pub id: litellm_domain::ids::HarnessSessionId,
+    pub event: litellm_domain::sandbox::session::SessionEvent,
+}
+
+/// Harness sessions and their callback keys. A session and the key it runs under are written in
+/// one transaction, and a session that ends revokes its key in the transaction that ends it.
+pub trait HarnessSessionRepo: Send + Sync {
+    /// Writes the `active` session key and the `ready` session row together.
+    fn create(
+        &self,
+        w: &crate::keys::KeyWrite,
+        session_audit: &AuditEntry,
+        key: &crate::keys::NewKey,
+        secret: &crate::keys::IssuedSecret,
+        session: &NewHarnessSession,
+    ) -> impl Future<Output = Result<StoredHarnessSession, HarnessRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: litellm_domain::ids::HarnessSessionId,
+    ) -> impl Future<Output = Result<Option<StoredHarnessSession>, HarnessRepoError>> + Send;
+
+    /// The sessions of `team`, newest first.
+    fn list_team(
+        &self,
+        team: TeamId,
+    ) -> impl Future<Output = Result<Vec<StoredHarnessSession>, HarnessRepoError>> + Send;
+
+    /// Moves the session by `event` under its row lock. An event that ends the session revokes its
+    /// key in the same transaction. A session already past `event` is `InvalidTransition`, so two
+    /// writers never both settle one session.
+    fn apply(
+        &self,
+        w: &crate::keys::KeyWrite,
+        session_audit: &AuditEntry,
+        id: litellm_domain::ids::HarnessSessionId,
+        event: litellm_domain::sandbox::session::SessionEvent,
+    ) -> impl Future<Output = Result<StoredHarnessSession, HarnessRepoError>> + Send;
+
+    fn heartbeat(
+        &self,
+        id: litellm_domain::ids::HarnessSessionId,
+        at: jiff::Timestamp,
+    ) -> impl Future<Output = Result<(), HarnessRepoError>> + Send;
+
+    /// The live sessions that run under `parent`.
+    fn live_of_parent(
+        &self,
+        parent: litellm_domain::ids::ApiKeyId,
+    ) -> impl Future<Output = Result<Vec<litellm_domain::ids::HarnessSessionId>, HarnessRepoError>> + Send;
+
+    /// Live sessions whose last heartbeat is before `heartbeat_before` (`Lost`) or whose deadline
+    /// is at or before `now` (`Expired`), at most `limit`.
+    fn due(
+        &self,
+        now: jiff::Timestamp,
+        heartbeat_before: jiff::Timestamp,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<DueSession>, HarnessRepoError>> + Send;
+
+    fn parent_grants(
+        &self,
+        parent: litellm_domain::ids::ApiKeyId,
+        team: TeamId,
+    ) -> impl Future<Output = Result<ParentGrants, HarnessRepoError>> + Send;
+
+    /// Moves the billing cursor of a live session from `from_turns` to `from_turns + 1`, adding
+    /// `add_seconds` to the seconds already charged and holding `next` as the operation that
+    /// reserves what is left. `false` when the session is no longer at `from_turns`, so two
+    /// writers of one report advance it once.
+    fn record_billing(
+        &self,
+        id: litellm_domain::ids::HarnessSessionId,
+        from_turns: u32,
+        add_seconds: u64,
+        next: Option<SessionBillingState>,
+    ) -> impl Future<Output = Result<bool, HarnessRepoError>> + Send;
+
+    /// The live sessions that hold a reservation, with its operation, at most `limit`.
+    fn billing_live(
+        &self,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<
+            Vec<(
+                litellm_domain::ids::HarnessSessionId,
+                litellm_domain::ids::OperationId,
+            )>,
+            HarnessRepoError,
+        >,
+    > + Send;
+}

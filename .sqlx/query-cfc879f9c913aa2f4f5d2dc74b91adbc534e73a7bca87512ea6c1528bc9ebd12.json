@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM (\n                 SELECT row_to_json(a)::text AS t FROM api_keys a\n                 UNION ALL SELECT row_to_json(h)::text FROM harness_sessions h\n                 UNION ALL SELECT row_to_json(o)::text FROM event_outbox o\n                 UNION ALL SELECT row_to_json(l)::text FROM audit_log l) x\n               WHERE position($1 in x.t) > 0",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "cfc879f9c913aa2f4f5d2dc74b91adbc534e73a7bca87512ea6c1528bc9ebd12"
+}

@@ -68,6 +68,24 @@ pub struct NewKey {
     pub allowed_cidrs: Option<Vec<IpNet>>,
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
+    pub kind: KeyKind,
+}
+
+/// What a key is for: `SandboxSession` keys are issued with a harness session and are never
+/// managed by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyKind {
+    Standard,
+    SandboxSession,
+}
+
+impl KeyKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyKind::Standard => "standard",
+            KeyKind::SandboxSession => "sandbox_session",
+        }
+    }
 }
 
 /// The persisted form of a freshly rendered key.

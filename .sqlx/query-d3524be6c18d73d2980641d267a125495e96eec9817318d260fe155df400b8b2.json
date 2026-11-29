@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE harness_sessions\n                SET expires_at = now() + ($2::text)::interval,\n                    heartbeat_at = now() + ($3::text)::interval\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d3524be6c18d73d2980641d267a125495e96eec9817318d260fe155df400b8b2"
+}

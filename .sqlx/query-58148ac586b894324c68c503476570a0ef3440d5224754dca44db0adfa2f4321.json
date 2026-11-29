@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state, kind, scopes, allowed_models, allowed_routes, default_tags,\n                    (expires_at IS NOT NULL) AS \"has_expiry!\", key_hash IS NOT NULL AS \"has_hash!\"\n               FROM api_keys WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "scopes",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 3,
+        "name": "allowed_models",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 4,
+        "name": "allowed_routes",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "default_tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 6,
+        "name": "has_expiry!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 7,
+        "name": "has_hash!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "58148ac586b894324c68c503476570a0ef3440d5224754dca44db0adfa2f4321"
+}

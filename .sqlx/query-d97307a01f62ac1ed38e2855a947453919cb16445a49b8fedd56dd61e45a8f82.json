@@ -1,0 +1,154 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, team_id, owner_principal, parent_key_id, session_key_id,\n                      harness, profile_id, status, native_session_id, runner_id, workspace_ref,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from expires_at) * 1000000)::bigint AS \"expires_us!\",\n                      (extract(epoch from last_turn_at) * 1000000)::bigint AS last_turn_us,\n                      (extract(epoch from heartbeat_at) * 1000000)::bigint AS heartbeat_us,\n                      (extract(epoch from turn_started_at) * 1000000)::bigint AS turn_started_us,\n                      billed_turns, billed_seconds, billing_op,\n                      (extract(epoch from billing_event_at) * 1000000)::bigint AS billing_event_us,\n                      billing_catalog, billing_overrides\n                 FROM harness_sessions WHERE id = $1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_principal",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "parent_key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "session_key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "harness",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "profile_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "native_session_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "runner_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 11,
+        "name": "workspace_ref",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 12,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 13,
+        "name": "expires_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 14,
+        "name": "last_turn_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 15,
+        "name": "heartbeat_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 16,
+        "name": "turn_started_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 17,
+        "name": "billed_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 18,
+        "name": "billed_seconds",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 19,
+        "name": "billing_op",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 20,
+        "name": "billing_event_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 21,
+        "name": "billing_catalog",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 22,
+        "name": "billing_overrides",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      false,
+      false,
+      true,
+      null,
+      true,
+      true
+    ]
+  },
+  "hash": "d97307a01f62ac1ed38e2855a947453919cb16445a49b8fedd56dd61e45a8f82"
+}

@@ -130,4 +130,5 @@ pub enum TargetRef {
     Passthrough(PassthroughEndpointId),
     Guardrail(GuardrailId),
     Agent(AgentId),
+    SandboxProfile(SandboxProfileId),
 }

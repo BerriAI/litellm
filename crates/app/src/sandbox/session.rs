@@ -1,0 +1,781 @@
+//! Harness sessions (design §8.23.6): who may start, see and end one, the callback key it runs
+//! under, and the reaper that ends the ones whose runner went silent or whose time ran out.
+//!
+//! A session key is issued with the session and lives no longer than it. Its plaintext goes to the
+//! runner and nowhere else: it is not in a reply, a log line, a row or an audit entry. A session
+//! the caller cannot see is `NotFound`, exactly like one that does not exist.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use litellm_domain::admission::scopes::PrincipalFacts;
+use litellm_domain::authz::{KeyScope, Role, RoleScope};
+use litellm_domain::ids::{
+    ApiKeyId, EventId, HarnessSessionId, MembershipId, ModelGroupId, SandboxProfileId,
+};
+use litellm_domain::sandbox::harness::{PrecheckError, SessionRequest, precheck};
+use litellm_domain::sandbox::session::{
+    NoModelInCommon, SessionEvent, harness_permitted, session_models,
+};
+use litellm_ports::clock::{Clock, IdGen, SecretRng};
+use litellm_ports::jobs::{JobError, JobName, LeaderLease};
+use litellm_ports::keys::{KeyKind, KeyOwner, KeyWrite, NewKey};
+use litellm_ports::platform::{
+    AgentScope, HarnessRepoError, HarnessSessionRepo, NewHarnessSession, SandboxProfileRepo,
+    StoredHarnessSession,
+};
+use litellm_ports::sandbox::{HarnessEnsure, HarnessRunner, RunnerError};
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
+
+use super::billing::{
+    BillingScope, SandboxBillingError, SandboxTerms, SessionBilling, SessionEnd, TurnReport,
+    TurnSettlement,
+};
+use crate::admin::keys::render_issued;
+use crate::auth::Principal;
+use crate::jobs::{Job, Schedule};
+use crate::platform::{holds_role, principal_id};
+
+const REAPER: JobName = JobName("harness_reaper");
+const REAPER_PERIOD: Duration = Duration::from_secs(60);
+const REAPER_ACTOR: &str = "harness-reaper";
+const REAPER_PAGE: u32 = 100;
+const RENEW_PAGE: u32 = 1000;
+const SESSION_ROUTES: &str = "/harness/v1/*";
+const HARNESS_TAG: &str = "harness";
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionError {
+    #[error("not found")]
+    NotFound,
+    #[error("not permitted")]
+    Forbidden,
+    #[error("{0}")]
+    Invalid(String),
+    #[error("the sandbox runner is unavailable")]
+    SandboxUnavailable,
+    #[error("the sandbox quota is exceeded")]
+    QuotaExceeded { retry_after: Duration },
+    #[error("the session state is gone")]
+    SessionStateLost,
+    #[error("the hard budget cannot hold the session")]
+    BudgetExceeded,
+    #[error("the sandbox profile is not priced")]
+    Unpriced,
+    #[error("a turn is already running")]
+    TurnInProgress,
+    #[error("the session has no budget left for a turn")]
+    NoTurnBudget,
+    #[error("the service is unavailable")]
+    Unavailable,
+}
+
+fn repo_error(error: HarnessRepoError) -> SessionError {
+    match error {
+        HarnessRepoError::NotFound => SessionError::NotFound,
+        other => {
+            tracing::error!(event = "harness_session_store_failed", error = %other);
+            SessionError::Unavailable
+        }
+    }
+}
+
+fn runner_error(error: RunnerError) -> SessionError {
+    match error {
+        RunnerError::QuotaExceeded { retry_after } => SessionError::QuotaExceeded { retry_after },
+        RunnerError::Unavailable => SessionError::SandboxUnavailable,
+        RunnerError::Rejected(reason) => {
+            tracing::error!(event = "harness_runner_rejected", %reason);
+            SessionError::SandboxUnavailable
+        }
+    }
+}
+
+impl From<PrecheckError> for SessionError {
+    fn from(error: PrecheckError) -> SessionError {
+        SessionError::Invalid(error.to_string())
+    }
+}
+
+fn billing_error(error: SandboxBillingError) -> SessionError {
+    match error {
+        SandboxBillingError::BudgetExceeded => SessionError::BudgetExceeded,
+        SandboxBillingError::Unpriced(_) => SessionError::Unpriced,
+        SandboxBillingError::Forbidden => SessionError::Forbidden,
+        SandboxBillingError::OutOfOrder { .. } => {
+            SessionError::Invalid("the turn report is out of order".to_owned())
+        }
+        SandboxBillingError::NoReservation => SessionError::NoTurnBudget,
+        SandboxBillingError::NotReady | SandboxBillingError::Unavailable => {
+            SessionError::Unavailable
+        }
+    }
+}
+
+impl From<NoModelInCommon> for SessionError {
+    fn from(error: NoModelInCommon) -> SessionError {
+        SessionError::Invalid(error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfig {
+    pub heartbeat_timeout: Duration,
+    pub max_ttl: Duration,
+}
+
+impl Default for SessionConfig {
+    fn default() -> SessionConfig {
+        SessionConfig {
+            heartbeat_timeout: Duration::from_secs(30),
+            max_ttl: Duration::from_secs(24 * 3600),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateSession {
+    pub request: SessionRequest,
+    pub profile: SandboxProfileId,
+    pub models: Vec<String>,
+    pub model_group: Option<ModelGroupId>,
+}
+
+pub struct SessionParts<S, P, R, G, C, K, L> {
+    pub sessions: S,
+    pub profiles: P,
+    pub runner: R,
+    pub ids: G,
+    pub clock: C,
+    pub rng: K,
+    pub billing: L,
+}
+
+pub struct SessionService<S, P, R, G, C, K, L> {
+    sessions: S,
+    profiles: P,
+    runner: R,
+    ids: G,
+    clock: C,
+    rng: K,
+    billing: L,
+    cfg: SessionConfig,
+}
+
+/// Who asks, as the session rules need to know them: the key the session runs under, its owner and
+/// team, and whether the caller may see every session of the team.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCaller {
+    pub org: litellm_domain::ids::OrgId,
+    pub team: litellm_domain::ids::TeamId,
+    pub project: Option<litellm_domain::ids::ProjectId>,
+    pub user: Option<litellm_domain::ids::UserId>,
+    pub key: Option<ApiKeyId>,
+    pub identity: String,
+    pub team_admin: bool,
+    pub membership: Option<MembershipId>,
+    pub facts: PrincipalFacts,
+}
+
+impl SessionCaller {
+    pub fn from_principal(principal: &Principal) -> SessionCaller {
+        SessionCaller {
+            org: principal.org,
+            team: principal.team,
+            project: principal.project,
+            user: principal.user,
+            key: principal.key,
+            identity: principal_id(principal).unwrap_or_default(),
+            team_admin: holds_role(
+                &principal.subject,
+                Role::TeamAdmin,
+                RoleScope::Team(principal.team),
+            ),
+            membership: principal.membership,
+            facts: principal.facts.clone(),
+        }
+    }
+}
+
+fn scope_of(principal: &SessionCaller) -> AgentScope {
+    AgentScope {
+        org: principal.org,
+        team: Some(principal.team),
+        project: principal.project,
+    }
+}
+
+impl<S, P, R, G, C, K, L> SessionService<S, P, R, G, C, K, L>
+where
+    S: HarnessSessionRepo,
+    P: SandboxProfileRepo,
+    R: HarnessRunner,
+    G: IdGen,
+    C: Clock,
+    K: SecretRng,
+    L: SessionBilling,
+{
+    pub fn new(
+        parts: SessionParts<S, P, R, G, C, K, L>,
+        cfg: SessionConfig,
+    ) -> SessionService<S, P, R, G, C, K, L> {
+        SessionService {
+            sessions: parts.sessions,
+            profiles: parts.profiles,
+            runner: parts.runner,
+            ids: parts.ids,
+            clock: parts.clock,
+            rng: parts.rng,
+            billing: parts.billing,
+            cfg,
+        }
+    }
+
+    fn event_id(&self) -> EventId {
+        EventId::new(self.ids.ulid())
+    }
+
+    fn audit_of(&self, principal: &SessionCaller) -> AuditEntry {
+        AuditEntry {
+            id: self.event_id(),
+            actor_kind: AuditActorKind::Key,
+            actor_id: principal.identity.clone(),
+        }
+    }
+
+    fn system_audit(&self) -> AuditEntry {
+        AuditEntry {
+            id: self.event_id(),
+            actor_kind: AuditActorKind::System,
+            actor_id: REAPER_ACTOR.to_owned(),
+        }
+    }
+
+    fn write(&self, audit: AuditEntry) -> KeyWrite {
+        KeyWrite {
+            audit,
+            event: self.event_id(),
+            now: self.clock.now(),
+        }
+    }
+
+    fn visible(&self, principal: &SessionCaller, session: &StoredHarnessSession) -> bool {
+        if session.org != principal.org || session.team != principal.team {
+            return false;
+        }
+        session.owner_principal == principal.identity || principal.team_admin
+    }
+
+    async fn visible_session(
+        &self,
+        principal: &SessionCaller,
+        id: HarnessSessionId,
+    ) -> Result<StoredHarnessSession, SessionError> {
+        let session = self
+            .sessions
+            .get(id)
+            .await
+            .map_err(repo_error)?
+            .ok_or(SessionError::NotFound)?;
+        if self.visible(principal, &session) {
+            Ok(session)
+        } else {
+            Err(SessionError::NotFound)
+        }
+    }
+
+    /// Starts a session: the request is checked against the harness matrix, the profile the
+    /// caller may use, and the harnesses and models the parent key and its team allow. The
+    /// runner is asked first, so a runner that is down leaves no key behind; the key and the
+    /// session row are then written together.
+    pub async fn create(
+        &self,
+        principal: &SessionCaller,
+        request: CreateSession,
+    ) -> Result<StoredHarnessSession, SessionError> {
+        let parent = principal.key.ok_or(SessionError::Forbidden)?;
+        let owner = principal
+            .user
+            .map(KeyOwner::User)
+            .ok_or(SessionError::Forbidden)?;
+        let harness = request.request.harness;
+        precheck(&request.request, &harness.capabilities())?;
+        let profile = self.granted_profile(principal, request.profile).await?;
+        if !profile.profile.allowed_harnesses.contains(&harness) {
+            return Err(SessionError::Forbidden);
+        }
+        let grants = self
+            .sessions
+            .parent_grants(parent, principal.team)
+            .await
+            .map_err(repo_error)?;
+        if !harness_permitted(&grants.key_harnesses, &grants.team_harnesses, harness) {
+            return Err(SessionError::Forbidden);
+        }
+        let models = session_models(&grants.key_models, &request.models)?;
+        let now = self.clock.now();
+        let lifetime = Duration::from_secs(u64::from(profile.profile.max_session_seconds))
+            .min(self.cfg.max_ttl);
+        let expires_at = now
+            .checked_add(jiff::SignedDuration::try_from(lifetime).map_err(|_| unavailable())?)
+            .map_err(|_| unavailable())?;
+        let (secret, issued) = render_issued(&self.rng).map_err(|error| {
+            tracing::error!(event = "harness_session_key_render_failed", %error);
+            SessionError::Unavailable
+        })?;
+        let id = HarnessSessionId::new(self.ids.ulid());
+        let terms = SandboxTerms {
+            profile: request.profile,
+            max_session_seconds: profile.profile.max_session_seconds,
+        };
+        let scope = BillingScope::of(principal, request.profile).map_err(billing_error)?;
+        let billing = self
+            .billing
+            .reserve(&scope, &terms, id)
+            .await
+            .map_err(billing_error)?;
+        let ensured = match self
+            .runner
+            .create_session(&HarnessEnsure {
+                session: id,
+                org: principal.org,
+                profile: request.profile,
+                harness,
+                session_key: secret,
+                max_session_seconds: profile.profile.max_session_seconds,
+            })
+            .await
+        {
+            Ok(ensured) => ensured,
+            Err(error) => {
+                self.release(&terms, id, &billing).await;
+                return Err(runner_error(error));
+            }
+        };
+        let tags = vec![HARNESS_TAG.to_owned(), harness.as_str().to_owned()];
+        let key = NewKey {
+            id: ApiKeyId::new(self.ids.ulid()),
+            team: principal.team,
+            project: principal.project,
+            owner,
+            name: format!("harness-session-{id}"),
+            scopes: BTreeSet::from([KeyScope::Inference]),
+            allowed_models: models,
+            allowed_prompts: Vec::new(),
+            allowed_search_tools: Vec::new(),
+            policies: Vec::new(),
+            allowed_tags: tags.clone(),
+            default_tags: tags,
+            limit_policy: None,
+            expires_at: Some(expires_at),
+            rotation_interval: None,
+            allowed_cidrs: None,
+            allowed_routes: Some(vec![SESSION_ROUTES.to_owned()]),
+            kind: KeyKind::SandboxSession,
+        };
+        let session = NewHarnessSession {
+            id,
+            org: principal.org,
+            team: principal.team,
+            owner_principal: principal.identity.clone(),
+            parent_key: parent,
+            harness,
+            profile: request.profile,
+            model_group: request.model_group,
+            runner_id: ensured.runner_id,
+            expires_at,
+            billing,
+        };
+        let audit = self.audit_of(principal);
+        let written = self
+            .sessions
+            .create(
+                &self.write(self.audit_of(principal)),
+                &audit,
+                &key,
+                &issued,
+                &session,
+            )
+            .await;
+        match written {
+            Ok(stored) => Ok(stored),
+            Err(error) => {
+                self.discard(id).await;
+                self.release(&terms, id, &billing).await;
+                Err(repo_error(error))
+            }
+        }
+    }
+
+    async fn granted_profile(
+        &self,
+        principal: &SessionCaller,
+        id: SandboxProfileId,
+    ) -> Result<litellm_ports::platform::StoredSandboxProfile, SessionError> {
+        let visible = self
+            .profiles
+            .list_visible(scope_of(principal))
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "harness_profile_lookup_failed", %error);
+                SessionError::Unavailable
+            })?;
+        visible
+            .into_iter()
+            .find(|profile| profile.id == id)
+            .ok_or(SessionError::NotFound)
+    }
+
+    async fn release(
+        &self,
+        terms: &SandboxTerms,
+        id: HarnessSessionId,
+        state: &litellm_ports::platform::SessionBillingState,
+    ) {
+        if let Err(error) = self.billing.release(terms, id, state).await {
+            tracing::error!(event = "harness_reservation_release_failed", session = %id, %error);
+        }
+    }
+
+    async fn discard(&self, id: HarnessSessionId) {
+        if let Err(error) = self.runner.delete_session(id).await {
+            tracing::error!(event = "harness_runner_delete_failed", session = %id, %error);
+        }
+    }
+
+    pub async fn get(
+        &self,
+        principal: &SessionCaller,
+        id: HarnessSessionId,
+    ) -> Result<StoredHarnessSession, SessionError> {
+        self.visible_session(principal, id).await
+    }
+
+    pub async fn list(
+        &self,
+        principal: &SessionCaller,
+    ) -> Result<Vec<StoredHarnessSession>, SessionError> {
+        let sessions = self
+            .sessions
+            .list_team(principal.team)
+            .await
+            .map_err(repo_error)?;
+        Ok(sessions
+            .into_iter()
+            .filter(|session| self.visible(principal, session))
+            .collect())
+    }
+
+    /// Ends the session and revokes its key. Ending a session that already ended is not an error.
+    pub async fn delete(
+        &self,
+        principal: &SessionCaller,
+        id: HarnessSessionId,
+    ) -> Result<(), SessionError> {
+        let session = self.visible_session(principal, id).await?;
+        self.settle_ended(&session, SessionEnd::Closed).await?;
+        match self
+            .sessions
+            .apply(
+                &self.write(self.audit_of(principal)),
+                &self.audit_of(principal),
+                id,
+                SessionEvent::Closed,
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(HarnessRepoError::InvalidTransition(_)) => return Ok(()),
+            Err(error) => return Err(repo_error(error)),
+        }
+        self.discard(id).await;
+        Ok(())
+    }
+
+    /// Stops the turn in progress. An idle session has none, which is not an error.
+    pub async fn interrupt(
+        &self,
+        principal: &SessionCaller,
+        id: HarnessSessionId,
+    ) -> Result<StoredHarnessSession, SessionError> {
+        let current = self.visible_session(principal, id).await?;
+        match self
+            .sessions
+            .apply(
+                &self.write(self.audit_of(principal)),
+                &self.audit_of(principal),
+                id,
+                SessionEvent::Interrupted,
+            )
+            .await
+        {
+            Ok(stored) => Ok(stored),
+            Err(HarnessRepoError::InvalidTransition(_)) => Ok(current),
+            Err(error) => Err(repo_error(error)),
+        }
+    }
+
+    /// Whether the session can be resumed: its volume lives as long as the session does.
+    pub async fn resume_check(
+        &self,
+        principal: &SessionCaller,
+        id: HarnessSessionId,
+    ) -> Result<StoredHarnessSession, SessionError> {
+        let session = self.visible_session(principal, id).await?;
+        if session.status.is_final() || session.expires_at <= self.clock.now() {
+            return Err(SessionError::SessionStateLost);
+        }
+        Ok(session)
+    }
+
+    async fn terms_of(&self, session: &StoredHarnessSession) -> Result<SandboxTerms, SessionError> {
+        let profile = self
+            .profiles
+            .get(session.profile)
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "harness_profile_lookup_failed", %error);
+                SessionError::Unavailable
+            })?
+            .ok_or(SessionError::Unavailable)?;
+        Ok(SandboxTerms {
+            profile: session.profile,
+            max_session_seconds: profile.profile.max_session_seconds,
+        })
+    }
+
+    async fn settle_ended(
+        &self,
+        session: &StoredHarnessSession,
+        end: SessionEnd,
+    ) -> Result<(), SessionError> {
+        if session.status.is_final() || session.billing.is_none() {
+            return Ok(());
+        }
+        let terms = self.terms_of(session).await?;
+        self.billing
+            .settle_end(&terms, session, end)
+            .await
+            .map_err(billing_error)
+    }
+
+    /// Starts a turn: the session must hold a reservation for it, and only one turn runs at a
+    /// time.
+    pub async fn begin_turn(
+        &self,
+        principal: &SessionCaller,
+        id: HarnessSessionId,
+    ) -> Result<StoredHarnessSession, SessionError> {
+        let session = self.visible_session(principal, id).await?;
+        if session.owner_principal != principal.identity {
+            return Err(SessionError::Forbidden);
+        }
+        if session.billing.is_none() {
+            return Err(SessionError::NoTurnBudget);
+        }
+        match self
+            .sessions
+            .apply(
+                &self.write(self.audit_of(principal)),
+                &self.audit_of(principal),
+                id,
+                SessionEvent::TurnStarted,
+            )
+            .await
+        {
+            Ok(stored) => Ok(stored),
+            Err(HarnessRepoError::InvalidTransition(_)) => Err(SessionError::TurnInProgress),
+            Err(error) => Err(repo_error(error)),
+        }
+    }
+
+    /// Settles the turn the runner reports and returns the session after it. A report that was
+    /// settled before settles nothing again. A session whose hard budget cannot hold what is left
+    /// ends here.
+    pub async fn end_turn(
+        &self,
+        principal: &SessionCaller,
+        id: HarnessSessionId,
+        report: &TurnReport,
+    ) -> Result<StoredHarnessSession, SessionError> {
+        let session = self.visible_session(principal, id).await?;
+        if session.owner_principal != principal.identity {
+            return Err(SessionError::Forbidden);
+        }
+        let terms = self.terms_of(&session).await?;
+        let scope = BillingScope::of(principal, session.profile).map_err(billing_error)?;
+        let settlement = self
+            .billing
+            .settle_turn(&scope, &terms, &session, report)
+            .await
+            .map_err(billing_error)?;
+        let mut exhausted = false;
+        if let TurnSettlement::Settled {
+            charged_seconds,
+            next,
+            budget_exhausted,
+            ..
+        } = settlement
+        {
+            self.sessions
+                .record_billing(id, report.turn, charged_seconds, next)
+                .await
+                .map_err(repo_error)?;
+            exhausted = budget_exhausted || next.is_none();
+        }
+        let stored = match self
+            .sessions
+            .apply(
+                &self.write(self.audit_of(principal)),
+                &self.audit_of(principal),
+                id,
+                SessionEvent::TurnEnded,
+            )
+            .await
+        {
+            Ok(stored) => stored,
+            Err(HarnessRepoError::InvalidTransition(_)) => {
+                self.visible_session(principal, id).await?
+            }
+            Err(error) => return Err(repo_error(error)),
+        };
+        if exhausted && !stored.status.is_final() {
+            self.delete(principal, id).await?;
+            return self.visible_session(principal, id).await;
+        }
+        Ok(stored)
+    }
+
+    /// Ends every live session that runs under `parent`, which was revoked or blocked.
+    pub async fn end_for_parent(&self, parent: ApiKeyId) -> Result<usize, SessionError> {
+        let live = self
+            .sessions
+            .live_of_parent(parent)
+            .await
+            .map_err(repo_error)?;
+        let mut ended = 0;
+        for id in live {
+            if self.end(id, SessionEvent::Closed).await? {
+                ended += 1;
+            }
+        }
+        Ok(ended)
+    }
+
+    async fn end(&self, id: HarnessSessionId, event: SessionEvent) -> Result<bool, SessionError> {
+        let Some(session) = self.sessions.get(id).await.map_err(repo_error)? else {
+            return Ok(false);
+        };
+        let reason = match event {
+            SessionEvent::HeartbeatTimeout => SessionEnd::Lost,
+            SessionEvent::DeadlineReached => SessionEnd::Expired,
+            _ => SessionEnd::Closed,
+        };
+        if let Err(error) = self.settle_ended(&session, reason).await {
+            tracing::error!(event = "harness_end_settlement_failed", session = %id, %error);
+            return Ok(false);
+        }
+        match self
+            .sessions
+            .apply(
+                &self.write(self.system_audit()),
+                &self.system_audit(),
+                id,
+                event,
+            )
+            .await
+        {
+            Ok(_) => {
+                self.discard(id).await;
+                Ok(true)
+            }
+            Err(HarnessRepoError::InvalidTransition(_) | HarnessRepoError::NotFound) => Ok(false),
+            Err(error) => Err(repo_error(error)),
+        }
+    }
+
+    async fn renew_reservations(&self) -> Result<(), SessionError> {
+        let live = self
+            .sessions
+            .billing_live(RENEW_PAGE)
+            .await
+            .map_err(repo_error)?;
+        let renewed = self.billing.renew(&live).await;
+        tracing::debug!(
+            event = "harness_reservations_renewed",
+            live = live.len(),
+            renewed
+        );
+        Ok(())
+    }
+
+    /// Ends the sessions whose runner stopped heartbeating (`lost`) or whose time ran out
+    /// (`expired`). Two reapers never end one session twice: the second finds it already ended.
+    pub async fn reap(&self) -> Result<usize, SessionError> {
+        self.renew_reservations().await?;
+        let now = self.clock.now();
+        let silent_since = now
+            .checked_sub(
+                jiff::SignedDuration::try_from(self.cfg.heartbeat_timeout)
+                    .map_err(|_| unavailable())?,
+            )
+            .map_err(|_| unavailable())?;
+        let due = self
+            .sessions
+            .due(now, silent_since, REAPER_PAGE)
+            .await
+            .map_err(repo_error)?;
+        let mut ended = 0;
+        for session in due {
+            if self.end(session.id, session.event).await? {
+                tracing::warn!(
+                    event = "harness_session_reaped",
+                    session = %session.id,
+                    reason = session.event.name()
+                );
+                ended += 1;
+            }
+        }
+        Ok(ended)
+    }
+}
+
+fn unavailable() -> SessionError {
+    SessionError::Unavailable
+}
+
+/// Runs the reaper every minute on the elected instance.
+pub struct HarnessReaper<S, P, R, G, C, K, L> {
+    pub service: SessionService<S, P, R, G, C, K, L>,
+}
+
+impl<S, P, R, G, C, K, L> Job for HarnessReaper<S, P, R, G, C, K, L>
+where
+    S: HarnessSessionRepo + 'static,
+    P: SandboxProfileRepo + 'static,
+    R: HarnessRunner + 'static,
+    G: IdGen + 'static,
+    C: Clock + 'static,
+    K: SecretRng + 'static,
+    L: SessionBilling + 'static,
+{
+    fn name(&self) -> JobName {
+        REAPER
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule::Every(REAPER_PERIOD)
+    }
+
+    fn admin_only(&self) -> bool {
+        true
+    }
+
+    async fn run_once(&self, _lease: &LeaderLease) -> Result<(), JobError> {
+        self.service
+            .reap()
+            .await
+            .map(|_| ())
+            .map_err(|error| JobError::Job(format!("harness_reaper_failed: {error}")))
+    }
+}

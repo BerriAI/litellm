@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE harness_sessions\n                SET billed_turns = billed_turns + 1,\n                    billed_seconds = billed_seconds + $3,\n                    billing_op = $4,\n                    billing_event_at = timestamptz 'epoch' + $5::bigint * interval '1 microsecond',\n                    billing_catalog = $6,\n                    billing_overrides = $7\n              WHERE id = $1 AND billed_turns = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int8",
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f0582dd016a11cd797aed561a66ec3be825c2769352b0aa5334719556591b83e"
+}
