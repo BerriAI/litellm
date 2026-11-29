@@ -47,6 +47,7 @@ from litellm.proxy.agent_endpoints.databricks_oauth import (
 from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
+from litellm.proxy.common_utils.http_parsing_utils import safe_get_request_parsed_body
 from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
@@ -304,7 +305,7 @@ async def _decode_jsonrpc_body(
 ) -> dict[str, object] | JSONResponse:  # mutable-ok: invoke_agent_a2a moves litellm params out of the body in place
     try:
         decoded: Final = _DECODED_JSON.validate_python(await request.json())
-    except ValueError:
+    except (ValueError, RuntimeError):  # RuntimeError: auth already consumed the stream as a form body
         return _jsonrpc_error(None, -32700, "Parse error")
     if not is_str_keyed_dict(decoded):
         return _jsonrpc_error(None, -32600, "Invalid Request: the body must be a JSON object")
@@ -317,9 +318,9 @@ class _JsonRpcRequestId(BaseModel):
     id: str | int | None = None
 
 
-async def _jsonrpc_request_id(request: Request) -> str | int | None:
+def _jsonrpc_request_id(request: Request) -> str | int | None:
     try:
-        return _JsonRpcRequestId.model_validate_json(await request.body()).id
+        return _JsonRpcRequestId.model_validate(safe_get_request_parsed_body(request) or {}).id
     except ValidationError:
         return None
 
@@ -338,7 +339,7 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
     return JSONResponse(
         content={
             "jsonrpc": "2.0",
-            "id": await _jsonrpc_request_id(request),
+            "id": _jsonrpc_request_id(request),
             "error": {
                 "code": -32000,
                 "message": error.message,
