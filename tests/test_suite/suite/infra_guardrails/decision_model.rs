@@ -492,3 +492,10 @@ async fn invalid_configuration_is_refused_and_fail_open_is_not_offered() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn the_description_scan_switch_belongs_to_the_framework_not_the_driver() {
+    let driver = DecisionModelDriver::new();
+    let cfg = guardrail(config(&json!({ "scan_descriptions": true })));
+    assert!(driver.validate(&cfg).await.is_ok());
+}
