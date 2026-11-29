@@ -133,6 +133,8 @@ class RealtimeUsage(BaseModel):
     output_tokens: int | None = None
     input_token_details: InputTokenDetails | None = None
     output_token_details: OutputTokenDetails | None = None
+    input_tokens_details: InputTokenDetails | None = None
+    output_tokens_details: OutputTokenDetails | None = None
 
 
 class WeatherArgs(BaseModel):
@@ -165,6 +167,43 @@ def _output_details(usage: RealtimeUsage) -> OutputTokenDetails:
     return usage.output_token_details or OutputTokenDetails()
 
 
+def _input_counts(details: InputTokenDetails | None) -> str:
+    if details is None:
+        return "none"
+    cached: Final = details.cached_tokens_details or CachedTokensDetails()
+    return (
+        f"text={details.text_tokens} audio={details.audio_tokens} cached={details.cached_tokens} "
+        f"cached_text={cached.text_tokens} cached_audio={cached.audio_tokens}"
+    )
+
+
+def _output_counts(details: OutputTokenDetails | None) -> str:
+    return "none" if details is None else f"text={details.text_tokens} audio={details.audio_tokens}"
+
+
+def realtime_usage_trace(done: tuple[ResponseDone, ...]) -> str:
+    """The numeric usage of every response.done, in order, for a failed calculation's
+    message: totals and the text, audio and cache counts of the singular and the plural
+    detail forms litellm emits. Only these counts are kept; no message, audio, header
+    or key reaches the log. The bill is still priced from `_session_usage` alone."""
+    usages: Final = tuple(
+        None if item.response.usage is None else RealtimeUsage.model_validate(item.response.usage) for item in done
+    )
+    described: Final = tuple(
+        "usage=none"
+        if usage is None
+        else (
+            f"in={usage.input_tokens} out={usage.output_tokens} "
+            f"input_token_details=[{_input_counts(usage.input_token_details)}] "
+            f"input_tokens_details=[{_input_counts(usage.input_tokens_details)}] "
+            f"output_token_details=[{_output_counts(usage.output_token_details)}] "
+            f"output_tokens_details=[{_output_counts(usage.output_tokens_details)}]"
+        )
+        for usage in usages
+    )
+    return f"response.done={len(done)} " + "; ".join(f"#{index + 1} {text}" for index, text in enumerate(described))
+
+
 def _session_usage(done: tuple[ResponseDone, ...]) -> Normalized:
     """The session's combined usage. Every response.done must carry usage, since one
     without it would leave part of the bill unaccounted for. Totals that a response
@@ -185,8 +224,13 @@ def _session_usage(done: tuple[ResponseDone, ...]) -> Normalized:
 
 
 def _session_turn(events: tuple[ReceivedEvent, ...]) -> Turn:
+    done: Final = _responses_done(events)
     return Turn(
-        request_id=SESSION_ROW, call_id=SESSION_ROW, usage=_session_usage(_responses_done(events)), header_cost=None
+        request_id=SESSION_ROW,
+        call_id=SESSION_ROW,
+        usage=_session_usage(done),
+        header_cost=None,
+        trace=realtime_usage_trace(done),
     )
 
 

@@ -1306,7 +1306,8 @@
     "llm.google_native.gemini.basic.stream.calculation_default_rates",
     "llm.google_native.gemini.basic.stream.reconciliation_custom_rates",
     "llm.google_native.gemini.basic.stream.reconciliation_default_rates"
-   ]
+   ],
+   "verification_gap": "custom calculation is skipped, deferred by the user: a streamed generateContent bills cost map rates and ignores the deployment's configured custom rates; default calculation, attribution and reconciliation run, so this node is not fully verified"
   },
   {
    "nodeid": "llm_translation/test_image_generation_e2e.py::TestImageGeneration::test_bedrock_image_generation_returns_image",
@@ -1656,7 +1657,8 @@
     "llm.messages.bedrock_invoke.tool_search.nonstream.calculation_default_rates",
     "llm.messages.bedrock_invoke.tool_search.nonstream.reconciliation_custom_rates",
     "llm.messages.bedrock_invoke.tool_search.nonstream.reconciliation_default_rates"
-   ]
+   ],
+   "verification_gap": "default calculation is skipped, deferred by the user: litellm adds a spurious 0.01 web search fee although the tool_search answer ran 0 web searches; custom calculation, attribution and reconciliation run, so this node is not fully verified"
   },
   {
    "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestAnthropicToolSearch::test_anthropic_tool_search_streaming_returns_a_message[bedrock-converse]",
@@ -1684,7 +1686,8 @@
     "llm.messages.bedrock_invoke.tool_search.stream.calculation_default_rates",
     "llm.messages.bedrock_invoke.tool_search.stream.reconciliation_custom_rates",
     "llm.messages.bedrock_invoke.tool_search.stream.reconciliation_default_rates"
-   ]
+   ],
+   "verification_gap": "default calculation is skipped, deferred by the user: litellm adds a spurious 0.01 web search fee although the tool_search answer ran 0 web searches; custom calculation, attribution and reconciliation run, so this node is not fully verified"
   },
   {
    "nodeid": "llm_translation/test_messages_prompt_caching_and_tool_search_e2e.py::TestBedrockInvokeForwardedHeaders::test_bedrock_invoke_messages_accepts_forwarded_headers",

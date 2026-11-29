@@ -280,14 +280,14 @@ def _unknown_model(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
     return (Rejected(call_id=sent.call_id, status_code=sent.status_code),)
 
 
-def _embedding_turns(*inputs: str | list[int]) -> Driver:
+def _embedding_turns(*inputs: str | list[list[int]]) -> Driver:
     def drive(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
         return tuple(_embedding_turn(clients, key, model, value) for value in inputs)
 
     return drive
 
 
-def _embedding_turn(clients: Clients, key: str, model: str, value: str | list[int]) -> Turn:
+def _embedding_turn(clients: Clients, key: str, model: str, value: str | list[list[int]]) -> Turn:
     raw: Final = clients.sdk.openai(key).embeddings.with_raw_response.create(
         model=model, input=value, extra_body=NO_PROXY_CACHE
     )
@@ -440,7 +440,7 @@ SCENARIOS: Final = (
         "basic",
         "nonstream",
         (f"{EMBEDDINGS}::test_bedrock_titan_embeds_token_array_input_as_its_decoded_text",),
-        _embedding_turns(list(TOKENS), TOKENS_TEXT),
+        _embedding_turns([list(TOKENS)], TOKENS_TEXT),
         endpoint="embeddings",
         variant="titan_token_array_input",
     ),

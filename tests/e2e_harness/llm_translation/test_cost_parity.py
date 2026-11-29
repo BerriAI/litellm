@@ -72,7 +72,9 @@ from llm_translation.cost_parity import (
 from e2e_metadata import Provider
 from llm_translation.cost_parity_backends import BEDROCK_HAIKU, GEMINI_FLASH
 from llm_translation.test_cost_parity_messages_e2e import FrameDelta, FrameMessage, FrameUsage, StreamFrame, usage_trace
+from llm_translation.realtime.realtime_client import ResponseDone, ResponsePayload
 from llm_translation.test_cost_parity_native_e2e import converse_stream_usage, invoke_stream_usage
+from llm_translation.test_cost_parity_realtime_e2e import realtime_usage_trace
 from llm_translation.test_cost_parity_responses_e2e import StoredResponses, stored_then_deleted
 from botocore.eventstream import ChecksumMismatch
 from lifecycle import ResourceManager
@@ -1051,13 +1053,33 @@ def _skipped(check: Check) -> tuple[tuple[str, str], ...]:
     )
 
 
-def test_only_the_four_container_calculation_checks_are_deferred_with_the_missing_fee_reason() -> None:
-    containers: Final = tuple(scenario for scenario in SCENARIOS if scenario.calculation_deferred_reason)
+def _deferred_as(marker: str) -> tuple[tuple[str, str, str, str], ...]:
+    return tuple(
+        sorted(
+            (scenario.endpoint, scenario.variant or scenario.capability, scenario.streaming, scenario.pricing)
+            for scenario in SCENARIOS
+            if marker in (scenario.calculation_deferred_reason or "")
+        )
+    )
+
+
+def test_only_the_confirmed_billing_gaps_defer_their_calculation_checks() -> None:
+    deferred: Final = tuple(scenario for scenario in SCENARIOS if scenario.calculation_deferred_reason)
     source_skips: Final = frozenset(scenario.id for scenario in SCENARIOS if scenario.skip_reason)
 
-    assert sorted(scenario.variant for scenario in containers) == ["container_files"] * 4
-    assert all(
-        "code_interpreter_cost_per_session" in (scenario.calculation_deferred_reason or "") for scenario in containers
+    assert len(deferred) == 7
+    assert _deferred_as("code_interpreter_cost_per_session") == tuple(
+        sorted(
+            ("responses", "container_files", streaming, pricing)
+            for streaming, pricing in product(("nonstream", "stream"), ("default", "custom"))
+        )
+    )
+    assert _deferred_as("0 web searches") == (
+        ("messages", "tool_search", "nonstream", "default"),
+        ("messages", "tool_search", "stream", "default"),
+    )
+    assert _deferred_as("ignores the deployment's configured custom rates") == (
+        ("google_native", "basic", "stream", "custom"),
     )
     narrowed: Final = tuple(
         scenario
@@ -1729,3 +1751,30 @@ def test_the_cut_stream_trace_caps_the_delivered_text() -> None:
     frames: Final = (StreamFrame(type="content_block_delta", delta=FrameDelta(text="7" * 1000)),)
 
     assert "7" * 300 + "'" in usage_trace(frames) and "7" * 301 not in usage_trace(frames)
+
+
+def test_the_realtime_usage_trace_keeps_only_each_response_dones_counts() -> None:
+    done: Final = (
+        ResponseDone(
+            type="response.done",
+            response=ResponsePayload(
+                usage={
+                    "input_tokens": 163,
+                    "output_tokens": 25,
+                    "input_token_details": {"text_tokens": 140, "audio_tokens": 0, "cached_tokens": 0},
+                    "output_tokens_details": {"audio_tokens": 25},
+                    "transcript": "sk-live-secret what the user said",
+                },
+            ),
+        ),
+        ResponseDone(type="response.done", response=ResponsePayload(usage=None)),
+    )
+
+    trace: Final = realtime_usage_trace(done)
+
+    assert trace == (
+        "response.done=2 #1 in=163 out=25 "
+        "input_token_details=[text=140 audio=0 cached=0 cached_text=None cached_audio=None] "
+        "input_tokens_details=[none] output_token_details=[none] output_tokens_details=[text=None audio=25]; "
+        "#2 usage=none"
+    )

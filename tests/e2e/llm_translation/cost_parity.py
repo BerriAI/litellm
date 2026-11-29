@@ -153,7 +153,8 @@ class Turn:
     `audit_call_ids` are the call ids of follow-up calls on the turn's resource
     (retrieve, delete) that bill nothing but may each log a row of their own.
     `leg` is the scenario deployment that served the turn: 0 the scenario's own,
-    n its n-th entry in `Scenario.legs`."""
+    n its n-th entry in `Scenario.legs`. `trace` is a sanitized, numeric account of the
+    usage the turn was priced from that only the calculation failure message prints."""
 
     request_id: str
     call_id: str
@@ -161,6 +162,7 @@ class Turn:
     header_cost: float | None
     audit_call_ids: tuple[str, ...] = ()
     leg: int = 0
+    trace: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -730,6 +732,7 @@ def _assert_turn_billed(observation: Observation, index: int, turn: Turn, rows: 
     row: Final = _only_row(label, turn, rows)
     assert same_cost(row.spend, expected.total), (
         f"{label}: spend row {row.spend} != independent price {expected.total} ({expected}) of usage {usage} at {rates}"
+        + (f"; reported usage: {turn.trace}" if turn.trace else "")
     )
     if observation.scenario.streaming == "nonstream" and observation.scenario.cost_header:
         assert same_cost(turn.header_cost, expected.total), (

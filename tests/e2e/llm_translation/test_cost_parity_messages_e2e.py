@@ -252,6 +252,13 @@ def _streamed_turn(events: Sequence[RawMessageStreamEvent], call_id: str | None)
 
 CUT: Final = "llm_translation/test_messages_e2e.py::TestMessagesUpstreamStreamFailure"
 CUT_PROMPT: Final = "Count from 1 to 100, one number per line."
+SPURIOUS_WEB_SEARCH_FEE: Final = (
+    "deferred by the user: litellm adds a 0.01 web search fee to a tool_search answer that ran 0 web searches, "
+    "because a reported web_search_requests of 0 still counts as a web search "
+    "(tool_call_cost_tracking.response_object_includes_web_search_call), Bedrock has no web search calculator, "
+    "and the per-call path floors to 1 call at the model's search_context_size_medium; the production fix is "
+    "outside the coverage PR"
+)
 
 
 class FrameUsage(BaseModel):
@@ -840,11 +847,13 @@ def _both(
     variant: str = "",
     skip_reason: str | None = None,
     edge_host: bool = False,
+    default_calculation_deferred_reason: str | None = None,
 ) -> tuple[Scenario, Scenario]:
     def build(pricing: Pricing) -> Scenario:
         return Scenario(
             endpoint="messages",
             edge_host=edge_host,
+            calculation_deferred_reason=default_calculation_deferred_reason if pricing == "default" else None,
             deployment=deployment,
             capability=capability,
             streaming=streaming,
@@ -1099,6 +1108,7 @@ SCENARIOS: Final = (
         (f"{TOOL_SEARCH}::test_anthropic_tool_search_returns_a_message[bedrock-invoke]",),
         _tool_search(stream=False),
         capabilities=(Capability.TOOL_SEARCH,),
+        default_calculation_deferred_reason=SPURIOUS_WEB_SEARCH_FEE,
     ),
     *_both(
         BEDROCK_SONNET_4_5_INVOKE,
@@ -1107,6 +1117,7 @@ SCENARIOS: Final = (
         (f"{TOOL_SEARCH}::test_anthropic_tool_search_streaming_returns_a_message[bedrock-invoke]",),
         _tool_search(stream=True),
         capabilities=(Capability.TOOL_SEARCH,),
+        default_calculation_deferred_reason=SPURIOUS_WEB_SEARCH_FEE,
     ),
     *_both(
         BEDROCK_GPT_6_1_SOL,

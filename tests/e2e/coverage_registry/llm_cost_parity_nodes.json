@@ -3205,7 +3205,8 @@
   {
    "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_invoke-tool_search-nonstream-default]",
    "cell": "llm.messages.bedrock_invoke.tool_search.nonstream.calculation_default_rates",
-   "execution": "llm_translation/test_cost_parity_messages_e2e.py[bedrock_invoke-tool_search-nonstream-default]"
+   "execution": "llm_translation/test_cost_parity_messages_e2e.py[bedrock_invoke-tool_search-nonstream-default]",
+   "deferred_reason": "deferred by the user: litellm adds a 0.01 web search fee to a tool_search answer that ran 0 web searches, because a reported web_search_requests of 0 still counts as a web search (tool_call_cost_tracking.response_object_includes_web_search_call), Bedrock has no web search calculator, and the per-call path floors to 1 call at the model's search_context_size_medium; the production fix is outside the coverage PR"
   },
   {
    "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_invoke-tool_search-nonstream-default]",
@@ -3235,7 +3236,8 @@
   {
    "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[bedrock_invoke-tool_search-stream-default]",
    "cell": "llm.messages.bedrock_invoke.tool_search.stream.calculation_default_rates",
-   "execution": "llm_translation/test_cost_parity_messages_e2e.py[bedrock_invoke-tool_search-stream-default]"
+   "execution": "llm_translation/test_cost_parity_messages_e2e.py[bedrock_invoke-tool_search-stream-default]",
+   "deferred_reason": "deferred by the user: litellm adds a 0.01 web search fee to a tool_search answer that ran 0 web searches, because a reported web_search_requests of 0 still counts as a web search (tool_call_cost_tracking.response_object_includes_web_search_call), Bedrock has no web search calculator, and the per-call path floors to 1 call at the model's search_context_size_medium; the production fix is outside the coverage PR"
   },
   {
    "nodeid": "llm_translation/test_cost_parity_messages_e2e.py::TestMessagesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[bedrock_invoke-tool_search-stream-default]",
@@ -4120,7 +4122,8 @@
   {
    "nodeid": "llm_translation/test_cost_parity_google_e2e.py::TestGoogleNativeCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[gemini-basic-stream-custom]",
    "cell": "llm.google_native.gemini.basic.stream.calculation_custom_rates",
-   "execution": "llm_translation/test_cost_parity_google_e2e.py[gemini-basic-stream-custom]"
+   "execution": "llm_translation/test_cost_parity_google_e2e.py[gemini-basic-stream-custom]",
+   "deferred_reason": "deferred by the user: a streamed generateContent is priced by GeminiPassthroughLoggingHandler._create_gemini_response_logging_payload_for_generate_content, whose litellm.completion_cost call carries no custom pricing or deployment id, so it bills the cost map rates and ignores the deployment's configured custom rates; the production fix is outside the coverage PR"
   },
   {
    "nodeid": "llm_translation/test_cost_parity_google_e2e.py::TestGoogleNativeCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[gemini-basic-stream-custom]",

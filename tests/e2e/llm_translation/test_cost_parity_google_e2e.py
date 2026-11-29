@@ -59,6 +59,12 @@ from quota_management.spend_tracking.spend_e2e_client import SpendClient
 pytestmark = pytest.mark.e2e
 
 NATIVE: Final = "llm_translation/test_google_native_e2e.py::TestGoogleNativeGenerateContent"
+CUSTOM_STREAM_PRICING_IGNORED: Final = (
+    "deferred by the user: a streamed generateContent is priced by "
+    "GeminiPassthroughLoggingHandler._create_gemini_response_logging_payload_for_generate_content, whose "
+    "litellm.completion_cost call carries no custom pricing or deployment id, so it bills the cost map rates and "
+    "ignores the deployment's configured custom rates; the production fix is outside the coverage PR"
+)
 PASSTHROUGH: Final = "llm_translation/test_passthrough_e2e.py"
 INTERACTIONS: Final = "llm_translation/test_google_interactions_e2e.py::TestGoogleInteractions"
 VERTEX_PUBLISHED_MODEL: Final = "gemini-3.8-flash"
@@ -300,9 +306,11 @@ def _scenario(
     capabilities: tuple[Capability, ...] = (),
     skip_reason: str | None = None,
     key_allows_every_model: bool = False,
+    calculation_deferred_reason: str | None = None,
 ) -> Scenario:
     return Scenario(
         endpoint="google_native",
+        calculation_deferred_reason=calculation_deferred_reason,
         deployment=deployment,
         capability=capability,
         streaming=streaming,
@@ -330,6 +338,7 @@ def _both(
     *,
     passthrough: bool = False,
     variant: str = "",
+    custom_calculation_deferred_reason: str | None = None,
 ) -> tuple[Scenario, Scenario]:
     return (
         _scenario(
@@ -353,6 +362,7 @@ def _both(
             passthrough=passthrough,
             variant=variant,
             key_allows_every_model=passthrough,
+            calculation_deferred_reason=custom_calculation_deferred_reason,
         ),
     )
 
@@ -397,6 +407,7 @@ SCENARIOS: Final = (
         "stream",
         (f"{NATIVE}::test_stream_generate_content_frames_sse_the_way_google_sdks_expect",),
         _generate_content("Count from one to five, one number per line.", stream=True),
+        custom_calculation_deferred_reason=CUSTOM_STREAM_PRICING_IGNORED,
     ),
     *_both(
         GEMINI_FLASH_PROVIDER_LIVE,
