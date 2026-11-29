@@ -3938,6 +3938,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-callbacks-prometheus"
+version = "0.1.0"
+dependencies = [
+ "indexmap 2.14.0",
+ "litellm-callbacks",
+ "litellm-callbacks-prometheus",
+ "litellm-python-compat",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "strum",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "litellm-callbacks-python"
 version = "0.1.0"
 dependencies = [
@@ -4236,6 +4252,7 @@ dependencies = [
  "litellm-callbacks-budgets",
  "litellm-callbacks-model-capacity",
  "litellm-callbacks-parallel-request-limiter",
+ "litellm-callbacks-prometheus",
  "litellm-callbacks-s3-log",
  "litellm-callbacks-spend-log",
  "litellm-callbacks-spend-logger",
@@ -4298,6 +4315,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "url",
  "uuid",
  "wiremock",
  "zstd",

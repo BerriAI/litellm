@@ -39,7 +39,7 @@ use litellm_standard_logging::{
 };
 use serde_json::{Map, Value};
 
-use super::fields::route;
+use super::{fields::route, logged_fields::LIMITER_HEADER_PREFIX};
 
 /// What the payload reads besides the call's record.
 pub struct Context<'a> {
@@ -275,6 +275,26 @@ fn logged_headers(
     }
 }
 
+/// `logged`, with the `x-ratelimit-*` counts the rate limiter added to a successful call's
+/// response merged over it, as `_mirror_ratelimit_response_into_logging_payload` in
+/// `parallel_request_limiter_v3.py` merges its statuses into the logged `additional_headers`
+/// before the success callbacks read them. A call the limiter counted nothing on keeps `logged`.
+fn with_limiter_headers(
+    logged: Option<Map<String, Value>>,
+    added: &Map<String, Value>,
+) -> Option<Map<String, Value>> {
+    let mut limiter = added
+        .iter()
+        .filter(|(name, _)| name.starts_with(LIMITER_HEADER_PREFIX))
+        .peekable();
+    if limiter.peek().is_none() {
+        return logged;
+    }
+    let mut merged = logged.unwrap_or_default();
+    merged.extend(limiter.map(|(name, value)| (name.clone(), value.clone())));
+    Some(merged)
+}
+
 /// The call's `StandardLoggingPayload`, as `get_standard_logging_object_payload` builds it for a
 /// `/v1/messages` call that ended: with `status="success"` and the served answer, or
 /// `status="failure"` and the exception the call raised.
@@ -459,11 +479,17 @@ pub fn standard_logging_payload(
         model_parameters: logged.model_parameters.clone(),
         hidden_params: HiddenParams {
             response_cost: hidden_response_cost,
-            additional_headers: logged_headers(
-                entries.failure.as_ref(),
-                served_message,
-                entries.attempt.as_ref(),
-            ),
+            additional_headers: {
+                let logged = logged_headers(
+                    entries.failure.as_ref(),
+                    served_message,
+                    entries.attempt.as_ref(),
+                );
+                match raised {
+                    true => logged,
+                    false => with_limiter_headers(logged, entries.response_headers()),
+                }
+            },
             litellm_model_name: deployment.map(|deployment| deployment.params.model.clone()),
             ..HiddenParams::default()
         },
@@ -959,6 +985,57 @@ mod tests {
                 "llm_provider-request-id": "req_1",
                 "llm_provider-anthropic-ratelimit-requests-remaining": "99",
             })
+        );
+    }
+
+    /// The headers callbacks add to a limited call's response: the rate limiter's counts, and two
+    /// it did not write, which the logged headers leave out.
+    fn limited(entries: &mut CallState) {
+        for (name, value) in [
+            ("x-ratelimit-api_key-remaining-requests", json!(9)),
+            ("x-ratelimit-api_key-limit-requests", json!(10)),
+            ("x_ratelimit_remaining_requests", json!(4)),
+            ("x-litellm-priority", json!("default")),
+        ] {
+            entries.add_header(name.to_owned(), value).unwrap();
+        }
+    }
+
+    fn limited_answer(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        answered_with_headers(entries, deployment);
+        limited(entries);
+    }
+
+    fn limited_stream(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        streamed(entries, deployment);
+        limited(entries);
+    }
+
+    #[rstest]
+    #[case::complete_answer(
+        limited_answer as Scenario,
+        json!({
+            "x_ratelimit_remaining_requests": 99,
+            "llm_provider-request-id": "req_1",
+            "llm_provider-anthropic-ratelimit-requests-remaining": "99",
+            "x-ratelimit-api_key-remaining-requests": 9,
+            "x-ratelimit-api_key-limit-requests": 10,
+        })
+    )]
+    #[case::stream(
+        limited_stream as Scenario,
+        json!({
+            "x-ratelimit-api_key-remaining-requests": 9,
+            "x-ratelimit-api_key-limit-requests": 10,
+        })
+    )]
+    fn a_limited_call_logs_the_limiters_counts_beside_the_provider_headers(
+        #[case] scenario: Scenario,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(
+            built(scenario, false).unwrap()["hidden_params"]["additional_headers"],
+            expected
         );
     }
 

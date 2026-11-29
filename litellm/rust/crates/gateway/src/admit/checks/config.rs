@@ -189,6 +189,7 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
         s3_upload_attempt_timeout_seconds: _,
         aws_web_identity_token: _,
         litellm_mcp_client_side_auth_header_name: _,
+        litellm_forward_upstream: _,
     } = environment;
     set!(
         "",
@@ -428,6 +429,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         reasoning_auto_summary: _,
         json_logs: _,
         set_verbose: _,
+        require_auth_for_metrics_endpoint: _,
         enable_redis_auth_cache: _,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
@@ -626,7 +628,7 @@ mod tests {
     )]
     #[case::a_section_the_config_types_do_not_name("future_section: {}\n", "future_section")]
     #[case::a_callback_beside_the_dynamic_rate_limiter(
-        "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, prometheus]\n",
+        "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, langfuse]\n",
         "litellm_settings.callbacks"
     )]
     #[case::a_callback_beside_s3_v2(
