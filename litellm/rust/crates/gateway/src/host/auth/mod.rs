@@ -577,7 +577,7 @@ impl AuthHost for RustAuthHost {
 
     /// This host creates no team, so a missing team the request would create declines.
     async fn team(&self, team_id: &str, upsert: bool) -> Result<TeamRead<TeamRecord>, Error> {
-        let read = self.store("team")?.find_team(team_id).await;
+        let read = Box::pin(self.store("team")?.find_team(team_id)).await;
         match unless_failed(read, "team")? {
             Some(team) => affiliation::team(&team)
                 .and_then(without_default_member_budget)
