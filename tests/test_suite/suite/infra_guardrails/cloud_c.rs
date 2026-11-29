@@ -99,7 +99,7 @@ pub(super) fn drivers(
 }
 
 fn body(request: &Received) -> Value {
-    serde_json::from_slice(&request.body).unwrap()
+    request.json().unwrap()
 }
 
 async fn check(

@@ -59,7 +59,23 @@ pub struct Received {
     pub query: Option<String>,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// Set when the request body could not be read to its end; `body` is then empty.
+    pub body_error: Option<String>,
     pub at: Instant,
+}
+
+impl Received {
+    /// The body as JSON. A body that was cut off or is not JSON fails with the reason, never as
+    /// a bare parse error of an empty body.
+    pub fn json(&self) -> Result<Value, String> {
+        if let Some(error) = &self.body_error {
+            return Err(format!(
+                "the vendor did not receive the whole request body: {error}"
+            ));
+        }
+        serde_json::from_slice(&self.body)
+            .map_err(|error| format!("the request body is not JSON ({error}): {:?}", self.body))
+    }
 }
 
 struct Inner {
@@ -137,14 +153,16 @@ async fn respond(behavior: Behavior) -> Response {
 
 async fn handle(State(inner): State<Arc<Inner>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let body = axum::body::to_bytes(body, 8 * 1024 * 1024)
-        .await
-        .unwrap_or_default();
+    let (body, body_error) = match axum::body::to_bytes(body, 8 * 1024 * 1024).await {
+        Ok(body) => (body, None),
+        Err(error) => (Bytes::new(), Some(error.to_string())),
+    };
     locked(&inner.received).push(Received {
         path: parts.uri.path().to_owned(),
         query: parts.uri.query().map(str::to_owned),
         headers: parts.headers,
         body,
+        body_error,
         at: Instant::now(),
     });
     let next = locked(&inner.script).pop_front();
