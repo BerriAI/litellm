@@ -367,9 +367,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
             {ptuCostAttributionEnabled &&
               PTU_EDIT_FIELDS.map((ptuField) => (
                 <div key={ptuField.name}>
-                  <FieldLabel htmlFor={ptuField.name}>
-                    {ptuFieldLabel(ptuField)}
-                  </FieldLabel>
+                  <FieldLabel htmlFor={ptuField.name}>{ptuFieldLabel(ptuField)}</FieldLabel>
                   {isEditing ? (
                     <FormField control={form.control} name={ptuField.name as ModelEditFieldName}>
                       {({ value, onChange, ...control }) =>
