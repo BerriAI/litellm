@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO harness_sessions\n                    (id, org_id, team_id, owner_principal, parent_key_id, session_key_id, harness,\n                     profile_id, model_group_id, status, runner_id, created_at, expires_at,\n                     heartbeat_at, billing_op, billing_event_at, billing_catalog,\n                     billing_overrides)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'ready', $10,\n                     timestamptz 'epoch' + $11::bigint * interval '1 microsecond',\n                     timestamptz 'epoch' + $12::bigint * interval '1 microsecond',\n                     timestamptz 'epoch' + $11::bigint * interval '1 microsecond',\n                     $13, timestamptz 'epoch' + $14::bigint * interval '1 microsecond',\n                     $15, $16)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8",
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "87265fee43b952b00c454a4a94cb40d9684dc65a868c04da379651b318cc8c05"
+}

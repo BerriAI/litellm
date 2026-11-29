@@ -302,6 +302,10 @@ CREATE TABLE harness_sessions (
   status text NOT NULL CHECK (status IN ('creating','ready','running','idle','terminated','lost','expired')),
   native_session_id text, runner_id text, workspace_ref text,
   created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, last_turn_at timestamptz,
+  heartbeat_at timestamptz, turn_started_at timestamptz,
+  billed_turns integer NOT NULL DEFAULT 0 CHECK (billed_turns >= 0), billed_seconds bigint NOT NULL DEFAULT 0 CHECK (billed_seconds >= 0),
+  billing_op uuid, billing_event_at timestamptz, billing_catalog uuid, billing_overrides bigint CHECK (billing_overrides >= 0),
+  CHECK ((billing_op IS NULL) = (billing_event_at IS NULL) AND (billing_op IS NULL) = (billing_catalog IS NULL) AND (billing_op IS NULL) = (billing_overrides IS NULL)),
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id)
 );
 CREATE INDEX harness_sessions_team ON harness_sessions (team_id, status);

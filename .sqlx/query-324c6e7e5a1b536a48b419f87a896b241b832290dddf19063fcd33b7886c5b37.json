@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE harness_sessions\n                SET status = $2,\n                    last_turn_at = COALESCE(timestamptz 'epoch' + $3::bigint * interval '1 microsecond',\n                                            last_turn_at),\n                    turn_started_at = COALESCE(timestamptz 'epoch' + $4::bigint * interval '1 microsecond',\n                                               turn_started_at)\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "324c6e7e5a1b536a48b419f87a896b241b832290dddf19063fcd33b7886c5b37"
+}

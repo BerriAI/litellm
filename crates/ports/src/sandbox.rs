@@ -191,3 +191,33 @@ pub trait EnvelopeSealer: Send + Sync {
         entries: &[(String, SecretValue)],
     ) -> Result<SealedEnvelope, RunnerError>;
 }
+
+/// What a harness session asks the runner for. `session_key` is the callback key of this session
+/// alone: the client seals it to the runner, and it is never logged or stored by the gateway.
+#[derive(Debug, Clone)]
+pub struct HarnessEnsure {
+    pub session: litellm_domain::ids::HarnessSessionId,
+    pub org: OrgId,
+    pub profile: litellm_domain::ids::SandboxProfileId,
+    pub harness: litellm_domain::sandbox::harness::Harness,
+    pub session_key: SecretValue,
+    pub max_session_seconds: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessEnsured {
+    pub runner_id: String,
+}
+
+/// The runner's harness workload: one runner-side session per gateway session.
+pub trait HarnessRunner: Send + Sync {
+    fn create_session(
+        &self,
+        request: &HarnessEnsure,
+    ) -> impl Future<Output = Result<HarnessEnsured, RunnerError>> + Send;
+
+    fn delete_session(
+        &self,
+        session: litellm_domain::ids::HarnessSessionId,
+    ) -> impl Future<Output = Result<(), RunnerError>> + Send;
+}

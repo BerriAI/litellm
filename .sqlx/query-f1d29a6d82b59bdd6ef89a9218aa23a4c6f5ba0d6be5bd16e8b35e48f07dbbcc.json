@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM harness_sessions\n              WHERE parent_key_id = $1 AND status IN ('creating','ready','idle','running')\n              ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f1d29a6d82b59bdd6ef89a9218aa23a4c6f5ba0d6be5bd16e8b35e48f07dbbcc"
+}

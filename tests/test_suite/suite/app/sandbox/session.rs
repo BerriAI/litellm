@@ -1,0 +1,919 @@
+//! Harness sessions (plan P9 Task 21, design §8.23.6) on real PostgreSQL: the callback key issued
+//! with a session, who may see a session, and how sessions end. The runner is a typed stand-in
+//! (D2 exception) that records the key it is given and can be told to fail; everything else runs
+//! for real.
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use litellm_app::sandbox::{
+    BillingScope, CreateSession, HarnessReaper, RegisterProfile, SandboxBillingError,
+    SandboxProfileService, SandboxTerms, SessionBilling, SessionCaller, SessionConfig, SessionEnd,
+    SessionError, SessionParts, SessionService, TurnReport, TurnSettlement,
+};
+use litellm_app::{OsSecretRng, SystemClock, UlidGen};
+use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{
+    ApiKeyId, CatalogVersionId, HarnessSessionId, OperationId, OrgId, SandboxProfileId, TeamId,
+    UserId,
+};
+use litellm_domain::limits::{LimitScope, ScopeKind};
+use litellm_domain::sandbox::harness::{Harness, Permission, SessionRequest};
+use litellm_domain::sandbox::profile::{
+    Backend, EgressPolicy, ImageDigest, SandboxPrice, SandboxProfile,
+};
+use litellm_domain::sandbox::session::HarnessSessionState;
+use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::sandbox_profiles::PgSandboxProfileRepo;
+use litellm_ports::platform::{SessionBillingState, StoredHarnessSession};
+use litellm_ports::sandbox::{HarnessEnsure, HarnessEnsured, HarnessRunner, RunnerError};
+use litellm_ports::tenancy::Actor;
+use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
+use litellm_util::secret::SecretValue;
+use sqlx::PgPool;
+use ulid::Ulid;
+
+use crate::server::p3_wiring::test_key;
+use crate::support::bounded;
+
+#[derive(Default)]
+struct FakeRunner {
+    down: AtomicBool,
+    keys: Mutex<Vec<String>>,
+    deleted: Mutex<Vec<HarnessSessionId>>,
+}
+
+#[derive(Clone)]
+struct Runner(Arc<FakeRunner>);
+
+impl HarnessRunner for Runner {
+    async fn create_session(&self, request: &HarnessEnsure) -> Result<HarnessEnsured, RunnerError> {
+        if self.0.down.load(Ordering::SeqCst) {
+            return Err(RunnerError::Unavailable);
+        }
+        self.0
+            .keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request.session_key.expose().to_owned());
+        Ok(HarnessEnsured {
+            runner_id: format!("runner-{}", request.session),
+        })
+    }
+
+    async fn delete_session(&self, session: HarnessSessionId) -> Result<(), RunnerError> {
+        self.0
+            .deleted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FakeBilling {
+    reserved: Mutex<Vec<HarnessSessionId>>,
+    released: Mutex<Vec<HarnessSessionId>>,
+    ended: Mutex<Vec<(HarnessSessionId, SessionEnd)>>,
+    turn: Mutex<Option<TurnSettlement>>,
+}
+
+#[derive(Clone)]
+struct Billing(Arc<FakeBilling>);
+
+impl SessionBilling for Billing {
+    async fn reserve(
+        &self,
+        _scope: &BillingScope,
+        _terms: &SandboxTerms,
+        session: HarnessSessionId,
+    ) -> Result<SessionBillingState, SandboxBillingError> {
+        self.0
+            .reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session);
+        Ok(SessionBillingState {
+            op: OperationId::new(Ulid::new()),
+            event_at: jiff::Timestamp::now(),
+            price_version: PriceVersion {
+                catalog: CatalogVersionId::new(Ulid::new()),
+                overrides: OverridesRevision(0),
+            },
+        })
+    }
+
+    async fn release(
+        &self,
+        _terms: &SandboxTerms,
+        session: HarnessSessionId,
+        _state: &SessionBillingState,
+    ) -> Result<(), SandboxBillingError> {
+        self.0
+            .released
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session);
+        Ok(())
+    }
+
+    async fn settle_turn(
+        &self,
+        _scope: &BillingScope,
+        _terms: &SandboxTerms,
+        _session: &StoredHarnessSession,
+        _report: &TurnReport,
+    ) -> Result<TurnSettlement, SandboxBillingError> {
+        Ok(self
+            .0
+            .turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or(TurnSettlement::Duplicate))
+    }
+
+    async fn settle_end(
+        &self,
+        _terms: &SandboxTerms,
+        session: &StoredHarnessSession,
+        end: SessionEnd,
+    ) -> Result<(), SandboxBillingError> {
+        self.0
+            .ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((session.id, end));
+        Ok(())
+    }
+
+    async fn renew(&self, _live: &[(HarnessSessionId, OperationId)]) -> usize {
+        0
+    }
+}
+
+type Svc = SessionService<
+    PgHarnessSessionRepo,
+    PgSandboxProfileRepo,
+    Runner,
+    UlidGen,
+    SystemClock,
+    OsSecretRng,
+    Billing,
+>;
+
+struct Env {
+    _db: TestDb,
+    pool: PgPool,
+    pools: PgPools,
+    svc: Svc,
+    runner: Arc<FakeRunner>,
+    billing: Arc<FakeBilling>,
+    ids: FixtureIds,
+    profile: SandboxProfileId,
+    caller: SessionCaller,
+}
+
+fn profile_value() -> SandboxProfile {
+    SandboxProfile {
+        backend: Backend::Kubernetes,
+        image: Some(ImageDigest::parse(&format!("sha256:{}", "ab".repeat(32))).unwrap()),
+        cpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        pids: None,
+        max_session_seconds: 3600,
+        max_turn_seconds: 600,
+        egress: EgressPolicy::DenyAllExceptGateway,
+        allowed_harnesses: BTreeSet::from([Harness::ClaudeCode, Harness::ToolLoop]),
+        price: SandboxPrice {
+            per_second: None,
+            per_session: None,
+        },
+    }
+}
+
+fn session_service(
+    pools: &PgPools,
+    runner: &Arc<FakeRunner>,
+    billing: &Arc<FakeBilling>,
+    cfg: SessionConfig,
+) -> Svc {
+    SessionService::new(
+        SessionParts {
+            sessions: PgHarnessSessionRepo::new(pools),
+            profiles: PgSandboxProfileRepo::new(pools),
+            runner: Runner(Arc::clone(runner)),
+            ids: UlidGen,
+            clock: SystemClock,
+            rng: OsSecretRng,
+            billing: Billing(Arc::clone(billing)),
+        },
+        cfg,
+    )
+}
+
+pub(super) fn caller_facts(ids: &FixtureIds) -> PrincipalFacts {
+    let entity = |kind: ScopeKind, id: Ulid| EntityFacts {
+        scope: LimitScope::owner(kind, id.to_string()),
+        policy: None,
+        policy_version: 1,
+        blocked: false,
+        expired: false,
+        allowed_models: AllowedModels::Inherit,
+    };
+    PrincipalFacts {
+        key: Some(entity(ScopeKind::Key, ids.key)),
+        project: None,
+        team: entity(ScopeKind::Team, ids.team),
+        membership: None,
+        org: entity(ScopeKind::Org, ids.org),
+        end_user: None,
+        tags: Vec::new(),
+    }
+}
+
+fn caller_of(ids: &FixtureIds, key: Ulid, team_admin: bool) -> SessionCaller {
+    SessionCaller {
+        org: OrgId::new(ids.org),
+        team: TeamId::new(ids.team),
+        project: None,
+        user: Some(UserId::new(ids.user)),
+        key: Some(ApiKeyId::new(key)),
+        identity: format!("user:{}", UserId::new(ids.user)),
+        team_admin,
+        membership: None,
+        facts: caller_facts(ids),
+    }
+}
+
+async fn env(case: &str, cfg: SessionConfig) -> Env {
+    let db = TestDb::fresh(case).unwrap();
+    let pool = db.pool().await.unwrap();
+    let pools = PgPools::connect(&PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-harness-sessions".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+    let ids = TenantFixture::insert_org_team_key_with_secret(&pool, &test_key())
+        .await
+        .unwrap();
+    let platform = Actor {
+        subject: Subject {
+            caller: Caller::Session {
+                user: UserId::new(ids.user),
+            },
+            grants: vec![RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            }],
+        },
+        audit_id: "test".to_owned(),
+    };
+    let profiles = SandboxProfileService::new(PgSandboxProfileRepo::new(&pools), UlidGen);
+    let profile = profiles
+        .register(
+            &platform,
+            RegisterProfile {
+                owner_org: None,
+                name: "default".to_owned(),
+                profile: profile_value(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    profiles
+        .grant(
+            &platform,
+            profile,
+            litellm_app::sandbox::Grantee::Org(OrgId::new(ids.org)),
+        )
+        .await
+        .unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    let billing = Arc::new(FakeBilling::default());
+    let svc = session_service(&pools, &runner, &billing, cfg);
+    let caller = caller_of(&ids, ids.key, false);
+    Env {
+        _db: db,
+        pool,
+        pools,
+        svc,
+        runner,
+        billing,
+        ids,
+        profile,
+        caller,
+    }
+}
+
+impl Env {
+    async fn close(self) {
+        self.pool.close().await;
+        self.pools.close().await.unwrap();
+    }
+
+    fn request(&self, harness: Harness, models: &[&str]) -> CreateSession {
+        CreateSession {
+            request: SessionRequest {
+                harness,
+                permissions: Permission::Full,
+                max_turns: None,
+                timeout_seconds: None,
+                structured_output: false,
+                custom_tools: false,
+                skills: false,
+                disable_tools: false,
+                resume: false,
+            },
+            profile: self.profile,
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+            model_group: None,
+        }
+    }
+
+    async fn key_row(&self, key: ApiKeyId) -> KeyRow {
+        let row = sqlx::query!(
+            "SELECT state, kind, scopes, allowed_models, allowed_routes, default_tags,
+                    (expires_at IS NOT NULL) AS \"has_expiry!\", key_hash IS NOT NULL AS \"has_hash!\"
+               FROM api_keys WHERE id = $1",
+            to_uuid(key.ulid())
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        KeyRow {
+            state: row.state,
+            kind: row.kind,
+            scopes: row.scopes,
+            models: row.allowed_models,
+            routes: row.allowed_routes,
+            tags: row.default_tags,
+            has_expiry: row.has_expiry,
+            has_hash: row.has_hash,
+        }
+    }
+
+    async fn set_parent_models(&self, models: &[&str]) {
+        let models: Vec<String> = models.iter().map(|m| (*m).to_owned()).collect();
+        sqlx::query!(
+            "UPDATE api_keys SET allowed_models = $2 WHERE id = $1",
+            to_uuid(self.ids.key),
+            &models
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn backdate(&self, session: HarnessSessionId, expires: &str, heartbeat: &str) {
+        sqlx::query!(
+            "UPDATE harness_sessions
+                SET expires_at = now() + ($2::text)::interval,
+                    heartbeat_at = now() + ($3::text)::interval
+              WHERE id = $1",
+            to_uuid(session.ulid()),
+            expires,
+            heartbeat
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+}
+
+struct KeyRow {
+    state: String,
+    kind: String,
+    scopes: Vec<String>,
+    models: Vec<String>,
+    routes: Option<Vec<String>>,
+    tags: Vec<String>,
+    has_expiry: bool,
+    has_hash: bool,
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_session_key_is_inference_only_route_limited_and_narrowed_to_the_declared_models() {
+    bounded(async {
+        let env = env("harness_key_scope", SessionConfig::default()).await;
+        env.set_parent_models(&["gpt-4o", "claude"]).await;
+        let session = env
+            .svc
+            .create(
+                &env.caller,
+                env.request(Harness::ClaudeCode, &["claude", "other"]),
+            )
+            .await
+            .unwrap();
+        let key = env.key_row(session.session_key.unwrap()).await;
+        assert_eq!(key.kind, "sandbox_session");
+        assert_eq!(key.state, "active");
+        assert_eq!(key.scopes, vec!["inference".to_owned()]);
+        assert_eq!(key.models, vec!["claude".to_owned()]);
+        assert_eq!(key.routes, Some(vec!["/harness/v1/*".to_owned()]));
+        assert_eq!(
+            key.tags,
+            vec!["harness".to_owned(), "claude_code".to_owned()]
+        );
+        assert!(key.has_expiry && key.has_hash);
+        assert_eq!(session.status, HarnessSessionState::Ready);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn declared_models_the_parent_does_not_allow_are_refused_not_widened() {
+    bounded(async {
+        let env = env("harness_models_refused", SessionConfig::default()).await;
+        env.set_parent_models(&["gpt-4o"]).await;
+        let refused = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &["claude"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, SessionError::Invalid(_)), "{refused:?}");
+        assert!(env.runner.keys.lock().unwrap().is_empty());
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_key_plaintext_reaches_the_runner_and_is_never_stored() {
+    bounded(async {
+        let env = env("harness_plaintext", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        let plaintext = env.runner.keys.lock().unwrap()[0].clone();
+        assert!(plaintext.starts_with("sk-"));
+        let shown = format!("{session:?}");
+        assert!(!shown.contains(&plaintext));
+        let stored = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM (
+                 SELECT row_to_json(a)::text AS t FROM api_keys a
+                 UNION ALL SELECT row_to_json(h)::text FROM harness_sessions h
+                 UNION ALL SELECT row_to_json(o)::text FROM event_outbox o
+                 UNION ALL SELECT row_to_json(l)::text FROM audit_log l) x
+               WHERE position($1 in x.t) > 0"#,
+            plaintext
+        )
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, 0);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_runner_that_is_down_fails_the_create_and_leaves_no_key_or_session() {
+    bounded(async {
+        let env = env("harness_runner_down", SessionConfig::default()).await;
+        env.runner.down.store(true, Ordering::SeqCst);
+        let refused = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, SessionError::SandboxUnavailable);
+        let keys = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM api_keys WHERE kind = 'sandbox_session'"#
+        )
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        let sessions = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM harness_sessions"#)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!((keys, sessions), (0, 0));
+        assert_eq!(
+            *env.billing.reserved.lock().unwrap(),
+            *env.billing.released.lock().unwrap(),
+            "a reservation taken for a session the runner refused is given back"
+        );
+        assert_eq!(env.billing.reserved.lock().unwrap().len(), 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_harness_the_profile_or_key_does_not_allow_is_forbidden() {
+    bounded(async {
+        let env = env("harness_not_allowed", SessionConfig::default()).await;
+        let outside_profile = env
+            .svc
+            .create(&env.caller, env.request(Harness::Codex, &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(outside_profile, SessionError::Forbidden);
+        sqlx::query!(
+            "UPDATE api_keys SET allowed_harnesses = '{tool_loop}' WHERE id = $1",
+            to_uuid(env.ids.key)
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let outside_key = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(outside_key, SessionError::Forbidden);
+        env.svc
+            .create(&env.caller, env.request(Harness::ToolLoop, &[]))
+            .await
+            .unwrap();
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_profile_the_org_was_not_granted_does_not_exist_for_it() {
+    bounded(async {
+        let env = env("harness_profile_not_granted", SessionConfig::default()).await;
+        let mut request = env.request(Harness::ClaudeCode, &[]);
+        request.profile = SandboxProfileId::new(Ulid::new());
+        let refused = env.svc.create(&env.caller, request).await.unwrap_err();
+        assert_eq!(refused, SessionError::NotFound);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn only_the_creator_and_a_team_admin_see_a_session_and_others_get_not_found() {
+    bounded(async {
+        let env = env("harness_visibility", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        let mut stranger = env.caller.clone();
+        stranger.identity = "user:someone-else".to_owned();
+        assert_eq!(
+            env.svc.get(&stranger, session.id).await.unwrap_err(),
+            SessionError::NotFound
+        );
+        assert_eq!(
+            env.svc.delete(&stranger, session.id).await.unwrap_err(),
+            SessionError::NotFound
+        );
+        assert!(env.svc.list(&stranger).await.unwrap().is_empty());
+        let mut admin = stranger.clone();
+        admin.team_admin = true;
+        assert_eq!(
+            env.svc.get(&admin, session.id).await.unwrap().id,
+            session.id
+        );
+        let mut foreign = admin.clone();
+        foreign.team = TeamId::new(Ulid::new());
+        assert_eq!(
+            env.svc.get(&foreign, session.id).await.unwrap_err(),
+            SessionError::NotFound
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn closing_a_session_revokes_its_key_in_the_same_step_and_is_idempotent() {
+    bounded(async {
+        let env = env("harness_close", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        env.svc.delete(&env.caller, session.id).await.unwrap();
+        env.svc.delete(&env.caller, session.id).await.unwrap();
+        let ended = env.svc.get(&env.caller, session.id).await.unwrap();
+        assert_eq!(ended.status, HarnessSessionState::Terminated);
+        assert_eq!(
+            env.key_row(session.session_key.unwrap()).await.state,
+            "revoked"
+        );
+        assert_eq!(env.runner.deleted.lock().unwrap().len(), 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn revoking_the_parent_key_ends_its_sessions_and_their_keys() {
+    bounded(async {
+        let env = env("harness_parent_revoked", SessionConfig::default()).await;
+        let first = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        let second = env
+            .svc
+            .create(&env.caller, env.request(Harness::ToolLoop, &[]))
+            .await
+            .unwrap();
+        let ended = env
+            .svc
+            .end_for_parent(ApiKeyId::new(env.ids.key))
+            .await
+            .unwrap();
+        assert_eq!(ended, 2);
+        for session in [first, second] {
+            let stored = env.svc.get(&env.caller, session.id).await.unwrap();
+            assert_eq!(stored.status, HarnessSessionState::Terminated);
+            assert_eq!(
+                env.key_row(session.session_key.unwrap()).await.state,
+                "revoked"
+            );
+        }
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn interrupting_an_idle_session_is_a_noop() {
+    bounded(async {
+        let env = env("harness_interrupt_idle", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        let after = env.svc.interrupt(&env.caller, session.id).await.unwrap();
+        assert_eq!(after.status, HarnessSessionState::Ready);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_silent_runner_marks_the_session_lost_and_an_overdue_one_expired() {
+    bounded(async {
+        let env = env("harness_reaper", SessionConfig::default()).await;
+        let silent = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        let overdue = env
+            .svc
+            .create(&env.caller, env.request(Harness::ToolLoop, &[]))
+            .await
+            .unwrap();
+        let healthy = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        env.backdate(silent.id, "1 hour", "-5 minutes").await;
+        env.backdate(overdue.id, "-1 minute", "0 seconds").await;
+        let reaper = HarnessReaper {
+            service: session_service(
+                &env.pools,
+                &env.runner,
+                &env.billing,
+                SessionConfig::default(),
+            ),
+        };
+        let other = HarnessReaper {
+            service: session_service(
+                &env.pools,
+                &env.runner,
+                &env.billing,
+                SessionConfig::default(),
+            ),
+        };
+        let (a, b) = tokio::join!(reaper.service.reap(), other.service.reap());
+        assert_eq!(a.unwrap() + b.unwrap(), 2);
+        let status = |id| env.svc.get(&env.caller, id);
+        assert_eq!(
+            status(silent.id).await.unwrap().status,
+            HarnessSessionState::Lost
+        );
+        assert_eq!(
+            status(overdue.id).await.unwrap().status,
+            HarnessSessionState::Expired
+        );
+        assert_eq!(
+            status(healthy.id).await.unwrap().status,
+            HarnessSessionState::Ready
+        );
+        let ended = env.billing.ended.lock().unwrap().clone();
+        assert!(
+            [
+                (silent.id, SessionEnd::Lost),
+                (overdue.id, SessionEnd::Expired)
+            ]
+            .iter()
+            .all(|entry| ended.contains(entry)),
+            "each reaped session is settled by how it ended: {ended:?}"
+        );
+        assert_eq!(
+            env.key_row(silent.session_key.unwrap()).await.state,
+            "revoked"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_expired_session_cannot_be_resumed() {
+    bounded(async {
+        let env = env("harness_resume", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        env.svc.resume_check(&env.caller, session.id).await.unwrap();
+        env.backdate(session.id, "-1 minute", "0 seconds").await;
+        assert_eq!(
+            env.svc
+                .resume_check(&env.caller, session.id)
+                .await
+                .unwrap_err(),
+            SessionError::SessionStateLost
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+fn report(turn: u32, seconds: u64) -> TurnReport {
+    TurnReport {
+        turn,
+        seconds,
+        runner_instance: "runner".to_owned(),
+    }
+}
+
+fn armed() -> SessionBillingState {
+    SessionBillingState {
+        op: OperationId::new(Ulid::new()),
+        event_at: jiff::Timestamp::now(),
+        price_version: PriceVersion {
+            catalog: CatalogVersionId::new(Ulid::new()),
+            overrides: OverridesRevision(0),
+        },
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn second_turn_while_one_is_running_is_refused() {
+    bounded(async {
+        let env = env("harness_second_turn", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        let running = env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        assert_eq!(running.status, HarnessSessionState::Running);
+        assert!(running.turn_started_at.is_some());
+        let second = env
+            .svc
+            .begin_turn(&env.caller, session.id)
+            .await
+            .unwrap_err();
+        assert_eq!(second, SessionError::TurnInProgress);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_settled_turn_moves_the_billing_cursor_and_returns_the_session_to_idle() {
+    bounded(async {
+        let env = env("harness_turn_cursor", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        let next = armed();
+        *env.billing.turn.lock().unwrap() = Some(TurnSettlement::Settled {
+            charged_seconds: 7,
+            clamped: false,
+            next: Some(next),
+            budget_exhausted: false,
+        });
+        let after = env
+            .svc
+            .end_turn(&env.caller, session.id, &report(0, 7))
+            .await
+            .unwrap();
+        assert_eq!(after.status, HarnessSessionState::Idle);
+        assert_eq!((after.billed_turns, after.billed_seconds), (1, 7));
+        assert_eq!(after.billing.map(|state| state.op), Some(next.op));
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_turn_after_which_nothing_is_reserved_ends_the_session_and_revokes_its_key() {
+    bounded(async {
+        let env = env("harness_turn_exhausted", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        *env.billing.turn.lock().unwrap() = Some(TurnSettlement::Settled {
+            charged_seconds: 3600,
+            clamped: false,
+            next: None,
+            budget_exhausted: true,
+        });
+        let after = env
+            .svc
+            .end_turn(&env.caller, session.id, &report(0, 3600))
+            .await
+            .unwrap();
+        assert_eq!(after.status, HarnessSessionState::Terminated);
+        assert_eq!(
+            env.key_row(session.session_key.unwrap()).await.state,
+            "revoked"
+        );
+        let refused = env
+            .svc
+            .begin_turn(&env.caller, session.id)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, SessionError::NoTurnBudget);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn only_the_owner_can_report_a_turn() {
+    bounded(async {
+        let env = env("harness_turn_owner", SessionConfig::default()).await;
+        let session = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        let admin = SessionCaller {
+            identity: "user:someone-else".to_owned(),
+            team_admin: true,
+            ..env.caller.clone()
+        };
+        let refused = env
+            .svc
+            .end_turn(&admin, session.id, &report(0, 5))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, SessionError::Forbidden);
+        env.close().await;
+    })
+    .await;
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE budget_accounts SET settled = settled + 0.90 WHERE scope_kind = 'team'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "f26e9e4d212c49656c6c5f95e1b5d08a09cec51210554a13ed2ffa434e234af2"
+}

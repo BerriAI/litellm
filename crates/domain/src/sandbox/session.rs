@@ -103,3 +103,42 @@ pub fn transition(
         }),
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the session declares no model its parent key may use")]
+pub struct NoModelInCommon;
+
+/// The models a session key may call: what the parent key authorizes narrowed to what the session
+/// declares. An empty list means "no restriction of its own", so an empty result of two non-empty
+/// lists is refused instead of widening the key.
+pub fn session_models(
+    parent: &[String],
+    declared: &[String],
+) -> Result<Vec<String>, NoModelInCommon> {
+    match (parent.is_empty(), declared.is_empty()) {
+        (true, _) => Ok(declared.to_vec()),
+        (false, true) => Ok(parent.to_vec()),
+        (false, false) => {
+            let common: Vec<String> = declared
+                .iter()
+                .filter(|model| parent.contains(model))
+                .cloned()
+                .collect();
+            if common.is_empty() {
+                Err(NoModelInCommon)
+            } else {
+                Ok(common)
+            }
+        }
+    }
+}
+
+/// Whether the key and its team both allow `harness`; an empty list does not restrict.
+pub fn harness_permitted(
+    key: &[String],
+    team: &[String],
+    harness: crate::sandbox::harness::Harness,
+) -> bool {
+    let listed = |list: &[String]| list.is_empty() || list.iter().any(|h| h == harness.as_str());
+    listed(key) && listed(team)
+}

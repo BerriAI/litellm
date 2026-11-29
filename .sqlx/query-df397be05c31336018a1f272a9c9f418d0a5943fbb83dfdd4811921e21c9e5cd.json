@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, billing_op AS \"billing_op!\" FROM harness_sessions\n                WHERE billing_op IS NOT NULL AND status IN ('creating','ready','idle','running')\n                ORDER BY id\n                LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "billing_op!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "df397be05c31336018a1f272a9c9f418d0a5943fbb83dfdd4811921e21c9e5cd"
+}
