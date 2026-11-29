@@ -1919,6 +1919,21 @@ async def _jsonrpc_errors(response: object) -> list[_JsonRpcError]:
     ]
 
 
+class _FailureHookRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.refusals: tuple[str, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],  # mutable-ok: the base hook declares this parameter as a dict
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.refusals = (*self.refusals, str(original_exception))
+
+
 @pytest.mark.parametrize("method", ["message/send", "message/stream"])
 @pytest.mark.parametrize("params", _UNSAFE_INLINE_PUSH_PARAMS)
 @pytest.mark.asyncio
@@ -1940,6 +1955,8 @@ async def test_an_unsafe_inline_push_url_is_refused_before_the_agent_is_called(
     monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _FailureHookRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
     upstream: Final = respx_mock.route(host="backend-agent").mock(return_value=httpx.Response(200, json={}))
 
     response: Final = await invoke_agent_a2a(
@@ -1957,6 +1974,7 @@ async def test_an_unsafe_inline_push_url_is_refused_before_the_agent_is_called(
 
     assert [error.code for error in await _jsonrpc_errors(response)] == [-32602]
     assert not upstream.called
+    assert len(recorder.refusals) == 1
 
 
 @pytest.mark.asyncio

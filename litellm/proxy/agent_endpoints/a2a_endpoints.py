@@ -624,6 +624,15 @@ async def _handle_stream_message(
     try:
         message_send_params: Final = await _build_message_send_params(params)
     except (ValidationError, ValueError) as e:
+        if (
+            use_proxy_hooks
+            and proxy_logging_obj is not None
+            and user_api_key_dict is not None
+            and request_data is not None
+        ):
+            await proxy_logging_obj.post_call_failure_hook(
+                user_api_key_dict=user_api_key_dict, original_exception=e, request_data=request_data
+            )
         invalid_params_message: Final = f"Invalid params: {e}"
 
         async def _invalid_params_stream():
@@ -1069,6 +1078,9 @@ async def invoke_agent_a2a(
             try:
                 message_send_params: Final = await _build_message_send_params(_DECODED_JSON.validate_python(params))
             except (ValidationError, ValueError) as e:
+                await proxy_logging_obj.post_call_failure_hook(
+                    user_api_key_dict=user_api_key_auth_for_call, original_exception=e, request_data=data
+                )
                 return _jsonrpc_error(request_id, -32602, f"Invalid params: {e}")
 
             a2a_request: Final = SendMessageRequest(
