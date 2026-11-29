@@ -7,6 +7,7 @@ import pytest
 import litellm
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.types.utils import ModelResponse, Usage
+from litellm.utils import ProviderConfigManager
 
 _DEFAULT_API_BASE: Final = "https://api.atlara.ai/v1"
 ATLARA_MODELS: Final = tuple(sorted(name for name in litellm.model_cost if name.startswith("atlara/")))
@@ -81,6 +82,16 @@ def test_atlara_api_base_autodetects_provider(monkeypatch: pytest.MonkeyPatch):
     assert provider == "atlara"
     assert api_key == "atlara-env-key"
     assert api_base == _DEFAULT_API_BASE
+
+
+@pytest.mark.parametrize("model", (*ATLARA_MODELS, "atlara/auto"))
+def test_atlara_accepts_tool_calls(model: str):
+    config: Final = ProviderConfigManager.get_provider_chat_config(
+        model=model.removeprefix("atlara/"), provider=litellm.LlmProviders.ATLARA
+    )
+
+    assert config is not None
+    assert "tools" in config.get_supported_openai_params(model=model.removeprefix("atlara/"))
 
 
 @pytest.mark.parametrize("model", ATLARA_MODELS)
