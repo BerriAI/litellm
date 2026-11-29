@@ -151,7 +151,7 @@ async fn admitted_or_not_served(
     request: Request,
     native: Next,
 ) -> Response {
-    match live.admitted(request).await {
+    match live.admitted_rust(request).await {
         Ok(request) => native.run(request).await,
         Err((_, why)) => not_served(why),
     }

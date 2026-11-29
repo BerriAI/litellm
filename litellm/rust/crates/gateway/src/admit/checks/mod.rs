@@ -23,6 +23,7 @@ use super::{Admit, Refused};
 use crate::host::NativeRows;
 
 pub(super) use body::{end_user_id, fields as body_fields};
+pub(super) use head::is_decision_path;
 pub(super) use model::model;
 
 /// Why one request goes to Python: the reason the client is told, and the setting or trait behind
@@ -50,6 +51,12 @@ type CallerCheck = fn(&Admit, &Parts, &Authentication) -> Option<Reason>;
 pub(super) const HEAD: &[fn(&Admit, &Parts) -> Option<Reason>] = &[
     config::settings,
     head::route,
+    head::forwarded_for,
+    head::headers,
+];
+pub(super) const HEAD_NATIVE: &[fn(&Admit, &Parts) -> Option<Reason>] = &[
+    config::settings,
+    head::route_native,
     head::forwarded_for,
     head::headers,
 ];

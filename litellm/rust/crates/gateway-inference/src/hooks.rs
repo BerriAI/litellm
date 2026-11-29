@@ -34,6 +34,10 @@ use crate::{
 pub enum CallType {
     AnthropicMessages,
     Aocr,
+    #[strum(serialize = "decisions")]
+    Decisions,
+    #[strum(serialize = "systemone")]
+    SystemOne,
 }
 
 /// A call a callback refused, as the proxy's `ProxyException` carries it to a route's handler.

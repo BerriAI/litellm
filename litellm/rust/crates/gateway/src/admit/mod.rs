@@ -310,8 +310,29 @@ impl Admit {
         self: Arc<Self>,
         request: Request,
     ) -> Result<Request, (Box<Request>, Reason)> {
+        self.admit_for(request, false).await
+    }
+
+    /// Admits the decisions routes for the standalone Rust host.
+    pub async fn admit_rust(
+        self: Arc<Self>,
+        request: Request,
+    ) -> Result<Request, (Box<Request>, Reason)> {
+        self.admit_for(request, true).await
+    }
+
+    async fn admit_for(
+        self: Arc<Self>,
+        request: Request,
+        native_decisions: bool,
+    ) -> Result<Request, (Box<Request>, Reason)> {
         let (mut parts, body) = request.into_parts();
-        if let Some(reason) = checks::HEAD.iter().find_map(|check| check(&self, &parts)) {
+        let head = if native_decisions {
+            checks::HEAD_NATIVE
+        } else {
+            checks::HEAD
+        };
+        if let Some(reason) = head.iter().find_map(|check| check(&self, &parts)) {
             return Err(refused(parts, body, reason));
         }
         if request_allowlist::checked(
@@ -348,7 +369,9 @@ impl Admit {
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
-        if let Some(reason) = checks::body_fields(&self, &fields) {
+        if !(native_decisions && checks::is_decision_path(parts.uri.path()))
+            && let Some(reason) = checks::body_fields(&self, &fields)
+        {
             return Err(refused(parts, body, reason));
         }
         let caller = authenticated.as_ref().ok();
@@ -365,7 +388,7 @@ impl Admit {
                 Reason::new(Refused::Credential, "team_owned_deployment"),
             ));
         }
-        if let Some(reason) = checks::model(&self, &fields, team_id) {
+        if let Some(reason) = checks::model(&self, &fields, team_id, parts.uri.path()) {
             return Err(refused(parts, body, reason));
         }
         let over_its_caller = caller.and_then(|caller| {

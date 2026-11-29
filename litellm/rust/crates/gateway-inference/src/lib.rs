@@ -35,6 +35,7 @@ use arc_swap::ArcSwap;
 use axum::{Router, routing::post};
 use litellm_http::{ClientVariant, HttpClientConfig, media::UrlPolicy};
 use litellm_inference::resources::CoreResources;
+use litellm_inference_decisions::DecisionsRoute;
 use litellm_inference_messages::{MessagesRoute, MessagesSettings};
 use litellm_inference_ocr::OcrRoute;
 use litellm_llms::base_llm::ocr::{handler::OcrClient, settings::OcrSettings};
@@ -64,6 +65,7 @@ pub struct Gateway<H> {
     /// What `litellm_settings` sets for a messages call to any deployment.
     messages_settings: MessagesSettings,
     pub messages: MessagesRoute,
+    pub decisions: DecisionsRoute,
     pub ocr: OcrRoute,
     pub router: litellm_router_core::Router,
     pub secrets: Arc<dyn SecretSource>,
@@ -168,8 +170,9 @@ impl<H: Host> Gateway<H> {
             cache: None,
             routing: routing.into(),
             messages_settings,
-            messages: MessagesRoute::new(provider, auth.clone(), secrets.clone())
+            messages: MessagesRoute::new(provider.clone(), auth.clone(), secrets.clone())
                 .with_pricing(pricing.clone()),
+            decisions: DecisionsRoute::new(provider, auth.clone(), secrets.clone()),
             cost_map,
             pricing,
             ocr: OcrRoute::new(OcrClient::new(

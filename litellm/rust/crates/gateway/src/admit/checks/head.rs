@@ -11,19 +11,38 @@ use super::{Admit, Reason, Refused, config::messages_only};
 use crate::callbacks::registration::{self, HostFact};
 
 const MESSAGES: &str = "/v1/messages";
+const DECISIONS: [&str; 4] = ["/decisions", "/v1/decisions", "/systemone", "/v1/systemone"];
 const CALL_ID: &str = "x-litellm-call-id";
 /// The one proxy header the auth core reads, so the caller check decides on it.
 pub(super) const TEAM_HEADER: &str = "x-litellm-team-id";
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 
-/// The native app serves `POST /v1/messages` and nothing else, and not even that when a setting
-/// Python reads only there is on.
+/// The shared check serves `POST /v1/messages`, and not even that when a setting Python reads only
+/// there is on.
 pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
-    if request.method != Method::POST || request.uri.path() != MESSAGES {
+    route_for(admit, request, false)
+}
+
+pub(super) fn route_native(admit: &Admit, request: &Parts) -> Option<Reason> {
+    route_for(admit, request, true)
+}
+
+pub(in crate::admit) fn is_decision_path(path: &str) -> bool {
+    DECISIONS.contains(&path)
+}
+
+fn route_for(admit: &Admit, request: &Parts, decisions: bool) -> Option<Reason> {
+    if request.method != Method::POST
+        || (request.uri.path() != MESSAGES && !(decisions && is_decision_path(request.uri.path())))
+    {
         return Some(Reason::new(Refused::Route, "unserved_route"));
     }
-    messages_only(&admit.config).map(|over| Reason::new(Refused::Settings, over))
+    if request.uri.path() == MESSAGES {
+        messages_only(&admit.config).map(|over| Reason::new(Refused::Settings, over))
+    } else {
+        None
+    }
 }
 
 /// With `use_x_forwarded_for` off, the client's address is the one Python's server resolved, which
@@ -145,6 +164,46 @@ mod tests {
 
     fn messages(yaml: &str, uri: &str, sent: &[(&str, &str)]) -> Option<String> {
         head(yaml, Method::POST, uri, sent)
+    }
+
+    fn decision_route(yaml: &str, native: bool, method: Method, uri: &str) -> Option<String> {
+        let admit = Admit::over(&Config::from_yaml(yaml).unwrap(), vec![]);
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let reason = if native {
+            route_native(&admit, &request)
+        } else {
+            route(&admit, &request)
+        };
+        reason.map(|reason| reason.over.into())
+    }
+
+    #[rstest]
+    #[case::decisions("/decisions")]
+    #[case::versioned_decisions("/v1/decisions")]
+    #[case::systemone("/systemone")]
+    #[case::versioned_systemone("/v1/systemone")]
+    fn decisions_routes_are_admitted_only_by_the_standalone_host(#[case] uri: &str) {
+        assert_eq!(
+            decision_route(DROP_PARAMS, false, Method::POST, uri).as_deref(),
+            Some("unserved_route")
+        );
+        assert_eq!(decision_route(DROP_PARAMS, true, Method::POST, uri), None);
+    }
+
+    #[rstest]
+    #[case::decisions("/decisions")]
+    #[case::systemone("/systemone")]
+    fn decision_aliases_still_require_post(#[case] uri: &str) {
+        assert_eq!(
+            decision_route(DROP_PARAMS, true, Method::GET, uri).as_deref(),
+            Some("unserved_route")
+        );
     }
 
     #[test]
