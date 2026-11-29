@@ -116,8 +116,8 @@ def _as_ids(task_id: str | None) -> tuple[str, ...]:
 
 
 def owns_task(task: object, principal: str) -> bool:
-    context_id: Final = task.get("contextId") if is_str_keyed_dict(task) else None
-    return isinstance(context_id, str) and context_id.startswith(scope_session_to_principal("", principal))
+    context_id: Final = _sent_context_id(task) if is_str_keyed_dict(task) else None
+    return context_id is not None and context_id.startswith(scope_session_to_principal("", principal))
 
 
 def _scoped_task_list(params: Mapping[str, object], principal: str) -> ContextScope | ContextScopeRefusal:

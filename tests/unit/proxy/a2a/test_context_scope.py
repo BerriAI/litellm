@@ -22,6 +22,7 @@ from litellm.proxy.a2a.context_scope import (
     MAX_NAMED_TASKS,
     ContextScope,
     ContextScopeRefusal,
+    owns_task,
     scope_context,
     unscope_context_ids,
 )
@@ -516,6 +517,14 @@ async def test_a_refused_task_request_is_reported_to_the_failure_hooks(monkeypat
 
     assert reply["error"]["code"] == -32001, reply
     assert [getattr(failure, "status_code", None) for failure in failures] == [404]
+
+
+@pytest.mark.parametrize("context_key", ["contextId", "context_id"])
+def test_a_task_belongs_to_the_caller_whose_prefix_its_context_carries(context_key: str):
+    alice_context = scope_session_to_principal("ctx-a", ALICE.api_key)
+
+    assert owns_task({"id": "t-1", context_key: alice_context}, ALICE.api_key)
+    assert not owns_task({"id": "t-1", context_key: alice_context}, BOB.api_key)
 
 
 def test_another_keys_context_id_comes_back_still_scoped():
