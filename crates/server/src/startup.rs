@@ -695,6 +695,7 @@ struct Inference {
     edge: Edge,
     drain: Arc<DrainState>,
     surface: Surface,
+    a2a: Option<Router>,
 }
 
 /// What shutdown needs of the inference side.
@@ -1168,6 +1169,15 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         shutdown: CancellationToken::new(),
         realtime: p4_wiring::realtime_edge(cfg, &boot.limits, Arc::new(PgAuditSink::new(pools))),
     };
+    let a2a = p9_wiring::a2a_routes(p9_wiring::A2aParts {
+        cfg,
+        pools,
+        http: &boot.http,
+        services: &services,
+        edge: &edge,
+        sealer: Arc::clone(&team_sealer),
+        credentials: Arc::clone(&passthrough_credentials),
+    });
     let surface = p4_wiring::surface(
         &services,
         SurfaceParts {
@@ -1191,6 +1201,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         edge,
         drain,
         surface,
+        a2a,
     })
 }
 
@@ -2082,10 +2093,15 @@ async fn http_listen(
             services,
             edge,
             surface,
+            a2a,
             ..
         }) => {
             inbound_config.body_limit_exemption = surface.exemption();
             let inference = inference_http::router(services, edge);
+            let inference = match a2a {
+                Some(a2a) => a2a.merge(inference),
+                None => inference,
+            };
             surface.attach(match search {
                 Some(search) => search.merge(inference),
                 None => inference,

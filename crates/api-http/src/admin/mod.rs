@@ -16,6 +16,7 @@ pub mod error;
 pub mod extract;
 pub mod identity;
 pub mod invitations;
+pub mod mcp_settings;
 pub mod mcp_stdio;
 pub mod license;
 pub mod me;

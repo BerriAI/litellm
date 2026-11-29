@@ -4625,6 +4625,7 @@ dependencies = [
  "litellm-api-http",
  "litellm-app",
  "litellm-domain",
+ "litellm-infra-a2a",
  "litellm-infra-cache-memory",
  "litellm-infra-catalog",
  "litellm-infra-cloud-auth",

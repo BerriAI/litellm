@@ -5583,6 +5583,12 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - push 回调检查改为只读固定位置：`params` 与 `params.configuration` 下的 `pushNotificationConfig` 与 `taskPushNotificationConfig`，配置集合时再检查 `params` 自身的 `url`；`message/send` 与 `message/stream` 同样检查，消息 part 里的 `url` 是数据，不检查。配置不是对象或 `url` 不是字符串一律拒绝，不再按深度静默跳过。
 - `message/stream` 在打开流时客户端离开，按 `PartialEvidence` 结算并计入输入 token（请求可能已到达 agent），只有策略拒绝等确定未发出的情况才是 `NotInvoked`。
 - `tasks/resubscribe` 只是接着已计费的任务读事件，不再按 token 计费，但流打开期间持有并发许可（`AGENT_STREAM_SHAPE`，不预占预算），其余转发方法只计 rpm。已知限制：原连接断开后才送达的输出不计量，对 token 计价的 agent 不计费，原因是计费以发起任务的那次调用为准；转发方法不预占预算，所以已耗尽预算不会拦住它们（它们本身不产生费用）。
+
+**实现回写（E-P9T54-A2A，数据面装配）**
+- A2A 路由（卡片 `GET /a2a/{agent}/.well-known/agent-card.json|agent.json` 与 JSON-RPC `POST /a2a/{agent}`、`/a2a/{agent}/message/send`、`/v1/a2a/{agent}/message/send`）只挂在数据面，与推理路由共用认证、准入与计费服务；`AgentCaller` 由 `PgAgentRepo`（系统团队 sealer）、`HttpA2aClient`（出站池，`[http.egress] allow_private_cidrs` 作为 `PrivateAllowed` 后端可达的内部网络）、与 passthrough 相同的凭证解析器构成。
+- 卡片要写网关自己的地址，所以路由需要 `server.public_base_url`；未配置时不挂载并在启动时记 `a2a_routes_not_mounted`，不用监听地址猜测一个卡片地址。
+- `[a2a]` 只有三个键，都有读者：`forward_timeout`（`tasks/*`、push 配置与扩展卡片的转发超时，1 秒至 1 小时）、`sse_keepalive`（空闲事件流的注释行间隔，1 秒至 5 分钟）、`response_max_bytes`（agent 回复上限，1 MiB 至 256 MiB）。
+- 顺延不变：`/admin/v1/agents`（`AgentService` 需要出站客户端、embedder 与 model caller）、policy templates、外部 prompt 源、CEL 运行器接线。
 ---
 
 #### 8.23.8 RAG

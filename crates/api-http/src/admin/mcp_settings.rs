@@ -1,0 +1,128 @@
+//! `/admin/v1/mcp-settings/semantic-filter` and
+//! `/admin/v1/organizations/{id}/mcp-settings/semantic-filter` (design §8.10.11; plan P7 Task 24):
+//! the platform document of semantic tool discovery and the override of one organization. The use
+//! case decides who reads and who writes; a write carries the version last read in `If-Match`
+//! (absent before the first write).
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use axum::routing::get;
+use http::StatusCode;
+use litellm_app::mcp::settings::{
+    OrgSemanticSettings, PlatformSemanticSettings, SettingsError, SettingsFlows,
+};
+use litellm_domain::ids::OrgId;
+use litellm_domain::mcp::semantic::{SemanticFilterOverride, SemanticFilterSettings};
+use serde_json::{Value, json};
+
+use super::error::AdminError;
+use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, json_body};
+use super::{ok, path_id};
+
+pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: SettingsFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/mcp-settings/semantic-filter",
+            get(read_platform::<Au, S>).put(write_platform::<Au, S>),
+        )
+        .route(
+            "/admin/v1/organizations/{id}/mcp-settings/semantic-filter",
+            get(read_org::<Au, S>).put(write_org::<Au, S>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+impl From<SettingsError> for AdminError {
+    fn from(error: SettingsError) -> AdminError {
+        match error {
+            SettingsError::Forbidden => AdminError::forbidden(),
+            SettingsError::NotFound => AdminError::not_found(),
+            SettingsError::Invalid(reason) => AdminError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "the settings are not valid",
+            )
+            .with_details(json!({"reason": reason.to_string()})),
+            SettingsError::VersionConflict => AdminError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "version_conflict",
+                "the settings changed since they were read",
+            ),
+            SettingsError::Unreadable => AdminError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "settings_unreadable",
+                "the stored settings are unreadable",
+            ),
+            SettingsError::Unavailable => AdminError::unavailable(),
+        }
+    }
+}
+
+fn platform_json(view: &PlatformSemanticSettings) -> Value {
+    json!({"settings": view.settings, "version": view.version})
+}
+
+fn org_json(view: &OrgSemanticSettings) -> Value {
+    json!({"override": view.over, "effective": view.effective, "version": view.version})
+}
+
+async fn read_platform<Au: AdminAuthority, S: SettingsFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+) -> Result<Response, AdminError> {
+    Ok(ok(&platform_json(
+        &st.service.platform(&caller.actor).await?,
+    )))
+}
+
+async fn write_platform<Au: AdminAuthority, S: SettingsFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    if_match: IfMatch,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = request.into_parts();
+    let settings: SemanticFilterSettings = json_body(&parts.headers, body).await?;
+    let saved = st
+        .service
+        .put_platform(&caller.actor, settings, if_match.0)
+        .await?;
+    Ok(ok(&platform_json(&saved)))
+}
+
+async fn read_org<Au: AdminAuthority, S: SettingsFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let org: OrgId = path_id(&id)?;
+    Ok(ok(&org_json(&st.service.org(&caller.actor, org).await?)))
+}
+
+async fn write_org<Au: AdminAuthority, S: SettingsFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    if_match: IfMatch,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let org: OrgId = path_id(&id)?;
+    let (parts, body) = request.into_parts();
+    let over: SemanticFilterOverride = json_body(&parts.headers, body).await?;
+    let saved = st
+        .service
+        .put_org(&caller.actor, org, over, if_match.0)
+        .await?;
+    Ok(ok(&org_json(&saved)))
+}
