@@ -102,7 +102,7 @@ These are target invariants. Where the code still lags them, the Notion page lis
 ## Keyspaces
 
 - JWKS, OIDC discovery, OIDC userinfo and JWT key mapping entries live in Rust, memory and Redis together, with the same keys, values and TTLs as main
-- `user_api_key_cache` (key, team, user, end user, membership, org, project, object permission, access groups) stays on the Python stack behind named methods. It moves whole later, together with every Python writer (management endpoints, eviction, pub/sub)
+- `user_api_key_cache` (key, team, user, end user, membership, org, project, object permission, access groups) is the `redis-store` auth cache family on both hosts since #51130 and #51135. Python's `UserApiKeyCache` wraps it, and the gateway reads it through `gateway/src/host/auth/store.rs`
 
 ## Settings
 
