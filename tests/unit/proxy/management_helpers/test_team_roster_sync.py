@@ -563,6 +563,21 @@ async def test_an_unknown_member_answers_members_missing_and_leaves_the_roster_a
 
 
 @pytest.mark.asyncio
+async def test_an_unknown_member_answers_members_missing_without_restoring_a_retained_member():
+    prisma = _FakePrisma(
+        users=[_user("alice")],
+        teams=[_team(_member("alice"))],
+        memberships=[(TEAM, "alice")],
+    )
+
+    outcome = await _sync(prisma, RosterTarget(member_ids=frozenset({"alice", "ghost"})))
+
+    assert outcome == MembersMissing(team_id=TEAM, user_ids=("ghost",))
+    assert _teams_of(prisma, "alice") == []
+    assert _writes(prisma) == []
+
+
+@pytest.mark.asyncio
 async def test_added_members_each_get_a_budget_when_the_team_scopes_member_models():
     prisma = _FakePrisma(
         users=[_user("alice", TEAM), _user("carol"), _user("dave")],
