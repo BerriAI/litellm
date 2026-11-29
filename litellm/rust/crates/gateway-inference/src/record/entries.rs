@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use super::{AttemptRecord, CallFailure, RequestFacts, ServedDeployment, ServedMessage};
 use crate::{
-    CallType, ServedCall,
+    CallType, ClientBody, ServedCall,
     headers::Routing,
     hooks::{Charge, HeldStream},
 };
@@ -21,21 +21,21 @@ const STREAM: &str = "stream";
 /// the stream flag are read from whichever is there, so a change to a held body is what every
 /// later reader sees.
 enum Request {
-    Held(Map<String, Value>),
+    Held(ClientBody),
     Named { model: Option<String>, stream: bool },
 }
 
 impl Request {
     fn model(&self) -> Option<&str> {
         match self {
-            Self::Held(body) => body.get(MODEL).and_then(Value::as_str),
+            Self::Held(body) => body.fields().get(MODEL).and_then(Value::as_str),
             Self::Named { model, .. } => model.as_deref(),
         }
     }
 
     fn stream(&self) -> bool {
         match self {
-            Self::Held(body) => body.get(STREAM).and_then(Value::as_bool) == Some(true),
+            Self::Held(body) => body.fields().get(STREAM).and_then(Value::as_bool) == Some(true),
             Self::Named { stream, .. } => *stream,
         }
     }
@@ -272,22 +272,22 @@ impl CallState {
     }
 
     /// Takes the route's `body` for the pre-call hook.
-    pub fn hold(&mut self, body: Map<String, Value>) {
+    pub fn hold(&mut self, body: ClientBody) {
         self.request = Request::Held(body);
     }
 
     /// The body as the pre-call hook left it, back to the route, which calls the provider with it
     /// next.
-    pub fn release(&mut self) -> Map<String, Value> {
+    pub fn release(&mut self) -> ClientBody {
         let named = self.request.to_named();
         match std::mem::replace(&mut self.request, named) {
             Request::Held(body) => body,
-            Request::Named { .. } => Map::new(),
+            Request::Named { .. } => ClientBody::default(),
         }
     }
 
     /// The request body while it is held, `None` once the route has it back.
-    pub fn body(&self) -> Option<&Map<String, Value>> {
+    pub fn body(&self) -> Option<&ClientBody> {
         match &self.request {
             Request::Held(body) => Some(body),
             Request::Named { .. } => None,
@@ -296,7 +296,7 @@ impl CallState {
 
     pub fn body_mut(&mut self) -> Option<&mut Map<String, Value>> {
         match &mut self.request {
-            Request::Held(body) => Some(body),
+            Request::Held(body) => Some(body.fields_mut()),
             Request::Named { .. } => None,
         }
     }
@@ -340,6 +340,7 @@ impl CallState {
     /// and the defaults. `headers::render_response_headers` is its one caller.
     pub(crate) fn send_head(&mut self) -> (&Map<String, Value>, &Map<String, Value>) {
         self.response_headers.sent = true;
+        self.logged_request.render_messages();
         (
             &self.response_headers.added,
             &self.response_headers.defaults,
@@ -420,7 +421,7 @@ mod tests {
     #[case::released(true)]
     fn the_model_and_the_stream_flag_outlast_the_body(#[case] released: bool) {
         let mut entries = CallState::new("trace-1".to_owned());
-        entries.hold(body(true));
+        entries.hold(ClientBody::new(body(true)));
         entries
             .body_mut()
             .unwrap()

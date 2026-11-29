@@ -13,7 +13,7 @@ use litellm_router_core::{Attempt, Op};
 use serde_json::{Map, Value};
 
 use crate::{
-    CallType, Checked, Error,
+    CallType, Checked, ClientBody, Error,
     error::ErrorFormat,
     model_restamp::ReportedModel,
     record::Recorder,
@@ -25,7 +25,7 @@ use crate::{
 
 pub(crate) async fn create<H: Host>(Checked { call, body }: Checked<H, InferenceBody>) -> Response {
     let (body, upload) = match body {
-        Ok(InferenceBody { fields, upload }) => (Ok(fields), upload),
+        Ok(InferenceBody { fields, upload }) => (Ok(ClientBody::new(fields)), upload),
         Err(error) => (Err(error), None),
     };
     serve::run(&call, body, |body| {
@@ -33,7 +33,7 @@ pub(crate) async fn create<H: Host>(Checked { call, body }: Checked<H, Inference
             &call.gateway.ocr,
             &call.headers,
             upload,
-            body,
+            body.into_fields(),
         ))
     })
     .await

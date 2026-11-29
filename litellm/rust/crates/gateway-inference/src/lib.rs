@@ -52,7 +52,7 @@ pub use hooks::{CallHooks, Charge, Ending, HookError, Refusal, ServedCall};
 pub use litellm_redis_store::RouterTiers;
 pub use litellm_standard_logging::CallType;
 pub use rate_limited::{RateLimited, refused_before_body};
-pub use request::{JsonObject, MAX_BODY_BYTES, RequestId};
+pub use request::{ClientBody, JsonObject, MAX_BODY_BYTES, RequestId};
 pub use route_call_type::call_type;
 pub use routing::Host;
 pub use routing_cache::RoutingCache;

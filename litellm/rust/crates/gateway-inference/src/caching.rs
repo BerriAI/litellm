@@ -8,7 +8,10 @@ use litellm_gateway_auth_core::{Caller, Credential, Rows, StoredKey, Token};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::BodyError;
+use crate::{BodyError, ClientBody};
+
+/// The body keys that set a call's caching, which the provider is never sent.
+const CACHE_CONTROLS: [&str; 2] = ["cache", "caching"];
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -22,7 +25,7 @@ struct Controls {
     max_age: Option<f64>,
 }
 
-type Prepared = (Map<String, Value>, CacheOptions);
+type Prepared = (ClientBody, CacheOptions);
 
 /// The `Cache-Control` directives the proxy turns into cache controls.
 const HEADER_CONTROLS: [&str; 2] = ["no-cache", "no-store"];
@@ -66,9 +69,10 @@ fn scope<R: Rows<Key: StoredKey>>(caller: &Caller<R>) -> String {
 pub(crate) fn prepare<R: Rows<Key: StoredKey>>(
     identity: &Authenticated<R>,
     headers: &HeaderMap,
-    body: Map<String, Value>,
+    mut body: ClientBody,
 ) -> Result<Prepared, BodyError> {
-    let controls = match body.get("cache").filter(|value| !value.is_null()) {
+    let fields = body.fields();
+    let controls = match fields.get("cache").filter(|value| !value.is_null()) {
         Some(Value::Object(sent)) => Value::Object(
             header_controls(headers)
                 .into_iter()
@@ -79,7 +83,7 @@ pub(crate) fn prepare<R: Rows<Key: StoredKey>>(
         None => Value::Object(header_controls(headers)),
     };
     let controls: Controls = serde_json::from_value(controls).map_err(BodyError::CacheControls)?;
-    let caching: Option<bool> = body
+    let caching: Option<bool> = fields
         .get("caching")
         .filter(|value| !value.is_null())
         .map(|value| serde_json::from_value(value.clone()))
@@ -95,12 +99,11 @@ pub(crate) fn prepare<R: Rows<Key: StoredKey>>(
         },
         scope: CacheScope::Isolated(scope(identity)),
     };
-    Ok((
-        body.into_iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "cache" | "caching"))
-            .collect(),
-        options,
-    ))
+    if CACHE_CONTROLS.iter().any(|name| fields.contains_key(*name)) {
+        let fields = body.fields_mut();
+        fields.retain(|name, _| !CACHE_CONTROLS.contains(&name.as_str()));
+    }
+    Ok((body, options))
 }
 
 /// `no-cache` and `no-store` as `_header_cache_controls` reads them from the first

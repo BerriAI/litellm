@@ -452,7 +452,7 @@ pub fn standard_logging_payload(
             (None, None) => String::new(),
         }),
         model_id: Some(deployment.map_or_else(String::new, |deployment| deployment.id.clone())),
-        messages: logged.messages.clone(),
+        messages: logged.messages(),
         response: response
             .map(|response| serde_json::to_value(response).unwrap_or_default())
             .unwrap_or_else(|| Value::Object(Map::new())),
@@ -571,7 +571,7 @@ mod tests {
             metadata: Some(Map::new()),
             ..Charged::default()
         };
-        let body = request_body(stream);
+        let body = litellm_gateway_inference::ClientBody::new(request_body(stream));
         entries.logged_request.record_request_body(
             &body,
             litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
@@ -598,7 +598,13 @@ mod tests {
         if stream {
             model_parameters.insert("stream".to_owned(), json!(true));
         }
-        entries.logged_request.messages = json!([{"role": "user", "content": "Hey"}]);
+        entries.logged_request.record_attempt_body(
+            &object(json!({"messages": [{"role": "user", "content": "Hey"}]})),
+            None,
+            &[],
+            false,
+            0,
+        );
         entries.logged_request.model_parameters = model_parameters;
     }
 

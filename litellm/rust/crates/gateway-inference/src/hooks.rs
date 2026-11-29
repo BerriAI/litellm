@@ -15,11 +15,10 @@ use litellm_gateway_auth::Authenticated;
 use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_router_core::{Deployment, RouterResponse};
-use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 
 use crate::{
-    Ended, Error, Gateway, Host,
+    ClientBody, Ended, Error, Gateway, Host,
     headers::Routing,
     observed_stream::BlockWatcher,
     record::{self, AttemptRecord, CallFailure, ServedDeployment},
@@ -190,6 +189,8 @@ pub struct ServedCall {
 
 /// The hooks of one call, told in the order the proxy runs them:
 ///
+/// - [`is_payload_read`](Self::is_payload_read) once, before any hook, so a call whose standard
+///   logging payload no callback reads keeps none of its request's messages for it
 /// - [`pre_call`](Self::pre_call) before the call is routed (`pre_call_hook`)
 /// - [`post_call_success`](Self::post_call_success) on a complete answer only, as
 ///   `post_call_success_hook` never sees a stream
@@ -214,10 +215,14 @@ pub trait CallHooks: Send + Sync + 'static {
     /// body comes back as the callbacks left it.
     fn pre_call(
         &self,
-        body: Map<String, Value>,
-    ) -> impl Future<Output = Result<Map<String, Value>, HookError>> + Send;
+        body: ClientBody,
+    ) -> impl Future<Output = Result<ClientBody, HookError>> + Send;
 
     fn post_call_success(&self) -> impl Future<Output = Result<(), HookError>> + Send;
+
+    /// Whether a callback of the call reads its standard logging payload, the one reader of the
+    /// request's logged messages.
+    fn is_payload_read(&self) -> bool;
 
     /// The callbacks add headers to the response, which they write to the call's record.
     fn response_headers(&self) -> impl Future<Output = ()> + Send;
@@ -257,17 +262,20 @@ impl PostCall {
 pub(crate) async fn around<H, F, Fut, R>(
     gateway: &Gateway<H>,
     identity: &Authenticated<H::Rows>,
-    body: Result<Map<String, Value>, Error>,
+    body: Result<ClientBody, Error>,
     serve: F,
     raised: R,
 ) -> Result<Response, Ended>
 where
     H: Host,
-    F: FnOnce(Arc<H::Hooks>, Map<String, Value>) -> Fut,
+    F: FnOnce(Arc<H::Hooks>, ClientBody) -> Fut,
     Fut: Future<Output = Result<HookResponse, Ended>>,
     R: FnOnce(&mut Ended) -> CallFailure,
 {
     let hooks = Arc::new(gateway.host.hooks(identity));
+    if !hooks.is_payload_read() {
+        record::write(|entries| entries.logged_request.keep_no_messages());
+    }
     let served = match body {
         Ok(body) => match hooks.pre_call(body).await {
             Ok(body) => serve(hooks.clone(), body).await,

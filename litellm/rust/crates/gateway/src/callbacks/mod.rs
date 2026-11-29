@@ -32,16 +32,15 @@ use litellm_callbacks::{
 use litellm_error::{Report, Source};
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_inference::{
-    CallHooks, HookError, Refusal,
+    CallHooks, ClientBody, HookError, Refusal,
     record::{self, CallState, Charged},
 };
 use litellm_router_core::Router;
 use litellm_standard_logging::StandardLoggingPayload;
-use serde_json::{Map, Value};
 use strum::VariantArray;
 
 use self::{
-    fields::FROM_THE_PAYLOAD,
+    fields::is_payload_read_by,
     flushing::Held,
     hosted::HostCallHandler,
     payloads::{Logged, LoggingPayloads},
@@ -180,6 +179,8 @@ pub struct Callbacks {
     callbacks: Vec<Registered>,
     /// What builds a call's `StandardLoggingPayload` for the callbacks that read it.
     payloads: LoggingPayloads,
+    /// Whether any of them reads the payload.
+    is_payload_read: bool,
 }
 
 impl Callbacks {
@@ -206,9 +207,18 @@ impl Callbacks {
                 });
             }
         }
+        let is_payload_read = callbacks.iter().any(|registered| {
+            registered
+                .callback
+                .manifest()
+                .subscriptions
+                .iter()
+                .any(is_payload_read_by)
+        });
         Ok(Self {
             callbacks,
             payloads: LoggingPayloads::default(),
+            is_payload_read,
         })
     }
 
@@ -288,9 +298,9 @@ impl Call {
                 continue;
             };
             let name = &manifest.selection.name;
-            let payload = match subscription.reads.intersection(FROM_THE_PAYLOAD).is_empty() {
-                true => None,
-                false => logged
+            let payload = match is_payload_read_by(subscription) {
+                false => None,
+                true => logged
                     .get_or_insert_with(|| {
                         record::read(|entries| self.callbacks.payloads.build(entries)).flatten()
                     })
@@ -333,15 +343,17 @@ impl Call {
             payload,
             host: self.callbacks.payloads.host(),
         });
-        let input =
-            record::read(|entries| fields::input(entries, hook, subscription.reads, logged))
-                .ok_or(Cause::NoRecord)?;
-        let output = match &registered.host {
-            Some(host) => {
-                let callback = registered.callback.clone();
-                hosted::turn(callback, input, state.cloned(), host.as_ref()).await
+        let output = {
+            let input =
+                record::read(|entries| fields::input(entries, hook, subscription.reads, logged))
+                    .ok_or(Cause::NoRecord)?;
+            match &registered.host {
+                Some(host) => {
+                    let callback = registered.callback.clone();
+                    hosted::turn(callback, input, state.cloned(), host.as_ref()).await
+                }
+                None => registered.callback.handle(&input, state).await,
             }
-            None => registered.callback.handle(&input, state).await,
         };
         let Some(verdict) = output? else {
             return Ok(None);
@@ -364,7 +376,7 @@ impl Call {
 }
 
 impl CallHooks for Call {
-    async fn pre_call(&self, body: Map<String, Value>) -> Result<Map<String, Value>, HookError> {
+    async fn pre_call(&self, body: ClientBody) -> Result<ClientBody, HookError> {
         let mut unheld = Some(body);
         record::write(|entries| {
             entries.charged = self.charged.clone();
@@ -384,6 +396,10 @@ impl CallHooks for Call {
 
     async fn post_call_success(&self) -> Result<(), HookError> {
         self.run(Point::PostCallSuccess).await
+    }
+
+    fn is_payload_read(&self) -> bool {
+        self.callbacks.is_payload_read
     }
 
     async fn response_headers(&self) {
@@ -416,9 +432,9 @@ mod tests {
     };
     use litellm_gateway_inference::{Charge, ServedCall};
     use rstest::rstest;
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
 
-    use super::*;
+    use super::{fields::FROM_THE_PAYLOAD, *};
     use parking_lot::Mutex;
 
     type Log = Arc<Mutex<Vec<String>>>;
@@ -549,8 +565,8 @@ mod tests {
         Arc::new(Callbacks::new(callbacks).unwrap()).begin(&crate::test_support::master())
     }
 
-    fn body() -> Map<String, Value> {
-        Map::from_iter([("model".to_owned(), json!("claude"))])
+    fn body() -> ClientBody {
+        ClientBody::new(Map::from_iter([("model".to_owned(), json!("claude"))]))
     }
 
     fn served() -> ServedCall {
@@ -592,7 +608,10 @@ mod tests {
         .await;
 
         assert_eq!(
-            (admitted.map_err(told), log.lock().clone()),
+            (
+                admitted.map(ClientBody::into_fields).map_err(told),
+                log.lock().clone()
+            ),
             (
                 Ok(Map::from_iter([
                     ("model".to_owned(), json!("claude")),
@@ -767,6 +786,24 @@ mod tests {
                 Ok(None)
             })
         }
+    }
+
+    #[rstest]
+    #[case::no_callback(false, false)]
+    #[case::one_reading_other_fields(false, true)]
+    #[case::one_reading_the_payload(true, true)]
+    #[case::both(true, false)]
+    fn the_payload_is_read_when_a_callback_reads_one_of_its_fields(
+        #[case] rendering_on: bool,
+        #[case] scripted_on: bool,
+    ) {
+        let log = Log::default();
+        let rendering = rendering_on
+            .then(|| Registered::from(rendering("rendering", &log) as Arc<dyn ErasedCallback>));
+        let scripted = scripted_on
+            .then(|| registered(scripted("scripted", &log, &[pre_call(), ended()], silent)));
+        let callbacks = Callbacks::new(rendering.into_iter().chain(scripted).collect()).unwrap();
+        assert_eq!(callbacks.is_payload_read, rendering_on);
     }
 
     #[rstest]

@@ -363,7 +363,10 @@ mod tests {
 
         let refused = record::scope(CallRecord::new(), async {
             let call = inference.gateway.host().hooks(&caller);
-            match call.pre_call(body).await {
+            match call
+                .pre_call(litellm_gateway_inference::ClientBody::new(body))
+                .await
+            {
                 Ok(_) => None,
                 Err(HookError::Refused(refusal)) => Some((refusal.status, refusal.message)),
                 Err(HookError::Failed(error)) => panic!("the call failed: {error}"),
