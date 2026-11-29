@@ -353,6 +353,8 @@ impl Sent {
 #[case::claude_only_providers("claude_only_providers")]
 #[case::claude_code_model_ids("claude_code_model_ids")]
 #[case::claude_code_model_ids_beside_wildcard("claude_code_model_ids_beside_wildcard")]
+#[case::safeguards("safeguards")]
+#[case::safeguards_classifier_model("safeguards_classifier_model")]
 #[case::cloud_providers("cloud_providers")]
 #[case::budget_features("budget_features")]
 #[case::proxy_budget("proxy_budget")]

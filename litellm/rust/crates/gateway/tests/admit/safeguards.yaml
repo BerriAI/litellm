@@ -1,0 +1,22 @@
+# Claude Code in auto mode sends `safeguards` on each turn of a conversation, asking for its tool
+# calls to be judged. The proxy judges them itself only under
+# `general_settings.safeguards_classifier_model`. Without it the provider judges them, so the
+# native route sends the field on as the client sent it.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: tool calls for the provider to judge
+    headers: {authorization: Bearer gateway-key}
+    body:
+      model: claude
+      max_tokens: 16
+      messages: []
+      safeguards: [{type: dangerous_tool_use, classifier_context: {v: 1, permission_mode: auto}}]
+    expect: rust
