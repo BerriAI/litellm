@@ -60,6 +60,7 @@ from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
     INTERNAL_CALLBACK_NAMES,
     KUBERNETES_POD_ROUTING_KEY,
+    LITELLM_CALL_ID_HEADER,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
     PROVIDER_REQUEST_ID_HEADERS,
@@ -1208,6 +1209,7 @@ class Logging(LiteLLMLoggingBaseClass):
             CallTypes.allm_passthrough_route.value,
         )
         self.litellm_call_id = litellm_call_id
+        self.server_call_id: str = str(uuid.uuid4())
         self.litellm_trace_id: str = litellm_trace_id if litellm_trace_id else str(uuid.uuid4())
 
         # Capture the pre-call *value* (not a contextvars.Token) so restoration works
@@ -1376,6 +1378,7 @@ class Logging(LiteLLMLoggingBaseClass):
         }
         new_call: Final = copy.copy(self)
         new_call.litellm_call_id = litellm_call_id
+        new_call.server_call_id = str(uuid.uuid4())
         new_call.start_time = start_time
         new_call.litellm_params = litellm_params
         new_call.model_call_details = {
@@ -8971,6 +8974,17 @@ class StandardLoggingPayloadSetup:
         return logging_obj.litellm_session_id
 
     @staticmethod
+    def get_call_payload_id(
+        litellm_call_id: object, proxy_server_request: Mapping[str, object], logging_obj: "Logging"
+    ) -> object:
+        """A call id the client sent in x-litellm-call-id only correlates the client's own requests, so many of
+        them can share it. Keyed on it, their spend log rows would collide and all but the first be dropped."""
+        headers: Final = proxy_server_request.get("headers")
+        if isinstance(headers, Mapping) and litellm_call_id and headers.get(LITELLM_CALL_ID_HEADER) == litellm_call_id:
+            return logging_obj.server_call_id
+        return litellm_call_id
+
+    @staticmethod
     def _get_user_agent_tags(proxy_server_request: Mapping[str, object]) -> list[str] | None:
         """
         Return the user agent tags from the proxy server request for spend tracking
@@ -9291,7 +9305,9 @@ def get_standard_logging_object_payload(
             else raw_usage_dict
         )
 
-        id = response_obj.get("id") or kwargs.get("litellm_call_id")
+        id = response_obj.get("id") or StandardLoggingPayloadSetup.get_call_payload_id(
+            kwargs.get("litellm_call_id"), proxy_server_request, logging_obj
+        )
 
         _model_id: Final = metadata.get("model_info", {}).get("id", "")
         _model_group: Final = metadata.get("model_group", "")
