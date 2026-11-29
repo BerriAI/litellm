@@ -12,6 +12,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 import litellm
+from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
@@ -235,6 +236,26 @@ def test_trace_agent_uses_otel_configured_only_for_success_events(
 
     with litellm.trace_agent("pipeline") as agent:
         assert agent.is_recording()
+
+    (span,) = exporter.get_finished_spans()
+    assert span.name == "pipeline"
+
+
+@pytest.mark.parametrize("configured", (True, False))
+def test_trace_agent_uses_a_cached_otel_subclass(configured: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    callback: Final = ArizeLogger(
+        config=OpenTelemetryConfig(exporter=exporter), callback_name="arize", tracer_provider=provider
+    )
+    monkeypatch.setattr(litellm, "callbacks", ["arize"] if configured else [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [callback])
+
+    with litellm.trace_agent("pipeline"):
+        pass
 
     (span,) = exporter.get_finished_spans()
     assert span.name == "pipeline"
