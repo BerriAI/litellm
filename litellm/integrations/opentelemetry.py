@@ -52,6 +52,7 @@ from litellm.secret_managers.main import get_secret_bool, str_to_bool
 from litellm.types.integrations.otel_span_attributes import SpanAttributes
 from litellm.types.services import ServiceLoggerPayload
 from litellm.types.utils import (
+    CallTypes,
     CostBreakdown,
     Function,
     LLMResponseTypes,
@@ -139,6 +140,7 @@ class _FailureKwargsView(TypedDict, total=False):
 
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_CALL_TYPE_NAMES: Final = frozenset(call_type.value for call_type in CallTypes)
 
 
 def _text_as_stored_on_span(span: Span, key: str, text: str) -> str:
@@ -2593,7 +2595,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             if standard_logging_payload is None:
                 raise ValueError("standard_logging_object not found in kwargs")
 
-            api_base: Final = _JSON_OBJECT.validate_python(standard_logging_payload).get("api_base")
+            payload_view: Final = _JSON_OBJECT.validate_python(standard_logging_payload)
+            api_base: Final = payload_view.get("api_base")
             try:
                 destination: Final = urlparse(api_base if isinstance(api_base, str) else "")
                 if destination.hostname:
@@ -2849,11 +2852,11 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             if self._gen_ai_semconv_latest_experimental:
                 operation_name = self._gen_ai_operation_name(kwargs)
             else:
-                operation_name = (
-                    "chat"
-                    if standard_logging_payload.get("call_type") == "completion"
-                    else standard_logging_payload.get("call_type") or "chat"
-                )
+                call_type: Final = as_str(payload_view.get("call_type")) or ""
+                prefix: Final = "a_" if call_type.startswith("a_") else "a"
+                sync_call_type: Final = call_type.removeprefix(prefix)
+                legacy_call_type: Final = sync_call_type if sync_call_type in _CALL_TYPE_NAMES else call_type
+                operation_name = "chat" if legacy_call_type in ("", "completion") else legacy_call_type
             self.safe_set_attribute(
                 span=span,
                 key=SpanAttributes.GEN_AI_OPERATION_NAME.value,

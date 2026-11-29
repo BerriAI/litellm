@@ -149,6 +149,7 @@ async def test_otel_callback_emits_the_request_and_raw_provider_spans(
     assert request_attributes["gen_ai.request.model"] == "gpt-4.1-mini"
     assert request_attributes["gen_ai.system"] == "openai"
     assert request_attributes["gen_ai.request.temperature"] == 0.1
+    assert request_attributes["gen_ai.operation.name"] == "chat"
     assert request_attributes["llm.is_streaming"] == str(streaming)
     assert request_attributes["llm.user"] == _USER
     assert request_attributes["gen_ai.response.id"] == "chatcmpl-otel"
