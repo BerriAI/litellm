@@ -26,6 +26,7 @@ from litellm.proxy._types import (
     Member,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management_endpoints.common_utils import (
     _has_non_empty_value,
     _org_admin_can_invite_user,
@@ -1560,14 +1561,27 @@ def test_validate_team_model_max_budget_is_license_gated_only_when_set() -> None
     assert exc.value.status_code == 403
 
 
-@pytest.mark.parametrize("routes", [["/watsonx"], ["/langfuse/"], ["/watsonx", "/langfuse/api/public"]])
-def test_granting_only_proxy_credential_pass_through_routes_needs_no_license(routes, monkeypatch):
+@pytest.mark.parametrize(
+    ("routes", "stored"),
+    [
+        (["/watsonx"], ["/watsonx"]),
+        (["/langfuse/"], ["/langfuse"]),
+        (["/watsonx/", "/langfuse/api/public/"], ["/watsonx", "/langfuse/api/public"]),
+    ],
+)
+def test_granting_only_proxy_credential_pass_through_routes_needs_no_license(routes, stored, monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
     updated_kv = {"allowed_passthrough_routes": routes}
 
     update_metadata_fields(updated_kv)
 
-    assert updated_kv == {"metadata": {"allowed_passthrough_routes": routes}}
+    assert updated_kv == {"metadata": {"allowed_passthrough_routes": stored}}
+    assert all(
+        RouteChecks.check_passthrough_route_access(
+            route=f"{grant}/api", user_api_key_dict=UserAPIKeyAuth(metadata=updated_kv["metadata"])
+        )
+        for grant in stored
+    )
 
 
 @pytest.mark.parametrize("routes", [["/watsonx", "/my-endpoint"], ["/watsonxyz"], ["/anthropic"], "/watsonx"])

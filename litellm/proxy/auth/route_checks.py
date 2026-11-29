@@ -783,8 +783,7 @@ class RouteChecks:
     @staticmethod
     def is_auth_enforced_pass_through_route(route: str, method: str | None = None) -> bool:
         """
-        True for config/DB pass-through endpoints registered with auth=true, and for the built-in
-        ``/watsonx`` and ``/langfuse`` routes, which forward with the proxy's own provider credentials.
+        True for config/DB pass-through endpoints registered with auth=true.
 
         These routes are injected into ``openai_routes`` for spend/budget hooks but
         must not inherit blanket ``openai_routes`` RBAC; access is gated by

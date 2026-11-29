@@ -1,8 +1,8 @@
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Optional, Union, cast
+from typing import TYPE_CHECKING, Final, Optional, Union
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -223,6 +223,7 @@ def require_caller_user_id_for_non_admin(
 
 
 _ROUTE_LIST: Final[TypeAdapter[list[str] | None]] = TypeAdapter(list[str] | None)
+_METADATA_VALUE: Final[TypeAdapter[object]] = TypeAdapter(object)
 
 
 def _passthrough_routes_permission_error(field: str, entity: str) -> HTTPException:
@@ -592,19 +593,34 @@ async def admin_can_invite_user(
         return False
 
 
+def _proxy_credential_route(route: str) -> str | None:
+    normalized: Final = route.rstrip("/")
+    return normalized if is_proxy_credential_pass_through_route(normalized) else None
+
+
+def _passthrough_route_grants(value: object) -> Sequence[str] | None:
+    try:
+        return _ROUTE_LIST.validate_python(value, strict=True)
+    except ValidationError:
+        return None
+
+
 def _requires_premium_user(field_name: str, value: object) -> bool:
-    """
-    Granting only the built-in ``/watsonx`` and ``/langfuse`` pass-through routes needs no license,
-    because those routes are closed to every non-admin key until granted.
-    """
     if field_name not in LiteLLM_ManagementEndpoint_MetadataFields_Premium or not value:
         return False
-    if field_name == "allowed_passthrough_routes" and isinstance(value, list):
-        return not all(
-            isinstance(route, str) and is_proxy_credential_pass_through_route(route.rstrip("/"))
-            for route in cast("list[object]", value)
-        )
-    return True
+    if field_name != "allowed_passthrough_routes":
+        return True
+    routes: Final = _passthrough_route_grants(value)
+    return routes is None or not all(_proxy_credential_route(route) for route in routes)
+
+
+def _stored_metadata_value(field_name: str, value: object) -> object:
+    if field_name != "allowed_passthrough_routes":
+        return value
+    routes: Final = _passthrough_route_grants(value)
+    if routes is None:
+        return value
+    return [_proxy_credential_route(route) or route for route in routes]
 
 
 def set_object_metadata_field(
@@ -631,7 +647,7 @@ def set_object_metadata_field(
         premium_user_check(field_name)
 
     object_data.metadata = object_data.metadata or {}
-    object_data.metadata[field_name] = value
+    object_data.metadata[field_name] = _stored_metadata_value(field_name, value)
 
 
 _set_object_metadata_field: Final = set_object_metadata_field
@@ -898,12 +914,13 @@ def _update_metadata_field(updated_kv: dict, field_name: str) -> None:
     # enabled any enterprise feature (see #20304, #30285); require a license
     # only for a truthy value. The falsy value is still persisted below so a
     # previously-set field can be cleared.
-    if _requires_premium_user(field_name, updated_kv.get(field_name)):
+    value: Final = _METADATA_VALUE.validate_python(updated_kv.get(field_name))
+    if _requires_premium_user(field_name, value):
         premium_user_check()
 
-    if field_name in updated_kv and updated_kv[field_name] is not None:
-        # remove field from updated_kv
-        _value: Final = updated_kv.pop(field_name)
+    if value is not None:
+        _ = updated_kv.pop(field_name)
+        _value: Final = _stored_metadata_value(field_name, value)
         if "metadata" in updated_kv and updated_kv["metadata"] is not None:
             updated_kv["metadata"][field_name] = _value
         else:
