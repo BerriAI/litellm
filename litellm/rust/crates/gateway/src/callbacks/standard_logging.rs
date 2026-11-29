@@ -287,7 +287,7 @@ pub fn standard_logging_payload(
     let end = entries.end().ok_or(Unbuilt::NotEnded)?;
     let served = entries.served();
     let deployment = match served {
-        Some(served) => served.deployment.as_deref(),
+        Some(served) => Some(served.deployment.as_ref()),
         None => context.failed_on,
     };
     let provider = deployment.and_then(deployment_provider);
@@ -583,10 +583,10 @@ mod tests {
         };
     }
 
-    fn sent_to_the_provider() -> AttemptRecord {
+    fn sent_to_the_provider(deployment: &Arc<Deployment>) -> AttemptRecord {
         AttemptRecord {
             url: Some(API_BASE.to_owned()),
-            ..AttemptRecord::default()
+            ..AttemptRecord::on(deployment.clone())
         }
     }
 
@@ -597,11 +597,11 @@ mod tests {
         entries.served_message = Some(message);
         entries.attempt = Some(AttemptRecord {
             cost: Some(Settled::Priced(Box::new(priced(Breakdown::default())))),
-            ..sent_to_the_provider()
+            ..sent_to_the_provider(deployment)
         });
         entries.serve(ServedCall {
             model_group: MODEL_GROUP.to_owned(),
-            deployment: Some(deployment.clone()),
+            deployment: deployment.clone(),
             response_id: Some("msg_01".to_owned()),
             usage: None,
             first_event,
@@ -622,6 +622,7 @@ mod tests {
             },
             service_tier: None,
             data_residency: None,
+            output_tokens: None,
         }
     }
 
@@ -683,9 +684,9 @@ mod tests {
         entries.fail();
     }
 
-    fn provider_4xx(entries: &mut CallState, _: &Arc<Deployment>) {
+    fn provider_4xx(entries: &mut CallState, deployment: &Arc<Deployment>) {
         requested(entries, false);
-        entries.failed_attempts = vec![sent_to_the_provider()];
+        entries.failed_attempts = vec![sent_to_the_provider(deployment)];
         failed(
             entries,
             LoggedException {
@@ -958,9 +959,9 @@ mod tests {
         provider_4xx(entries, deployment);
         entries.failed_attempts = vec![AttemptRecord {
             url: Some("https://earlier.example".to_owned()),
-            ..AttemptRecord::default()
+            ..AttemptRecord::on(deployment.clone())
         }];
-        entries.attempt = Some(sent_to_the_provider());
+        entries.attempt = Some(sent_to_the_provider(deployment));
     }
 
     #[rstest]
@@ -980,9 +981,14 @@ mod tests {
         costed_as(entries, Some(Settled::Deferred));
     }
 
-    fn metered_unsettled(entries: &mut CallState, deployment: &Arc<Deployment>) {
+    fn metered_disconnected(entries: &mut CallState, deployment: &Arc<Deployment>) {
         disconnected(entries, deployment);
-        costed_as(entries, Some(Settled::Metered(StreamMeter::default())));
+        let meter = StreamMeter::default();
+        meter.settle(PricedCost {
+            output_tokens: Some(5),
+            ..priced(Breakdown::default())
+        });
+        costed_as(entries, Some(Settled::Metered(meter)));
     }
 
     fn metered_settled(entries: &mut CallState, deployment: &Arc<Deployment>) {
@@ -1058,7 +1064,7 @@ mod tests {
     )]
     #[case::the_providers_own_figure(reported, (json!(0.5), Value::Null, json!(0.5)))]
     #[case::a_call_the_route_left_unpriced(unpriced, (json!(0.0), Value::Null, Value::Null))]
-    #[case::a_stream_its_client_left_before_its_usage(metered_unsettled, (json!(0.0), Value::Null, Value::Null))]
+    #[case::a_stream_its_client_left_before_its_usage(metered_disconnected, (json!(0.000105), breakdown_with(&[]), json!(0.000105)))]
     #[case::a_cost_that_is_not_finite(not_finite, (json!(0.0), Value::Null, json!(0.0)))]
     fn a_served_call_logs_the_cost_its_route_settled(
         #[case] scenario: Scenario,
