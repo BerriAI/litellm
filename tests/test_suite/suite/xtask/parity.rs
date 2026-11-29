@@ -33,7 +33,11 @@ fn number_after(text: &str, prefix: &str) -> usize {
 
 fn number_before(text: &str, suffix: &str) -> usize {
     let (head, _) = text.split_once(suffix).unwrap();
-    let digits: String = head.chars().rev().take_while(char::is_ascii_digit).collect();
+    let digits: String = head
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect();
     digits.chars().rev().collect::<String>().parse().unwrap()
 }
 
@@ -70,8 +74,11 @@ fn heading_number(heading: &str) -> usize {
         .unwrap()
 }
 
-fn a2_rows_of<'a>(inv: &'a Inventory) -> Vec<&'a ::xtask::parity::rows::Row> {
-    inv.rows.iter().filter(|row| row.id.0.starts_with("A2-")).collect()
+fn a2_rows_of(inv: &Inventory) -> Vec<&::xtask::parity::rows::Row> {
+    inv.rows
+        .iter()
+        .filter(|row| row.id.0.starts_with("A2-"))
+        .collect()
 }
 
 #[test]
@@ -79,7 +86,11 @@ fn a1_rows_equal_the_table_rows_and_family_counts_equal_the_design_statement() {
     let design = design();
     let text = a1_text(&design);
     let inv = extract_a1_a2(&design).unwrap();
-    let a1: Vec<_> = inv.rows.iter().filter(|r| r.id.0.starts_with("A1:")).collect();
+    let a1: Vec<_> = inv
+        .rows
+        .iter()
+        .filter(|r| r.id.0.starts_with("A1:"))
+        .collect();
     assert_eq!(a1.len(), number_before(&text, " 个 provider 逐行列出"));
 
     let statement = text
@@ -104,7 +115,10 @@ fn a1_rows_equal_the_table_rows_and_family_counts_equal_the_design_statement() {
         }
     }
     assert_eq!(tabled, stated);
-    assert!(a1.iter().all(|r| r.credentials_ready.is_some() && !r.enterprise));
+    assert!(
+        a1.iter()
+            .all(|r| r.credentials_ready.is_some() && !r.enterprise)
+    );
 }
 
 #[test]
@@ -148,7 +162,11 @@ fn a2_each_domain_row_count_equals_its_heading_count_and_the_sum_equals_the_a2_p
     let preamble = lines.join("\n");
     for (number, count) in &inv.a2_domain_counts {
         let prefix = format!("A2-g{number:02}:");
-        let rows = inv.rows.iter().filter(|r| r.id.0.starts_with(&prefix)).count();
+        let rows = inv
+            .rows
+            .iter()
+            .filter(|r| r.id.0.starts_with(&prefix))
+            .count();
         assert_eq!(rows, *count, "domain {number}");
     }
     let sum: usize = inv.a2_domain_counts.iter().map(|(_, count)| count).sum();
@@ -171,12 +189,24 @@ fn a2_first_domain_is_chat_and_last_is_health_and_numbers_follow_heading_order()
     let headings = domain_headings(&lines);
     assert!(headings.first().unwrap().starts_with("Chat"));
     assert!(headings.last().unwrap().starts_with("Health"));
-    let numbers: Vec<usize> = inv.a2_domain_counts.iter().map(|(n, _)| usize::from(*n)).collect();
+    let numbers: Vec<usize> = inv
+        .a2_domain_counts
+        .iter()
+        .map(|(n, _)| usize::from(*n))
+        .collect();
     assert_eq!(numbers, (1..=headings.len()).collect::<Vec<_>>());
     let first = format!("A2-g{:02}:", 1);
     let last = format!("A2-g{:02}:", headings.len());
-    assert!(inv.rows.iter().any(|r| r.id.0.starts_with(&first) && r.id.0.contains("chat/completions")));
-    assert!(inv.rows.iter().any(|r| r.id.0.starts_with(&last) && r.id.0.contains("health")));
+    assert!(
+        inv.rows
+            .iter()
+            .any(|r| r.id.0.starts_with(&first) && r.id.0.contains("chat/completions"))
+    );
+    assert!(
+        inv.rows
+            .iter()
+            .any(|r| r.id.0.starts_with(&last) && r.id.0.contains("health"))
+    );
 }
 
 #[test]
@@ -195,7 +225,9 @@ fn a2_trailing_sections_are_excluded_from_the_domain_rows() {
     let lines = a2_lines(&design);
     let inv = extract_a1_a2(&design).unwrap();
     let joined = lines.join("\n");
-    let (_, tail) = joined.split_once("#### 源码中定义但未接入 app 的路由").unwrap();
+    let (_, tail) = joined
+        .split_once("#### 源码中定义但未接入 app 的路由")
+        .unwrap();
     let unattached: BTreeSet<String> = tail
         .lines()
         .take_while(|line| !line.starts_with("#### 多处定义"))
@@ -212,16 +244,28 @@ fn a2_trailing_sections_are_excluded_from_the_domain_rows() {
 
 #[test]
 fn status_parse_takes_the_leading_word_and_the_reason_in_parentheses() {
-    assert_eq!(RowStatus::parse("未开始").unwrap(), (RowStatus::NotStarted, None));
-    assert_eq!(RowStatus::parse(" 已验收 ").unwrap(), (RowStatus::Accepted, None));
-    assert_eq!(RowStatus::parse("待核实").unwrap(), (RowStatus::ToVerify, None));
+    assert_eq!(
+        RowStatus::parse("未开始").unwrap(),
+        (RowStatus::NotStarted, None)
+    );
+    assert_eq!(
+        RowStatus::parse(" 已验收 ").unwrap(),
+        (RowStatus::Accepted, None)
+    );
+    assert_eq!(
+        RowStatus::parse("待核实").unwrap(),
+        (RowStatus::ToVerify, None)
+    );
     assert_eq!(
         RowStatus::parse("实现中（P3，D15：范围 a）").unwrap(),
         (RowStatus::InProgress, Some("P3，D15：范围 a".to_owned()))
     );
     assert_eq!(
         RowStatus::parse("不适用（旧系统未挂载（见 `x.py`）同路径另有实现）[设计方决定]").unwrap(),
-        (RowStatus::NotApplicable, Some("旧系统未挂载（见 `x.py`）同路径另有实现".to_owned()))
+        (
+            RowStatus::NotApplicable,
+            Some("旧系统未挂载（见 `x.py`）同路径另有实现".to_owned())
+        )
     );
     assert_eq!(
         RowStatus::parse("未开始 [设计方决定]").unwrap(),
@@ -322,9 +366,19 @@ fn bench_evidence_requires_an_artifact_and_replay_evidence_requires_tests() {
     use ::xtask::parity::ledger::Ledger;
     let head = "[meta]\nbaseline = \"a713ed6bab\"\n[[evidence]]\nid = \"e1\"\nrows = [\"A1:openai\"]\nfresh = \"days7\"\n";
     assert!(Ledger::parse(&format!("{head}kind = \"bench\"\n")).is_err());
-    assert!(Ledger::parse(&format!("{head}kind = \"bench\"\nartifact = \"docs/bench/results/x/verdict.toml\"\n")).is_ok());
+    assert!(
+        Ledger::parse(&format!(
+            "{head}kind = \"bench\"\nartifact = \"docs/bench/results/x/verdict.toml\"\n"
+        ))
+        .is_ok()
+    );
     assert!(Ledger::parse(&format!("{head}kind = \"drill\"\nartifact = \" \"\n")).is_err());
-    assert!(Ledger::parse(&format!("{head}kind = \"rehearsal\"\nartifact = \"docs/release/rehearsals/x.toml\"\n")).is_ok());
+    assert!(
+        Ledger::parse(&format!(
+            "{head}kind = \"rehearsal\"\nartifact = \"docs/release/rehearsals/x.toml\"\n"
+        ))
+        .is_ok()
+    );
     assert!(Ledger::parse(&format!("{head}kind = \"replay\"\n")).is_err());
     assert!(Ledger::parse(&format!("{head}kind = \"live\"\ntests = []\n")).is_err());
     assert!(Ledger::parse(&format!("{head}kind = \"sdk\"\ntests = [\"sdk::a\"]\n")).is_ok());
@@ -333,7 +387,9 @@ fn bench_evidence_requires_an_artifact_and_replay_evidence_requires_tests() {
 #[test]
 fn duplicate_evidence_ids_are_rejected() {
     let text = format!("[meta]\nbaseline = \"a713ed6bab\"\n{REPLAY_EVIDENCE}{REPLAY_EVIDENCE}");
-    let err = ::xtask::parity::ledger::Ledger::parse(&text).unwrap_err().to_string();
+    let err = ::xtask::parity::ledger::Ledger::parse(&text)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("duplicate"), "{err}");
 }
 
@@ -350,7 +406,9 @@ fn ledger_rejects_unknown_fields_and_unknown_kinds() {
 fn waiver_with_equal_proposer_and_approver_is_rejected() {
     use ::xtask::parity::ledger::parse_waivers;
     let waiver = |proposer: &str, approver: &str| {
-        format!("[[waiver]]\nrow = \"A1:vllm\"\nreason = \"in-process mode\"\nproposer = \"{proposer}\"\napprover = \"{approver}\"\nanchor = \"A1:vllm\"\n")
+        format!(
+            "[[waiver]]\nrow = \"A1:vllm\"\nreason = \"in-process mode\"\nproposer = \"{proposer}\"\napprover = \"{approver}\"\nanchor = \"A1:vllm\"\n"
+        )
     };
     assert!(parse_waivers(&waiver("p", "p")).is_err());
     let parsed = parse_waivers(&waiver("p", "q")).unwrap();
@@ -364,8 +422,18 @@ fn empty_approvers_fail_closed_in_strict_mode_only() {
     use ::xtask::parity::ledger::{load_approvers, parse_approvers};
     assert!(parse_approvers("approvers = []\n", true).is_err());
     assert!(parse_approvers("", true).is_err());
-    assert!(parse_approvers("approvers = []\n", false).unwrap().0.is_empty());
-    assert_eq!(parse_approvers("approvers = [\"a\", \"b\"]\n", true).unwrap().0, ["a", "b"]);
+    assert!(
+        parse_approvers("approvers = []\n", false)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        parse_approvers("approvers = [\"a\", \"b\"]\n", true)
+            .unwrap()
+            .0,
+        ["a", "b"]
+    );
     assert!(parse_approvers("approvers = [\"a\", \"a\"]\n", false).is_err());
     assert!(parse_approvers("approvers = [\" \"]\n", false).is_err());
     let dir = litellm_test_suite::dist_dir("parity_approvers_missing").unwrap();
@@ -380,4 +448,756 @@ fn shipped_parity_files_load_and_the_ledger_baseline_is_the_design_baseline() {
     load_waivers(&root.join("waivers.toml")).unwrap();
     load_approvers(&root.join("approvers.toml"), false).unwrap();
     assert_eq!(ledger.meta_baseline, inventory().baseline_commit);
+}
+
+fn minimal_design(a1_status: &str, a2_status: &str) -> String {
+    format!(
+        "### A.1 Provider\n\n| provider | 家族 | 端点 | 鉴权 | 差异 | crate | 凭证 | 状态 |\n|---|---|---|---|---|---|---|---|\n| `acme` | f | chat | Bearer | none | infra | 是 | {a1_status} |\n\n### A.2 HTTP\n\n共 **1** 条，提交 `abc123`。\n\n#### Chat（1 条）\n\n| 方法 | 旧路径 | 来源 | 企业 | 状态 |\n|---|---|---|---|---|\n| POST | `/v1/chat` | `P/x.py` |  | {a2_status} |\n\n### A.3 Next\n"
+    )
+}
+
+#[test]
+fn a_status_cell_with_a_decision_marker_is_flagged_and_one_without_is_not() {
+    let marked = extract_a1_a2(&minimal_design(
+        "未开始 [设计方决定]",
+        "不适用（旧系统未挂载）[用户决定]",
+    ))
+    .unwrap();
+    assert!(
+        marked.rows.iter().all(|row| row.marker),
+        "{:?}",
+        marked.rows
+    );
+
+    let plain = extract_a1_a2(&minimal_design("未开始", "实现中（P3）")).unwrap();
+    assert!(plain.rows.iter().all(|row| !row.marker), "{:?}", plain.rows);
+
+    let mixed = extract_a1_a2(&minimal_design("未开始 [用户决定]", "未开始")).unwrap();
+    let flags: Vec<bool> = mixed.rows.iter().map(|row| row.marker).collect();
+    assert_eq!(flags, [true, false]);
+    assert_eq!(mixed.baseline_commit, "abc123");
+}
+
+#[test]
+fn a_not_applicable_row_keeps_its_raw_status_cell_as_the_reason_cell() {
+    let inv = extract_a1_a2(&minimal_design(
+        "未开始",
+        "不适用（旧系统未挂载）[设计方决定]",
+    ))
+    .unwrap();
+    let a2 = inv
+        .rows
+        .iter()
+        .find(|row| row.id.0.starts_with("A2-"))
+        .unwrap();
+    assert_eq!(a2.id.0, "A2-g01:POST /v1/chat");
+    assert_eq!(
+        a2.reason_cell.as_deref(),
+        Some("不适用（旧系统未挂载）[设计方决定]")
+    );
+    assert!(
+        inv.rows
+            .iter()
+            .find(|row| row.id.0 == "A1:acme")
+            .unwrap()
+            .reason_cell
+            .is_none()
+    );
+}
+
+#[test]
+fn a_domain_table_with_a_foreign_header_is_an_error_not_a_silent_skip() {
+    let design = minimal_design("未开始", "未开始").replace("| 方法 | 旧路径", "| verb | 旧路径");
+    assert!(extract_a1_a2(&design).is_err());
+}
+
+#[test]
+fn a_provider_row_carries_its_credentials_readiness() {
+    let inv = extract_a1_a2(&minimal_design("未开始", "未开始")).unwrap();
+    let ready = inv.rows.iter().find(|row| row.id.0 == "A1:acme").unwrap();
+    assert_eq!(ready.credentials_ready, Some(true));
+    let missing =
+        extract_a1_a2(&minimal_design("未开始", "未开始").replace("| 是 |", "| 否 |")).unwrap();
+    let row = missing
+        .rows
+        .iter()
+        .find(|row| row.id.0 == "A1:acme")
+        .unwrap();
+    assert_eq!(row.credentials_ready, Some(false));
+    let bad = minimal_design("未开始", "未开始").replace("| 是 |", "| 也许 |");
+    assert!(extract_a1_a2(&bad).is_err());
+}
+
+#[test]
+fn an_enterprise_route_is_flagged_and_a_plain_one_is_not() {
+    let design = minimal_design("未开始", "未开始")
+        .replace("|  | 未开始 |\n\n### A.3", "| ENT | 未开始 |\n\n### A.3");
+    assert_ne!(design, minimal_design("未开始", "未开始"));
+    let inv = extract_a1_a2(&design).unwrap();
+    let route = inv
+        .rows
+        .iter()
+        .find(|row| row.id.0.starts_with("A2-"))
+        .unwrap();
+    assert!(route.enterprise);
+    let plain = extract_a1_a2(&minimal_design("未开始", "未开始")).unwrap();
+    assert!(!plain.rows.iter().any(|row| row.enterprise));
+}
+
+mod results_parsing {
+    use ::xtask::parity::results::{SkipRow, TestOutcome, parse_list, parse_run, parse_skipped};
+
+    #[test]
+    fn list_parser_reads_only_test_entries() {
+        let listed = parse_list(
+            "harness::a::first: test\nharness::b::second: test\nharness::c::bench: benchmark\n\n2 tests, 0 benchmarks\n",
+        );
+        assert_eq!(
+            listed.into_iter().collect::<Vec<_>>(),
+            ["harness::a::first", "harness::b::second"]
+        );
+    }
+
+    #[test]
+    fn run_parser_maps_ok_failed_and_ignored() {
+        let outcomes = parse_run(
+            "running 3 tests\ntest a::passes ... ok\ntest a::breaks ... FAILED\ntest a::later ... ignored\ntest a::why ... ignored, needs a vendor\n\nfailures:\n\nfailures:\n    a::breaks\n\ntest result: FAILED. 1 passed; 1 failed; 2 ignored; 0 measured; 5 filtered out\n",
+        )
+        .unwrap();
+        assert_eq!(outcomes["a::passes"], TestOutcome::Ok);
+        assert_eq!(outcomes["a::breaks"], TestOutcome::Failed);
+        assert_eq!(outcomes["a::later"], TestOutcome::Ignored);
+        assert_eq!(outcomes["a::why"], TestOutcome::Ignored);
+        assert_eq!(outcomes.len(), 4);
+    }
+
+    #[test]
+    fn slow_test_notice_lines_are_informational_and_the_final_ok_still_counts() {
+        let outcomes = parse_run(
+            "running 1 test\ntest live::slow has been running for over 60 seconds\ntest live::slow ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        )
+        .unwrap();
+        assert_eq!(outcomes["live::slow"], TestOutcome::Ok);
+        assert_eq!(outcomes.len(), 1);
+    }
+
+    #[test]
+    fn slow_test_notice_alone_is_not_a_result() {
+        let outcomes = parse_run("test live::slow has been running for over 60 seconds\n").unwrap();
+        assert!(outcomes.is_empty());
+    }
+
+    #[test]
+    fn a_truly_unrecognised_test_line_is_an_error() {
+        assert!(parse_run("test a::b went sideways\n").is_err());
+        assert!(parse_run("test a::b ... maybe\n").is_err());
+    }
+
+    #[test]
+    fn failure_output_inside_the_failures_block_is_not_parsed() {
+        let outcomes = parse_run(
+            "test a::breaks ... FAILED\n\nfailures:\n\n---- a::breaks stdout ----\ntest inner line that is not a result\nthread panicked\n\nfailures:\n    a::breaks\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 1);
+    }
+
+    #[test]
+    fn filtered_out_tests_are_absent_from_the_outcomes() {
+        let text = "running 1 test\ntest a::selected ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out\n";
+        let outcomes = parse_run(text).unwrap();
+        assert!(!outcomes.contains_key("a::other"));
+        assert!(outcomes.contains_key("a::selected"));
+    }
+
+    #[test]
+    fn skipped_parser_splits_test_and_reason_on_the_first_tab() {
+        let rows = parse_skipped("a::live\tno credential\twith a tab\nb::live\tno host\n").unwrap();
+        assert_eq!(
+            rows,
+            [
+                SkipRow {
+                    test: "a::live".into(),
+                    reason: "no credential\twith a tab".into()
+                },
+                SkipRow {
+                    test: "b::live".into(),
+                    reason: "no host".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn skipped_parser_rejects_rows_without_a_tab_or_a_reason() {
+        assert!(parse_skipped("a::live no tab\n").is_err());
+        assert!(parse_skipped("a::live\t\n").is_err());
+        assert!(parse_skipped("\treason\n").is_err());
+    }
+
+    #[test]
+    fn load_treats_a_missing_skipped_file_as_no_skips() {
+        let dir = litellm_test_suite::workspace_root().join("dist/test_suite/results_load");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("list.txt"), "a::one: test\n").unwrap();
+        std::fs::write(dir.join("run.txt"), "test a::one ... ok\n").unwrap();
+        let run = ::xtask::parity::results::load(&dir.join("list.txt"), &dir.join("run.txt"), None)
+            .unwrap();
+        assert!(run.skipped.is_empty());
+        assert!(run.listed.contains("a::one"));
+        assert_eq!(run.outcomes["a::one"], TestOutcome::Ok);
+        assert!(
+            ::xtask::parity::results::load(
+                &dir.join("list.txt"),
+                &dir.join("run.txt"),
+                Some(&dir.join("absent.tsv"))
+            )
+            .is_err()
+        );
+    }
+}
+
+mod gate_rules {
+    use ::xtask::parity::cli::parse_args;
+    use ::xtask::parity::gate::{
+        Evaluation, ParityRule, Profile, Report, RunArtifact, check_counts, evaluate,
+    };
+    use ::xtask::parity::ledger::{Approvers, Ledger, Waiver};
+    use ::xtask::parity::ratchet::{compare, compare_waivers};
+    use ::xtask::parity::results::{Run, SkipRow, TestOutcome};
+    use ::xtask::parity::rows::{Inventory, Row, RowId, RowStatus};
+    use jiff::Timestamp;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn row(id: &str, status: RowStatus, reason: Option<&str>) -> Row {
+        Row {
+            id: RowId(id.to_owned()),
+            status: (status, reason.map(str::to_owned)),
+            reason_cell: None,
+            enterprise: false,
+            credentials_ready: None,
+            marker: false,
+        }
+    }
+
+    fn ledger(evidence: &str) -> Ledger {
+        Ledger::parse(&format!("[meta]\nbaseline = \"abc\"\n{evidence}")).unwrap()
+    }
+
+    fn replay_evidence(rows: &str, tests: &str) -> String {
+        format!(
+            "[[evidence]]\nid = \"e1\"\nrows = [{rows}]\ntests = [{tests}]\nkind = \"replay\"\nfresh = \"hours72\"\n"
+        )
+    }
+
+    fn passing_run(tests: &[&str], hours_ago: i64, tip_valid: bool) -> RunArtifact {
+        RunArtifact {
+            run: Run {
+                listed: tests.iter().map(|t| (*t).to_owned()).collect(),
+                outcomes: tests
+                    .iter()
+                    .map(|t| ((*t).to_owned(), TestOutcome::Ok))
+                    .collect(),
+                skipped: Vec::new(),
+            },
+            started_at: Timestamp::from_second(NOW - hours_ago * 3600).unwrap(),
+            source_tip: "tip".to_owned(),
+            tip_valid,
+        }
+    }
+
+    fn evaluate_with(
+        rows: &[Row],
+        ledger: &Ledger,
+        waivers: &[Waiver],
+        runs: &[RunArtifact],
+        profile: Profile,
+    ) -> Report {
+        let approvers = Approvers(vec!["lead".to_owned()]);
+        evaluate(
+            rows,
+            &Evaluation {
+                ledger,
+                waivers,
+                approvers: &approvers,
+                runs,
+                profile,
+                as_of: Timestamp::from_second(NOW).unwrap(),
+                artifact_ok: &|_| true,
+            },
+        )
+    }
+
+    fn rules(report: &Report) -> Vec<ParityRule> {
+        report.findings.iter().map(|f| f.rule).collect()
+    }
+
+    #[test]
+    fn accepted_row_without_evidence_fails() {
+        let rows = [row("A1:x", RowStatus::Accepted, None)];
+        let report = evaluate_with(&rows, &ledger(""), &[], &[], Profile::Rc);
+        assert_eq!(rules(&report), [ParityRule::R3EvidenceMissing]);
+        assert!(report.blocking());
+    }
+
+    #[test]
+    fn accepted_row_with_a_passing_listed_test_passes() {
+        let rows = [row("A1:x", RowStatus::Accepted, None)];
+        let ledger = ledger(&replay_evidence("\"A1:x\"", "\"t::one\""));
+        let report = evaluate_with(
+            &rows,
+            &ledger,
+            &[],
+            &[passing_run(&["t::one"], 1, true)],
+            Profile::Cutover,
+        );
+        assert!(report.findings.is_empty());
+        assert_eq!(report.accepted, 1);
+    }
+
+    #[test]
+    fn accepted_row_whose_test_is_missing_from_the_list_fails() {
+        let rows = [row("A1:x", RowStatus::Accepted, None)];
+        let ledger = ledger(&replay_evidence("\"A1:x\"", "\"t::one\""));
+        let mut run = passing_run(&["t::one"], 1, true);
+        run.run.listed.clear();
+        let report = evaluate_with(&rows, &ledger, &[], &[run], Profile::Rc);
+        assert_eq!(rules(&report), [ParityRule::R3TestNotPassed]);
+    }
+
+    #[test]
+    fn accepted_row_whose_test_is_in_skipped_fails_even_when_outcome_is_ok() {
+        let rows = [row("A1:x", RowStatus::Accepted, None)];
+        let ledger = ledger(&replay_evidence("\"A1:x\"", "\"t::one\""));
+        let mut run = passing_run(&["t::one"], 1, true);
+        run.run.skipped.push(SkipRow {
+            test: "t::one".into(),
+            reason: "no credential".into(),
+        });
+        let report = evaluate_with(&rows, &ledger, &[], &[run], Profile::Rc);
+        assert_eq!(rules(&report), [ParityRule::R3TestNotPassed]);
+    }
+
+    #[test]
+    fn failed_or_ignored_outcomes_are_not_passes() {
+        let rows = [row("A1:x", RowStatus::Accepted, None)];
+        let ledger = ledger(&replay_evidence("\"A1:x\"", "\"t::one\""));
+        for outcome in [TestOutcome::Failed, TestOutcome::Ignored] {
+            let mut run = passing_run(&["t::one"], 1, true);
+            run.run.outcomes.insert("t::one".into(), outcome);
+            let report = evaluate_with(&rows, &ledger, &[], &[run], Profile::Rc);
+            assert_eq!(rules(&report), [ParityRule::R3TestNotPassed]);
+        }
+    }
+
+    #[test]
+    fn run_evidence_is_stale_at_73_hours_and_valid_at_71() {
+        let rows = [row("A1:x", RowStatus::Accepted, None)];
+        let ledger = ledger(&replay_evidence("\"A1:x\"", "\"t::one\""));
+        let stale = evaluate_with(
+            &rows,
+            &ledger,
+            &[],
+            &[passing_run(&["t::one"], 73, true)],
+            Profile::Rc,
+        );
+        assert_eq!(rules(&stale), [ParityRule::R6Stale]);
+        let fresh = evaluate_with(
+            &rows,
+            &ledger,
+            &[],
+            &[passing_run(&["t::one"], 71, true)],
+            Profile::Rc,
+        );
+        assert!(fresh.findings.is_empty());
+    }
+
+    #[test]
+    fn seven_day_evidence_is_valid_at_six_days_and_stale_at_eight() {
+        let rows = [row("A1:x", RowStatus::Accepted, None)];
+        let ledger = ledger(&replay_evidence("\"A1:x\"", "\"t::one\"").replace("hours72", "days7"));
+        let six = evaluate_with(
+            &rows,
+            &ledger,
+            &[],
+            &[passing_run(&["t::one"], 144, true)],
+            Profile::Rc,
+        );
+        assert!(six.findings.is_empty());
+        let eight = evaluate_with(
+            &rows,
+            &ledger,
+            &[],
+            &[passing_run(&["t::one"], 192, true)],
+            Profile::Rc,
+        );
+        assert_eq!(rules(&eight), [ParityRule::R6Stale]);
+    }
+
+    #[test]
+    fn run_with_an_invalid_source_tip_is_not_evidence() {
+        let rows = [row("A1:x", RowStatus::Accepted, None)];
+        let ledger = ledger(&replay_evidence("\"A1:x\"", "\"t::one\""));
+        let report = evaluate_with(
+            &rows,
+            &ledger,
+            &[],
+            &[passing_run(&["t::one"], 1, false)],
+            Profile::Rc,
+        );
+        assert_eq!(rules(&report), [ParityRule::R3TestNotPassed]);
+    }
+
+    #[test]
+    fn not_applicable_with_an_empty_or_placeholder_reason_fails() {
+        let mut empty = row("A1:x", RowStatus::NotApplicable, None);
+        empty.marker = true;
+        let mut placeholder = row("A1:y", RowStatus::NotApplicable, Some("附理由"));
+        placeholder.marker = true;
+        let report = evaluate_with(&[empty, placeholder], &ledger(""), &[], &[], Profile::Rc);
+        assert_eq!(
+            rules(&report),
+            [ParityRule::R4ReasonMissing, ParityRule::R4ReasonPlaceholder]
+        );
+    }
+
+    #[test]
+    fn not_applicable_without_waiver_or_design_marker_fails_even_from_not_started() {
+        let rows = [row(
+            "A1:x",
+            RowStatus::NotApplicable,
+            Some("vendor has no such endpoint"),
+        )];
+        let report = evaluate_with(&rows, &ledger(""), &[], &[], Profile::Rc);
+        assert_eq!(rules(&report), [ParityRule::R4NoWaiver]);
+    }
+
+    fn waiver(row: &str, proposer: &str, approver: &str) -> Waiver {
+        Waiver {
+            row: row.to_owned(),
+            reason: "r".into(),
+            proposer: proposer.into(),
+            approver: approver.into(),
+            anchor: "a".into(),
+        }
+    }
+
+    #[test]
+    fn not_applicable_with_a_valid_waiver_or_marker_passes() {
+        let rows = [row(
+            "A1:x",
+            RowStatus::NotApplicable,
+            Some("vendor has no such endpoint"),
+        )];
+        let waived = evaluate_with(
+            &rows,
+            &ledger(""),
+            &[waiver("A1:x", "dev", "lead")],
+            &[],
+            Profile::Rc,
+        );
+        assert!(waived.findings.is_empty());
+        let mut marked = row(
+            "A1:x",
+            RowStatus::NotApplicable,
+            Some("vendor has no such endpoint"),
+        );
+        marked.marker = true;
+        assert!(
+            evaluate_with(&[marked], &ledger(""), &[], &[], Profile::Rc)
+                .findings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn waiver_from_an_unlisted_approver_does_not_count() {
+        let rows = [row(
+            "A1:x",
+            RowStatus::NotApplicable,
+            Some("vendor has no such endpoint"),
+        )];
+        let report = evaluate_with(
+            &rows,
+            &ledger(""),
+            &[waiver("A1:x", "dev", "stranger")],
+            &[],
+            Profile::Rc,
+        );
+        assert_eq!(rules(&report), [ParityRule::R4NoWaiver]);
+    }
+
+    #[test]
+    fn rc_reports_open_rows_without_failing_and_cutover_fails() {
+        let rows = [
+            row("A1:a", RowStatus::NotStarted, None),
+            row("A1:b", RowStatus::InProgress, None),
+            row("A1:c", RowStatus::ToVerify, None),
+        ];
+        let rc = evaluate_with(&rows, &ledger(""), &[], &[], Profile::Rc);
+        assert!(!rc.blocking());
+        assert_eq!(rc.open.len(), 3);
+        let cutover = evaluate_with(&rows, &ledger(""), &[], &[], Profile::Cutover);
+        assert!(cutover.blocking());
+    }
+
+    #[test]
+    fn a1_accepted_row_with_credentials_not_ready_fails() {
+        let mut provider = row("A1:x", RowStatus::Accepted, None);
+        provider.credentials_ready = Some(false);
+        let ledger = ledger(&replay_evidence("\"A1:x\"", "\"t::one\""));
+        let report = evaluate_with(
+            &[provider],
+            &ledger,
+            &[],
+            &[passing_run(&["t::one"], 1, true)],
+            Profile::Rc,
+        );
+        assert_eq!(rules(&report), [ParityRule::R7CredentialsNotReady]);
+    }
+
+    #[test]
+    fn enterprise_row_needs_a_license_gate_evidence() {
+        let mut ent = row("A2-g01:GET /x", RowStatus::Accepted, None);
+        ent.enterprise = true;
+        let run = passing_run(&["t::one"], 1, true);
+        let without = ledger(&replay_evidence("\"A2-g01:GET /x\"", "\"t::one\""));
+        let report = evaluate_with(
+            std::slice::from_ref(&ent),
+            &without,
+            &[],
+            std::slice::from_ref(&run),
+            Profile::Rc,
+        );
+        assert_eq!(rules(&report), [ParityRule::R10EnterpriseGate]);
+        let with = ledger(&format!(
+            "{}license_gate = true\n",
+            replay_evidence("\"A2-g01:GET /x\"", "\"t::one\"")
+        ));
+        assert!(
+            evaluate_with(&[ent], &with, &[], &[run], Profile::Rc)
+                .findings
+                .is_empty()
+        );
+    }
+
+    fn selector_ledger() -> Ledger {
+        ledger(&format!(
+            "{}reviewer = \"rev\"\nnote = \"whole domain\"\n",
+            replay_evidence("\"A2-g01:*\"", "\"t::one\"")
+        ))
+    }
+
+    #[test]
+    fn selector_for_an_a2_row_is_refused_in_cutover_and_allowed_in_rc() {
+        let rows = [row("A2-g01:GET /x", RowStatus::Accepted, None)];
+        let runs = [passing_run(&["t::one"], 1, true)];
+        let cutover = evaluate_with(&rows, &selector_ledger(), &[], &runs, Profile::Cutover);
+        assert_eq!(rules(&cutover), [ParityRule::R11SelectorNotAllowed]);
+        let rc = evaluate_with(&rows, &selector_ledger(), &[], &runs, Profile::Rc);
+        assert!(rc.findings.is_empty());
+    }
+
+    #[test]
+    fn report_lists_coarse_selector_rows() {
+        let rows = [
+            row("A2-g01:GET /x", RowStatus::Accepted, None),
+            row("A2-g01:GET /y", RowStatus::Accepted, None),
+            row("A2-g02:GET /z", RowStatus::NotStarted, None),
+        ];
+        let report = evaluate_with(
+            &rows,
+            &selector_ledger(),
+            &[],
+            &[passing_run(&["t::one"], 1, true)],
+            Profile::Rc,
+        );
+        assert_eq!(report.coarse_rows, ["A2-g01:GET /x", "A2-g01:GET /y"]);
+    }
+
+    #[test]
+    fn evidence_naming_an_unknown_row_is_an_orphan() {
+        let rows = [row("A1:x", RowStatus::Accepted, None)];
+        let ledger = ledger(&replay_evidence("\"A1:gone\"", "\"t::one\""));
+        let report = evaluate_with(&rows, &ledger, &[], &[], Profile::Rc);
+        assert_eq!(rules(&report), [ParityRule::R5Orphan]);
+    }
+
+    #[test]
+    fn counts_check_flags_domain_mismatch_and_baseline_drift() {
+        let inventory = Inventory {
+            rows: vec![row("A2-g01:GET /x", RowStatus::NotStarted, None)],
+            a2_domain_counts: vec![(1, 2)],
+            baseline_commit: "other".to_owned(),
+        };
+        let findings = check_counts(&inventory, &ledger(""));
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.rule == ParityRule::R9Counts));
+    }
+
+    #[test]
+    fn shrunk_evidence_against_the_baseline_fails_and_added_evidence_does_not() {
+        let rows = [row("A1:x", RowStatus::Accepted, None)];
+        let two = ledger(&replay_evidence("\"A1:x\"", "\"t::one\", \"t::two\""));
+        let one = ledger(&replay_evidence("\"A1:x\"", "\"t::one\""));
+        let shrunk = compare(&two, &one, &rows, &rows);
+        assert_eq!(shrunk.len(), 1);
+        assert_eq!(shrunk[0].rule, ParityRule::R8Ratchet);
+        assert!(compare(&one, &two, &rows, &rows).is_empty());
+    }
+
+    #[test]
+    fn accepted_row_removed_from_the_design_fails_the_ratchet() {
+        let base_rows = [row("A1:x", RowStatus::Accepted, None)];
+        let one = ledger(&replay_evidence("\"A1:x\"", "\"t::one\""));
+        let findings = compare(&one, &ledger(""), &base_rows, &[]);
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn removed_waiver_entry_fails_the_ratchet() {
+        let base = [waiver("A1:x", "dev", "lead")];
+        assert_eq!(compare_waivers(&base, &[]).len(), 1);
+        assert!(compare_waivers(&base, &base).is_empty());
+    }
+
+    fn args(extra: &[&str]) -> Vec<String> {
+        ["--design", "d.md", "--ledger", "l.toml"]
+            .iter()
+            .chain(extra)
+            .map(|s| (*s).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn cutover_requires_an_rc_report_and_refuses_against() {
+        assert!(parse_args(&args(&["--profile", "cutover"])).is_err());
+        assert!(
+            parse_args(&args(&[
+                "--profile",
+                "cutover",
+                "--rc-report",
+                "r.json",
+                "--against",
+                "HEAD"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args(&args(&["--profile", "cutover", "--rc-report", "r.json"])).is_ok());
+        assert!(parse_args(&args(&["--profile", "rc", "--against", "HEAD"])).is_ok());
+        assert!(parse_args(&args(&["--profile", "weird"])).is_err());
+    }
+}
+
+mod git_rules {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use ::xtask::parity::ratchet::{introducing_author, is_ancestor, load_at};
+    use ::xtask::repo::{artifact_only_diff, source_tip};
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=alice",
+                "-c",
+                "user.email=a@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit(dir: &Path, rel: &str, body: &str, author: &str) -> String {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        git(dir, &["add", rel]);
+        git(
+            dir,
+            &[
+                "-c",
+                &format!("user.name={author}"),
+                "commit",
+                "-q",
+                "-m",
+                rel,
+            ],
+        );
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn repo(name: &str) -> PathBuf {
+        let dir = litellm_test_suite::workspace_root()
+            .join("dist/test_suite")
+            .join(name);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        dir
+    }
+
+    #[test]
+    fn artifact_tip_is_valid_when_only_artifact_paths_changed_since() {
+        let dir = repo("parity_tip_valid");
+        let tip = commit(&dir, "crates/a/src/lib.rs", "one", "alice");
+        let head = commit(&dir, "docs/parity/ledger.toml", "x", "alice");
+        assert_eq!(source_tip(&dir).unwrap(), tip);
+        assert!(artifact_only_diff(&dir, &tip, &head).unwrap());
+    }
+
+    #[test]
+    fn artifact_tip_is_invalid_when_a_crate_file_changed() {
+        let dir = repo("parity_tip_invalid");
+        let tip = commit(&dir, "crates/a/src/lib.rs", "one", "alice");
+        let head = commit(&dir, "crates/a/src/lib.rs", "two", "alice");
+        assert_eq!(source_tip(&dir).unwrap(), head);
+        assert!(!artifact_only_diff(&dir, &tip, &head).unwrap());
+    }
+
+    #[test]
+    fn replay_fixtures_do_not_move_the_source_tip() {
+        let dir = repo("parity_tip_fixtures");
+        let tip = commit(&dir, "crates/a/src/lib.rs", "one", "alice");
+        commit(
+            &dir,
+            "tests/test_suite/fixtures/replay/x.json",
+            "{}",
+            "alice",
+        );
+        assert_eq!(source_tip(&dir).unwrap(), tip);
+    }
+
+    #[test]
+    fn ratchet_git_helpers_read_the_baseline_author_and_ancestry() {
+        let dir = repo("parity_ratchet_git");
+        let first = commit(&dir, "docs/parity/waivers.toml", "# first\n", "alice");
+        let second = commit(
+            &dir,
+            "docs/parity/waivers.toml",
+            "# first\nrow = \"A1:x\"\n",
+            "bob",
+        );
+        assert_eq!(
+            load_at(&dir, &first, "docs/parity/waivers.toml").unwrap(),
+            "# first\n"
+        );
+        assert_eq!(
+            introducing_author(&dir, "docs/parity/waivers.toml", "A1:x").unwrap(),
+            "bob"
+        );
+        assert!(introducing_author(&dir, "docs/parity/waivers.toml", "A1:missing").is_err());
+        assert!(is_ancestor(&dir, &first, &second).unwrap());
+        assert!(!is_ancestor(&dir, &second, &first).unwrap());
+    }
 }
