@@ -203,6 +203,9 @@ def merge_tools_from_deployment(
         )
 
 
+_CLIENTSIDE_UPSTREAM_KEYS: Final = ("api_base", "base_url")
+
+
 def _merged_extra_body(
     deployment_extra_body: object, request_extra_body: object
 ) -> dict[str, object] | None:  # mutable-ok: provider and cache code reads extra_body only when it is a plain dict
@@ -219,7 +222,10 @@ def merge_extra_body_from_deployment(
     kwargs: MutableMapping[str, object],  # mutable-ok: the request kwargs the Python router mutates in place
 ) -> None:
     """The request's ``extra_body`` with the deployment's fields on top, so a client adds fields but never drops
-    or replaces one the deployment sets."""
+    or replaces one the deployment sets. A request that picks its own upstream keeps only its own ``extra_body``,
+    since the deployment's fields were meant for the deployment's upstream."""
+    if any(key in kwargs for key in _CLIENTSIDE_UPSTREAM_KEYS):
+        return
     merged: Final = _merged_extra_body(deployment_params.get("extra_body"), kwargs.get("extra_body"))
     if merged is not None:
         kwargs["extra_body"] = merged  # rebind-ok: the request kwargs are shaped in place
