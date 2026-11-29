@@ -675,3 +675,31 @@ async fn browser_follows_ten_redirects_keeps_cookies_and_submits_forms() {
     let mut walled = Browser::new(Vec::new()).unwrap();
     assert!(walled.get(&at("login")).await.is_err());
 }
+
+#[test]
+fn skip_opportunistic_writes_the_fixed_reason_in_every_mode() {
+    let dir = litellm_test_suite::dist_dir("harness_opportunistic").unwrap();
+    let log = dir.join("opportunistic.tsv");
+    std::fs::remove_file(&log).ok();
+    for test in ["harness::a", "harness::b", "harness::c"] {
+        live::skip_opportunistic(test, &log).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "harness::a\tmissing: no opportunistic sample (adr_010 §2)\nharness::b\tmissing: no opportunistic sample (adr_010 §2)\nharness::c\tmissing: no opportunistic sample (adr_010 §2)\n"
+    );
+}
+
+#[test]
+fn record_mode_fails_like_release() {
+    let dir = litellm_test_suite::dist_dir("harness_record_mode").unwrap();
+    let log = dir.join("record.tsv");
+    std::fs::remove_file(&log).ok();
+    let err =
+        live::evaluate(live::TestMode::Record, "harness::r", &["X_MISSING"], &log).unwrap_err();
+    assert!(matches!(
+        err,
+        litellm_test_suite::SupportError::MissingLiveDependency { ref test, .. } if test == "harness::r"
+    ));
+    assert!(!log.exists());
+}
