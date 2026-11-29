@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from contextlib import ExitStack
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, Final, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -325,3 +325,192 @@ async def test_proxy_streaming_serves_1_0_envelopes():
     assert message_events[-1]["result"]["message"]["parts"][0]["text"] == "pong"
     assert _UPSTREAM_CALLS, "expected upstream streaming call"
     assert _UPSTREAM_CALLS[0]["method"] == "message/stream"
+
+
+_TASK_CALLS: list[dict[str, Any]] = []
+
+
+def _task_result(dialect: str) -> dict[str, Any]:
+    if dialect == "1.0":
+        return {"id": "t1", "contextId": "c1", "status": {"state": "TASK_STATE_COMPLETED"}}
+    return {"kind": "task", "id": "t1", "contextId": "c1", "status": {"state": "completed"}}
+
+
+def _strict_task_agent(card: dict[str, Any] | None, dialect: str) -> Starlette:
+    """An agent that, like a spec-enforcing one, answers only its own dialect's method names and version header."""
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _PASCAL_TO_WIRE
+
+    own_methods = frozenset(_PASCAL_TO_WIRE) if dialect == "1.0" else frozenset(_PASCAL_TO_WIRE.values())
+
+    async def serve_card(request: Any) -> JSONResponse:
+        return JSONResponse(card) if card is not None else JSONResponse({}, status_code=404)
+
+    async def jsonrpc(request: Any) -> JSONResponse | StreamingResponse:
+        body = await request.json()
+        version = request.headers.get("a2a-version")
+        _TASK_CALLS.append({"method": body["method"], "a2a_version": version, "params": body.get("params")})
+        if dialect == "1.0" and version != "1.0":
+            error = {"code": -32009, "message": f"version not supported: {version or '0.3'}"}
+            return JSONResponse({"jsonrpc": "2.0", "id": body["id"], "error": error})
+        if body["method"] not in own_methods:
+            error = {"code": -32601, "message": f"method not found: {body['method']}"}
+            return JSONResponse({"jsonrpc": "2.0", "id": body["id"], "error": error})
+        if body["method"] in ("SubscribeToTask", "tasks/resubscribe"):
+            result = {"task": _task_result(dialect)} if dialect == "1.0" else _task_result(dialect)
+            event = {"jsonrpc": "2.0", "id": body["id"], "result": result}
+
+            async def stream() -> AsyncIterator[bytes]:
+                yield f"data: {json.dumps(event)}\n\n".encode()
+
+            return StreamingResponse(stream(), media_type="text/event-stream")
+        return JSONResponse({"jsonrpc": "2.0", "id": body["id"], "result": _task_result(dialect)})
+
+    return Starlette(
+        routes=[
+            Route("/.well-known/agent-card.json", serve_card, methods=["GET"]),
+            Route("/.well-known/agent.json", serve_card, methods=["GET"]),
+            Route("/", jsonrpc, methods=["POST"]),
+        ]
+    )
+
+
+def _card(protocol_version: str) -> dict[str, Any]:
+    return {**_upstream_card_payload(), "protocolVersion": protocol_version}
+
+
+def _handler_for(app: Starlette) -> MagicMock:
+    client = httpx.AsyncClient(transport=ASGITransport(app), base_url=UPSTREAM_BASE)
+    handler = MagicMock()
+    handler.client = client
+    handler.post = client.post
+    return handler
+
+
+async def _invoke_task_method(
+    agent: MagicMock, upstream: Starlette, method: str, params: dict[str, Any], headers: dict[str, str]
+) -> Any:
+    from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+    with ExitStack() as stack:
+        for item in _proxy_patches(agent):
+            stack.enter_context(item)
+        for target in (
+            "litellm.a2a_protocol.main.get_async_httpx_client",
+            "litellm.llms.custom_httpx.http_handler.get_async_httpx_client",
+        ):
+            stack.enter_context(patch(target, side_effect=lambda *a, **k: _handler_for(upstream)))
+        response = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request(method, params, headers=headers),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="test-user", team_id="test-team"),
+        )
+        if response.media_type != "text/event-stream":
+            return json.loads(response.body.decode())
+        events = [
+            json.loads(chunk.removeprefix("data:").strip())
+            async for raw in response.body_iterator
+            if (chunk := (raw.decode() if isinstance(raw, (bytes, bytearray)) else str(raw)).strip())
+        ]
+        return events[-1]
+
+
+@pytest.fixture(autouse=True)
+def _clear_task_calls() -> None:
+    _TASK_CALLS.clear()
+
+
+_CLIENT_1_0: Final = {"a2a-version": "1.0"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "served,card,dialect,litellm_params,client_method,client_headers,expected_method,expected_header",
+    [
+        pytest.param("1.0", _card("1.0"), "1.0", {}, "GetTask", _CLIENT_1_0, "GetTask", "1.0", id="1.0-agent"),
+        pytest.param(
+            "1.0", _card("1.0"), "1.0", {}, "tasks/get", _CLIENT_1_0, "GetTask", "1.0", id="1.0-agent-0.3-name"
+        ),
+        pytest.param(
+            "1.0", _card("0.3"), "0.3", {}, "GetTask", _CLIENT_1_0, "tasks/get", None, id="served-1.0-over-0.3-agent"
+        ),
+        pytest.param("0.3", _card("0.3"), "0.3", {}, "tasks/get", {}, "tasks/get", None, id="0.3-agent"),
+        pytest.param(
+            "1.0",
+            None,
+            "1.0",
+            {"a2a_protocol_version": "1.0"},
+            "GetTask",
+            _CLIENT_1_0,
+            "GetTask",
+            "1.0",
+            id="pinned-1.0-without-card",
+        ),
+        pytest.param("1.0", None, "0.3", {}, "GetTask", _CLIENT_1_0, "tasks/get", None, id="no-card-stays-0.3"),
+    ],
+)
+async def test_get_task_reaches_the_agent_in_its_own_protocol_version(
+    served: str,
+    card: dict[str, Any] | None,
+    dialect: str,
+    litellm_params: dict[str, Any],
+    client_method: str,
+    client_headers: dict[str, str],
+    expected_method: str,
+    expected_header: str | None,
+):
+    agent = _make_agent(protocol_version=served)
+    agent.litellm_params = litellm_params
+
+    body = await _invoke_task_method(
+        agent, _strict_task_agent(card, dialect), client_method, {"id": "t1"}, client_headers
+    )
+
+    assert "error" not in body, body
+    assert body["result"]["id"] == "t1"
+    assert [(call["method"], call["a2a_version"]) for call in _TASK_CALLS] == [(expected_method, expected_header)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "served,dialect,client_method,client_headers,expected_method,expected_header",
+    [
+        pytest.param("1.0", "1.0", "SubscribeToTask", _CLIENT_1_0, "SubscribeToTask", "1.0", id="1.0-agent"),
+        pytest.param("0.3", "0.3", "tasks/resubscribe", {}, "tasks/resubscribe", None, id="0.3-agent"),
+    ],
+)
+async def test_subscribe_to_task_reaches_the_agent_in_its_own_protocol_version(
+    served: str,
+    dialect: str,
+    client_method: str,
+    client_headers: dict[str, str],
+    expected_method: str,
+    expected_header: str | None,
+):
+    event = await _invoke_task_method(
+        _make_agent(protocol_version=served),
+        _strict_task_agent(_card(dialect), dialect),
+        client_method,
+        {"id": "t1"},
+        client_headers,
+    )
+
+    assert "error" not in event, event
+    assert [(call["method"], call["a2a_version"]) for call in _TASK_CALLS] == [(expected_method, expected_header)]
+
+
+@pytest.mark.asyncio
+async def test_push_config_url_in_config_envelope_is_validated_for_a_1_0_agent():
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _invoke_task_method(
+            _make_agent(protocol_version="1.0"),
+            _strict_task_agent(_card("1.0"), "1.0"),
+            "CreateTaskPushNotificationConfig",
+            {"taskId": "t1", "config": {"url": "https://169.254.169.254/hook"}},
+            _CLIENT_1_0,
+        )
+
+    assert exc_info.value.status_code == 400
+    assert _TASK_CALLS == []

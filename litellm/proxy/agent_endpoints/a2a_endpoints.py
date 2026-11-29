@@ -121,6 +121,7 @@ _PASCAL_TO_WIRE: Final[Mapping[str, str]] = {
     "DeleteTaskPushNotificationConfig": "tasks/pushNotificationConfig/delete",
     "GetExtendedAgentCard": "agent/getAuthenticatedExtendedCard",
 }
+_WIRE_TO_PASCAL: Final[Mapping[str, str]] = MappingProxyType({wire: pascal for pascal, wire in _PASCAL_TO_WIRE.items()})
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -185,6 +186,52 @@ def _served_version(agent: "AgentResponse", request: Request, original_method: s
     if original_method in _PASCAL_TO_WIRE:
         return "1.0"
     return "1.0" if request.headers.get("a2a-version", "").startswith("1.") else "0.3"
+
+
+async def _upstream_version(
+    agent_url: str,
+    litellm_params: Mapping[str, object],
+    extra_headers: Mapping[str, str] | None,
+) -> A2AVersion:
+    """The version the upstream agent speaks, picked from its card the way message/send's a2a-sdk client picks it."""
+    from a2a.compat.v0_3.versions import is_legacy_version
+    from a2a.utils.constants import TransportProtocol
+
+    from litellm.a2a_protocol import aget_agent_card
+    from litellm.a2a_protocol.card_resolver import (
+        A2A_PROTOCOL_VERSION_PARAM,
+        AGENT_CARD_PATH_PARAM,
+        normalize_agent_card_interfaces,
+        resolve_a2a_protocol_version,
+    )
+
+    pinned: Final = resolve_a2a_protocol_version(litellm_params.get(A2A_PROTOCOL_VERSION_PARAM))
+    if pinned == "0.3" or pinned == "1.0":
+        return pinned
+    card_path: Final = litellm_params.get(AGENT_CARD_PATH_PARAM)
+    try:
+        card: Final = await aget_agent_card(
+            agent_url,
+            extra_headers=dict(extra_headers) if extra_headers else None,
+            relative_card_path=card_path if isinstance(card_path, str) and card_path else None,
+        )
+    except Exception as e:
+        verbose_proxy_logger.warning("A2A card fetch for %s failed, forwarding task methods as 0.3: %s", agent_url, e)
+        return "0.3"
+    jsonrpc_versions: Final = tuple(
+        interface.protocol_version
+        for interface in normalize_agent_card_interfaces(card).supported_interfaces
+        if interface.protocol_binding == TransportProtocol.JSONRPC
+    )
+    return "1.0" if any(not is_legacy_version(version) for version in jsonrpc_versions) else "0.3"
+
+
+def _with_a2a_version_header(
+    headers: Mapping[str, str] | None, upstream_version: A2AVersion
+) -> Mapping[str, str] | None:
+    if upstream_version == "0.3" or any(name.lower() == "a2a-version" for name in headers or ()):
+        return headers
+    return {"A2A-Version": upstream_version, **(headers or {})}
 
 
 def _validate_push_notification_url(url: str) -> None:
@@ -1125,7 +1172,8 @@ async def invoke_agent_a2a(
         }:
             if not agent_url:
                 return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' has no URL configured", 500)
-            if is_str_keyed_dict(params):
+            task_upstream_version: Final = await _upstream_version(agent_url, litellm_params, agent_extra_headers)
+            if task_upstream_version == "0.3" and is_str_keyed_dict(params):
                 params = normalize_request_params(params, served_version, method=method)
             if method == "tasks/pushNotificationConfig/set":
                 if not is_str_keyed_dict(params):
@@ -1139,7 +1187,13 @@ async def invoke_agent_a2a(
                         status_code=400,
                         detail="pushNotificationConfig must be an object",
                     )
-                for callback_url in (params.get("url"), push_config.get("url")):
+                draft_config: Final = params.get("config", {})
+                if not is_str_keyed_dict(draft_config):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="config must be an object",
+                    )
+                for callback_url in (params.get("url"), push_config.get("url"), draft_config.get("url")):
                     if not callback_url:
                         continue
                     if not isinstance(callback_url, str):
@@ -1151,10 +1205,14 @@ async def invoke_agent_a2a(
             forward_body: dict[str, object] = {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "method": method,
+                "method": _WIRE_TO_PASCAL[method] if task_upstream_version == "1.0" else method,
                 "params": params,
             }
-            result = await _forward_jsonrpc(agent_url, forward_body, extra_headers=agent_extra_headers)
+            result = await _forward_jsonrpc(
+                agent_url,
+                forward_body,
+                extra_headers=_with_a2a_version_header(agent_extra_headers, task_upstream_version),
+            )
             if method == "agent/getAuthenticatedExtendedCard":
                 card: Final = result.get("result")
                 if isinstance(card, dict):
@@ -1188,19 +1246,22 @@ async def invoke_agent_a2a(
             resubscribe_url: Final[object] = agent_url
             if not resubscribe_url:
                 return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' has no URL configured", 500)
-            if is_str_keyed_dict(params):
+            resubscribe_upstream_version: Final = await _upstream_version(
+                str(resubscribe_url), litellm_params, agent_extra_headers
+            )
+            if resubscribe_upstream_version == "0.3" and is_str_keyed_dict(params):
                 params = normalize_request_params(params, served_version, method=method)
             forward_body = {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "method": method,
+                "method": _WIRE_TO_PASCAL[method] if resubscribe_upstream_version == "1.0" else method,
                 "params": params,
             }
             return await _forward_jsonrpc_sse(
                 resubscribe_url,
                 forward_body,
                 request_id=request_id,
-                extra_headers=agent_extra_headers,
+                extra_headers=_with_a2a_version_header(agent_extra_headers, resubscribe_upstream_version),
                 proxy_logging_obj=proxy_logging_obj,
                 user_api_key_dict=user_api_key_auth_for_call,
                 request_data=data,

@@ -86,11 +86,10 @@ def normalize_stream_event(event: JsonDict, target: A2AVersion, *, request_id: R
 
 
 def normalize_request_params(params: JsonDict, served: A2AVersion, *, method: str) -> JsonDict:
-    """Down-convert forwarded request ``params`` from the served version to 0.3.
+    """Down-convert request ``params`` from the served version to 0.3 for a 0.3 upstream.
 
-    Upstream agents in this proxy pivot on 0.3 wire format, so when LiteLLM serves
-    1.0 the inbound params must be lowered before forwarding. A no-op when the served
-    version is already 0.3.
+    When LiteLLM serves 1.0 in front of a 0.3 agent the inbound params must be lowered
+    before forwarding. A no-op when the served version is already 0.3.
     """
     if served == "0.3":
         return params
