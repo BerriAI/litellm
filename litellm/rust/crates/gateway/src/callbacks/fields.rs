@@ -142,7 +142,7 @@ fn outcome(ended: Ended) -> Outcome {
 }
 
 fn deployment(entries: &CallState) -> Option<&litellm_router_core::Deployment> {
-    entries.served()?.deployment.as_deref()
+    Some(&entries.served()?.deployment)
 }
 
 /// The provider the served deployment was called through, as Python's `custom_llm_provider`
@@ -295,6 +295,7 @@ fn cost(entries: &CallState) -> Option<Cost> {
 fn spend_log_input(entries: &CallState) -> Option<Value> {
     let call_type = entries.call_type?;
     let provider = provider(entries);
+    let deployment_tags = entries.deployment_tags();
     spend_log_input::success(&Served {
         call_type,
         route: route(call_type),
@@ -305,6 +306,8 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
         start: entries.start(),
         end: entries.end()?,
         provider: provider.as_deref(),
+        user_agent: entries.user_agent.as_deref(),
+        deployment_tags: &deployment_tags,
         call: entries.served()?,
     })
 }
@@ -495,7 +498,9 @@ mod tests {
         let read = on_a_call(|entries| {
             entries.attempt = Some(litellm_gateway_inference::record::AttemptRecord {
                 cost: settled,
-                ..Default::default()
+                ..litellm_gateway_inference::record::AttemptRecord::on(
+                    litellm_gateway_inference::record::test_deployment("d1"),
+                )
             });
             read(entries, Field::Cost)
         });
@@ -513,7 +518,9 @@ mod tests {
                 .failed_attempts
                 .push(litellm_gateway_inference::record::AttemptRecord {
                     cost: Some(Settled::Priced(Box::new(priced(0.25)))),
-                    ..Default::default()
+                    ..litellm_gateway_inference::record::AttemptRecord::on(
+                        litellm_gateway_inference::record::test_deployment("d1"),
+                    )
                 });
             read(entries, Field::Cost)
         });
@@ -604,7 +611,7 @@ mod tests {
     fn served(response_id: Option<&str>) -> ServedCall {
         ServedCall {
             model_group: "claude".to_owned(),
-            deployment: None,
+            deployment: litellm_gateway_inference::record::test_deployment("d1"),
             response_id: response_id.map(str::to_owned),
             usage: None,
             first_event: None,
