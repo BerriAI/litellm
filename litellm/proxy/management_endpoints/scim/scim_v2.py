@@ -3410,8 +3410,9 @@ def _roster_ids(team: LiteLLM_TeamTable) -> frozenset[str]:
 
 def _roles_to_recompute(sync: RosterSync, alias_changed: bool) -> frozenset[str]:
     """Whose global role a group write can have changed: the members it added or removed,
-    and every retained member too when a rename can flip the admin-group match."""
-    return (_roster_ids(sync.team) | sync.removed) if alias_changed else (sync.added | sync.removed)
+    the ones whose ``teams`` it restored, and every retained member too when a rename can
+    flip the admin-group match."""
+    return (_roster_ids(sync.team) | sync.removed) if alias_changed else (sync.added | sync.removed | sync.restored)
 
 
 async def _write_group_roster(group_id: str, plan: RosterPlan, prisma_client: PrismaClient) -> RosterSyncOutcome:
