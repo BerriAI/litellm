@@ -446,6 +446,17 @@ impl HarnessSessionRepo for PgHarnessSessionRepo {
         Ok(())
     }
 
+    async fn note_settlement_attempt(&self, id: HarnessSessionId) -> Result<(), HarnessRepoError> {
+        sqlx::query!(
+            "UPDATE harness_sessions SET billing_attempted_at = now() WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
     async fn billing_unsettled(
         &self,
         limit: u32,
@@ -453,7 +464,7 @@ impl HarnessSessionRepo for PgHarnessSessionRepo {
         let ids = sqlx::query_scalar!(
             "SELECT id FROM harness_sessions
               WHERE billing_op IS NOT NULL AND status IN ('terminated','lost','expired')
-              ORDER BY id
+              ORDER BY billing_attempted_at NULLS FIRST, id
               LIMIT $1",
             i64::from(limit)
         )

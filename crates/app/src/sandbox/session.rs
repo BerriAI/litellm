@@ -122,6 +122,7 @@ impl From<NoModelInCommon> for SessionError {
 pub struct SessionConfig {
     pub heartbeat_timeout: Duration,
     pub max_ttl: Duration,
+    pub settle_page: u32,
 }
 
 impl Default for SessionConfig {
@@ -129,6 +130,7 @@ impl Default for SessionConfig {
         SessionConfig {
             heartbeat_timeout: Duration::from_secs(30),
             max_ttl: Duration::from_secs(24 * 3600),
+            settle_page: 1000,
         }
     }
 }
@@ -567,6 +569,9 @@ where
     async fn settle_and_release(&self, session: &StoredHarnessSession, end: SessionEnd) {
         if let Err(error) = self.settle_ended(session, end).await {
             tracing::error!(event = "harness_end_settlement_failed", session = %session.id, %error);
+            if let Err(error) = self.sessions.note_settlement_attempt(session.id).await {
+                tracing::error!(event = "harness_settlement_attempt_failed", session = %session.id, %error);
+            }
             return;
         }
         if let Err(error) = self.sessions.clear_billing(session.id).await {
@@ -577,7 +582,7 @@ where
     async fn settle_unsettled(&self) -> Result<(), SessionError> {
         let ended = self
             .sessions
-            .billing_unsettled(RENEW_PAGE)
+            .billing_unsettled(self.cfg.settle_page)
             .await
             .map_err(repo_error)?;
         for session in ended {
@@ -774,8 +779,12 @@ where
     /// Ends the sessions whose runner stopped heartbeating (`lost`) or whose time ran out
     /// (`expired`). Two reapers never end one session twice: the second finds it already ended.
     pub async fn reap(&self) -> Result<usize, SessionError> {
-        self.renew_reservations().await?;
-        self.settle_unsettled().await?;
+        if let Err(error) = self.renew_reservations().await {
+            tracing::error!(event = "harness_renew_failed", %error);
+        }
+        if let Err(error) = self.settle_unsettled().await {
+            tracing::error!(event = "harness_settle_pass_failed", %error);
+        }
         let now = self.clock.now();
         let silent_since = now
             .checked_sub(

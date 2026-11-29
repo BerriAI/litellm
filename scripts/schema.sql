@@ -305,6 +305,7 @@ CREATE TABLE harness_sessions (
   heartbeat_at timestamptz, turn_started_at timestamptz,
   billed_turns integer NOT NULL DEFAULT 0 CHECK (billed_turns >= 0), billed_seconds bigint NOT NULL DEFAULT 0 CHECK (billed_seconds >= 0),
   billing_op uuid, billing_event_at timestamptz, billing_catalog uuid, billing_overrides bigint CHECK (billing_overrides >= 0),
+  billing_attempted_at timestamptz,
   CHECK ((billing_op IS NULL) = (billing_event_at IS NULL) AND (billing_op IS NULL) = (billing_catalog IS NULL) AND (billing_op IS NULL) = (billing_overrides IS NULL)),
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id)
 );
