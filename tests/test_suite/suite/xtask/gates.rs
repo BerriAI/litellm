@@ -15,7 +15,11 @@ fn write(case: &str, name: &str, text: &str) -> std::path::PathBuf {
 
 #[test]
 fn calibration_round_trips_the_bench_smoke_file() {
-    let path = write("gates_calibration_roundtrip", "calibration.toml", ENVELOPE_FILE);
+    let path = write(
+        "gates_calibration_roundtrip",
+        "calibration.toml",
+        ENVELOPE_FILE,
+    );
     let loaded = Calibration::load(&path).unwrap();
     assert_eq!(loaded, ENVELOPE);
 
@@ -36,12 +40,21 @@ fn theta_max_at_the_envelope_is_200_rps() {
 
 #[test]
 fn incomplete_attestation_is_rejected() {
-    let complete = write("gates_attestation_complete", "attestation.toml", ATTESTATION);
+    let complete = write(
+        "gates_attestation_complete",
+        "attestation.toml",
+        ATTESTATION,
+    );
     Attestation::load(&complete).unwrap();
 
-    let incomplete = ATTESTATION.replace("synchronous_standby_names = \"FIRST 1 (standby1)\"\n", "");
+    let incomplete =
+        ATTESTATION.replace("synchronous_standby_names = \"FIRST 1 (standby1)\"\n", "");
     assert_ne!(incomplete, ATTESTATION);
-    let path = write("gates_attestation_incomplete", "attestation.toml", &incomplete);
+    let path = write(
+        "gates_attestation_incomplete",
+        "attestation.toml",
+        &incomplete,
+    );
     let err = Attestation::load(&path).unwrap_err().to_string();
     assert!(err.contains("synchronous_standby_names"), "{err}");
 }
@@ -49,7 +62,11 @@ fn incomplete_attestation_is_rejected() {
 #[test]
 fn attestation_with_an_unknown_field_is_rejected() {
     let extra = format!("{ATTESTATION}\nsurprise = 1\n");
-    let path = write("gates_attestation_unknown_field", "attestation.toml", &extra);
+    let path = write(
+        "gates_attestation_unknown_field",
+        "attestation.toml",
+        &extra,
+    );
     assert!(Attestation::load(&path).is_err());
 }
 
@@ -57,11 +74,17 @@ fn attestation_with_an_unknown_field_is_rejected() {
 fn calibration_outside_the_envelope_is_detected_at_either_percentile() {
     assert!(ENVELOPE.within_envelope());
     let slower_median = Calibration {
-        commit: Primitive { p50_ms: 1.6, ..ENVELOPE.commit },
+        commit: Primitive {
+            p50_ms: 1.6,
+            ..ENVELOPE.commit
+        },
         ..ENVELOPE
     };
     let slower_tail = Calibration {
-        net: Primitive { p99_ms: 0.9, ..ENVELOPE.net },
+        net: Primitive {
+            p99_ms: 0.9,
+            ..ENVELOPE.net
+        },
         ..ENVELOPE
     };
     assert!(!slower_median.within_envelope());
@@ -70,13 +93,17 @@ fn calibration_outside_the_envelope_is_detected_at_either_percentile() {
 
 #[test]
 fn calibration_with_p99_below_p50_or_non_positive_values_is_rejected() {
-    let with = |commit: &str| {
-        ENVELOPE_FILE.replace("p50_ms = 1.50\np99_ms = 4.00", commit)
-    };
+    let with = |commit: &str| ENVELOPE_FILE.replace("p50_ms = 1.50\np99_ms = 4.00", commit);
     assert_ne!(with("p50_ms = 1.50\np99_ms = 1.00"), ENVELOPE_FILE);
     for (case, bad) in [
-        ("gates_calibration_tail_below_median", "p50_ms = 1.50\np99_ms = 1.00"),
-        ("gates_calibration_zero_median", "p50_ms = 0.0\np99_ms = 1.00"),
+        (
+            "gates_calibration_tail_below_median",
+            "p50_ms = 1.50\np99_ms = 1.00",
+        ),
+        (
+            "gates_calibration_zero_median",
+            "p50_ms = 0.0\np99_ms = 1.00",
+        ),
     ] {
         let path = write(case, "calibration.toml", &with(bad));
         assert!(Calibration::load(&path).is_err(), "{case}");
@@ -150,13 +177,22 @@ fn g3_bounds_at_the_envelope_are_21_8_and_76_2_for_non_stream() {
 #[test]
 fn g3_q99_bound_uses_h_at_p50() {
     let tail_heavy = Calibration {
-        statement: Primitive { p99_ms: 3.0, ..ENVELOPE.statement },
-        commit: Primitive { p99_ms: 9.0, ..ENVELOPE.commit },
+        statement: Primitive {
+            p99_ms: 3.0,
+            ..ENVELOPE.statement
+        },
+        commit: Primitive {
+            p99_ms: 9.0,
+            ..ENVELOPE.commit
+        },
         ..ENVELOPE
     };
     let (_, p99) = g3_bounds_ms(Shape::CallNonStream, &tail_heavy).unwrap();
     let h = ENVELOPE.h_adm_ms() + ENVELOPE.h_set_ms();
-    close(p99 - g1_ceiling_ms(Shape::CallNonStream, Quantile::P99, &tail_heavy), 8.0 * h);
+    close(
+        p99 - g1_ceiling_ms(Shape::CallNonStream, Quantile::P99, &tail_heavy),
+        8.0 * h,
+    );
     let (p50, _) = g3_bounds_ms(Shape::CallNonStream, &tail_heavy).unwrap();
     close(p50, 21.8);
 }
@@ -203,7 +239,11 @@ mod verdict_support {
         toml::from_str(ATTESTATION).unwrap()
     }
 
-    pub fn traffic(requests: u64, failed_requests: u64, dropped_iterations: u64) -> Option<Traffic> {
+    pub fn traffic(
+        requests: u64,
+        failed_requests: u64,
+        dropped_iterations: u64,
+    ) -> Option<Traffic> {
         Some(Traffic {
             requests,
             failed_requests,
@@ -326,12 +366,18 @@ fn outside_envelope_yields_no_verdict() {
     let mut failing = three(|| vec![g4(2.0, 999.0)]);
     failing[0].calibration_before = slower(&ENVELOPE, 4.5);
     let verdict = evaluate(&inputs(failing)).unwrap();
-    assert_eq!(verdict.gate("g4").unwrap().conclusion, Conclusion::NoVerdict);
+    assert_eq!(
+        verdict.gate("g4").unwrap().conclusion,
+        Conclusion::NoVerdict
+    );
 
     let mut unattested = inputs(three(|| vec![g4(2.0, 8.0)]));
     unattested.attestation = None;
     let verdict = evaluate(&unattested).unwrap();
-    assert_eq!(verdict.gate("g4").unwrap().conclusion, Conclusion::NoVerdict);
+    assert_eq!(
+        verdict.gate("g4").unwrap().conclusion,
+        Conclusion::NoVerdict
+    );
 }
 
 #[test]
@@ -354,7 +400,11 @@ fn one_failing_run_of_three_fails_the_gate() {
     let all = evaluate(&inputs(three(|| vec![g4(2.0, 16.9)]))).unwrap();
     assert_eq!(all.gate("g4").unwrap().conclusion, Conclusion::Pass);
 
-    let two = evaluate(&inputs(vec![run(vec![g4(2.0, 8.0)]), run(vec![g4(2.0, 8.0)])])).unwrap();
+    let two = evaluate(&inputs(vec![
+        run(vec![g4(2.0, 8.0)]),
+        run(vec![g4(2.0, 8.0)]),
+    ]))
+    .unwrap();
     assert_eq!(two.gate("g4").unwrap().conclusion, Conclusion::NoVerdict);
 }
 
@@ -371,7 +421,11 @@ fn error_ratio_above_one_in_ten_thousand_fails_the_run_and_exactly_that_passes()
     let with = |failed: u64| {
         let mut runs = three(|| vec![g4(2.0, 8.0)]);
         runs[0].traffic = traffic(10_000, failed, 0);
-        evaluate(&inputs(runs)).unwrap().gate("g4").unwrap().conclusion
+        evaluate(&inputs(runs))
+            .unwrap()
+            .gate("g4")
+            .unwrap()
+            .conclusion
     };
     assert_eq!(with(1), Conclusion::Pass);
     assert_eq!(with(2), Conclusion::Fail);
@@ -382,13 +436,21 @@ fn a_run_with_no_request_counters_or_no_requests_fails_for_request_driven_gates(
     let mut missing = three(|| vec![g4(2.0, 8.0)]);
     missing[0].traffic = None;
     assert_eq!(
-        evaluate(&inputs(missing)).unwrap().gate("g4").unwrap().conclusion,
+        evaluate(&inputs(missing))
+            .unwrap()
+            .gate("g4")
+            .unwrap()
+            .conclusion,
         Conclusion::Fail
     );
     let mut empty = three(|| vec![g4(2.0, 8.0)]);
     empty[0].traffic = traffic(0, 0, 0);
     assert_eq!(
-        evaluate(&inputs(empty)).unwrap().gate("g4").unwrap().conclusion,
+        evaluate(&inputs(empty))
+            .unwrap()
+            .gate("g4")
+            .unwrap()
+            .conclusion,
         Conclusion::Fail
     );
 }
@@ -453,7 +515,10 @@ fn g6_requires_all_three_of_a_b_c() {
     let partial = evaluate(&inputs(three(|| vec![a(), b()]))).unwrap();
     assert_eq!(partial.gate("g6a").unwrap().conclusion, Conclusion::Pass);
     assert_eq!(partial.gate("g6b").unwrap().conclusion, Conclusion::Pass);
-    assert_eq!(partial.gate("g6").unwrap().conclusion, Conclusion::NoVerdict);
+    assert_eq!(
+        partial.gate("g6").unwrap().conclusion,
+        Conclusion::NoVerdict
+    );
 
     let complete = evaluate(&inputs(three(|| vec![a(), b(), c(400.0)]))).unwrap();
     assert_eq!(complete.gate("g6").unwrap().conclusion, Conclusion::Pass);
@@ -469,10 +534,15 @@ fn every_gate_is_present_and_missing_ones_have_no_verdict() {
     let names: Vec<&str> = verdict.gates.iter().map(|g| g.gate.as_str()).collect();
     assert_eq!(
         names,
-        ["g1", "g2", "g3", "g4", "g5", "g6a", "g6b", "g6c", "g6", "g7", "g8", "g9"]
+        [
+            "g1", "g2", "g3", "g4", "g5", "g6a", "g6b", "g6c", "g6", "g7", "g8", "g9"
+        ]
     );
     assert!(!verdict.all_pass());
-    assert_eq!(verdict.gate("g7").unwrap().conclusion, Conclusion::NoVerdict);
+    assert_eq!(
+        verdict.gate("g7").unwrap().conclusion,
+        Conclusion::NoVerdict
+    );
 }
 
 #[test]
@@ -490,7 +560,10 @@ fn idle_memory_at_the_limit_slow_startup_and_a_stale_operation_fail() {
     })))
     .unwrap();
     assert_eq!(at_limit.gate("g7").unwrap().conclusion, Conclusion::Fail);
-    let slow = evaluate(&inputs(three(|| vec![Measurement::G8 { max_startup_s: 2.0 }]))).unwrap();
+    let slow = evaluate(&inputs(three(|| {
+        vec![Measurement::G8 { max_startup_s: 2.0 }]
+    })))
+    .unwrap();
     assert_eq!(slow.gate("g8").unwrap().conclusion, Conclusion::Fail);
     let stale = evaluate(&inputs(three(|| {
         vec![Measurement::G9 {
@@ -538,13 +611,26 @@ fn g4_verdict(p50_ms: f64, p99_ms: f64) -> ::xtask::gates::verdict::Verdict {
 #[test]
 fn compare_reports_margin_shrink_per_metric() {
     let deltas = diff(&g4_verdict(2.0, 8.0), &g4_verdict(2.0, 12.0)).unwrap();
-    let p99 = deltas.iter().find(|d| d.metric == "g4.session_txn.p99").unwrap();
+    let p99 = deltas
+        .iter()
+        .find(|d| d.metric == "g4.session_txn.p99")
+        .unwrap();
     assert_eq!((p99.base, p99.head), (8.0, 12.0));
-    assert!((p99.margin_shrink - 4.0 / 17.0).abs() < 1e-9, "{}", p99.margin_shrink);
-    let p50 = deltas.iter().find(|d| d.metric == "g4.session_txn.p50").unwrap();
+    assert!(
+        (p99.margin_shrink - 4.0 / 17.0).abs() < 1e-9,
+        "{}",
+        p99.margin_shrink
+    );
+    let p50 = deltas
+        .iter()
+        .find(|d| d.metric == "g4.session_txn.p50")
+        .unwrap();
     assert!(p50.margin_shrink.abs() < 1e-12);
     let improved = diff(&g4_verdict(2.0, 8.0), &g4_verdict(2.0, 4.0)).unwrap();
-    let p99 = improved.iter().find(|d| d.metric == "g4.session_txn.p99").unwrap();
+    let p99 = improved
+        .iter()
+        .find(|d| d.metric == "g4.session_txn.p99")
+        .unwrap();
     assert!(p99.margin_shrink < 0.0);
 }
 
@@ -554,7 +640,10 @@ fn compare_uses_the_worst_run_of_each_side() {
     runs[2] = run(vec![g4(2.0, 9.0)]);
     let base = evaluate(&inputs(runs)).unwrap();
     let deltas = diff(&base, &g4_verdict(2.0, 12.0)).unwrap();
-    let p99 = deltas.iter().find(|d| d.metric == "g4.session_txn.p99").unwrap();
+    let p99 = deltas
+        .iter()
+        .find(|d| d.metric == "g4.session_txn.p99")
+        .unwrap();
     assert_eq!(p99.base, 9.0);
 }
 
@@ -586,7 +675,10 @@ fn compare_never_changes_a_gate_conclusion() {
 #[test]
 fn compare_warns_only_at_or_above_the_threshold() {
     let deltas = diff(&g4_verdict(2.0, 8.0), &g4_verdict(2.0, 12.0)).unwrap();
-    let warned: Vec<&str> = warnings(&deltas, 0.2).iter().map(|d| d.metric.as_str()).collect();
+    let warned: Vec<&str> = warnings(&deltas, 0.2)
+        .iter()
+        .map(|d| d.metric.as_str())
+        .collect();
     assert_eq!(warned, ["g4.session_txn.p99"]);
     assert!(warnings(&deltas, 0.3).is_empty());
 }
@@ -603,4 +695,216 @@ fn compare_refuses_verdicts_from_different_environments() {
     unattested.attestation = None;
     assert!(diff(&base, &unattested).is_err());
     assert!(diff(&unattested, &base).is_err());
+}
+
+#[test]
+fn compare_warns_when_the_shrink_equals_the_threshold() {
+    let deltas = diff(&g4_verdict(2.0, 8.0), &g4_verdict(2.0, 12.0)).unwrap();
+    let shrink = deltas
+        .iter()
+        .find(|d| d.metric == "g4.session_txn.p99")
+        .unwrap()
+        .margin_shrink;
+    let warned: Vec<&str> = warnings(&deltas, shrink)
+        .iter()
+        .map(|d| d.metric.as_str())
+        .collect();
+    assert_eq!(warned, ["g4.session_txn.p99"]);
+}
+
+#[test]
+fn g3_completion_floor_is_99_percent_of_the_offered_rate() {
+    let completed = |rps: f64| {
+        evaluate(&inputs(three(|| vec![g3(rps, 10.0, 40.0, 190.0)])))
+            .unwrap()
+            .gate("g3")
+            .unwrap()
+            .conclusion
+    };
+    assert_eq!(completed(149.0), Conclusion::Pass);
+    assert_eq!(completed(148.0), Conclusion::Fail);
+}
+
+mod span_quantiles {
+    use std::io::Cursor;
+
+    use ::xtask::span_quantiles::compute;
+
+    // Minimal samples in the OTLP JSON shape the Collector file exporter writes (field names
+    // from the OTLP specification). They are hand-made inputs for the parser, not a recorded run.
+    fn line(spans: &[(&str, u64, u64)]) -> String {
+        let spans: Vec<serde_json::Value> = spans
+            .iter()
+            .map(|(name, start, end)| {
+                serde_json::json!({
+                    "traceId": "00000000000000000000000000000001",
+                    "spanId": "0000000000000001",
+                    "name": name,
+                    "startTimeUnixNano": start.to_string(),
+                    "endTimeUnixNano": end.to_string(),
+                })
+            })
+            .collect();
+        serde_json::json!({"resourceSpans": [{"resource": {}, "scopeSpans": [{"scope": {}, "spans": spans}]}]})
+            .to_string()
+    }
+
+    #[test]
+    fn span_quantiles_use_nearest_rank_over_raw_durations() {
+        let spans: Vec<(&str, u64, u64)> = (1..=100u64)
+            .map(|ms| ("billing.session_turn_txn", 1_000, 1_000 + ms * 1_000_000))
+            .collect();
+        let input = format!("{}\n{}\n", line(&spans[..50]), line(&spans[50..]));
+        let quantiles = compute(Cursor::new(input), "billing.session_turn_txn").unwrap();
+        assert_eq!(quantiles.count, 100);
+        assert!((quantiles.p50_ms - 50.0).abs() < 1e-9);
+        assert!((quantiles.p99_ms - 99.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn span_quantiles_fail_on_an_absent_span_name() {
+        let input = line(&[("other.span", 0, 1_000_000)]);
+        assert!(compute(Cursor::new(input), "outbox.sequencer_batch").is_err());
+        assert!(compute(Cursor::new(""), "outbox.sequencer_batch").is_err());
+    }
+
+    #[test]
+    fn span_quantiles_ignore_other_spans() {
+        let input = line(&[
+            ("outbox.sequencer_batch", 0, 10_000_000),
+            ("billing.session_turn_txn", 0, 900_000_000),
+        ]);
+        let quantiles = compute(Cursor::new(input), "outbox.sequencer_batch").unwrap();
+        assert_eq!(quantiles.count, 1);
+        assert!((quantiles.p99_ms - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn span_quantiles_refuse_a_span_that_ends_before_it_starts() {
+        let input = line(&[("outbox.sequencer_batch", 10, 5)]);
+        assert!(compute(Cursor::new(input), "outbox.sequencer_batch").is_err());
+    }
+}
+
+mod host_probe {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use ::xtask::host_probe::{parse_vmrss_bytes, rss_samples, startup_runs};
+    use litellm_test_suite::live;
+
+    #[test]
+    fn vmrss_line_is_parsed_into_bytes() {
+        let status = "Name:\tx\nVmPeak:\t  9000 kB\nVmRSS:\t  1234 kB\nThreads:\t1\n";
+        assert_eq!(parse_vmrss_bytes(status).unwrap(), 1234 * 1024);
+        assert!(parse_vmrss_bytes("Name:\tx\n").is_err());
+        assert!(parse_vmrss_bytes("VmRSS:\tmany kB\n").is_err());
+    }
+
+    #[test]
+    fn rss_sampler_reads_vmrss_of_a_real_child_process() {
+        const TEST: &str = "gates::host_probe::rss_sampler_reads_vmrss_of_a_real_child_process";
+        let missing: &[&str] = if cfg!(target_os = "linux") {
+            &[]
+        } else {
+            &["linux_proc_filesystem"]
+        };
+        let run = live::evaluate(
+            live::mode().unwrap(),
+            TEST,
+            missing,
+            live::skip_log().unwrap(),
+        )
+        .unwrap();
+        if !run {
+            return;
+        }
+        let mut child = Command::new("sleep")
+            .arg("20")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let report = rss_samples(
+            child.id(),
+            Duration::from_millis(0),
+            Duration::from_millis(200),
+            Duration::from_millis(40),
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let report = report.unwrap();
+        assert!(report.samples >= 2);
+        assert!(report.max_rss_bytes > 0);
+    }
+
+    #[test]
+    fn rss_sampler_refuses_a_missing_pid() {
+        let err = rss_samples(
+            u32::MAX,
+            Duration::from_millis(0),
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("host probe"));
+    }
+
+    fn serve_after(delay: Duration) -> u16 {
+        let port = {
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            for stream in listener.incoming().take(64).flatten() {
+                let mut stream = stream;
+                let mut buffer = [0u8; 512];
+                if stream.read(&mut buffer).unwrap_or(0) == 0 {
+                    continue;
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .ok();
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn startup_probe_times_a_real_http_server_to_first_200() {
+        let port = serve_after(Duration::from_millis(200));
+        let report = startup_runs(
+            Path::new("sleep"),
+            &["30".to_owned()],
+            &format!("http://127.0.0.1:{port}/health/ready"),
+            2,
+        )
+        .unwrap();
+        assert_eq!(report.seconds.len(), 2);
+        assert!(report.seconds[0] >= 0.2, "{:?}", report.seconds);
+        assert!(report.max_s >= report.seconds[0]);
+        assert!(report.max_s >= report.seconds[1]);
+    }
+
+    #[test]
+    fn startup_probe_reports_a_process_that_exits_before_it_is_ready() {
+        let port = serve_after(Duration::from_secs(60));
+        let err = startup_runs(
+            Path::new("true"),
+            &[],
+            &format!("http://127.0.0.1:{port}/health/ready"),
+            1,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exited before it was ready"));
+    }
+
+    #[test]
+    fn startup_probe_refuses_zero_runs() {
+        assert!(startup_runs(Path::new("true"), &[], "http://127.0.0.1:1/", 0).is_err());
+    }
 }
