@@ -47,7 +47,7 @@ class MemoryAgent:
             context_id = uuid.uuid4().hex
         history = self.turns.setdefault(context_id, [])
         history.append(message["parts"][0]["text"])
-        task = {
+        task: dict[str, Any] = {
             "kind": "task",
             "id": f"task-{uuid.uuid4().hex}",
             "contextId": context_id,
@@ -180,7 +180,7 @@ class Proxy:
                     agent_id="memory-agent", request=request, fastapi_response=Response(), user_api_key_dict=caller
                 )
                 if not isinstance(response, StreamingResponse):
-                    return [json.loads(response.body)]
+                    return [json.loads(bytes(response.body))]
                 frames = [frame async for frame in response.body_iterator]
         finally:
             global_agent_registry.deregister_agent("memory-agent")

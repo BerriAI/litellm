@@ -394,7 +394,7 @@ def _jsonrpc_body(response: _JsonRpcResponse) -> dict[str, object]:
 
 async def _forward_jsonrpc(
     agent_url: str,
-    body: dict[str, object],
+    body: Mapping[str, object],
     extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -422,7 +422,7 @@ async def _foreign_task_refusal(
     method: str | None,
     principal: str | None,
     request_id: str | int | None,
-    extra_headers: Mapping[str, str],
+    extra_headers: Mapping[str, str] | None,
 ) -> JSONResponse | None:
     task_id: Final = named_task_id(params, method)
     if principal is None or task_id is None or not isinstance(agent_url, str):
