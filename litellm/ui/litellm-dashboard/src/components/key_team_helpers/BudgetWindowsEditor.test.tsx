@@ -1,3 +1,4 @@
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, renderWithProviders, screen } from "../../../tests/test-utils";
 import { BudgetWindowsEditor } from "./BudgetWindowsEditor";
@@ -30,5 +31,21 @@ describe("BudgetWindowsEditor", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "+ Add Budget Window" }));
     expect(onChange).toHaveBeenCalledWith([{ budget_duration: "24h", max_budget: null }]);
+  });
+
+  it("offers unused durations when each duration must be unique", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const value = [
+      { budget_duration: "24h", max_budget: 10 },
+      { budget_duration: "30d", max_budget: 200 },
+    ];
+    renderWithProviders(<BudgetWindowsEditor value={value} onChange={onChange} requireUniqueDurations />);
+
+    await user.click(screen.getByRole("button", { name: "+ Add Budget Window" }));
+    expect(onChange).toHaveBeenCalledWith([...value, { budget_duration: "1h", max_budget: null }]);
+
+    await user.click(screen.getAllByRole("combobox")[0]);
+    expect(await screen.findByRole("option", { name: /monthly/i })).toHaveAttribute("aria-disabled", "true");
   });
 });

@@ -939,9 +939,12 @@ describe("TeamInfoView - team settings", () => {
     const user = userEvent.setup({ delay: null });
     const [dailyInput] = await openWindowedTeamEditor(user);
     fireEvent.change(dailyInput, { target: { value: "25" } });
+    await user.click(screen.getByRole("button", { name: "+ Add Budget Window" }));
+    fireEvent.change(screen.getAllByPlaceholderText("Max Budget")[2], { target: { value: "2" } });
     expect(await savedBudgetLimits(user)).toStrictEqual([
       { budget_duration: "24h", max_budget: 25 },
       { budget_duration: "30d", max_budget: 200 },
+      { budget_duration: "1h", max_budget: 2 },
     ]);
   });
 

@@ -2219,7 +2219,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                         t("teams.teamInfo.editForm.budgetWindowsHint"),
                       )}
                     </FieldLabel>
-                    <BudgetWindowsEditor value={teamBudgetLimits} onChange={setTeamBudgetLimits} />
+                    <BudgetWindowsEditor
+                      value={teamBudgetLimits}
+                      onChange={setTeamBudgetLimits}
+                      requireUniqueDurations
+                    />
                   </Field>
 
                   <ModelMaxBudgetField

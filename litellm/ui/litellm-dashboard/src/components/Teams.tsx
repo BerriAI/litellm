@@ -881,7 +881,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
                         t("teams.page.create.fields.budgetWindows.hint"),
                       )}
                     </FieldLabel>
-                    <BudgetWindowsEditor value={budgetLimits} onChange={setBudgetLimits} />
+                    <BudgetWindowsEditor value={budgetLimits} onChange={setBudgetLimits} requireUniqueDurations />
                   </Field>
                   <ModelMaxBudgetField
                     key={`model-max-budget-${routerSettingsKey}`}
