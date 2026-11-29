@@ -58,6 +58,8 @@ Catalog errors use one opaque `Error` with typed causes and JSON Pointer accesso
 
 `model_info.rs` holds types only. The functions over it land with its first caller
 
+`placement.rs` is the router's rule for the shared backend rows: which keys a deployment writes beside the row under its id, which of its `model_info` fields go there, how their `mode` meets the registered one, and which flags a removed deployment takes back. Python's router and the gateway both call it. It is generic over the host's value type and reads the table only through `PlacementSource`. Its field list follows Python's `ModelInfoBase`, and `tests/unit/test_router_model_cost_isolation.py` fails when they drift
+
 `resolve/` holds the catalog's general lookups. Each file is a port of named Python functions and says which. Which rows a call bills, and in which order, is completion_cost's rule and lives in litellm-cost's `candidates`, never here
 
 - `names.rs` builds the seven names `get_model_info` tries for a known provider (`Candidates::potential`)

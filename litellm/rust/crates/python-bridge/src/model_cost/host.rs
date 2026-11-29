@@ -119,6 +119,31 @@ pub(crate) fn known_names(py: Python<'_>) -> PyResult<KnownNames> {
     })
 }
 
+/// The mode of the row a `register_model` write of `key` with this `litellm_provider` merges onto, `None` when it
+/// has none
+pub(crate) fn registration_mode<'py>(
+    py: Python<'py>,
+    key: &str,
+    provider: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let mode = call(py, "registration_mode", (key, provider))?;
+    Ok((!mode.is_none()).then_some(mode))
+}
+
+/// The row a `register_model` write of `key` lands on
+pub(crate) fn registration_key(py: Python<'_>, key: &str) -> PyResult<String> {
+    call(py, "registration_key", (key,))?.extract()
+}
+
+/// `provider`'s own cost map key for `model`, `None` for a provider without one
+pub(crate) fn provider_cost_key(
+    py: Python<'_>,
+    model: &str,
+    provider: &str,
+) -> PyResult<Option<String>> {
+    call(py, "provider_cost_key", (model, provider))?.extract()
+}
+
 pub(crate) fn published(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     Ok(call(py, "published", ())?.cast_into::<PyDict>()?)
 }

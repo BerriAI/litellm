@@ -1,6 +1,7 @@
 mod fetch;
 mod host;
 mod live;
+mod placement;
 mod snapshot;
 mod table;
 
@@ -383,6 +384,41 @@ impl NativeModelCostMap {
             (inputs.cost_map.clone(), applied)
         };
         table::registered_row(py, &cost_map, key, &applied)
+    }
+
+    /// The shared backend rows a deployment of `model` writes `registered` to beside the row under its id, as
+    /// `{key: fields}` in the order they are registered
+    #[pyo3(signature = (model, custom_llm_provider, registered))]
+    fn shared_registrations<'py>(
+        &self,
+        py: Python<'py>,
+        model: &str,
+        custom_llm_provider: Option<&str>,
+        registered: &Bound<'py, PyDict>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        placement::shared_registrations(self, py, model, custom_llm_provider, registered)
+    }
+
+    /// The entries to withdraw shared flags for one at a time, one per backend and set of flags
+    fn distinct_withdrawals<'py>(
+        &self,
+        py: Python<'py>,
+        entries: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        placement::distinct_withdrawals(py, entries)
+    }
+
+    /// The shared rows to write back when `removed` leaves, as `{key: {flag: still true}}`, empty when there is
+    /// nothing to write
+    #[pyo3(signature = (removed, replacement, served))]
+    fn withdrawal<'py>(
+        &self,
+        py: Python<'py>,
+        removed: &Bound<'py, PyAny>,
+        replacement: Option<&Bound<'py, PyAny>>,
+        served: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        placement::withdrawal(self, py, removed, replacement, served)
     }
 
     fn registered_keys(&self) -> Vec<String> {

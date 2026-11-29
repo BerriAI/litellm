@@ -4427,68 +4427,6 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
 
 DEPLOYMENT_SCOPED_PRICING_FIELDS: Final[frozenset[str]] = frozenset({"off_peak_pricing"})
 
-DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
-    {
-        "supports_regex_lookaround",
-        "supports_assistant_prefill",
-        "supports_bedrock_native_structured_output",
-        "supports_bedrock_native_structured_output_by_default",
-        "supports_per_turn_control",
-        "supports_server_side_fallback",
-        "supports_pdf_input",
-        "supports_continuation",
-        "reasoning_modes",
-        "reasoning_contexts",
-    }
-)
-
-DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS: Final[frozenset[str]] = frozenset(
-    {"max_input_tokens", "max_output_tokens", "max_tokens"}
-)
-
-DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
-    {
-        "token_count_framing",
-        "token_count_tool_framing",
-        "token_count_responses_framing",
-        "token_count_responses_tool_framing",
-        "token_count_model",
-    }
-)
-
-SHARED_BACKEND_MODEL_INFO_FIELDS: Final[frozenset[str]] = (
-    frozenset(ModelInfoBase.__required_keys__ | ModelInfoBase.__optional_keys__)
-    - frozenset(CustomPricingLiteLLMParams.model_fields)
-    - DEPLOYMENT_SCOPED_PRICING_FIELDS
-    - DEPLOYMENT_SCOPED_CAPABILITY_FIELDS
-    - DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS
-)
-
-SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset({"supports_box_questions"})
-
-
-def _belongs_on_shared_backend_key(field: str, value: object) -> bool:
-    if field in SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS:
-        return value is True
-    return field in SHARED_BACKEND_MODEL_INFO_FIELDS
-
-
-def shared_backend_model_info(model_info: dict[str, Any]) -> dict[str, Any]:
-    """Return only the fields safe to register under a shared ``{provider}/{model}``
-    key in ``litellm.model_cost``: cost-map schema fields (``ModelInfoBase``) minus
-    per-deployment pricing overrides and deployment-scoped pricing blocks such as
-    ``off_peak_pricing``. Per-deployment metadata (``id``, ``access_via_team_ids``,
-    arbitrary custom keys) never belongs on the shared key; it stays under the
-    deployment's unique model id.
-
-    A ``SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS`` flag reaches the shared key only as
-    ``True``. Its reader checks the deployment's own flag first, so a ``False`` or
-    non-boolean value already applies to its deployment, and on the shared key it would
-    only take the capability away from same-model deployments that set no flag.
-    """
-    return {k: v for k, v in model_info.items() if _belongs_on_shared_backend_key(k, v)}
-
-
 ABOVE_THRESHOLD_COST_KEY_PATTERN: Final = re.compile(r"_above_\d+k?_tokens(?:_batches)?$")
 
 _PRICING_FIELD_EXEMPTIONS: Final[frozenset[str]] = frozenset({"output_vector_size"})
