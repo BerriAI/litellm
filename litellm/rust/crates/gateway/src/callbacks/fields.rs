@@ -293,16 +293,14 @@ fn timing(entries: &CallState) -> AttemptTiming {
     }
 }
 
-/// What the served attempt's route settled the call's cost as. A cache hit cost nothing, and a
-/// stream's price is read off its meter once the stream ended. `None` for a call the route left
-/// unpriced.
+/// What a served call is charged, as its `Charge` holds it. A cache hit cost nothing. `None` for
+/// a call the route left unpriced.
 fn cost(entries: &CallState) -> Option<Cost> {
-    let amount = match entries.attempt.as_ref()?.cost.as_ref()? {
+    let amount = match entries.served()?.charge.cost.as_ref()? {
         Settled::Reported { amount } => Scalar::Float(amount.as_f64()?),
         Settled::Priced(priced) => Scalar::Float(priced.receipt.total),
-        Settled::Metered(meter) => Scalar::Float(meter.settled()?.receipt.total),
         Settled::CacheHit => Scalar::Float(0.0),
-        Settled::Deferred => return None,
+        Settled::Metered(_) | Settled::Deferred => return None,
     };
     Some(Cost {
         response_cost: Some(amount),
@@ -338,7 +336,7 @@ fn read(entries: &CallState, field: Field) -> Option<Value> {
         Field::RateLimitStatuses => entries.rate_limit_statuses.clone(),
         Field::ResponseHeaders => Some(Value::Object(entries.response_headers().clone())),
         Field::Outcome => record(outcome(entries.ended()?)),
-        Field::Usage => record(usage(entries.served()?.usage.as_ref()?)),
+        Field::Usage => record(usage(entries.served()?.charge.usage.as_ref()?)),
         Field::KeyIdentity => record(key_identity(&entries.charged)),
         Field::LoggedKeyIdentity => record(logged_key_identity(entries)),
         Field::Deployment => record(served_deployment(entries)?),
@@ -461,8 +459,8 @@ mod tests {
         record::{EndUserRecord, OrgRecord, ProjectRecord, TeamRecord, UserRecord},
     };
     use litellm_gateway_inference::{
-        ServedCall,
-        record::{self, CallRecord},
+        Charge, ServedCall,
+        record::{self, CallFailure, CallRecord},
     };
     use rstest::rstest;
     use serde_json::json;
@@ -492,35 +490,26 @@ mod tests {
         }
     }
 
-    fn settled_meter(total: Option<f64>) -> litellm_host::interceptors::StreamMeter {
-        let meter = litellm_host::interceptors::StreamMeter::default();
-        if let Some(total) = total {
-            meter.settle(priced(total));
-        }
-        meter
-    }
-
     #[rstest]
     #[case::priced_by_the_route(Some(Settled::Priced(Box::new(priced(0.25)))), Some(0.25))]
-    #[case::a_settled_stream(Some(Settled::Metered(settled_meter(Some(0.5)))), Some(0.5))]
-    #[case::a_stream_that_ended_before_its_usage(Some(Settled::Metered(settled_meter(None))), None)]
     #[case::reported_by_the_provider(
         Some(Settled::Reported { amount: serde_json::Number::from_f64(1.5).unwrap() }),
         Some(1.5)
     )]
     #[case::a_cache_hit(Some(Settled::CacheHit), Some(0.0))]
     #[case::left_to_the_host(Some(Settled::Deferred), None)]
-    #[case::no_attempt_settled(None, None)]
-    fn a_callback_reads_the_cost_the_served_attempts_route_settled(
+    #[case::no_cost_settled(None, None)]
+    fn a_callback_reads_the_cost_a_served_call_is_charged(
         #[case] settled: Option<Settled>,
         #[case] expected: Option<f64>,
     ) {
         let read = on_a_call(|entries| {
-            entries.attempt = Some(litellm_gateway_inference::record::AttemptRecord {
-                cost: settled,
-                ..litellm_gateway_inference::record::AttemptRecord::on(
-                    litellm_gateway_inference::record::test_deployment("d1"),
-                )
+            entries.serve(ServedCall {
+                charge: Charge {
+                    usage: None,
+                    cost: settled,
+                },
+                ..served(None)
             });
             read(entries, Field::Cost)
         });
@@ -663,7 +652,7 @@ mod tests {
             model_group: "claude".to_owned(),
             deployment: litellm_gateway_inference::record::test_deployment("d1"),
             response_id: response_id.map(str::to_owned),
-            usage: None,
+            charge: Charge::default(),
             first_event: None,
         }
     }
@@ -681,7 +670,7 @@ mod tests {
             entries.call_id = Some("call-1".to_owned());
             match served {
                 Some(served) => entries.serve(served),
-                None => entries.fail(),
+                None => entries.fail(CallFailure::ClientDisconnected, None),
             }
             spend_log_id(entries).id
         });
@@ -699,7 +688,7 @@ mod tests {
             entries.release();
             match served {
                 Some(served) => entries.serve(served),
-                None => entries.fail(),
+                None => entries.fail(CallFailure::ClientDisconnected, None),
             }
             input(
                 entries,

@@ -193,6 +193,7 @@ pub fn router(state: AppState, config: &Config) -> Router {
     let inference = middleware::rate_limited(
         litellm_gateway_inference::router(state.inference.clone()),
         state.key_limiter.clone(),
+        state.inference.clone(),
     )
     .route_layer(axum::middleware::from_fn_with_state(
         state.auth(config),

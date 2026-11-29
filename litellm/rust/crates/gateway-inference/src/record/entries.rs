@@ -6,8 +6,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use litellm_gateway_auth_core::record::Label;
 use serde_json::{Map, Value};
 
-use super::{AttemptRecord, RequestFacts, ServedDeployment, ServedMessage};
-use crate::{CallType, ServedCall, headers::Routing, hooks::HeldStream};
+use super::{AttemptRecord, CallFailure, RequestFacts, ServedDeployment, ServedMessage};
+use crate::{
+    CallType, ServedCall,
+    headers::Routing,
+    hooks::{Charge, HeldStream},
+};
 
 const MODEL: &str = "model";
 const STREAM: &str = "stream";
@@ -126,6 +130,8 @@ pub struct CallState {
     pub rate_limit_statuses: Option<Value>,
     response_headers: ResponseHeaders,
     served: Option<ServedCall>,
+    /// What a stream that broke part way had counted.
+    broke: Option<Charge>,
     ended: Option<Ended>,
     routing: Option<Routing>,
     /// The deployment that served the call, which `CallState::routed` writes.
@@ -138,6 +144,7 @@ pub struct CallState {
     /// How the call ended, for a call that ended on an error, whose response names only what
     /// [`CallState::respond_with_error`] was told.
     error_response: Option<ErrorResponse>,
+    pub failure: Option<CallFailure>,
     /// Whether the call's attempts run under a deployment's stream timeout, by the route's own
     /// rule.
     pub stream_timeout: bool,
@@ -181,12 +188,14 @@ impl CallState {
             rate_limit_statuses: None,
             response_headers: ResponseHeaders::default(),
             served: None,
+            broke: None,
             ended: None,
             routing: None,
             served_deployment: None,
             attempt: None,
             failed_attempts: Vec::new(),
             error_response: None,
+            failure: None,
             stream_timeout: false,
             stream_response: false,
             callback_time: Duration::ZERO,
@@ -348,9 +357,18 @@ impl CallState {
         self.ended = Some(Ended::Served);
     }
 
-    pub fn fail(&mut self) {
+    /// The call failed as `failure` says, `charge` being what its stream had counted, if any.
+    pub fn fail(&mut self, failure: CallFailure, charge: Option<Charge>) {
         self.end = Some(SystemTime::now());
+        self.failure = Some(failure);
+        self.broke = charge;
         self.ended = Some(Ended::Failed);
+    }
+
+    /// What a stream that broke part way had counted by then. Nothing is charged for it yet, as
+    /// a failed call writes no spend.
+    pub fn broke(&self) -> Option<&Charge> {
+        self.broke.as_ref()
     }
 
     pub fn served(&self) -> Option<&ServedCall> {
