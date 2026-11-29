@@ -13,7 +13,7 @@ mod checks;
 mod claude_code;
 mod python_enforced;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
@@ -21,6 +21,7 @@ use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::{Auth, Authenticated, Preauthenticated};
 use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, authz::ModelList};
 use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
+use litellm_repositories::SpendLogRepository;
 use litellm_router_core::{Router, registry::DeploymentFilter};
 use serde_json::Value;
 
@@ -35,6 +36,8 @@ pub use checks::Reason;
 pub use python_enforced::{
     Companion, Enforcement, PythonEnforced, Settings as PythonEnforcedSettings,
 };
+
+const FLEET_BUDGET_LOOKUP_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Why the gateway does not serve a request the way the Python proxy would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
@@ -93,6 +96,7 @@ pub struct Admit {
     allowlists: Allowlists,
     auth: Auth<RustRows>,
     end_users: EndUsers,
+    spend_logs: Option<SpendLogRepository>,
     /// How much of a body is read before its caller is authenticated: the proxy's
     /// `max_request_size_mb` when it applies, and never more than the Rust route reads.
     unauthenticated_body_limit: usize,
@@ -177,6 +181,10 @@ impl Admit {
             environment: state.variables.clone(),
             stored,
             auth: state.auth(config),
+            spend_logs: state
+                .spend_logs
+                .as_ref()
+                .map(|logs| logs.repository.clone()),
             end_users: match (&state.auth_store, state.database_unread) {
                 (Some(store), _) => EndUsers::Store(store.clone()),
                 (None, false) => EndUsers::NoDatabase,
@@ -212,6 +220,7 @@ impl Admit {
             allowlists: Allowlists::new(&config.general_settings),
             auth: host::auth::auth(config, None, false),
             end_users: EndUsers::NoDatabase,
+            spend_logs: None,
             unauthenticated_body_limit: MAX_BODY_BYTES,
             config: config.clone(),
             environment: Environment::default(),
@@ -344,6 +353,20 @@ impl Admit {
         (body, Some(fields))
     }
 
+    async fn fleet_budget(&self, caller: &Authenticated<RustRows>) -> Option<Reason> {
+        let repository = self.spend_logs.as_ref()?;
+        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
+            return None;
+        }
+        let configured = tokio::time::timeout(
+            FLEET_BUDGET_LOOKUP_DEADLINE,
+            repository.replication_configured(),
+        )
+        .await;
+        (!matches!(configured, Ok(Ok(false))))
+            .then(|| Reason::new(Refused::Settings, "spend_log_replication"))
+    }
+
     /// The body is read only for a request that passes every other check, and parsed once: an
     /// admitted request carries it parsed, as the [`JsonObject`] the route takes. A refused request
     /// keeps the bytes the client sent and carries nothing more. A JWT is the one caller whose
@@ -444,6 +467,11 @@ impl Admit {
             },
             Err(_) => None,
         };
+        if let Some(caller) = &authenticated
+            && let Some(reason) = self.fleet_budget(caller).await
+        {
+            return Err(refuse(parts, body, reason));
+        }
         if let Some(owed) = authenticated
             .as_ref()
             .and_then(host::auth::caller_owed_sign_in)
@@ -639,6 +667,71 @@ mod tests {
             .err()
             .map(|(_, reason)| (reason.why, reason.over));
         assert_eq!(refused, over.map(|over| (Refused::Credential, over.into())));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn budgeted_messages_go_to_python_once_replication_is_configured_even_with_capture_paused()
+     {
+        let db = keys::Held::holding("sk-virtual", json!({"max_budget": 10.0})).await;
+        let config =
+            Config::from_yaml(&format!("{CONFIG}  disable_budget_reservation: true\n")).unwrap();
+        let admit = Arc::new(Admit {
+            auth: host::auth::auth(
+                &config,
+                Some(Arc::new(AuthStore::new(
+                    keys::memory_cache(),
+                    db.database(),
+                ))),
+                true,
+            ),
+            spend_logs: Some(SpendLogRepository::new(db.database())),
+            ..Admit::over(
+                &config,
+                vec![("claude".to_owned(), Ok(LlmProviders::Anthropic))],
+            )
+        });
+
+        assert!(
+            admit
+                .clone()
+                .admit(messages(&[VIRTUAL_KEY], "claude"))
+                .await
+                .is_ok()
+        );
+        db.insert_named(
+            "LiteLLM_SpendLogReplication",
+            &json!({
+                "id": 1,
+                "region": "eu",
+                "enabled": false,
+                "request_id_hmac_pads": format!("\\x{}", "00".repeat(128)),
+            }),
+        )
+        .await;
+        db.insert_named(
+            "LiteLLM_FleetBudgetSpend",
+            &json!({
+                "request_id": "peer-request",
+                "source_region": "us",
+                "api_key": litellm_gateway_auth_core::Token::new("sk-virtual").hash().as_str(),
+                "spend": 11.0,
+                "startTime": "2026-11-29T08:00:00",
+                "created_at": "2026-11-29T08:00:00",
+                "updated_at": "2026-11-29T08:00:00",
+            }),
+        )
+        .await;
+        let (_, reason) = admit
+            .clone()
+            .admit(messages(&[VIRTUAL_KEY], "claude"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason,
+            Reason::new(Refused::Settings, "spend_log_replication")
+        );
+        assert!(admit.admit(messages(&[MASTER_KEY], "claude")).await.is_ok());
     }
 
     fn messages(headers: &[(&str, &str)], model: &str) -> Request {

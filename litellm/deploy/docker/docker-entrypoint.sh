@@ -27,12 +27,23 @@
 set -eu
 
 usage() {
-    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0" >&2
+    awk '
+        NR == 1 { next }
+        /^#/ {
+            sub(/^# ?/, "")
+            print
+            if (/^  collector[[:space:]]/) {
+                print "  spend-log-replication  python -m litellm.proxy.db.spend_log_replication"
+            }
+            next
+        }
+        { exit }
+    ' "$0" >&2
 }
 
 component="${LITELLM_COMPONENT:-proxy}"
 case "${1:-}" in
-    proxy|gateway|backend|ui|migrations|metrics|collector)
+    proxy|gateway|backend|ui|migrations|metrics|collector|spend-log-replication)
         component="$1"
         shift
         ;;
@@ -115,6 +126,9 @@ os.execvp("litellm", ["litellm", *sys.argv[1:]])' "$@"
         ;;
     collector)
         set -- python -m litellm.proxy.collector "$@"
+        ;;
+    spend-log-replication)
+        set -- python -m litellm.proxy.db.spend_log_replication "$@"
         ;;
     *)
         echo "docker-entrypoint.sh: unknown LITELLM_COMPONENT '$component'" >&2
