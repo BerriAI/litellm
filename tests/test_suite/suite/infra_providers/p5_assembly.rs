@@ -158,6 +158,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_native::sap::PROVIDER_ID,
         litellm_infra_providers_native::watsonx::PROVIDER_ID,
         litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
+        litellm_infra_providers_native::gigachat::PROVIDER_ID,
         litellm_infra_providers_anthropic::PROVIDER_ID,
         litellm_infra_providers_openai::OPENAI_ID,
         litellm_infra_providers_openai::AZURE_ID,
@@ -269,6 +270,7 @@ fn a_second_native_adapter_registers_without_touching_server_providers() {
             litellm_infra_providers_native::sap::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::watsonx::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::gigachat::PROVIDER_ID.to_owned(),
             "another_native".to_owned(),
         ])
     );

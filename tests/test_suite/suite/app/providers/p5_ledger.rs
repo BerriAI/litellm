@@ -240,6 +240,7 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_native::sap::PROVIDER_ID,
         litellm_infra_providers_native::watsonx::PROVIDER_ID,
         litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
+        litellm_infra_providers_native::gigachat::PROVIDER_ID,
     ]);
     let registered: BTreeSet<&str> = registered
         .into_iter()

@@ -21,7 +21,7 @@ use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::aws::AwsAuthConfig;
 use litellm_infra_cloud_auth::ibm_iam::IBM_IAM_ENDPOINT;
 use litellm_infra_cloud_auth::token_http::TokenEgress;
-use litellm_infra_http::Egress;
+use litellm_infra_http::{Egress, TrustRoots};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{
@@ -49,6 +49,8 @@ const AWS_REGION_PARAM: &str = "region";
 const GDC_ID: &str = "gdc";
 const DATABRICKS_ID: &str = "databricks";
 const SAP_ID: &str = "sap";
+const GIGACHAT_ID: &str = litellm_infra_providers_native::gigachat::PROVIDER_ID;
+const GIGACHAT_CA_PARAM: &str = litellm_infra_providers_native::gigachat::PARAM_CA_PEM;
 const SAGEMAKER_ID: &str = litellm_infra_providers_native::sagemaker::PROVIDER_ID;
 const OCI_ID: &str = litellm_infra_providers_native::oci::PROVIDER_ID;
 const WATSONX_IDS: [&str; 2] = [
@@ -520,8 +522,8 @@ impl TokenSource for GdchSource {
 }
 
 /// OAuth client credentials: the access token of the credential's client, for the providers that
-/// take one (SAP AI Core). The credential carries its own token endpoint and secret for every
-/// owner, so there is no host fallback.
+/// take one (SAP AI Core, GigaChat). The credential carries its own token endpoint and secret for
+/// every owner, so there is no host fallback.
 struct ClientCredentialsSource {
     store: Arc<StoredCredentials>,
     identities: CloudIdentities,
@@ -535,7 +537,7 @@ impl TokenSource for ClientCredentialsSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != SAP_ID {
+            if d.provider != SAP_ID && d.provider != GIGACHAT_ID {
                 return Err(refused(row));
             }
             let CredentialPayload::OauthClientCredentials(client) =
@@ -552,19 +554,51 @@ impl TokenSource for ClientCredentialsSource {
                 tracing::error!(credential = %row.id, %error, "an oauth access token cannot be obtained");
                 TokenSourceError("an oauth access token cannot be obtained")
             };
-            let token = self
-                .identities
-                .client_credentials(
-                    &self.egress,
-                    &client.token_endpoint,
-                    &client.client_id,
-                    &secret,
-                    client.scope.as_deref(),
-                )
-                .map_err(token_failed)?
-                .token()
-                .await
-                .map_err(token_failed)?;
+            let token = if d.provider == GIGACHAT_ID {
+                let ca_pem = d.params.provider.get(GIGACHAT_CA_PARAM).map(String::as_str);
+                let egress = match ca_pem {
+                    None => self.egress.clone(),
+                    Some(_) if d.owner_org.is_some() => {
+                        tracing::error!(credential = %row.id, "an organization's gigachat deployment names its own trust roots");
+                        return Err(TokenSourceError(
+                            "an organization's deployment cannot name trust roots",
+                        ));
+                    }
+                    Some(pem) => {
+                        let roots = TrustRoots::from_pem(pem.as_bytes()).map_err(|error| {
+                            tracing::error!(credential = %row.id, %error, "a gigachat trust root bundle is unusable");
+                            TokenSourceError("a trust root bundle is unusable")
+                        })?;
+                        self.egress.clone().with_trust_roots(Arc::new(roots))
+                    }
+                };
+                self.identities
+                    .gigachat(
+                        &egress,
+                        &client.token_endpoint,
+                        &client.client_id,
+                        &secret,
+                        client.scope.as_deref(),
+                        ca_pem,
+                    )
+                    .map_err(token_failed)?
+                    .token()
+                    .await
+                    .map_err(token_failed)?
+            } else {
+                self.identities
+                    .client_credentials(
+                        &self.egress,
+                        &client.token_endpoint,
+                        &client.client_id,
+                        &secret,
+                        client.scope.as_deref(),
+                    )
+                    .map_err(token_failed)?
+                    .token()
+                    .await
+                    .map_err(token_failed)?
+            };
             Ok(ResolvedCredentials::Header {
                 name: HeaderName::from_static("authorization"),
                 value: SecretValue::new(format!("Bearer {}", token.expose())),

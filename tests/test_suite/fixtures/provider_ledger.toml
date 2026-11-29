@@ -937,10 +937,10 @@ crate = "infra-providers-native"
 mode = "native"
 task = "Task 35（E2）"
 tier = "T3"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "needs engine rulings: RqUID header on the token request, per-provider trust roots, host, functions versus tools"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "github"

@@ -13,7 +13,9 @@ use bytes::Bytes;
 use jiff::Timestamp;
 use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_infra_cloud_auth::CloudIdentities;
-use litellm_infra_cloud_auth::client_credentials::{ClientCredentialsAuth, DatabricksM2mAuth};
+use litellm_infra_cloud_auth::client_credentials::{
+    ClientCredentialsAuth, DatabricksM2mAuth, GigaChatAuth,
+};
 use litellm_infra_cloud_auth::gdch::GdchAuth;
 use litellm_infra_cloud_auth::ibm_iam::{IBM_IAM_ENDPOINT, IbmIamAuth};
 use litellm_infra_cloud_auth::token_http::TokenEgress;
@@ -634,4 +636,166 @@ async fn an_oauth_client_identity_is_shared_per_endpoint_client_secret_and_scope
     assert_eq!(first.token().await.unwrap().expose(), "client-token");
     assert_eq!(again.token().await.unwrap().expose(), "client-token");
     assert_eq!(server.requests().len(), 1);
+}
+
+fn gigachat_against(server: &RecordingServer, scope: Option<&str>) -> GigaChatAuth {
+    GigaChatAuth::new(
+        local(),
+        Url::parse(&format!("{}/api/v2/oauth", server.base_url())).unwrap(),
+        "client-1".to_owned(),
+        SecretValue::new(SECRET),
+        scope.map(str::to_owned),
+    )
+    .unwrap()
+}
+
+fn is_uuid(value: &str) -> bool {
+    let groups: Vec<&str> = value.split('-').collect();
+    groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12])
+        && value.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
+}
+
+#[test]
+fn gigachat_request_uses_basic_client_auth_a_fresh_rquid_and_only_the_scope() {
+    let auth = GigaChatAuth::new(
+        public(),
+        Url::parse("https://ngw.acme.test:9443/api/v2/oauth").unwrap(),
+        "client-1".to_owned(),
+        SecretValue::new(SECRET),
+        None,
+    )
+    .unwrap();
+    let request = auth.request().unwrap();
+    assert_eq!(
+        request.uri().to_string(),
+        "https://ngw.acme.test:9443/api/v2/oauth"
+    );
+    let basic = STANDARD.encode(format!("client-1:{SECRET}"));
+    assert_eq!(
+        header(&request, "authorization"),
+        Some(format!("Basic {basic}").as_str())
+    );
+    assert_eq!(
+        header(&request, "content-type"),
+        Some("application/x-www-form-urlencoded")
+    );
+    assert_eq!(
+        form(&request),
+        BTreeMap::from([("scope".to_owned(), "GIGACHAT_API_PERS".to_owned())])
+    );
+    let first = header(&request, "rquid").unwrap().to_owned();
+    assert!(is_uuid(&first), "{first}");
+    let second = auth.request().unwrap();
+    assert_ne!(header(&second, "rquid").unwrap(), first);
+
+    let corp = GigaChatAuth::new(
+        public(),
+        Url::parse("https://ngw.acme.test/api/v2/oauth").unwrap(),
+        "client-1".to_owned(),
+        SecretValue::new(SECRET),
+        Some("GIGACHAT_API_CORP".to_owned()),
+    )
+    .unwrap();
+    assert_eq!(
+        form(&corp.request().unwrap())
+            .get("scope")
+            .map(String::as_str),
+        Some("GIGACHAT_API_CORP")
+    );
+    assert!(!format!("{auth:?}").contains(SECRET));
+}
+
+#[tokio::test]
+async fn gigachat_token_is_kept_until_the_millisecond_expiry_the_answer_names() {
+    let now_ms = Timestamp::now().as_millisecond();
+    for (case, body) in [
+        (
+            "access_token",
+            serde_json::json!({"access_token": "t1", "expires_at": now_ms + 3_600_000}),
+        ),
+        (
+            "tok",
+            serde_json::json!({"tok": "t1", "exp": now_ms + 3_600_000}),
+        ),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(Reply::json(200, &body));
+        let auth = gigachat_against(&server, None);
+        assert_eq!(auth.token().await.unwrap().expose(), "t1", "{case}");
+        assert_eq!(auth.token().await.unwrap().expose(), "t1", "{case}");
+        assert_eq!(server.requests().len(), 1, "{case}");
+        assert!(header_of(&server, "rquid").is_some_and(|id| is_uuid(&id)));
+    }
+
+    let short = RecordingServer::start().await.unwrap();
+    short.queue(Reply::json(
+        200,
+        &serde_json::json!({"access_token": "first", "expires_at": now_ms + 30_000}),
+    ));
+    short.queue(Reply::json(
+        200,
+        &serde_json::json!({"access_token": "second", "expires_at": now_ms + 3_600_000}),
+    ));
+    let auth = gigachat_against(&short, None);
+    assert_eq!(auth.token().await.unwrap().expose(), "first");
+    assert_eq!(auth.token().await.unwrap().expose(), "second");
+    assert_eq!(short.requests().len(), 2);
+}
+
+fn header_of(server: &RecordingServer, name: &str) -> Option<String> {
+    server.requests()[0].header(name).map(str::to_owned)
+}
+
+#[tokio::test]
+async fn gigachat_refuses_an_expired_or_unusable_token_answer() {
+    let now_ms = Timestamp::now().as_millisecond();
+    for body in [
+        serde_json::json!({"access_token": "t", "expires_at": now_ms - 1000}),
+        serde_json::json!({"access_token": "", "expires_at": now_ms + 3_600_000}),
+        serde_json::json!({"expires_at": now_ms + 3_600_000}),
+        serde_json::json!({"access_token": "t", "expires_at": "soon"}),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(Reply::json(200, &body));
+        let error = gigachat_against(&server, None).token().await.unwrap_err();
+        assert!(matches!(error, CloudAuthError::Token(_)), "{body}");
+        assert!(!error.to_string().contains("expires_at"));
+    }
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        401,
+        &serde_json::json!({"access_token": "t", "expires_at": now_ms + 3_600_000}),
+    ));
+    assert!(gigachat_against(&server, None).token().await.is_err());
+}
+
+#[test]
+fn a_gigachat_identity_is_shared_per_endpoint_client_secret_scope_and_trust_roots() {
+    let endpoint = Url::parse("https://ngw.acme.test:9443/api/v2/oauth").unwrap();
+    let identities = CloudIdentities::new();
+    let egress = public();
+    let secret = SecretValue::new(SECRET);
+    let make = |client: &str, scope: Option<&str>, ca_pem: Option<&str>| {
+        identities
+            .gigachat(&egress, &endpoint, client, &secret, scope, ca_pem)
+            .unwrap()
+    };
+    let first = make("client-1", Some("read"), Some("root-a"));
+    assert!(Arc::ptr_eq(
+        &first,
+        &make("client-1", Some("read"), Some("root-a"))
+    ));
+    assert!(!Arc::ptr_eq(
+        &first,
+        &make("client-2", Some("read"), Some("root-a"))
+    ));
+    assert!(!Arc::ptr_eq(
+        &first,
+        &make("client-1", None, Some("root-a"))
+    ));
+    assert!(!Arc::ptr_eq(
+        &first,
+        &make("client-1", Some("read"), Some("root-b"))
+    ));
+    assert!(!Arc::ptr_eq(&first, &make("client-1", Some("read"), None)));
 }

@@ -22,7 +22,7 @@ pub mod ws;
 
 pub use client::{
     ClientIdentity, ClientTimeouts, Egress, HttpClients, HttpConfig, OrgHostnameTargets,
-    OutboundClient, OutboundResponse, PoolKey, TlsProfile,
+    OutboundClient, OutboundResponse, PoolKey, TlsProfile, TrustRoots,
 };
 pub use documents::HttpDocumentFetcher;
 pub use error::{HttpError, PolicyViolation};
