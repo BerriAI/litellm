@@ -126,8 +126,6 @@ _PASCAL_TO_WIRE: Final[Mapping[str, str]] = {
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
-_CONTEXT_SCOPED_METHODS: Final = frozenset({"message/send", "message/stream", "tasks/list"})
-
 
 def _httpx_url(url: object) -> str | httpx.URL:
     if isinstance(url, (str, httpx.URL)):
@@ -934,8 +932,7 @@ async def invoke_agent_a2a(
             }
 
         context_principal: Final = context_scope_principal(litellm_params, user_api_key_dict.api_key)
-        if context_principal is not None and method in _CONTEXT_SCOPED_METHODS and is_str_keyed_dict(params):
-            params = scope_request_params(params, context_principal, method=method)
+        forwarded_params: Final = scope_request_params(params, context_principal, method=method)
 
         # URL is required unless using completion bridge with a provider that derives endpoint from model
         # (e.g., bedrock/agentcore derives endpoint from ARN in model string)
@@ -1056,7 +1053,7 @@ async def invoke_agent_a2a(
             from a2a.compat.v0_3.types import SendMessageRequest
 
             try:
-                message_send_params: Final = _build_message_send_params(_DECODED_JSON.validate_python(params))
+                message_send_params: Final = _build_message_send_params(_DECODED_JSON.validate_python(forwarded_params))
             except (ValidationError, ValueError) as e:
                 return _jsonrpc_error(request_id, -32602, f"Invalid params: {e}")
 
@@ -1109,7 +1106,7 @@ async def invoke_agent_a2a(
             return await _handle_stream_message(
                 api_base=agent_url,
                 request_id=request_id if request_id is not None else "",
-                params=params,
+                params=forwarded_params,
                 litellm_params=forwarded_litellm_params,
                 agent_id=agent.agent_id,
                 metadata=data.get("metadata", {}),
@@ -1134,8 +1131,8 @@ async def invoke_agent_a2a(
         }:
             if not agent_url:
                 return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' has no URL configured", 500)
-            if is_str_keyed_dict(params):
-                params = normalize_request_params(params, served_version, method=method)
+            if is_str_keyed_dict(forwarded_params):
+                params = normalize_request_params(forwarded_params, served_version, method=method)
             if method == "tasks/pushNotificationConfig/set":
                 if not is_str_keyed_dict(params):
                     raise HTTPException(
@@ -1179,9 +1176,6 @@ async def invoke_agent_a2a(
                     result["result"] = normalize_agent_card(card, served_version)
             else:
                 result = normalize_jsonrpc_response(result, served_version, method=method)
-            unscoped_result: Final = unscope_context_ids(result, context_principal)
-            if is_str_keyed_dict(unscoped_result):
-                result = unscoped_result
             from litellm.types.agents import LiteLLMSendMessageResponse
 
             response = LiteLLMSendMessageResponse.from_dict(result, request_id=request_id)
@@ -1191,8 +1185,11 @@ async def invoke_agent_a2a(
                 response=response,
             )
             return JSONResponse(
-                content=(
-                    response.model_dump(mode="json", exclude_none=True) if hasattr(response, "model_dump") else response
+                content=unscope_context_ids(
+                    response.model_dump(mode="json", exclude_none=True)
+                    if hasattr(response, "model_dump")
+                    else response,
+                    context_principal,
                 )
             )
 
