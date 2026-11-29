@@ -1,3 +1,5 @@
+use std::{borrow::Cow, fmt, ops::Range};
+
 use fancy_regex::{NoExpand, Regex};
 
 pub const REDACTED: &str = "REDACTED";
@@ -48,6 +50,83 @@ fn secret_patterns(minimum_custom_key_length: usize) -> String {
     .join("|")
 }
 
+/// Text as it reads with its secrets redacted: the text itself and the ranges of it that are written as `REDACTED`.
+/// The redacted string is only built when something asks for it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Redacted<'a> {
+    text: &'a str,
+    cuts: Vec<Range<usize>>,
+}
+
+impl<'a> Redacted<'a> {
+    /// `text` with `cuts` written as `REDACTED`. The cuts must be in order and apart, inside the text and on its
+    /// character boundaries, which debug builds check.
+    fn new(text: &'a str, cuts: Vec<Range<usize>>) -> Self {
+        debug_assert!(
+            cuts.iter().all(|cut| cut.start <= cut.end
+                && cut.end <= text.len()
+                && text.is_char_boundary(cut.start)
+                && text.is_char_boundary(cut.end)),
+            "a cut lies outside the text or splits a character: {cuts:?}"
+        );
+        debug_assert!(
+            cuts.windows(2).all(|pair| pair[0].end <= pair[1].start),
+            "cuts are out of order or overlap: {cuts:?}"
+        );
+        Self { text, cuts }
+    }
+
+    /// The text with nothing in it redacted.
+    pub fn clean(text: &'a str) -> Self {
+        Self {
+            text,
+            cuts: Vec::new(),
+        }
+    }
+
+    /// Whether nothing in the text was redacted.
+    pub fn is_clean(&self) -> bool {
+        self.cuts.is_empty()
+    }
+
+    /// The text as it was given.
+    pub fn original(&self) -> &'a str {
+        self.text
+    }
+
+    /// The ranges of the original text that are written as `REDACTED`, in order and apart.
+    pub fn cuts(&self) -> &[Range<usize>] {
+        &self.cuts
+    }
+
+    /// The redacted text, borrowed when nothing in it was redacted.
+    pub fn into_cow(self) -> Cow<'a, str> {
+        if self.is_clean() {
+            return Cow::Borrowed(self.text);
+        }
+        Cow::Owned(self.to_string())
+    }
+}
+
+/// Written as the redacted text, so that debugging output never shows what was hidden.
+impl fmt::Debug for Redacted<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.to_string(), formatter)
+    }
+}
+
+impl fmt::Display for Redacted<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut from = 0;
+        for cut in &self.cuts {
+            formatter.write_str(&self.text[from..cut.start])?;
+            formatter.write_str(REDACTED)?;
+            from = cut.end;
+        }
+        formatter.write_str(&self.text[from..])
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SecretRedactor {
     pattern: Regex,
@@ -77,13 +156,24 @@ impl SecretRedactor {
 
     pub fn redact(&self, value: &str) -> String {
         self.try_redact(value)
+            .map(Cow::into_owned)
             .unwrap_or_else(|_| REDACTED.to_owned())
     }
 
-    pub fn try_redact(&self, value: &str) -> fancy_regex::Result<String> {
-        self.pattern
-            .try_replacen(value, 0, NoExpand(REDACTED))
-            .map(|value| value.into_owned())
+    /// `value` with its secrets written as `REDACTED`, borrowed when it holds none.
+    pub fn try_redact<'a>(&self, value: &'a str) -> fancy_regex::Result<Cow<'a, str>> {
+        self.find(value).map(Redacted::into_cow)
+    }
+
+    /// Where `value` holds secrets, as a view over it that writes `REDACTED` over each one. Nothing is copied, and
+    /// a value with no secret in it is written as it is.
+    pub fn find<'a>(&self, value: &'a str) -> fancy_regex::Result<Redacted<'a>> {
+        let cuts = self
+            .pattern
+            .find_iter(value)
+            .map(|found| found.map(|found| found.range()))
+            .collect::<fancy_regex::Result<Vec<_>>>()?;
+        Ok(Redacted::new(value, cuts))
     }
 
     pub fn try_redact_structured(
@@ -93,7 +183,7 @@ impl SecretRedactor {
     ) -> fancy_regex::Result<String> {
         let scrubbed = self.try_redact(value)?;
         if scrubbed != value || key.is_none() {
-            return Ok(scrubbed);
+            return Ok(scrubbed.into_owned());
         }
         let rendered = format!("'{}': '{value}'", key.unwrap_or_default());
         Ok(if self.try_redact(&rendered)? != rendered {
@@ -170,6 +260,159 @@ mod tests {
             SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).redact(input),
             expected
         );
+    }
+
+    /// The view writes what replacing every match in place writes.
+    #[rstest::rstest]
+    #[case::clean("nothing to see here")]
+    #[case::one("key sk-abcdefghijklmnopqrstuvwxyz rejected")]
+    #[case::several("Bearer abcdefghijklmnop and AKIAABCDEFGHIJKLMNOP")]
+    #[case::at_both_ends("sk-abcdefghijklmnopqrstuvwxyz sk-zyxwvutsrqponmlkjihgfedcba")]
+    #[case::multibyte("ключ sk-abcdefghijklmnopqrstuvwxyz ✓")]
+    fn the_view_writes_what_replacing_in_place_writes(#[case] input: &str) {
+        let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH);
+
+        let found = redactor.find(input).unwrap();
+
+        assert_eq!(found.to_string(), replaced(&redactor, input));
+        assert_eq!(found.is_clean(), found.to_string() == input);
+        assert_eq!(found.original(), input);
+    }
+
+    #[rstest::rstest]
+    fn debugging_a_view_shows_only_the_redacted_text() {
+        let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH);
+
+        let found = redactor.find("key sk-abcdefghijklmnopqrstuvwxyz").unwrap();
+
+        assert_eq!(format!("{found:?}"), r#""key REDACTED""#);
+    }
+
+    #[rstest::rstest]
+    fn a_clean_view_borrows_its_text() {
+        let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH);
+
+        assert!(matches!(
+            redactor.find("plain text").unwrap().into_cow(),
+            Cow::Borrowed("plain text")
+        ));
+    }
+
+    /// The redaction every caller got before the view: each match replaced in place.
+    fn replaced(redactor: &SecretRedactor, input: &str) -> String {
+        redactor
+            .pattern
+            .try_replacen(input, 0, NoExpand(REDACTED))
+            .unwrap()
+            .into_owned()
+    }
+
+    /// Pieces of text near and inside every pattern's shape, so that random joins of them reach matches, near
+    /// misses and matches that touch or overlap.
+    const PIECES: &[&str] = &[
+        "sk-",
+        "abcdefghijklmnop",
+        "ABCDEFGHIJKLMNOP",
+        "0123456789",
+        "Bearer ",
+        "Basic ",
+        "bearer\t",
+        "AKIA",
+        "ASIA",
+        "ya29.",
+        "eyJ",
+        "abc.def",
+        ".",
+        "-",
+        "_",
+        "=",
+        "==",
+        ":",
+        ": ",
+        "'",
+        "\"",
+        "{",
+        "}",
+        "[",
+        "]",
+        ",",
+        " ",
+        "\n",
+        "?",
+        "&",
+        "api_key",
+        "api-key",
+        "x-api-key",
+        "key=",
+        "token=",
+        "password",
+        "passwd",
+        "client_secret",
+        "secret_key",
+        "_secret",
+        "authorization",
+        "Authorization",
+        "null",
+        "None",
+        "true",
+        "***",
+        "://",
+        "user:pass@",
+        "postgres",
+        "https://host/a?sig=",
+        "AIza",
+        "dapi",
+        "x-ak-",
+        "litellm.api_key",
+        "private_key",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----END RSA PRIVATE KEY-----",
+        "master_key",
+        "database_url",
+        "access_token",
+        "\"type\": \"service_account\"",
+        "ключ",
+        "✓",
+    ];
+
+    /// Compiling the patterns takes longer than matching, so the generated cases share one redactor.
+    static REDACTOR: std::sync::LazyLock<SecretRedactor> =
+        std::sync::LazyLock::new(|| SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH));
+
+    fn text() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let piece = prop_oneof![
+            4 => proptest::sample::select(PIECES).prop_map(str::to_owned),
+            1 => "[ -~]{0,12}",
+        ];
+        proptest::collection::vec(piece, 0..16).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn the_view_matches_replacing_in_place_on_any_text(input in text()) {
+            let redactor = &*REDACTOR;
+
+            proptest::prop_assert_eq!(redactor.find(&input).unwrap().to_string(), replaced(redactor, &input));
+        }
+    }
+
+    /// Field values and messages from the gateway's own logs, written by the perf harness against a mock provider.
+    #[rstest::rstest]
+    fn the_view_matches_replacing_in_place_on_logged_text() {
+        let corpus: Vec<String> =
+            serde_json::from_str(include_str!("../tests/data/log_corpus.json")).unwrap();
+        let redactor = &*REDACTOR;
+
+        for text in &corpus {
+            assert_eq!(
+                redactor.find(text).unwrap().to_string(),
+                replaced(redactor, text),
+                "{text}"
+            );
+        }
     }
 
     #[test]
