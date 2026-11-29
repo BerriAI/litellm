@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// The `litellm` module settings the logger reads.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Settings {
     /// `prometheus_emit_stream_label`: whether series are labelled with whether the call streamed.
     #[serde(default)]
@@ -195,7 +195,7 @@ impl<'de> Deserialize<'de> for LabelValues {
 }
 
 /// The fields of `UserAPIKeyLabelValues`.
-const ENUM_FIELDS: [&str; 37] = [
+const ENUM_FIELDS: [&str; 39] = [
     "end_user",
     "user",
     "user_email",
@@ -227,6 +227,8 @@ const ENUM_FIELDS: [&str; 37] = [
     "stream",
     "org_id",
     "org_alias",
+    "customer_org_id",
+    "customer_org_alias",
     "mcp_tool_name",
     "mcp_server_name",
     "service_tier",
