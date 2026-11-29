@@ -32,7 +32,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
-from litellm.litellm_core_utils.deployment_pricing_currency import DEPLOYMENT_PRICE_ENTRY_METADATA
+from litellm.litellm_core_utils.deployment_pricing_currency import DEPLOYMENT_PRICE_ENTRY_METADATA, detached_price_entry
 from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
@@ -64,7 +64,7 @@ from litellm.types.router import (
     LiteLLM_Params,
     validate_litellm_params_strictly,
 )
-from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN, LlmProviders
+from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN, CustomPricingLiteLLMParams, LlmProviders
 from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
@@ -698,7 +698,10 @@ def _stamp_selected_price_entry(
     metadata: MutableMapping[str, object],  # mutable-ok: the attempt's metadata bucket, shaped in place
 ) -> None:
     """Hold the selected deployment's USD prices on this attempt when they carry a currency record, and drop any
-    entry an earlier attempt (a fallback or retry to another deployment) left behind."""
+    entry an earlier attempt (a fallback or retry to another deployment) left behind. A held attempt's stamped
+    ``model_info`` also carries a detached copy of the prices the deployment's litellm_params set: the call's params
+    repeat them under the request's own, and per-call pricing reads them there to tell a repeated deployment price
+    from a request override."""
     from litellm.router_python_host import python_host
     from litellm.router_rust.surface.registry import selected_price_entry
 
@@ -707,8 +710,22 @@ def _stamp_selected_price_entry(
         if isinstance(held, MutableMapping) and DEPLOYMENT_PRICE_ENTRY_METADATA in held:
             held.pop(DEPLOYMENT_PRICE_ENTRY_METADATA)
     price_entry: Final = selected_price_entry(python_host, deployment, kwargs)
-    if price_entry is not None:
-        metadata[DEPLOYMENT_PRICE_ENTRY_METADATA] = dict(price_entry)
+    if price_entry is None:
+        return
+    deployment_params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    own_prices: Final = detached_price_entry(
+        {
+            field: price
+            for field, price in deployment_params.items()
+            if field in CustomPricingLiteLLMParams.model_fields and price is not None
+        }
+    )
+    metadata.update(
+        {
+            DEPLOYMENT_PRICE_ENTRY_METADATA: dict(price_entry),
+            "model_info": {**(as_str_mapping(metadata.get("model_info")) or {}), **own_prices},
+        }
+    )
 
 
 def update_kwargs_with_deployment(

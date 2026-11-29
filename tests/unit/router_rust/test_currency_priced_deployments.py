@@ -1218,6 +1218,7 @@ def _routed_chat_bill(
     prompt_tokens: int = 1000,
     cached_tokens: int = 0,
     service_tier: str | None = None,
+    deployment_ids: tuple[str, ...] = ("chat-deployment",),
 ) -> float:
     from datetime import datetime
 
@@ -1225,9 +1226,11 @@ def _routed_chat_bill(
     from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
     from litellm.types.utils import PromptTokensDetailsWrapper
 
-    served: Final = _served(router, "chat-deployment")
+    served: Final = _served(router, deployment_ids[-1])
     kwargs: Final[dict[str, object]] = {**request_prices, "metadata": {}}
-    update_kwargs_with_deployment(shaping, served.to_json(exclude_none=True), kwargs, usage=None)
+    for deployment_id in deployment_ids:
+        shaped = _served(router, deployment_id).to_json(exclude_none=True)
+        update_kwargs_with_deployment(shaping, shaped, kwargs, usage=None)
     params: Final = {**served.litellm_params.model_dump(exclude_none=True), **kwargs}
     logging_obj: Final = Logging(
         model="held-chat",
@@ -1874,3 +1877,137 @@ def test_an_unknown_threshold_spelling_an_unauthorized_request_keeps_prices_noth
     assert request == unknown
     cost: Final = _routed_chat_bill(router, request, prompt_tokens=300000, service_tier=requested_tier)
     assert cost == pytest.approx(billed)
+
+
+def _priority_deployment(
+    deployment_id: str, entered: dict[str, object], currency: str, rate: str, in_model_info: bool
+) -> dict[str, object]:
+    marker: Final = {"pricing_currency": currency, "usd_per_currency_unit": rate}
+    return {
+        "model_name": "held-chat",
+        "litellm_params": {
+            "model": "openai/held-chat",
+            "api_key": "sk-test",
+            **({"cache_read_input_token_cost": 1e-07} if in_model_info else entered),
+            **marker,
+        },
+        "model_info": {"id": deployment_id, **(entered if in_model_info else {})},
+    }
+
+
+_PRIORITY_PRICES_ENTERED: Final = {
+    "EUR": ("2", 2.5e-06, 5e-06, 3.5e-05, 7e-05),
+    "HUF": ("0.001", 0.005, 0.01, 0.07, 0.14),
+}
+
+
+@pytest.mark.parametrize("requested_tier", ["priority", "fast"])
+@pytest.mark.parametrize("in_model_info", [False, True], ids=["litellm-params", "model-info"])
+@pytest.mark.parametrize("currency", ["EUR", "HUF"])
+@pytest.mark.parametrize(
+    ("request_prices", "billed"),
+    [
+        pytest.param(
+            {"input_cost_per_token_priority": 9e-06, "output_cost_per_token_priority": 9e-06},
+            300000 * 9e-06 + 500 * 9e-06,
+            id="request-tier-rate",
+        ),
+        pytest.param(
+            {"input_cost_per_token_priority": 5e-06, "output_cost_per_token_priority": 1e-05},
+            300000 * 5e-06 + 500 * 1e-05,
+            id="request-tier-rate-equal-to-the-deployment-rate",
+        ),
+        pytest.param({}, 300000 * 7e-05 + 500 * 1.4e-04, id="no-request-prices"),
+    ],
+)
+def test_a_request_tier_rate_outranks_the_tier_threshold_a_deployment_saved_in_another_currency(
+    monkeypatch, requested_tier, in_model_info, currency, request_prices, billed
+):
+    rate, base_in, base_out, threshold_in, threshold_out = _PRIORITY_PRICES_ENTERED[currency]
+    entered: Final = {
+        "input_cost_per_token_priority": base_in,
+        "output_cost_per_token_priority": base_out,
+        "input_cost_per_token_above_272k_tokens_priority": threshold_in,
+        "output_cost_per_token_above_272k_tokens_priority": threshold_out,
+    }
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _service_tier_catalog("priority"))
+    router: Final = Router(
+        model_list=[_priority_deployment("chat-deployment", entered, currency, rate, in_model_info)]
+    )
+
+    cost: Final = _routed_chat_bill(router, request_prices, prompt_tokens=300000, service_tier=requested_tier)
+
+    assert cost == pytest.approx(billed)
+
+
+def test_a_fallback_to_an_unmarked_deployment_carries_no_held_or_copied_prices_from_the_first_attempt(monkeypatch):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _service_tier_catalog("priority"))
+    marked: Final = _chat_deployment({**_PRIORITY_BASE, **_OWN_272K_PRIORITY_THRESHOLD}, {})
+    unmarked: Final = {
+        "model_name": "held-chat",
+        "litellm_params": {"model": "openai/held-chat", "api_key": "sk-test", "input_cost_per_token": 3e-06},
+        "model_info": {"id": "unmarked-deployment"},
+    }
+    router: Final = Router(model_list=[marked, unmarked])
+    request: Final = {"input_cost_per_token_priority": 9e-06, "output_cost_per_token_priority": 9e-06}
+
+    after_fallback: Final = _routed_chat_bill(
+        router,
+        request,
+        prompt_tokens=300000,
+        service_tier="priority",
+        deployment_ids=("chat-deployment", "unmarked-deployment"),
+    )
+    alone: Final = _routed_chat_bill(
+        router, request, prompt_tokens=300000, service_tier="priority", deployment_ids=("unmarked-deployment",)
+    )
+
+    assert after_fallback == pytest.approx(alone)
+
+
+def test_a_request_price_equal_to_one_in_another_buckets_model_info_still_overrides_the_held_prices(monkeypatch):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _OFF_PEAK_CATALOG)
+    router: Final = Router(model_list=[_chat_deployment(_DEPLOYMENT_TOKENS, {})])
+    stale_bucket: Final = {"model_info": {"id": "chat-deployment", "input_cost_per_token": 9e-06}}
+
+    cost: Final = _routed_chat_bill(router, {"input_cost_per_token": 9e-06, "litellm_metadata": stale_bucket})
+
+    assert cost == pytest.approx(1000 * 9e-06 + 500 * 6e-06)
+
+
+_DECISIONS_TOKEN_RATES_CATALOG: Final = {
+    **_CATALOG_TOKENS,
+    "input_cost_per_token_decisions": 5e-05,
+    "output_cost_per_token_decisions": 1e-04,
+}
+
+
+@pytest.mark.parametrize("in_model_info", [False, True], ids=["litellm-params", "model-info"])
+@pytest.mark.parametrize(
+    ("deployment_prices", "request_prices", "billed"),
+    [
+        pytest.param(_DEPLOYMENT_TOKENS, _DEPLOYMENT_TOKENS, 0.006, id="request-tokens-equal-to-the-deployment-ones"),
+        pytest.param(
+            {"input_cost_per_token": 3e-06},
+            {"output_cost_per_token": 2e-06},
+            1000 * 3e-06 + 500 * 2e-06,
+            id="request-output-equal-to-the-catalog-plain-rate",
+        ),
+        pytest.param({}, _CATALOG_TOKENS, 0.002, id="request-tokens-equal-to-the-catalog-plain-rates"),
+        pytest.param({}, _REQUEST_TOKENS, 0.0135, id="request-tokens-over-the-catalog-decisions-rates"),
+    ],
+)
+def test_a_routed_decisions_call_bills_its_request_token_rates_over_the_held_decisions_rates(
+    monkeypatch, in_model_info, deployment_prices, request_prices, billed
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "parallel_ai/held-decider",
+        {"litellm_provider": "parallel_ai", "mode": "decisions", **_DECISIONS_TOKEN_RATES_CATALOG},
+    )
+    deployment: Final = (
+        _decider("eur-decider", {}, deployment_prices) if in_model_info else _decider("eur-decider", deployment_prices)
+    )
+    router: Final = Router(model_list=[deployment])
+
+    assert _routed_decisions_cost(_shaped_deployments(router, "eur-decider"), request_prices) == pytest.approx(billed)

@@ -41,16 +41,30 @@ def _registered_row(model_id: str) -> Mapping[str, object] | None:
 _NO_PRICES: Final[Mapping[str, object]] = {}
 
 
-def held_price_entry(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
-    """The USD price entry the router took from the selected deployment when it shaped this call, if it took one."""
+def _held_metadata(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+    """The metadata bucket the router stamped this call's held price entry into, if it held one."""
     for metadata_key in ("litellm_metadata", "metadata"):
         metadata = kwargs.get(metadata_key)
         if not isinstance(metadata, Mapping):
             continue
-        entry = _STR_MAPPING.validate_python(metadata).get(DEPLOYMENT_PRICE_ENTRY_METADATA)
-        if isinstance(entry, Mapping):
-            return _STR_MAPPING.validate_python(entry)
+        bucket = _STR_MAPPING.validate_python(metadata)
+        if isinstance(bucket.get(DEPLOYMENT_PRICE_ENTRY_METADATA), Mapping):
+            return bucket
     return None
+
+
+def held_price_entry(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+    """The USD price entry the router took from the selected deployment when it shaped this call, if it took one."""
+    metadata: Final = _held_metadata(kwargs)
+    return None if metadata is None else _STR_MAPPING.validate_python(metadata[DEPLOYMENT_PRICE_ENTRY_METADATA])
+
+
+def _held_deployment_prices(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """The routed deployment's own prices the router stamped beside a held entry, in that entry's bucket's
+    ``model_info``, so a ``model_info`` another bucket carries cannot stand in for them."""
+    metadata: Final = _held_metadata(kwargs)
+    model_info: Final = None if metadata is None else metadata.get("model_info")
+    return _STR_MAPPING.validate_python(model_info) if isinstance(model_info, Mapping) else _NO_PRICES
 
 
 def held_price_model_info(
@@ -93,7 +107,7 @@ def per_call_model_info(
     registered: Final = (
         held if held is not None else _registered_row(str(deployment["id"])) if deployment is not None else None
     )
-    own: Final = deployment if held is not None and deployment is not None else _NO_PRICES
+    own: Final = _held_deployment_prices(kwargs) if held is not None else _NO_PRICES
     custom: Final = {
         field: kwargs[field]
         for field in CustomPricingLiteLLMParams.model_fields
