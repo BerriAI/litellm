@@ -32,25 +32,32 @@ def _get_agent_tracer() -> Tracer:
         for logger in litellm_logging._in_memory_loggers  # pyright: ignore[reportPrivateUsage]  # shared callback cache
         if isinstance(logger, (OpenTelemetry, OpenTelemetryV2))
     )
-    for configured in (
-        *litellm.callbacks,
-        *litellm.success_callback,
-        *litellm._async_success_callback,  # pyright: ignore[reportPrivateUsage]  # shared logging registry
-    ):
+
+    def resolve_tracer(configured: object) -> Tracer | None:
         if isinstance(configured, (OpenTelemetry, OpenTelemetryV2)):
             return configured.tracer
         if not isinstance(configured, str):
-            continue
+            return None
         cached: Final = next((logger for logger in cached_loggers if logger.callback_name == configured), None)
         if cached is not None:
             return cached.tracer
         if configured not in ("otel", "lens") and configured not in PRESET_BY_CALLBACK:
-            continue
+            return None
         callback: Final = litellm_logging.init_custom_logger_compatible_class(
             configured, internal_usage_cache=None, llm_router=None
         )
         if isinstance(callback, (OpenTelemetry, OpenTelemetryV2)):
             return callback.tracer
+        return None
+
+    configured_callbacks: Final = (
+        *litellm.callbacks,
+        *litellm.success_callback,
+        *litellm._async_success_callback,  # pyright: ignore[reportPrivateUsage]  # shared logging registry
+    )
+    for tracer in map(resolve_tracer, configured_callbacks):
+        if tracer is not None:
+            return tracer
     if cached_loggers:
         return cached_loggers[0].tracer
     return trace.get_tracer("litellm")
