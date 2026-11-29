@@ -12,9 +12,9 @@ The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM
 
 import json
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
-from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -26,7 +26,6 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, require_get
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
-from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
@@ -38,6 +37,12 @@ from litellm.proxy.a2a.version_convert import (
     normalize_jsonrpc_response,
     normalize_request_params,
     normalize_stream_event,
+)
+from litellm.proxy.agent_endpoints.a2a_push import (
+    push_router,
+    restore_client_push_configs,
+    seal_push_config,
+    seal_task_push_config,
 )
 from litellm.proxy.agent_endpoints.databricks_oauth import (
     AgentBackendAuth,
@@ -57,7 +62,7 @@ from litellm.proxy.utils import ProxyLogging, get_custom_url
 from litellm.types.utils import all_litellm_params
 
 if TYPE_CHECKING:
-    from a2a.compat.v0_3.types import MessageSendParams
+    from a2a.compat.v0_3.types import MessageSendParams, PushNotificationConfig
 
     from litellm.types.agents import AgentResponse
 
@@ -187,17 +192,20 @@ def _served_version(agent: "AgentResponse", request: Request, original_method: s
     return "1.0" if request.headers.get("a2a-version", "").startswith("1.") else "0.3"
 
 
-def _validate_push_notification_url(url: str) -> None:
-    parsed: Final = urlparse(url)
-    if parsed.scheme != "https":
-        raise HTTPException(
-            status_code=400,
-            detail="Push notification URL must use HTTPS",
-        )
+def _with_sealed_push_config(
+    params: object, seal: Callable[["PushNotificationConfig"], "PushNotificationConfig"]
+) -> object:
     try:
-        validate_url(url)
-    except (SSRFError, ValueError) as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        built: Final = _build_message_send_params(params)
+    except (ValidationError, ValueError):
+        return params
+    configuration: Final = built.configuration
+    if configuration is None or configuration.push_notification_config is None:
+        return params
+    sealed: Final = configuration.model_copy(
+        update={"push_notification_config": seal(configuration.push_notification_config)}
+    )
+    return built.model_copy(update={"configuration": sealed}).model_dump(mode="json", exclude_none=True)
 
 
 def _caller_identity_headers(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
@@ -899,6 +907,12 @@ async def invoke_agent_a2a(
             raise denial
 
         user_api_key_dict.invoked_agent_id = agent.agent_id
+        seal: Final = partial(
+            seal_push_config,
+            agent_id=agent.agent_id,
+            key_hash=user_api_key_dict.api_key,
+            push_url=get_custom_url(str(request.base_url), route=f"a2a/{agent.agent_id}/push"),
+        )
         strict_policy: Final = agent.identity_managed or bool(user_api_key_dict.requires_fresh_policy)
         user_api_key_auth_for_call: Final = await AgentRequestHandler.personal_key_agent_billing_auth(
             user_api_key_dict, agent.agent_id, strict=strict_policy
@@ -1032,6 +1046,9 @@ async def invoke_agent_a2a(
                 _existing_guardrails = [_existing_guardrails]
             data["guardrails"] = _existing_guardrails + [g for g in _agent_guardrails if g not in _existing_guardrails]
 
+        if method in ("message/send", "message/stream"):
+            params = _with_sealed_push_config(params, seal)
+
         # Route through SDK functions
         if method == "message/send":
             from litellm.a2a_protocol import asend_message
@@ -1133,21 +1150,7 @@ async def invoke_agent_a2a(
                         status_code=400,
                         detail="params must be an object",
                     )
-                push_config: Final = params.get("pushNotificationConfig", {})
-                if not is_str_keyed_dict(push_config):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="pushNotificationConfig must be an object",
-                    )
-                for callback_url in (params.get("url"), push_config.get("url")):
-                    if not callback_url:
-                        continue
-                    if not isinstance(callback_url, str):
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Push notification URL must be a string",
-                        )
-                    _validate_push_notification_url(callback_url)
+                params = seal_task_push_config(params, seal)
             forward_body: dict[str, object] = {
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -1169,7 +1172,9 @@ async def invoke_agent_a2a(
                         interfaces[0]["url"] = proxy_url
                     result["result"] = normalize_agent_card(card, served_version)
             else:
-                result = normalize_jsonrpc_response(result, served_version, method=method)
+                result = restore_client_push_configs(
+                    normalize_jsonrpc_response(result, served_version, method=method), user_api_key_dict.api_key
+                )
             from litellm.types.agents import LiteLLMSendMessageResponse
 
             response = LiteLLMSendMessageResponse.from_dict(result, request_id=request_id)
@@ -1230,3 +1235,4 @@ async def invoke_agent_a2a(
 
 
 router.include_router(jsonrpc_router)
+router.include_router(push_router)

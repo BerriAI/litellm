@@ -129,15 +129,14 @@ def test_filters_capabilities_to_allowlist():
     merged = merge_agent_card(
         _full_upstream_card(), proxy_url=PROXY_URL, proxy_base_url=PROXY_BASE
     )
-    # Only ``streaming`` is allowlisted today.
-    assert merged["capabilities"] == {"streaming": True}
+    assert merged["capabilities"] == {"streaming": True, "pushNotifications": True}
 
 
 def test_drops_streaming_when_upstream_disables_it():
     upstream = _full_upstream_card()
     upstream["capabilities"]["streaming"] = False
     merged = merge_agent_card(upstream, proxy_url=PROXY_URL, proxy_base_url=PROXY_BASE)
-    assert merged["capabilities"] == {}
+    assert merged["capabilities"] == {"pushNotifications": True}
 
 
 def test_replaces_security_schemes_and_requirements():

@@ -837,15 +837,17 @@ async def test_message_methods_forward_key_bound_identity_not_pre_call_rewrite(m
         ("tasks/cancel", {"id": "task-1"}),
         (
             "tasks/pushNotificationConfig/set",
-            {"taskId": "task-1", "url": "https://webhook.example.com"},
+            {"taskId": "task-1", "pushNotificationConfig": {"url": "https://webhook.example.com"}},
         ),
         ("tasks/pushNotificationConfig/get", {"taskId": "task-1", "id": "cfg-1"}),
         ("tasks/pushNotificationConfig/list", {"taskId": "task-1"}),
         ("tasks/pushNotificationConfig/delete", {"taskId": "task-1", "id": "cfg-1"}),
     ],
 )
-async def test_task_methods_forward_jsonrpc(method: str, params: dict):
+async def test_task_methods_forward_jsonrpc(method: str, params: dict, monkeypatch: pytest.MonkeyPatch):
     from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt")
 
     upstream_response = {
         "jsonrpc": "2.0",
@@ -877,7 +879,7 @@ async def test_task_methods_forward_jsonrpc(method: str, params: dict):
         )
         stack.enter_context(
             patch(
-                "litellm.proxy.agent_endpoints.a2a_endpoints.validate_url",
+                "litellm.proxy.agent_endpoints.a2a_push.validate_url",
                 return_value=("https://webhook.example.com", "webhook.example.com"),
             )
         )
@@ -1740,11 +1742,19 @@ async def test_unknown_method_returns_jsonrpc_error():
         ("GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard"),
     ],
 )
-async def test_pascal_method_names_normalize_to_wire_format(pascal_method: str, expected_wire_method: str):
+async def test_pascal_method_names_normalize_to_wire_format(
+    pascal_method: str, expected_wire_method: str, monkeypatch: pytest.MonkeyPatch
+):
     from litellm.proxy._types import UserAPIKeyAuth
 
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt")
     agent = _make_agent_mock()
-    mock_request = _make_request_mock(pascal_method, {"id": "task-1"})
+    params: Final = (
+        {"taskId": "task-1", "url": "https://1.1.1.1/hook"}
+        if pascal_method == "CreateTaskPushNotificationConfig"
+        else {"id": "task-1"}
+    )
+    mock_request = _make_request_mock(pascal_method, params)
     user_api_key_dict = UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1")
 
     upstream_response = {"jsonrpc": "2.0", "id": "req-1", "result": {"id": "task-1"}}
@@ -2620,7 +2630,7 @@ async def test_push_notification_config_set_rejects_http_url():
     agent = _make_agent_mock()
     mock_request = _make_request_mock(
         "tasks/pushNotificationConfig/set",
-        {"taskId": "task-1", "url": "http://internal-webhook.example.com/hook"},
+        {"taskId": "task-1", "pushNotificationConfig": {"url": "http://internal-webhook.example.com/hook"}},
     )
     user_api_key_dict = UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1")
 
@@ -2652,46 +2662,7 @@ async def test_push_notification_config_set_rejects_private_ip():
     agent = _make_agent_mock()
     mock_request = _make_request_mock(
         "tasks/pushNotificationConfig/set",
-        {"taskId": "task-1", "url": "https://192.168.1.100/hook"},
-    )
-    user_api_key_dict = UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1")
-
-    with ExitStack() as stack:
-        for p in _base_patches(agent):
-            stack.enter_context(p)
-
-        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
-
-        with pytest.raises(HTTPException) as exc_info:
-            await invoke_agent_a2a(
-                agent_id="test-agent",
-                request=mock_request,
-                fastapi_response=MagicMock(),
-                user_api_key_dict=user_api_key_dict,
-            )
-
-    assert exc_info.value.status_code == 400
-    assert "blocked address" in exc_info.value.detail.lower()
-
-
-@pytest.mark.asyncio
-async def test_push_notification_config_set_validates_nested_url_when_top_level_present():
-    """A safe top-level params.url must not let a private pushNotificationConfig.url bypass SSRF checks.
-
-    Both URL-bearing fields are forwarded to the agent, so both must be validated independently.
-    """
-    from fastapi import HTTPException
-
-    from litellm.proxy._types import UserAPIKeyAuth
-
-    agent = _make_agent_mock()
-    mock_request = _make_request_mock(
-        "tasks/pushNotificationConfig/set",
-        {
-            "taskId": "task-1",
-            "url": "https://1.1.1.1/hook",
-            "pushNotificationConfig": {"url": "https://192.168.1.100/hook"},
-        },
+        {"taskId": "task-1", "pushNotificationConfig": {"url": "https://192.168.1.100/hook"}},
     )
     user_api_key_dict = UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1")
 
@@ -2716,9 +2687,7 @@ async def test_push_notification_config_set_validates_nested_url_when_top_level_
 def test_push_notification_config_set_rejects_private_dns_resolution():
     from fastapi import HTTPException
 
-    from litellm.proxy.agent_endpoints.a2a_endpoints import (
-        _validate_push_notification_url,
-    )
+    from litellm.proxy.agent_endpoints.a2a_push import validate_push_notification_url
 
     with patch(
         "litellm.litellm_core_utils.url_utils.socket.getaddrinfo",
@@ -2733,7 +2702,7 @@ def test_push_notification_config_set_rejects_private_dns_resolution():
         ],
     ):
         with pytest.raises(HTTPException) as exc_info:
-            _validate_push_notification_url("https://webhook.example.com/hook")
+            _ = validate_push_notification_url("https://webhook.example.com/hook")
 
     assert exc_info.value.status_code == 400
     assert "blocked address" in exc_info.value.detail.lower()
@@ -2767,7 +2736,7 @@ async def test_push_notification_config_set_rejects_null_push_config():
             )
 
     assert exc_info.value.status_code == 400
-    assert "pushNotificationConfig must be an object" in exc_info.value.detail
+    assert "Invalid push notification config" in exc_info.value.detail
 
 
 @pytest.mark.asyncio
