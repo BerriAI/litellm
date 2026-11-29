@@ -31,9 +31,10 @@ const CACHE_OFF: &str = "Cache OFF";
 ///   budget. `BACKGROUND_INTERACTION_COST_POLLING_ENABLED` is a variable `Environment` does not
 ///   read, so admit cannot see it, but it only reaches background Responses jobs, which this
 ///   route never serves.
-/// - `end_user_max_budget` and `window_resets`: none. `host/auth` declines any key with a team,
-///   owner, budget or access group and any end user whose row holds a budget, so only the master
-///   key or a bare key is served, for nobody or for an end user that holds no budget.
+/// - `end_user_max_budget` and `window_resets`: none. `host/auth` and `admit` send to Python any
+///   key with a team, owner, budget or access group, any JWT whose user, team or membership holds
+///   a budget, and any end user whose row holds a budget, so no served caller has a budget window
+///   or an end user that holds a budget.
 /// - `batch_accounting`: false. `/v1/messages` is the only route served, and it runs no batch.
 /// - `response` and `kwargs_response_cost`: none. The gateway builds no logging payload yet, and
 ///   the cost comes from `Field::Cost`, which the served attempt's settled cost fills.
@@ -198,7 +199,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
         start_time: Moment::of(served.start)?,
         end_time: Moment::of(served.end)?,
         completion_start_time: Moment::of(served.call.first_event.unwrap_or(served.end))?,
-        usage: served.call.usage.as_ref(),
+        usage: served.call.charge.usage.as_ref(),
         metadata: Metadata {
             user_api_key: charged.key_hash.as_deref(),
             user_api_key_hash: charged.key_hash.as_deref(),
@@ -271,6 +272,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use litellm_gateway_inference::Charge;
 
     fn deployment() -> Arc<Deployment> {
         let spec = DeploymentSpec {
@@ -295,16 +297,19 @@ mod tests {
             model_group: "claude".to_owned(),
             deployment: deployment(),
             response_id: Some("msg_1".to_owned()),
-            usage: Some(ChatCompletionsUsage {
-                prompt_tokens: 108,
-                completion_tokens: 14,
-                total_tokens: 122,
-                prompt_tokens_details: Some(PromptTokensDetails {
-                    cached_tokens: Some(100),
-                    ..PromptTokensDetails::default()
+            charge: Charge {
+                usage: Some(ChatCompletionsUsage {
+                    prompt_tokens: 108,
+                    completion_tokens: 14,
+                    total_tokens: 122,
+                    prompt_tokens_details: Some(PromptTokensDetails {
+                        cached_tokens: Some(100),
+                        ..PromptTokensDetails::default()
+                    }),
+                    ..ChatCompletionsUsage::default()
                 }),
-                ..ChatCompletionsUsage::default()
-            }),
+                cost: None,
+            },
             first_event,
         }
     }

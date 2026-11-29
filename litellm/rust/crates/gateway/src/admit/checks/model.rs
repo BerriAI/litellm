@@ -56,9 +56,13 @@ const OFF_BY_DEFAULT_PARAMS: [&str; 4] = [
 /// `ModelInfo.member_auto_router`, which `/model/new` stores as `false`, its default.
 const OFF_BY_DEFAULT_MODEL_INFO: [&str; 1] = ["member_auto_router"];
 
-pub(super) fn model(admit: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
+pub(in crate::admit) fn model(
+    admit: &Admit,
+    fields: &Map<String, Value>,
+    team_id: Option<&str>,
+) -> Option<Reason> {
     let model = fields.get("model").and_then(Value::as_str)?;
-    let Some(reached) = admit.router.reach(model) else {
+    let Some(reached) = admit.router.reach_for_team(model, team_id) else {
         return Some(Reason::new(Refused::Model, "unknown_model"));
     };
     reached
@@ -337,7 +341,7 @@ mod tests {
 
     fn asking(admit: &Admit, name: &str) -> Option<String> {
         let fields = json!({"model": name, "messages": []});
-        model(admit, fields.as_object().unwrap()).map(|reason| reason.over.into())
+        model(admit, fields.as_object().unwrap(), None).map(|reason| reason.over.into())
     }
 
     fn anthropic(groups: &[&str]) -> Vec<Deployed> {
