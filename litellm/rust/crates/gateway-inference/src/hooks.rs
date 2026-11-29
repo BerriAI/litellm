@@ -608,4 +608,3 @@ mod tests {
         assert_eq!(charged(&charge), (None, Some(1)));
     }
 }
-Exit code: 0
