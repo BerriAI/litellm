@@ -181,7 +181,21 @@ def test_display_prices_in_an_api_model_info_are_not_taken_as_entered_prices():
 
 @pytest.mark.parametrize(
     "rate",
-    [0, -1, "abc", True, [1.2], {"rate": 1.2}, "inf", "nan", "1e999999999", "1e-999999999", "9" * 100],
+    [
+        0,
+        -1,
+        "abc",
+        True,
+        [1.2],
+        {"rate": 1.2},
+        "inf",
+        "nan",
+        "1e999999999",
+        "1e-999999999",
+        "9" * 100,
+        "1e320",
+        "1e-330",
+    ],
 )
 def test_an_unusable_rate_is_refused_with_an_actionable_message(rate):
     error: Final = _refused(
@@ -509,3 +523,125 @@ def test_an_edit_with_an_unusable_price_is_refused(patch_params, patch_info, kin
     edit: Final = _edit(_eur_stored(), patch_params, patch_info)
 
     assert isinstance(edit, PricingCurrencyError) and edit.kind == kind
+
+
+@pytest.mark.parametrize(
+    "rate",
+    ["1e300", "1e-300", "1.2345678901234567890123456789012", "1200", "1.2"],
+    ids=["huge", "tiny", "33-significant-digits", "whole", "ordinary"],
+)
+def test_a_stored_rate_is_the_accepted_rate_exactly_and_reloads(rate):
+    from decimal import Decimal
+
+    stored_params, stored_info = _as_stored(
+        _normalized(
+            {
+                "model": "openai/on-prem",
+                "input_cost_per_token": 1.8e-06,
+                "output_cost_per_token": 3.6e-06,
+                "pricing_currency": "EUR",
+                "usd_per_currency_unit": rate,
+            }
+        )
+    )
+
+    stored_rate: Final = stored_info["pricing_source"]["usd_per_currency_unit"]
+    assert Decimal(stored_rate) == Decimal(rate)
+    assert len(stored_rate) <= 64
+    assert _normalized(stored_params, stored_info).litellm_params is stored_params
+
+
+def test_ordinary_rates_keep_their_plain_stored_form():
+    from litellm.litellm_core_utils.deployment_pricing_currency import canonical_rate
+    from decimal import Decimal
+
+    stored: Final = [canonical_rate(Decimal(rate)) for rate in ("1.2", "0.003", "1200", "1.50")]
+
+    assert stored == ["1.2", "0.003", "1200", "1.5"]
+
+
+@pytest.mark.parametrize(
+    "rate",
+    [
+        "1." + "7" * 56 + "E+300",
+        "1" * 57 + "E-250",
+        "0." + "0" * 30 + "1" * 32,
+    ],
+    ids=["long-mantissa-huge-exponent", "long-digits-tiny-exponent", "long-plain-fraction"],
+)
+def test_every_accepted_rate_is_stored_in_a_form_its_own_reader_accepts(rate):
+    from decimal import Decimal
+
+    from litellm.litellm_core_utils.deployment_pricing_currency import canonical_rate
+
+    assert len(rate) <= 64
+    stored: Final = canonical_rate(Decimal(rate))
+
+    assert len(stored) <= 64
+    assert Decimal(stored) == Decimal(rate)
+
+
+def test_a_zero_price_at_an_extreme_rate_stays_zero_and_reloads():
+    stored_params, stored_info = _as_stored(
+        _normalized(
+            {
+                "model": "openai/on-prem",
+                "input_cost_per_token": 0,
+                "pricing_currency": "EUR",
+                "usd_per_currency_unit": "1e300",
+            }
+        )
+    )
+
+    assert stored_params["input_cost_per_token"] == 0.0
+    assert _normalized(stored_params, stored_info).litellm_params is stored_params
+
+
+@pytest.mark.parametrize(("price", "rate"), [(1e10, "1e300"), (1e-30, "1e-300")], ids=["overflow", "underflow"])
+def test_a_price_an_extreme_rate_cannot_represent_is_refused_before_anything_is_stored(price, rate):
+    error: Final = _refused(
+        {
+            "model": "openai/on-prem",
+            "input_cost_per_token": price,
+            "pricing_currency": "EUR",
+            "usd_per_currency_unit": rate,
+        }
+    )
+
+    assert error.kind == "out_of_range"
+
+
+@pytest.mark.parametrize("rate", ["5e-324", "1.7976931348623157e308"], ids=["smallest-subnormal", "largest-double"])
+def test_a_zero_price_at_the_edge_of_the_double_range_is_stored_and_reloads(rate):
+    from decimal import Decimal
+
+    stored_params, stored_info = _as_stored(
+        _normalized(
+            {
+                "model": "openai/on-prem",
+                "input_cost_per_token": 0,
+                "pricing_currency": "EUR",
+                "usd_per_currency_unit": rate,
+            }
+        )
+    )
+
+    assert Decimal(stored_info["pricing_source"]["usd_per_currency_unit"]) == Decimal(rate)
+    assert _normalized(stored_params, stored_info).litellm_params is stored_params
+
+
+@pytest.mark.parametrize(
+    "rate", ["1e-325", "1.8e308", "1e309"], ids=["below-subnormal", "rounds-to-infinity", "overflow"]
+)
+def test_a_rate_outside_the_double_range_is_refused(rate):
+    error: Final = _refused(
+        {
+            "model": "openai/on-prem",
+            "input_cost_per_token": 0,
+            "pricing_currency": "EUR",
+            "usd_per_currency_unit": rate,
+        }
+    )
+
+    assert error.kind == "invalid_rate"
+    assert "1.7976931348623157e308" in error.message

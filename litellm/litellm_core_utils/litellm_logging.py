@@ -1068,6 +1068,10 @@ def _router_model_infos(litellm_params: object) -> Iterator[Mapping[str, object]
         yield as_str_mapping((as_str_mapping(params.get(key)) or {}).get("model_info")) or {}
 
 
+def _declares_prices(prices: Mapping[str, object]) -> bool:
+    return any(value is not None and ("cost" in key or "pricing" in key) for key, value in prices.items())
+
+
 def _priced_router_model_id(litellm_params: object) -> str | None:
     info: Final = next((info for info in _router_model_infos(litellm_params) if info.get("id") is not None), None)
     if info is None:
@@ -3338,11 +3342,13 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         if passthrough.get("cost_per_request") is not None:
             return True
+        if self.holds_deployment_prices():
+            return _declares_prices(self.deployment_price_entry() or {})
         model_info: Final = payload["model_map_information"]["model_map_value"]
         if model_info is None:
             return False
         prices: Final = declared_cost_map_pricing(model_info["key"], model_info["key"], payload["custom_llm_provider"])
-        return any(value is not None and ("cost" in key or "pricing" in key) for key, value in prices.items())
+        return _declares_prices(prices)
 
     def prepare_response_cost(self, response: object, now: datetime.datetime) -> PreparedCost | None:
         if self.prepared_cost is not None:

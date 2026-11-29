@@ -71,13 +71,15 @@ const shownPrices = (values: ModelEditSubmitValues, recorded: string[]): Section
     ),
   );
 
-const marker = (currency: PricingCurrency, rate: number): Section =>
+const marker = (currency: PricingCurrency, rate: string): Section =>
   currency === "USD" ? { pricing_currency: currency } : { pricing_currency: currency, usd_per_currency_unit: rate };
+
+const rateText = (rate: unknown): string => String(rate ?? "").trim();
 
 interface DeclaredCurrency {
   currency: PricingCurrency;
   currencyChanged: boolean;
-  declaredRate: number;
+  declaredRate: string;
   rateChanged: boolean;
 }
 
@@ -85,8 +87,9 @@ const declaredCurrency = (values: ModelEditSubmitValues, source: PricingSource |
   const storedCurrency: PricingCurrency = source?.currency ?? "USD";
   const currency: PricingCurrency = values.pricing_currency ?? storedCurrency;
   const currencyChanged = currency !== storedCurrency;
-  const declaredRate = currency === "USD" ? 1 : Number(values.usd_per_currency_unit ?? source?.usd_per_currency_unit);
-  const rateChanged = currency !== "USD" && !currencyChanged && declaredRate !== Number(source?.usd_per_currency_unit);
+  const storedRate = rateText(source?.usd_per_currency_unit);
+  const declaredRate = currency === "USD" ? "1" : rateText(values.usd_per_currency_unit ?? storedRate);
+  const rateChanged = currency !== "USD" && !currencyChanged && declaredRate !== storedRate;
   return { currency, currencyChanged, declaredRate, rateChanged };
 };
 

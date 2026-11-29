@@ -74,7 +74,7 @@ describe("currencyEdit", () => {
         timeout: 30,
         output_cost_per_token: 0.000008,
         pricing_currency: "EUR",
-        usd_per_currency_unit: 1.2,
+        usd_per_currency_unit: "1.2",
       },
       modelInfo: { id: "m1" },
     });
@@ -95,10 +95,39 @@ describe("currencyEdit", () => {
     });
   });
 
+  describe("a rate more precise than a JS number", () => {
+    const preciseRate = "1.23456789012345678901";
+    const preciseSource: PricingSource = { ...eurSource, usd_per_currency_unit: preciseRate };
+    const preciseStored = {
+      source: preciseSource,
+      storedModelInfo: { id: "m1", pricing_source: preciseSource },
+      modelInfo: { id: "m1" },
+    };
+
+    it("resends the stored rate exactly on a price-only save", () => {
+      const result = declared(
+        edit({ ...eurForm, output_cost: "8", usd_per_currency_unit: preciseRate }, ["output_cost"], preciseStored),
+      );
+
+      expect(result.litellmParams.usd_per_currency_unit).toBe(preciseRate);
+    });
+
+    it("sends a rate-only edit that differs past a JS number's precision, as typed", () => {
+      const editedRate = "1.23456789012345678902";
+
+      const result = declared(
+        edit({ ...eurForm, usd_per_currency_unit: editedRate }, ["usd_per_currency_unit"], preciseStored),
+      );
+
+      expect(Number(editedRate)).toBe(Number(preciseRate));
+      expect(result.litellmParams).toEqual({ model: "openai/on-prem", timeout: 30, usd_per_currency_unit: editedRate });
+    });
+  });
+
   it("sends only the new rate for a rate-only edit", () => {
     expect(declared(edit({ ...eurForm, usd_per_currency_unit: "1.5" }, ["usd_per_currency_unit"]))).toEqual({
       kind: "declared",
-      litellmParams: { model: "openai/on-prem", timeout: 30, usd_per_currency_unit: 1.5 },
+      litellmParams: { model: "openai/on-prem", timeout: 30, usd_per_currency_unit: "1.5" },
       modelInfo: { id: "m1" },
     });
   });
@@ -123,7 +152,7 @@ describe("currencyEdit", () => {
       id: "m1",
       cost_per_ptu_per_hour: 7,
       pricing_currency: "EUR",
-      usd_per_currency_unit: 1.2,
+      usd_per_currency_unit: "1.2",
     };
 
     expect(result.modelInfo).toEqual(expected);
@@ -139,7 +168,7 @@ describe("currencyEdit", () => {
       input_cost_per_token: expect.closeTo(0.0000018, 18),
       output_cost_per_token: 0.0000075,
       pricing_currency: "HUF",
-      usd_per_currency_unit: 0.003,
+      usd_per_currency_unit: "0.003",
     };
 
     expect(result.litellmParams).toMatchObject(expected);
@@ -163,7 +192,7 @@ describe("currencyEdit", () => {
       input_cost_per_token: expect.closeTo(0.0000018, 18),
       output_cost_per_token: 0.0000075,
       pricing_currency: "EUR",
-      usd_per_currency_unit: 1.2,
+      usd_per_currency_unit: "1.2",
     };
 
     expect(declared(edit(eurForm, ["pricing_currency"], usdDeployment)).litellmParams).toMatchObject(expected);
@@ -181,7 +210,7 @@ describe("currencyEdit", () => {
       id: "m1",
       input_cost_per_token_above_200k_tokens: 0.000004,
       pricing_currency: "EUR",
-      usd_per_currency_unit: 1.2,
+      usd_per_currency_unit: "1.2",
     };
 
     expect(result.modelInfo).toEqual(expected);
@@ -203,7 +232,7 @@ describe("currencyEdit", () => {
       cache_read_input_token_cost: 0.0000005,
       input_cost_per_token: expect.closeTo(0.0000018, 18),
       pricing_currency: "EUR",
-      usd_per_currency_unit: 1.2,
+      usd_per_currency_unit: "1.2",
     };
 
     expect(result.litellmParams).toMatchObject(expected);

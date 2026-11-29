@@ -92,10 +92,18 @@ describe("prepareModelAddRequest", () => {
       ))!;
 
       expect(deployment.litellmParamsObj.pricing_currency).toBe("EUR");
-      expect(deployment.litellmParamsObj.usd_per_currency_unit).toBe(1.2);
+      expect(deployment.litellmParamsObj.usd_per_currency_unit).toBe("1.2");
       expect(deployment.litellmParamsObj.input_cost_per_token).toBeCloseTo(0.0000018, 12);
       expect(deployment.litellmParamsObj.output_cost_per_token).toBeCloseTo(0.000009, 12);
       expect(deployment.litellmParamsObj.cache_read_input_token_cost).toBeCloseTo(0.0000018, 12);
+    });
+
+    it("sends a rate with more significant digits than a JS number holds exactly as entered", async () => {
+      const preciseForm = { ...pricedForm, pricing_currency: "EUR", usd_per_currency_unit: " 1.23456789012345678901 " };
+
+      const [deployment] = (await prepareModelAddRequest(preciseForm, "token", null))!;
+
+      expect(deployment.litellmParamsObj.usd_per_currency_unit).toBe("1.23456789012345678901");
     });
 
     it("keeps a USD deployment's payload free of currency fields", async () => {

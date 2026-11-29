@@ -96,7 +96,7 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
       formValues.custom_pricing === true && formValues.pricing_currency && formValues.pricing_currency !== "USD"
         ? {
             pricing_currency: formValues.pricing_currency,
-            usd_per_currency_unit: Number(formValues.usd_per_currency_unit),
+            usd_per_currency_unit: String(formValues.usd_per_currency_unit).trim(),
           }
         : {};
 

@@ -1957,7 +1957,7 @@ describe("ModelInfoView", () => {
 
         expect(payload.litellm_params).toMatchObject({
           pricing_currency: "EUR",
-          usd_per_currency_unit: 1.2,
+          usd_per_currency_unit: "1.2",
           output_cost_per_token: 0.000008,
         });
         expect(payload.litellm_params).not.toHaveProperty("input_cost_per_token");
@@ -1972,7 +1972,7 @@ describe("ModelInfoView", () => {
         fireEvent.change(screen.getByPlaceholderText("e.g. 1.08"), { target: { value: "1.5" } });
         const payload = await save(user);
 
-        expect(payload.litellm_params.usd_per_currency_unit).toBe(1.5);
+        expect(payload.litellm_params.usd_per_currency_unit).toBe("1.5");
         expect(payload.litellm_params).not.toHaveProperty("pricing_currency");
         expect(payload.litellm_params).not.toHaveProperty("input_cost_per_token");
         expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token");
@@ -2022,7 +2022,7 @@ describe("ModelInfoView", () => {
         expect(payload.litellm_params).toMatchObject({
           input_cost_per_second: 0.02,
           pricing_currency: "EUR",
-          usd_per_currency_unit: 1.2,
+          usd_per_currency_unit: "1.2",
         });
         expect(payload.litellm_params).not.toHaveProperty("input_cost_per_token");
       });

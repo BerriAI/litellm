@@ -50,9 +50,9 @@ _OFF_PEAK_SETTINGS: Final = frozenset({"hours_utc", "windows", "weekday_timezone
 _OFF_PEAK_RATES: Final = frozenset(OffPeakPricing.__annotations__) - _OFF_PEAK_SETTINGS
 _TIER_BOUNDS: Final = frozenset({"range", "max_results_range"})
 _PRICE_LIKE_NAME: Final = re.compile(r"(?:^|_)cost(?:_|$)")
-# A float holds about 1e308, so any wider exponent can never be a price; the bound also keeps a string such as
-# "1e999999999" from being expanded or multiplied.
-_MAX_DECIMAL_EXPONENT: Final = 320
+# Reaches a double's smallest subnormal (about 4.9e-324) and keeps a string such as "1e999999999" from being expanded
+# or multiplied. Whether a price fits is decided on its USD value after conversion, and a rate by _usable_rate.
+_MAX_DECIMAL_EXPONENT: Final = 324
 _MAX_NUMBER_TEXT: Final = 64
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _ITEMS: Final = TypeAdapter(tuple[object, ...])
@@ -274,8 +274,28 @@ def _revision(currency: PricingCurrency, rate: str, record: _Record) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
+def _usable_rate(rate: Decimal) -> bool:
+    """A rate above 0 whose double is finite and above 0: the rates the dashboard's number field accepts, so an API
+    rate is never one the dashboard cannot show or send back."""
+    as_double: Final = float(rate)
+    return rate > 0 and math.isfinite(as_double) and as_double > 0
+
+
+def canonical_rate(rate: Decimal) -> str:
+    """``rate`` written exactly, without the rounding of ``Decimal.normalize``: plain digits when they fit the
+    accepted text length, else the shortest exponent form. Every accepted rate's form fits that length, since it is
+    never longer than the plain digits, or the digits and exponent, the rate was written with."""
+    sign, digits, exponent = rate.as_tuple()
+    significant: Final = "".join(map(str, digits)).rstrip("0") or "0"
+    exact: Final = Decimal(f"{'-' if sign else ''}{significant}E{int(exponent) + len(digits) - len(significant)}")
+    plain: Final = format(exact, "f")
+    if len(plain) <= _MAX_NUMBER_TEXT:
+        return plain
+    return min((str(exact), f"{significant}E{exact.as_tuple().exponent}"), key=len)
+
+
 def _source(currency: PricingCurrency, rate: Decimal, record: _Record) -> PricingSource:
-    rate_text: Final = format(rate.normalize(), "f")
+    rate_text: Final = canonical_rate(rate)
     return PricingSource(
         currency=currency,
         usd_per_currency_unit=rate_text,
@@ -306,10 +326,11 @@ def _section_marker(
             "invalid_rate", f"{USD_PER_CURRENCY_UNIT_KEY} is required for {declared.value} prices"
         )
     rate: Final = _decimal(raw_rate)
-    if rate is None or rate <= 0:
+    if rate is None or not _usable_rate(rate):
         return PricingCurrencyError(
             "invalid_rate",
-            f"{USD_PER_CURRENCY_UNIT_KEY} must be a finite number above 0 and in range, got {raw_rate!r}",
+            f"{USD_PER_CURRENCY_UNIT_KEY} must be a number above 0 that a double holds, from 5e-324 to "
+            f"1.7976931348623157e308, got {raw_rate!r}",
         )
     if declared is PricingCurrency.USD and rate != 1:
         return PricingCurrencyError("invalid_rate", f"{USD_PER_CURRENCY_UNIT_KEY} must be 1 for USD prices")
@@ -411,7 +432,7 @@ def _coherent(source: PricingSource, params: Mapping[str, object], info: Mapping
     attribution applies. Prices outside the record are plain USD prices and stay as they are."""
     rate: Final = _decimal(source.usd_per_currency_unit)
     record: Final = _Record(source.litellm_params, source.model_info)
-    if rate is None or rate <= 0:
+    if rate is None or not _usable_rate(rate):
         return False
     if source.revision != _revision(source.currency, source.usd_per_currency_unit, record):
         return False

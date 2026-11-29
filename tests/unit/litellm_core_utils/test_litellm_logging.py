@@ -18576,3 +18576,42 @@ def test_a_call_type_without_per_call_pricing_reads_the_held_prices_after_its_de
 
     assert entry is not None
     assert (entry["input_cost_per_token"], entry["output_cost_per_token"]) == (2e-06, 4e-06)
+
+
+_FREE_TIER: Final = [{"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}]
+
+
+@pytest.mark.parametrize(
+    "free_prices",
+    [{"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, {"tiered_pricing": _FREE_TIER}],
+    ids=["flat", "tier"],
+)
+def test_a_free_currency_priced_call_reports_its_zero_cost_with_every_cost_header(monkeypatch, free_prices):
+    from litellm.proxy.common_request_processing import cost_headers
+
+    params: Final = {
+        **free_prices,
+        "metadata": {
+            "model_info": {"id": _HELD_DEPLOYMENT_ID, **free_prices},
+            "deployment_price_entry": {"litellm_provider": "openai", "mode": "chat", **free_prices},
+        },
+    }
+    logging_obj: Final = _routed_call_logging(params)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _HELD_DEPLOYMENT_ID,
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 6e-06, "output_cost_per_token": 6e-06},
+    )
+    response: Final = ModelResponse(
+        model="on-prem-model",
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content="hi"))],
+        usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+
+    prepared: Final = logging_obj.prepare_response_cost(response, datetime_unit_test(2026, 1, 1, 12, 0, 1))
+
+    assert prepared is not None
+    assert (prepared.amount, prepared.price_known) == (0.0, True)
+    headers: Final = cost_headers(prepared.amount, logging_obj)
+    assert headers["x-litellm-response-cost"] == "0.0"
+    assert {"x-litellm-response-cost-input", "x-litellm-response-cost-output"} <= set(headers)

@@ -1,3 +1,4 @@
+import json
 from typing import Final
 
 import pytest
@@ -261,3 +262,18 @@ def test_adding_a_currency_deployment_serves_and_registers_it_in_usd():
 
     assert _served(router).litellm_params.input_cost_per_token == 2.16e-06
     assert litellm.model_cost[DEPLOYMENT_ID]["input_cost_per_token"] == 2.16e-06
+
+
+@pytest.mark.parametrize("rate", ["1e300", "1e-300"], ids=["huge-rate", "tiny-rate"])
+def test_a_deployment_saved_at_an_extreme_rate_reloads_into_the_router_at_its_usd_prices(rate):
+    from litellm.proxy.management_endpoints.model_management_endpoints import currency_priced_deployment
+
+    entry: Final = _eur_entry(usd_per_eur=rate)
+    saved: Final = currency_priced_deployment(Deployment(**entry))
+    stored_row: Final = json.loads(json.dumps(saved.model_dump(exclude_none=True, mode="json")))
+
+    router: Final = Router(model_list=[stored_row])
+
+    served: Final = _served(router)
+    assert served.litellm_params.input_cost_per_token == saved.litellm_params.input_cost_per_token
+    assert router.apply(ChangeSet(upsert=[Deployment(**stored_row)])).upserted[0] is None
