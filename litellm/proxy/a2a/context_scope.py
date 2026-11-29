@@ -42,7 +42,7 @@ class ContextScopeRefusal:
 def scope_context(
     litellm_params: Mapping[str, object], caller: UserAPIKeyAuth, params: object, *, method: str | None
 ) -> ContextScope | ContextScopeRefusal:
-    if litellm_params.get(SCOPE_CONTEXT_ID_TO_KEY_PARAM) is not True or litellm_params.get("custom_llm_provider"):
+    if not is_context_scoped(litellm_params):
         return ContextScope(principal=None, params=params)
     principal: Final = caller.api_key or (f"user:{caller.user_id}" if caller.user_id else None)
     if principal is None:
@@ -79,6 +79,28 @@ def _unscoped_field(key: str, value: object, principal: str) -> object:
     return unscope_context_ids(value, principal)
 
 
+def is_context_scoped(litellm_params: Mapping[str, object]) -> bool:
+    return litellm_params.get(SCOPE_CONTEXT_ID_TO_KEY_PARAM) is True and not litellm_params.get("custom_llm_provider")
+
+
+def named_task_id(params: object, method: str | None) -> str | None:
+    if not is_str_keyed_dict(params):
+        return None
+    if method in ("message/send", "message/stream"):
+        message: Final = params.get("message")
+        return _first_str(message, ("taskId", "task_id")) if is_str_keyed_dict(message) else None
+    if method == "tasks/pushNotificationConfig/set":
+        return _first_str(params, ("taskId", "task_id"))
+    if method is not None and method.startswith("tasks/") and method != "tasks/list":
+        return _first_str(params, ("id",))
+    return None
+
+
+def owns_task(task: object, principal: str) -> bool:
+    context_id: Final = task.get("contextId") if is_str_keyed_dict(task) else None
+    return isinstance(context_id, str) and context_id.startswith(scope_session_to_principal("", principal))
+
+
 def _scoped_task_list(params: Mapping[str, object], principal: str) -> ContextScope | ContextScopeRefusal:
     if _sent_context_id(params) is None:
         return ContextScopeRefusal(-32602, 400, "Invalid params: tasks/list on this agent needs a contextId")
@@ -86,7 +108,11 @@ def _scoped_task_list(params: Mapping[str, object], principal: str) -> ContextSc
 
 
 def _sent_context_id(fields: Mapping[str, object]) -> str | None:
-    return next((value for key in _CONTEXT_ID_KEYS if isinstance(value := fields.get(key), str) and value), None)
+    return _first_str(fields, _CONTEXT_ID_KEYS)
+
+
+def _first_str(fields: Mapping[str, object], keys: tuple[str, ...]) -> str | None:
+    return next((value for key in keys if isinstance(value := fields.get(key), str) and value), None)
 
 
 def _with_scoped_context_id(fields: Mapping[str, object], principal: str, *, new_context: bool) -> object:

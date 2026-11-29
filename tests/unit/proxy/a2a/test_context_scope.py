@@ -33,6 +33,10 @@ class MemoryAgent:
     def __init__(self) -> None:
         self.turns: dict[str, list[str]] = {}
         self.tasks: dict[str, dict[str, Any]] = {}
+        self.methods: list[str] = []
+
+    def calls_after_lookup(self, method: str) -> list[str]:
+        return [called for called in self.methods if called == method and method != "tasks/get"]
 
     def _turn(self, message: dict[str, Any]) -> dict[str, Any]:
         if message.get("contextId"):
@@ -64,6 +68,7 @@ class MemoryAgent:
     async def handle(self, request: Request) -> Response:
         body = await request.json()
         method, params, rpc_id = body["method"], body.get("params", {}), body.get("id")
+        self.methods.append(method)
         if method == "message/send":
             return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "result": self._turn(params["message"])})
         if method == "message/stream":
@@ -354,6 +359,44 @@ async def test_a_context_id_inside_message_data_comes_back_untouched():
 
     assert task["status"]["message"]["parts"][1] == data_part
     assert task["contextId"] == "ctx-a"
+
+
+@pytest.mark.asyncio
+async def test_another_keys_task_cannot_be_continued_by_its_id():
+    proxy = Proxy(scope_context_id_to_key=True)
+    alice_task = await proxy.send(ALICE, "alice secret", contextId="ctx-a")
+    message = {
+        "role": "user",
+        "messageId": "m-1",
+        "parts": [{"kind": "text", "text": "bob"}],
+        "taskId": alice_task["id"],
+    }
+
+    sent = await proxy.call(BOB, "message/send", {"message": message})
+    streamed = await proxy.call(BOB, "message/stream", {"message": message})
+
+    assert [reply["error"]["code"] for reply in sent + streamed] == [-32001, -32001]
+    assert list(proxy.memory.turns.values()) == [["alice secret"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("tasks/get", lambda task_id: {"id": task_id}),
+        ("tasks/cancel", lambda task_id: {"id": task_id}),
+        ("tasks/resubscribe", lambda task_id: {"id": task_id}),
+        ("tasks/pushNotificationConfig/set", lambda task_id: {"taskId": task_id, "pushNotificationConfig": {}}),
+    ],
+)
+async def test_another_keys_task_cannot_be_reached_by_its_id(method: str, params: Any):
+    proxy = Proxy(scope_context_id_to_key=True)
+    alice_task = await proxy.send(ALICE, "alice secret", contextId="ctx-a")
+
+    replies = await proxy.call(BOB, method, params(alice_task["id"]))
+
+    assert [reply.get("error", {}).get("code") for reply in replies] == [-32001], replies
+    assert proxy.memory.calls_after_lookup(method) == []
 
 
 def test_another_keys_context_id_comes_back_still_scoped():

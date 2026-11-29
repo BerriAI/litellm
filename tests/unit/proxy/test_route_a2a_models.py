@@ -505,6 +505,31 @@ async def test_route_a2a_agent_with_another_provider_keeps_calling_its_card_url_
 
 
 @respx.mock
+async def test_route_a2a_context_scoped_agent_refuses_an_extra_body_that_could_carry_a_raw_context_id(
+    httpx_transport: None,
+) -> None:
+    agent_url = "https://scoped-agent.example.com"
+    agent = AgentResponse(
+        agent_id="scoped-agent-id",
+        agent_name="scoped-agent",
+        agent_card_params={"url": agent_url},
+        litellm_params={"scope_context_id_to_key": True},
+    )
+    agent_endpoint = respx.post(agent_url).mock(return_value=httpx.Response(200, json=A2A_REPLY))
+    plain = {"model": "a2a/scoped-agent", "messages": [{"role": "user", "content": "ping"}]}
+    aimed = {**plain, "extra_body": {"params": {"message": {"contextId": "0123456789abcdef-ctx"}}}}
+
+    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry", _registry_with(agent)):
+        response = await (await route_a2a_agent_request(data=plain, route_type="acompletion"))
+        with pytest.raises(HTTPException) as refused:
+            await route_a2a_agent_request(data=aimed, route_type="acompletion")
+
+    assert response.choices[0].message.content == "pong"
+    assert refused.value.status_code == 400
+    assert agent_endpoint.call_count == 1
+
+
+@respx.mock
 @pytest.mark.parametrize("client_target", ["api_base", "base_url"])
 async def test_route_a2a_bridge_agent_ignores_a_client_target_over_its_card_url(
     httpx_transport: None, client_target: str

@@ -32,7 +32,13 @@ from litellm.llms.azure.common_utils import caused_by_entra_rejection
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.a2a.agent_card import point_agent_card_at_proxy
-from litellm.proxy.a2a.context_scope import ContextScopeRefusal, scope_context, unscope_context_ids
+from litellm.proxy.a2a.context_scope import (
+    ContextScopeRefusal,
+    named_task_id,
+    owns_task,
+    scope_context,
+    unscope_context_ids,
+)
 from litellm.proxy.a2a.version_convert import (
     A2AVersion,
     normalize_agent_card,
@@ -408,6 +414,24 @@ async def _forward_jsonrpc(
     if not resp.is_success and "error" not in result:
         resp.raise_for_status()
     return result
+
+
+async def _foreign_task_refusal(
+    agent_url: object,
+    params: object,
+    method: str | None,
+    principal: str | None,
+    request_id: str | int | None,
+    extra_headers: Mapping[str, str],
+) -> JSONResponse | None:
+    task_id: Final = named_task_id(params, method)
+    if principal is None or task_id is None or not isinstance(agent_url, str):
+        return None
+    lookup: Final = {"jsonrpc": "2.0", "id": request_id, "method": "tasks/get", "params": {"id": task_id}}
+    task: Final = await _forward_jsonrpc(agent_url, lookup, extra_headers=extra_headers)
+    if owns_task(task.get("result"), principal):
+        return None
+    return _jsonrpc_error(request_id, -32001, "Task not found", 404)
 
 
 async def _a2a_sse_event_source(
@@ -1042,6 +1066,19 @@ async def invoke_agent_a2a(
             if not isinstance(_existing_guardrails, list):
                 _existing_guardrails = [_existing_guardrails]
             data["guardrails"] = _existing_guardrails + [g for g in _agent_guardrails if g not in _existing_guardrails]
+
+        foreign_task: Final = await _foreign_task_refusal(
+            agent_url,
+            normalize_request_params(forwarded_params, served_version, method=method)
+            if is_str_keyed_dict(forwarded_params) and method
+            else forwarded_params,
+            method,
+            context_principal,
+            request_id,
+            agent_extra_headers,
+        )
+        if foreign_task is not None:
+            return foreign_task
 
         # Route through SDK functions
         if method == "message/send":

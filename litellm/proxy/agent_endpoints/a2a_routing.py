@@ -21,6 +21,7 @@ from litellm.constants import A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, callable_of
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.a2a.context_scope import is_context_scoped
 from litellm.proxy.agent_endpoints.databricks_oauth import (
     resolve_databricks_backend_auth,
 )
@@ -182,6 +183,12 @@ async def route_a2a_agent_request(
             )
 
     litellm_params: Final = agent.litellm_params or {}
+    if is_context_scoped(litellm_params) and data.get("extra_body"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Agent '{agent_name}' keeps conversations per caller, so extra_body is not accepted here. "
+            f"Call /a2a/{agent_name} instead.",
+        )
 
     if litellm_params.get("custom_llm_provider") in A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS:
         _bill_as_agent(data, agent, litellm_params)
