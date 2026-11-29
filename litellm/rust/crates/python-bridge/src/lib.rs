@@ -21,6 +21,7 @@ mod model_cost;
 mod model_registry;
 mod parallel_request_limiter;
 mod preflight;
+mod prometheus;
 mod python_settings;
 mod redaction;
 mod redis;
@@ -115,6 +116,8 @@ mod _rust {
     use crate::model_registry::bundled_model_cost_map;
     #[pymodule_export]
     use crate::parallel_request_limiter::{ParallelRequestLimiterState, PyParallelRequestLimiter};
+    #[pymodule_export]
+    use crate::prometheus::{PyPrometheusMetric, PyPrometheusStore};
     #[pymodule_export]
     use crate::redaction::{DiagnosticProcessor, PyTokenRedactor};
     #[pymodule_export]
@@ -358,6 +361,8 @@ mod tests {
                 "ModelCapacity",
                 "ModelCapacityState",
                 "S3Log",
+                "PrometheusStore",
+                "PrometheusMetric",
                 "RustSpendLog",
                 "RustSpendLogWriter",
                 "auth_allowed_routes_grant",

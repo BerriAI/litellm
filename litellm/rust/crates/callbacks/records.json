@@ -54,7 +54,9 @@
       "modes": [
         42
       ],
-      "duration": 42
+      "duration": 42,
+      "start_time": 42,
+      "end_time": 42
     }
   ],
   "outcome": "fallback_failure",
@@ -380,6 +382,16 @@
       "utc_offset_seconds": -18000
     },
     "logged_end": {
+      "year": 2026,
+      "month": 11,
+      "day": 13,
+      "hour": 9,
+      "minute": 30,
+      "second": 15,
+      "microsecond": 250,
+      "utc_offset_seconds": -18000
+    },
+    "received": {
       "year": 2026,
       "month": 11,
       "day": 13,

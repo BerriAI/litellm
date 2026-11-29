@@ -5,16 +5,17 @@
 use std::cell::RefCell;
 
 use litellm_callbacks::{
-    CallbackError, GuardrailEntry, LoggedKeyIdentity, MetadataKind, Scalar, UsageRecord,
+    AttemptTiming, CallbackError, LoggedKeyIdentity, MetadataKind, Scalar, UsageRecord,
 };
 use serde_json::{Map, Value};
 
 use crate::{
-    attempt::{AttemptFacts, Moment, is_rejected, moment, py},
+    attempt::{AttemptFacts, Moment, Timestamps, is_rejected, moment, py},
     emit::{
         Emitter, callback_error, not_comparable, not_subtractable, py_float, py_int,
         py_int_or_bool, py_positive_number,
     },
+    guardrails,
     labels::{LabelValues, Settings, tag_match_error},
     store::Op,
     wire::{
@@ -94,24 +95,45 @@ pub(crate) fn duration(
     }
 }
 
-/// A stream's seconds per output token after its first chunk, `None` when that span is not measurable.
+/// `_latency_per_output_token`: the average seconds per output token, `None` when it has no
+/// measurable one.
 ///
-/// A first chunk stamped at the end is skipped, because success logging also stamps it there when
-/// none was recorded.
-fn decode_seconds_per_token(
-    start: Option<Moment>,
-    first: Option<Moment>,
-    end: Option<Moment>,
+/// A stream is measured from its first chunk over the tokens after the first. A first chunk
+/// stamped at the end is skipped, because success logging also stamps it there when none was
+/// recorded.
+fn seconds_per_token(
+    timing: &AttemptTiming,
+    is_stream: bool,
     tokens: f64,
 ) -> Result<Option<f64>, CallbackError> {
-    let waited = duration(start, first)?;
-    let decoded = duration(first, end)?;
-    Ok(match (waited, decoded) {
-        (Some(waited), Some(decoded)) if tokens > 1.0 && waited >= 0.0 && decoded > 0.0 => {
-            Some(decoded / (tokens - 1.0))
-        }
-        _ => None,
-    })
+    if tokens <= 0.0 {
+        return Ok(None);
+    }
+    let start = moment(timing.start.as_ref());
+    let end = moment(timing.end.as_ref());
+    if !is_stream {
+        let response = duration(start, end)?
+            .ok_or_else(|| not_subtractable(end.is_some(), start.is_some()))?;
+        return Ok(Some(response / tokens));
+    }
+    let first = moment(timing.completion_start.as_ref())
+        .filter(|_| timing.completion_start_present != Some(false));
+    let (Some(start), Some(first), Some(end)) = (start, first, end) else {
+        return Ok(None);
+    };
+    if tokens <= 1.0 || !(is_at_or_before(start, first)? && !is_at_or_before(end, first)?) {
+        return Ok(None);
+    }
+    Ok(duration(Some(first), Some(end))?.map(|decoded| decoded / (tokens - 1.0)))
+}
+
+fn is_at_or_before(earlier: Moment, later: Moment) -> Result<bool, CallbackError> {
+    if earlier.is_aware != later.is_aware {
+        return Err(callback_error(
+            "TypeError: can't compare offset-naive and offset-aware datetimes",
+        ));
+    }
+    Ok(earlier.us <= later.us)
 }
 
 /// `map[key]`, failing with `KeyError` when it is missing.
@@ -256,7 +278,7 @@ impl Success<'_> {
             }
             SuccessStep::Limits => {
                 self.virtual_key(&values)?;
-                self.rate_limits(&values)
+                self.rate_limits(&self.gauge_values(&values))
             }
             SuccessStep::Latency => {
                 self.latency(&values)?;
@@ -453,19 +475,14 @@ impl Success<'_> {
         self.logs.borrow_mut().push(line);
     }
 
-    fn times(&self) -> [Option<Moment>; 4] {
-        let timing = &self.facts.timing;
-        [
-            moment(timing.start.as_ref()),
-            moment(timing.end.as_ref()),
-            moment(timing.api_call_start.as_ref()),
-            moment(timing.completion_start.as_ref()),
-        ]
-    }
-
     fn latency(&self, values: &LabelValues) -> Result<(), CallbackError> {
-        let [_, _, api_call_start_time, completion_start_time] = self.times();
-        let (start_time, end_time) = self.facts.latency_window();
+        let Timestamps {
+            start,
+            end,
+            api_call_start,
+            completion_start,
+        } = self.facts.timestamps();
+        let between = |start: Option<f64>, end: Option<f64>| Some(end? - start?);
         let sequenced = if self.input_sequence_length.is_null() {
             values.clone()
         } else {
@@ -475,7 +492,7 @@ impl Success<'_> {
         };
         let context = sequenced.context(self.settings());
         let plain = values.context(self.settings());
-        let ttft = duration(api_call_start_time, completion_start_time)?;
+        let ttft = between(api_call_start, completion_start);
         if let Some(ttft) = ttft
             && self.facts.is_stream
         {
@@ -483,7 +500,7 @@ impl Success<'_> {
             self.emit
                 .observe("litellm_llm_api_time_to_first_token_metric", &context, ttft)?;
         }
-        if let Some(total) = duration(api_call_start_time, end_time)? {
+        if let Some(total) = between(api_call_start, end) {
             self.check_tag_match(values)?;
             self.emit
                 .observe("litellm_llm_api_latency_metric", &context, total)?;
@@ -495,7 +512,7 @@ impl Success<'_> {
             Some(py_number(&queue).ok_or_else(|| not_comparable(">=", &queue))?)
         }
         .filter(|seconds| *seconds >= 0.0);
-        if let Some(total) = duration(start_time, end_time)? {
+        if let Some(total) = between(start, end) {
             let observed = queue_seconds.map_or(total, |queue| total + queue);
             self.check_tag_match(values)?;
             self.emit
@@ -601,6 +618,13 @@ impl Success<'_> {
         Ok(())
     }
 
+    fn gauge_values(&self, values: &LabelValues) -> LabelValues {
+        LabelValues {
+            custom_metadata_labels: self.facts.gauge_custom_metadata_labels(),
+            ..values.clone()
+        }
+    }
+
     fn virtual_key(&self, values: &LabelValues) -> Result<(), CallbackError> {
         let Some(key) = self.facts.key()? else {
             return Ok(());
@@ -615,7 +639,7 @@ impl Success<'_> {
         let requests = remaining(&key.remaining_requests, "requests");
         let tokens = remaining(&key.remaining_tokens, "tokens");
         let key_values = LabelValues {
-            custom_metadata_labels: self.facts.custom_metadata_labels(),
+            custom_metadata_labels: self.facts.gauge_custom_metadata_labels(),
             ..LabelValues::default()
         }
         .with("hashed_api_key", key.hashed)
@@ -703,17 +727,30 @@ impl Success<'_> {
         let remaining_tokens = gauge_reading(&py(state.provider_remaining_tokens.as_ref()));
         let context = values.context(self.settings());
         let overhead = py(facts.timing.overhead_ms.as_ref());
+        let guardrails = facts.guardrails.as_deref().unwrap_or_default();
+        let llm_call_start = facts.timestamps().api_call_start;
+        let spans_pre_call = facts.timing.received.is_some();
         if is_truthy(&overhead) {
+            let pre_call = if spans_pre_call {
+                guardrails::pre_call_seconds(guardrails, llm_call_start)?
+            } else {
+                0.0
+            };
+            let seconds = py_float(&overhead)? / 1000.0;
             let name = "litellm_overhead_latency_metric";
             let labels = self.emit.labels(name, &context);
-            self.emit.record_with(
+            self.emit.record(
                 name,
                 &labels,
-                || py_divide(&overhead, 1000.0).map(Op::Observe),
+                Op::Observe(seconds - pre_call.min(seconds.max(0.0))),
                 false,
             )?;
         }
-        let guardrail = guardrail_overhead_seconds(facts.guardrails.as_deref())?;
+        let guardrail = guardrails::additive_seconds(
+            guardrails,
+            spans_pre_call && !overhead.is_null(),
+            llm_call_start,
+        )?;
         if !overhead.is_null() || guardrail > 0.0 {
             let base = if is_truthy(&overhead) {
                 py_divide(&overhead, 1000.0)?
@@ -725,12 +762,13 @@ impl Success<'_> {
             self.emit
                 .record(name, &labels, Op::Observe(base + guardrail), false)?;
         }
+        let gauge_context = self.gauge_values(values).context(self.settings());
         for (name, reading) in [
             ("litellm_remaining_requests_metric", remaining_requests),
             ("litellm_remaining_tokens_metric", remaining_tokens),
         ] {
             if let Some(reading) = reading {
-                let labels = self.emit.labels(name, &context);
+                let labels = self.emit.labels(name, &gauge_context);
                 self.emit.record(name, &labels, Op::Set(reading), false)?;
             }
         }
@@ -746,9 +784,6 @@ impl Success<'_> {
             .inc("litellm_deployment_success_responses", &context, 1.0)?;
         self.emit
             .inc("litellm_deployment_total_requests", &context, 1.0)?;
-        let [start_time, end_time, _, completion_start_time] = self.times();
-        let response = duration(start_time, end_time)?
-            .ok_or_else(|| not_subtractable(end_time.is_some(), start_time.is_some()))?;
         let output_tokens = facts.completion_tokens();
         if output_tokens.is_null() {
             return Ok(());
@@ -760,14 +795,7 @@ impl Success<'_> {
                     .map(|flag| if flag { 1.0 } else { 0.0 })
             })
             .ok_or_else(|| not_comparable(">", &output_tokens))?;
-        let first =
-            completion_start_time.filter(|_| facts.timing.completion_start_present != Some(false));
-        let per_token = if facts.is_stream {
-            decode_seconds_per_token(start_time, first, end_time, tokens)?
-        } else {
-            (tokens > 0.0).then(|| response / tokens)
-        };
-        if let Some(per_token) = per_token {
+        if let Some(per_token) = seconds_per_token(&facts.timing, facts.is_stream, tokens)? {
             let name = "litellm_deployment_latency_per_output_token";
             let labels = self.emit.labels(name, &context);
             self.emit
@@ -831,36 +859,6 @@ fn py_divide(value: &Value, by: f64) -> Result<f64, CallbackError> {
             py_type_name(value)
         ))
     })
-}
-
-fn guardrail_overhead_seconds(entries: Option<&[GuardrailEntry]>) -> Result<f64, CallbackError> {
-    let mut total = 0.0;
-    for entry in entries.unwrap_or_default() {
-        if entry.mapping != Some(true) {
-            return Err(callback_error("guardrail info has no attribute 'get'"));
-        }
-        let names: Vec<&str> = entry
-            .modes
-            .iter()
-            .flatten()
-            .filter_map(|mode| match mode {
-                Some(Scalar::Text(name)) => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        let additive = !names.is_empty()
-            && names
-                .iter()
-                .all(|name| matches!(*name, "pre_call" | "post_call"));
-        if !additive {
-            continue;
-        }
-        let duration = py(entry.duration.as_ref());
-        if is_truthy(&duration) {
-            total += py_float(&duration)?;
-        }
-    }
-    Ok(total)
 }
 
 fn cache_write_tokens(usage: &UsageRecord) -> Option<i64> {

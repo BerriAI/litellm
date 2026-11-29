@@ -66,6 +66,8 @@ pub struct AttemptFacts {
     pub model_group: Option<LoggedModelGroup>,
     /// The custom metadata labels.
     pub metadata_labels: Vec<MetadataLabel>,
+    /// The custom metadata labels of the gauges, `None` when they are the counters'.
+    pub gauge_metadata_labels: Option<Vec<MetadataLabel>>,
     /// The prompt length bucket.
     pub input_sequence_length: Option<InputSequenceLength>,
     /// Whether the call streamed.
@@ -78,6 +80,22 @@ pub struct AttemptFacts {
     pub deployment_labels: Map<String, Value>,
     /// The logger's clock, which stands in for an end time the call did not log.
     pub now: Option<Moment>,
+    /// The host's reading of the times the latency is measured over, `None` to read the fields'.
+    pub timestamps: Option<Timestamps>,
+}
+
+/// `datetime.timestamp()` of the times a call's latency is measured over, `None` for a missing one.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Timestamps {
+    /// When the call started.
+    pub start: Option<f64>,
+    /// When the call ended.
+    pub end: Option<f64>,
+    /// When the provider was called.
+    pub api_call_start: Option<f64>,
+    /// When the first token arrived.
+    pub completion_start: Option<f64>,
 }
 
 fn number_marker(text: String) -> Value {
@@ -152,6 +170,13 @@ fn read<F: TypedField>(input: &HookInput) -> Result<Option<F::Value>, CallbackEr
     }
 }
 
+fn label_pairs(labels: &[MetadataLabel]) -> Vec<(String, String)> {
+    labels
+        .iter()
+        .map(|label| (label.name.clone(), label.value.clone()))
+        .collect()
+}
+
 /// What the host knows of an attempt that no contract field carries: the logger's settings, the
 /// deployment labels as the logging payload spells them, and the logger's own clock.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -162,6 +187,12 @@ pub struct HostFacts {
     pub deployment_labels: Map<String, Value>,
     /// The logger's clock.
     pub now: Option<Moment>,
+    /// The custom metadata labels of the gauges, when they are not the counters'. A gauge holds
+    /// one value per series, so Python leaves the router's record of the request out of them.
+    pub gauge_metadata_labels: Option<Vec<MetadataLabel>>,
+    /// `timestamp()` of the call's times. A time without a UTC offset is in the host's local time,
+    /// which only the host can place on the epoch.
+    pub timestamps: Option<Timestamps>,
 }
 
 impl AttemptFacts {
@@ -200,6 +231,8 @@ impl AttemptFacts {
             settings: host.settings,
             deployment_labels: host.deployment_labels,
             now: host.now,
+            gauge_metadata_labels: host.gauge_metadata_labels,
+            timestamps: host.timestamps,
         };
         Ok(Some((outcome, facts)))
     }
@@ -216,10 +249,16 @@ impl AttemptFacts {
 
     /// The custom metadata labels as `(name, value)` pairs.
     pub(crate) fn custom_metadata_labels(&self) -> Vec<(String, String)> {
-        self.metadata_labels
-            .iter()
-            .map(|label| (label.name.clone(), label.value.clone()))
-            .collect()
+        label_pairs(&self.metadata_labels)
+    }
+
+    /// The custom metadata labels of a gauge as `(name, value)` pairs.
+    pub(crate) fn gauge_custom_metadata_labels(&self) -> Vec<(String, String)> {
+        label_pairs(
+            self.gauge_metadata_labels
+                .as_ref()
+                .unwrap_or(&self.metadata_labels),
+        )
     }
 
     /// The prompt length bucket, failing as Python did when it raised reading it.
@@ -238,8 +277,23 @@ impl AttemptFacts {
         }
     }
 
-    /// The start and end times the latency is measured over.
-    pub(crate) fn latency_window(&self) -> (Option<Moment>, Option<Moment>) {
+    /// The times the latency is measured over, in seconds since the epoch.
+    pub(crate) fn timestamps(&self) -> Timestamps {
+        if let Some(timestamps) = self.timestamps {
+            return timestamps;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = |moment: Option<Moment>| moment.map(|at| at.us as f64 / 1_000_000.0);
+        let (start, end) = self.latency_window();
+        Timestamps {
+            start: seconds(start),
+            end: seconds(end),
+            api_call_start: seconds(moment(self.timing.api_call_start.as_ref())),
+            completion_start: seconds(moment(self.timing.completion_start.as_ref())),
+        }
+    }
+
+    fn latency_window(&self) -> (Option<Moment>, Option<Moment>) {
         let timing = &self.timing;
         let end = if is_rejected(timing.rejected.as_ref(), "logged_end") {
             None

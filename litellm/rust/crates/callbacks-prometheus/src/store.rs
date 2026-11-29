@@ -763,6 +763,12 @@ impl Store {
         let family = &inner.families[id.0];
         if inner.is_forwarding {
             if family.spec.is_wrapped {
+                let forwarded = Forwarded {
+                    family: family.spec.declared.clone(),
+                    values: Some(Self::kept_values(family, values)),
+                    action: Action::Remove,
+                };
+                inner.pending.push(forwarded);
                 return Ok(());
             }
             let forwarded = Forwarded {
@@ -986,6 +992,7 @@ mod tests {
             vec![
                 forwarded(Some(label("first")), Action::Apply(Op::Inc(2.0))),
                 forwarded(Some(label("second")), Action::Apply(Op::Inc(2.0))),
+                forwarded(Some(label("first")), Action::Remove),
                 forwarded(None, Action::Clear),
             ]
         );

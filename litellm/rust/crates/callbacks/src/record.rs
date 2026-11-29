@@ -259,6 +259,7 @@ pub struct AttemptTiming {
     pub overhead_ms: Option<Scalar>,
     pub logged_start: Option<Moment>,
     pub logged_end: Option<Moment>,
+    pub received: Option<Moment>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -371,6 +372,8 @@ pub struct GuardrailEntry {
     pub mapping: Option<bool>,
     pub modes: Option<Vec<Option<Scalar>>>,
     pub duration: Option<Scalar>,
+    pub start_time: Option<Scalar>,
+    pub end_time: Option<Scalar>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

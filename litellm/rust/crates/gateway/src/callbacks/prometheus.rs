@@ -43,6 +43,7 @@ use litellm_callbacks_prometheus::{
     labels::{LabelValues, Settings},
     multiproc::Files,
     ops::{self, DeploymentFailure, DeploymentState, OpFacts, ProxyFailure},
+    payload::{cache_hit, deployment_labels},
     services::Services,
     store::OVERFLOW_LABEL_VALUE,
 };
@@ -364,6 +365,7 @@ impl Metrics {
             &OpFacts::DeploymentFailure(DeploymentFailure {
                 values: LabelValues::from_enum(&values),
                 has_exception: true,
+                refused_prompt: false,
             }),
         )
     }
@@ -469,16 +471,6 @@ impl Metrics {
     }
 }
 
-/// The payload's `cache_hit` as `_increment_cache_metrics` reads it: `None` asks nothing of the
-/// cache, `True` is a hit and anything else a miss.
-fn cache_hit(payload: &Value) -> Option<bool> {
-    match &payload["cache_hit"] {
-        Value::Null => None,
-        Value::Bool(true) => Some(true),
-        _ => Some(false),
-    }
-}
-
 /// `kwargs["model"]` once routed: the deployment's model without its provider, else the model the
 /// payload logs.
 fn routed_model(payload: &Value) -> &str {
@@ -545,19 +537,11 @@ fn or_empty(value: &Value) -> Value {
 /// The logger's `settings`, the deployment labels the logging payload carries, and the logger's
 /// clock, which stands in for an end time the call did not log.
 fn host_facts(payload: &Value, settings: &Settings) -> HostFacts {
-    let deployment_labels = ["model_group", "model_id", "api_base", "custom_llm_provider"]
-        .into_iter()
-        .map(|name| {
-            (
-                name.to_owned(),
-                payload.get(name).cloned().unwrap_or(Value::Null),
-            )
-        })
-        .collect();
     HostFacts {
         settings: settings.clone(),
-        deployment_labels,
+        deployment_labels: deployment_labels(payload),
         now: Some(now()),
+        ..HostFacts::default()
     }
 }
 

@@ -24,9 +24,11 @@ mod emit;
 pub mod exposition;
 mod failure;
 pub mod families;
+mod guardrails;
 pub mod labels;
 pub mod multiproc;
 pub mod ops;
+pub mod payload;
 pub mod services;
 pub mod store;
 mod success;
@@ -41,7 +43,7 @@ use serde_json::Value;
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::store::ManualClock;
 pub use crate::{
-    attempt::{AttemptFacts, HostFacts, Moment},
+    attempt::{AttemptFacts, HostFacts, Moment, Timestamps},
     callback::{Attempt, Event, LogSink, Prometheus, READS, Stop, StopKind},
     store::{
         Action, Clock, FamilySpec, Forwarded, GaugeMode, Kind, Op, Store, StoreError, SystemClock,

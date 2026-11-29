@@ -175,7 +175,9 @@ fn guardrail_entry(entry: &Value) -> Value {
             json!({
                 "mapping": true,
                 "modes": if mode.is_array() { mode } else { Value::Array(vec![mode]) },
-                "duration": members.get("duration").cloned().unwrap_or(Value::Null),
+                "duration": get(entry, "duration"),
+                "start_time": get(entry, "start_time"),
+                "end_time": get(entry, "end_time"),
             })
         }
         _ => json!({"mapping": false}),
@@ -350,7 +352,7 @@ mod tests {
                 "x-ratelimit-api_key-remaining-requests": 99,
                 "llm_provider-date": "today",
             }},
-            "guardrail_information": {"guardrail_mode": "pre_call", "duration": 0.5},
+            "guardrail_information": {"guardrail_mode": "pre_call", "duration": 0.5, "start_time": 10.0, "end_time": 10.5},
         })
     }
 
@@ -436,7 +438,7 @@ mod tests {
         assert_eq!(state["key_model_group"], "claude");
         assert_eq!(
             raw(&fields, Field::GuardrailInfo),
-            json!([{"mapping": true, "modes": ["pre_call"], "duration": 0.5}])
+            json!([{"mapping": true, "modes": ["pre_call"], "duration": 0.5, "start_time": 10.0, "end_time": 10.5}])
         );
         assert_eq!(raw(&fields, Field::Cost)["response_cost"], 0.000_04);
         assert_eq!(raw(&fields, Field::RequestTags), json!(["a"]));
