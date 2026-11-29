@@ -169,7 +169,7 @@ pub fn is_credential_name(name: &str) -> bool {
 
 /// Instance parameters the framework reads for every driver (scan scope, routing and billing
 /// switches), which a driver's own configuration parser must leave alone.
-pub const FRAMEWORK_PARAMS: [&str; 16] = [
+pub const FRAMEWORK_PARAMS: [&str; 17] = [
     "latest_role_message_only",
     "only_scan_new_messages",
     "skip_system_message",
@@ -186,6 +186,7 @@ pub const FRAMEWORK_PARAMS: [&str; 16] = [
     "data_categories",
     "stream_holdback_chars",
     "sampling_rate",
+    "scan_descriptions",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
