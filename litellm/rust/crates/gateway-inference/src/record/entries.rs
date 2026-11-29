@@ -101,6 +101,8 @@ pub struct CallState {
     pub call_id: Option<String>,
     /// Python's `litellm_trace_id`, which groups the call's spend log row as its session.
     pub trace_id: String,
+    /// The request's `user-agent` header as Starlette decodes one, each byte a character.
+    pub user_agent: Option<String>,
     /// Who the call is charged to, which the callbacks name once they begin.
     pub charged: Charged,
     start: SystemTime,
@@ -148,6 +150,7 @@ impl CallState {
             call_type: None,
             call_id: None,
             trace_id,
+            user_agent: None,
             charged: Charged::default(),
             start: SystemTime::now(),
             api_call_start: None,
@@ -171,6 +174,24 @@ impl CallState {
             stream_response: false,
             callback_time: Duration::ZERO,
         }
+    }
+
+    /// The `tags` of every deployment the call was attempted on, each once in the order first
+    /// met. Python adds a deployment's tags to the request before each attempt and never takes
+    /// them back, so a call that retried is logged under the failed deployments' tags too.
+    pub fn deployment_tags(&self) -> Vec<String> {
+        let tags = self
+            .failed_attempts
+            .iter()
+            .chain(&self.attempt)
+            .filter_map(|attempt| attempt.deployment.params.tags.as_deref())
+            .flatten();
+        tags.fold(Vec::new(), |mut seen, tag| {
+            if !seen.contains(tag) {
+                seen.push(tag.clone());
+            }
+            seen
+        })
     }
 
     /// What the router did for the call once it served it, the deployment that served it and
@@ -332,6 +353,25 @@ mod tests {
             ("model".to_owned(), json!("claude")),
             ("stream".to_owned(), json!(stream)),
         ])
+    }
+
+    #[rstest]
+    fn each_attempted_deployments_tags_are_kept_once_in_the_order_first_met() {
+        let on = |tags: Value| {
+            let spec = serde_json::from_value(json!({
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude", "tags": tags},
+            }))
+            .unwrap();
+            AttemptRecord::on(std::sync::Arc::new(
+                litellm_router_core::Deployment::from_spec(spec).unwrap(),
+            ))
+        };
+        let mut entries = CallState::new("trace-1".to_owned());
+        entries.failed_attempts = vec![on(json!(["down", "paid", "down"])), on(json!(null))];
+        entries.attempt = Some(on(json!(["up", "paid"])));
+
+        assert_eq!(entries.deployment_tags(), ["down", "paid", "up"]);
     }
 
     #[rstest]
