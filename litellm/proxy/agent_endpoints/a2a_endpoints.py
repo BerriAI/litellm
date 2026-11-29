@@ -10,6 +10,7 @@ Allows clients to invoke agents through LiteLLM using the A2A protocol.
 The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM.
 """
 
+import asyncio
 import json
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
 from types import MappingProxyType
@@ -153,14 +154,18 @@ def _to_jsonrpc_object(chunk: object) -> object:
     return chunk
 
 
-def _build_message_send_params(params: object) -> "MessageSendParams":
+async def _build_message_send_params(params: object) -> "MessageSendParams":
     """Build MessageSendParams from wire (0.3) or A2A 1.0 JSON-RPC params.
 
     Raises ValueError when the inline push notification config points at a URL the proxy refuses.
     """
     built: Final = _parse_message_send_params(params)
     push_config: Final = built.configuration.push_notification_config if built.configuration else None
-    url_error: Final = _push_notification_url_error(push_config.url) if push_config and push_config.url else None
+    url_error: Final = (
+        await asyncio.to_thread(_push_notification_url_error, push_config.url)
+        if push_config and push_config.url
+        else None
+    )
     if url_error is not None:
         raise ValueError(url_error)
     return built
@@ -617,7 +622,7 @@ async def _handle_stream_message(
     use_proxy_hooks = user_api_key_dict is not None and request_data is not None and proxy_logging_obj is not None
 
     try:
-        message_send_params: Final = _build_message_send_params(params)
+        message_send_params: Final = await _build_message_send_params(params)
     except (ValidationError, ValueError) as e:
         invalid_params_message: Final = f"Invalid params: {e}"
 
@@ -1062,7 +1067,7 @@ async def invoke_agent_a2a(
             from a2a.compat.v0_3.types import SendMessageRequest
 
             try:
-                message_send_params: Final = _build_message_send_params(_DECODED_JSON.validate_python(params))
+                message_send_params: Final = await _build_message_send_params(_DECODED_JSON.validate_python(params))
             except (ValidationError, ValueError) as e:
                 return _jsonrpc_error(request_id, -32602, f"Invalid params: {e}")
 
