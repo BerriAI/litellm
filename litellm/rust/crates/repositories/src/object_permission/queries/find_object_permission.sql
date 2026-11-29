@@ -11,6 +11,7 @@ SELECT object_permission_id,
        COALESCE(search_tools, '{}') AS "search_tools!",
        mcp_tool_search_enabled,
        COALESCE(skills, '{}') AS "skills!",
+       COALESCE(apps, '{}') AS "apps!",
        NULLIF(mcp_auth_profiles, '{}'::jsonb) AS "mcp_auth_profiles?: RawJson"
 FROM "LiteLLM_ObjectPermissionTable"
 WHERE object_permission_id = $1
