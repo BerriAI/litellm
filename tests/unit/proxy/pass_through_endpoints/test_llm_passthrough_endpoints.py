@@ -745,6 +745,104 @@ async def test_allm_passthrough_route_does_not_refuse_a_model_with_a_pass_throug
     assert "use_in_pass_through" not in str(raised.value)
 
 
+_CHAT_COMPLETION_REPLY: Final = {
+    "id": "chatcmpl-fallback",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-4o",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+async def test_allm_passthrough_route_never_serves_an_unflagged_fallback_target(
+    respx_mock: "respx.MockRouter",
+) -> None:
+    upstream: Final = respx_mock.post("https://fallback.example.com/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_REPLY)
+    )
+    respx_mock.post("https://primary.example.com/chat/completions").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "primary down"}})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "flagged-key",
+                    "api_base": "https://primary.example.com",
+                    "use_in_pass_through": True,
+                },
+            },
+            {
+                "model_name": "gpt-4o-fallback",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "unflagged-key",
+                    "api_base": "https://fallback.example.com",
+                },
+            },
+        ],
+        fallbacks=[{"gpt-4o": ["gpt-4o-fallback"]}],
+        num_retries=0,
+    )
+
+    with pytest.raises(Exception):
+        await router.allm_passthrough_route(
+            model="gpt-4o",
+            method="POST",
+            endpoint="chat/completions",
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    assert upstream.calls.call_count == 0
+
+
+async def test_allm_passthrough_route_serves_a_flagged_fallback_target(
+    respx_mock: "respx.MockRouter",
+) -> None:
+    upstream: Final = respx_mock.post("https://fallback.example.com/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_REPLY)
+    )
+    respx_mock.post("https://primary.example.com/chat/completions").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "primary down"}})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "flagged-key",
+                    "api_base": "https://primary.example.com",
+                    "use_in_pass_through": True,
+                },
+            },
+            {
+                "model_name": "gpt-4o-fallback",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "unflagged-key",
+                    "api_base": "https://fallback.example.com",
+                    "use_in_pass_through": True,
+                },
+            },
+        ],
+        fallbacks=[{"gpt-4o": ["gpt-4o-fallback"]}],
+        num_retries=0,
+    )
+
+    await router.allm_passthrough_route(
+        model="gpt-4o",
+        method="POST",
+        endpoint="chat/completions",
+        json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+    )
+
+    assert upstream.calls.call_count == 1
+
+
 _VERTEX_GEMINI_MODEL_PATH: Final = "v1/projects/deployment-project/locations/global/publishers/google/models/gemini-2.5-flash"
 _VERTEX_LABEL_FIELDS: Final = ("user_api_key_alias", "user_api_key_team_alias", "spend_logs_metadata")
 _VERTEX_IDENTITY_LABELS: Final = {"user_api_key_alias": "search-bot", "user_api_key_team_alias": "search-team"}
