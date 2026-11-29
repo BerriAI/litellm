@@ -1223,6 +1223,7 @@ def _routed_chat_bill(
     shaping: Shaping = SHAPING,
     prompt_tokens: int = 1000,
     cached_tokens: int = 0,
+    service_tier: str | None = None,
 ) -> float:
     from datetime import datetime
 
@@ -1244,7 +1245,11 @@ def _routed_chat_bill(
         function_id="fn",
     )
     logging_obj.update_environment_variables(
-        model="held-chat", user="", optional_params={}, litellm_params=params, custom_llm_provider="openai"
+        model="held-chat",
+        user="",
+        optional_params={} if service_tier is None else {"service_tier": service_tier},
+        litellm_params=params,
+        custom_llm_provider="openai",
     )
     logging_obj.set_per_call_pricing(per_call_model_info("held-chat", "openai", params, "chat"))
     response: Final = litellm.ModelResponse(
@@ -1354,3 +1359,109 @@ def test_request_prices_outrank_the_conditional_tables_of_held_prices(
     cost: Final = _routed_chat_bill(router, request_prices, _shaping_with_defaults(default_prices))
 
     assert cost == pytest.approx(billed)
+
+
+def _service_tier_catalog(tier: str) -> dict[str, object]:
+    return {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        **_CATALOG_TOKENS,
+        f"input_cost_per_token_{tier}": 2e-06,
+        f"output_cost_per_token_{tier}": 4e-06,
+        "input_cost_per_token_above_272k_tokens": 1e-05,
+        "output_cost_per_token_above_272k_tokens": 2e-05,
+        f"input_cost_per_token_above_272k_tokens_{tier}": 2e-05,
+        f"output_cost_per_token_above_272k_tokens_{tier}": 4e-05,
+    }
+
+
+def _tier_prices(tier: str, input_rate: float, output_rate: float) -> dict[str, object]:
+    return {f"input_cost_per_token_{tier}": input_rate, f"output_cost_per_token_{tier}": output_rate}
+
+
+@pytest.mark.parametrize(
+    ("requested_tier", "tier"),
+    [("priority", "priority"), ("fast", "priority"), ("flex", "flex"), ("ultrafast", "ultrafast")],
+)
+@pytest.mark.parametrize(
+    ("deployment_prices", "in_model_info", "prompt_tokens", "billed"),
+    [
+        pytest.param({"tier": (5e-06, 1e-05)}, False, 300000, 300000 * 5e-06 + 500 * 1e-05, id="tier-base-only"),
+        pytest.param(
+            {"tier": (5e-06, 1e-05)}, True, 300000, 300000 * 5e-06 + 500 * 1e-05, id="tier-base-only-in-model-info"
+        ),
+        pytest.param({"tier": (0.0, 0.0)}, False, 300000, 0.0, id="free-tier-base"),
+        pytest.param({"tier": (5e-06, 1e-05)}, False, 1000, 1000 * 5e-06 + 500 * 1e-05, id="below-the-threshold"),
+        pytest.param(
+            {"tier": (5e-06, 1e-05), "flat": _DEPLOYMENT_TOKENS},
+            False,
+            300000,
+            300000 * 2e-05 + 500 * 4e-05,
+            id="beside-ordinary-flat-rates-keeps-the-inherited-tier-threshold",
+        ),
+        pytest.param(
+            {"tier": (5e-06, 1e-05), "threshold": (7e-05, 1.4e-04)},
+            False,
+            300000,
+            300000 * 7e-05 + 500 * 1.4e-04,
+            id="own-tier-threshold",
+        ),
+    ],
+)
+def test_held_prices_drop_a_catalog_service_tier_threshold_for_the_service_tier_rate_the_deployment_sets(
+    monkeypatch, requested_tier, tier, deployment_prices, in_model_info, prompt_tokens, billed
+):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _service_tier_catalog(tier))
+    tier_rates: Final = _tier_prices(tier, *deployment_prices["tier"])
+    threshold: Final = deployment_prices.get("threshold")
+    own_threshold: Final = (
+        {}
+        if threshold is None
+        else {
+            f"input_cost_per_token_above_272k_tokens_{tier}": threshold[0],
+            f"output_cost_per_token_above_272k_tokens_{tier}": threshold[1],
+        }
+    )
+    configured: Final = {**deployment_prices.get("flat", {}), **tier_rates, **own_threshold}
+    deployment: Final = (
+        _chat_deployment({"cache_read_input_token_cost": 1e-07}, configured)
+        if in_model_info
+        else _chat_deployment(configured, {})
+    )
+    router: Final = Router(model_list=[deployment])
+
+    cost: Final = _routed_chat_bill(router, {}, prompt_tokens=prompt_tokens, service_tier=requested_tier)
+
+    assert cost == pytest.approx(billed)
+
+
+def test_held_prices_drop_the_catalog_threshold_for_ordinary_rates_on_the_standard_tier(monkeypatch):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _service_tier_catalog("priority"))
+    router: Final = Router(model_list=[_chat_deployment(_DEPLOYMENT_TOKENS, {})])
+
+    assert _routed_chat_bill(router, {}, prompt_tokens=300000) == pytest.approx(300000 * 3e-06 + 500 * 6e-06)
+
+
+_IGNORED_OFF_PEAK: Final = {
+    "off_peak_pricing": {"hours_utc": "00:00-00:00", "input_cost_per_token": 1e-08, "output_cost_per_token": 1e-08}
+}
+
+
+@pytest.mark.parametrize("ignored_extra", [{}, _IGNORED_OFF_PEAK], ids=["omitted", "litellm-params-off-peak"])
+def test_an_off_peak_block_in_litellm_params_is_ignored_and_does_not_stop_the_flat_rates_applying(
+    monkeypatch, ignored_extra
+):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _OFF_PEAK_CATALOG)
+    router: Final = Router(model_list=[_chat_deployment({**_DEPLOYMENT_TOKENS, **ignored_extra}, {})])
+
+    assert _routed_chat_bill(router, {}) == pytest.approx(0.006)
+
+
+@pytest.mark.parametrize("ignored_extra", [{}, _IGNORED_OFF_PEAK], ids=["omitted", "request-off-peak"])
+def test_an_off_peak_block_in_the_request_is_ignored_and_does_not_stop_the_request_rates_applying(
+    monkeypatch, ignored_extra
+):
+    monkeypatch.setitem(litellm.model_cost, "held-chat", _OFF_PEAK_CATALOG)
+    router: Final = Router(model_list=[_chat_deployment(_DEPLOYMENT_TOKENS, {})])
+
+    assert _routed_chat_bill(router, {**_REQUEST_TOKENS, **ignored_extra}) == pytest.approx(0.0135)

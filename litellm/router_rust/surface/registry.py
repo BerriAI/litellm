@@ -648,12 +648,17 @@ def selected_price_entry(
         _MODEL_INFO_ADAPTER.validate_python(built.model_info.model_dump(exclude_none=True)),
     )
     held: Final = {
-        **_with_rates_in_tables(catalog, deployment_sections),
+        **_with_rates_in_tables(
+            catalog,
+            deployment_sections,
+            declared_tables=_declared_tables(deployment_sections[0]) | _set_keys(deployment_sections[1]),
+            tier_thresholds=True,
+        ),
         **deployment_model_cost_payload(host, built),
         **_maintained_decisions_rates(host, catalog, built),
         **_requested_decisions_query(request),
     }
-    return detached_price_entry(_with_rates_in_tables(held, (request,)))
+    return detached_price_entry(_with_rates_in_tables(held, (request,), declared_tables=_declared_tables(request)))
 
 
 _OFF_PEAK_SCHEDULE: Final = frozenset({"hours_utc", "windows", "weekday_timezone"})
@@ -662,13 +667,19 @@ _TIERS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 
 
 def _with_rates_in_tables(
-    entry: Mapping[str, object], sections: tuple[Mapping[str, object], ...]
+    entry: Mapping[str, object],
+    sections: tuple[Mapping[str, object], ...],
+    *,
+    declared_tables: frozenset[str],
+    tier_thresholds: bool = False,
 ) -> Mapping[str, object]:
     """``entry`` with the rates ``sections`` set (the deployment's own over the catalog, then the call's effective
     request over the held prices) written into its tier table and off-peak block, which the cost calculator applies
     over flat rates, so a set rate also holds there while every rate left unset keeps the table's schedule. A
-    threshold rate is dropped for a rate the sections set. A table the sections set themselves replaces the entry's
-    whole later (the deployment's cost-map payload, the call's own per-call prices), so it is left alone here."""
+    threshold rate is dropped for a rate the sections set, and with ``tier_thresholds`` a service-tier rate the
+    sections set also prices that tier above each threshold. A table ``declared_tables`` names, one the sections set
+    as a pricing field of their own, replaces the entry's whole later (the deployment's cost-map payload, the call's
+    own per-call prices), so it is left alone here."""
     configures: Final = frozenset[str]().union(*(_set_keys(section) for section in sections))
     configured: Final = {
         field: next(section[field] for section in sections if section.get(field) is not None)
@@ -678,15 +689,44 @@ def _with_rates_in_tables(
     thresholds: Final = tuple(
         key for key in entry if ABOVE_THRESHOLD_COST_KEY_PATTERN.sub("", key) in configures and key not in configures
     )
-    tiers: Final = None if "tiered_pricing" in configures else _tier_table(entry.get("tiered_pricing"))
-    off_peak: Final = None if "off_peak_pricing" in configures else as_str_mapping(entry.get("off_peak_pricing"))
-    if not configured and not thresholds:
+    tier_rates: Final = dict(_tier_threshold_rates(entry, sections, configures)) if tier_thresholds else {}
+    tiers: Final = None if "tiered_pricing" in declared_tables else _tier_table(entry.get("tiered_pricing"))
+    off_peak: Final = (
+        None if "off_peak_pricing" in declared_tables else as_str_mapping(entry.get("off_peak_pricing"))
+    )
+    if not configured and not thresholds and not tier_rates:
         return entry
     return {
         **without(entry, *thresholds),
+        **tier_rates,
         **({} if tiers is None or not configured else {"tiered_pricing": [{**tier, **configured} for tier in tiers]}),
         **({} if off_peak is None or not configured else {"off_peak_pricing": {**off_peak, **configured}}),
     }
+
+
+def _tier_threshold_rates(
+    entry: Mapping[str, object], sections: tuple[Mapping[str, object], ...], configures: frozenset[str]
+) -> Iterator[tuple[str, object]]:
+    """For each threshold rate in ``entry`` (``input_cost_per_token_above_272k_tokens``, or one at a service tier
+    such as ``..._above_272k_tokens_priority``), that threshold at every service tier whose base rate the sections set,
+    priced at that base rate. Above a threshold the cost calculator reads the tier's threshold rate, else the plain
+    one, so neither the catalog's tier nor its plain threshold rate replaces a tier rate the deployment set."""
+    for key in entry:
+        tier = next((suffix for suffix in SERVICE_TIER_COST_KEY_SUFFIXES if key.endswith(suffix)), "")
+        threshold = ABOVE_THRESHOLD_COST_KEY_PATTERN.search(key.removesuffix(tier))
+        if threshold is None or threshold.group(0).endswith("_batches"):
+            continue
+        base = key.removesuffix(tier)[: threshold.start()]
+        for suffix in SERVICE_TIER_COST_KEY_SUFFIXES:
+            target = f"{base}{threshold.group(0)}{suffix}"
+            if f"{base}{suffix}" in configures and target not in configures:
+                yield target, next(section[f"{base}{suffix}"] for section in sections if f"{base}{suffix}" in section)
+
+
+def _declared_tables(params: Mapping[str, object]) -> frozenset[str]:
+    """The pricing tables a litellm_params-shaped section sets as pricing fields of its own, so an unsupported key
+    such as an ``off_peak_pricing`` there, which the deployment's cost-map payload ignores, masks no table."""
+    return frozenset(key for key in _set_keys(params) if key in CustomPricingLiteLLMParams.model_fields)
 
 
 def _set_keys(section: Mapping[str, object]) -> frozenset[str]:
