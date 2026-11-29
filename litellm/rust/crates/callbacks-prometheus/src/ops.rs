@@ -1179,7 +1179,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        store::{FamilySpec, Kind, ManualClock},
+        store::{FamilySpec, GaugeMode, Kind, ManualClock},
         tracker::SeriesLimits,
     };
 
@@ -1198,7 +1198,7 @@ mod tests {
                     labelnames: vec!["team".to_owned()],
                     excluded: Vec::new(),
                     buckets: Vec::new(),
-                    is_most_recent: false,
+                    mode: GaugeMode::All,
                     is_wrapped: false,
                     is_overflow_shared: true,
                 })

@@ -34,7 +34,7 @@ pub fn is_created_written(variable: Option<&str>) -> bool {
 /// `prometheus_client.utils.floatToGoString(value)`: the float as Go's `strconv` writes it, which
 /// is Python's `repr` except for the infinities, `NaN`, and positive values of seven or more
 /// integer digits, which take an exponent.
-fn float_to_go_string(value: f64) -> String {
+pub(crate) fn float_to_go_string(value: f64) -> String {
     if value == f64::INFINITY {
         return "+Inf".into();
     }

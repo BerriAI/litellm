@@ -11,7 +11,9 @@
 //!    tail steps, which stop where Python's logger raises, and for a failure the failure step.
 //!    Each step labels its series by [`labels`] and records them into the store.
 //! 4. [`ops`] records the metrics the proxy sets outside a call's success and failure logs.
-//! 5. [`exposition`] writes the store as a scrape of `/metrics` reads it.
+//! 5. [`exposition`] writes the store as a scrape of `/metrics` reads it, and [`multiproc`]
+//!    writes every series to `PROMETHEUS_MULTIPROC_DIR` as well, for Python's
+//!    `MultiProcessCollector` to merge with its workers' files.
 
 #![warn(missing_docs)]
 
@@ -22,6 +24,7 @@ pub mod exposition;
 mod failure;
 pub mod families;
 pub mod labels;
+pub mod multiproc;
 pub mod ops;
 pub mod store;
 mod success;
@@ -39,7 +42,8 @@ pub use crate::{
     attempt::{AttemptFacts, HostFacts, Moment},
     callback::{Attempt, Event, LogSink, Prometheus, READS, Stop, StopKind},
     store::{
-        Action, Clock, FamilySpec, Forwarded, Kind, Op, Store, StoreError, SystemClock, Target,
+        Action, Clock, FamilySpec, Forwarded, GaugeMode, Kind, Op, Store, StoreError, SystemClock,
+        Target,
     },
     success::{Level, LogLine, exception_text},
     tracker::SeriesLimits,
@@ -162,7 +166,7 @@ mod tests {
                     labelnames: vec!["team".to_owned()],
                     excluded: Vec::new(),
                     buckets: Vec::new(),
-                    is_most_recent: false,
+                    mode: GaugeMode::All,
                     is_wrapped: false,
                     is_overflow_shared: true,
                 })
@@ -279,7 +283,7 @@ mod tests {
                     labelnames: labelnames.into_iter().map(str::to_owned).collect(),
                     excluded: Vec::new(),
                     buckets: Vec::new(),
-                    is_most_recent: false,
+                    mode: GaugeMode::All,
                     is_wrapped: false,
                     is_overflow_shared: true,
                 })

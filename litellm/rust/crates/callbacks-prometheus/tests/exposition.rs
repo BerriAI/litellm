@@ -19,8 +19,12 @@ struct Recorded {
 }
 
 fn store() -> litellm_callbacks_prometheus::Store {
-    let store = default_store(SeriesLimits::default(), Box::new(ManualClock::default()))
-        .unwrap_or_else(|error| panic!("{error}"));
+    let store = default_store(
+        SeriesLimits::default(),
+        Box::new(ManualClock::default()),
+        None,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
     let ops: Vec<Recorded> = serde_json::from_str(include_str!("exposition/ops.json"))
         .unwrap_or_else(|error| panic!("{error}"));
     for recorded in ops {

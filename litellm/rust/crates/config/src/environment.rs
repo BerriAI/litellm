@@ -85,6 +85,8 @@ pub struct Environment {
     pub litellm_mcp_client_side_auth_header_name: Option<String>,
     /// Set by the Python supervisor when it starts the gateway in front of its proxy.
     pub litellm_forward_upstream: Option<String>,
+    /// Where `prometheus_client` keeps each process's metric files for the proxy's workers.
+    pub prometheus_multiproc_dir: Option<String>,
 }
 
 /// `DEFAULT_BATCH_SIZE`'s default in litellm/constants.py.

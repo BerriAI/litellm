@@ -190,6 +190,7 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
         aws_web_identity_token: _,
         litellm_mcp_client_side_auth_header_name: _,
         litellm_forward_upstream: _,
+        prometheus_multiproc_dir: _,
     } = environment;
     set!(
         "",

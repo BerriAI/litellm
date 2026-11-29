@@ -112,7 +112,11 @@ async fn gateway(python: SocketAddr, admits: bool, root_path: &str) -> SocketAdd
                 gateway_requests_flush: None,
                 flushes: litellm_gateway::FlushSupervisor::default(),
                 mcp_servers: litellm_gateway::McpServers::default(),
-                metrics: litellm_gateway::Metrics::new(&|_: &str| None::<String>).unwrap(),
+                metrics: litellm_gateway::Metrics::new(
+                    &|_: &str| None::<String>,
+                    &Environment::default(),
+                )
+                .unwrap(),
             },
             &config,
         ),
