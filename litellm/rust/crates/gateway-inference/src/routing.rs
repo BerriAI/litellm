@@ -185,16 +185,32 @@ fn known<H: Host>(gateway: &Gateway<H>, request: &RouterRequest) -> bool {
     !routable.is_empty()
 }
 
-/// Whether the model lists the host read for `identity` reach `name`, which the auth core
-/// decides. The route only says what the router resolves the name to: the model group its alias
-/// names and the access groups of the name's deployments, as `can_key_call_model` reads them.
+/// Whether the model lists the host read for `identity` reach `name`.
 fn authorize<H: Host>(
     gateway: &Gateway<H>,
     identity: &Authenticated<H::Rows>,
-    name: &str,
+    request: &RouterRequest,
 ) -> Result<(), AuthzDenial> {
-    let registry = gateway.router.registry();
-    let access_groups: Vec<String> = resolve::model_access_groups(&registry, name, None)
+    reaches(
+        &gateway.router,
+        gateway.host.layers(identity),
+        &request.model,
+        request.team_id.as_deref(),
+    )
+}
+
+/// Whether the model lists `layers` reach `name`, which the auth core decides. This only says
+/// what `router` resolves the name to: the model group its alias names and the access groups of
+/// the name's deployments, as `can_key_call_model` reads them. Every model list a host judges
+/// goes through here, a caller's after authentication and a team's while one is picked.
+pub fn reaches<'a>(
+    router: &Router,
+    layers: impl IntoIterator<Item = Layer<'a>>,
+    name: &str,
+    team_id: Option<&str>,
+) -> Result<(), AuthzDenial> {
+    let registry = router.registry();
+    let access_groups: Vec<String> = resolve::model_access_groups(&registry, name, team_id)
         .into_iter()
         .collect();
     let ask = ModelAsk {
@@ -202,7 +218,7 @@ fn authorize<H: Host>(
         candidates: &authz::candidates(name, registry.alias_of(name)),
         access_groups: &access_groups,
     };
-    authz::authorize(gateway.host.layers(identity), &ask)
+    authz::authorize(layers, &ask)
 }
 
 fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
@@ -273,19 +289,24 @@ pub fn allows<H: Host>(
     target: &str,
 ) -> bool {
     let request = caller_request(identity, gateway.host.allowed_models(identity), target);
-    !known(gateway, &request) || authorize(gateway, identity, target).is_ok()
+    !known(gateway, &request) || authorize(gateway, identity, &request).is_ok()
 }
 
 /// A request for `model` by `identity`: an admin by the role the auth core gives it, never by
 /// the kind of credential it presented, with the `allowed_models` its host read, which the
 /// router narrows access groups by as Python's reads the key's `models`.
-fn caller_request<R: Rows<Key: StoredKey>>(
+fn caller_request<R: Rows<Key: StoredKey, Team: Record>>(
     identity: &Authenticated<R>,
     allowed_models: Vec<String>,
     model: &str,
 ) -> RouterRequest {
     RouterRequest {
         model: model.to_owned(),
+        team_id: identity
+            .affiliation
+            .holder
+            .team()
+            .map(|team| team.id().to_owned()),
         proxy_admin: identity.role() == LitellmRole::ProxyAdmin,
         allowed_models,
         ..RouterRequest::default()
@@ -310,7 +331,7 @@ pub(crate) async fn call<H: Host, A: RouteAttempt>(
         }
         .into());
     }
-    authorize(gateway, identity, model).map_err(Error::from)?;
+    authorize(gateway, identity, &request).map_err(Error::from)?;
     let host = gateway.host.router_host(gateway, identity, route);
     let ended = gateway
         .router
@@ -590,7 +611,7 @@ mod tests {
     use crate::test_support::{Held, key};
 
     #[rstest]
-    #[case::the_master_key(Caller::master_key(()), true)]
+    #[case::the_master_key(Caller::master_key(None), true)]
     #[case::a_key_its_row_calls_an_admin(key("stored", true), true)]
     #[case::any_other_key(key("stored", false), false)]
     fn only_a_caller_with_the_admin_role_is_routed_as_a_proxy_admin(

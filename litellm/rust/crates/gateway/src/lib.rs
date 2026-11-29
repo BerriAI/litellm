@@ -34,6 +34,7 @@ pub use callbacks::{
 pub use cost_map::CostMapRefresh;
 pub use error::Error;
 pub use gateway_requests::{Category, GatewayRequests};
+pub use host::auth::JwtIo;
 pub use live::{Live, Served};
 pub use mcp_servers::McpServers;
 pub use periodic::PeriodicJob;
@@ -260,10 +261,7 @@ pub fn router(state: AppState, config: &Config) -> Router {
 mod tests {
     use axum::http::StatusCode;
     use litellm_gateway_auth::Authenticated;
-    use litellm_gateway_auth_core::{
-        Affiliation, Caller, Credential, Token,
-        record::{Budget, EndUserRecord},
-    };
+    use litellm_gateway_auth_core::{Affiliation, Caller, Credential, Token, record::Budget};
     use litellm_gateway_inference::{
         CallHooks, HookError, Host, RouterTiers,
         record::{self, CallRecord},
@@ -319,9 +317,10 @@ mod tests {
                         rpm: Some(0),
                         ..KeyLimits::default()
                     }),
+                via: litellm_gateway_auth_core::Via::OwnToken,
             },
             affiliation: Affiliation::nobody(),
-            end_user: EndUserRecord::default(),
+            end_user: None,
         });
         let body: Map<String, Value> = Map::from_iter([("model".to_owned(), json!("held-model"))]);
 

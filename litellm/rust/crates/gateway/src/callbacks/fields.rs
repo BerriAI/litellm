@@ -60,8 +60,9 @@ pub enum Unwritable {
 }
 
 /// Who `identity` is charged as: a key by the hash its row is stored under, its alias and its
-/// owner, and the master key by Python's alias for it and the proxy admin, each with the team,
-/// organization, project and end user it names. Only a stored row gives an alias. The spend,
+/// owner, the master key by Python's alias for it and the proxy admin, and a JWT by the user it
+/// names, as Python's `UserAPIKeyAuth` for a JWT holds no key, each with the team, organization,
+/// project and end user it names. Only a stored row gives an alias. The spend,
 /// budget and metadata are what the proxy's `get_sanitized_user_information_from_key` logs of the
 /// `UserAPIKeyAuth`: the key row's own, and for the master key the defaults of the admin identity
 /// `return_user_api_key_auth_obj` builds, no spend, no budget and empty metadata.
@@ -81,17 +82,25 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
             Some(MASTER_KEY_ALIAS.to_owned()),
             None,
             Some(PROXY_ADMIN_NAME.to_owned()),
-            Budget::default(),
+            Some(Budget::default()),
             None,
-            Map::new(),
+            Some(Map::new()),
         ),
-        Credential::Key { key } => (
+        Credential::Key { key, .. } => (
             identity.hash().map(ToString::to_string),
             key.alias().map(str::to_owned),
             key.record().user_id.clone(),
-            key.budget(),
+            Some(key.budget()),
             key.budget_reset_at().map(isoformat),
-            key.metadata().clone(),
+            Some(key.metadata().clone()),
+        ),
+        Credential::Jwt { .. } => (
+            None,
+            None,
+            holder.user().map(|user| user.id().to_owned()),
+            None,
+            None,
+            None,
         ),
     };
     Charged {
@@ -101,11 +110,13 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
         team: holder.team().map(Team::label),
         org: org.as_ref().map(Named::label),
         project: project.as_ref().map(Named::label),
-        end_user_id: end_user.end_user_id.clone(),
-        spend: Some(budget.spend),
-        max_budget: budget.max,
+        end_user_id: end_user
+            .as_ref()
+            .and_then(|end_user| end_user.end_user_id.clone()),
+        spend: budget.as_ref().map(|budget| budget.spend),
+        max_budget: budget.and_then(|budget| budget.max),
         budget_reset_at,
-        metadata: Some(metadata),
+        metadata,
     }
 }
 
@@ -481,8 +492,9 @@ pub fn write(entries: &mut CallState, op: PatchOp) -> Result<(), Unwritable> {
 mod tests {
     use futures_util::FutureExt;
     use litellm_callbacks::{RenderOptions, typed};
+    use litellm_config::LitellmRole;
     use litellm_gateway_auth_core::{
-        Holder, TeamCopy,
+        Holder, JwtActor, JwtStamp, TeamCopy,
         record::{EndUserRecord, OrgRecord, ProjectRecord, TeamRecord, UserRecord},
     };
     use litellm_gateway_inference::{
@@ -493,7 +505,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::callbacks::payloads::LoggingPayloads;
+    use crate::{callbacks::payloads::LoggingPayloads, host::auth::UserRow};
 
     /// Runs `look` on a fresh record of a Messages call holding a body that names `claude`.
     fn on_a_call<R>(look: impl FnOnce(&mut CallState) -> R) -> R {
@@ -823,10 +835,10 @@ mod tests {
             Some("ci"),
             Affiliation {
                 holder: Holder::Member {
-                    user: Named::Stored(UserRecord {
+                    user: Named::Stored(UserRow::from(UserRecord {
                         user_id: "u1".to_owned(),
                         ..UserRecord::default()
-                    }),
+                    })),
                     team: Team::Row(TeamRecord {
                         team_id: "t1".to_owned(),
                         team_alias: Some("team one".to_owned()),
@@ -868,11 +880,46 @@ mod tests {
         )
     }
 
+    fn jwt(holder: Holder<NativeRows>) -> Authenticated<NativeRows> {
+        Authenticated::from(Caller {
+            credential: Credential::Jwt {
+                jwt: JwtStamp {
+                    claims: Map::new(),
+                    user_email: None,
+                },
+                actor: JwtActor::User {
+                    role: LitellmRole::InternalUser,
+                },
+            },
+            affiliation: Affiliation {
+                holder,
+                org: None,
+                project: None,
+            },
+            end_user: None,
+        })
+    }
+
+    fn jwt_user() -> Named<UserRow> {
+        Named::Stored(UserRow::from(UserRecord {
+            user_id: "u1".to_owned(),
+            ..UserRecord::default()
+        }))
+    }
+
+    fn jwt_team() -> Team<NativeRows> {
+        Team::Row(TeamRecord {
+            team_id: "t1".to_owned(),
+            team_alias: Some("team one".to_owned()),
+            ..TeamRecord::default()
+        })
+    }
+
     fn master_for(end_user_id: &str) -> Authenticated<NativeRows> {
-        Authenticated::from(Caller::master_key(EndUserRecord {
+        Authenticated::from(Caller::master_key(Some(EndUserRecord {
             end_user_id: Some(end_user_id.to_owned()),
             ..EndUserRecord::default()
-        }))
+        })))
     }
 
     #[rstest]
@@ -928,6 +975,28 @@ mod tests {
             end_user_id: Some("e1".to_owned()),
             spend: Some(0.0),
             metadata: Some(Map::new()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_jwt_that_names_a_user(
+        jwt(Holder::User(jwt_user())),
+        Charged {
+            user_id: Some("u1".to_owned()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_jwt_whose_user_belongs_to_its_team(
+        jwt(Holder::Member {
+            user: jwt_user(),
+            team: jwt_team(),
+            membership: None,
+        }),
+        Charged {
+            user_id: Some("u1".to_owned()),
+            team: Some(Label {
+                id: "t1".to_owned(),
+                alias: Some("team one".to_owned()),
+            }),
             ..Charged::default()
         }
     )]

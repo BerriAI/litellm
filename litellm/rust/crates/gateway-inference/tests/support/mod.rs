@@ -232,7 +232,7 @@ pub fn app_with_models(model_list: Value, router_settings: Value) -> Router {
 }
 
 pub fn master_key() -> Authenticated<NativeRows> {
-    Authenticated::from(Caller::master_key(Default::default()))
+    Authenticated::from(Caller::master_key(None))
 }
 
 async fn as_the_master_key(

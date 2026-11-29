@@ -137,6 +137,27 @@ impl Key {
     }
 }
 
+#[cfg(test)]
+impl Key {
+    /// A key that holds nothing beside its `models`.
+    pub(crate) fn listing(models: &[&str]) -> Self {
+        Self {
+            record: KeyRecord::default(),
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            limits: KeyLimits::default(),
+            priority: None,
+            alias: None,
+            name: None,
+            own_budget: Budget::default(),
+            budget: None,
+            checked_budget: None,
+            aliased: false,
+            budget_reset_at: None,
+            metadata: Arc::default(),
+        }
+    }
+}
+
 /// What the key holds beside the fields the core's record carries.
 struct Held {
     /// The first column that holds something no host step is asked about.
@@ -216,7 +237,7 @@ fn held(key: &KeyEntry) -> Held {
         team_id,
         agent_id,
         project_id: _,
-        org_id,
+        org_id: _,
         permissions,
         max_budget,
         soft_budget,
@@ -281,7 +302,6 @@ fn held(key: &KeyEntry) -> Held {
                     config,
                     router_settings,
                     agent_id,
-                    org_id,
                     permissions,
                     allowed_cache_controls,
                     allowed_routes,
@@ -367,6 +387,7 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
         user_id: key.user_id.clone(),
         team_id: key.team_id.clone(),
         team_object_permission_id: key.team_object_permission_id.clone(),
+        org_id: key.org_id.clone(),
         project_id: key.project_id.clone(),
         last_refreshed_at: None,
     };
