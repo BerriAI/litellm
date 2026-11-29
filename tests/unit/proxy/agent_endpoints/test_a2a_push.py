@@ -365,3 +365,22 @@ async def test_inline_push_config_on_message_send_reaches_the_agent_as_the_proxy
             "pushNotificationConfig",
         )
     )
+
+
+@pytest.mark.asyncio
+async def test_list_through_the_proxy_shows_the_caller_its_own_webhook(respx_mock: respx.MockRouter):
+    stored: Final = {"id": "cfg-1", "url": _PUSH_URL, "token": _sealed_token(hash_token(_MASTER_KEY))}
+    _ = respx_mock.post(_AGENT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": "req-1", "result": [{"taskId": "task-1", "pushNotificationConfig": stored}]},
+        )
+    )
+
+    response: Final = await _invoke("tasks/pushNotificationConfig/list", {"id": "task-1"})
+
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 200, response.body
+    assert _field(_JSON_OBJECT.validate_json(bytes(response.body)), "result") == [
+        {"taskId": "task-1", "pushNotificationConfig": {"id": "cfg-1", "url": _CLIENT_HOOK, "token": "client-token"}}
+    ]
