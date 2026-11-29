@@ -807,7 +807,11 @@ class GrantGuardrail(CustomGuardrail):
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             timeout = httpx.Timeout(self.timeout, connect=0.5)
-            transport = _RefuseRedirects(httpx.AsyncHTTPTransport(timeout=timeout))
+            # httpx 0.28 does not accept `timeout` on AsyncHTTPTransport; putting
+            # it there made client construction always fail, so fail_open could
+            # release calls without ever contacting Grant. Timeout belongs on
+            # AsyncClient, which is where httpx actually applies it.
+            transport = _RefuseRedirects(httpx.AsyncHTTPTransport())
             self._client = httpx.AsyncClient(transport=transport, follow_redirects=False, timeout=timeout)
         else:
             # Injected clients must not follow Grant redirects either. The

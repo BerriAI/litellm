@@ -554,6 +554,20 @@ def test_grant_responses_are_streamed_before_the_size_cap() -> None:
     asyncio.run(run())
 
 
+def test_default_client_constructs_and_keeps_its_timeout() -> None:
+    async def run() -> None:
+        guard = GrantGuardrail(timeout=1.25, fail_open=False)
+        client = guard._get_client()
+        assert isinstance(client, httpx.AsyncClient)
+        assert client.follow_redirects is False
+        assert client.timeout.connect == 0.5
+        assert client.timeout.read == 1.25
+        assert isinstance(client._transport, _RefuseRedirects)
+        await guard.aclose()
+
+    asyncio.run(run())
+
+
 def test_invalid_approval_mode_is_rejected() -> None:
     with pytest.raises(ValueError, match="approval_mode"):
         GrantGuardrail(approval_mode="maybe")
