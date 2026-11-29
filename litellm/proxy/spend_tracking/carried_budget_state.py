@@ -32,6 +32,7 @@ def carry_team_and_user_budget_state(
         valid_token.team_created_at = team_object.created_at  # rebind-ok: the request credential is pinned in place
     if user_object is not None:
         valid_token.user_budget_snapshot = UserBudgetSnapshot(  # rebind-ok: same object the caller keeps using
+            budget_duration=user_object.budget_duration,
             budget_reset_at=user_object.budget_reset_at,
             max_budget=user_object.max_budget,
             user_alias=user_object.user_alias,
