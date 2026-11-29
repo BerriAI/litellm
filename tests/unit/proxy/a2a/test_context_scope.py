@@ -405,6 +405,28 @@ async def test_another_keys_task_cannot_be_reached_by_its_id(method: str, params
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reference_key", ["referenceTaskIds", "reference_task_ids"])
+async def test_another_keys_task_cannot_be_referenced(reference_key: str):
+    proxy = Proxy(scope_context_id_to_key=True)
+    alice_task = await proxy.send(ALICE, "alice secret", contextId="ctx-a")
+    bob_task = await proxy.send(BOB, "bob", contextId="ctx-b")
+    message = {
+        "role": "user",
+        "messageId": "m-1",
+        "parts": [{"kind": "text", "text": "bob again"}],
+        "contextId": "ctx-b",
+    }
+
+    [own] = await proxy.call(BOB, "message/send", {"message": {**message, reference_key: [bob_task["id"]]}})
+    [foreign] = await proxy.call(
+        BOB, "message/send", {"message": {**message, reference_key: [bob_task["id"], alice_task["id"]]}}
+    )
+
+    assert "error" not in own, own
+    assert foreign["error"]["code"] == -32001, foreign
+
+
+@pytest.mark.asyncio
 async def test_a_second_spelling_of_the_task_id_cannot_slip_past_the_ownership_check():
     proxy = Proxy(scope_context_id_to_key=True, protocol_version="1.0")
     alice_task = await proxy.send(ALICE, "alice secret", contextId="ctx-a")

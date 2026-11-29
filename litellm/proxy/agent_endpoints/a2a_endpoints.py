@@ -34,7 +34,7 @@ from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.a2a.agent_card import point_agent_card_at_proxy
 from litellm.proxy.a2a.context_scope import (
     ContextScopeRefusal,
-    named_task_id,
+    named_task_ids,
     owns_task,
     scope_context,
     unscope_context_ids,
@@ -424,10 +424,11 @@ async def _foreign_task_refusal(
     request_id: str | int | None,
     extra_headers: Mapping[str, str] | None,
 ) -> JSONResponse | None:
-    task_id: Final = named_task_id(params, method)
-    if principal is None or task_id is None or not isinstance(agent_url, str):
+    task_ids: Final = named_task_ids(params, method)
+    if principal is None or not task_ids or not isinstance(agent_url, str):
         return None
-    if owns_task(await _agent_task(agent_url, task_id, request_id, extra_headers), principal):
+    tasks: Final = [await _agent_task(agent_url, task_id, request_id, extra_headers) for task_id in task_ids]
+    if all(owns_task(task, principal) for task in tasks):
         return None
     return _jsonrpc_error(request_id, -32001, "Task not found", 404)
 
@@ -1088,7 +1089,7 @@ async def invoke_agent_a2a(
             agent_extra_headers,
         )
         if foreign_task is not None:
-            await proxy_logging_obj.post_call_failure_hook(
+            await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict in sig
                 user_api_key_dict=user_api_key_auth_for_call,
                 original_exception=HTTPException(status_code=404, detail="Task not found"),
                 request_data=data,
