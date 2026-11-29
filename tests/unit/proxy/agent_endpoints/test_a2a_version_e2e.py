@@ -9,6 +9,7 @@ runs on the real response path.
 from __future__ import annotations
 
 import json
+import sys
 from contextlib import ExitStack
 from typing import Any, AsyncIterator, Dict, Final, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -404,8 +405,6 @@ async def _invoke_task_method(
     method: str,
     params: dict[str, Any],
     headers: dict[str, str],
-    *,
-    sdk_available: bool = True,
 ) -> Any:
     from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 
@@ -417,7 +416,6 @@ async def _invoke_task_method(
             "litellm.llms.custom_httpx.http_handler.get_async_httpx_client",
         ):
             stack.enter_context(patch(target, side_effect=lambda *a, **k: _handler_for(upstream)))
-        stack.enter_context(patch("litellm.a2a_protocol.main.A2A_SDK_AVAILABLE", sdk_available))
         response = await invoke_agent_a2a(
             agent_id="test-agent",
             request=_make_request(method, params, headers=headers),
@@ -549,9 +547,10 @@ async def test_push_config_url_in_config_envelope_is_validated_for_a_1_0_agent()
 @pytest.mark.asyncio
 async def test_task_methods_stay_0_3_without_the_a2a_sdk():
     agent = _make_agent(protocol_version="1.0")
-    body = await _invoke_task_method(
-        agent, _strict_task_agent(_card("1.0"), "0.3"), "GetTask", {"id": "t1"}, _CLIENT_1_0, sdk_available=False
-    )
+    with patch.dict(sys.modules, {"a2a.compat.v0_3.versions": None}):
+        body = await _invoke_task_method(
+            agent, _strict_task_agent(_card("1.0"), "0.3"), "GetTask", {"id": "t1"}, _CLIENT_1_0
+        )
 
     assert body["result"]["id"] == "t1"
     assert [(call["method"], call["a2a_version"]) for call in _TASK_CALLS] == [("tasks/get", None)]

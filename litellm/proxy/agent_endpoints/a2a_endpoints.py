@@ -200,17 +200,16 @@ async def _upstream_version(
         normalize_agent_card_interfaces,
         resolve_a2a_protocol_version,
     )
-    from litellm.a2a_protocol.main import A2A_SDK_AVAILABLE
 
     pinned: Final = resolve_a2a_protocol_version(litellm_params.get(A2A_PROTOCOL_VERSION_PARAM))
     if pinned in ("0.3", "1.0"):
         return pinned
-    if not A2A_SDK_AVAILABLE:
+    try:
+        from a2a.client.errors import AgentCardResolutionError
+        from a2a.compat.v0_3.versions import is_legacy_version
+        from a2a.utils.constants import TransportProtocol
+    except ImportError:
         return "0.3"
-
-    from a2a.client.errors import AgentCardResolutionError
-    from a2a.compat.v0_3.versions import is_legacy_version
-    from a2a.utils.constants import TransportProtocol
 
     from litellm.a2a_protocol import A2AAgentCardError, aget_agent_card
     from litellm.proxy.a2a.discovery import DEFAULT_DISCOVERY_TIMEOUT_SECONDS
