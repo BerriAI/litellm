@@ -78,7 +78,7 @@ pub enum FieldError {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldValues {
     declared: FieldSet,
-    values: Vec<(Field, Value)>,
+    values: Vec<(Field, Arc<Value>)>,
     payload: Option<Arc<PayloadRef>>,
 }
 
@@ -124,6 +124,11 @@ impl FieldValues {
     }
 
     pub fn insert(&mut self, field: Field, value: Value) {
+        self.insert_shared(field, Arc::new(value));
+    }
+
+    /// Hands `field` a value its source keeps holding, so a large one is not copied per reader.
+    pub fn insert_shared(&mut self, field: Field, value: Arc<Value>) {
         match self
             .values
             .iter_mut()
@@ -145,7 +150,7 @@ impl FieldValues {
             .values
             .iter()
             .find(|(present, _)| *present == field)
-            .map(|(_, value)| value))
+            .map(|(_, value)| &**value))
     }
 
     pub fn get<F: TypedField>(&self) -> Result<Option<F::Value>, FieldError> {
