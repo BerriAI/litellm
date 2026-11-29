@@ -26,8 +26,12 @@ def _get_agent_tracer() -> Tracer:
     from litellm.integrations.otel.logger import OpenTelemetryV2
     from litellm.litellm_core_utils.litellm_logging import init_custom_logger_compatible_class
 
-    for configured in litellm.callbacks:
-        callback = (
+    for configured in (
+        *litellm.callbacks,
+        *litellm.success_callback,
+        *litellm._async_success_callback,  # pyright: ignore[reportPrivateUsage]  # shared logging registry
+    ):
+        callback: Final = (
             init_custom_logger_compatible_class(configured, internal_usage_cache=None, llm_router=None)
             if isinstance(configured, str) and configured in ("otel", "lens")
             else configured
