@@ -309,6 +309,7 @@ async def test_author_on_another_upstream_account_is_sent_but_not_priced_by_its_
         ({"api_key": "sk-caller-account"}, False),
         ({"api_base": "https://caller.example.com/v1"}, False),
         ({"api_key": "sk-test"}, True),
+        ({"api_base": "https://api.openai.com/v1"}, True),
     ],
 )
 async def test_author_price_follows_the_account_the_callers_own_credentials_send_the_image_call_to(

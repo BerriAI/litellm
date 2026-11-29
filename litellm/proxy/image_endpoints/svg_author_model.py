@@ -2,6 +2,7 @@ import json
 from collections.abc import Iterator, Mapping, Sequence
 from itertools import chain
 from typing import TYPE_CHECKING, Final
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -13,6 +14,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # its litellm_params is an untyped dict
     is_clientside_credential,
 )
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
@@ -168,10 +170,18 @@ def _provider_and_model(params: _DeploymentParams) -> tuple[str | None, str]:
     return provider, model
 
 
+def _upstream_host(api_base: str | None, provider: str | None, model: str) -> str | None:
+    base: Final = api_base or get_api_base(
+        model=model if provider is None else f"{provider}/{model}", optional_params={}
+    )
+    return urlsplit(base).netloc.lower() or None if base else None
+
+
 def _upstream_account(params: _DeploymentParams) -> tuple[object, ...]:
+    provider, model = _provider_and_model(params)
     return (
-        _provider_and_model(params)[0],
-        (params.api_base or "").rstrip("/") or None,
+        provider,
+        _upstream_host(params.api_base, provider, model),
         params.api_key,
         params.organization,
         params.litellm_credential_name,
