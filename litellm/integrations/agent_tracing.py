@@ -39,12 +39,20 @@ def _get_agent_tracer() -> Tracer:
 
 @contextmanager
 def _agent_span(name: str) -> Generator[Span]:
+    from opentelemetry.trace import Status, StatusCode
+
     with _get_agent_tracer().start_as_current_span(
-        name, attributes={"openinference.span.kind": "AGENT", "gen_ai.agent.name": name}
+        name,
+        attributes={"openinference.span.kind": "AGENT", "gen_ai.agent.name": name},
+        record_exception=False,
+        set_status_on_exception=False,
     ) as span:
         token: Final = _agent_scope.set(True)
         try:
             yield span
+        except Exception as error:
+            span.set_status(Status(StatusCode.ERROR, type(error).__name__))
+            raise
         finally:
             _agent_scope.reset(token)
 

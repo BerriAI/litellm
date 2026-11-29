@@ -9,6 +9,7 @@ import respx
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 import litellm
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
@@ -198,3 +199,21 @@ async def test_trace_agent_groups_calls_only_within_its_context(
     assert parent.attributes == {"openinference.span.kind": "AGENT", "gen_ai.agent.name": "pipeline"}
     assert parent.parent == outer.get_span_context()
     assert all(span.parent == agent.get_span_context() for span in requests)
+
+
+def test_trace_agent_exports_only_the_type_of_an_escaping_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    callback: Final = OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter), tracer_provider=provider)
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    error: Final = ValueError("sensitive test marker")
+
+    with pytest.raises(ValueError) as raised, litellm.trace_agent("pipeline"):
+        raise error
+
+    (span,) = exporter.get_finished_spans()
+    assert raised.value is error
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description == "ValueError"
+    assert span.events == ()
