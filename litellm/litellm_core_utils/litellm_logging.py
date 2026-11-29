@@ -464,6 +464,10 @@ _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | 
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success"})
 
 
+def _fresh_id() -> str:
+    return str(uuid.uuid4())
+
+
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in request_fields.items() if key not in _LOGGING_OWNED_BILLING_FIELDS}
 
@@ -1209,8 +1213,8 @@ class Logging(LiteLLMLoggingBaseClass):
             CallTypes.allm_passthrough_route.value,
         )
         self.litellm_call_id = litellm_call_id
-        self.server_call_id: str = str(uuid.uuid4())
-        self.litellm_trace_id: str = litellm_trace_id if litellm_trace_id else str(uuid.uuid4())
+        self.server_call_id: str = _fresh_id()
+        self.litellm_trace_id: str = litellm_trace_id if litellm_trace_id else _fresh_id()
 
         # Capture the pre-call *value* (not a contextvars.Token) so restoration works
         # even if this attempt's own logging ends up dispatched onto a different
@@ -1378,7 +1382,7 @@ class Logging(LiteLLMLoggingBaseClass):
         }
         new_call: Final = copy.copy(self)
         new_call.litellm_call_id = litellm_call_id
-        new_call.server_call_id = str(uuid.uuid4())
+        new_call.server_call_id = _fresh_id()
         new_call.start_time = start_time
         new_call.litellm_params = litellm_params
         new_call.model_call_details = {
@@ -8974,12 +8978,12 @@ class StandardLoggingPayloadSetup:
         return logging_obj.litellm_session_id
 
     @staticmethod
-    def get_call_payload_id(
-        litellm_call_id: object, proxy_server_request: Mapping[str, object], logging_obj: "Logging"
-    ) -> object:
+    def get_call_payload_id(litellm_call_id: object, request_headers: object, logging_obj: "Logging") -> str | None:
         """A call id the client sent in x-litellm-call-id only correlates the client's own requests, so many of
         them can share it. Keyed on it, their spend log rows would collide and all but the first be dropped."""
-        headers: Final = as_str_mapping(proxy_server_request.get("headers")) or EMPTY_MAPPING
+        if not isinstance(litellm_call_id, str):
+            return None
+        headers: Final = as_str_mapping(request_headers) or EMPTY_MAPPING
         if litellm_call_id and headers.get(LITELLM_CALL_ID_HEADER) == litellm_call_id:
             return logging_obj.server_call_id
         return litellm_call_id
@@ -9306,7 +9310,9 @@ def get_standard_logging_object_payload(
         )
 
         id = response_obj.get("id") or StandardLoggingPayloadSetup.get_call_payload_id(
-            kwargs.get("litellm_call_id"), proxy_server_request, logging_obj
+            _REQUEST_MAPPING.validate_python(kwargs).get("litellm_call_id"),
+            _REQUEST_MAPPING.validate_python(proxy_server_request).get("headers"),
+            logging_obj,
         )
 
         _model_id: Final = metadata.get("model_info", {}).get("id", "")
