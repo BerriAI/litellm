@@ -5497,7 +5497,7 @@ def test_get_logging_payload_litellm_call_id_when_response_has_no_id():
     assert payload["request_id"] == trace_call_id
 
 
-def _embedding_spend_row(call_id: str, headers: Mapping[str, str], response_id: str | None) -> SpendLogsPayload:
+def _spend_row_for_call(call_id: str, headers: Mapping[str, str], response: BaseModel) -> SpendLogsPayload:
     now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
     logger: Final = LiteLLMLoggingObj(
         model="text-embedding-3-small",
@@ -5513,9 +5513,6 @@ def _embedding_spend_row(call_id: str, headers: Mapping[str, str], response_id: 
         custom_llm_provider="openai",
         litellm_params={"metadata": {}, "proxy_server_request": {"headers": dict(headers), "body": {}}},
     )
-    response: Final = litellm.EmbeddingResponse(model="text-embedding-3-small")
-    if response_id is not None:
-        setattr(response, "id", response_id)  # noqa: B010  # EmbeddingResponse declares no id field
     standard: Final = get_standard_logging_object_payload(
         kwargs=logger.model_call_details,
         init_response_obj=response,
@@ -5540,7 +5537,7 @@ def test_requests_sharing_a_client_call_id_get_distinct_spend_log_rows():
     client_call_id: Final = "client-picked-call-id"
     headers: Final = {"x-litellm-call-id": client_call_id}
 
-    rows: Final = tuple(_embedding_spend_row(client_call_id, headers, None) for _ in range(2))
+    rows: Final = tuple(_spend_row_for_call(client_call_id, headers, litellm.EmbeddingResponse()) for _ in range(2))
 
     assert rows[0]["request_id"] != rows[1]["request_id"]
     assert client_call_id not in {row["request_id"] for row in rows}
@@ -5548,19 +5545,24 @@ def test_requests_sharing_a_client_call_id_get_distinct_spend_log_rows():
 
 
 @pytest.mark.parametrize(
-    ("headers", "response_id", "expected_request_id"),
+    ("headers", "response", "expected_request_id"),
     (
-        pytest.param({}, None, "the-call-id", id="litellm-minted-call-id"),
-        pytest.param({"x-litellm-call-id": "another-id"}, None, "the-call-id", id="header-not-taken-as-call-id"),
+        pytest.param({}, litellm.EmbeddingResponse(), "the-call-id", id="litellm-minted-call-id"),
         pytest.param(
-            {"x-litellm-call-id": "the-call-id"}, "provider-response-id", "provider-response-id", id="provider-id"
+            {"x-litellm-call-id": "another-id"}, litellm.EmbeddingResponse(), "the-call-id", id="header-not-taken"
+        ),
+        pytest.param(
+            {"x-litellm-call-id": "the-call-id"},
+            litellm.ModelResponse(id="chatcmpl-provider-id"),
+            "chatcmpl-provider-id",
+            id="provider-response-id",
         ),
     ),
 )
 def test_spend_log_row_id_is_unchanged_unless_it_would_be_the_client_call_id(
-    headers: Mapping[str, str], response_id: str | None, expected_request_id: str
+    headers: Mapping[str, str], response: BaseModel, expected_request_id: str
 ):
-    row: Final = _embedding_spend_row("the-call-id", headers, response_id)
+    row: Final = _spend_row_for_call("the-call-id", headers, response)
 
     assert row["request_id"] == expected_request_id
 
