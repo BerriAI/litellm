@@ -10,13 +10,14 @@ Docs: https://docs.deapi.ai
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # the message TypedDicts have no reasoning_details key
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import set_response_cost_in_hidden_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, set_response_cost_in_hidden_params
+from litellm.litellm_core_utils.prompt_templates.common_utils import strip_litellm_response_only_fields
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -56,6 +57,18 @@ def _stream_options_with_usage(request: Mapping[str, object]) -> Mapping[str, ob
     return MappingProxyType({**current, "include_usage": True})
 
 
+def _message_for_deapi(message: AllMessageValues) -> AllMessageValues:
+    """Return `reasoning_details` on the assistant turn, where deAPI reads it. LiteLLM parks it under
+    `provider_specific_fields`, a field an OpenAI-compatible endpoint does not take."""
+    fields: Final = as_str_mapping(message) or MappingProxyType({})
+    stored: Final = as_str_mapping(fields.get("provider_specific_fields")) or MappingProxyType({})
+    details: Final = stored.get("reasoning_details")
+    stripped: Final = strip_litellm_response_only_fields(message)
+    if details is None or "reasoning_details" in fields:
+        return stripped
+    return cast(AllMessageValues, {**stripped, "reasoning_details": details})  # cast-ok: assistant turn plus one key
+
+
 class DeapiChatConfig(OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: inherited contract
         inherited: Final[list[str]] = super().get_supported_openai_params(model)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # mutable-ok: untyped base
@@ -79,7 +92,7 @@ class DeapiChatConfig(OpenAIGPTConfig):
     ) -> dict[str, object]:  # mutable-ok: inherited contract
         request: Final[dict[str, object]] = (  # pyright: ignore[reportUnknownVariableType]  # mutable-ok: untyped base
             super().transform_request(  # pyright: ignore[reportUnknownMemberType]  # untyped base signature
-                model, messages, optional_params, litellm_params, headers
+                model, [_message_for_deapi(message) for message in messages], optional_params, litellm_params, headers
             )
         )
         if not request.get("stream"):

@@ -217,6 +217,30 @@ class TestCompletion:
         assert spend_capture.costs == [REPORTED_COST]
 
 
+class TestReasoning:
+    def test_max_effort_reaches_deapi_unchanged(self, deapi_key, respx_mock):
+        respx_mock.post(DEAPI_CHAT_URL).mock(return_value=_chat_completion())
+
+        litellm.completion(model=MODEL, messages=MESSAGES, max_tokens=16, reasoning_effort="max")
+
+        assert _request_body(respx_mock)["reasoning_effort"] == "max"
+
+    def test_reasoning_details_go_back_to_deapi_on_the_next_turn(self, deapi_key, respx_mock):
+        details = [{"type": "reasoning.encrypted", "data": "opaque"}]
+        answer = _chat_completion().json()
+        answer["choices"][0]["message"] |= {"reasoning_content": "Greeting.", "reasoning_details": details}
+        respx_mock.post(DEAPI_CHAT_URL).mock(return_value=httpx.Response(200, json=answer))
+        first = litellm.completion(model="deapi/seed-2.0-mini", messages=MESSAGES, max_tokens=16)
+
+        follow_up = [*MESSAGES, first.choices[0].message.model_dump(), {"role": "user", "content": "Again."}]
+        litellm.completion(model="deapi/seed-2.0-mini", messages=follow_up, max_tokens=16)
+
+        assistant_turn = _request_body(respx_mock)["messages"][1]
+        assert first.choices[0].message.reasoning_content == "Greeting."
+        assert assistant_turn["reasoning_details"] == details
+        assert "provider_specific_fields" not in assistant_turn
+
+
 class TestStreaming:
     def test_include_usage_surfaces_the_cost_on_the_usage_chunk(self, deapi_key, respx_mock):
         respx_mock.post(DEAPI_CHAT_URL).mock(return_value=_stream())
