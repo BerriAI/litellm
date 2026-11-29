@@ -132,3 +132,29 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "litellm.roles" -}}
+{{- if eq .Values.role "split" -}}
+["data-plane","admin"]
+{{- else -}}
+["all"]
+{{- end -}}
+{{- end -}}
+
+{{- define "litellm.roleFullname" -}}
+{{- if eq .role "all" -}}
+{{- include "litellm.fullname" .root -}}
+{{- else -}}
+{{- printf "%s-%s" (include "litellm.fullname" .root | trunc (int (sub 62 (len .role))) | trimSuffix "-") .role -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "litellm.roleSelectorLabels" -}}
+{{ include "litellm.selectorLabels" .root }}
+app.kubernetes.io/component: {{ .role }}
+{{- end -}}
+
+{{- define "litellm.roleLabels" -}}
+{{ include "litellm.labels" .root }}
+app.kubernetes.io/component: {{ .role }}
+{{- end -}}

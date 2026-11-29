@@ -169,6 +169,10 @@ serviceMonitor:
   path: /metrics
   interval: 30s
 
+prometheusRule:
+  enabled: false
+  labels: {}
+
 ingress:
   enabled: false
   className: ""
