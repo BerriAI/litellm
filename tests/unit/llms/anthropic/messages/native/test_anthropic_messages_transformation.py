@@ -999,3 +999,21 @@ def test_an_anthropic_base_from_the_environment_keeps_the_anthropic_version_2026
     )
 
     assert request.keys().isdisjoint(_SAMPLING_PARAMS)
+
+
+def test_messages_request_body_ends_with_messages_after_system_and_tools() -> None:
+    messages: Final = [{"role": "user", "content": "Hello"}]
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-opus-5-5",
+        messages=messages,
+        anthropic_messages_optional_request_params={
+            "max_tokens": 256,
+            "system": [{"type": "text", "text": "You are terse."}],
+            "tools": [{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}],
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert list(request)[-1] == "messages", f"key order sent upstream: {list(request)}"
+    assert request["messages"] == messages
