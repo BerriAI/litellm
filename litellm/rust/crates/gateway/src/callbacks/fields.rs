@@ -11,7 +11,8 @@ use litellm_callbacks::{
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
-    Affiliation, Caller, Credential, Named, StoredKey, Team, record::Label,
+    Affiliation, Caller, Credential, Named, StoredKey, Team,
+    record::{Budget, Label},
 };
 use litellm_gateway_inference::{
     CallType,
@@ -19,17 +20,27 @@ use litellm_gateway_inference::{
 };
 use litellm_host::interceptors::Cost as Settled;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
-use litellm_python_compat::datetime::UtcDateTime;
+use litellm_python_compat::datetime::{IsoDateTime, UtcDateTime};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{
     parallel_request_limiter::{MASTER_KEY_ALIAS, PROXY_ADMIN_NAME},
+    payloads::Logged,
     spend_log_input::{self, Served},
+    standard_logging::deployment_provider,
 };
 use crate::host::NativeRows;
 
 const MODEL: &str = "model";
+
+/// The fields read from the call's `StandardLoggingPayload`, which is built for a hook only when
+/// a callback on it reads one of them.
+pub const FROM_THE_PAYLOAD: FieldSet = FieldSet::of(&[
+    Field::StandardLoggingPayloadRef,
+    Field::StandardLoggingPayload,
+    Field::LogId,
+]);
 
 /// A patch operation the gateway has no place to write.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -50,7 +61,10 @@ pub enum Unwritable {
 
 /// Who `identity` is charged as: a key by the hash its row is stored under, its alias and its
 /// owner, and the master key by Python's alias for it and the proxy admin, each with the team,
-/// organization, project and end user it names. Only a stored row gives an alias.
+/// organization, project and end user it names. Only a stored row gives an alias. The spend,
+/// budget and metadata are what the proxy's `get_sanitized_user_information_from_key` logs of the
+/// `UserAPIKeyAuth`: the key row's own, and for the master key the defaults of the admin identity
+/// `return_user_api_key_auth_obj` builds, no spend, no budget and empty metadata.
 pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
     let Caller {
         credential,
@@ -62,16 +76,22 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
             },
         end_user,
     } = &**identity;
-    let (key_hash, key_alias, user_id) = match credential {
+    let (key_hash, key_alias, user_id, budget, budget_reset_at, metadata) = match credential {
         Credential::MasterKey => (
             Some(MASTER_KEY_ALIAS.to_owned()),
             None,
             Some(PROXY_ADMIN_NAME.to_owned()),
+            Budget::default(),
+            None,
+            Map::new(),
         ),
         Credential::Key { key } => (
             identity.hash().map(ToString::to_string),
             key.alias().map(str::to_owned),
             key.record().user_id.clone(),
+            key.budget(),
+            key.budget_reset_at().map(isoformat),
+            key.metadata().clone(),
         ),
     };
     Charged {
@@ -82,11 +102,20 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
         org: org.as_ref().map(Named::label),
         project: project.as_ref().map(Named::label),
         end_user_id: end_user.end_user_id.clone(),
+        spend: Some(budget.spend),
+        max_budget: budget.max,
+        budget_reset_at,
+        metadata: Some(metadata),
     }
 }
 
+/// `at.isoformat()` of the `datetime` Python reads a key's `budget_reset_at` as.
+fn isoformat(at: IsoDateTime) -> String {
+    at.datetime_isoformat()
+}
+
 /// The route a call came in on, as Python's `user_api_key_request_route` names it.
-fn route(call_type: CallType) -> &'static str {
+pub(super) fn route(call_type: CallType) -> &'static str {
     match call_type {
         CallType::AnthropicMessages => "/v1/messages",
         CallType::Aocr => "/v1/ocr",
@@ -148,18 +177,7 @@ fn deployment(entries: &CallState) -> Option<&litellm_router_core::Deployment> {
 /// The provider the served deployment was called through, as Python's `custom_llm_provider`
 /// names it.
 fn provider(entries: &CallState) -> Option<String> {
-    let deployment = deployment(entries)?;
-    deployment
-        .resolved_provider
-        .clone()
-        .or_else(|| deployment.params.custom_llm_provider.clone())
-        .or_else(|| {
-            deployment
-                .params
-                .model
-                .split_once('/')
-                .map(|(provider, _)| provider.to_owned())
-        })
+    deployment(entries).and_then(deployment_provider)
 }
 
 fn id(label: Option<&Label>) -> Option<Scalar> {
@@ -274,16 +292,14 @@ fn timing(entries: &CallState) -> AttemptTiming {
     }
 }
 
-/// What the served attempt's route settled the call's cost as. A cache hit cost nothing, and a
-/// stream's price is read off its meter once the stream ended. `None` for a call the route left
-/// unpriced.
+/// What a served call is charged, as its `Charge` holds it. A cache hit cost nothing. `None` for
+/// a call the route left unpriced.
 fn cost(entries: &CallState) -> Option<Cost> {
-    let amount = match entries.attempt.as_ref()?.cost.as_ref()? {
+    let amount = match entries.served()?.charge.cost.as_ref()? {
         Settled::Reported { amount } => Scalar::Float(amount.as_f64()?),
         Settled::Priced(priced) => Scalar::Float(priced.receipt.total),
-        Settled::Metered(meter) => Scalar::Float(meter.settled()?.receipt.total),
         Settled::CacheHit => Scalar::Float(0.0),
-        Settled::Deferred => return None,
+        Settled::Metered(_) | Settled::Deferred => return None,
     };
     Some(Cost {
         response_cost: Some(amount),
@@ -319,7 +335,7 @@ fn read(entries: &CallState, field: Field) -> Option<Value> {
         Field::RateLimitStatuses => entries.rate_limit_statuses.clone(),
         Field::ResponseHeaders => Some(Value::Object(entries.response_headers().clone())),
         Field::Outcome => record(outcome(entries.ended()?)),
-        Field::Usage => record(usage(entries.served()?.usage.as_ref()?)),
+        Field::Usage => record(usage(entries.served()?.charge.usage.as_ref()?)),
         Field::KeyIdentity => record(key_identity(&entries.charged)),
         Field::LoggedKeyIdentity => record(logged_key_identity(entries)),
         Field::Deployment => record(served_deployment(entries)?),
@@ -369,15 +385,41 @@ fn facts(entries: &CallState) -> CallFacts {
     }
 }
 
-/// What a callback that reads `reads` is handed on `hook`.
-pub fn input(entries: &CallState, hook: Hook, reads: FieldSet) -> HookInput {
-    let fields = reads
+/// The fields of [`FROM_THE_PAYLOAD`] that `reads` names, from the call's payload as the
+/// proxy's `payload_copy` and `log_id` derive them: the payload by reference, its wire JSON, and
+/// its `id`.
+fn from_the_payload(fields: &mut FieldValues, reads: FieldSet, logged: &Logged<'_>) {
+    if reads.contains(Field::StandardLoggingPayloadRef) {
+        fields.set_payload(logged.host.hold(logged.payload.clone()));
+    }
+    if reads.contains(Field::StandardLoggingPayload)
+        && let Some(document) = record(logged.payload)
+    {
+        fields.insert(Field::StandardLoggingPayload, document);
+    }
+    if reads.contains(Field::LogId) {
+        fields.insert(Field::LogId, Value::from(logged.payload.id.as_str()));
+    }
+}
+
+/// What a callback that reads `reads` is handed on `hook`. `logged` is the call's payload for
+/// the hook, which a call that has not ended has none of.
+pub fn input(
+    entries: &CallState,
+    hook: Hook,
+    reads: FieldSet,
+    logged: Option<Logged<'_>>,
+) -> HookInput {
+    let mut fields = reads
         .iter()
         .filter(|field| !field.by_reference())
         .filter_map(|field| Some((field, read(entries, field)?)))
         .fold(FieldValues::new(reads), |fields, (field, value)| {
             fields.with(field, value)
         });
+    if let Some(logged) = &logged {
+        from_the_payload(&mut fields, reads, logged);
+    }
     HookInput {
         hook,
         fields,
@@ -437,18 +479,21 @@ pub fn write(entries: &mut CallState, op: PatchOp) -> Result<(), Unwritable> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
+    use litellm_callbacks::{RenderOptions, typed};
     use litellm_gateway_auth_core::{
         Holder, TeamCopy,
         record::{EndUserRecord, OrgRecord, ProjectRecord, TeamRecord, UserRecord},
     };
     use litellm_gateway_inference::{
-        ServedCall,
-        record::{self, CallRecord},
+        Charge, ServedCall,
+        record::{self, CallFailure, CallRecord},
     };
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+    use crate::callbacks::payloads::LoggingPayloads;
 
     /// Runs `look` on a fresh record of a Messages call holding a body that names `claude`.
     fn on_a_call<R>(look: impl FnOnce(&mut CallState) -> R) -> R {
@@ -473,35 +518,26 @@ mod tests {
         }
     }
 
-    fn settled_meter(total: Option<f64>) -> litellm_host::interceptors::StreamMeter {
-        let meter = litellm_host::interceptors::StreamMeter::default();
-        if let Some(total) = total {
-            meter.settle(priced(total));
-        }
-        meter
-    }
-
     #[rstest]
     #[case::priced_by_the_route(Some(Settled::Priced(Box::new(priced(0.25)))), Some(0.25))]
-    #[case::a_settled_stream(Some(Settled::Metered(settled_meter(Some(0.5)))), Some(0.5))]
-    #[case::a_stream_that_ended_before_its_usage(Some(Settled::Metered(settled_meter(None))), None)]
     #[case::reported_by_the_provider(
         Some(Settled::Reported { amount: serde_json::Number::from_f64(1.5).unwrap() }),
         Some(1.5)
     )]
     #[case::a_cache_hit(Some(Settled::CacheHit), Some(0.0))]
     #[case::left_to_the_host(Some(Settled::Deferred), None)]
-    #[case::no_attempt_settled(None, None)]
-    fn a_callback_reads_the_cost_the_served_attempts_route_settled(
+    #[case::no_cost_settled(None, None)]
+    fn a_callback_reads_the_cost_a_served_call_is_charged(
         #[case] settled: Option<Settled>,
         #[case] expected: Option<f64>,
     ) {
         let read = on_a_call(|entries| {
-            entries.attempt = Some(litellm_gateway_inference::record::AttemptRecord {
-                cost: settled,
-                ..litellm_gateway_inference::record::AttemptRecord::on(
-                    litellm_gateway_inference::record::test_deployment("d1"),
-                )
+            entries.serve(ServedCall {
+                charge: Charge {
+                    usage: None,
+                    cost: settled,
+                },
+                ..served(None)
             });
             read(entries, Field::Cost)
         });
@@ -530,6 +566,36 @@ mod tests {
 
     fn keys() -> Map<String, Value> {
         Map::from_iter([("max_tokens".to_owned(), json!(5))])
+    }
+
+    #[rstest]
+    fn the_master_key_is_charged_as_the_admin_identity_python_builds_for_it() {
+        assert_eq!(
+            charged(&crate::test_support::master()),
+            Charged {
+                key_hash: Some("litellm_proxy_master_key".to_owned()),
+                key_alias: None,
+                user_id: Some("default_user_id".to_owned()),
+                spend: Some(0.0),
+                max_budget: None,
+                budget_reset_at: None,
+                metadata: Some(Map::new()),
+                ..Charged::default()
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::whole_seconds("2030-01-02T00:00:00Z", "2030-01-02T00:00:00+00:00")]
+    #[case::with_a_fraction("2031-03-01T00:00:00.5Z", "2031-03-01T00:00:00.500000+00:00")]
+    #[case::at_its_own_offset("2031-03-01T08:00:00+08:00", "2031-03-01T08:00:00+08:00")]
+    #[case::naive("2031-03-01T00:00:00", "2031-03-01T00:00:00")]
+    fn a_budget_reset_is_logged_as_pythons_isoformat_of_it(
+        #[case] at: &str,
+        #[case] expected: &str,
+    ) {
+        let at = litellm_python_compat::datetime::fromisoformat(at).unwrap();
+        assert_eq!(isoformat(at), expected);
     }
 
     #[rstest]
@@ -565,7 +631,7 @@ mod tests {
     /// What a callback that reads the model is told of the call: the field, and the model and
     /// the stream flag among the call's facts.
     fn told(entries: &CallState, hook: Hook) -> (Option<Value>, String, bool) {
-        let input = input(entries, hook, FieldSet::of(&[Field::Model]));
+        let input = input(entries, hook, FieldSet::of(&[Field::Model]), None);
         let call = input.call.unwrap();
         (
             input.fields.raw(Field::Model).unwrap().cloned(),
@@ -614,7 +680,7 @@ mod tests {
             model_group: "claude".to_owned(),
             deployment: litellm_gateway_inference::record::test_deployment("d1"),
             response_id: response_id.map(str::to_owned),
-            usage: None,
+            charge: Charge::default(),
             first_event: None,
         }
     }
@@ -632,7 +698,7 @@ mod tests {
             entries.call_id = Some("call-1".to_owned());
             match served {
                 Some(served) => entries.serve(served),
-                None => entries.fail(),
+                None => entries.fail(CallFailure::ClientDisconnected, None),
             }
             spend_log_id(entries).id
         });
@@ -650,16 +716,68 @@ mod tests {
             entries.release();
             match served {
                 Some(served) => entries.serve(served),
-                None => entries.fail(),
+                None => entries.fail(CallFailure::ClientDisconnected, None),
             }
             input(
                 entries,
                 Hook::AttemptEnded,
                 FieldSet::of(&[Field::SpendLogInput]),
+                None,
             )
         });
         let read = input.fields.raw(Field::SpendLogInput).unwrap();
         assert_eq!(read.and_then(|input| input["kind"].as_str()), kind);
+    }
+
+    #[rstest]
+    fn a_callback_that_reads_the_payload_is_handed_what_the_builder_built() {
+        let payloads = LoggingPayloads::default();
+        let (built, input) = on_a_call(|entries| {
+            entries.release();
+            entries.call_id = Some("call-1".to_owned());
+            entries.fail(CallFailure::ClientDisconnected, None);
+            let built = payloads.build(entries).unwrap();
+            let logged = Logged {
+                payload: &built,
+                host: payloads.host(),
+            };
+            let input = input(entries, Hook::AttemptEnded, FROM_THE_PAYLOAD, Some(logged));
+            (built, input)
+        });
+        let rendered = input
+            .fields
+            .payload()
+            .unwrap()
+            .unwrap()
+            .render(RenderOptions::default())
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                rendered,
+                input.fields.raw(Field::StandardLoggingPayload).unwrap(),
+                input.fields.get::<typed::LogId>().unwrap()
+            ),
+            (
+                litellm_python_compat::json::dumps_serde(&built).unwrap(),
+                Some(&serde_json::to_value(&built).unwrap()),
+                Some("call-1".to_owned())
+            )
+        );
+    }
+
+    #[rstest]
+    fn a_call_with_no_payload_hands_none_of_its_fields() {
+        let input = on_a_call(|entries| input(entries, Hook::PreCall, FROM_THE_PAYLOAD, None));
+        assert_eq!(
+            (
+                input.fields.payload().unwrap(),
+                input.fields.raw(Field::StandardLoggingPayload).unwrap(),
+                input.fields.raw(Field::LogId).unwrap()
+            ),
+            (None, None, None)
+        );
     }
 
     #[rstest]
@@ -776,6 +894,8 @@ mod tests {
                 alias: Some("project one".to_owned()),
             }),
             end_user_id: Some("e1".to_owned()),
+            spend: Some(0.0),
+            metadata: Some(Map::new()),
             ..Charged::default()
         }
     )]
@@ -795,6 +915,8 @@ mod tests {
                 id: "p1".to_owned(),
                 alias: None,
             }),
+            spend: Some(0.0),
+            metadata: Some(Map::new()),
             ..Charged::default()
         }
     )]
@@ -804,6 +926,8 @@ mod tests {
             key_hash: Some(MASTER_KEY_ALIAS.to_owned()),
             user_id: Some(PROXY_ADMIN_NAME.to_owned()),
             end_user_id: Some("e1".to_owned()),
+            spend: Some(0.0),
+            metadata: Some(Map::new()),
             ..Charged::default()
         }
     )]
@@ -822,6 +946,7 @@ mod tests {
                 entries,
                 Hook::AttemptEnded,
                 FieldSet::of(&[Field::KeyIdentity, Field::LoggedKeyIdentity]),
+                None,
             )
         });
         let read = |field| input.fields.raw(field).unwrap().unwrap().clone();

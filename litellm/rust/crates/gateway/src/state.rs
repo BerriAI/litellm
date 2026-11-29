@@ -20,7 +20,8 @@ use litellm_repositories::{Database, GatewayRequestRepository};
 use tokio::runtime::Handle;
 
 use crate::{
-    Error, Gateway, Inference, KeyLimiter, RedisClients, Resources, SpendLog,
+    Error, FlushSupervisor, Gateway, Inference, KeyLimiter, McpServers, RedisClients, Resources,
+    SpendLog,
     callbacks::parallel_request_limiter,
     db,
     gateway_requests::GatewayRequests,
@@ -28,6 +29,9 @@ use crate::{
     license::build_license,
     periodic::{self, PeriodicJob},
 };
+
+/// How long shutdown gives the calls still logging and the batching callbacks, together.
+const CALLBACK_DRAIN_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -60,6 +64,11 @@ pub struct AppState {
     pub gateway_requests: Option<Arc<GatewayRequests>>,
     /// The job that writes `gateway_requests` every `PROXY_BATCH_WRITE_AT` seconds.
     pub gateway_requests_flush: Option<Arc<PeriodicJob>>,
+    /// The last flushes of the callbacks of each config this state's lineage replaced.
+    pub flushes: FlushSupervisor,
+    /// Whether a stored MCP server forwards a caller's header upstream, read again for the life of
+    /// the process.
+    pub mcp_servers: McpServers,
 }
 
 impl AppState {
@@ -90,6 +99,18 @@ impl AppState {
                 auth_cache.clone(),
             ))
         });
+        let flushes = FlushSupervisor::default();
+        let mcp_servers = match &connected {
+            Some((_, repositories)) => {
+                Box::pin(McpServers::read(
+                    repositories.clone(),
+                    crate::reload_every(config),
+                ))
+                .await
+            }
+            None if database_unread => McpServers::unread(),
+            None => McpServers::default(),
+        };
         let Inference {
             gateway: inference,
             key_limiter,
@@ -101,6 +122,7 @@ impl AppState {
             &redis,
             counters.clone(),
             spend_logs.as_deref(),
+            &flushes,
         )
         .await?;
         let (database, connected) = connected
@@ -135,6 +157,8 @@ impl AppState {
             variables,
             gateway_requests,
             gateway_requests_flush,
+            flushes,
+            mcp_servers,
         })
     }
 
@@ -162,6 +186,7 @@ impl AppState {
             &self.redis,
             self.counters.clone(),
             self.spend_logs.as_deref(),
+            &self.flushes,
         )
         .await?;
         if let Some(auth_store) = &self.auth_store {
@@ -184,15 +209,20 @@ impl AppState {
         host::auth::auth(config, self.auth_store.clone(), self.spend_logs.is_some())
     }
 
-    /// Drains the spend logs still queued, writes the gateway request counts still in memory,
-    /// then closes the database pools.
+    /// Waits for the calls still logging and drains the batching callbacks, of this config and of
+    /// the ones it replaced, for up to [`CALLBACK_DRAIN_DEADLINE`] in all, drains the spend logs still queued, writes the gateway request counts
+    /// still in memory, then closes the database pools.
     pub async fn close(&self) {
+        self.flushes
+            .close(tokio::time::Instant::now() + CALLBACK_DRAIN_DEADLINE)
+            .await;
         if let Some(spend_logs) = &self.spend_logs {
             spend_logs.drain().await;
         }
         if let Some(flush) = &self.gateway_requests_flush {
             flush.close().await;
         }
+        self.mcp_servers.close().await;
         if let Some(database) = &self.database {
             database.close().await;
         }
