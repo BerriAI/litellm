@@ -26,18 +26,19 @@
 //! `host/AGENTS.md` (`ExecutionFacts` and `Cost`).
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use litellm_auth::VertexParams;
 use litellm_cost::receipt::Receipt;
 use litellm_inference::Error as InferenceError;
-use litellm_inference_messages::{PricedCall, Pricing, PricingIdentity, price_call};
+use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity, price_call};
 use litellm_llms::{bedrock_mantle::messages::transformation as mantle, vertex_ai::common_utils};
 use litellm_model_catalog::wire::EntryWire;
 use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, PricingContext};
 use litellm_router_core::Deployment;
 use litellm_secrets::source::SecretSource;
+use litellm_token_counter::TokenCounter;
 use serde_json::{Map, Value};
 
 use crate::Error;
@@ -121,6 +122,47 @@ impl Pricing for CostMapPricing {
         let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
         price_call(&lookup, call, jiff::Timestamp::now())
     }
+
+    fn output_count(&self) -> Option<&dyn OutputCount> {
+        Some(self)
+    }
+}
+
+/// Python's bundled Hugging Face tokenizer for Anthropic models, `litellm_core_utils/tokenizers`.
+static ANTHROPIC_TOKENIZER: LazyLock<Option<TokenCounter>> = LazyLock::new(|| {
+    TokenCounter::from_json_fast(include_str!(
+        "../../../../litellm_core_utils/tokenizers/anthropic_tokenizer.json"
+    ))
+    .inspect_err(|error| tracing::error!(%error, "the Anthropic tokenizer did not load"))
+    .ok()
+});
+
+/// main's default encoding, `get_default_encoding`.
+static DEFAULT_TOKENIZER: LazyLock<Option<TokenCounter>> = LazyLock::new(|| {
+    TokenCounter::from_tiktoken("cl100k_base")
+        .inspect_err(|error| tracing::error!(%error, "the cl100k_base tokenizer did not load"))
+        .ok()
+});
+
+/// Counts as main's `token_counter` counts response text: with the Anthropic tokenizer for a model
+/// the cost map lists under the `anthropic` provider (`uses_anthropic_tokenizer`), and with
+/// `cl100k_base` for any other.
+impl OutputCount for CostMapPricing {
+    fn count(&self, model: &str, text: &str) -> Option<u64> {
+        let cost_map = self.cost_map.load();
+        let anthropic = cost_map
+            .catalog()
+            .get(model)
+            .and_then(|fields| fields.get("litellm_provider"))
+            .and_then(Value::as_str)
+            == Some("anthropic");
+        let tokenizer = match anthropic {
+            true => &ANTHROPIC_TOKENIZER,
+            false => &DEFAULT_TOKENIZER,
+        };
+        let counted = tokenizer.as_ref()?.count_text(text);
+        counted.ok().and_then(|tokens| u64::try_from(tokens).ok())
+    }
 }
 
 /// What a call to `deployment` is priced with, its region read from `secrets` as the route reads
@@ -142,6 +184,34 @@ pub(crate) async fn priced_as(
     Ok(identity(deployment, catalog, &|name| {
         secrets.as_ref()?.get(name)
     }))
+}
+
+/// A region no cost map row names, standing in for whatever region a deployment's secrets name.
+const REGION_WITHOUT_A_ROW: &str = "region-without-a-row";
+
+/// Whether the route prices a call to `deployment` over `catalog` in whatever region it is sent to.
+/// Its region is read from its params as the route reads it, but not from its secrets, so the call
+/// is priced both in the region it takes when its secrets name none and in a region with no row of
+/// its own, which is where any region its secrets could name and the cost map does not list prices.
+pub(crate) fn priced_wherever_served(
+    pricing: &dyn Pricing,
+    deployment: &Deployment,
+    catalog: &Catalog,
+    request: &Map<String, Value>,
+) -> bool {
+    [None, Some(REGION_WITHOUT_A_ROW)]
+        .into_iter()
+        .all(|secret| {
+            identity(deployment, catalog, &|_| secret.map(str::to_owned)).is_some_and(|identity| {
+                litellm_inference_messages::priced(
+                    pricing,
+                    &deployment.params.model,
+                    deployment.params.custom_llm_provider.as_deref(),
+                    identity,
+                    request,
+                )
+            })
+        })
 }
 
 /// A deployment whose price reads where it is served.
@@ -261,6 +331,31 @@ mod tests {
             },
             service_tier: None,
         }
+    }
+
+    const TEXT: &str = "The quick brown fox jumps over the lazy dog. \u{dc}n\u{ef}c\u{f8}d\u{e9} and code: `fn main() { println!(\"hi\"); }` with numbers 1234567890 and JSON {\"a\": [1, 2, 3]}.";
+    const TOOL_CALL: &str = r#"{"function":{"arguments":"{\"location\": \"Paris\"","name":"get_weather"},"id":"toolu_01","type":"function"}"#;
+
+    /// The counts are Python's `litellm.token_counter(model=model, text=text,
+    /// count_response_tokens=True)` on main at 11142e93c16, run once over the same texts. A model
+    /// the cost map lists under another provider, or none, counts on `cl100k_base`.
+    #[rstest]
+    #[case::text_on_an_anthropic_model("claude-opus-4-6", TEXT.to_owned(), 51)]
+    #[case::text_on_a_bedrock_model("us.anthropic.claude-opus-4-6-v1", TEXT.to_owned(), 52)]
+    #[case::text_on_no_model("", TEXT.to_owned(), 52)]
+    #[case::a_tool_call_on_an_anthropic_model("claude-opus-4-6", format!("{TEXT}{TOOL_CALL}"), 81)]
+    #[case::a_tool_call_on_no_model("", format!("{TEXT}{TOOL_CALL}"), 80)]
+    fn interrupted_output_is_counted_as_python_counts_it(
+        #[case] model: &str,
+        #[case] text: String,
+        #[case] tokens: u64,
+    ) {
+        let pricing = CostMapPricing::new(Arc::new(ArcSwap::from_pointee(CostMap::bundled())));
+
+        assert_eq!(
+            pricing.output_count().unwrap().count(model, &text),
+            Some(tokens)
+        );
     }
 
     /// The bundled cost map prices a Claude call at its row's own rates.
@@ -485,6 +580,154 @@ mod tests {
         assert_eq!(
             (identity.region.as_deref(), identity.vertex_location),
             (Some(expected), None)
+        );
+    }
+
+    /// The gateway's unpriced check passes only a deployment the route prices in whatever region it
+    /// is sent to, so it never passes one the route leaves `Deferred` in the region its secrets name.
+    #[rstest]
+    #[case::a_mantle_row_for_the_default_region_only(json!({"model": "bedrock/mantle/claude-gateway-test"}), r#""bedrock/us-west-2/mantle/claude-gateway-test""#, (false, false))]
+    #[case::a_mantle_region_in_its_params_with_its_own_row(json!({"model": "bedrock/mantle/claude-gateway-test", "aws_region_name": "us-west-2"}), r#""bedrock/us-west-2/mantle/claude-gateway-test""#, (true, true))]
+    #[case::a_mantle_row_for_every_region(json!({"model": "bedrock/mantle/claude-gateway-test"}), r#""bedrock/mantle/claude-gateway-test""#, (true, true))]
+    #[case::a_vertex_ai_location_in_its_params(json!({"model": "vertex_ai/claude-gateway-test", "vertex_location": "europe-west1"}), r#""vertex_ai/claude-gateway-test""#, (true, true))]
+    #[case::a_vertex_ai_location_left_to_its_secrets(json!({"model": "vertex_ai/claude-gateway-test"}), r#""vertex_ai/claude-gateway-test""#, (true, true))]
+    fn a_deployment_passes_the_unpriced_check_only_if_priced_where_its_secrets_send_it(
+        #[case] params: Value,
+        #[case] row: &str,
+        #[case] expected: (bool, bool),
+    ) {
+        let cost_map = CostMap::read(
+            format!(
+                r#"{{{row}: {{"litellm_provider": "{}", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.01, "supported_regions": ["us-east5", "europe-west1"]}}}}"#,
+                match row.contains("vertex_ai") {
+                    true => "vertex_ai-anthropic_models",
+                    false => "bedrock",
+                }
+            )
+            .as_bytes(),
+            None,
+            IntegrityLimits::UNCHECKED,
+        )
+        .unwrap();
+        let installed = Arc::new(ArcSwap::from_pointee(cost_map));
+        let pricing = CostMapPricing::new(installed.clone());
+        let cost_map = installed.load_full();
+        let catalog = cost_map.catalog();
+        let deployment = deployment(params, json!({"id": "deployment-1"}));
+        let secrets = [
+            ("AWS_REGION_NAME", "eu-west-1"),
+            ("VERTEX_LOCATION", "europe-west1"),
+        ];
+        let routed = identity(&deployment, catalog, &|name| {
+            secrets
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+        .is_some_and(|identity| {
+            litellm_inference_messages::priced(
+                &pricing,
+                &deployment.params.model,
+                deployment.params.custom_llm_provider.as_deref(),
+                identity,
+                &Map::new(),
+            )
+        });
+
+        assert_eq!(
+            (
+                priced_wherever_served(&pricing, &deployment, catalog, &Map::new()),
+                routed
+            ),
+            expected
+        );
+    }
+
+    /// A row without a search price leaves a call that searched `Deferred`, so the unpriced check
+    /// fails such a deployment for a request offering web search and passes it for any other.
+    #[rstest]
+    #[case::no_search_price_and_no_search(
+        "anthropic/claude-gateway-test",
+        "anthropic",
+        false,
+        false,
+        true
+    )]
+    #[case::no_search_price_and_a_search(
+        "anthropic/claude-gateway-test",
+        "anthropic",
+        false,
+        true,
+        false
+    )]
+    #[case::a_search_price_and_a_search(
+        "anthropic/claude-gateway-test",
+        "anthropic",
+        true,
+        true,
+        true
+    )]
+    #[case::vertex_ai_without_a_search_price(
+        "vertex_ai/claude-gateway-test",
+        "vertex_ai-anthropic_models",
+        false,
+        true,
+        false
+    )]
+    #[case::vertex_ai_with_a_search_price(
+        "vertex_ai/claude-gateway-test",
+        "vertex_ai-anthropic_models",
+        true,
+        true,
+        true
+    )]
+    #[case::azure_ai_without_a_search_price(
+        "azure_ai/claude-gateway-test",
+        "azure_ai",
+        false,
+        true,
+        false
+    )]
+    fn a_deployment_passes_the_unpriced_check_for_web_search_only_if_its_row_prices_a_search(
+        #[case] model: &str,
+        #[case] provider: &str,
+        #[case] search_price: bool,
+        #[case] searches: bool,
+        #[case] expected: bool,
+    ) {
+        let search = match search_price {
+            true => {
+                r#", "search_context_cost_per_query": {"search_context_size_low": 0.01, "search_context_size_medium": 0.01, "search_context_size_high": 0.01}"#
+            }
+            false => "",
+        };
+        let cost_map = CostMap::read(
+            format!(
+                r#"{{"{model}": {{"litellm_provider": "{provider}", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.01{search}}}}}"#
+            )
+            .as_bytes(),
+            None,
+            IntegrityLimits::UNCHECKED,
+        )
+        .unwrap();
+        let installed = Arc::new(ArcSwap::from_pointee(cost_map));
+        let pricing = CostMapPricing::new(installed.clone());
+        let tools = match searches {
+            true => json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
+            false => json!({}),
+        };
+
+        assert_eq!(
+            priced_wherever_served(
+                &pricing,
+                &deployment(
+                    json!({"model": model, "vertex_location": "us-east5"}),
+                    json!({"id": "deployment-1"})
+                ),
+                installed.load_full().catalog(),
+                tools.as_object().unwrap(),
+            ),
+            expected
         );
     }
 
