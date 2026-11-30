@@ -17,6 +17,7 @@ from pydantic import BeforeValidator, ConfigDict, Field, JsonValue, StrictBool, 
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._internal_context import in_unsent_transform
 from litellm.constants import (
     DEFAULT_MODEL_CREATED_AT_TIME,
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
@@ -88,8 +89,8 @@ DROP_SERVER_SIDE_FALLBACK_BETA_WARNING: Final = (
     "model supports it."
 )
 DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING: Final = (
-    "Dropping %d advisor blocks from the message history (drop_params=True): their id is not a non-empty string "
-    "or matches no other advisor block, so the provider would reject them."
+    "Dropping %d advisor block(s) from the message history for model=%s (drop_params=True): their id is not a "
+    "non-empty string or matches no other advisor block, so the provider would reject them."
 )
 
 # Anthropic error `type` (both the JSON error body and SSE `event: error`
@@ -1682,7 +1683,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
 
 
 def strip_advisor_blocks_from_messages(
-    messages: list[_MessageT], replace_with_text: bool = False, drop_params: object = None
+    messages: list[_MessageT], replace_with_text: bool = False, drop_params: object = None, *, model: str
 ) -> list[_MessageT]:
     """
     Remove (or replace) server_tool_use (name='advisor') and advisor_tool_result blocks
@@ -1701,14 +1702,15 @@ def strip_advisor_blocks_from_messages(
         drop_params: The request's drop_params. When it is on, advisor blocks left without
             their pair (a non-string or unmatched id) are dropped too, otherwise they reach
             the provider as sent.
+        model: The request's model, named in the warning a drop logs.
     """
     drops_unpaired: Final = drops_unsupported_params(drop_params)
     stripped: Final = [
         _message_without_advisor_blocks(message, replace_with_text, drops_unpaired) for message in messages
     ]
     dropped: Final = sum(unpaired for _, unpaired in stripped)
-    if dropped:
-        litellm.verbose_logger.warning(DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING, dropped)
+    if dropped and not in_unsent_transform():
+        litellm.verbose_logger.warning(DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING, dropped, model)
     return [message for message, _ in stripped]
 
 

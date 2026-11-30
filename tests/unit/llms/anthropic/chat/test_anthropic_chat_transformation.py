@@ -5202,7 +5202,7 @@ def test_strip_advisor_blocks_when_no_advisor_tool():
             ],
         },
     ]
-    result = strip_advisor_blocks_from_messages(messages)
+    result = strip_advisor_blocks_from_messages(messages, model="claude-opus-5-5")
     assistant_content = result[1]["content"]
     types = [b["type"] for b in assistant_content]
     assert "server_tool_use" not in types
@@ -5262,7 +5262,7 @@ def test_strip_advisor_blocks_no_op_when_no_advisor_blocks():
         },
     ]
     original_content = [dict(b) for b in messages[1]["content"]]
-    result = strip_advisor_blocks_from_messages(messages)
+    result = strip_advisor_blocks_from_messages(messages, model="claude-opus-5-5")
     assert result[1]["content"] == original_content
 
 

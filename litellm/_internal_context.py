@@ -36,6 +36,8 @@ REDIS_FAMILIES_METADATA_KEY: Final = "families"
 
 _service_caller: Final[ContextVar[str | None]] = ContextVar("service_caller", default=None)
 
+_unsent_transform: Final[ContextVar[bool]] = ContextVar("unsent_transform", default=False)
+
 _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("resent_on", default=None)
 
 
@@ -113,6 +115,20 @@ def service_caller(caller: str | None) -> Generator[None]:
 
 def current_service_caller() -> str | None:
     return _service_caller.get()
+
+
+@contextmanager
+def unsent_transform() -> Generator[None]:
+    """A request transform whose messages are never sent, so a drop it makes in them is not reported."""
+    token: Final = _unsent_transform.set(True)
+    try:
+        yield
+    finally:
+        _restore(_unsent_transform, token)
+
+
+def in_unsent_transform() -> bool:
+    return _unsent_transform.get()
 
 
 @contextmanager

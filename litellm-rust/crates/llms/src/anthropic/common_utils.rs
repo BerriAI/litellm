@@ -527,14 +527,14 @@ fn is_advisor_block(block: &ContentBlock) -> bool {
         || block.is_type(ContentBlockType::AdvisorToolResult)
 }
 
-pub fn drop_unpaired_advisor_blocks(messages: Vec<Message>) -> Vec<Message> {
+pub fn drop_unpaired_advisor_blocks(messages: Vec<Message>, model: &str) -> Vec<Message> {
     let stripped = strip_advisor_blocks(messages);
     let unpaired = count_advisor_blocks(&stripped);
     if unpaired == 0 {
         return stripped;
     }
     litellm_tracing::warn!(
-        "Dropping {unpaired} advisor blocks from the message history (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them."
+        "Dropping {unpaired} advisor block(s) from the message history for model={model} (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them."
     );
     drop_advisor_blocks(stripped)
 }

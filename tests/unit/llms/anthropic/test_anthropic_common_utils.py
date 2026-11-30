@@ -4508,6 +4508,7 @@ def _advisor_result(tool_use_id: object) -> dict[str, object]:
 
 
 _OK_TEXT: Final = {"type": "text", "text": "ok"}
+_ADVISOR_MODEL: Final = "claude-opus-5-5"
 
 
 @pytest.mark.parametrize("replace_with_text", [False, True], ids=["strip", "replace"])
@@ -4541,7 +4542,7 @@ def test_strip_advisor_blocks_leaves_a_block_with_a_non_string_id_for_the_provid
 ) -> None:
     messages: Final = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": content}]
 
-    assert strip_advisor_blocks_from_messages(messages, replace_with_text=replace_with_text) == [
+    assert strip_advisor_blocks_from_messages(messages, replace_with_text=replace_with_text, model=_ADVISOR_MODEL) == [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": expected},
     ]
@@ -4561,7 +4562,7 @@ def test_strip_advisor_blocks_replaces_a_string_id_exchange_beside_a_list_id_one
         }
     ]
 
-    assert strip_advisor_blocks_from_messages(messages, replace_with_text=True) == [
+    assert strip_advisor_blocks_from_messages(messages, replace_with_text=True, model=_ADVISOR_MODEL) == [
         {
             "role": "assistant",
             "content": [
@@ -4596,7 +4597,7 @@ def test_strip_advisor_blocks_replaces_an_exchange_with_the_advice_its_result_co
     result: Final = {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_1", "content": result_content}
     messages: Final = [{"role": "assistant", "content": [_advisor_use("srvtoolu_1"), result, _OK_TEXT]}]
 
-    assert strip_advisor_blocks_from_messages(messages, replace_with_text=True) == [
+    assert strip_advisor_blocks_from_messages(messages, replace_with_text=True, model=_ADVISOR_MODEL) == [
         {"role": "assistant", "content": expected_content}
     ]
 
@@ -4651,9 +4652,9 @@ def test_strip_advisor_blocks_drops_every_unpaired_advisor_block_under_drop_para
 ) -> None:
     messages: Final = [{"role": "assistant", "content": content}]
 
-    assert strip_advisor_blocks_from_messages(messages, replace_with_text=replace_with_text, drop_params=True) == [
-        {"role": "assistant", "content": expected}
-    ]
+    assert strip_advisor_blocks_from_messages(
+        messages, replace_with_text=replace_with_text, drop_params=True, model=_ADVISOR_MODEL
+    ) == [{"role": "assistant", "content": expected}]
 
 
 @pytest.mark.parametrize(
@@ -4667,7 +4668,7 @@ def test_strip_advisor_blocks_drops_an_unpaired_advisor_block_for_each_drop_para
         {"role": "assistant", "content": [_advisor_use(["srvtoolu_1"]), _advisor_result(["srvtoolu_1"]), _OK_TEXT]}
     ]
 
-    assert strip_advisor_blocks_from_messages(messages, drop_params=drop_params) == [
+    assert strip_advisor_blocks_from_messages(messages, drop_params=drop_params, model=_ADVISOR_MODEL) == [
         {"role": "assistant", "content": [_OK_TEXT]}
     ]
 
@@ -4686,7 +4687,9 @@ def test_strip_advisor_blocks_replaces_a_string_id_exchange_and_drops_a_list_id_
         }
     ]
 
-    assert strip_advisor_blocks_from_messages(messages, replace_with_text=True, drop_params=True) == [
+    assert strip_advisor_blocks_from_messages(
+        messages, replace_with_text=True, drop_params=True, model=_ADVISOR_MODEL
+    ) == [
         {
             "role": "assistant",
             "content": [{"type": "text", "text": "<advisor_feedback>\nadvice\n</advisor_feedback>"}, _OK_TEXT],
@@ -4777,13 +4780,13 @@ def test_strip_advisor_blocks_under_drop_params_leaves_the_callers_messages_as_s
     ]
     sent: Final = copy.deepcopy(messages)
 
-    stripped: Final = strip_advisor_blocks_from_messages(messages, drop_params=True)
+    stripped: Final = strip_advisor_blocks_from_messages(messages, drop_params=True, model=_ADVISOR_MODEL)
 
     assert (messages, stripped) == (sent, [{"role": "assistant", "content": [_OK_TEXT]}])
 
 
 def _advisor_drop_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [record.getMessage() for record in caplog.records if "advisor blocks" in record.getMessage()]
+    return [record.getMessage() for record in caplog.records if "advisor block" in record.getMessage()]
 
 
 def test_strip_advisor_blocks_warns_once_with_how_many_unpaired_blocks_drop_params_dropped(
@@ -4796,9 +4799,26 @@ def test_strip_advisor_blocks_warns_once_with_how_many_unpaired_blocks_drop_para
     ]
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-        strip_advisor_blocks_from_messages(messages, drop_params=True)
+        strip_advisor_blocks_from_messages(messages, drop_params=True, model=_ADVISOR_MODEL)
 
-    assert _advisor_drop_warnings(caplog) == [DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING % 3]
+    assert _advisor_drop_warnings(caplog) == [DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING % (3, _ADVISOR_MODEL)]
+
+
+@pytest.mark.parametrize("drop_params", [None, True], ids=["without-drop-params", "drop-params"])
+def test_strip_advisor_blocks_drops_an_unmatched_advisor_block_replayed_as_an_object_only_under_drop_params(
+    caplog: pytest.LogCaptureFixture, drop_params: object
+) -> None:
+    replayed: Final = SimpleNamespace(type="advisor_tool_result", tool_use_id="srvtoolu_2", content="advice")
+    messages: Final = [{"role": "assistant", "content": [replayed, _OK_TEXT]}]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        stripped: Final = strip_advisor_blocks_from_messages(messages, drop_params=drop_params, model=_ADVISOR_MODEL)
+
+    assert (stripped, _advisor_drop_warnings(caplog)) == (
+        ([{"role": "assistant", "content": [_OK_TEXT]}], [DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING % (1, _ADVISOR_MODEL)])
+        if drop_params
+        else (messages, [])
+    )
 
 
 @pytest.mark.parametrize(
@@ -4816,7 +4836,9 @@ def test_strip_advisor_blocks_stays_quiet_when_drop_params_drops_nothing(
     caplog: pytest.LogCaptureFixture, content: list[dict[str, object]], drop_params: object
 ) -> None:
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-        strip_advisor_blocks_from_messages([{"role": "assistant", "content": content}], drop_params=drop_params)
+        strip_advisor_blocks_from_messages(
+            [{"role": "assistant", "content": content}], drop_params=drop_params, model=_ADVISOR_MODEL
+        )
 
     assert _advisor_drop_warnings(caplog) == []
 
@@ -4829,7 +4851,7 @@ def test_strip_advisor_blocks_leaves_a_block_with_a_non_string_type_for_the_prov
     messages: Final = [{"role": "assistant", "content": [{"type": block_type, "id": "srvtoolu_1"}, _OK_TEXT]}]
     sent: Final = copy.deepcopy(messages)
 
-    assert strip_advisor_blocks_from_messages(messages, drop_params=drop_params) == sent
+    assert strip_advisor_blocks_from_messages(messages, drop_params=drop_params, model=_ADVISOR_MODEL) == sent
 
 
 def test_a_stale_tool_search_is_left_out_beside_blocks_with_list_ids() -> None:

@@ -15,6 +15,7 @@ import httpx
 from pydantic import ConfigDict, Field, JsonValue, StrictInt, TypeAdapter, ValidationError
 
 import litellm
+from litellm._internal_context import unsent_transform
 from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.llms.anthropic.common_utils import (
@@ -659,13 +660,14 @@ def prepare_native_baseline_body(request: Mapping[str, object], model: str) -> M
             additional_drop_params=drop_paths,
         )
         filtered: Final = reduce(delete_nested_value, drop_paths, dict(options))
-        body: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
-            model=resolved_model,
-            messages=strip_provider_specific_fields_from_anthropic_messages(messages),
-            anthropic_messages_optional_request_params=filtered,
-            litellm_params=GenericLiteLLMParams(),
-            headers={},
-        )
+        with unsent_transform():
+            body: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+                model=resolved_model,
+                messages=strip_provider_specific_fields_from_anthropic_messages(messages),
+                anthropic_messages_optional_request_params=filtered,
+                litellm_params=GenericLiteLLMParams(),
+                headers={},
+            )
         return MappingProxyType(_JSON_OBJECT.validate_python(body))
     except Exception:  # noqa: BLE001  # an unsupported hypothetical request is unavailable, never an inference failure
         return None
