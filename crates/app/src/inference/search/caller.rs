@@ -431,6 +431,7 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
                 captured_model: None,
                 base_url: &base_url,
                 provider_params: &row.params.provider,
+                flags: None,
             };
             let proven_zero: BTreeSet<u16> = port.proven_zero_statuses(&view);
             let span = tracing::Span::current();

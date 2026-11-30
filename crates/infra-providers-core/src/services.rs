@@ -1276,7 +1276,12 @@ impl DecisionsProvider for CompatAdapter {
             let wire_model = self.wire_model(SpecService::Decisions, &model)?;
             let body = request_body(Wire::SystemOne, &wire_model, &request)?;
             let bytes = self
-                .unary(&env, SpecService::Decisions, json_body(&body)?)
+                .unary(
+                    &env,
+                    SpecService::Decisions,
+                    json_body(&body)?,
+                    &ServiceTarget::default(),
+                )
                 .await?;
             answer(Wire::SystemOne, &bytes, &request)
         })
@@ -1293,7 +1298,12 @@ impl ExtractionProvider for CompatAdapter {
             let wire_model = self.wire_model(SpecService::Extraction, &model_of(env.d))?;
             let body = extraction::to_json(&wire_model, &call.request.request);
             let bytes = self
-                .unary(&env, SpecService::Extraction, json_body(&body)?)
+                .unary(
+                    &env,
+                    SpecService::Extraction,
+                    json_body(&body)?,
+                    &ServiceTarget::default(),
+                )
                 .await?;
             let (value, usage) = extraction_answer(&bytes)?;
             Ok((ExtractionResponse(value), usage))
