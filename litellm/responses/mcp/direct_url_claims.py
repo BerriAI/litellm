@@ -20,7 +20,7 @@ from litellm.litellm_core_utils.tool_fields import (
     hosted_mcp_shared_server_error,
 )
 from litellm.litellm_core_utils.url_utils import is_url_destination_allowed_by_host
-from litellm.proxy.mcp_server.utils import add_server_prefix_to_name
+from litellm.proxy.mcp_server.utils import add_server_prefix_to_name, get_server_prefix
 from litellm.responses.mcp.tool_precheck import LITELLM_PROXY_MCP_SERVER_URL, proxy_path_mcp_name
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -318,34 +318,66 @@ def direct_mcp_labels(tools: Iterable[Mapping[str, object]]) -> frozenset[str]:
     return frozenset(_server_label(tool) for tool in tools if _names_a_reachable_url(tool))
 
 
+def _registered_or_unclaimed(tool: Mapping[str, object], servers: Collection[MCPServer]) -> _Claim | None:
+    if not _names_a_reachable_url(tool) or _served_proxy_path(tool, servers):
+        return _Unclaimed(tool=tool)
+    url: Final = normalized_mcp_url(_text_field(tool, "server_url") or "")
+    matches: Final = () if url is None else _registered_matches(url, servers)
+    return _registered_claim(tool, _server_label(tool), matches) if matches else None
+
+
 def _claim(
     tool: Mapping[str, object],
     servers: Collection[MCPServer],
     allowed_hosts: Sequence[str],
     registered_hosts: frozenset[str],
 ) -> _Claim:
-    server_url: Final = _text_field(tool, "server_url")
-    url: Final = None if server_url is None else normalized_mcp_url(server_url)
-    if tool.get("type") != "mcp" or server_url is None or url is None:
-        return _Unclaimed(tool=tool)
-    if server_url.startswith(LITELLM_PROXY_MCP_SERVER_URL) or _served_proxy_path(tool, servers):
-        return _Unclaimed(tool=tool)
-    label: Final = _server_label(tool)
-    matches: Final = _registered_matches(url, servers)
-    if matches:
-        return _registered_claim(tool, label, matches)
-    if not _allowlisted_unregistered_url(server_url, url, registered_hosts, allowed_hosts):
+    registered: Final = _registered_or_unclaimed(tool, servers)
+    if registered is not None:
+        return registered
+    server_url: Final = _text_field(tool, "server_url") or ""
+    url: Final = normalized_mcp_url(server_url)
+    if url is None or not _allowlisted_unregistered_url(server_url, url, registered_hosts, allowed_hosts):
         return _Unclaimed(tool=tool)
     return _DirectClaim(
         tool=tool,
         server=DirectMCPServer(
-            server_label=label,
+            server_label=_server_label(tool),
             server_url=server_url,
             headers=_caller_headers(tool),
             allowed_tools=allowed_tools_filter(tool),
             registered_hosts=registered_hosts,
         ),
     )
+
+
+def _listed_prefix(tool: Mapping[str, object], servers: Collection[MCPServer]) -> str | None:
+    match _registered_or_unclaimed(tool, servers):
+        case None:
+            return _server_label(tool)
+        case _RegisteredClaim(server=server):
+            return get_server_prefix(server)
+        case _:
+            return None
+
+
+def url_call_names(
+    tools: Iterable[Mapping[str, object]], servers: Collection[MCPServer], calls: Iterable[tuple[str, str]]
+) -> Mapping[tuple[str, str], str]:
+    prefixes: Final = MappingProxyType(
+        {_server_label(tool): prefix for tool in tools if (prefix := _listed_prefix(tool, servers)) is not None}
+    )
+    return MappingProxyType(
+        {call: add_server_prefix_to_name(call[1], prefixes[call[0]]) for call in calls if call[0] in prefixes}
+    )
+
+
+def registered_mcp_servers() -> tuple[MCPServer, ...]:
+    try:
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    except ImportError:
+        return ()
+    return tuple(global_mcp_server_manager.get_registry().values())
 
 
 def _runs_without_approval(claim: _Claim) -> bool:

@@ -611,14 +611,13 @@ def _served_through_chat_bridge(spend_log: Mapping[str, object]) -> bool:
 def _gateway_names_of_turn(
     spend_log: Mapping[str, object], request: Mapping[str, object] | None, items: Iterable[object]
 ) -> McpCallNames:
-    from litellm.responses.mcp.direct_url_claims import direct_mcp_labels, direct_tool_name
+    from litellm.responses.mcp.direct_url_claims import direct_mcp_labels, registered_mcp_servers, url_call_names
 
-    tools: Final = as_object_list(None if request is None else request.get("tools")) or ()
-    labels: Final = direct_mcp_labels(_mappings(tools))
-    if not labels or not _served_through_chat_bridge(spend_log):
+    tools: Final = _mappings(as_object_list(None if request is None else request.get("tools")) or ())
+    if not direct_mcp_labels(tools) or not _served_through_chat_bridge(spend_log):
         return NO_MCP_CALL_NAMES
     calls: Final = frozenset(mcp_call_key(item) for item in _mappings(items) if item.get("type") == "mcp_call")
-    return MappingProxyType({call: direct_tool_name(*call) for call in calls if call[0] in labels})
+    return url_call_names(tools, registered_mcp_servers(), calls)
 
 
 _STORED_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])

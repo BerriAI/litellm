@@ -205,14 +205,14 @@ def _replayed_output_item(output_item: object, preserve_reasoning: bool) -> Mapp
             return None
 
 
-def _history_items(original_input: str | ResponseInputParam | None) -> tuple[object, ...]:
+def history_items(original_input: str | ResponseInputParam | None) -> tuple[object, ...]:
     if not original_input:
         return ()
     if isinstance(original_input, str):
         return ({"type": "message", "role": "user", "content": original_input},)
-    if isinstance(original_input, list):
-        return tuple(original_input)
-    return (original_input,)
+    if isinstance(original_input, Mapping):
+        return (original_input,)
+    return tuple(original_input)
 
 
 def _served_tool(tool_name: str, server_name: str) -> tuple[MCPServer | None, str]:
@@ -1374,7 +1374,7 @@ class LiteLLM_Proxy_MCP_Handler:
             {"type": "function_call_output", "call_id": tool_result["tool_call_id"], "output": tool_result["result"]}
             for tool_result in tool_results
         )
-        return [*_history_items(original_input), *(item for item in replayed if item is not None), *tool_outputs]
+        return [*history_items(original_input), *(item for item in replayed if item is not None), *tool_outputs]
 
     _create_follow_up_input = create_follow_up_input
 

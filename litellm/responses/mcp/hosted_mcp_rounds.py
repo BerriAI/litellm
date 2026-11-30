@@ -144,14 +144,6 @@ async def _next_round(
     )
 
 
-def _initial_history(original_input: str | ResponseInputParam | None) -> tuple[object, ...]:
-    if not original_input:
-        return ()
-    if isinstance(original_input, str):
-        return ({"type": "message", "role": "user", "content": original_input},)
-    return tuple(original_input)
-
-
 async def run_claimed_rounds(
     rounds: ClaimedRounds,
     first: ResponsesAPIResponse,
@@ -163,4 +155,6 @@ async def run_claimed_rounds(
     and one bill for all rounds. A round that also calls a tool the gateway does not run ends the loop: the gateway
     runs its own calls and hands the others back to the caller as function_call items ahead of those mcp_call items.
     Calls the model still makes after `max_rounds` are handed back unrun the same way."""
-    return await _next_round(rounds, first, first_breakdown, _initial_history(original_input), (), 1)
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import history_items
+
+    return await _next_round(rounds, first, first_breakdown, history_items(original_input), (), 1)

@@ -888,14 +888,6 @@ def _pop_turn_replay(kwargs: dict[str, object]) -> TurnReplay:
     return carried if isinstance(carried, TurnReplay) else TurnReplay(responses_dependencies().stored_turns_source)
 
 
-def _registered_mcp_servers() -> tuple["MCPServer", ...]:
-    try:
-        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
-    except ImportError:
-        return ()
-    return tuple(global_mcp_server_manager.get_registry().values())
-
-
 def _registered_mcp_server(name: str) -> "MCPServer | None":
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
@@ -943,11 +935,11 @@ def _hosted_mcp_claims(
         sent_tools: Final = _TOOL_MAPPINGS.validate_python(tuple(tools))
     except ValidationError:
         return None
-    from litellm.responses.mcp.direct_url_claims import plan_hosted_mcp_claims
+    from litellm.responses.mcp.direct_url_claims import plan_hosted_mcp_claims, registered_mcp_servers
 
     return plan_hosted_mcp_claims(
         tools=sent_tools,
-        servers=_registered_mcp_servers(),
+        servers=registered_mcp_servers(),
         allowed_hosts=litellm.gateway_hosted_mcp_allowed_hosts,
         drop_params=litellm_params.drop_params,
         model=model,
@@ -1016,6 +1008,8 @@ async def _conversation_items(
     stored_turns_source: StoredTurnsSource,
 ) -> tuple[object, ...]:
     """The items the conversation already holds: the stored turns up to the previous response, then the input."""
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import history_items
+
     stored: Final = (
         ()
         if not previous_response_id
@@ -1023,7 +1017,7 @@ async def _conversation_items(
             await stored_turns_source(previous_response_id, client_ids), previous_response_id, client_ids
         )
     )
-    return (*stored, *(() if isinstance(input, str) else input))
+    return (*stored, *history_items(input))
 
 
 def _claimed_mcp_items(

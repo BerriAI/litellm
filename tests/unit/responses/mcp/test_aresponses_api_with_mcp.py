@@ -4118,6 +4118,37 @@ async def test_an_allowlisted_hosted_mcp_url_runs_on_the_gateway_and_answers_in_
     assert _ASK_OUTPUT in json.dumps(_sent_body(provider, 1))
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_claimed_round_sent_one_input_item_keeps_it_as_the_user_message_of_its_follow_up(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _gateway_runs_hosted_mcp(monkeypatch, ("mcp.deepwiki.com",))
+    provider: Final = _serve_responses(
+        respx.mock,
+        monkeypatch,
+        (_tool_call_round(_DEEPSEEK_MODEL, "deepwiki-ask_question"), _answer_round(_DEEPSEEK_MODEL)),
+        _DEEPSEEK_URL,
+    )
+    server: Final = _ScriptedMCPServer()
+    one_item: Final = {"type": "message", "role": "user", "content": "Ask DeepWiki what LiteLLM is"}
+
+    with using_responses_dependencies(ResponsesDependencies(direct_client_factory=server.client_for)):
+        response: Final = await litellm.aresponses(
+            model=_DEEPSEEK_MODEL,
+            input=one_item,
+            tools=[dict(_DEEPWIKI_TOOL)],
+            **_ROUTE_KWARGS[_DEEPSEEK_MODEL],
+        )
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert [_message_shape(message) for message in _sent_body(provider, 1)["messages"]] == [
+        ("user", "Ask DeepWiki what LiteLLM is", ()),
+        ("assistant", None, ("deepwiki-ask_question",)),
+        ("tool", _ASK_OUTPUT, ()),
+    ]
+
+
 _LOOKUP_FUNCTION: Final = MappingProxyType(
     {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
 )
@@ -5554,6 +5585,55 @@ async def test_a_follow_up_without_tools_to_a_round_that_ran_a_url_and_a_gateway
     assert [_message_shape(message)[2] for message in replayed] == [(), ("gitmcp-ask_question",), (), (), ()]
     assert [(message["tool_call_id"], message["content"]) for message in replayed if message["role"] == "tool"] == [
         (ran["gitmcp"], _ASK_OUTPUT)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_without_tools_replays_a_registered_url_call_under_the_name_the_model_was_offered(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _gateway_runs_hosted_mcp(monkeypatch, ())
+    _deepwiki_registered(monkeypatch)
+    provider: Final = _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (
+            _tool_call_round(_DEEPSEEK_MODEL, "deepwiki-ask_question"),
+            _answer_round(_DEEPSEEK_MODEL),
+            _answer_round(_DEEPSEEK_MODEL),
+        ),
+        _DEEPSEEK_URL,
+    )
+    recorder: Final = _RoundRecorder()
+    tools: Final = [{**_DEEPWIKI_TOOL, "server_label": "wiki"}]
+    first: Final = await litellm.aresponses(
+        model=_DEEPSEEK_MODEL,
+        input="Ask DeepWiki what LiteLLM is",
+        tools=tools,
+        litellm_metadata={"user_api_key_auth": _key_holding("srv-deepwiki")},
+        litellm_logging_obj=_rounds_logging_obj(recorder, "registered-url-label"),
+        **_ROUTE_KWARGS[_DEEPSEEK_MODEL],
+    )
+    assert isinstance(first, ResponsesAPIResponse)
+    ran: Final = next(_item(item) for item in first.output if _item(item)["type"] == "mcp_call")
+    assert (ran["server_label"], ran["name"]) == ("wiki", "ask_question")
+    await _settle(lambda: len(recorder.logged) > 0)
+    stored: Final = _stored_turn(first.id, recorder.logged[0], {"input": "Ask DeepWiki what LiteLLM is", "tools": tools})
+    _proxy_database(monkeypatch, SimpleNamespace(db=_SpendLogs((stored,))))
+
+    follow_up: Final = await litellm.aresponses(
+        model=_DEEPSEEK_MODEL,
+        input="Who maintains it?",
+        previous_response_id=first.id,
+        **_ROUTE_KWARGS[_DEEPSEEK_MODEL],
+    )
+
+    assert isinstance(follow_up, ResponsesAPIResponse)
+    offered: Final = _sent_tool_names(_sent_body(provider, 0))
+    replayed: Final = _sent_body(provider, 2)["messages"]
+    assert [_message_shape(message)[2] for message in replayed] == [(), offered, (), (), ()]
+    assert [(message["tool_call_id"], message["content"]) for message in replayed if message["role"] == "tool"] == [
+        (ran["id"], _ASK_OUTPUT)
     ]
 
 
