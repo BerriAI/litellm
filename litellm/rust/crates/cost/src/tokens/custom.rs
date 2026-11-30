@@ -1,4 +1,4 @@
-//! `custom_cost_per_token`, main's `_cost_per_token_custom_pricing_helper`: flat input, output and cache rates with
+//! `custom_cost_per_token`, Python's `_cost_per_token_custom_pricing_helper`: flat input, output and cache rates with
 //! no tiers, bands or uplifts. Uncached input is the prompt less every cache read and write, and a missing cache rate
 //! is the input rate
 

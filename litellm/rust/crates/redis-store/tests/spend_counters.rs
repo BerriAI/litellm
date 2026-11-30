@@ -518,7 +518,7 @@ async fn delete_drops_memory_and_redis_and_refresh_ttl_reports_whether_redis_hel
     assert!(!store.refresh_ttl(&counters[0]).await.unwrap());
 }
 
-// main's read_spend_counter_cache_value: RedisCache.async_get_cache swallows a failed GET and
+// Python's read_spend_counter_cache_value: RedisCache.async_get_cache swallows a failed GET and
 // returns None, an authoritative miss. Only the breaker guard's refusal raises into the fallback
 // that reads this pod's memory
 #[rstest]
@@ -783,7 +783,7 @@ async fn without_redis_counters_live_in_memory() {
     );
 }
 
-// main's RedisCache: async_increment(refresh_ttl=True), MGET for a batched read, async_set_max as
+// Python's RedisCache: async_increment(refresh_ttl=True), MGET for a batched read, async_set_max as
 // a plain EVAL, SET EX NX for a seed and one multi-key DEL per chunk
 #[rstest]
 #[tokio::test]

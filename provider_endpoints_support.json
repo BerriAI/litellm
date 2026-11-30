@@ -1681,7 +1681,7 @@
         "batches": false,
         "messages": true,
         "interactions": true,
-        "systemone": false,
+        "systemone": true,
         "a2a": true,
         "generateContent": true
       }
@@ -4523,8 +4523,8 @@
         "responses": true,
         "text_completion": true,
         "embeddings": true,
-        "image_generations": false,
-        "image_edits": false,
+        "image_generations": true,
+        "image_edits": true,
         "audio_transcriptions": false,
         "audio_speech": false,
         "rerank": false,

@@ -31,6 +31,7 @@ from litellm.proxy.auth.auth_utils import (  # noqa: F401  # legacy module expor
 )
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
+from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.types.services import ServiceTypes
@@ -49,7 +50,7 @@ else:
     Span = Any
 
 
-def _as_proxy_exception(e: Exception) -> ProxyException:
+def _as_proxy_exception(e: Exception, general_settings: Mapping[str, object] = EMPTY_MAPPING) -> ProxyException:
     """Convert an authentication failure into the ProxyException the client receives."""
     if isinstance(e, litellm.BudgetExceededError):
         return ProxyException(
@@ -57,6 +58,7 @@ def _as_proxy_exception(e: Exception) -> ProxyException:
             type=ProxyErrorTypes.budget_exceeded,
             param=None,
             code=getattr(e, "status_code", status.HTTP_429_TOO_MANY_REQUESTS),
+            headers=dict(customer_budget_headers(getattr(e, "customer_hierarchy", None), general_settings)),
         )
     if isinstance(e, ModelAccessDeniedHTTPException):
         return ModelAccessDeniedProxyException(
@@ -103,21 +105,23 @@ def _get_spend_logs_metadata(request: Request) -> Mapping[str, object] | None:
 
 
 def _with_client_context(
-    request_data: dict[str, object], requester_ip: str | None, user_agent: str | None
+    request_data: dict[str, object], route: str, requester_ip: str | None, user_agent: str | None
 ) -> dict[str, object]:
     """Auth gate rejections are raised before `add_litellm_data_to_request` records the
-    caller IP and User-Agent, so their failure logs would otherwise carry neither."""
-    key: Final = "litellm_metadata" if "litellm_metadata" in request_data else "metadata"
-    metadata: Final = request_data.get(key)
-    base: Final[Mapping[str, object]] = metadata if isinstance(metadata, Mapping) else EMPTY_MAPPING
-    stamped: Final = {
-        name: value
-        for name, value in (("requester_ip_address", requester_ip), ("user_agent", user_agent))
-        if value and not base.get(name)
-    }
-    if not stamped:
-        return request_data
-    return {**request_data, key: {**base, **stamped}}
+    caller IP and User-Agent, so their failure logs would otherwise carry neither. Any value
+    already there came from the client's body, so the request's own replaces it. The bucket
+    follows the route, since the spend-logs header later creates `litellm_metadata` on the
+    routes whose callbacks read it."""
+    from litellm.proxy.litellm_pre_call_utils import metadata_variable_name_for_request
+
+    key: Final = (
+        "litellm_metadata"
+        if "litellm_metadata" in request_data
+        else metadata_variable_name_for_request(route, request_data)
+    )
+    known: Final = {"requester_ip_address": requester_ip, "user_agent": user_agent}
+    kept: Final = {name: value for name, value in _metadata_bucket(request_data, key).items() if name not in known}
+    return {**request_data, key: {**kept, **{name: value for name, value in known.items() if value}}}
 
 
 def _metadata_bucket(request_data: Mapping[str, object], key: str) -> Mapping[str, object]:
@@ -212,6 +216,7 @@ class UserAPIKeyAuthExceptionHandler:
             - Original Exception in all other cases
         """
         from litellm.proxy.proxy_server import (
+            current_general_settings,
             general_settings,
             proxy_logging_obj,
         )
@@ -306,7 +311,10 @@ class UserAPIKeyAuthExceptionHandler:
                 request_data=_with_spend_logs_metadata(
                     dict(
                         _with_redaction_headers(
-                            _with_client_context(request_context, requester_ip, user_agent), request
+                            _with_client_context(
+                                request_context, normalize_request_route(route), requester_ip, user_agent
+                            ),
+                            request,
                         )
                     ),
                     normalize_request_route(route),
@@ -322,7 +330,9 @@ class UserAPIKeyAuthExceptionHandler:
             if transformed_exception is not None:
                 e = transformed_exception
 
-            final_exception: Final = mark_invalid_virtual_key_error(_as_proxy_exception(e), is_invalid_virtual_key)
+            final_exception: Final = mark_invalid_virtual_key_error(
+                _as_proxy_exception(e, current_general_settings()), is_invalid_virtual_key
+            )
             # If a quiet-logged malformed-key transform yields non-401, escalate to ERROR
             if is_quiet_log and str(final_exception.code) != str(status.HTTP_401_UNAUTHORIZED):
                 verbose_proxy_logger.error(
