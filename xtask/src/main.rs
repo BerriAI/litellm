@@ -37,6 +37,7 @@ use xtask::replay::{
     DEFAULT_FIXTURES, ImportArgs, exit_code as scan_exit_code, import as replay_import,
     parse_flags, scan as replay_scan,
 };
+use xtask::replay_gate::{RunArgs as ReplayGateArgs, run as run_replay_gate};
 use xtask::repo::{FileSet, list_files, workspace_root};
 use xtask::span_quantiles::compute as compute_span_quantiles;
 use xtask::strict_scan::scan as strict_scan;
@@ -61,6 +62,7 @@ fn main() -> ExitCode {
         Some("ttfb-probe") => ttfb_probe_command(args.get(1..).unwrap_or_default()),
         Some("k6-quantiles") => k6_quantiles_command(args.get(1..).unwrap_or_default()),
         Some("bench-compare") => bench_compare_command(args.get(1..).unwrap_or_default()),
+        Some("replay-gate") => replay_gate_command(args.get(1..).unwrap_or_default()),
         Some("parity") => parity_command(args.get(1..).unwrap_or_default()),
         Some("rss-sampler") => rss_sampler_command(args.get(1..).unwrap_or_default()),
         Some("startup-probe") => startup_probe_command(args.get(1..).unwrap_or_default()),
@@ -868,6 +870,43 @@ fn startup_probe_command(flags: &[String]) -> ExitCode {
         Err(err) => {
             eprintln!("xtask startup-probe: {err}");
             ExitCode::from(1)
+        }
+    }
+}
+
+const REPLAY_GATE_USAGE: &str = "usage: xtask replay-gate --fixtures <dir> --results <json> --as-of <timestamp> --root <repo> --rehearsal <file>";
+
+fn replay_gate_args(flags: &[String]) -> Option<ReplayGateArgs> {
+    let mut parsed = parse_flags(
+        flags,
+        &["fixtures", "results", "as-of", "root", "rehearsal"],
+    )
+    .ok()?;
+    Some(ReplayGateArgs {
+        fixtures: parsed.remove("fixtures")?.into(),
+        results: parsed.remove("results")?.into(),
+        as_of: parsed.remove("as-of")?.parse().ok()?,
+        root: parsed.remove("root")?.into(),
+        rehearsal: parsed.remove("rehearsal")?.into(),
+    })
+}
+
+fn replay_gate_command(flags: &[String]) -> ExitCode {
+    let Some(args) = replay_gate_args(flags) else {
+        eprintln!("{REPLAY_GATE_USAGE}");
+        return ExitCode::from(2);
+    };
+    match run_replay_gate(&args) {
+        Ok((floor, findings)) => {
+            println!("N_min terms: {:?}, floor: {:?}", floor.terms, floor.floor());
+            for finding in &findings {
+                println!("{:?} {}: {}", finding.rule, finding.subject, finding.detail);
+            }
+            ExitCode::from(u8::from(!findings.is_empty()))
+        }
+        Err(err) => {
+            eprintln!("xtask replay-gate: {err}");
+            ExitCode::from(2)
         }
     }
 }

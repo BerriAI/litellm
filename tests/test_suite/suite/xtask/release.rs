@@ -79,6 +79,7 @@ fn an_ok_run_with_a_skipped_row_for_the_same_test_still_fails_parity() {
         enterprise: false,
         credentials_ready: None,
         marker: false,
+        endpoints: Vec::new(),
     };
     let ledger = Ledger::parse(
         "[meta]\nbaseline = \"abc\"\n[[evidence]]\nid = \"e1\"\nrows = [\"A1:x\"]\ntests = [\"a::one\"]\nkind = \"replay\"\nfresh = \"hours72\"\n",
