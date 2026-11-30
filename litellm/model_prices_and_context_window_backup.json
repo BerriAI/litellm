@@ -127809,5 +127809,17 @@
         "supported_output_modalities": [
             "video"
         ]
+    },
+    "fal_ai/bria/upscale/image/exact": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"notes":"per request for an output image up to 24 MP, which covers the default output of about 16.8 MP; outputs above 24 MP and up to 48 MP are $0.16 and outputs above 48 MP and up to 72 MP are $0.24 per request and have no catalog field"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.08,
+        "source": "https://fal.ai/models/bria/upscale/image/exact",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
     }
 }
