@@ -1,10 +1,11 @@
 # Rust serves POST /v1/messages, including streaming. Copy the contents of config
-# into your proxy YAML. Set ANTHROPIC_API_KEY, LITELLM_MASTER_KEY, DATABASE_URL and
-# JWT_PUBLIC_KEY_URL, and supply a writable S3 bucket and its AWS credentials.
+# into your proxy YAML. Set ANTHROPIC_API_KEY, OPENAI_API_KEY, LITELLM_MASTER_KEY,
+# DATABASE_URL and JWT_PUBLIC_KEY_URL, and supply a writable S3 bucket and its AWS credentials.
 config:
   model_list:
-    # Both groups use the same Anthropic key. Rust also serves Claude Messages on
-    # azure_ai, vertex_ai, bedrock and bedrock_mantle. OpenAI models require Python.
+    # Rust can serve claude and its fallback because every deployment in both
+    # groups supports Messages. Rust also serves Claude Messages on azure_ai,
+    # vertex_ai, bedrock and bedrock_mantle.
     - model_name: claude
       litellm_params:
         model: anthropic/claude-sonnet-5-5
@@ -14,10 +15,23 @@ config:
       # or per-token price overrides here sends this group to Python.
       model_info: {id: sonnet-primary, max_input_tokens: 32000}
     - model_name: claude-backup
-      litellm_params:
+      litellm_params: &haiku
         model: anthropic/claude-haiku-5-5
         api_key: os.environ/ANTHROPIC_API_KEY
         tpm: 100000
+    # OpenAI requires Python for /v1/messages. Both deployments share a
+    # model_name, so the whole group goes to Python before deployment selection.
+    - model_name: mixed-providers
+      litellm_params: *haiku
+    - model_name: mixed-providers
+      litellm_params:
+        model: openai/gpt-6.2-sol
+        api_key: os.environ/OPENAI_API_KEY
+        tpm: 100000
+    # Haiku alone is supported, but model_info.mode sends this group to Python.
+    - model_name: claude-with-mode
+      litellm_params: *haiku
+      model_info: {mode: chat}
   router_settings:
     routing_strategy: simple-shuffle
     enable_pre_call_checks: true
@@ -29,6 +43,8 @@ config:
       - claude: [claude-backup]
   litellm_settings:
     drop_params: true
+    # Uncomment to send every request to Python, including non-streaming calls.
+    # include_cost_in_streaming_usage: true
     # List these built-ins under callbacks. Adding a custom Python hook here
     # sends every request to Python.
     callbacks: [dynamic_rate_limiter_v3, prometheus, s3_v2]
@@ -52,8 +68,8 @@ config:
 # The x-litellm-gateway header gives the reason. Standalone returns 501 instead.
 enterprise: true
 database: true
-teams: {engineering: {models: [claude, claude-backup]}}
-keys: {sk-example: {models: [claude, claude-backup], metadata: {priority: prod}}}
+teams: {engineering: {models: &groups [claude, claude-backup, mixed-providers, claude-with-mode]}}
+keys: {sk-example: {models: *groups, metadata: {priority: prod}}}
 requests:
   - name: A team JWT streams from the primary model
     path: /v1/messages
@@ -72,3 +88,15 @@ requests:
     headers: *virtual_key
     body: *backup
     expect: rust
+  - name: The same virtual key reaches Python for the mixed group
+    headers: *virtual_key
+    body: {model: mixed-providers, max_tokens: 16, messages: *prompt}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.model of provider openai
+  - name: The same virtual key reaches Python for a Claude group with an explicit mode
+    headers: *virtual_key
+    body: {model: claude-with-mode, max_tokens: 16, messages: *prompt}
+    expect: python
+    reason: model
+    over: model_list.model_info.mode
