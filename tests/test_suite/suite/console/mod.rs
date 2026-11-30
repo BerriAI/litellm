@@ -2,6 +2,7 @@
 //! Tasks 34 to 36 and 44).
 
 mod aria;
+mod e2e;
 mod gateway_seed;
 mod pages_shell;
 mod serving;

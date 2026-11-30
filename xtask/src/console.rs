@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::XtaskError;
 
 /// The packages `console/package.json` may name directly (D14), runtime and development.
-pub const ALLOWED_DEPENDENCIES: [&str; 19] = [
+pub const ALLOWED_DEPENDENCIES: [&str; 20] = [
     "react",
     "react-dom",
     "react-router-dom",
@@ -37,6 +37,7 @@ pub const ALLOWED_DEPENDENCIES: [&str; 19] = [
     "@testing-library/user-event",
     "@testing-library/jest-dom",
     "axe-core",
+    "@playwright/test",
 ];
 
 /// Most direct dependencies (D14).

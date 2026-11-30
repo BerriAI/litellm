@@ -190,3 +190,137 @@ pub fn run_vitest(filter: &str, env: &[(&str, &str)]) -> Result<VitestReport, Su
         failures,
     })
 }
+
+const BROWSER_VAR: &str = "LITELLM_TEST_BROWSER";
+
+/// What a browser test needs and the machine lacks: the `LITELLM_TEST_BROWSER=1` switch, the
+/// Chromium Playwright installed (`npx playwright install chromium`), `node` and `npm`.
+pub fn playwright_available() -> Result<(), Vec<&'static str>> {
+    let mut missing = Vec::new();
+    if std::env::var(BROWSER_VAR).as_deref() != Ok("1") {
+        missing.push(BROWSER_VAR);
+    }
+    if !chromium_installed() {
+        missing.push("playwright_browsers");
+    }
+    if !available("node") {
+        missing.push("node");
+    }
+    if !available("npm") {
+        missing.push("npm");
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
+/// Playwright keeps its browsers in the user's cache; a `chromium-*` folder there is the one
+/// `npx playwright install chromium` makes.
+fn chromium_installed() -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let cache = PathBuf::from(home).join("Library/Caches/ms-playwright");
+    let linux =
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/ms-playwright");
+    [cache, linux].iter().any(|dir| {
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("chromium-"))
+        })
+    })
+}
+
+/// Installs the locked packages (once) when the browser prerequisites are present; `false` when
+/// `test` is skipped (`local` mode, recorded in `skipped.tsv`).
+pub fn ensure_browser_ready(test: &str) -> Result<bool, SupportError> {
+    let missing = playwright_available().err().unwrap_or_default();
+    if !evaluate(mode()?, test, &missing, skip_log()?)? {
+        return Ok(false);
+    }
+    ensure_installed(test)
+}
+
+/// Runs the Playwright specs matching `filter` with `env` as the whole environment (plus `PATH`
+/// and `HOME`, which the browser needs); the JSON report's failures are returned by name.
+pub fn run_playwright(filter: &str, env: &[(&str, &str)]) -> Result<VitestReport, SupportError> {
+    let mut command = Command::new(console_dir().join("node_modules/.bin/playwright"));
+    command
+        .args([
+            "test",
+            "--config",
+            "e2e/playwright.config.ts",
+            "--reporter=json",
+            filter,
+        ])
+        .current_dir(console_dir())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+        .stdin(Stdio::null());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let start = stdout.find('{').ok_or_else(|| {
+        SupportError::Command(format!(
+            "playwright printed no report: {}",
+            truncated(&output.stderr)
+        ))
+    })?;
+    let report: Value = serde_json::from_str(stdout.get(start..).unwrap_or_default())?;
+    let mut result = VitestReport {
+        passed: 0,
+        failed: 0,
+        skipped: 0,
+        names: Vec::new(),
+        failures: Vec::new(),
+    };
+    collect_specs(&report, &mut result);
+    Ok(result)
+}
+
+fn collect_specs(node: &Value, out: &mut VitestReport) {
+    for suite in node
+        .get("suites")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        collect_specs(suite, out);
+    }
+    for spec in node
+        .get("specs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let title = spec
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let ok = spec.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let skipped = spec
+            .get("tests")
+            .and_then(Value::as_array)
+            .is_some_and(|tests| {
+                tests
+                    .iter()
+                    .all(|t| t.get("status").and_then(Value::as_str) == Some("skipped"))
+            });
+        if skipped {
+            out.skipped += 1;
+        } else if ok {
+            out.passed += 1;
+            out.names.push(title);
+        } else {
+            out.failed += 1;
+            out.failures.push(title);
+        }
+    }
+}
