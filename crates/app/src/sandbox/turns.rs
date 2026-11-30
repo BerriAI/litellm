@@ -236,7 +236,7 @@ where
             }
         }
         let observed = run.elapsed_ms();
-        let measured = reported.map_or(observed, |ms| ms.min(observed));
+        let measured = reported.unwrap_or(observed);
         Self::settle(
             &service,
             &caller,

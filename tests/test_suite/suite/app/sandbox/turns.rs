@@ -85,7 +85,7 @@ async fn settled(env: &Env, id: HarnessSessionId) {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn a_turn_streams_the_runner_events_in_order_and_is_settled_within_the_time_the_gateway_saw()
+async fn a_turn_streams_the_runner_events_in_order_and_is_settled_within_the_time_the_session_saw()
 {
     bounded(async {
         let env = env("harness_turn_events", session_config()).await;
