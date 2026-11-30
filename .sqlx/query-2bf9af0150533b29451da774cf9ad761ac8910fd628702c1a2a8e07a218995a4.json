@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys SET allowed_harnesses = '{tool_loop,pi}' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2bf9af0150533b29451da774cf9ad761ac8910fd628702c1a2a8e07a218995a4"
+}

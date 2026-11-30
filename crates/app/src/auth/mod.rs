@@ -119,11 +119,13 @@ pub struct Principal {
     pub snapshot_generation: u64,
 }
 
-/// A key's own network controls (§8.21.9, §8.17.4): `None` is an unconfigured layer.
+/// A key's own network controls (§8.21.9, §8.17.4): `None` is an unconfigured layer. A harness
+/// session key is confined to the harness inference routes whatever its route ACL says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyNetwork {
     pub cidrs: Option<Vec<IpNet>>,
     pub routes: Option<Vec<String>>,
+    pub session_key: bool,
 }
 
 /// The caller of an administrative call, with what the network controls judge it by: its
@@ -920,6 +922,7 @@ fn key_network(key: &KeyRecord) -> KeyNetwork {
     KeyNetwork {
         cidrs: key.allowed_cidrs.clone(),
         routes: key.allowed_routes.clone(),
+        session_key: key.session_key,
     }
 }
 

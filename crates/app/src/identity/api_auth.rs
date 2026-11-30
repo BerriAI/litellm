@@ -24,7 +24,8 @@ use litellm_domain::authz::{AuthMethod, Caller, KeyScope};
 use litellm_domain::credential::CredentialPayload;
 use litellm_domain::identity::AuthSettings;
 use litellm_domain::identity::network::{
-    CidrLayers, DeniedLayer, admin_route_permitted, allowed, route_allowed, route_canonical,
+    CidrLayers, DeniedLayer, admin_route_permitted, allowed, harness_route_permitted,
+    route_allowed, route_canonical,
 };
 use litellm_domain::identity::provider::{ProviderConfig, WebhookMode};
 use litellm_domain::identity::webhook::{AuthWebhookRequest, WebhookDecision, WebhookPrincipal};
@@ -387,6 +388,11 @@ impl<
         if !route_allowed(&ctx.route, key.routes.as_deref()) {
             return Err(self
                 .refuse(ctx, route_reason(&ctx.route, "key_route_denied"))
+                .await);
+        }
+        if !harness_route_permitted(&ctx.route, key.session_key) {
+            return Err(self
+                .refuse(ctx, route_reason(&ctx.route, "harness_route_denied"))
                 .await);
         }
         let admin_only = settings

@@ -216,6 +216,7 @@ macro_rules! key_record {
                 grace_until: ts(r.grace_us)?,
                 allowed_cidrs: cidrs(r.allowed_cidrs)?,
                 allowed_routes: r.allowed_routes,
+                session_key: r.session_key,
             },
             scope_live: r.scope_live,
             team_blocked: r.team_blocked,
@@ -238,6 +239,7 @@ async fn lookup(
                   r.logging_policy,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
                   k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?",
+                  (k.kind = 'sandbox_session') AS "session_key!",
                   (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
                   (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
                   (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)
@@ -272,6 +274,7 @@ async fn lookup_id(
                   r.logging_policy,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
                   k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?",
+                  (k.kind = 'sandbox_session') AS "session_key!",
                   (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
                   (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
                   (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)

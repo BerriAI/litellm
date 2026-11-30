@@ -51,6 +51,36 @@ pub fn route_allowed(route: &str, acl: Option<&[String]>) -> bool {
     })
 }
 
+pub const HARNESS_CHAT: &str = "/harness/v1/chat/completions";
+pub const HARNESS_COMPLETIONS: &str = "/harness/v1/completions";
+pub const HARNESS_MESSAGES: &str = "/harness/v1/messages";
+pub const HARNESS_COUNT_TOKENS: &str = "/harness/v1/messages/count_tokens";
+pub const HARNESS_RESPONSES: &str = "/harness/v1/responses";
+pub const HARNESS_EMBEDDINGS: &str = "/harness/v1/embeddings";
+pub const HARNESS_MODELS: &str = "/harness/v1/models";
+pub const HARNESS_MODEL: &str = "/harness/v1/models/{id}";
+
+/// The routes a harness session key may call: the inference routes mounted under `/harness/v1`.
+pub const HARNESS_INFERENCE_ROUTES: [&str; 8] = [
+    HARNESS_CHAT,
+    HARNESS_COMPLETIONS,
+    HARNESS_MESSAGES,
+    HARNESS_COUNT_TOKENS,
+    HARNESS_RESPONSES,
+    HARNESS_EMBEDDINGS,
+    HARNESS_MODELS,
+    HARNESS_MODEL,
+];
+
+/// A harness session key may call only [`HARNESS_INFERENCE_ROUTES`], and only a harness session key
+/// may call anything under `/harness/v1`.
+pub fn harness_route_permitted(route: &str, session_key: bool) -> bool {
+    if session_key {
+        return HARNESS_INFERENCE_ROUTES.contains(&route);
+    }
+    route != "/harness/v1" && !route.starts_with("/harness/v1/")
+}
+
 /// Whether the caller may use `route`: a route listed in `admin_only_routes` needs a key with an
 /// `admin:*` scope. While the list is non-empty a non-canonical route counts as listed.
 pub fn admin_route_permitted(
