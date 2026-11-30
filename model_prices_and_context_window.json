@@ -126968,7 +126968,7 @@
     "baseten/decision-models/baseten-bison-latest": {
         "input_cost_per_token": 1e-07,
         "litellm_provider": "baseten",
-        "max_input_tokens": 32768,
+        "max_input_tokens": 135168,
         "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://inference.baseten.co/v1/models",
