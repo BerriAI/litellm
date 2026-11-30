@@ -4,6 +4,7 @@ Unit tests for auth_utils functions related to rate limiting and customer ID ext
 
 import base64
 import logging
+import traceback
 from collections.abc import Callable, Mapping
 from typing import Final, Literal, Optional
 from unittest.mock import MagicMock, patch
@@ -20,8 +21,6 @@ from litellm.proxy.auth.auth_utils import (
     check_complete_credentials,
     custom_auth_common_checks_warning,
     get_customer_user_header_from_mapping,
-    log_once_if_budget_reservation_disabled,
-    warn_once_if_custom_auth_skips_common_checks,
     get_end_user_id_from_request_body,
     get_key_mcp_rpm_limit,
     get_key_model_rpm_limit,
@@ -32,7 +31,11 @@ from litellm.proxy.auth.auth_utils import (
     get_project_model_rpm_limit,
     get_project_model_tpm_limit,
     get_request_route_template,
+    is_authentication_failure,
     is_request_body_safe,
+    log_once_if_budget_reservation_disabled,
+    refusals_fail_authentication,
+    warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.router import Router
 from litellm.types.utils import oauth_token_exchange_litellm_params, server_owned_wif_litellm_params
@@ -5554,3 +5557,15 @@ def test_safe_or_cleared_profile_metadata_is_allowed(entity: Literal["key", "tea
         )
         is None
     )
+
+
+def test_a_refusal_before_authentication_is_marked_and_raised_as_it_was() -> None:
+    refusal: Final = HTTPException(status_code=403, detail="Access forbidden: IP address 203.0.113.9 not allowed.")
+    with pytest.raises(HTTPException) as raised:
+        with refusals_fail_authentication():
+            raise refusal
+    assert raised.value is refusal
+    assert is_authentication_failure(refusal)
+    assert [frame.name for frame in traceback.extract_tb(refusal.__traceback__)] == [
+        "test_a_refusal_before_authentication_is_marked_and_raised_as_it_was"
+    ]
