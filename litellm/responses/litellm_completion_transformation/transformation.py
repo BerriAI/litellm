@@ -1060,24 +1060,27 @@ def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bo
 _PROVIDERS_NEEDING_ASSISTANT_CONTENT: Final = frozenset(("hosted_vllm", "llamafile", "lm_studio", "openai"))
 
 
-def _is_reasoning_only_turn(message: object) -> bool:
-    return (
-        isinstance(message, dict)
-        and message.get("role") == "assistant"
-        and message.get("content") is None
-        and not message.get("tool_calls")
-        and not message.get("function_call")
-        and (message.get("reasoning_content") is not None or message.get("thinking_blocks") is not None)
+def _reasoning_only_turn(message: object) -> Mapping[str, object] | None:
+    if not isinstance(message, dict):
+        return None
+    turn: Final = cast("Mapping[str, object]", message)  # cast-ok: chat messages are keyed by str
+    is_reasoning_only: Final = (
+        turn.get("role") == "assistant"
+        and turn.get("content") is None
+        and not turn.get("tool_calls")
+        and not turn.get("function_call")
+        and (turn.get("reasoning_content") is not None or turn.get("thinking_blocks") is not None)
     )
+    return turn if is_reasoning_only else None
 
 
 def with_content_on_reasoning_only_turns(
     messages: Sequence[_MessageT],
 ) -> list[_MessageT]:  # mutable-ok: litellm.completion takes a list
     return [
-        cast(_MessageT, {**message, "content": ""})  # cast-ok: the same message with its content set
-        if _is_reasoning_only_turn(message)
-        else message
+        message
+        if (turn := _reasoning_only_turn(message)) is None
+        else cast(_MessageT, {**turn, "content": ""})  # cast-ok: the same message with its content set
         for message in messages
     ]
 
