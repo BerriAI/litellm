@@ -667,11 +667,14 @@ async def test_a_restart_resumes_interactions_with_their_own_credential_and_open
         _row(_creator("vertex-interaction", VERTEX_INTERACTIONS_URL)),
         _row(_creator("gemini-interaction", GEMINI_INTERACTIONS_URL)),
         _row(_creator("uncredentialed", "https://europe-west1-aiplatform.googleapis.com/v1/interactions")),
+        _row(_creator("broken-credential", "https://us-east5-aiplatform.googleapis.com/v1/interactions")),
     )
 
     async def google_credential(url: httpx.URL) -> Mapping[str, str] | None:
         if url.host == "europe-west1-aiplatform.googleapis.com":
             return None
+        if url.host == "us-east5-aiplatform.googleapis.com":
+            raise RuntimeError("token exchange failed for this project")
         return (
             {"x-goog-api-key": "resumed-gemini-key"}
             if url.host.startswith("generativelanguage")
@@ -697,6 +700,32 @@ async def test_a_restart_resumes_interactions_with_their_own_credential_and_open
         f"{GEMINI_INTERACTIONS_URL}/gemini-interaction": "resumed-gemini-key",
     }
     assert table.rows["uncredentialed"].poll_lease_expires_at is None
+    assert table.rows["broken-credential"].poll_lease_expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_interactions_without_a_credential_do_not_use_up_a_sweeps_poll_slots():
+    provider: Final = _Provider((httpx.Response(200, json=COMPLETED_INTERACTION),))
+    settled: Final = _Settled()
+    table: Final = _CreatorTable(
+        _row(_creator("uncredentialed", "https://europe-west1-aiplatform.googleapis.com/v1/interactions")),
+        _row(_creator(INTERACTION_ID, VERTEX_INTERACTIONS_URL)),
+    )
+
+    async def google_credential(url: httpx.URL) -> Mapping[str, str] | None:
+        return None if url.host.startswith("europe-west1") else {"authorization": "Bearer resumed-google-token"}
+
+    polls: Final = await sweep_background_response_polls(
+        creators=_store(table),
+        poller=provider.poller(max_active_polls=1),
+        settle=settled,
+        api_base="https://api.openai.com/",
+        poll_headers=_credential,
+        interaction_poll_headers=google_credential,
+    )
+    await asyncio.gather(*polls)
+
+    assert settled.bodies == [(INTERACTION_ID, COMPLETED_INTERACTION)]
 
 
 @pytest.mark.asyncio

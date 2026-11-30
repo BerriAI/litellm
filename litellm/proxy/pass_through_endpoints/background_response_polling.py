@@ -345,8 +345,15 @@ def _resumable_interaction(creator: BackgroundResponseCreator) -> bool:
     return polls_an_interaction(httpx.URL(creator.upstream_url)) and is_pollable_response_id(creator.response_id)
 
 
-async def _already(headers: Mapping[str, str] | None) -> Mapping[str, str] | None:
-    return headers
+async def _resumed_poll_headers(
+    upstream_url: str, api_base: str, poll_headers: PollHeaders, interaction_poll_headers: InteractionPollHeaders
+) -> Mapping[str, str] | None:
+    url: Final = httpx.URL(upstream_url)
+    try:
+        return await interaction_poll_headers(url) if polls_an_interaction(url) else await poll_headers(api_base)
+    except Exception as e:  # noqa: BLE001  # one upstream without a credential must not stop the others resuming
+        verbose_proxy_logger.warning("Could not read the credential to resume polls of %s: %s", upstream_url, e)
+        return None
 
 
 def _resumed_poll_request(
@@ -393,40 +400,45 @@ async def _sweep(
         await creators.prune(now - BACKGROUND_RESPONSE_CREATOR_RETENTION)
         api_base_origin: Final = _origin(httpx.URL(api_base))
         unleased: Final = await creators.unleased(now - timedelta(seconds=poller.schedule.timeout_seconds), now)
-        resumable: Final = tuple(
+        candidates: Final = tuple(
             creator
             for creator in unleased
             if (_resumable(creator, api_base_origin) or _resumable_interaction(creator))
             and not poller.polls(creator.response_id)
-        )[: poller.free_poll_slots()]
-        if not resumable:
-            return ()
-        openai_headers: Final = (
-            await poll_headers(api_base) if any(not _resumable_interaction(creator) for creator in resumable) else None
         )
-        credentials: Final = await asyncio.gather(
-            *(
-                interaction_poll_headers(httpx.URL(creator.upstream_url))
-                if _resumable_interaction(creator)
-                else _already(openai_headers)
-                for creator in resumable
+        if not candidates:
+            return ()
+        upstream_urls: Final = tuple(dict.fromkeys(creator.upstream_url for creator in candidates))
+        headers_by_upstream_url: Final = dict(
+            zip(
+                upstream_urls,
+                await asyncio.gather(
+                    *(
+                        _resumed_poll_headers(url, api_base, poll_headers, interaction_poll_headers)
+                        for url in upstream_urls
+                    )
+                ),
+                strict=True,
             )
         )
         credentialed: Final = tuple(
-            (creator, headers) for creator, headers in zip(resumable, credentials, strict=True) if headers is not None
+            (creator, headers)
+            for creator in candidates
+            if (headers := headers_by_upstream_url[creator.upstream_url]) is not None
         )
-        if len(credentialed) < len(resumable):
+        if len(credentialed) < len(candidates):
             verbose_proxy_logger.warning(
                 "Not resuming %s background response polls: the pass-through has no credential for them, so a later "
                 "read through the proxy bills the key that created each",
-                len(resumable) - len(credentialed),
+                len(candidates) - len(credentialed),
             )
+        resumable: Final = credentialed[: poller.free_poll_slots()]
         taken: Final = await asyncio.gather(
-            *(creators.take_lease(creator.response_id, now, poller.lease_until()) for creator, _ in credentialed)
+            *(creators.take_lease(creator.response_id, now, poller.lease_until()) for creator, _ in resumable)
         )
     started: Final = (
         poller.start(creator, _resumed_poll_request(creator, headers), settle, creators)
-        for (creator, headers), took in zip(credentialed, taken, strict=True)
+        for (creator, headers), took in zip(resumable, taken, strict=True)
         if took
     )
     return tuple(task for task in started if task is not None)

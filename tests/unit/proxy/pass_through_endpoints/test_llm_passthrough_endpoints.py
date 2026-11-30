@@ -1267,7 +1267,7 @@ async def test_a_gemini_interaction_poll_authenticates_with_the_pass_throughs_ge
 
     monkeypatch.setenv("GEMINI_API_KEY", "resumed-gemini-key")
 
-    headers = await interactions_passthrough_poll_headers(
+    headers: Final = await interactions_passthrough_poll_headers(
         httpx.URL("https://generativelanguage.googleapis.com/v1beta/interactions")
     )
 
@@ -1284,7 +1284,7 @@ async def test_a_vertex_interaction_poll_has_no_credential_for_a_project_the_pas
     monkeypatch.setattr(passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
     monkeypatch.setattr(passthrough_endpoint_router, "default_vertex_config", None)
 
-    headers = await interactions_passthrough_poll_headers(
+    headers: Final = await interactions_passthrough_poll_headers(
         httpx.URL("https://aiplatform.googleapis.com/v1beta1/projects/caller-project/locations/global/interactions")
     )
 

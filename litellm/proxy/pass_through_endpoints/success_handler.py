@@ -166,6 +166,10 @@ def _creates_pollable_background(
     )
 
 
+def _with_query(url: httpx.URL, query: bytes) -> httpx.URL:
+    return url.copy_with(query=query) if query else url
+
+
 def _deleted_background_id(path: str) -> str | None:
     from .llm_provider_handlers.openai_passthrough_logging_handler import deleted_response_id
 
@@ -689,9 +693,7 @@ class PassThroughEndpointLogging:
             return
         match await self.background_response_poller.fetch(
             BackgroundResponsePollRequest(
-                url=response_url(httpx.URL(creator.upstream_url), creator.response_id).copy_with(
-                    query=target_url.query
-                ),
+                url=_with_query(response_url(httpx.URL(creator.upstream_url), creator.response_id), target_url.query),
                 headers=tuple(headers.items()),
             )
         ):
