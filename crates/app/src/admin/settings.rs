@@ -5,9 +5,9 @@
 //! policy, which is not written yet, so they fail closed (`Forbidden`).
 
 use litellm_domain::admin::settings::{
-    AssetRefusal, DEFAULT_BODY_RETENTION_CAP_DAYS, HubSettings, ObservabilitySettings,
-    PricingSettings, ReleaseCheckSettings, RequestLoggingSettings, RoutingDefaults, UiSettings,
-    WebsearchInterceptionSettings, check_asset,
+    AssetRefusal, HubSettings, ObservabilitySettings, PricingSettings, ReleaseCheckSettings,
+    RequestLoggingSettings, RoutingDefaults, UiSettings, WebsearchInterceptionSettings,
+    check_asset,
 };
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::ids::EventId;
@@ -109,7 +109,11 @@ fn typed<T: DeserializeOwned + Serialize>(
 
 /// The value as it will be stored: parsed into its namespace's type and validated. Namespaces
 /// without a typed shape yet take a JSON object and nothing else.
-pub fn validated(ns: Namespace, value: &Value) -> Result<Value, AdminFailure> {
+pub fn validated(
+    ns: Namespace,
+    value: &Value,
+    retention_cap_days: u32,
+) -> Result<Value, AdminFailure> {
     match ns {
         Namespace::Pricing => typed::<PricingSettings>(value, |_| Ok(())),
         Namespace::Observability => {
@@ -122,7 +126,7 @@ pub fn validated(ns: Namespace, value: &Value) -> Result<Value, AdminFailure> {
         Namespace::Hub => typed::<HubSettings>(value, HubSettings::validate),
         Namespace::RoutingDefaults => typed::<RoutingDefaults>(value, RoutingDefaults::validate),
         Namespace::RequestLogging => {
-            typed::<RequestLoggingSettings>(value, |s| s.validate(DEFAULT_BODY_RETENTION_CAP_DAYS))
+            typed::<RequestLoggingSettings>(value, |s| s.validate(retention_cap_days))
         }
         Namespace::WebsearchInterception => {
             typed::<WebsearchInterceptionSettings>(value, WebsearchInterceptionSettings::validate)
@@ -162,11 +166,18 @@ pub struct SettingsAdmin<S, G, L> {
     repo: S,
     ids: G,
     gate: Gate<L, G>,
+    /// The platform ceiling of `request-logging.body_retention_days` (`[retention]`).
+    retention_cap_days: u32,
 }
 
 impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmin<S, G, L> {
-    pub fn new(repo: S, ids: G, gate: Gate<L, G>) -> Self {
-        Self { repo, ids, gate }
+    pub fn new(repo: S, ids: G, gate: Gate<L, G>, retention_cap_days: u32) -> Self {
+        Self {
+            repo,
+            ids,
+            gate,
+            retention_cap_days,
+        }
     }
 
     /// Branding (theme, navigation, page access, banner, logo, favicon) is the `ui_customization`
@@ -235,9 +246,9 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
         ns: Namespace,
         value: &Value,
         expected_version: Option<u64>,
-    ) -> Result<u64, AdminFailure> {
+    ) -> Result<SettingView, AdminFailure> {
         Self::permit(actor, Action::Write(ns.resource()))?;
-        let value = validated(ns, value)?;
+        let value = validated(ns, value, self.retention_cap_days)?;
         let current = self
             .repo
             .get(ns.name(), None, None)
@@ -265,6 +276,7 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
                 ns.affects_requests(),
             )
             .await
+            .map(|version| SettingView { value, version })
             .map_err(|error| match error {
                 litellm_ports::tenancy::TenancyError::Conflict(_) => AdminFailure::VersionConflict,
                 other => failure(other),
@@ -331,7 +343,7 @@ pub trait SettingsFlows: Send + Sync + 'static {
         ns: Namespace,
         value: &Value,
         expected_version: Option<u64>,
-    ) -> impl std::future::Future<Output = Result<u64, AdminFailure>> + Send;
+    ) -> impl std::future::Future<Output = Result<SettingView, AdminFailure>> + Send;
 
     fn upload_asset(
         &self,
@@ -359,7 +371,7 @@ impl<S: SettingsRepo + 'static, G: IdGen + 'static, L: LicenseRepo + 'static> Se
         ns: Namespace,
         value: &Value,
         expected_version: Option<u64>,
-    ) -> Result<u64, AdminFailure> {
+    ) -> Result<SettingView, AdminFailure> {
         SettingsAdmin::put(self, actor, ns, value, expected_version).await
     }
 

@@ -366,6 +366,12 @@ impl BootstrapConfig {
         self.billing.check()?;
         self.session.check(self.server.public_base_url())?;
         self.console.check()?;
+        if self.retention.body_retention_cap_days == 0 {
+            return Err(invalid(
+                "retention.body_retention_cap_days",
+                "must be at least 1",
+            ));
+        }
         self.license.check()?;
         self.uploads.body_limits()?;
         self.rag.check()?;
@@ -2405,6 +2411,9 @@ impl Default for CacheSection {
 pub(crate) struct PlatformRetentionSection {
     pub(crate) request_log_days: u32,
     pub(crate) body_days: u32,
+    /// The most days a request body may be kept, whatever an organization or team asks for
+    /// (design §8.26.4: platform ceiling, default 30).
+    pub(crate) body_retention_cap_days: u32,
 }
 
 impl Default for PlatformRetentionSection {
@@ -2412,6 +2421,7 @@ impl Default for PlatformRetentionSection {
         PlatformRetentionSection {
             request_log_days: 30,
             body_days: 7,
+            body_retention_cap_days: 30,
         }
     }
 }

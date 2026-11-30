@@ -267,8 +267,6 @@ impl Default for RequestLoggingSettings {
     }
 }
 
-/// The platform's default ceiling for body retention (design §8.26.4).
-pub const DEFAULT_BODY_RETENTION_CAP_DAYS: u32 = 30;
 const MAX_REDACTION_PATTERNS: usize = 50;
 const MAX_REDACTION_PATTERN_CHARS: usize = 500;
 const MAX_BODY_BYTES_CEILING: u32 = 1024 * 1024;
