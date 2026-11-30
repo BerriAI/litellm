@@ -47,6 +47,7 @@ mod p5_service_units;
 mod p5_training_override;
 mod passthrough;
 mod permissions;
+mod visible_scope;
 mod platform;
 mod policy;
 mod policy_templates;

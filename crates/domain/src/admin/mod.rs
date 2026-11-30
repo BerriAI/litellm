@@ -1,0 +1,101 @@
+//! Management-API rules that are pure functions of who is asking (design §8.11; plan P10 Task 8).
+
+use std::collections::BTreeSet;
+
+use crate::authz::grant_allows;
+use crate::authz::{Action, AdminResource, Caller, RoleGrant, RoleScope, Subject, Target};
+use crate::ids::{OrgId, TeamId, UserId};
+
+/// Which rows of a resource a caller may list; every list query applies it in SQL, never after
+/// the fact, so a tampered cursor can move the position but never widen what is visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisibleScope {
+    /// Every row.
+    Platform,
+    /// The rows of these organizations.
+    Orgs(BTreeSet<OrgId>),
+    /// The rows of these teams.
+    Teams(BTreeSet<TeamId>),
+    /// Only the caller's own objects.
+    SelfOnly(UserId),
+    /// A mix of the above (an organization admin who is also a plain member elsewhere).
+    Scoped {
+        orgs: BTreeSet<OrgId>,
+        teams: BTreeSet<TeamId>,
+        own: Option<UserId>,
+    },
+    /// Nothing: the caller holds no role that reads this resource.
+    Nothing,
+}
+
+/// The rows `subject` may read of `resource`, decided grant by grant with the same rules
+/// [`authorize`](crate::authz::authorize) uses, so the two cannot disagree. A key or external
+/// caller that lacks the admin-read scope sees nothing.
+pub fn visible_scope(subject: &Subject, resource: AdminResource) -> VisibleScope {
+    let action = Action::Read(resource);
+    let me = match &subject.caller {
+        Caller::Session { user } => Some(*user),
+        Caller::Key {
+            owner_user, scopes, ..
+        } => {
+            if !scopes.contains(&crate::authz::KeyScope::AdminRead) {
+                return VisibleScope::Nothing;
+            }
+            *owner_user
+        }
+        Caller::External { user, scopes, .. } => {
+            if !scopes.contains(&crate::authz::KeyScope::AdminRead) {
+                return VisibleScope::Nothing;
+            }
+            *user
+        }
+        Caller::MasterKey => None,
+    };
+    let mut orgs = BTreeSet::new();
+    let mut teams = BTreeSet::new();
+    let mut own = None;
+    for grant in &subject.grants {
+        let RoleGrant { scope, .. } = *grant;
+        match scope {
+            RoleScope::Platform => {
+                if grant_allows(grant, me, &action, &Target::default()) {
+                    return VisibleScope::Platform;
+                }
+            }
+            RoleScope::Org(org) => {
+                let at = Target {
+                    org: Some(org),
+                    ..Target::default()
+                };
+                if grant_allows(grant, me, &action, &at) {
+                    orgs.insert(org);
+                }
+            }
+            RoleScope::Team(team) => {
+                let at = Target {
+                    team: Some(team),
+                    ..Target::default()
+                };
+                if grant_allows(grant, me, &action, &at) {
+                    teams.insert(team);
+                } else if let Some(user) = me {
+                    let own_at = Target {
+                        owner_user: Some(user),
+                        ..at
+                    };
+                    if grant_allows(grant, me, &action, &own_at) {
+                        own = Some(user);
+                    }
+                }
+            }
+            RoleScope::Project(_) => {}
+        }
+    }
+    match (orgs.is_empty(), teams.is_empty(), own) {
+        (true, true, None) => VisibleScope::Nothing,
+        (false, true, None) => VisibleScope::Orgs(orgs),
+        (true, false, None) => VisibleScope::Teams(teams),
+        (true, true, Some(user)) => VisibleScope::SelfOnly(user),
+        _ => VisibleScope::Scoped { orgs, teams, own },
+    }
+}
