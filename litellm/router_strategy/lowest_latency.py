@@ -18,6 +18,7 @@ from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     get_parent_otel_span_from_kwargs,
     require_get,
     safe_divide_seconds,
@@ -97,13 +98,13 @@ def _shared_usage_key(model_group: str, deployment_id: str, minute: str, kind: L
     return f"{_SHARED_USAGE_KEY_PREFIX}:{len(model_group)}:{model_group}:{deployment_id}:{minute}:{kind}"
 
 
-def _declares_limit(deployment: Mapping[str, object]) -> bool:
-    sections: Final = (
-        deployment,
-        require_get(deployment.get("litellm_params", {})),
-        require_get(deployment.get("model_info", {})),
-    )
-    return any(section.get("tpm") or section.get("rpm") for section in sections)
+def _limited_deployment_id(deployment: Mapping[str, object]) -> str | None:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    sections: Final = (deployment, as_str_mapping(deployment.get("litellm_params")) or {}, model_info)
+    deployment_id: Final = model_info.get("id")
+    if deployment_id is None or not any(section.get("tpm") or section.get("rpm") for section in sections):
+        return None
+    return str(deployment_id)
 
 
 def _shared_usage_read_keys(model_group: str, deployment_ids: Sequence[str], minute: str) -> tuple[str, ...]:
@@ -195,7 +196,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
     ) -> Mapping[str, tuple[int, int]]:
         redis_cache: Final = self.router_cache.redis_cache
         deployment_ids: Final = tuple(
-            str(subscript(subscript(d, "model_info"), "id")) for d in deployments if _declares_limit(d)
+            deployment_id for deployment in deployments if (deployment_id := _limited_deployment_id(deployment))
         )
         if redis_cache is None or not deployment_ids:
             return _NO_SHARED_USAGE
@@ -215,7 +216,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
     ) -> Mapping[str, tuple[int, int]]:
         redis_cache: Final = self.router_cache.redis_cache
         deployment_ids: Final = tuple(
-            str(subscript(subscript(d, "model_info"), "id")) for d in deployments if _declares_limit(d)
+            deployment_id for deployment in deployments if (deployment_id := _limited_deployment_id(deployment))
         )
         if redis_cache is None or not deployment_ids:
             return _NO_SHARED_USAGE
