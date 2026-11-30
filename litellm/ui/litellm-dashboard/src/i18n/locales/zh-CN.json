@@ -16809,6 +16809,7 @@
   "spendCaptureRate": {
     "filters": {
       "end": "最后一个 UTC 日",
+      "provider": "提供商",
       "start": "第一个 UTC 日",
       "threshold": "低于此比率时告警",
       "upper": "高于此比率时告警",
@@ -16816,9 +16817,9 @@
     },
     "page": {
       "adminOnly": "成本对账仅对代理管理员开放",
-      "description": "LiteLLM 记录的 OpenAI 支出除以 OpenAI 在相同 UTC 日期的账单金额。比率低于下限表示有请求绕过 LiteLLM 到达提供商，或成本追踪丢失了支出。比率高于上限表示 LiteLLM 的定价高于账单",
+      "description": "LiteLLM 记录的 {{provider}} 支出除以 {{provider}} 在相同 UTC 日期的账单金额。比率低于下限表示有请求绕过 LiteLLM 到达提供商，或成本追踪丢失了支出。比率高于上限表示 LiteLLM 的定价高于账单",
       "invalidFilters": "请选择不晚于结束日的开始日、介于 0 和 1 之间的下限，以及大于 1 的上限",
-      "lagNote": "提供商账单结算较晚，因此最近几天的数值可能偏低。默认范围截至昨天",
+      "lagNote": "提供商账单结算较晚，因此最近几天的数值可能偏低；Amazon Bedrock 需要 2 到 3 天。默认范围截至昨天",
       "loadFailed": "无法加载对账结果：",
       "loading": "正在读取提供商账单...",
       "title": "成本对账"

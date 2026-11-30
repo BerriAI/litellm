@@ -16809,6 +16809,7 @@
   "spendCaptureRate": {
     "filters": {
       "end": "Last UTC day",
+      "provider": "Provider",
       "start": "First UTC day",
       "threshold": "Alert under (ratio)",
       "upper": "Alert over (ratio)",
@@ -16816,9 +16817,9 @@
     },
     "page": {
       "adminOnly": "Cost reconciliation is available to proxy admins only",
-      "description": "Spend LiteLLM tracked for OpenAI divided by what OpenAI billed for the same UTC days. A rate under the lower bound means requests reach the provider outside LiteLLM or cost tracking drops spend. A rate over the upper bound means LiteLLM prices above the bill",
+      "description": "Spend LiteLLM tracked for {{provider}} divided by what {{provider}} billed for the same UTC days. A rate under the lower bound means requests reach the provider outside LiteLLM or cost tracking drops spend. A rate over the upper bound means LiteLLM prices above the bill",
       "invalidFilters": "Pick a start day on or before the end day, a lower bound between 0 and 1, and an upper bound above 1",
-      "lagNote": "Provider bills settle late, so the most recent days can read low. The default range ends yesterday",
+      "lagNote": "Provider bills settle late, so the most recent days can read low; Amazon Bedrock takes 2 to 3 days. The default range ends yesterday",
       "loadFailed": "Could not load the reconciliation: ",
       "loading": "Reading the provider bill...",
       "title": "Cost Reconciliation"

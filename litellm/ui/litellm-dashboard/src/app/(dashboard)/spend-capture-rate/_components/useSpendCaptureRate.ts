@@ -8,7 +8,7 @@ export const useSpendCaptureRate = (query: CaptureRateQuery | null) => {
   return $api.useQuery(
     "get",
     "/spend/capture_rate",
-    { params: { query: { provider: "openai", start_date: "", end_date: "", ...query } } },
+    { params: { query: { provider: "openai" as const, start_date: "", end_date: "", ...query } } },
     { enabled: Boolean(accessToken) && proxyAdminTierRoles.includes(userRole || "") && query !== null, retry: false },
   );
 };

@@ -58,10 +58,11 @@ describe("formatRate", () => {
 });
 
 describe("toCaptureRateQuery", () => {
-  const valid = { start: "2026-03-01", end: "2026-03-07", threshold: 0.9, upper: null };
+  const valid = { provider: "bedrock" as const, start: "2026-03-01", end: "2026-03-07", threshold: 0.9, upper: null };
 
   it("leaves the upper bound out when it is off and sends it when set", () => {
-    expect(toCaptureRateQuery(valid)).toEqual({ start_date: "2026-03-01", end_date: "2026-03-07", threshold: 0.9 });
+    const expected = { provider: "bedrock", start_date: "2026-03-01", end_date: "2026-03-07", threshold: 0.9 };
+    expect(toCaptureRateQuery(valid)).toEqual(expected);
     expect(toCaptureRateQuery({ ...valid, upper: 1.1 })?.upper_threshold).toBe(1.1);
   });
 

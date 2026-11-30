@@ -17429,7 +17429,7 @@ export interface paths {
          * @description Compare the spend LiteLLM captured for a provider against that provider's own bill, per UTC day.
          *
          *     Admin only. Reads the provider's billing API with the billing credential set on the proxy
-         *     (OpenAI: `OPENAI_ADMIN_KEY`) and sums `LiteLLM_DailyUserSpend` for the same days.
+         *     (OpenAI: `OPENAI_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
          *
          *     Example:
          *     ```
@@ -31831,9 +31831,9 @@ export interface components {
             end_date: string;
             /**
              * Provider
-             * @constant
+             * @enum {string}
              */
-            provider: "openai";
+            provider: "openai" | "bedrock";
             /** Provider Spend */
             provider_spend: number;
             /** Start Date */
@@ -51178,6 +51178,20 @@ export interface components {
          */
         SpendCaptureRateCheckSettings: {
             /**
+             * Bedrock Cost Explorer Services
+             * @description AWS Cost Explorer SERVICE names summed as the Bedrock bill. Models sold through AWS Marketplace are billed under their own service name, so list each one LiteLLM calls
+             * @default [
+             *       "Amazon Bedrock"
+             *     ]
+             */
+            bedrock_cost_explorer_services: string[];
+            /**
+             * Bedrock Linked Account Ids
+             * @description Scope the Bedrock bill to these AWS account ids; empty compares against every account the billing credential can see. Captured spend is never scoped, so list every account LiteLLM's Bedrock traffic uses
+             * @default []
+             */
+            bedrock_linked_account_ids: string[];
+            /**
              * Lookback Days
              * @default 7
              */
@@ -51194,7 +51208,7 @@ export interface components {
              *       "openai"
              *     ]
              */
-            providers: "openai"[];
+            providers: ("openai" | "bedrock")[];
             /**
              * Settle Days
              * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
@@ -82373,8 +82387,8 @@ export interface operations {
                 start_date: string;
                 /** @description Last UTC day of the range, YYYY-MM-DD, inclusive */
                 end_date: string;
-                /** @description Provider whose bill to compare against; needs OPENAI_ADMIN_KEY set on the proxy */
-                provider?: "openai";
+                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads AWS Cost Explorer with the proxy's AWS credentials, scoped by general_settings.spend_capture_rate_check */
+                provider?: "openai" | "bedrock";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
                 /** @description Ratio over which the report flags above_threshold; omit to never flag it */
