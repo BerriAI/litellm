@@ -228,8 +228,10 @@ class GracefulShutdownManager:
         existing: Final = cls._drain_task
         if existing is not None and (not exclude_self or existing.done()):
             return 0
-        drain: Final = existing or cls._store_drain(
-            asyncio.create_task(
+        if exclude_self:
+            cls._waiting_drain_callers += 1
+        try:
+            drain: Final = existing or asyncio.create_task(
                 cls._run_drain(
                     timeout=cls.remaining(clock=clock) if timeout is None else timeout,
                     count_fn=get_in_flight_requests if count_fn is None else count_fn,
@@ -240,19 +242,11 @@ class GracefulShutdownManager:
                     sleep=sleep,
                 )
             )
-        )
-        if exclude_self:
-            cls._waiting_drain_callers += 1
-        try:
+            cls._drain_task = drain
             return await asyncio.shield(drain)
         finally:
             if exclude_self:
                 cls._waiting_drain_callers -= 1
-
-    @classmethod
-    def _store_drain(cls, drain: asyncio.Task[int]) -> asyncio.Task[int]:
-        cls._drain_task = drain
-        return drain
 
     @classmethod
     async def _run_drain(

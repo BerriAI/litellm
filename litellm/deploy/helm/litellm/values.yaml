@@ -613,10 +613,11 @@ gateway:
   # marks the pod NotReady and blocks only until in-flight requests finish
   # (bounded by GRACEFUL_SHUTDOWN_TIMEOUT). Each HTTP/1.x response that starts
   # during the drain carries `Connection: close`, so clients open their next
-  # connection to another pod. The drain also waits at least
-  # GRACEFUL_SHUTDOWN_MIN_SECONDS (default 0) after it starts and after the
-  # last response sent without that header ended, still bounded by
-  # GRACEFUL_SHUTDOWN_TIMEOUT. The endpoint is off by default; enable it with
+  # connection to another pod. The /health/drain wait also holds at least
+  # GRACEFUL_SHUTDOWN_MIN_SECONDS (default 0) after the drain starts and after
+  # the last response sent without that header ended, still bounded by
+  # GRACEFUL_SHUTDOWN_TIMEOUT. The SIGTERM teardown does not hold this minimum.
+  # The endpoint is off by default; enable it with
   # general_settings.enable_drain_endpoint: true. The kubelet calls preStop
   # hooks without proxy credentials, so whenever enable_drain_endpoint is on
   # the endpoint requires general_settings.drain_endpoint_token (or the

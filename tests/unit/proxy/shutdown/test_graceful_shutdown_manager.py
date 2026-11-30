@@ -447,6 +447,17 @@ async def test_drain_holds_until_min_seconds_after_the_last_kept_alive_response_
 
 
 @pytest.mark.asyncio
+async def test_drain_holds_while_a_kept_alive_response_is_open_with_no_other_request_in_flight():
+    clock: Final = _Clock()
+    response: Final = _HeldResponse(clock)
+    await response.open()
+    GracefulShutdownManager.start_shutdown(clock=clock)
+    clock.at(3.0, response.finish)
+    await _drain(clock, count_fn=lambda: 1, exclude_self=True, min_seconds=2)
+    assert 5.0 <= clock.now < 5.0 + _POLL
+
+
+@pytest.mark.asyncio
 async def test_drain_min_seconds_hold_is_capped_by_the_shutdown_timeout(monkeypatch):
     monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "4")
     clock = _Clock()
@@ -594,7 +605,7 @@ async def test_cancelling_one_waiting_drain_caller_does_not_cancel_the_others():
     second_call: Final = _drain_call_at(clock, 1.0, exclude_self=True)
 
     def count_fn() -> int:
-        other_requests: Final = 2 if clock.now < 3.0 else 0
+        other_requests: Final = 1 if clock.now < 3.0 else 0
         drain_calls: Final = 2 if 1.0 <= clock.now < 2.0 else 1
         return other_requests + drain_calls
 
@@ -609,7 +620,7 @@ async def test_cancelling_one_waiting_drain_caller_does_not_cancel_the_others():
         await asyncio.wait_for(first_call, timeout=5)
     second, second_at = await asyncio.wait_for(second_call, timeout=5)
 
-    assert second == 2
+    assert second == 1
     assert 3.0 <= second_at < 3.0 + _POLL
 
 
@@ -832,6 +843,7 @@ async def test_kept_alive_response_is_open_until_its_last_body_message():
 
     await DrainConnectionCloseMiddleware(app, clock=clock)(_http_scope(), _receive, _discard)
     assert observed == [0, 1, 1, 0]
+    assert GracefulShutdownManager.open_kept_alive_responses() == 0
     assert GracefulShutdownManager.last_kept_alive_response_ended_at() == 7.5
 
 

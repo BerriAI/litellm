@@ -13,59 +13,27 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from typing import Final
 
 import httpx
 import pytest
 import uvicorn
 from fastapi import APIRouter, FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
+from starlette.middleware import Middleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 import litellm
-from litellm.proxy._lazy_features import LazyFeatureMiddleware
 from litellm.proxy.health_endpoints._health_endpoints import router
-from litellm.proxy.middleware.admission_control_middleware import AdmissionControlMiddleware
-from litellm.proxy.middleware.billable_request_metrics_middleware import BillableRequestMetricsMiddleware
-from litellm.proxy.middleware.budget_reservation_release_middleware import BudgetReservationReleaseMiddleware
-from litellm.proxy.middleware.gzip_middleware import GZipBufferedResponseMiddleware
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
 )
-from litellm.proxy.middleware.litellm_response_headers_middleware import LiteLLMResponseHeadersMiddleware
-from litellm.proxy.middleware.per_request_root_path_middleware import PerRequestRootPathMiddleware
-from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
-from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequestBatchMiddleware
-from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
-from litellm.proxy.middleware.request_size_limit_middleware import RequestSizeLimitMiddleware
-from litellm.proxy.middleware.security_headers_middleware import SecurityHeadersMiddleware
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
-from litellm.proxy.telemetry.middleware import TelemetryMiddleware
 from tests._wait_helpers import await_until
 
-_RESPONSE_STARTING_MIDDLEWARE = frozenset(
-    {
-        CORSMiddleware,
-        PrometheusAuthMiddleware,
-        RequestSizeLimitMiddleware,
-        AdmissionControlMiddleware,
-        RequestBodyDecompressionMiddleware,
-    }
-)
-_PASS_THROUGH_MIDDLEWARE = frozenset(
-    {
-        BillableRequestMetricsMiddleware,
-        TelemetryMiddleware,
-        BudgetReservationReleaseMiddleware,
-        RedisRequestBatchMiddleware,
-        InFlightRequestsMiddleware,
-        SecurityHeadersMiddleware,
-        GZipBufferedResponseMiddleware,
-        LazyFeatureMiddleware,
-        LiteLLMResponseHeadersMiddleware,
-        PerRequestRootPathMiddleware,
-    }
-)
+_ANSWERED_BY_MIDDLEWARE_PATH: Final = "/graceful-drain-test/answered-by-middleware"
+_ANSWERED_BY_MIDDLEWARE_BODY: Final = b"answered by middleware"
 
 
 @pytest.fixture(autouse=True)
@@ -375,6 +343,12 @@ def test_drain_with_token_configured_rejects_wrong_header(
     assert GracefulShutdownManager.is_shutting_down() is False
 
 
+def test_drain_with_token_configured_rejects_a_non_ascii_header(client, enable_drain_with_token):
+    resp: Final = client.get("/health/drain", headers={b"X-Drain-Token": "é".encode()})
+    assert resp.status_code == 401, resp.text
+    assert GracefulShutdownManager.is_shutting_down() is False
+
+
 def test_drain_with_token_configured_accepts_correct_header(
     client, enable_drain_with_token
 ):
@@ -522,13 +496,37 @@ async def test_proxy_response_before_drain_keeps_the_connection_open(call: _Prox
     assert GracefulShutdownManager.is_shutting_down() is False
 
 
-def test_every_proxy_middleware_is_classified_as_response_starting_or_pass_through():
+class _AnswersOnePathMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["path"] != _ANSWERED_BY_MIDDLEWARE_PATH:
+            await self.app(scope, receive, send)
+            return
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": _ANSWERED_BY_MIDDLEWARE_BODY})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("draining", "connection"),
+    [pytest.param(True, "close", id="draining"), pytest.param(False, None, id="not-draining")],
+)
+async def test_response_from_a_middleware_added_outermost_follows_the_drain(
+    draining: bool, connection: str | None, monkeypatch
+):
     from litellm.proxy import proxy_server
 
-    classes = [middleware.cls for middleware in proxy_server.app.user_middleware]
-    known = _RESPONSE_STARTING_MIDDLEWARE | _PASS_THROUGH_MIDDLEWARE
-    assert [cls for cls in classes if cls not in known] == []
-    assert _RESPONSE_STARTING_MIDDLEWARE <= set(classes)
+    app: Final = proxy_server.app
+    monkeypatch.setattr(app, "user_middleware", [Middleware(_AnswersOnePathMiddleware), *app.user_middleware])
+    monkeypatch.setattr(app, "middleware_stack", None)
+    if draining:
+        GracefulShutdownManager.start_shutdown()
+    async with _proxy_client() as proxy:
+        response: Final = await proxy.get(_ANSWERED_BY_MIDDLEWARE_PATH)
+    assert response.content == _ANSWERED_BY_MIDDLEWARE_BODY
+    assert response.headers.get("connection") == connection
 
 
 @pytest.mark.asyncio
