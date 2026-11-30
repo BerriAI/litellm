@@ -286,6 +286,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) bridge: BridgeSection,
     #[serde(default)]
     pub(crate) tokenizers: TokenizersSection,
+    #[serde(default)]
+    pub(crate) console: ConsoleSection,
 }
 
 impl BootstrapConfig {
@@ -363,6 +365,7 @@ impl BootstrapConfig {
         }
         self.billing.check()?;
         self.session.check(self.server.public_base_url())?;
+        self.console.check()?;
         self.license.check()?;
         self.uploads.body_limits()?;
         self.rag.check()?;
@@ -1818,6 +1821,65 @@ fn de_cookie_domain<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
         return Err(de::Error::custom("must be a host name or empty"));
     }
     Ok(Some(domain))
+}
+
+/// `[console]` (plan P10 Task 35, D1, D12, D12b): where the built console is served from and how
+/// it reaches a data plane on another origin.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct ConsoleSection {
+    /// `false` serves no console routes at all.
+    pub(crate) enabled: bool,
+    /// The directory `xtask console-build` produced (`console/dist`); empty means not built, and
+    /// `/ui` then answers 503 `console_not_built`.
+    #[serde(deserialize_with = "de_empty_path")]
+    pub(crate) dist_dir: Option<PathBuf>,
+    /// Where `GET /` goes.
+    pub(crate) root_redirect: String,
+    /// The data plane's base URL when it is served from another origin; empty is the same origin.
+    pub(crate) data_plane_url: String,
+    /// Origins of the UI plugins the console may frame.
+    pub(crate) frame_origins: Vec<String>,
+}
+
+impl Default for ConsoleSection {
+    fn default() -> Self {
+        ConsoleSection {
+            enabled: true,
+            dist_dir: None,
+            root_redirect: "/ui".to_owned(),
+            data_plane_url: String::new(),
+            frame_origins: Vec::new(),
+        }
+    }
+}
+
+impl ConsoleSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        if !self.root_redirect.starts_with('/') || self.root_redirect.starts_with("//") {
+            return Err(invalid(
+                "console.root_redirect",
+                "must be a path on this host, starting with a single '/'",
+            ));
+        }
+        let absolute = |url: &str| {
+            Url::parse(url)
+                .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+        };
+        if !self.data_plane_url.is_empty() && !absolute(&self.data_plane_url) {
+            return Err(invalid(
+                "console.data_plane_url",
+                "must be empty or an absolute http(s) URL",
+            ));
+        }
+        if self.frame_origins.iter().any(|origin| !absolute(origin)) {
+            return Err(invalid(
+                "console.frame_origins",
+                "every entry must be an absolute http(s) origin",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `[license]` (plan Task 31, §8.17.6): the one-time import of a license file, given by path or by

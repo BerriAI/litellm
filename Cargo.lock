@@ -8967,6 +8967,7 @@ dependencies = [
  "litellm-license-signer",
  "litellm-ports",
  "litellm-util",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",

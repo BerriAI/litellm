@@ -702,6 +702,55 @@ impl KeyRepo for PgKeyRepo {
         commit(tx).await
     }
 
+    async fn replace_playground(
+        &self,
+        w: &KeyWrite,
+        k: &NewKey,
+        s: &IssuedSecret,
+        next_write: &(dyn Fn() -> KeyWrite + Send + Sync),
+    ) -> Result<Vec<ApiKeyId>, KeyError> {
+        let KeyOwner::User(owner) = k.owner else {
+            return Err(KeyError::Validation(
+                "a playground key belongs to a user".to_owned(),
+            ));
+        };
+        let mut tx = begin(&self.pool).await?;
+        // One issue per owner and team at a time: the second waits and then revokes the first's key.
+        sqlx::query!(
+            r#"SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0)) AS "locked""#,
+            format!("playground:{owner}:{}", k.team)
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        // Parents are locked by the insert first, keys after them (lock order, ruling C2).
+        insert_key(&mut tx, w, k, s).await?;
+        let others = sqlx::query_scalar!(
+            "SELECT id FROM api_keys
+              WHERE owner_user_id = $1 AND team_id = $2 AND origin = 'playground'
+                AND deleted_at IS NULL AND id <> $3
+                AND state IN ('active', 'rotating', 'blocked', 'pending_claim')
+              ORDER BY id",
+            to_uuid(owner.ulid()),
+            to_uuid(k.team.ulid()),
+            to_uuid(k.id.ulid())
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        let mut revoked = Vec::with_capacity(others.len());
+        for other in others {
+            let other = key_id(other);
+            change_in(&mut tx, &next_write(), other, "key.revoke", |state| {
+                KeyCascade::Revoke.event(state)
+            })
+            .await?;
+            revoked.push(other);
+        }
+        commit(tx).await?;
+        Ok(revoked)
+    }
+
     async fn rotate(
         &self,
         w: &KeyWrite,
@@ -1044,14 +1093,14 @@ pub(crate) async fn insert_key(
                                    allowed_prompts, allowed_search_tools, policies, allowed_tags,
                                    default_tags,
                                    limit_policy, expires_at, rotation_interval_s,
-                                   next_rotation_at, allowed_cidrs, allowed_routes, kind)
+                                   next_rotation_at, allowed_cidrs, allowed_routes, kind, origin)
              VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
                      $12, $13, $14, $23, $15, $16, $17, $18,
                      timestamptz 'epoch' + $19::bigint * interval '1 microsecond', $20,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond'
                        + $20::bigint * interval '1 second',
-                     $21::text[]::cidr[], $22, $24)",
+                     $21::text[]::cidr[], $22, $24, $25)",
         to_uuid(k.id.ulid()),
         p.org,
         p.team,
@@ -1075,7 +1124,8 @@ pub(crate) async fn insert_key(
         allowed_cidrs.as_deref(),
         k.allowed_routes.as_deref(),
         &k.allowed_search_tools,
-        k.kind.name()
+        k.kind.name(),
+        k.origin.name()
     )
     .execute(&mut *tx)
     .await

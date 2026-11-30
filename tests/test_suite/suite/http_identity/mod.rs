@@ -7,6 +7,7 @@ mod admin_diagnostics;
 mod admin_identity;
 mod admin_invitations;
 mod admin_mcp_stdio;
+mod admin_playground;
 pub(crate) mod admin_license;
 mod admin_policies;
 mod admin_prompts;

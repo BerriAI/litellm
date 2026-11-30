@@ -11,6 +11,7 @@ use crate::infra_identity::webhook::loopback_policy;
 use axum::Router;
 use http::{Method, StatusCode};
 use litellm_api_http::admin::extract::AdminAuth;
+use litellm_api_http::admin::me::playground_router;
 use litellm_api_http::admin::{AdminState, InvitationCreation, router as admin_router};
 use litellm_api_http::auth_v1::{AuthV1State, router as auth_router};
 use litellm_app::admin::keys::{KeyRequest, KeyStores, Keys, OwnerRef};
@@ -243,12 +244,13 @@ impl AdminRig {
             BASE_URL,
         ));
         let (invitations, delivery) = build_onboarding(&base);
+        let admin_auth = AdminAuth::new(
+            Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator))),
+            Arc::clone(&base.sessions),
+            public_edge.clone(),
+        );
         let state = AdminState {
-            auth: AdminAuth::new(
-                Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator))),
-                Arc::clone(&base.sessions),
-                public_edge.clone(),
-            ),
+            auth: admin_auth.clone(),
             bootstrap: Arc::new(Bootstrapper::new(authenticator, Argon2Hasher::new())),
             license: Arc::new(LicenseApi::new(
                 Arc::clone(&base.service),
@@ -277,9 +279,27 @@ impl AdminRig {
             sso: base.sso(),
             local: base.local_login(),
             sessions: Arc::clone(&base.sessions),
-            edge: public_edge,
+            edge: public_edge.clone(),
         });
-        let app = admin_router(state).merge(public);
+        let playground = Arc::new(Keys::new(
+            KeyStores {
+                repo: PgKeyRepo::new(&base.pools),
+                idempotency: PgIdempotencyRepo::new(&base.pools),
+                tenancy: PgTenancyRepo::new(&base.pools),
+            },
+            OsSecretRng,
+            SystemClock,
+            UlidGen,
+            RotationPolicy::default(),
+            gate(),
+        ));
+        let app = admin_router(state)
+            .merge(playground_router(
+                admin_auth,
+                playground,
+                public_edge.clone(),
+            ))
+            .merge(public);
         AdminRig {
             base,
             app,
