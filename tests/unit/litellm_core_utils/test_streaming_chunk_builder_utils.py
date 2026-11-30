@@ -3102,3 +3102,41 @@ def test_stream_chunk_builder_keeps_the_last_chunks_provider_specific_fields(ove
 
     assert response is not None
     assert getattr(response.choices[0], "provider_specific_fields", None) == {"native_finish_reason": "SAFETY"}
+
+
+def test_anthropic_fallback_attempts_survive_stream_assembly():
+    """Anthropic bills each server-side fallback attempt on its own, so a streamed call that ends in an unbilled
+    refusal is only free when ``usage.iterations`` shows a single attempt. Dropping the list while reassembling
+    the stream would zero the earlier attempts' charges."""
+    from litellm.cost_calculator import completion_cost
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    attempt: Final = {"type": "message", "input_tokens": 1000, "output_tokens": 0}
+
+    def _refusal_cost(iterations: list[dict[str, object]]) -> float:
+        usage: Final = Usage(completion_tokens=0, prompt_tokens=1000 * len(iterations), total_tokens=1000 * len(iterations))
+        usage.iterations = iterations
+        chunk: Final = ModelResponseStream(
+            id="chatcmpl-1",
+            created=1745513206,
+            model="claude-opus-4-8",
+            choices=[StreamingChoices(finish_reason="content_filter", index=0, delta=Delta(content=None))],
+            usage=usage,
+        )
+        assembled: Final = ChunkProcessor(chunks=[chunk]).calculate_usage(
+            chunks=[chunk], model="claude-opus-4-8", completion_output=""
+        )
+        response: Final = ModelResponse(
+            model="claude-opus-4-8",
+            choices=[
+                Choices(
+                    finish_reason="content_filter",
+                    message=Message(content=None, provider_specific_fields={"stop_reason": "refusal"}),
+                )
+            ],
+            usage=assembled,
+        )
+        return completion_cost(completion_response=response, model="claude-opus-4-8", custom_llm_provider="anthropic")
+
+    assert _refusal_cost([attempt]) == 0
+    assert _refusal_cost([attempt, attempt]) > 0
