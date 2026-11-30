@@ -142,6 +142,33 @@ async def test_lens_only_key_update_preserves_stored_integration_credentials_and
 
 
 @pytest.mark.asyncio
+async def test_lens_update_on_key_with_legacy_logging_reference() -> None:
+    metadata: Final = {
+        "logging": [
+            {
+                "callback_name": "langfuse",
+                "callback_type": "success",
+                "callback_vars": {"langfuse_host": "os.environ/LANGFUSE_HOST"},
+            }
+        ]
+    }
+    row: Final = LiteLLM_VerificationToken(token="key-hash", metadata=metadata)
+    actor: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="admin")
+
+    prepared: Final = await prepare_key_update_data(
+        UpdateKeyRequest(key="key-hash", lens_enabled=True), row, user_api_key_dict=actor
+    )
+    assert prepared == {"metadata": {**metadata, "lens_enabled": True}}
+
+    with pytest.raises(HTTPException) as error:
+        await prepare_key_update_data(
+            UpdateKeyRequest(key="key-hash", lens_enabled=True, metadata=metadata), row, user_api_key_dict=actor
+        )
+    assert error.value.status_code == 400
+    assert "langfuse_host" in error.value.detail["error"]
+
+
+@pytest.mark.asyncio
 async def test_typed_lens_update_wins_over_metadata_while_preserving_metadata_replacement_semantics() -> None:
     prepared: Final = await prepare_key_update_data(
         UpdateKeyRequest(key="key-hash", lens_enabled=False, metadata={"lens_enabled": True, "cost_center": "new"}),

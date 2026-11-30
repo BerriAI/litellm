@@ -2984,7 +2984,16 @@ def prepare_metadata_fields(
     """
     Check LiteLLM_ManagementEndpoint_MetadataFields (proxy/_types.py) for fields that are allowed to be updated
     """
-    requested_metadata: Final = _OPTIONAL_METADATA_OBJECT.validate_python(non_default_values.get("metadata"))
+    metadata_supplied: Final = "metadata" in non_default_values
+    metadata: Final[object] = non_default_values["metadata"] if metadata_supplied else existing_metadata.copy()
+    metadata_to_save: Final = (
+        {**(as_str_mapping(metadata) or {}), LENS_ENABLED_METADATA_KEY: data.lens_enabled}
+        if isinstance(data, UpdateKeyRequest) and LENS_ENABLED_METADATA_KEY in data.model_fields_set
+        else metadata
+    )
+    requested_metadata: Final = _OPTIONAL_METADATA_OBJECT.validate_python(
+        metadata_to_save if metadata_supplied else None
+    )
     stored_metadata: Final = _METADATA_OBJECT.validate_python(existing_metadata)
     raise_on_stored_metadata_env_reference(
         metadata_owner[0],
@@ -2996,8 +3005,7 @@ def prepare_metadata_fields(
     )
     raise_on_invalid_key_metadata(requested_metadata)
 
-    if "metadata" not in non_default_values:  # allow user to set metadata to none
-        non_default_values["metadata"] = existing_metadata.copy()
+    non_default_values["metadata"] = metadata_to_save
 
     casted_metadata: Final = cast(dict, non_default_values["metadata"])
 
@@ -3427,15 +3435,6 @@ async def prepare_key_update_data(
             user_api_key_dict,
         )
         data_json["metadata"] = dict(customer_binding) if customer_binding is not None else None
-    if isinstance(data, UpdateKeyRequest) and "lens_enabled" in data.model_fields_set:
-        stored_metadata: Final = _StoredKeyMetadata.model_validate(existing_key_row, from_attributes=True).metadata
-        requested_metadata: Final = (
-            _StoredKeyMetadata.model_validate(data_json).metadata if "metadata" in data_json else stored_metadata
-        )
-        data_json["metadata"] = {
-            **(as_str_mapping(requested_metadata) or {}),
-            LENS_ENABLED_METADATA_KEY: data.lens_enabled,
-        }
     data_json.pop("key", None)
     data_json.pop("new_key", None)
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
