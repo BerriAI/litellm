@@ -1,0 +1,536 @@
+{
+  "pages": [
+    {
+      "id": "login",
+      "path": "/login",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "onboarding",
+      "path": "/onboarding",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "chat",
+      "path": "/chat",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "chat-api-keys",
+      "path": "/chat/api-keys",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "chat-usage",
+      "path": "/chat/usage",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "chat-models",
+      "path": "/chat/models",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "chat-integrations",
+      "path": "/chat/integrations",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "chat-logs",
+      "path": "/chat/logs",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "chat-credentials",
+      "path": "/chat/credentials",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "connect",
+      "path": "/connect",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "mcp-oauth-callback",
+      "path": "/mcp/oauth/callback",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "model_hub",
+      "path": "/model_hub",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "model_hub_table",
+      "path": "/model_hub_table",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "moyai",
+      "path": "/moyai",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "change-password",
+      "path": "/change-password",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "api-keys",
+      "path": "/api-keys",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "access-groups",
+      "path": "/access-groups",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "budgets",
+      "path": "/budgets",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "organizations",
+      "path": "/organizations",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "projects",
+      "path": "/projects",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "tag-management",
+      "path": "/tag-management",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "teams",
+      "path": "/teams",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "users",
+      "path": "/users",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "admin-panel",
+      "path": "/admin-panel",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "models-and-endpoints",
+      "path": "/models-and-endpoints",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "router-settings",
+      "path": "/router-settings",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "cost-tracking",
+      "path": "/cost-tracking",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "caching",
+      "path": "/caching",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "api-reference",
+      "path": "/api-reference",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "transform-request",
+      "path": "/transform-request",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "home",
+      "path": "/home",
+      "group": "dashboard",
+      "requires": [
+        "analytics:read"
+      ],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "usage",
+      "path": "/usage",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "model-insights",
+      "path": "/model-insights",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "logs",
+      "path": "/logs",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "cost-optimization",
+      "path": "/cost-optimization",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "guardrails-monitor",
+      "path": "/guardrails-monitor",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "tool-policies",
+      "path": "/tool-policies",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "lens",
+      "path": "/lens",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "logging-and-alerts",
+      "path": "/logging-and-alerts",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "guardrails",
+      "path": "/guardrails",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "policies",
+      "path": "/policies",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "prompts",
+      "path": "/prompts",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "mcp-servers",
+      "path": "/mcp-servers",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "vector-stores",
+      "path": "/vector-stores",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "agents",
+      "path": "/agents",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "memory",
+      "path": "/memory",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "skills",
+      "path": "/skills",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "workflows",
+      "path": "/workflows",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "search-tools",
+      "path": "/search-tools",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "model-hub-table",
+      "path": "/model-hub-table",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "telemetry",
+      "path": "/telemetry",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "ui-theme",
+      "path": "/ui-theme",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    },
+    {
+      "id": "playground",
+      "path": "/playground",
+      "group": "dashboard",
+      "requires": [],
+      "gated": [],
+      "functions": [],
+      "api": [],
+      "depends": []
+    }
+  ]
+}
