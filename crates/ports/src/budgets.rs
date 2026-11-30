@@ -27,9 +27,19 @@ pub struct BalanceRow {
 pub trait BudgetReadRepo: Send + Sync {
     /// The accounts of `(scope_kind, scope_id)` whose period contains now (UTC), every period
     /// type and resource included, ordered by period and resource.
+    /// `resource_kind` keeps only the accounts of that resource kind (`Some("-")`: the owner's own
+    /// budget, no resource).
     fn current_balances(
         &self,
         scope_kind: &str,
         scope_id: &str,
+        resource_kind: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<BalanceRow>, TenancyError>> + Send;
+
+    /// The current accounts of the user's own scopes: its memberships and the keys it owns.
+    fn current_balances_of_user(
+        &self,
+        user: litellm_domain::ids::UserId,
+        resource_kind: Option<&str>,
     ) -> impl Future<Output = Result<Vec<BalanceRow>, TenancyError>> + Send;
 }

@@ -40,14 +40,30 @@ async fn balances<Au: AdminAuthority, B: BudgetFlows>(
     caller: AdminCaller,
     RawQuery(query): RawQuery,
 ) -> Result<Response, AdminError> {
-    let scope_type: String = query_param(&query, "scope_type")?
-        .ok_or_else(|| AdminError::bad_request("`scope_type` is required"))?;
-    let scope_id: String = query_param(&query, "scope_id")?
-        .ok_or_else(|| AdminError::bad_request("`scope_id` is required"))?;
-    let rows = st
-        .service
-        .balances(&caller.actor, &scope_type, &scope_id)
-        .await?;
+    let resource_kind: Option<String> = query_param(&query, "resource_kind")?;
+    let scope: Option<String> = query_param(&query, "scope")?;
+    let rows = match scope.as_deref() {
+        Some("me") => {
+            st.service
+                .my_balances(&caller.actor, resource_kind.as_deref())
+                .await?
+        }
+        Some(_) => return Err(AdminError::bad_request("`scope` is `me` or absent")),
+        None => {
+            let scope_type: String = query_param(&query, "scope_type")?
+                .ok_or_else(|| AdminError::bad_request("`scope_type` is required"))?;
+            let scope_id: String = query_param(&query, "scope_id")?
+                .ok_or_else(|| AdminError::bad_request("`scope_id` is required"))?;
+            st.service
+                .balances(
+                    &caller.actor,
+                    &scope_type,
+                    &scope_id,
+                    resource_kind.as_deref(),
+                )
+                .await?
+        }
+    };
     let items: Vec<Value> = rows
         .iter()
         .map(|row| {
