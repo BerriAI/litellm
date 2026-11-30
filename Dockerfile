@@ -1,10 +1,14 @@
 # syntax=docker/dockerfile:1.7
 
+ARG FLAVOR=standard
+
 # Base image for building
 ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
 
 # Runtime image
 ARG LITELLM_RUNTIME_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
+ARG LITELLM_FIPS_BUILD_IMAGE=cgr.dev/berri.ai/chainguard-base-fips@sha256:4f23c1a31be6a0778c4851c54474c7630b2feda7d113c7b1b5e7b1def8c89b04
+ARG LITELLM_FIPS_RUNTIME_IMAGE=cgr.dev/berri.ai/chainguard-base-fips@sha256:4f23c1a31be6a0778c4851c54474c7630b2feda7d113c7b1b5e7b1def8c89b04
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a
 # Pinned by digest like the other base images; bump explicitly on Node upgrades.
 ARG UI_BUILD_IMAGE=node:24.19-alpine3.24@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43
@@ -21,11 +25,23 @@ WORKDIR /build
 COPY docker/build_prisma_openssl.sh /build_prisma_openssl.sh
 RUN sh /build_prisma_openssl.sh
 
-FROM $LITELLM_BUILD_IMAGE AS pgbouncer-builder
+FROM $LITELLM_BUILD_IMAGE AS pgbouncer-os-standard
 ARG PGBOUNCER_VERSION
 ARG PGBOUNCER_SHA256
 USER root
 RUN apk add --no-cache build-base pkgconf libevent-dev openssl-dev curl
+
+FROM $LITELLM_FIPS_BUILD_IMAGE AS pgbouncer-os-fips
+ARG PGBOUNCER_VERSION
+ARG PGBOUNCER_SHA256
+USER root
+RUN --mount=type=secret,id=cgr-token \
+    HTTP_AUTH="basic:virtualapk.cgr.dev:user:$(cat /run/secrets/cgr-token)" \
+    apk add --no-cache build-base pkgconf libevent-dev openssl-dev curl
+
+FROM pgbouncer-os-${FLAVOR} AS pgbouncer-builder
+ARG PGBOUNCER_VERSION
+ARG PGBOUNCER_SHA256
 WORKDIR /build
 RUN curl -fsSL -o pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" && \
     echo "${PGBOUNCER_SHA256}  pgbouncer.tar.gz" | sha256sum -c - && \
@@ -53,7 +69,7 @@ COPY ui/litellm-dashboard/ ./
 RUN npm run build
 
 # Builder stage
-FROM $LITELLM_BUILD_IMAGE AS builder
+FROM $LITELLM_BUILD_IMAGE AS builder-os-standard
 
 WORKDIR /app
 USER root
@@ -74,6 +90,31 @@ RUN apk add --no-cache \
     npm \
     libsndfile
 
+FROM $LITELLM_FIPS_BUILD_IMAGE AS builder-os-fips
+
+WORKDIR /app
+USER root
+
+COPY --from=uvbin /uv /usr/local/bin/uv
+COPY --from=uvbin /uvx /usr/local/bin/uvx
+
+RUN --mount=type=secret,id=cgr-token \
+    HTTP_AUTH="basic:virtualapk.cgr.dev:user:$(cat /run/secrets/cgr-token)" \
+    apk add --no-cache \
+    bash \
+    gcc \
+    python-3.13 \
+    python-3.13-dev \
+    rust \
+    openssl \
+    libssl3 \
+    openssl-dev \
+    nodejs \
+    npm \
+    libsndfile
+
+FROM builder-os-${FLAVOR} AS builder-deps
+
 ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=0 \
@@ -84,6 +125,7 @@ COPY pyproject.toml uv.lock ./
 COPY enterprise/pyproject.toml enterprise/
 COPY litellm-proxy-extras/pyproject.toml litellm-proxy-extras/
 
+FROM builder-deps AS builder-deps-standard
 # Install third-party dependencies (cached unless pyproject.toml/uv.lock change)
 RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
     --extra proxy \
@@ -95,6 +137,21 @@ RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-gr
     --extra bedrock-realtime \
     --python python3.13
 
+FROM builder-deps AS builder-deps-fips
+RUN uv venv --system-site-packages --python python3.13 /app/.venv
+
+RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
+    --no-install-package cryptography --no-install-package grpcio --no-install-package psycopg-binary \
+    --extra proxy \
+    --extra proxy-runtime \
+    --group admin-mcp \
+    --extra extra_proxy \
+    --extra semantic-router \
+    --extra saml \
+    --extra bedrock-realtime \
+    --python python3.13
+
+FROM builder-deps-${FLAVOR} AS builder-source
 # Copy full source tree
 COPY . .
 
@@ -107,6 +164,7 @@ COPY --from=ui-builder /ui/out/. litellm/proxy/_experimental/out/
 # Build Admin UI before final sync (applies the enterprise color override when present)
 RUN sed -i 's/\r$//' docker/build_admin_ui.sh && chmod +x docker/build_admin_ui.sh && ./docker/build_admin_ui.sh
 
+FROM builder-source AS builder-app-standard
 # Install project and workspace packages (fast - deps already cached)
 RUN uv sync --frozen --no-default-groups --no-editable \
     --extra proxy \
@@ -118,6 +176,19 @@ RUN uv sync --frozen --no-default-groups --no-editable \
     --extra bedrock-realtime \
     --python python3.13
 
+FROM builder-source AS builder-app-fips
+RUN uv sync --frozen --no-default-groups --no-editable \
+    --no-install-package cryptography --no-install-package grpcio --no-install-package psycopg-binary \
+    --extra proxy \
+    --extra proxy-runtime \
+    --group admin-mcp \
+    --extra extra_proxy \
+    --extra semantic-router \
+    --extra saml \
+    --extra bedrock-realtime \
+    --python python3.13
+
+FROM builder-app-${FLAVOR} AS builder
 RUN HOME=/opt/prisma XDG_CACHE_HOME=/opt/prisma/.cache PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
     npm_config_cache=/root/.npm \
     prisma generate --schema=./schema.prisma
@@ -136,7 +207,7 @@ RUN mkdir /tmp/liteadmin && tar xzf /tmp/liteadmin.tar.gz --strip-components=1 -
     uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin
 
 # Runtime stage
-FROM $LITELLM_RUNTIME_IMAGE AS runtime
+FROM $LITELLM_RUNTIME_IMAGE AS runtime-os-standard
 ARG LITELLM_RELEASE_TAG=""
 ENV LITELLM_RELEASE_TAG=${LITELLM_RELEASE_TAG}
 
@@ -152,6 +223,20 @@ RUN echo "https://packages.wolfi.dev/os" >> /etc/apk/repositories
 RUN apk add --no-cache bash openssl-4.0 '!libssl3' '!libcrypto3' tzdata nodejs python-3.13 libsndfile libevent
 COPY --from=prisma-openssl-builder /runtime/ /
 RUN ldconfig
+
+FROM $LITELLM_FIPS_RUNTIME_IMAGE AS runtime-os-fips
+ARG LITELLM_RELEASE_TAG=""
+ENV LITELLM_RELEASE_TAG=${LITELLM_RELEASE_TAG}
+
+USER root
+
+# No public Wolfi repo here, so apk only resolves FIPS packages from the pinned Chainguard repo
+RUN --mount=type=secret,id=cgr-token \
+    HTTP_AUTH="basic:virtualapk.cgr.dev:user:$(cat /run/secrets/cgr-token)" \
+    apk add --no-cache bash openssl libssl3 openssl-fips-test tzdata nodejs python-3.13 libsndfile libatomic libevent nginx \
+    py3.13-cryptography py3.13-grpcio-1.84 libpq-18
+
+FROM runtime-os-${FLAVOR} AS runtime-venv
 COPY --from=pgbouncer-builder /usr/local/bin/pgbouncer /usr/local/bin/pgbouncer
 
 WORKDIR /app
@@ -166,7 +251,13 @@ ENV PATH="/app/.venv/bin:${PATH}" \
 # ship (manifest-scanning tools attribute everything in it to this image).
 # entrypoint.sh invokes litellm/proxy/prisma_migration.py by source path.
 COPY --from=builder /app/.venv /app/.venv
+
+FROM runtime-venv AS runtime-venv-standard
 COPY --from=liteadmin-builder /opt/liteadmin /opt/liteadmin
+
+FROM runtime-venv AS runtime-venv-fips
+
+FROM runtime-venv-${FLAVOR} AS runtime-app
 COPY --from=builder /app/docker /app/docker
 COPY --from=builder /app/schema.prisma /app/schema.prisma
 COPY --from=builder /app/litellm/proxy/prisma_migration.py /app/litellm/proxy/prisma_migration.py
@@ -188,6 +279,34 @@ RUN find /app/.venv -type f -path "*/tornado/test/*" -delete && \
     test -x /opt/prisma/binaries/node_modules/.bin/prisma && \
     test -f /opt/prisma/binaries/node_modules/prisma/build/index.js && \
     python -c "from prisma.client import BINARY_PATHS; paths = list(BINARY_PATHS.query_engine.values()); assert paths and all(p.startswith('/opt/prisma/') for p in paths), paths"
+
+FROM runtime-app AS runtime-standard
+
+FROM $LITELLM_FIPS_BUILD_IMAGE AS fips-scan
+RUN echo "FLAVOR=fips needs --build-context fips-scan=docker" >&2 && exit 1
+
+FROM runtime-app AS fips-check
+USER root
+RUN --mount=type=secret,id=cgr-token \
+    HTTP_AUTH="basic:virtualapk.cgr.dev:user:$(cat /run/secrets/cgr-token)" \
+    apk add --no-cache binutils
+RUN openssl-fips-test
+RUN python -c "from cryptography.hazmat.bindings._rust import openssl; assert openssl.is_fips_enabled(), openssl.openssl_version_text()"
+RUN for lib in "$(python -c 'import grpc._cython.cygrpc as m; print(m.__file__)')" \
+        "$(python -c 'import psycopg; psycopg.pq.version(); print(next(l.split()[-1] for l in open("/proc/self/maps") if "/libpq." in l))')"; do \
+      readelf -d "$lib" | grep -q 'NEEDED.*\[libssl\.so\.4\]' && ! nm -D --defined-only "$lib" | grep -qE ' (SSL|EVP|BIO)_' \
+        || { echo "$lib does not use the image's FIPS OpenSSL"; exit 1; }; \
+    done
+COPY --from=fips-scan scan_bundled_crypto.sh fips_elf_inventory.txt /fips-scan/
+RUN chmod +x /fips-scan/scan_bundled_crypto.sh && \
+    /fips-scan/scan_bundled_crypto.sh /app/.venv /opt/prisma /usr/local/bin
+
+FROM runtime-app AS runtime-fips
+
+# Copying its report is what makes BuildKit run the fips-check stage
+COPY --from=fips-check /fips-scan-report.txt /fips-scan-report.txt
+
+FROM runtime-${FLAVOR} AS runtime
 
 EXPOSE 4000/tcp
 

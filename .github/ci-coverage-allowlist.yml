@@ -58,12 +58,6 @@ test_paths:
 
 dockerfiles:
   - reason: >-
-      The FIPS image builds on the pinned cgr.dev/berri.ai chainguard-base-fips base and every apk
-      call authenticates to virtualapk.cgr.dev with a Chainguard token supplied as a build secret;
-      no pull request job holds that token, so no job can build it
-    paths:
-      - docker/Dockerfile.fips
-  - reason: >-
       The dashboard container is a static Next.js export served by nginx, and the dashboard build
       and lint workflows already exercise that output, so building the image adds no signal about it
     paths:
