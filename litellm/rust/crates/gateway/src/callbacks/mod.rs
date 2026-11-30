@@ -11,7 +11,6 @@ pub(crate) mod budgets;
 mod fields;
 pub mod flushing;
 pub mod hosted;
-mod logged_fields;
 pub mod model_capacity;
 pub mod parallel_request_limiter;
 pub mod payloads;

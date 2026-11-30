@@ -22,6 +22,7 @@
 
 use std::time::SystemTime;
 
+use litellm_callbacks_prometheus::logged::LIMITER_HEADER_PREFIX;
 use litellm_gateway_auth_core::record::Label;
 use litellm_gateway_inference::record::{
     AttemptRecord, CallFailure, CallState, Charged, Ended, ServedMessage, unix,
@@ -39,7 +40,7 @@ use litellm_standard_logging::{
 };
 use serde_json::{Map, Value};
 
-use super::{fields::route, logged_fields::LIMITER_HEADER_PREFIX};
+use super::fields::route;
 
 /// What the payload reads besides the call's record.
 pub struct Context<'a> {

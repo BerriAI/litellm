@@ -7,6 +7,8 @@
 //! 1. [`store`] holds the metric families and their series, and [`families`] registers the
 //!    families the logger declares with its default settings.
 //! 2. [`AttemptFacts`] reads an ended attempt once, from its hook's fields and the host's facts.
+//!    A host that hands over only the call's `StandardLoggingPayload` has its contract fields
+//!    read off it by [`logged`], as Python's `derivations.py` reads them.
 //! 3. [`Prometheus`] runs the attempt's [`Step`]s: for a success the head, limits, latency and
 //!    tail steps, which stop where Python's logger raises, and for a failure the failure step.
 //!    Each step labels its series by [`labels`] and records them into the store.
@@ -24,8 +26,10 @@ pub mod exposition;
 mod failure;
 pub mod families;
 pub mod labels;
+pub mod logged;
 pub mod multiproc;
 pub mod ops;
+mod payload;
 pub mod store;
 mod success;
 mod tracker;
@@ -41,6 +45,7 @@ pub use crate::store::ManualClock;
 pub use crate::{
     attempt::{AttemptFacts, HostFacts, Moment},
     callback::{Attempt, Event, LogSink, Prometheus, READS, Stop, StopKind},
+    payload::{Recognized, attempt_reads, failure_reads},
     store::{
         Action, Clock, FamilySpec, Forwarded, GaugeMode, Kind, Op, Store, StoreError, SystemClock,
         Target,

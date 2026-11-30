@@ -18,6 +18,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.types.router import RouterRateLimitError
+from tests.unit.integrations.prometheus_native_support import series
 from litellm.router_utils.embedding_batch_size_check import (
     count_embedding_inputs,
     deployments_admitting_embedding_batch,
@@ -530,7 +531,11 @@ class TestRouterEmbeddingBatchLimit:
                 await router.aembedding(
                     model="embed", input=["one", "two", "three"], metadata=metadata, litellm_logging_obj=logging_obj
                 )
-        assert prometheus.litellm_deployment_state._metrics == {}
+        assert [
+            labels
+            for labels, _ in series(prometheus.litellm_deployment_state.name)
+            if labels["model_id"] == "embed-batch-capped"
+        ] == []
 
     @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
     @pytest.mark.asyncio

@@ -21,6 +21,7 @@ mod model_cost;
 mod model_registry;
 mod parallel_request_limiter;
 mod preflight;
+mod prometheus;
 mod python_settings;
 mod redaction;
 mod redis;
@@ -116,6 +117,8 @@ mod _native {
     use crate::parallel_request_limiter::{
         NativeParallelRequestLimiter, NativeParallelRequestLimiterState,
     };
+    #[pymodule_export]
+    use crate::prometheus::{NativePrometheusMetric, NativePrometheusStore};
     #[pymodule_export]
     use crate::redaction::{NativeDiagnosticProcessor, NativeTokenRedactor};
     #[pymodule_export]
@@ -352,6 +355,8 @@ mod tests {
                 "budget_check_decision",
                 "NativeModelCapacity",
                 "NativeModelCapacityState",
+                "NativePrometheusStore",
+                "NativePrometheusMetric",
                 "NativeS3Log",
                 "RustSpendLog",
                 "RustSpendLogWriter",
