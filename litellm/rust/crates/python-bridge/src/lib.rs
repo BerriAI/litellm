@@ -5,6 +5,7 @@ mod budgets;
 mod cache;
 mod callable;
 mod callbacks_model_capacity;
+mod claude_code;
 mod coercion;
 mod cost;
 mod credentials;
@@ -68,6 +69,11 @@ mod _native {
     use crate::budgets::budget_check_decision;
     #[pymodule_export]
     use crate::callbacks_model_capacity::{NativeModelCapacity, NativeModelCapacityState};
+    #[pymodule_export]
+    use crate::claude_code::{
+        claude_code_listed_id, claude_code_looks_listed, claude_code_picker_accepts,
+        claude_code_read_back,
+    };
     #[pymodule_export]
     use crate::cost::billable_service_tier;
     #[pymodule_export]
@@ -339,6 +345,10 @@ mod tests {
                 "billable_route_passthrough_prefixes",
                 "billable_service_tier",
                 "classify_billable_route",
+                "claude_code_listed_id",
+                "claude_code_looks_listed",
+                "claude_code_picker_accepts",
+                "claude_code_read_back",
                 "budget_check_decision",
                 "NativeModelCapacity",
                 "NativeModelCapacityState",
