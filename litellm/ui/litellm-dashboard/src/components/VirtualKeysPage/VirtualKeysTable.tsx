@@ -315,7 +315,7 @@ function VirtualKeysSelectedKeyView({
   selectedKeyId: string;
   selectedKey: KeyResponse | undefined;
   selectedKeyLoadFailed: boolean;
-  userRole: string | null | undefined;
+  userRole: string | null;
   allTeams: Team[];
   onClose: () => void;
   onDelete: () => unknown;
