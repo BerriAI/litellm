@@ -47,7 +47,10 @@ class _FakeUpstash:
         if ex is not None:
             self.ttls[key] = ex
 
-    def expire(self, key, seconds):
+    def expire(self, key, seconds, nx=False, gt=False):
+        # Redis treats a key without a TTL as an infinite one, so GT never sets a first TTL
+        if (nx and key in self.ttls) or (gt and (key not in self.ttls or seconds <= self.ttls[key])):
+            return
         self.ttls[key] = seconds
 
     def sync_client(self):
@@ -78,7 +81,9 @@ class _FakeUpstash:
             add=lambda id, vector: queued.append(lambda: self.add(name, id, vector))
         )
         pipeline.set.side_effect = lambda key, value, ex=None: queued.append(lambda: self.set(key, value, ex))
-        pipeline.expire.side_effect = lambda key, seconds: queued.append(lambda: self.expire(key, seconds))
+        pipeline.expire.side_effect = lambda key, seconds, **flags: queued.append(
+            lambda: self.expire(key, seconds, **flags)
+        )
         pipeline.exec = exec_mock(side_effect=lambda: [command() for command in queued])
         return pipeline
 
@@ -163,6 +168,15 @@ def test_entries_never_cross_cache_key_scopes():
     assert cache.get_cache("team-c", messages=PROMPT) is None
 
 
+def test_nan_similarity_is_a_miss():
+    cache = _make_cache(_FakeUpstash(), EMBEDDINGS)
+
+    similarity, match_id = cache._best_match([VectorQueryResult(id="nan", score=math.nan)], None)
+
+    assert math.isnan(similarity)
+    assert match_id is None
+
+
 def test_lookup_before_any_write_is_a_miss():
     cache = _make_cache(_FakeUpstash(), EMBEDDINGS)
 
@@ -175,10 +189,34 @@ def test_ttl_expires_the_response_and_the_scope_index():
     fake = _FakeUpstash()
     cache = _make_cache(fake, EMBEDDINGS)
     cache.set_cache("scope", {"content": "Paris"}, messages=PROMPT, ttl=60)
-    cache.set_cache("other", {"content": "Paris"}, messages=PROMPT)
 
     scope_index = cache._scope_index("scope")
     assert fake.ttls == {scope_index: 60, f"{scope_index}:{cache._prompt_id(PROMPT[0]['content'])}": 60}
+
+
+def test_write_without_ttl_expires_after_the_default_ttl():
+    fake = _FakeUpstash()
+    cache = _make_cache(fake, EMBEDDINGS)
+    cache.set_cache("scope", {"content": "Paris"}, messages=PROMPT)
+
+    scope_index = cache._scope_index("scope")
+    assert fake.ttls == {
+        scope_index: UpstashSemanticCache.DEFAULT_UPSTASH_TTL,
+        f"{scope_index}:{cache._prompt_id(PROMPT[0]['content'])}": UpstashSemanticCache.DEFAULT_UPSTASH_TTL,
+    }
+
+
+def test_scope_index_outlives_every_entry_written_to_it():
+    fake = _FakeUpstash()
+    cache = _make_cache(fake, EMBEDDINGS)
+    cache.set_cache("scope", {"content": "Paris"}, messages=_messages("What is the capital of France?"), ttl=600)
+    cache.set_cache("scope", {"content": "Paris"}, messages=_messages("Tell me the capital city of France"), ttl=60)
+
+    assert fake.ttls[cache._scope_index("scope")] == 600
+
+    cache.set_cache("scope", {"content": "Leonardo"}, messages=_messages("Who painted the Mona Lisa?"))
+
+    assert fake.ttls[cache._scope_index("scope")] == UpstashSemanticCache.DEFAULT_UPSTASH_TTL
 
 
 def test_expired_response_is_a_miss_and_lets_a_live_neighbor_match_next_time():

@@ -36,9 +36,15 @@ _REQUEST_METADATA: Final[TypeAdapter[dict[str, object] | None]] = TypeAdapter(  
 
 
 class UpstashSemanticCache(RedisSemanticCache):
-    """Upstash Redis-backed semantic cache for LLM responses."""
+    """
+    Upstash Redis-backed semantic cache for LLM responses.
+
+    Each cache key scope gets its own vector index. Entries written without a ttl expire after
+    DEFAULT_UPSTASH_TTL seconds, so indexes for scopes that stop being used do not pile up.
+    """
 
     DEFAULT_UPSTASH_INDEX_NAME: str = "litellm_semantic_cache_index"
+    DEFAULT_UPSTASH_TTL: int = 24 * 60 * 60  # 1 day
 
     def __init__(
         self,
@@ -78,8 +84,9 @@ class UpstashSemanticCache(RedisSemanticCache):
     def _request_prompt(self, request: Mapping[str, object]) -> str | None:
         return self._get_prompt_from_kwargs(**request)  # pyright: ignore[reportUnknownMemberType]  # untyped parent
 
-    def _request_ttl(self, request: Mapping[str, object]) -> int | None:
-        return self._get_ttl(**request)  # pyright: ignore[reportUnknownMemberType]  # untyped parent
+    def _request_ttl(self, request: Mapping[str, object]) -> int:
+        ttl: Final[int | None] = self._get_ttl(**request)  # pyright: ignore[reportUnknownMemberType]  # untyped parent
+        return self.DEFAULT_UPSTASH_TTL if ttl is None else ttl
 
     def _queue_set(
         self,
@@ -88,15 +95,16 @@ class UpstashSemanticCache(RedisSemanticCache):
         prompt: str,
         value: str,
         embedding: Sequence[float],
-        ttl: int | None,
+        ttl: int,
     ) -> None:
         index: Final = self._scope_index(key)
         prompt_id: Final = self._prompt_id(prompt)
         pipeline.vector.create_index(name=index, dimension=len(embedding), metric="COSINE", exists_ok=True)
         pipeline.vector.index(index).add(prompt_id, self._embedding_to_bytes(embedding))
         pipeline.set(f"{index}:{prompt_id}", value, ex=ttl)
-        if ttl is not None:
-            pipeline.expire(index, ttl)
+        # The index lives as long as its longest-lived entry: NX sets a TTL on a new index, GT only extends it
+        pipeline.expire(index, ttl, nx=True)
+        pipeline.expire(index, ttl, gt=True)
 
     @staticmethod
     def _record_similarity(metadata: object, similarity: float) -> None:
@@ -110,7 +118,7 @@ class UpstashSemanticCache(RedisSemanticCache):
         # VECTOR.QUERY maps cosine similarity from [-1, 1] onto a [0, 1] score
         similarity: Final = 2 * matches[0].score - 1
         threshold: Final = semantic_similarity_override(cache_controls)
-        if similarity < (self.similarity_threshold if threshold is None else threshold):
+        if not similarity >= (self.similarity_threshold if threshold is None else threshold):  # NaN is a miss
             return similarity, None
         return similarity, matches[0].id
 
