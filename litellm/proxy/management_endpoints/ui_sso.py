@@ -2525,9 +2525,7 @@ async def saml_callback(request: Request):
     )
 
     if isinstance(identity, SAMLDebugIdentity):
-        return _render_sso_debug(
-            identity.user.model_dump(mode="json", exclude_none=True), identity.attributes, None, saml=True
-        )
+        return _render_sso_debug(identity.parsed, identity.attributes, None, saml=True)
 
     user, retained = identity
     if is_cli_login and isinstance(cli_relay_state, str):
@@ -5320,11 +5318,7 @@ async def debug_sso_callback(request: Request):
             status_code=400,
         )
 
-    # Convert the OpenID object to a dictionary
-    if hasattr(result, "__dict__"):
-        result_dict = result.__dict__
-    else:
-        result_dict = dict(result)
+    result_dict: Final = as_str_mapping(vars(result) if hasattr(result, "__dict__") else result) or {}
 
     # Filter out any None values and convert to JSON serializable format
     filtered_result: Final = {}

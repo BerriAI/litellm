@@ -118,7 +118,7 @@ def _saml_unavailable_error() -> HTTPException:
 
 @dataclass(frozen=True, slots=True)
 class SAMLDebugIdentity:
-    user: CustomOpenID
+    parsed: Mapping[str, object]
     attributes: Mapping[str, Sequence[str]]
 
 
@@ -362,7 +362,7 @@ class SAMLAuthHandler:
         name_id: Final = cast(str | None, auth.get_nameid())  # cast-ok: untyped python3-saml
         user: Final = SAMLAuthHandler._map_attributes(attributes, name_id)
         if debug:
-            return SAMLDebugIdentity(user, attributes)
+            return SAMLDebugIdentity(user.model_dump(mode="json", exclude_none=True), attributes)
         return user, SAMLAuthHandler._retained_assertion(auth)
 
     @staticmethod
