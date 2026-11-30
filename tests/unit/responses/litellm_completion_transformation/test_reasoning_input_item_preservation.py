@@ -13,12 +13,14 @@ blocks back through ``encrypted_content``, which LiteLLM itself writes as a
 JSON array of thinking blocks on the response side.
 """
 
+import asyncio
 import json
 from typing import Final
 
 import pytest
 
 from litellm.responses.litellm_completion_transformation.transformation import (
+    ChatCompletionSession,
     LiteLLMCompletionResponsesConfig,
 )
 from litellm.types.utils import Message
@@ -354,6 +356,49 @@ class TestDanglingReasoningReachesTheProviderAsAValidAssistantTurn:
         assert answer["content"] not in ("", None)
         assert tool_turn.get("content") is None
         assert len(tool_turn["tool_calls"]) == 1
+
+
+def _follow_up_assistants(model: str, custom_llm_provider: str) -> list[tuple[object, object]]:
+    async def stored_turn_with_dangling_reasoning(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": None, "reasoning_content": "the user greeted me"},
+            ],
+            litellm_session_id=None,
+        )
+
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request={
+                "model": model,
+                "custom_llm_provider": custom_llm_provider,
+                "messages": [{"role": "user", "content": "go on"}],
+            },
+            instructions=None,
+            session_lookup=stored_turn_with_dangling_reasoning,
+        )
+    )
+    return [
+        (message.get("content"), message.get("reasoning_content"))
+        for message in request["messages"]
+        if message["role"] == "assistant"
+    ]
+
+
+@pytest.mark.parametrize(("model", "custom_llm_provider"), _OPENAI_WIRE_TARGETS)
+def test_dangling_reasoning_in_stored_history_gets_an_empty_content_on_a_follow_up(
+    model: str, custom_llm_provider: str
+) -> None:
+    assert _follow_up_assistants(model, custom_llm_provider) == [("", "the user greeted me")]
+
+
+@pytest.mark.parametrize(("model", "custom_llm_provider"), _TARGETS_LEFT_AS_BUILT)
+def test_dangling_reasoning_in_stored_history_is_left_as_built_for_other_targets(
+    model: str, custom_llm_provider: str
+) -> None:
+    assert _follow_up_assistants(model, custom_llm_provider) == [(None, "the user greeted me")]
 
 
 class TestInspectionCallersStillSeeReasoningText:

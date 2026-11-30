@@ -1075,8 +1075,10 @@ def _reasoning_only_turn(message: object) -> Mapping[str, object] | None:
 
 
 def with_content_on_reasoning_only_turns(
-    messages: Sequence[_MessageT],
+    messages: Sequence[_MessageT], custom_llm_provider: str | None
 ) -> list[_MessageT]:  # mutable-ok: litellm.completion takes a list
+    if custom_llm_provider not in _PROVIDERS_NEEDING_ASSISTANT_CONTENT:
+        return list(messages)
     return [
         message
         if (turn := _reasoning_only_turn(message)) is None
@@ -1636,11 +1638,7 @@ class LiteLLMCompletionResponsesConfig:
                 request_kwargs,
             ),
         ]
-        bridged_messages: Final = (
-            with_content_on_reasoning_only_turns(replayed_messages)
-            if custom_llm_provider in _PROVIDERS_NEEDING_ASSISTANT_CONTENT
-            else replayed_messages
-        )
+        bridged_messages: Final = with_content_on_reasoning_only_turns(replayed_messages, custom_llm_provider)
 
         litellm_completion_request: dict[str, object] = {
             "messages": (
@@ -1982,7 +1980,7 @@ class LiteLLMCompletionResponsesConfig:
                     llm_provider=provider or "",
                 )
 
-        litellm_completion_request["messages"] = combined_messages
+        litellm_completion_request["messages"] = with_content_on_reasoning_only_turns(combined_messages, provider)
         chain_session: Final = chat_completion_session.get("litellm_session_id")
         litellm_completion_request["litellm_trace_id"] = chain_session
         chain_session_metadata: Final[Mapping[str, object]] = (
