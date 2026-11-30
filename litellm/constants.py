@@ -784,6 +784,14 @@ CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS: Final = get_env_float(
 # At shutdown the drains still running are stopped and bill the chunks they read. They get
 # at least this long to do it even when in-flight requests used up the shutdown budget.
 DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS: Final = 1.0
+# Only providers that keep generating (and charging) after the proxy disconnects are drained. A provider
+# that stops when the connection closes would generate, and bill, the rest of the reply only because of
+# the drain. Comma-separated custom_llm_provider names, or "*" for every provider.
+CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS: Final = frozenset(
+    provider.strip()
+    for provider in os.getenv("CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS", "bedrock").split(",")
+    if provider.strip()
+)
 RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS: Final = get_env_float(
     "RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS", 600.0
 )

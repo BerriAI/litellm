@@ -12690,9 +12690,15 @@ class TestStreamingDisconnectDrainsProviderUsage:
         reads_before_disconnect: int = 3,
         include_usage: bool = False,
         settle: Callable[[], Awaitable[None]] | None = None,
+        drain_providers: Sequence[str] | None = ("late",),
     ) -> Router | None:
+        from litellm.proxy import common_request_processing
         from litellm.proxy.common_request_processing import arm_disconnect_drain
 
+        if drain_providers is not None:
+            monkeypatch.setattr(
+                common_request_processing, "CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS", frozenset(drain_providers)
+            )
         monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "late", "custom_handler": provider}])
         monkeypatch.setattr(litellm, "callbacks", [recorder])
         messages: Final = [{"role": "user", "content": "tell me a long story"}]
@@ -12776,7 +12782,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
     async def test_disconnect_over_the_drain_cap_bills_what_was_sent_and_stops_the_provider(
         self, monkeypatch: pytest.MonkeyPatch, drain_cap: int
     ) -> None:
-        import litellm.proxy.common_request_processing as common_request_processing
+        from litellm.proxy import common_request_processing
 
         monkeypatch.setattr(common_request_processing, "CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS", drain_cap)
         running_drain: Final = asyncio.ensure_future(asyncio.Event().wait())
@@ -12795,10 +12801,39 @@ class TestStreamingDisconnectDrainsProviderUsage:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_router", [False, True])
+    @pytest.mark.parametrize("drain_providers", [None, ("bedrock", "openai")])
+    async def test_disconnect_from_a_provider_that_is_not_drained_bills_what_was_sent_and_stops_the_provider(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool, drain_providers: Sequence[str] | None
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+
+        await self._disconnect_mid_read(
+            monkeypatch, provider, recorder, use_router=use_router, drain_providers=drain_providers
+        )
+
+        assert len(recorder.success_events) == 1
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert 0 < logged["completion_tokens"] < 2000
+        assert provider.tail_streamed is False, "a provider that stops on disconnect was read to the end"
+
+    @pytest.mark.asyncio
+    async def test_every_provider_is_drained_when_the_setting_is_a_wildcard(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+
+        await self._disconnect_mid_read(monkeypatch, provider, recorder, drain_providers=("*",))
+
+        assert recorder.success_events[0]["kwargs"]["standard_logging_object"]["completion_tokens"] == 2000
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
     async def test_drain_past_its_time_limit_bills_what_was_read_and_closes_the_provider(
         self, monkeypatch: pytest.MonkeyPatch, use_router: bool
     ) -> None:
-        import litellm.proxy.common_request_processing as common_request_processing
+        from litellm.proxy import common_request_processing
 
         monkeypatch.setattr(common_request_processing, "CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS", 0.2)
         monkeypatch.setattr(common_request_processing, "_DETACHED_STREAM_DRAINS", set())
@@ -12823,7 +12858,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
     async def test_drain_stopped_at_shutdown_bills_what_was_read_and_closes_the_provider(
         self, monkeypatch: pytest.MonkeyPatch, use_router: bool
     ) -> None:
-        import litellm.proxy.common_request_processing as common_request_processing
+        from litellm.proxy import common_request_processing
 
         monkeypatch.setattr(common_request_processing, "_DETACHED_STREAM_DRAINS", set())
         provider: Final = _ProviderWithLateUsage()

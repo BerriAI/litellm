@@ -54,6 +54,7 @@ from litellm._uuid import uuid
 from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthropic_error_sse_frame
 from litellm.constants import (
     CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
+    CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS,
     CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS,
     DD_TRACER_STREAMING_CHUNK_YIELD_RESOURCE,
     DEFAULT_MAX_RECURSE_DEPTH,
@@ -655,9 +656,14 @@ def _unwrapped_stream(response: object) -> object:
 
 
 def arm_disconnect_drain(response: object) -> None:
-    """Let a chat stream outlive a client disconnect, so its spend is the provider's terminal usage."""
+    """Let a chat stream outlive a client disconnect when its provider generates on regardless, so its spend is
+    the provider's terminal usage."""
     stream: Final = _unwrapped_stream(response)
-    if CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS > 0 and isinstance(stream, CustomStreamWrapper):
+    if (
+        CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS > 0
+        and isinstance(stream, CustomStreamWrapper)
+        and not CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS.isdisjoint(("*", stream.custom_llm_provider))
+    ):
         stream.arm_disconnect_drain()
 
 
