@@ -1,4 +1,6 @@
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use crate::deploy::{read_json, read_text, repo_path, require_live};
 
@@ -10,7 +12,10 @@ fn vsce_is_locked() -> bool {
     !lock["packages"]["node_modules/@vscode/vsce"].is_null()
 }
 
-fn build_vsix(case: &str, test: &str) -> Option<std::path::PathBuf> {
+// `npm ci` replaces node_modules, so the script must never run twice at once: both cases share one build.
+static VSIX: OnceLock<PathBuf> = OnceLock::new();
+
+fn build_vsix(test: &str) -> Option<PathBuf> {
     if !require_live(test, &["node", "npm", "unzip"], true) {
         return None;
     }
@@ -24,7 +29,11 @@ fn build_vsix(case: &str, test: &str) -> Option<std::path::PathBuf> {
         .unwrap();
         return None;
     }
-    let out_dir = litellm_test_suite::dist_dir(case).unwrap();
+    Some(VSIX.get_or_init(run_package_script).clone())
+}
+
+fn run_package_script() -> PathBuf {
+    let out_dir = litellm_test_suite::dist_dir("client_vscode_package").unwrap();
     let out = Command::new("sh")
         .arg(SCRIPT)
         .current_dir(repo_path("."))
@@ -42,7 +51,7 @@ fn build_vsix(case: &str, test: &str) -> Option<std::path::PathBuf> {
     let version = manifest["version"].as_str().unwrap();
     let vsix = out_dir.join(format!("litellm-vscode-{version}.vsix"));
     assert!(vsix.is_file(), "{} was not written", vsix.display());
-    Some(vsix)
+    vsix
 }
 
 fn unzip(args: &[&str], vsix: &std::path::Path, entry: Option<&str>) -> String {
@@ -64,7 +73,7 @@ fn unzip(args: &[&str], vsix: &std::path::Path, entry: Option<&str>) -> String {
 fn package_script_builds_a_vsix_whose_manifest_matches_package_json() {
     let test =
         "client::vscode_package::package_script_builds_a_vsix_whose_manifest_matches_package_json";
-    let Some(vsix) = build_vsix("client_vscode_package_manifest", test) else {
+    let Some(vsix) = build_vsix(test) else {
         return;
     };
     let packaged: serde_json::Value =
@@ -96,7 +105,7 @@ fn is_declared_content(entry: &str) -> bool {
 #[test]
 fn vsix_contains_no_source_maps_tests_or_node_modules_secrets() {
     let test = "client::vscode_package::vsix_contains_no_source_maps_tests_or_node_modules_secrets";
-    let Some(vsix) = build_vsix("client_vscode_package_contents", test) else {
+    let Some(vsix) = build_vsix(test) else {
         return;
     };
     let listing = unzip(&["-Z1"], &vsix, None);
@@ -105,6 +114,12 @@ fn vsix_contains_no_source_maps_tests_or_node_modules_secrets() {
         .filter(|line| !line.ends_with('/'))
         .collect();
     assert!(entries.contains(&"extension/package.json"));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.to_lowercase().starts_with("extension/license")),
+        "the vsix has no license file"
+    );
     for entry in entries {
         assert!(is_declared_content(entry), "the vsix contains `{entry}`");
     }
