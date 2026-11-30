@@ -5191,42 +5191,76 @@ def _caller_provider_specific_header(entry: object) -> ProviderSpecificHeader | 
         return None
 
 
+def _caller_profile_and_other_headers(
+    header: ProviderSpecificHeader,
+) -> tuple[Mapping[str, str], Mapping[str, str], tuple[str, ...]]:
+    return (
+        {
+            ANTHROPIC_USER_PROFILE_ID_HEADER: value
+            for name, value in header["extra_headers"].items()
+            if name.lower() == ANTHROPIC_USER_PROFILE_ID_HEADER
+        },
+        {
+            name: value
+            for name, value in header["extra_headers"].items()
+            if name.lower() != ANTHROPIC_USER_PROFILE_ID_HEADER
+        },
+        tuple(provider.strip() for provider in header["custom_llm_provider"].split(",")),
+    )
+
+
+def _scoped_caller_entries(
+    header: ProviderSpecificHeader, variants: tuple[tuple[str, Mapping[str, str], Mapping[str, bool]], ...]
+) -> tuple[ProviderSpecificHeader, ...]:
+    return tuple(
+        _PROVIDER_SPECIFIC_HEADER.validate_python(
+            {**header, "custom_llm_provider": scope, "extra_headers": extra_headers, **flags}
+        )
+        for scope, extra_headers, flags in variants
+        if scope and extra_headers
+    )
+
+
 def _caller_entries_beside_a_pin(
     header: ProviderSpecificHeader, pinned_providers: frozenset[str]
 ) -> tuple[ProviderSpecificHeader, ...]:
-    profile: Final = {
-        ANTHROPIC_USER_PROFILE_ID_HEADER: value
-        for name, value in header["extra_headers"].items()
-        if name.lower() == ANTHROPIC_USER_PROFILE_ID_HEADER
-    }
-    headers: Final = {
-        name: value
-        for name, value in header["extra_headers"].items()
-        if name.lower() != ANTHROPIC_USER_PROFILE_ID_HEADER
-    }
+    profile, headers, providers = _caller_profile_and_other_headers(header)
     credentials: Final = {name: value for name, value in headers.items() if _is_credential_header(name)}
-    providers: Final = tuple(provider.strip() for provider in header["custom_llm_provider"].split(","))
     unpinned_profile_providers: Final = ANTHROPIC_USER_PROFILE_ID_PROVIDERS - pinned_providers
-    variants: Final = (
+    return _scoped_caller_entries(
+        header,
         (
-            header["custom_llm_provider"],
-            {name: value for name, value in headers.items() if name not in credentials},
-            {},
+            (
+                header["custom_llm_provider"],
+                {name: value for name, value in headers.items() if name not in credentials},
+                {},
+            ),
+            (",".join(provider for provider in providers if provider not in pinned_providers), credentials, {}),
+            (
+                ",".join(provider for provider in providers if provider in pinned_providers),
+                credentials,
+                {"non_user_profile_id_models_only": True},
+            ),
+            (",".join(provider for provider in providers if provider in unpinned_profile_providers), profile, {}),
         ),
-        (",".join(provider for provider in providers if provider not in pinned_providers), credentials, {}),
-        (
-            ",".join(provider for provider in providers if provider in pinned_providers),
-            credentials,
-            {"non_user_profile_id_models_only": True},
-        ),
-        (",".join(provider for provider in providers if provider in unpinned_profile_providers), profile, {}),
     )
-    return tuple(
-        _PROVIDER_SPECIFIC_HEADER.validate_python(
-            {**header, "custom_llm_provider": scope, "extra_headers": extra_headers, **model_filter}
-        )
-        for scope, extra_headers, model_filter in variants
-        if scope and extra_headers
+
+
+def _caller_entries_without_a_pin(
+    header: ProviderSpecificHeader, caller_credential_providers: frozenset[str]
+) -> tuple[ProviderSpecificHeader, ...]:
+    profile, headers, providers = _caller_profile_and_other_headers(header)
+    return _scoped_caller_entries(
+        header,
+        (
+            (header["custom_llm_provider"], headers, {}),
+            (
+                ",".join(provider for provider in providers if provider not in caller_credential_providers),
+                profile,
+                {"yields_to_configured": True},
+            ),
+            (",".join(provider for provider in providers if provider in caller_credential_providers), profile, {}),
+        ),
     )
 
 
@@ -5406,7 +5440,7 @@ def add_provider_specific_headers_to_request(
         itertools.chain.from_iterable(
             _caller_entries_beside_a_pin(entry, ANTHROPIC_USER_PROFILE_ID_PROVIDERS - caller_credential_providers)
             if user_profile_id
-            else (entry,)
+            else _caller_entries_without_a_pin(entry, caller_credential_providers)
             for entry in map(
                 _caller_provider_specific_header,
                 _request_entries(
