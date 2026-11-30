@@ -435,7 +435,7 @@ pub(crate) fn transform_messages_request(
     {
         messages
     } else if context.drops_unsupported_params {
-        drop_unpaired_advisor_blocks(messages)
+        drop_unpaired_advisor_blocks(messages, &request.model)
     } else {
         map_messages(messages, strip_advisor_blocks, strip_raw_advisor_blocks)
     };
@@ -1641,7 +1641,7 @@ mod tests {
         }
     }
 
-    const DROPPED_ONE_ADVISOR_BLOCK: &str = "Dropping 1 advisor blocks from the message history (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them.";
+    const DROPPED_ONE_ADVISOR_BLOCK: &str = "Dropping 1 advisor block(s) from the message history for model=claude (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them.";
 
     #[rstest]
     #[case::list_id_kept_without_drop_params(

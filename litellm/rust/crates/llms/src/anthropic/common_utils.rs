@@ -817,6 +817,7 @@ fn is_advisor_block(block: &ContentBlock) -> bool {
 
 pub fn drop_unpaired_advisor_blocks(
     messages: Vec<Recognized<Message>>,
+    model: &str,
 ) -> Vec<Recognized<Message>> {
     let stripped = map_messages(messages, strip_advisor_blocks, strip_raw_advisor_blocks);
     let unpaired = count_advisor_blocks(&stripped);
@@ -824,7 +825,7 @@ pub fn drop_unpaired_advisor_blocks(
         return stripped;
     }
     tracing::warn!(
-        "Dropping {unpaired} advisor blocks from the message history (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them."
+        "Dropping {unpaired} advisor block(s) from the message history for model={model} (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them."
     );
     map_messages(stripped, drop_advisor_blocks, drop_raw_advisor_blocks)
 }
