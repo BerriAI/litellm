@@ -1,6 +1,8 @@
 """deAPI `/v1/audio/transcriptions`: every `response_format`, plain `text` included, reports the charge in
 the `X-DeAPI-Cost` header, so cost tracking does not depend on asking for `verbose_json`."""
 
+import re
+
 import httpx
 import pytest
 
@@ -16,6 +18,12 @@ SELLER_MODEL = "WhisperLargeV3Ct2"
 REPORTED_COST = 0.00112
 AUDIO_FILE = ("hello.mp3", b"ID3\x04\x00fake-mp3-bytes", "audio/mpeg")
 COST_HEADER = {"X-DeAPI-Cost": f"{REPORTED_COST:.8f}"}
+FORM_FIELD = re.compile(rb'name="([^"]+)"\r\n\r\n([^\r]*)\r\n')
+
+
+def _form_fields(request: httpx.Request) -> dict[str, str]:
+    """Text fields of the multipart body LiteLLM sent, by name."""
+    return {name.decode(): value.decode() for name, value in FORM_FIELD.findall(request.content)}
 
 
 class TestRegistration:
@@ -92,6 +100,44 @@ class TestTranscription:
         assert response.text == "Hello there."
         assert response["segments"][0]["end"] == 1.2
         assert get_response_cost_from_hidden_params(response._hidden_params) == REPORTED_COST
+
+    def test_word_timestamps_are_requested_and_returned_with_the_segments(self, deapi_key, respx_mock):
+        body = {
+            "task": "transcribe",
+            "language": "pl",
+            "duration": 1.1,
+            "text": "Dzień dobry.",
+            "segments": [{"id": 0, "start": 0.0, "end": 1.1, "text": "Dzień dobry."}],
+            "words": [{"word": "Dzień", "start": 0.0, "end": 0.46}, {"word": "dobry.", "start": 0.46, "end": 1.1}],
+            "usage": {"type": "duration", "seconds": 1.1, "cost": REPORTED_COST},
+        }
+        respx_mock.post(DEAPI_TRANSCRIPTIONS_URL).mock(return_value=httpx.Response(200, json=body, headers=COST_HEADER))
+
+        response = litellm.transcription(
+            model="deapi/WhisperLargeV3Ct2",
+            file=AUDIO_FILE,
+            response_format="verbose_json",
+            timestamp_granularities=["word"],
+        )
+
+        form = _form_fields(respx_mock.calls.last.request)
+        assert (form["model"], form["response_format"], form["timestamp_granularities"]) == (
+            "WhisperLargeV3Ct2",
+            "verbose_json",
+            "word",
+        )
+        assert [word["word"] for word in response["words"]] == ["Dzień", "dobry."]
+        assert response["segments"][0]["end"] == response["words"][-1]["end"]
+        assert get_response_cost_from_hidden_params(response._hidden_params) == REPORTED_COST
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_file_keeps_deapis_message(self, deapi_key, httpx_transport, respx_mock):
+        message = "The file could not be decoded as audio. Send a supported audio format."
+        error = {"message": message, "type": "invalid_request_error", "param": "file", "code": "invalid_value"}
+        respx_mock.post(DEAPI_TRANSCRIPTIONS_URL).mock(return_value=httpx.Response(400, json={"error": error}))
+
+        with pytest.raises(litellm.BadRequestError, match="Send a supported audio format"):
+            await litellm.atranscription(model="deapi/WhisperLargeV3Ct2", file=AUDIO_FILE)
 
     @pytest.mark.asyncio
     async def test_async_call_logs_the_header_cost_as_spend(
