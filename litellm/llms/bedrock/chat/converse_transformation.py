@@ -414,7 +414,7 @@ def _cache_mark_kept(block: Mapping[str, object], keeps_cache_marks: bool) -> Ma
 
 
 def _cache_mark_of(message: object) -> Mapping[str, object]:
-    holders: Final = (*reversed(parts_of(message_field(message, "content"))), message)
+    holders: Final = (message, *parts_of(message_field(message, "content")))
     mark: Final = next(
         (cache_control for holder in holders if (cache_control := message_field(holder, "cache_control")) is not None),
         None,
