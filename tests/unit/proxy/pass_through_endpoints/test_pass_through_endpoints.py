@@ -1391,6 +1391,45 @@ def test_remove_unregistered_routes_keeps_serving_a_method_another_endpoint_stil
         _registered_pass_through_routes.update(saved_registry)
         LiteLLMRoutes.openai_routes.value[:] = saved_openai_routes
 
+
+@pytest.mark.asyncio
+async def test_sync_routes_each_method_of_a_shared_path_to_the_endpoint_that_lists_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        app: Final = FastAPI()
+        monkeypatch.setattr(proxy_server, "app", app)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+
+        await initialize_pass_through_endpoints(
+            [
+                {"id": "post-only", "path": "/shared", "target": "http://post-only.example", "methods": ["POST"]},
+                {"id": "catch-all", "path": "/shared", "target": "http://catch-all.example"},
+            ]
+        )
+
+        targets: Final = {
+            method: (InitPassThroughEndpointHelpers.get_registered_pass_through_route(route="/shared", method=method) or {})
+            .get("passthrough_params", {})
+            .get("target")
+            for method in ("GET", "POST", "PUT")
+        }
+        assert _methods_served_by_pass_through(app, "/shared") == frozenset({"GET", "POST", "PUT", "DELETE", "PATCH"})
+        assert targets == {
+            "GET": "http://catch-all.example",
+            "POST": "http://post-only.example",
+            "PUT": "http://catch-all.example",
+        }
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
 def test_add_subpath_route_for_an_unrelated_prefix_leaves_the_route_order_untouched():
     """
     A runtime-added configured route under a prefix no loaded feature claims must
@@ -3183,7 +3222,13 @@ async def test_update_pass_through_endpoint_preserves_auth_false():
 
 
 @pytest.mark.asyncio
-async def test_update_pass_through_endpoint_explicit_null_clears_a_field_and_omitted_fields_keep_stored_values():
+@pytest.mark.parametrize(
+    "cleared",
+    [pytest.param(("timeout", "methods"), id="timeout-and-methods"), pytest.param(("guardrails",), id="guardrails")],
+)
+async def test_update_pass_through_endpoint_explicit_null_clears_a_field_and_omitted_fields_keep_stored_values(
+    cleared: tuple[str, ...],
+):
     from litellm.proxy._types import ConfigFieldInfo, PassThroughGenericEndpoint
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
         InitPassThroughEndpointHelpers,
@@ -3216,8 +3261,7 @@ async def test_update_pass_through_endpoint_explicit_null_clears_a_field_and_omi
                     "id": None,
                     "path": "/slow-upstream",
                     "target": "http://slow.example/api",
-                    "timeout": None,
-                    "methods": None,
+                    **dict.fromkeys(cleared),
                 }
             ),
             request=MagicMock(spec=Request),
@@ -3226,16 +3270,90 @@ async def test_update_pass_through_endpoint_explicit_null_clears_a_field_and_omi
 
         persisted: Final = mock_update_config.call_args[1]["data"].field_value[0]
         registered: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
-            route="/slow-upstream", method="POST"
+            route="/slow-upstream", method="GET"
         )
 
-    assert {key: persisted[key] for key in stored_endpoint} == {
-        **stored_endpoint,
-        "timeout": None,
-        "methods": None,
-    }
+    expected: Final = {**stored_endpoint, **dict.fromkeys(cleared)}
+    assert {key: persisted[key] for key in stored_endpoint} == expected
     assert registered is not None
-    assert registered["passthrough_params"]["timeout"] is None
+    assert {key: registered["passthrough_params"][key] for key in ("timeout", "guardrails")} == {
+        key: expected[key] for key in ("timeout", "guardrails")
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_methods", "edited_methods", "timeout_by_method"),
+    [
+        pytest.param(["POST"], None, {"GET": None, "POST": None}, id="widened"),
+        pytest.param(None, ["POST"], {"GET": "unrouted", "POST": None}, id="narrowed"),
+    ],
+)
+async def test_update_pass_through_endpoint_serves_new_methods_and_settings_on_the_saving_worker_at_once(
+    stored_methods: list[str] | None, edited_methods: list[str] | None, timeout_by_method: dict[str, object]
+):
+    from litellm.proxy._types import ConfigFieldInfo, PassThroughGenericEndpoint
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        InitPassThroughEndpointHelpers,
+        update_pass_through_endpoints,
+    )
+
+    with (
+        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
+        patch("litellm.proxy.proxy_server.update_config_general_settings"),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes", {}),
+    ):
+        InitPassThroughEndpointHelpers.add_exact_path_route(
+            app=FastAPI(),
+            path="/slow-upstream",
+            target="http://slow.example/api",
+            custom_headers=None,
+            forward_headers=None,
+            merge_query_params=None,
+            dependencies=None,
+            cost_per_request=None,
+            endpoint_id="slow-upstream",
+            methods=stored_methods,
+            timeout=30.0,
+        )
+        mock_get_config.return_value = ConfigFieldInfo(
+            field_name="pass_through_endpoints",
+            field_value=[
+                {
+                    "id": "slow-upstream",
+                    "path": "/slow-upstream",
+                    "target": "http://slow.example/api",
+                    "timeout": 30.0,
+                    "methods": stored_methods,
+                }
+            ],
+        )
+
+        await update_pass_through_endpoints(
+            endpoint_id="slow-upstream",
+            data=PassThroughGenericEndpoint.model_validate(
+                {
+                    "path": "/slow-upstream",
+                    "target": "http://slow.example/api",
+                    "timeout": None,
+                    "methods": edited_methods,
+                }
+            ),
+            request=MagicMock(spec=Request),
+            user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+        )
+
+        served: Final = {
+            method: InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+                route="/slow-upstream", method=method
+            )
+            for method in timeout_by_method
+        }
+
+    assert {
+        method: "unrouted" if route is None else route["passthrough_params"]["timeout"]
+        for method, route in served.items()
+    } == timeout_by_method
 
 
 @pytest.mark.asyncio

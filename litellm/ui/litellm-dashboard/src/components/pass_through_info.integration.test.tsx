@@ -228,6 +228,18 @@ describe("pass_through_info update payload", () => {
     expect(lastPayload().methods).toBeNull();
   });
 
+  it("sends guardrails null when every stored guardrail is removed", async () => {
+    const user = setup();
+    renderView({ ...endpoint, guardrails: { "pii-mask": null } });
+    await openEditForm(user);
+
+    await user.click(await screen.findByRole("button", { name: "Clear all" }));
+    await save(user);
+
+    await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
+    expect(lastPayload().guardrails).toBeNull();
+  });
+
   it("rounds cost_per_request to two decimals", async () => {
     const user = setup();
     renderView();

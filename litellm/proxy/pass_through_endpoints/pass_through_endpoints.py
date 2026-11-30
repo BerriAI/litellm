@@ -4538,6 +4538,14 @@ class InitPassThroughEndpointHelpers:
             verbose_proxy_logger.debug("Removed pass-through route from registry: %s", key)
 
     @staticmethod
+    def drop_registry_entries_of_endpoint(endpoint_id: str) -> None:
+        stale_keys: Final = tuple(
+            key for key, value in _registered_pass_through_routes.items() if value["endpoint_id"] == endpoint_id
+        )
+        for key in stale_keys:
+            del _registered_pass_through_routes[key]
+
+    @staticmethod
     def _llm_api_routes_of_route(route_info: Mapping[str, object]) -> tuple[str, ...]:
         path: Final = route_info.get("path")
         if not isinstance(path, str):
@@ -5192,6 +5200,8 @@ async def update_pass_through_endpoints(
     _custom_headers: dict[str, object] | None = updated_endpoint.headers or {}
     _custom_headers = await set_env_variables_in_header(custom_headers=_custom_headers)
 
+    registry_endpoint_id: Final = updated_endpoint.id or endpoint_id or ""
+    InitPassThroughEndpointHelpers.drop_registry_entries_of_endpoint(registry_endpoint_id)
     route_app: Final = _request_app(request)
     if updated_endpoint.include_subpath:
         InitPassThroughEndpointHelpers.add_subpath_route(
@@ -5203,7 +5213,7 @@ async def update_pass_through_endpoints(
             merge_query_params=None,
             dependencies=None,
             cost_per_request=updated_endpoint.cost_per_request,
-            endpoint_id=updated_endpoint.id or endpoint_id or "",
+            endpoint_id=registry_endpoint_id,
             guardrails=getattr(updated_endpoint, "guardrails", None),
             methods=updated_endpoint.methods,
             default_query_params=updated_endpoint.default_query_params,
@@ -5220,7 +5230,7 @@ async def update_pass_through_endpoints(
             merge_query_params=None,
             dependencies=None,
             cost_per_request=updated_endpoint.cost_per_request,
-            endpoint_id=updated_endpoint.id or endpoint_id or "",
+            endpoint_id=registry_endpoint_id,
             guardrails=getattr(updated_endpoint, "guardrails", None),
             methods=updated_endpoint.methods,
             default_query_params=updated_endpoint.default_query_params,
