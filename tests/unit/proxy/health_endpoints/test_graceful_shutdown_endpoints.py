@@ -392,6 +392,29 @@ def test_drain_endpoint_holds_for_min_seconds_from_the_environment(client, enabl
     assert time.monotonic() - start >= 2.0
 
 
+@pytest.mark.asyncio
+async def test_a_second_drain_call_returns_with_the_first_after_min_seconds(enable_drain_with_token, monkeypatch):
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "10")
+    app = FastAPI()
+    app.include_router(router)
+    app.add_middleware(InFlightRequestsMiddleware)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        start = time.monotonic()
+
+        async def drain_after(delay: float) -> tuple[httpx.Response, float]:
+            await asyncio.sleep(delay)
+            response = await client.get("/health/drain", headers={"X-Drain-Token": "secret-123"})
+            return response, time.monotonic() - start
+
+        (first, first_at), (second, second_at) = await asyncio.gather(drain_after(0), drain_after(1))
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json() == second.json()
+    assert 2.0 <= first_at < 5.0
+    assert 2.0 <= second_at < 5.0
+
+
 def test_drain_with_token_from_env_var(client, enable_drain, no_database, monkeypatch):
     monkeypatch.setenv("DRAIN_ENDPOINT_TOKEN", "env-token")
     resp = client.get("/health/drain")

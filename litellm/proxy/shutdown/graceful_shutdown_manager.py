@@ -70,7 +70,8 @@ class GracefulShutdownManager:
 
     _is_shutting_down: bool = False
     _shutdown_started_at: float | None = None
-    _drain_performed: bool = False
+    _drain_task: asyncio.Task[int] | None = None
+    _waiting_drain_callers: int = 0
     _sigterm_handler: Callable[[int, FrameType | None], None] | None = None
     _open_kept_alive_responses: int = 0
     _last_kept_alive_response_ended_at: float | None = None
@@ -91,7 +92,7 @@ class GracefulShutdownManager:
         if raw is None:
             return DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
         value: Final = _parse_float(raw)
-        if value is not None:
+        if value is not None and not math.isnan(value):
             return value
         verbose_proxy_logger.warning(
             "GRACEFUL_SHUTDOWN_TIMEOUT=%r is not a number; using default %ss",
@@ -199,13 +200,17 @@ class GracefulShutdownManager:
         """
         Poll the in-flight request counter until it reaches the drain target and
         ``min_seconds`` no longer holds the drain, or until ``timeout`` seconds
-        elapse.
+        elapse. A second ``exclude_self`` call while the drain is running waits
+        for that drain and returns the same count. Any later call, and a call
+        without ``exclude_self`` once a drain started, returns 0 at once, so the
+        lifespan teardown after a ``/health/drain`` does not wait a second window.
 
         Args:
             timeout: Max seconds to wait. Defaults to the remaining shutdown budget.
             exclude_self: When the caller is itself an in-flight HTTP request
-                (the /health/drain endpoint), set this so the caller's own
-                request is not counted as outstanding work.
+                (the /health/drain endpoint), set this so waiting drain calls
+                are excluded from the in-flight target and join an in-progress
+                drain instead of returning 0.
             count_fn: Source of the current in-flight count. Defaults to the
                 live ``InFlightRequestsMiddleware`` counter; injectable for tests.
             poll_interval: Seconds between counter polls.
@@ -220,37 +225,64 @@ class GracefulShutdownManager:
         Returns:
             Number of requests that drained while waiting (>= 0).
         """
-        # A preStop /health/drain hook and the lifespan SIGTERM handler both
-        # drain; once one has run, the other must not wait again, otherwise the
-        # effective window is 2x the timeout and terminationGracePeriodSeconds
-        # has to be doubled to avoid a mid-drain SIGKILL.
-        if cls._drain_performed:
+        existing: Final = cls._drain_task
+        if existing is not None and (not exclude_self or existing.done()):
             return 0
-        cls._drain_performed = True
+        drain: Final = existing or cls._store_drain(
+            asyncio.create_task(
+                cls._run_drain(
+                    timeout=cls.remaining(clock=clock) if timeout is None else timeout,
+                    count_fn=get_in_flight_requests if count_fn is None else count_fn,
+                    poll_interval=poll_interval,
+                    log_interval=log_interval,
+                    min_seconds=min_seconds,
+                    clock=clock,
+                    sleep=sleep,
+                )
+            )
+        )
+        if exclude_self:
+            cls._waiting_drain_callers += 1
+        try:
+            return await asyncio.shield(drain)
+        finally:
+            if exclude_self:
+                cls._waiting_drain_callers -= 1
 
-        if timeout is None:
-            timeout = cls.remaining(clock=clock)
-        if count_fn is None:
-            count_fn = get_in_flight_requests
+    @classmethod
+    def _store_drain(cls, drain: asyncio.Task[int]) -> asyncio.Task[int]:
+        cls._drain_task = drain
+        return drain
 
-        # The /health/drain HTTP request flows through InFlightRequestsMiddleware
-        # and so counts itself; treat <=1 as "drained" in that case.
-        target: Final = 1 if exclude_self else 0
-
+    @classmethod
+    async def _run_drain(
+        cls,
+        *,
+        timeout: float,
+        count_fn: Callable[[], int],
+        poll_interval: float,
+        log_interval: float,
+        min_seconds: float,
+        clock: Callable[[], float],
+        sleep: Callable[[float], Awaitable[None]],
+    ) -> int:
         start: Final = clock()
+        initial_target: Final = cls._waiting_drain_callers
         initial: Final = count_fn()
-        last_log = start
+        initial_other: Final = max(0, initial - initial_target)
+        last_log = start  # rebind-ok: updated each time drain_waiting is logged
 
         if timeout <= 0:
-            return max(0, initial - target)
+            return initial_other
 
         drain_start: Final = start if cls._shutdown_started_at is None else cls._shutdown_started_at
 
         while True:
+            target = cls._waiting_drain_callers
             current = count_fn()
             now = clock()
             if current <= target and not cls._held_by_minimum(min_seconds, drain_start, now):
-                drained = max(0, initial - current)
+                drained = max(0, initial_other - max(0, current - target))
                 verbose_proxy_logger.info(
                     "graceful_shutdown_complete drained_requests=%s elapsed_s=%.2f",
                     drained,
@@ -267,7 +299,7 @@ class GracefulShutdownManager:
                     elapsed,
                     timeout,
                 )
-                return max(0, initial - current)
+                return max(0, initial_other - max(0, current - target))
 
             if now - last_log >= log_interval:
                 verbose_proxy_logger.info(
@@ -295,7 +327,8 @@ class GracefulShutdownManager:
         """Reset state. Intended for use in tests."""
         cls._is_shutting_down = False
         cls._shutdown_started_at = None
-        cls._drain_performed = False
+        cls._drain_task = None
+        cls._waiting_drain_callers = 0
         cls._open_kept_alive_responses = 0
         cls._last_kept_alive_response_ended_at = None
 
