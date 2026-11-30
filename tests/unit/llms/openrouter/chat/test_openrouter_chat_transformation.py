@@ -1329,6 +1329,55 @@ async def test_openrouter_sdk_retry_bills_the_failed_attempt() -> None:
     assert payload["response_cost"] == pytest.approx(0.003)
 
 
+def test_reasoning_details_hoisted_from_provider_specific_fields_on_replay() -> None:
+    reasoning_details = [{"type": "reasoning.text", "text": "thinking", "signature": "SIG123", "index": 0}]
+    messages = [
+        {"role": "user", "content": "what is the weather?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
+            "provider_specific_fields": {"reasoning_details": reasoning_details, "reasoning": "thinking"},
+        },
+        {"role": "tool", "tool_call_id": "tc1", "content": "sunny"},
+    ]
+
+    result = OpenrouterConfig().transform_request(
+        model="anthropic/claude-sonnet-4",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assistant_msg = next(m for m in result["messages"] if m["role"] == "assistant")
+    assert assistant_msg.get("reasoning_details") == reasoning_details
+
+
+def test_reasoning_details_not_overwritten_when_already_set_on_message() -> None:
+    existing = [{"type": "reasoning.text", "text": "already here", "signature": "SIG_ORIG", "index": 0}]
+    provider_details = [{"type": "reasoning.text", "text": "from psf", "signature": "SIG_PSF", "index": 0}]
+    messages = [
+        {
+            "role": "assistant",
+            "content": "hi",
+            "reasoning_details": existing,
+            "provider_specific_fields": {"reasoning_details": provider_details},
+        }
+    ]
+
+    result = OpenrouterConfig().transform_request(
+        model="anthropic/claude-sonnet-4",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assistant_msg = next(m for m in result["messages"] if m["role"] == "assistant")
+    assert assistant_msg.get("reasoning_details") == existing
+
+
 def test_mid_stream_error_chunk_keeps_the_provider_fields() -> None:
     from litellm.litellm_core_utils.exception_mapping_utils import exception_type
     from litellm.proxy.common_utils.openai_error_payload import relayed_provider_specific_fields
