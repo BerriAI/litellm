@@ -3,6 +3,7 @@
 
 use std::future::Future;
 
+use litellm_domain::ids::{ApiKeyId, OrgId, TeamId, UserId};
 use litellm_domain::money::Money;
 
 use crate::tenancy::TenancyError;
@@ -24,11 +25,18 @@ pub struct BalanceRow {
     pub adjustments: Money,
 }
 
+/// Where a user may read its own balances: everywhere, or in these organizations and teams.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BalanceReach {
+    pub all: bool,
+    pub orgs: Vec<OrgId>,
+    pub teams: Vec<TeamId>,
+}
+
 pub trait BudgetReadRepo: Send + Sync {
     /// The accounts of `(scope_kind, scope_id)` whose period contains now (UTC), every period
-    /// type and resource included, ordered by period and resource.
-    /// `resource_kind` keeps only the accounts of that resource kind (`Some("-")`: the owner's own
-    /// budget, no resource).
+    /// type and resource included, ordered by period and resource. `resource_kind` keeps only
+    /// the accounts of that resource kind (`Some("-")`: the owner's own budget, no resource).
     fn current_balances(
         &self,
         scope_kind: &str,
@@ -36,10 +44,19 @@ pub trait BudgetReadRepo: Send + Sync {
         resource_kind: Option<&str>,
     ) -> impl Future<Output = Result<Vec<BalanceRow>, TenancyError>> + Send;
 
-    /// The current accounts of the user's own scopes: its memberships and the keys it owns.
+    /// The current accounts of the user's own scopes (its memberships and the keys it owns) that
+    /// lie in the organizations and teams `reach` names.
     fn current_balances_of_user(
         &self,
-        user: litellm_domain::ids::UserId,
+        user: UserId,
+        reach: &BalanceReach,
+        resource_kind: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<BalanceRow>, TenancyError>> + Send;
+
+    /// The current accounts of one key's own scope (its lineage root) and nothing else.
+    fn current_balances_of_key(
+        &self,
+        key: ApiKeyId,
         resource_kind: Option<&str>,
     ) -> impl Future<Output = Result<Vec<BalanceRow>, TenancyError>> + Send;
 }

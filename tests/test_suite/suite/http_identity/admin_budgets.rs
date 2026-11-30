@@ -142,14 +142,13 @@ async fn scope_me_lists_only_the_callers_own_accounts_and_resource_kind_filters(
     let rig = AdminRig::new("budgets_scope_me").await;
     rig.bootstrap().await;
     let alice = rig.browser_with("alice@example.test", None, false).await;
-    // A team account is nobody's "own"; the user's own accounts are those of its memberships and keys.
+    // A user holding no role that reads spend is refused; a team account is nobody's "own".
     account(&rig).await;
-    let own = alice
+    let refused = alice
         .get("/admin/v1/budget-balances?scope=me")
         .send(&rig.app)
         .await;
-    assert_eq!(own.status(), StatusCode::OK);
-    assert!(body_json(own).await["items"].as_array().unwrap().is_empty());
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     let membership = sqlx::query_scalar::<_, uuid::Uuid>(
         "INSERT INTO memberships (id, user_id, org_id, team_id, role)
          SELECT $1, u.id, $2, $3, 'member' FROM users u WHERE u.email = 'alice@example.test' RETURNING id",

@@ -86,13 +86,14 @@ impl KeyAdminRepo for PgKeyAdminRepo {
         after: Option<ApiKeyId>,
         limit: u32,
     ) -> Result<Vec<KeyRow>, KeyError> {
-        let (platform, orgs, teams, own_user, own_teams) = match scope {
-            VisibleScope::Platform => (true, vec![], vec![], None, vec![]),
+        let (platform, orgs, teams, own_user, own_teams, projects) = match scope {
+            VisibleScope::Platform => (true, vec![], vec![], None, vec![], vec![]),
             VisibleScope::Orgs(orgs) => (
                 false,
                 ids(orgs.iter().map(|o| o.ulid())),
                 vec![],
                 None,
+                vec![],
                 vec![],
             ),
             VisibleScope::Teams(teams) => (
@@ -101,6 +102,15 @@ impl KeyAdminRepo for PgKeyAdminRepo {
                 ids(teams.iter().map(|t| t.ulid())),
                 None,
                 vec![],
+                vec![],
+            ),
+            VisibleScope::Projects(projects) => (
+                false,
+                vec![],
+                vec![],
+                None,
+                vec![],
+                ids(projects.iter().map(|p| p.ulid())),
             ),
             VisibleScope::Own { user, teams } => (
                 false,
@@ -108,8 +118,14 @@ impl KeyAdminRepo for PgKeyAdminRepo {
                 vec![],
                 Some(to_uuid(user.ulid())),
                 ids(teams.iter().map(|t| t.ulid())),
+                vec![],
             ),
-            VisibleScope::Scoped { orgs, teams, own } => (
+            VisibleScope::Scoped {
+                orgs,
+                teams,
+                projects,
+                own,
+            } => (
                 false,
                 ids(orgs.iter().map(|o| o.ulid())),
                 ids(teams.iter().map(|t| t.ulid())),
@@ -117,6 +133,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
                 own.as_ref()
                     .map(|(_, teams)| ids(teams.iter().map(|t| t.ulid())))
                     .unwrap_or_default(),
+                ids(projects.iter().map(|p| p.ulid())),
             ),
             VisibleScope::Nothing => return Ok(Vec::new()),
         };
@@ -135,6 +152,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
                       origin, version, deleted_at IS NOT NULL AS "deleted!"
                  FROM api_keys
                 WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3)
+                       OR project_id = ANY($12)
                        OR (owner_user_id = $4 AND team_id = ANY($5)))
                   AND (deleted_at IS NOT NULL) = $6
                   AND ($7::text IS NULL OR name ILIKE $7 OR key_prefix ILIKE $7)
@@ -154,7 +172,8 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             filter.project.map(|p| to_uuid(p.ulid())),
             filter.owner.map(|u| to_uuid(u.ulid())),
             after.map(|a| to_uuid(a.ulid())),
-            i64::from(limit)
+            i64::from(limit),
+            &projects
         )
         .fetch_all(&self.pool)
         .await

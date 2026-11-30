@@ -3,14 +3,15 @@
 //! amount and nothing else. Authorization uses the target read from the owner's rows, and the
 //! request's idempotency claim is taken in the ledger's own transaction.
 
-use litellm_domain::authz::{Action, AdminResource, Caller, Decision, Target, authorize};
+use litellm_domain::admin::{VisibleScope, visible_scope};
+use litellm_domain::authz::{Action, AdminResource, Caller, Decision, KeyScope, Target, authorize};
 use litellm_domain::ids::{ApiKeyId, EndUserId, MembershipId, OrgId, ProjectId, TeamId, UserId};
 use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{BudgetPeriod, LimitScope, ScopeKind, period_start};
 use litellm_domain::money::Money;
 pub use litellm_ports::billing::AdjustOutcome;
 use litellm_ports::billing::{BillingError, BillingRepo};
-use litellm_ports::budgets::{BalanceRow, BudgetReadRepo};
+use litellm_ports::budgets::{BalanceReach, BalanceRow, BudgetReadRepo};
 use litellm_ports::clock::Clock;
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
 use litellm_ports::tenancy::{Actor, LimitTarget, TenancyRepo};
@@ -74,6 +75,41 @@ fn owner_of(kind: ScopeKind, id: &str) -> Result<Option<LimitTarget>, AdminFailu
     })
 }
 
+/// Where a session may read its own budgets: the self-read of `spend:read` through
+/// [`visible_scope`], nothing when no grant allows it.
+fn self_read_reach(actor: &Actor) -> Result<BalanceReach, AdminFailure> {
+    let reach = match visible_scope(&actor.subject, AdminResource::Spend) {
+        VisibleScope::Platform => BalanceReach {
+            all: true,
+            ..BalanceReach::default()
+        },
+        VisibleScope::Orgs(orgs) => BalanceReach {
+            orgs: orgs.into_iter().collect(),
+            ..BalanceReach::default()
+        },
+        VisibleScope::Teams(teams) => BalanceReach {
+            teams: teams.into_iter().collect(),
+            ..BalanceReach::default()
+        },
+        VisibleScope::Own { teams, .. } => BalanceReach {
+            teams: teams.into_iter().collect(),
+            ..BalanceReach::default()
+        },
+        VisibleScope::Scoped {
+            orgs, teams, own, ..
+        } => BalanceReach {
+            all: false,
+            orgs: orgs.into_iter().collect(),
+            teams: teams
+                .into_iter()
+                .chain(own.into_iter().flat_map(|(_, teams)| teams))
+                .collect(),
+        },
+        VisibleScope::Projects(_) | VisibleScope::Nothing => return Err(AdminFailure::Forbidden),
+    };
+    Ok(reach)
+}
+
 fn acting_user(actor: &Actor) -> Result<UserId, AdminFailure> {
     match actor.subject.caller {
         Caller::Session { user }
@@ -130,18 +166,37 @@ impl<B: BillingRepo, V: BudgetReadRepo, R: TenancyRepo, C: Clock> BudgetAdmin<B,
     }
 
     /// The current balances of one owner (`spend:read` at the owner).
-    /// The caller's own accounts (`scope=me`): the budgets of its memberships and of the keys it
-    /// owns. Any signed-in user may ask; the rows are the user's own.
+    /// The caller's own accounts (`scope=me`), after an explicit self-read authorization
+    /// (`spend:read`, design §8.11.8 gives `M` the read of its own scopes):
+    /// - a console session reads its own membership and key accounts, only in the organizations and
+    ///   teams where one of its grants allows it;
+    /// - an API key reads its own scope and nothing else, and only with the `admin:read` scope;
+    /// - an external principal and the master key are refused: the design gives them no
+    ///   budgets of their own.
     pub async fn my_balances(
         &self,
         actor: &Actor,
         resource_kind: Option<&str>,
     ) -> Result<Vec<BalanceRow>, AdminFailure> {
-        let user = acting_user(actor)?;
-        self.reads
-            .current_balances_of_user(user, resource_kind)
-            .await
-            .map_err(super::scope::failure)
+        match &actor.subject.caller {
+            Caller::Session { user } => {
+                let reach = self_read_reach(actor)?;
+                self.reads
+                    .current_balances_of_user(*user, &reach, resource_kind)
+                    .await
+                    .map_err(super::scope::failure)
+            }
+            Caller::Key { key, scopes, .. } => {
+                if !scopes.contains(&KeyScope::AdminRead) {
+                    return Err(AdminFailure::Forbidden);
+                }
+                self.reads
+                    .current_balances_of_key(*key, resource_kind)
+                    .await
+                    .map_err(super::scope::failure)
+            }
+            Caller::External { .. } | Caller::MasterKey => Err(AdminFailure::Forbidden),
+        }
     }
 
     pub async fn balances(

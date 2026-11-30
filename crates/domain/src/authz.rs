@@ -914,9 +914,11 @@ fn team_admin_allows(action: &Action) -> bool {
 
 fn project_admin_allows(action: &Action) -> bool {
     match action {
-        Action::Read(r) | Action::Write(r) => {
-            matches!(r, AdminResource::Keys | AdminResource::Limits)
-        }
+        Action::Read(r) => matches!(
+            r,
+            AdminResource::Keys | AdminResource::Limits | AdminResource::Projects
+        ),
+        Action::Write(r) => matches!(r, AdminResource::Keys | AdminResource::Limits),
         Action::RotateKey | Action::ClaimKey => true,
         Action::Inference
         | Action::Mcp
