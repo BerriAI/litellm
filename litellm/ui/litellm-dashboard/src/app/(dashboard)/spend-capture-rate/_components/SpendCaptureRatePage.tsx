@@ -1,9 +1,9 @@
 "use client";
 
 import type { ParseKeys } from "i18next";
-import { Scale } from "lucide-react";
-import { parseAsFloat, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
-import { useMemo } from "react";
+import { ChevronDown, ChevronRight, Clock, Scale } from "lucide-react";
+import { parseAsFloat, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
+import { Fragment, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -21,36 +21,41 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { cn } from "@/lib/cva.config";
 import { proxyAdminTierRoles } from "@/utils/roles";
 import {
   CAPTURE_RATE_PROVIDERS,
   CAPTURE_RATE_PROVIDER_NAMES,
+  DEFAULT_SETTLE_DAYS,
   DEFAULT_THRESHOLD,
-  captureRateStatus,
+  WINDOW_PRESETS,
+  dailyChartRows,
   dayStatus,
   defaultWindow,
+  finalTotals,
   formatRate,
+  formatSignedUsd,
   formatUsd,
-  spendGap,
+  lastFinalDay,
+  overallTotals,
+  pendingDays,
   toCaptureRateQuery,
   type CaptureRateProvider,
   type CaptureRateReport,
   type CaptureRateStatus,
+  type ProviderOutcome,
+  type ReconciledTotals,
 } from "./captureRate";
+import { ReconciliationChart } from "./ReconciliationChart";
 import { useSpendCaptureRate } from "./useSpendCaptureRate";
 
 const FILTERS = {
-  provider: parseAsStringLiteral(CAPTURE_RATE_PROVIDERS).withDefault("openai"),
   start: parseAsString,
   end: parseAsString,
   threshold: parseAsFloat.withDefault(DEFAULT_THRESHOLD),
   upper: parseAsFloat,
+  settle: parseAsInteger.withDefault(DEFAULT_SETTLE_DAYS),
 };
-
-const PROVIDER_ITEMS = CAPTURE_RATE_PROVIDERS.map((provider) => ({
-  value: provider,
-  label: CAPTURE_RATE_PROVIDER_NAMES[provider],
-}));
 
 const STATUS_LABELS: Record<CaptureRateStatus, ParseKeys> = {
   healthy: "spendCaptureRate.status.healthy",
@@ -59,10 +64,16 @@ const STATUS_LABELS: Record<CaptureRateStatus, ParseKeys> = {
   no_bill: "spendCaptureRate.status.noBill",
 };
 
-const GAP_LABELS: Record<"under" | "over", ParseKeys> = {
-  under: "spendCaptureRate.summary.gapUnder",
-  over: "spendCaptureRate.summary.gapOver",
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const differenceClass = (difference: number): string => {
+  if (difference > 0) return "text-destructive";
+  return difference < 0 ? "text-success" : "";
 };
+
+interface ProviderState extends ProviderOutcome {
+  error: string | null;
+  totals: ReconciledTotals | null;
+}
 
 function StatusBadge({ status }: { status: CaptureRateStatus }) {
   const { t } = useTranslation();
@@ -70,78 +81,168 @@ function StatusBadge({ status }: { status: CaptureRateStatus }) {
   return <Badge variant={flagged ? "destructive" : "secondary"}>{t(STATUS_LABELS[status])}</Badge>;
 }
 
-function Summary({ report }: { report: CaptureRateReport }) {
+function SummaryCard({
+  label,
+  total,
+  note,
+  tone,
+  states,
+  value,
+}: {
+  label: string;
+  total: string;
+  note: string;
+  tone?: string;
+  states: readonly ProviderState[];
+  value: (totals: ReconciledTotals) => { text: string; className?: string };
+}) {
   const { t } = useTranslation();
-  const gap = spendGap(report);
-  const cards = [
-    { label: t("spendCaptureRate.summary.captureRate"), value: formatRate(report.capture_rate) },
-    { label: t("spendCaptureRate.summary.captured"), value: formatUsd(report.captured_spend) },
-    { label: t("spendCaptureRate.summary.billed"), value: formatUsd(report.provider_spend) },
-    { label: t(GAP_LABELS[gap.direction]), value: gap.amount },
-  ];
   return (
-    <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-      {cards.map((card, index) => (
-        <Card key={card.label}>
-          <CardHeader>
-            <CardDescription>{card.label}</CardDescription>
-            <CardTitle className="text-2xl tabular-nums">{card.value}</CardTitle>
-          </CardHeader>
-          {index === 0 && (
-            <CardContent>
-              <StatusBadge status={captureRateStatus(report)} />
-            </CardContent>
-          )}
-        </Card>
-      ))}
-    </div>
+    <Card aria-label={label}>
+      <CardHeader>
+        <CardDescription className="text-xs uppercase tracking-wide">{label}</CardDescription>
+        <CardTitle className={cn("text-2xl tabular-nums", tone)}>{total}</CardTitle>
+        <p className={cn("text-xs text-muted-foreground", tone)}>{note}</p>
+      </CardHeader>
+      <CardContent>
+        <ul className="space-y-1 border-t pt-2 text-xs">
+          {states.map(({ provider, totals }) => {
+            const cell = totals === null ? null : value(totals);
+            return (
+              <li key={provider} className="flex items-center justify-between gap-3">
+                <span className={cn(cell === null && "text-muted-foreground")}>
+                  {CAPTURE_RATE_PROVIDER_NAMES[provider]}
+                </span>
+                {cell === null ? (
+                  <span className="italic text-muted-foreground">{t("spendCaptureRate.summary.notConnected")}</span>
+                ) : (
+                  <span className={cn("font-medium tabular-nums", cell.className)}>{cell.text}</span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </CardContent>
+    </Card>
   );
 }
 
-function DailyTable({ report }: { report: CaptureRateReport }) {
+function ProviderRows({
+  state,
+  report,
+  totals,
+  finalDay,
+}: {
+  state: ProviderState;
+  report: CaptureRateReport;
+  totals: ReconciledTotals;
+  finalDay: string;
+}) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const name = CAPTURE_RATE_PROVIDER_NAMES[state.provider];
+  const Chevron = open ? ChevronDown : ChevronRight;
   return (
-    <Table>
-      <TableHeader>
-        <TableRow>
-          <TableHead>{t("spendCaptureRate.table.date")}</TableHead>
-          <TableHead className={NUMERIC_CELL_CLASS}>{t("spendCaptureRate.summary.captured")}</TableHead>
-          <TableHead className={NUMERIC_CELL_CLASS}>{t("spendCaptureRate.summary.billed")}</TableHead>
-          <TableHead className={NUMERIC_CELL_CLASS}>{t("spendCaptureRate.summary.captureRate")}</TableHead>
-          <TableHead>{t("spendCaptureRate.table.status")}</TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {report.days.map((day) => (
-          <TableRow key={day.date}>
-            <TableCell>{day.date}</TableCell>
-            <TableCell className={NUMERIC_CELL_CLASS}>{formatUsd(day.captured_spend)}</TableCell>
-            <TableCell className={NUMERIC_CELL_CLASS}>{formatUsd(day.provider_spend)}</TableCell>
-            <TableCell className={NUMERIC_CELL_CLASS}>{formatRate(day.capture_rate)}</TableCell>
-            <TableCell>
-              <StatusBadge status={dayStatus(day.capture_rate, report.threshold, report.upper_threshold)} />
-            </TableCell>
-          </TableRow>
-        ))}
-      </TableBody>
-    </Table>
+    <>
+      <TableRow className="font-medium">
+        <TableCell>
+          <button
+            type="button"
+            className="flex items-center gap-1"
+            aria-expanded={open}
+            aria-label={t("spendCaptureRate.table.toggleDays", { provider: name })}
+            onClick={() => setOpen(!open)}
+          >
+            <Chevron className="size-4" />
+            {name}
+          </button>
+        </TableCell>
+        <TableCell className={NUMERIC_CELL_CLASS}>{formatUsd(totals.tracked)}</TableCell>
+        <TableCell className={NUMERIC_CELL_CLASS}>{formatUsd(totals.billed)}</TableCell>
+        <TableCell className={cn(NUMERIC_CELL_CLASS, differenceClass(totals.difference))}>
+          {formatSignedUsd(totals.difference)}
+        </TableCell>
+        <TableCell className={NUMERIC_CELL_CLASS}>{formatRate(totals.rate)}</TableCell>
+        <TableCell>
+          <StatusBadge status={dayStatus(totals.rate, report.threshold, report.upper_threshold)} />
+        </TableCell>
+      </TableRow>
+      {open &&
+        [...report.days].reverse().map((day) => {
+          const pending = day.date > finalDay;
+          const difference = day.provider_spend - day.captured_spend;
+          return (
+            <TableRow key={day.date} className={cn(pending && "text-muted-foreground")}>
+              <TableCell className="pl-10">
+                {day.date}
+                {pending && <span className="ml-2 text-xs italic">{t("spendCaptureRate.table.notFinal")}</span>}
+              </TableCell>
+              <TableCell className={NUMERIC_CELL_CLASS}>{formatUsd(day.captured_spend)}</TableCell>
+              <TableCell className={NUMERIC_CELL_CLASS}>{formatUsd(day.provider_spend)}</TableCell>
+              {pending ? (
+                <TableCell colSpan={3} className="text-right italic">
+                  {t("spendCaptureRate.table.pending")}
+                </TableCell>
+              ) : (
+                <>
+                  <TableCell className={cn(NUMERIC_CELL_CLASS, differenceClass(difference))}>
+                    {formatSignedUsd(difference)}
+                  </TableCell>
+                  <TableCell className={NUMERIC_CELL_CLASS}>{formatRate(day.capture_rate)}</TableCell>
+                  <TableCell>
+                    <StatusBadge status={dayStatus(day.capture_rate, report.threshold, report.upper_threshold)} />
+                  </TableCell>
+                </>
+              )}
+            </TableRow>
+          );
+        })}
+    </>
   );
 }
 
 export default function SpendCaptureRatePage() {
   const { t } = useTranslation();
   const { userRole } = useAuthorized();
-  const initial = useMemo(() => defaultWindow(new Date()), []);
+  const now = useMemo(() => new Date(), []);
+  const initial = useMemo(() => defaultWindow(now), [now]);
   const [filters, setFilters] = useQueryStates(FILTERS);
   const start = filters.start ?? initial.start;
   const end = filters.end ?? initial.end;
+  const settleDays = Math.max(0, filters.settle);
+  const finalDay = lastFinalDay(now, settleDays);
   const query = toCaptureRateQuery({ ...filters, start, end });
-  const providerName = CAPTURE_RATE_PROVIDER_NAMES[filters.provider];
-  const { data: report, isLoading, error } = useSpendCaptureRate(query);
+  const openai = useSpendCaptureRate("openai", query);
+  const bedrock = useSpendCaptureRate("bedrock", query);
+  const azure = useSpendCaptureRate("azure", query);
+  const results: Record<CaptureRateProvider, typeof openai> = { openai, bedrock, azure };
   const numberOrNull = (value: string) => (value === "" ? null : Number(value));
 
   if (!proxyAdminTierRoles.includes(userRole || ""))
     return <p className="text-sm text-muted-foreground">{t("spendCaptureRate.page.adminOnly")}</p>;
+
+  const states: ProviderState[] = CAPTURE_RATE_PROVIDERS.map((provider) => {
+    const { data: report, error } = results[provider];
+    return {
+      provider,
+      report,
+      error: error === null ? null : errorText(error),
+      totals: report === undefined ? null : finalTotals(report, finalDay),
+    };
+  });
+  const loading = CAPTURE_RATE_PROVIDERS.some((provider) => results[provider].isLoading);
+  const connected = states.filter((state) => state.report !== undefined);
+  const overall = overallTotals(connected, finalDay);
+  const pending = pendingDays(start, end, finalDay);
+  const preset = WINDOW_PRESETS.find((days) => {
+    const window = defaultWindow(now, days);
+    return window.start === start && window.end === end;
+  });
+  const presetItems = WINDOW_PRESETS.map((days) => ({
+    value: String(days),
+    label: t("spendCaptureRate.filters.lastDays", { count: days }),
+  }));
+  const through = t("spendCaptureRate.summary.through", { day: end < finalDay ? end : finalDay });
 
   return (
     <div className="contents text-sm">
@@ -150,23 +251,23 @@ export default function SpendCaptureRatePage() {
           <Scale />
           {t("spendCaptureRate.page.title")}
         </PageHeaderTitle>
-        <PageHeaderDescription>
-          {t("spendCaptureRate.page.description", { provider: providerName })}
-        </PageHeaderDescription>
+        <PageHeaderDescription>{t("spendCaptureRate.page.description")}</PageHeaderDescription>
       </PageHeader>
       <div className="flex flex-wrap items-end gap-4">
         <div className="space-y-1">
-          <Label htmlFor="capture-rate-provider">{t("spendCaptureRate.filters.provider")}</Label>
+          <Label htmlFor="capture-rate-window">{t("spendCaptureRate.filters.window")}</Label>
           <Select
-            items={PROVIDER_ITEMS}
-            value={filters.provider}
-            onValueChange={(value: CaptureRateProvider | null) => void setFilters({ provider: value })}
+            items={presetItems}
+            value={preset === undefined ? null : String(preset)}
+            onValueChange={(value) => {
+              if (value !== null) void setFilters(defaultWindow(now, Number(value)));
+            }}
           >
-            <SelectTrigger id="capture-rate-provider" className="w-44">
-              <SelectValue />
+            <SelectTrigger id="capture-rate-window" className="w-40">
+              <SelectValue placeholder={t("spendCaptureRate.filters.customWindow")} />
             </SelectTrigger>
             <SelectContent>
-              {PROVIDER_ITEMS.map((item) => (
+              {presetItems.map((item) => (
                 <SelectItem key={item.value} value={item.value}>
                   {item.label}
                 </SelectItem>
@@ -180,6 +281,7 @@ export default function SpendCaptureRatePage() {
             id="capture-rate-start"
             type="date"
             value={start}
+            max={end}
             onChange={(event) => void setFilters({ start: event.target.value || null })}
           />
         </div>
@@ -189,7 +291,21 @@ export default function SpendCaptureRatePage() {
             id="capture-rate-end"
             type="date"
             value={end}
+            min={start}
             onChange={(event) => void setFilters({ end: event.target.value || null })}
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="capture-rate-settle">{t("spendCaptureRate.filters.settle")}</Label>
+          <Input
+            id="capture-rate-settle"
+            type="number"
+            min={0}
+            max={30}
+            step={1}
+            className="w-28"
+            value={filters.settle}
+            onChange={(event) => void setFilters({ settle: numberOrNull(event.target.value) })}
           />
         </div>
         <div className="space-y-1">
@@ -200,6 +316,7 @@ export default function SpendCaptureRatePage() {
             min={0.01}
             max={1}
             step={0.01}
+            className="w-28"
             value={filters.threshold}
             onChange={(event) => void setFilters({ threshold: numberOrNull(event.target.value) })}
           />
@@ -211,25 +328,108 @@ export default function SpendCaptureRatePage() {
             type="number"
             min={1.01}
             step={0.01}
+            className="w-28"
             placeholder={t("spendCaptureRate.filters.upperPlaceholder")}
             value={filters.upper ?? ""}
             onChange={(event) => void setFilters({ upper: numberOrNull(event.target.value) })}
           />
         </div>
       </div>
-      <p className="text-xs text-muted-foreground">{t("spendCaptureRate.page.lagNote")}</p>
       {query === null && <p className="text-destructive">{t("spendCaptureRate.page.invalidFilters")}</p>}
-      {isLoading && <p>{t("spendCaptureRate.page.loading")}</p>}
-      {error !== null && (
-        <p role="alert" className="text-destructive">
-          {t("spendCaptureRate.page.loadFailed")}
-          {error instanceof Error ? error.message : String(error)}
+      {pending !== null && (
+        <p role="status" className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3">
+          <Clock className="mt-0.5 size-4 shrink-0" />
+          <span>
+            <strong>{t("spendCaptureRate.page.pendingTitle", pending)}</strong>{" "}
+            {t("spendCaptureRate.page.pendingNote", { count: settleDays, day: finalDay })}
+          </span>
         </p>
       )}
-      {query !== null && report !== undefined && (
+      {loading && <p>{t("spendCaptureRate.page.loading")}</p>}
+      {query !== null && !loading && (
         <>
-          <Summary report={report} />
-          <DailyTable report={report} />
+          <div className="grid gap-4 lg:grid-cols-3">
+            <SummaryCard
+              label={t("spendCaptureRate.summary.billed")}
+              total={formatUsd(overall.billed)}
+              note={through}
+              states={states}
+              value={(totals) => ({ text: formatUsd(totals.billed) })}
+            />
+            <SummaryCard
+              label={t("spendCaptureRate.summary.captured")}
+              total={formatUsd(overall.tracked)}
+              note={through}
+              states={states}
+              value={(totals) => ({ text: formatUsd(totals.tracked) })}
+            />
+            <SummaryCard
+              label={t("spendCaptureRate.summary.difference")}
+              total={formatSignedUsd(overall.difference)}
+              note={t(
+                overall.difference < 0 ? "spendCaptureRate.summary.gapOver" : "spendCaptureRate.summary.gapUnder",
+              )}
+              tone={differenceClass(overall.difference)}
+              states={states}
+              value={(totals) => ({
+                text: formatSignedUsd(totals.difference),
+                className: differenceClass(totals.difference),
+              })}
+            />
+          </div>
+          {connected.length > 0 && (
+            <Card>
+              <CardHeader>
+                <CardTitle>{t("spendCaptureRate.chart.title")}</CardTitle>
+                <CardDescription>{t("spendCaptureRate.chart.description")}</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <ReconciliationChart
+                  rows={dailyChartRows(connected, finalDay)}
+                  providers={connected.map((state) => state.provider)}
+                />
+              </CardContent>
+            </Card>
+          )}
+          <Card>
+            <CardHeader>
+              <CardTitle>{t("spendCaptureRate.table.title")}</CardTitle>
+              <CardDescription>{t("spendCaptureRate.table.description")}</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("spendCaptureRate.table.provider")}</TableHead>
+                    <TableHead className={NUMERIC_CELL_CLASS}>{t("spendCaptureRate.summary.captured")}</TableHead>
+                    <TableHead className={NUMERIC_CELL_CLASS}>{t("spendCaptureRate.summary.billed")}</TableHead>
+                    <TableHead className={NUMERIC_CELL_CLASS}>{t("spendCaptureRate.summary.difference")}</TableHead>
+                    <TableHead className={NUMERIC_CELL_CLASS}>{t("spendCaptureRate.summary.captureRate")}</TableHead>
+                    <TableHead>{t("spendCaptureRate.table.status")}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {states.map((state) => (
+                    <Fragment key={state.provider}>
+                      {state.report !== undefined && state.totals !== null ? (
+                        <ProviderRows state={state} report={state.report} totals={state.totals} finalDay={finalDay} />
+                      ) : (
+                        <TableRow>
+                          <TableCell className="font-medium text-muted-foreground">
+                            {CAPTURE_RATE_PROVIDER_NAMES[state.provider]}
+                          </TableCell>
+                          <TableCell colSpan={5} className="text-muted-foreground">
+                            <span className="italic">{t("spendCaptureRate.summary.notConnected")}</span>
+                            {state.error !== null && <span role="alert">{`: ${state.error}`}</span>}
+                          </TableCell>
+                        </TableRow>
+                      )}
+                    </Fragment>
+                  ))}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
         </>
       )}
     </div>

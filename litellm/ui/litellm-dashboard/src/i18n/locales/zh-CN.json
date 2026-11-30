@@ -16809,20 +16809,23 @@
   "spendCaptureRate": {
     "filters": {
       "end": "最后一个 UTC 日",
-      "provider": "提供商",
       "start": "第一个 UTC 日",
       "threshold": "低于此比率时告警",
       "upper": "高于此比率时告警",
-      "upperPlaceholder": "关闭"
+      "upperPlaceholder": "关闭",
+      "window": "范围",
+      "customWindow": "自定义",
+      "lastDays_other": "最近 {{count}} 天",
+      "settle": "结算天数"
     },
     "page": {
       "adminOnly": "成本对账仅对代理管理员开放",
-      "description": "LiteLLM 记录的 {{provider}} 支出除以 {{provider}} 在相同 UTC 日期的账单金额。比率低于下限表示有请求绕过 LiteLLM 到达提供商，或成本追踪丢失了支出。比率高于上限表示 LiteLLM 的定价高于账单",
+      "description": "按 UTC 日对比每个提供商的账单与 LiteLLM 记录的支出",
       "invalidFilters": "请选择不晚于结束日的开始日、介于 0 和 1 之间的下限，以及大于 1 的上限",
-      "lagNote": "提供商账单结算较晚，因此最近几天的数值可能偏低；Amazon Bedrock 需要 2 到 3 天。默认范围截至昨天",
-      "loadFailed": "无法加载对账结果：",
       "loading": "正在读取提供商账单...",
-      "title": "成本对账"
+      "title": "成本对账",
+      "pendingNote_other": "提供商账单大约需要 {{count}} 天才能最终确定，因此卡片、差额和提供商合计仅涵盖截至 {{day}} 的日期",
+      "pendingTitle_other": "{{first}} 至 {{last}} 尚未计入。"
     },
     "status": {
       "above": "高于账单",
@@ -16831,15 +16834,31 @@
       "noBill": "无账单"
     },
     "summary": {
-      "billed": "提供商账单",
+      "billed": "账单金额",
       "captureRate": "捕获率",
       "captured": "LiteLLM 记录",
-      "gapOver": "记录高于账单",
-      "gapUnder": "已计费但未记录"
+      "difference": "差额",
+      "gapOver": "LiteLLM 记录高于账单",
+      "gapUnder": "账单高于 LiteLLM 记录",
+      "notConnected": "未连接",
+      "through": "截至 {{day}}"
+    },
+    "chart": {
+      "title": "账单与 LiteLLM 记录对比",
+      "description": "柱形：LiteLLM 每天按提供商记录的支出。折线：账单金额。下方：差额。颜色较浅的日期尚未最终确定",
+      "billed": "账单金额",
+      "tracked": "LiteLLM 记录 · {{provider}}",
+      "differenceNote": "高于零：提供商账单高于 LiteLLM 记录。低于零：LiteLLM 记录更多",
+      "difference": "账单减去 LiteLLM 记录"
     },
     "table": {
-      "date": "日期 (UTC)",
-      "status": "状态"
+      "title": "按提供商",
+      "description": "提供商合计仅涵盖已最终确定的日期，与上方卡片一致。展开提供商可查看每日明细",
+      "provider": "提供商",
+      "status": "状态",
+      "notFinal": "未最终确定",
+      "pending": "待定",
+      "toggleDays": "显示 {{provider}} 的每日明细"
     }
   },
   "telemetry": {

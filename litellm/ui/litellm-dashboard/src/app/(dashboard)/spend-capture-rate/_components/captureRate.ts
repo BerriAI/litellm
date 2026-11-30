@@ -12,10 +12,14 @@ export const CAPTURE_RATE_PROVIDER_NAMES: Record<CaptureRateProvider, string> = 
 export type CaptureRateStatus = "healthy" | "below" | "above" | "no_bill";
 
 export const DEFAULT_THRESHOLD = 0.9;
-const DEFAULT_WINDOW_DAYS = 7;
+export const DEFAULT_SETTLE_DAYS = 2;
+export const DEFAULT_WINDOW_DAYS = 30;
+export const WINDOW_PRESETS = [7, 30, 90] as const;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const utcDay = (date: Date): string => date.toISOString().slice(0, 10);
+const shiftDay = (day: string, days: number): string =>
+  utcDay(new Date(Date.parse(`${day}T00:00:00Z`) + days * DAY_MS));
 
 export const isUtcDay = (value: string): boolean => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -23,19 +27,14 @@ export const isUtcDay = (value: string): boolean => {
   return Number.isFinite(date.getTime()) && utcDay(date) === value;
 };
 
-export const defaultWindow = (now: Date): { start: string; end: string } => {
-  const end = new Date(now.getTime() - DAY_MS);
-  return { start: utcDay(new Date(end.getTime() - (DEFAULT_WINDOW_DAYS - 1) * DAY_MS)), end: utcDay(end) };
+/** The `days` UTC days ending today. */
+export const defaultWindow = (now: Date, days: number = DEFAULT_WINDOW_DAYS): { start: string; end: string } => {
+  const end = utcDay(now);
+  return { start: shiftDay(end, 1 - days), end };
 };
 
-export const captureRateStatus = (
-  report: Pick<CaptureRateReport, "capture_rate" | "below_threshold" | "above_threshold">,
-): CaptureRateStatus => {
-  if (report.capture_rate === null) return "no_bill";
-  if (report.below_threshold) return "below";
-  if (report.above_threshold) return "above";
-  return "healthy";
-};
+/** The last UTC day whose provider bill has settled. */
+export const lastFinalDay = (now: Date, settleDays: number): string => shiftDay(utcDay(now), -settleDays);
 
 export const dayStatus = (rate: number | null, threshold: number, upperThreshold: number | null): CaptureRateStatus => {
   if (rate === null) return "no_bill";
@@ -49,9 +48,64 @@ export const formatRate = (rate: number | null): string => (rate === null ? "-" 
 export const formatUsd = (value: number): string =>
   `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-export const spendGap = (report: Pick<CaptureRateReport, "captured_spend" | "provider_spend">) => {
-  const untracked = report.provider_spend - report.captured_spend;
-  return { direction: untracked < 0 ? ("over" as const) : ("under" as const), amount: formatUsd(Math.abs(untracked)) };
+/** Signed dollars, e.g. `+$12.00` when the provider billed more than LiteLLM tracked. */
+export const formatSignedUsd = (value: number): string => `${value < 0 ? "-" : "+"}${formatUsd(Math.abs(value))}`;
+
+export interface ProviderOutcome {
+  provider: CaptureRateProvider;
+  /** Absent while the bill cannot be read, e.g. the provider has no billing access configured. */
+  report?: CaptureRateReport;
+}
+
+export interface ReconciledTotals {
+  tracked: number;
+  billed: number;
+  /** Billed minus tracked: positive when the provider billed more than LiteLLM tracked. */
+  difference: number;
+  rate: number | null;
+}
+
+const totalsOf = (days: readonly { captured_spend: number; provider_spend: number }[]): ReconciledTotals => {
+  const tracked = days.reduce((sum, day) => sum + day.captured_spend, 0);
+  const billed = days.reduce((sum, day) => sum + day.provider_spend, 0);
+  return { tracked, billed, difference: billed - tracked, rate: billed > 0 ? tracked / billed : null };
+};
+
+/** Totals over the settled days only, so a bill that is still filling in does not read as a gap. */
+export const finalTotals = (report: CaptureRateReport, finalDay: string): ReconciledTotals =>
+  totalsOf(report.days.filter((day) => day.date <= finalDay));
+
+export const overallTotals = (outcomes: readonly ProviderOutcome[], finalDay: string): ReconciledTotals =>
+  totalsOf(outcomes.flatMap(({ report }) => report?.days.filter((day) => day.date <= finalDay) ?? []));
+
+export const pendingDays = (
+  start: string,
+  end: string,
+  finalDay: string,
+): { first: string; last: string; count: number } | null => {
+  if (end <= finalDay) return null;
+  const first = start > finalDay ? start : shiftDay(finalDay, 1);
+  return { first, last: end, count: (Date.parse(end) - Date.parse(first)) / DAY_MS + 1 };
+};
+
+export type DailyChartRow = { date: string; pending: boolean; billed: number; difference: number | null } & Partial<
+  Record<CaptureRateProvider, number>
+>;
+
+/** One row per UTC day: tracked spend per connected provider, the summed bill, and billed minus tracked. */
+export const dailyChartRows = (outcomes: readonly ProviderOutcome[], finalDay: string): DailyChartRow[] => {
+  const rows = new Map<string, DailyChartRow>();
+  for (const { provider, report } of outcomes) {
+    for (const day of report?.days ?? []) {
+      const pending = day.date > finalDay;
+      const row = rows.get(day.date) ?? { date: day.date, pending, billed: 0, difference: pending ? null : 0 };
+      row[provider] = day.captured_spend;
+      row.billed += day.provider_spend;
+      if (row.difference !== null) row.difference += day.provider_spend - day.captured_spend;
+      rows.set(day.date, row);
+    }
+  }
+  return [...rows.values()].sort((a, b) => a.date.localeCompare(b.date));
 };
 
 export interface CaptureRateQuery {
@@ -63,17 +117,15 @@ export interface CaptureRateQuery {
 }
 
 export const toCaptureRateQuery = (input: {
-  provider: CaptureRateProvider;
   start: string;
   end: string;
   threshold: number;
   upper: number | null;
-}): CaptureRateQuery | null => {
+}): Omit<CaptureRateQuery, "provider"> | null => {
   if (!isUtcDay(input.start) || !isUtcDay(input.end) || input.start > input.end) return null;
   if (!(input.threshold > 0 && input.threshold <= 1)) return null;
   if (input.upper !== null && !(input.upper > 1)) return null;
   return {
-    provider: input.provider,
     start_date: input.start,
     end_date: input.end,
     threshold: input.threshold,

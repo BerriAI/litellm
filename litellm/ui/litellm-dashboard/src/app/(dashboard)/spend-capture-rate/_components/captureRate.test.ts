@@ -1,17 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
-  captureRateStatus,
   dayStatus,
   defaultWindow,
   formatRate,
   isUtcDay,
-  spendGap,
+  finalTotals,
+  dailyChartRows,
+  lastFinalDay,
+  overallTotals,
+  pendingDays,
+  formatSignedUsd,
+  type CaptureRateReport,
   toCaptureRateQuery,
 } from "./captureRate";
 
 describe("defaultWindow", () => {
-  it("covers the seven UTC days that end yesterday", () => {
-    expect(defaultWindow(new Date("2026-03-02T00:30:00Z"))).toEqual({ start: "2026-02-23", end: "2026-03-01" });
+  it("covers the thirty UTC days that end today, or the asked number of days", () => {
+    expect(defaultWindow(new Date("2026-03-02T00:30:00Z"))).toEqual({ start: "2026-02-01", end: "2026-03-02" });
+    expect(defaultWindow(new Date("2026-03-02T00:30:00Z"), 7)).toEqual({ start: "2026-02-24", end: "2026-03-02" });
   });
 });
 
@@ -23,17 +29,6 @@ describe("isUtcDay", () => {
     ["", false],
   ])("%s -> %s", (value, expected) => {
     expect(isUtcDay(value)).toBe(expected);
-  });
-});
-
-describe("captureRateStatus", () => {
-  it.each([
-    [{ capture_rate: null, below_threshold: false, above_threshold: false }, "no_bill"],
-    [{ capture_rate: 0.5, below_threshold: true, above_threshold: false }, "below"],
-    [{ capture_rate: 1.4, below_threshold: false, above_threshold: true }, "above"],
-    [{ capture_rate: 0.97, below_threshold: false, above_threshold: false }, "healthy"],
-  ] as const)("%o -> %s", (report, expected) => {
-    expect(captureRateStatus(report)).toBe(expected);
   });
 });
 
@@ -58,10 +53,10 @@ describe("formatRate", () => {
 });
 
 describe("toCaptureRateQuery", () => {
-  const valid = { provider: "bedrock" as const, start: "2026-03-01", end: "2026-03-07", threshold: 0.9, upper: null };
+  const valid = { start: "2026-03-01", end: "2026-03-07", threshold: 0.9, upper: null };
 
   it("leaves the upper bound out when it is off and sends it when set", () => {
-    const expected = { provider: "bedrock", start_date: "2026-03-01", end_date: "2026-03-07", threshold: 0.9 };
+    const expected = { start_date: "2026-03-01", end_date: "2026-03-07", threshold: 0.9 };
     expect(toCaptureRateQuery(valid)).toEqual(expected);
     expect(toCaptureRateQuery({ ...valid, upper: 1.1 })?.upper_threshold).toBe(1.1);
   });
@@ -78,12 +73,66 @@ describe("toCaptureRateQuery", () => {
   });
 });
 
-describe("spendGap", () => {
-  it("reports untracked billed dollars as an under gap", () => {
-    expect(spendGap({ captured_spend: 1860, provider_spend: 1925 })).toEqual({ direction: "under", amount: "$65.00" });
+const report = (days: [string, number, number][]): CaptureRateReport =>
+  ({
+    days: days.map(([date, captured_spend, provider_spend]) => ({ date, captured_spend, provider_spend })),
+  }) as CaptureRateReport;
+
+describe("settled-day totals", () => {
+  const openai = report([
+    ["2026-03-01", 90, 100],
+    ["2026-03-02", 50, 40],
+    ["2026-03-03", 30, 5],
+  ]);
+  const azure = report([
+    ["2026-03-01", 10, 10],
+    ["2026-03-03", 20, 0],
+  ]);
+  const outcomes = [
+    { provider: "openai" as const, report: openai },
+    { provider: "bedrock" as const },
+    { provider: "azure" as const, report: azure },
+  ];
+
+  it("counts the last settled day as today minus the settle days", () => {
+    expect(lastFinalDay(new Date("2026-03-04T10:00:00Z"), 2)).toBe("2026-03-02");
   });
 
-  it("reports tracked dollars above the bill as an over gap with a positive amount", () => {
-    expect(spendGap({ captured_spend: 645, provider_spend: 570 })).toEqual({ direction: "over", amount: "$75.00" });
+  it("leaves days after the last settled day out of a provider's totals", () => {
+    expect(finalTotals(openai, "2026-03-02")).toMatchObject({ tracked: 140, billed: 140, rate: 1 });
+    expect(finalTotals(azure, "2026-02-28")).toMatchObject({ billed: 0, rate: null });
+  });
+
+  it("sums the connected providers and skips the ones without a report", () => {
+    expect(overallTotals(outcomes, "2026-03-02")).toMatchObject({ tracked: 150, billed: 150, difference: 0 });
+  });
+
+  it("names the unsettled days inside the window, or none when the window ends earlier", () => {
+    expect(pendingDays("2026-03-01", "2026-03-04", "2026-03-02")).toEqual({
+      first: "2026-03-03",
+      last: "2026-03-04",
+      count: 2,
+    });
+    expect(pendingDays("2026-03-04", "2026-03-04", "2026-03-02")).toEqual({
+      first: "2026-03-04",
+      last: "2026-03-04",
+      count: 1,
+    });
+    expect(pendingDays("2026-03-01", "2026-03-02", "2026-03-02")).toBeNull();
+  });
+
+  it("builds one chart row per day with no difference for unsettled days", () => {
+    expect(dailyChartRows(outcomes, "2026-03-02")).toEqual([
+      { date: "2026-03-01", pending: false, openai: 90, azure: 10, billed: 110, difference: 10 },
+      { date: "2026-03-02", pending: false, openai: 50, billed: 40, difference: -10 },
+      { date: "2026-03-03", pending: true, openai: 30, azure: 20, billed: 5, difference: null },
+    ]);
+  });
+});
+
+describe("formatSignedUsd", () => {
+  it("signs the amount", () => {
+    expect(formatSignedUsd(65)).toBe("+$65.00");
+    expect(formatSignedUsd(-75)).toBe("-$75.00");
   });
 });
