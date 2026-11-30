@@ -9233,3 +9233,53 @@ def test_a_resumed_turn_that_repeats_a_shortened_call_from_history_gets_the_orig
         TOOL_CALLS_CACHE.delete_cache(key="call_again")
     calls: Final = [item for item in response.output if item.type == "function_call"]
     assert [(call.name, call.namespace) for call in calls] == [(_RESUMED_TOOL, _RESUMED_NAMESPACE)]
+
+
+_SLICED_RESPONSES_INPUT: Final = cast(
+    ResponseInputParam,
+    [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_file",
+                    "file_data": "data:application/pdf;base64,JVBERg==",
+                    "document_metadata": {"start_page": 2, "end_page": 3},
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:audio/wav;base64,c291bmQ=",
+                    "audio_metadata": {"start_offset": "60s", "end_offset": "90s"},
+                },
+            ],
+        }
+    ],
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "keeps_slices"),
+    [
+        ("gemini-4-argon", "gemini", True),
+        ("gemini-4-argon", "vertex_ai", True),
+        ("mistral-large-latest", "mistral", False),
+        ("llama-3.3-70b-versatile", "groq", False),
+        ("claude-sonnet-5-5", "vertex_ai", False),
+    ],
+)
+def test_responses_bridge_sends_gemini_slice_fields_only_to_gemini_models(
+    model: str, custom_llm_provider: str, keeps_slices: bool
+) -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=_SLICED_RESPONSES_INPUT,
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
+    )
+    file_part, image_part = request["messages"][0]["content"]
+    assert file_part["file"]["file_data"] == "data:application/pdf;base64,JVBERg=="
+    assert image_part["image_url"]["url"] == "data:audio/wav;base64,c291bmQ="
+    assert ("document_metadata" in file_part["file"], "audio_metadata" in image_part["image_url"]) == (
+        keeps_slices,
+        keeps_slices,
+    )

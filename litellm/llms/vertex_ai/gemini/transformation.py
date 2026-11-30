@@ -162,6 +162,9 @@ def _convert_detail_to_media_resolution_enum(
     return None
 
 
+_HONORED_IN_VERTEX_USER_MESSAGES: Final = frozenset({"detail", "video_metadata"})
+
+
 def vertex_supported_media_source(
     source: GeminiMediaSource,
     *,
@@ -186,10 +189,20 @@ def vertex_supported_media_source(
     ignored: Final = tuple(name for name, is_set in settings if is_set)
     if ignored and not drop_params:
         location: Final = " inside a tool result" if in_tool_result else ""
+        honored_in_user_message: Final = (
+            in_tool_result
+            and not video_metadata.get("content_layers")
+            and set(ignored) <= _HONORED_IN_VERTEX_USER_MESSAGES
+        )
+        fixes: Final = (
+            "Move the media to a user message, use a gemini/ model"
+            if honored_in_user_message
+            else "Use a gemini/ model"
+        )
         raise litellm.BadRequestError(
             message=(
                 f"Vertex ignores {', '.join(ignored)} on media{location}. "
-                "Use a gemini/ model, remove them, or set drop_params=True."
+                f"{fixes}, remove them, or set drop_params=True."
             ),
             model=model or "",
             llm_provider=custom_llm_provider,

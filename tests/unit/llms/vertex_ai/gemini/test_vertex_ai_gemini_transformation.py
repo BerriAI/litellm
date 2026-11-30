@@ -3662,6 +3662,37 @@ def test_convert_tool_response_with_url_image(content_type: str, nested: bool) -
     )
 
 
+@respx.mock
+@pytest.mark.parametrize(
+    ("mime_type", "slice_fields", "gemini_slice"),
+    [
+        ("audio/mpeg", {"audio_metadata": _AUDIO_SLICE}, {"audio_metadata": _GEMINI_AUDIO_SLICE}),
+        (
+            "video/mp4",
+            {"video_metadata": {"start_offset": "5s", "content_layers": ["FRAMES"]}},
+            {"video_metadata": {"startOffset": "5s", "contentLayers": ["FRAMES"]}},
+        ),
+    ],
+)
+def test_sync_https_download_keeps_the_slice_of_an_image_url_part(
+    mime_type: str, slice_fields: dict[str, object], gemini_slice: dict[str, object]
+) -> None:
+    media_url: Final = "https://8.8.8.8/interview-recording"
+    respx.get(media_url).mock(return_value=httpx.Response(200, content=b"media", headers={"content-type": mime_type}))
+    messages: Final = cast(
+        list[AllMessageValues],
+        [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": media_url, "format": mime_type, **slice_fields}}],
+            }
+        ],
+    )
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-4-argon")
+    inline: Final = {"inline_data": {"data": base64.b64encode(b"media").decode(), "mime_type": mime_type}}
+    assert result == [{"role": "user", "parts": [{**inline, **gemini_slice}, {"text": " "}]}]
+
+
 def _assistant_with_image(url: str) -> Message:
     return Message(
         role="assistant",

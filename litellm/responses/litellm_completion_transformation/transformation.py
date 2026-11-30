@@ -341,15 +341,8 @@ def _valid_content_type(content_type: str) -> ValidChatCompletionMessageContentT
 _AUDIO_PART_ADAPTER: Final = TypeAdapter(ChatCompletionAudioObject)
 _IMAGE_URL_ADAPTER: Final = TypeAdapter(S3MediaImageUrlObject)
 _FILE_ADAPTER: Final = TypeAdapter(_ResponsesFile)
-_RESPONSES_FILE_KEYS: Final = (
-    "file_data",
-    "filename",
-    "detail",
-    "video_metadata",
-    "document_metadata",
-    "spreadsheet_metadata",
-    "audio_metadata",
-)
+_GEMINI_SLICE_KEYS: Final = frozenset({"document_metadata", "spreadsheet_metadata", "audio_metadata"})
+_RESPONSES_FILE_KEYS: Final = ("file_data", "filename", "detail", "video_metadata", *sorted(_GEMINI_SLICE_KEYS))
 _MessageT = TypeVar("_MessageT")
 _MediaT = TypeVar("_MediaT")
 _InputItemT = TypeVar("_InputItemT")
@@ -1142,6 +1135,39 @@ def _message_fields(message: object) -> Mapping[str, object] | None:
     return _STR_KEY_DICT_ADAPTER.validate_python(message) if isinstance(message, dict) else None
 
 
+def _chat_config_reads_gemini_slices(chat_config: object) -> bool:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    return isinstance(chat_config, VertexGeminiConfig)
+
+
+def _media_without_gemini_slices(media: object) -> object:
+    fields: Final = as_str_mapping(media)
+    return media if fields is None else {key: value for key, value in fields.items() if key not in _GEMINI_SLICE_KEYS}
+
+
+def _part_without_gemini_slices(part: object) -> object:
+    fields: Final = as_str_mapping(part)
+    media_key: Final = None if fields is None else fields.get("type")
+    if fields is None or media_key not in ("file", "image_url"):
+        return part
+    return {**fields, media_key: _media_without_gemini_slices(fields.get(media_key))}
+
+
+def _without_gemini_slices(message: _MessageT) -> _MessageT:
+    fields: Final = _message_fields(message)
+    content: Final = None if fields is None else fields.get("content")
+    if fields is None or not isinstance(content, list):
+        return message
+    return cast(  # cast-ok: the same message with Gemini-only slice fields removed from its media parts
+        _MessageT,
+        {
+            **fields,
+            "content": [_part_without_gemini_slices(part) for part in _OBJECT_LIST_ADAPTER.validate_python(content)],
+        },
+    )
+
+
 def _without_tool_block_marks(message: _MessageT) -> _MessageT:
     fields: Final = _message_fields(message)
     if fields is None:
@@ -1607,8 +1633,9 @@ class LiteLLMCompletionResponsesConfig:
         )
         if malformed_field_error is not None:
             raise malformed_field_error
+        reads_gemini_slices: Final = _chat_config_reads_gemini_slices(_resolved_chat_config(model, custom_llm_provider))
         bridged_messages: Final = [
-            *converted_messages,
+            *(converted_messages if reads_gemini_slices else map(_without_gemini_slices, converted_messages)),
             *empty_user_turn_for_model_turn_end(
                 input[-1] if isinstance(input, list) and input else None,
                 converted_messages,

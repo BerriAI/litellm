@@ -3049,6 +3049,52 @@ def test_vertex_tool_result_media_settings_are_a_bad_request_since_vertex_ignore
     assert (excinfo.value.llm_provider, excinfo.value.model) == ("vertex_ai", "gemini-3.8-flash")
 
 
+_MOVE_TO_USER_MESSAGE: Final = "Move the media to a user message, use a gemini/ model"
+
+
+@pytest.mark.parametrize(
+    ("media", "fixes"),
+    [
+        pytest.param(
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "detail": "high"}},
+            _MOVE_TO_USER_MESSAGE,
+            id="video-detail",
+        ),
+        pytest.param(
+            {
+                "type": "file",
+                "file": {"file_data": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+            },
+            _MOVE_TO_USER_MESSAGE,
+            id="video-offsets",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {
+                    "url": "data:video/mp4;base64,AAAAGGZ0eXA=",
+                    "video_metadata": {"start_offset": "5s", "content_layers": ["AUDIO"]},
+                },
+            },
+            "Use a gemini/ model",
+            id="video-content-layers",
+        ),
+        pytest.param(
+            {"type": "file", "file": {"file_data": "data:audio/mpeg;base64,c291bmQ=", "audio_metadata": _SOUND_SLICE}},
+            "Use a gemini/ model",
+            id="audio-slice",
+        ),
+    ],
+)
+def test_vertex_tool_result_refusal_suggests_a_user_message_only_when_vertex_honors_the_settings_there(
+    media: dict[str, object], fixes: str
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match=re.escape(f"inside a tool result. {fixes}, remove them")):
+        convert_to_gemini_tool_call_result(
+            _tool_result_with(media), None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash"
+        )
+
+
 @pytest.mark.parametrize(
     ("media", "kept"),
     [
