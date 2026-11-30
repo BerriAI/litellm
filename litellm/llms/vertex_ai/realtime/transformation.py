@@ -18,9 +18,10 @@ Auth: OAuth2 Bearer token (not an API key).
 
 import json
 from collections.abc import Awaitable, Callable
-from typing import Final
+from typing import Final, Literal
 
 from litellm import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
 from litellm.llms.vertex_ai.audio_transcription.realtime_transformation import (
     VertexChirpRealtimeConfig,
@@ -28,6 +29,8 @@ from litellm.llms.vertex_ai.audio_transcription.realtime_transformation import (
 )
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+_LIVE_ENDPOINTS: Final = frozenset(("/v1/realtime", "/vertex_ai/live"))
 
 
 class VertexAIRealtimeConfig(GeminiRealtimeConfig):
@@ -50,6 +53,11 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
     @classmethod
     def _cost_map_provider_prefixes(cls) -> tuple[str, ...]:
         return ("vertex_ai", "gemini")
+
+    @classmethod
+    def health_check_mode(cls, model: str) -> Literal["realtime"] | None:
+        endpoints: Final = as_object_list(cls._model_cost_entry(model).get("supported_endpoints")) or ()
+        return "realtime" if endpoints and _LIVE_ENDPOINTS.issuperset(endpoints) else None
 
     # ------------------------------------------------------------------
     # URL
