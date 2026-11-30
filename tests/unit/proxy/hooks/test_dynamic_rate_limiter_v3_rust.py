@@ -25,6 +25,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PROXY_MaxParallelRequestsHandler_v3,
     claim_request_stash_for_data,
     estimate_request_tokens,
+    get_or_create_request_stash,
     no_max_tokens_output_floor,
     should_rate_limit,
 )
@@ -4339,11 +4340,11 @@ async def test_the_limiter_loads_and_admits_requests_without_redis_installed(
 
     await handler.async_pre_call_hook(_class_team("team-a"), DualCache(), {"model": "shared-model"}, "acompletion")
 
-    from litellm.proxy.hooks.parallel_request_limiter_v3 import get_or_create_request_stash
-
     response: Final = get_or_create_request_stash().rate_limit_response
     assert response is not None
     assert response["overall_code"] == "OK"
+    codes: Final = {status["descriptor_key"]: status["code"] for status in response["statuses"]}
+    assert codes.get("model_saturation_check") == "OK"
 
 
 @pytest.mark.asyncio
