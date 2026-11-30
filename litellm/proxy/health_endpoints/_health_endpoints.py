@@ -2330,7 +2330,7 @@ def _authorize_drain_request(request: Request) -> None:
             detail="No drain token configured: set general_settings.drain_endpoint_token or DRAIN_ENDPOINT_TOKEN",
         )
     supplied: Final = request.headers.get("x-drain-token") or ""
-    if not secrets.compare_digest(supplied.encode(), expected.encode()):
+    if not secrets.compare_digest(supplied.encode("latin-1"), expected.encode("utf-8", "surrogateescape")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing X-Drain-Token",

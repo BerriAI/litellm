@@ -349,6 +349,19 @@ def test_drain_with_token_configured_rejects_a_non_ascii_header(client, enable_d
     assert GracefulShutdownManager.is_shutting_down() is False
 
 
+def test_drain_with_a_non_ascii_token_configured_accepts_its_utf8_bytes(client, monkeypatch):
+    from litellm.proxy import proxy_server
+
+    token: Final = "sécret"
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"enable_drain_endpoint": True, "drain_endpoint_token": token}
+    )
+    resp: Final = client.get("/health/drain", headers={b"X-Drain-Token": token.encode()})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "drained"
+    assert GracefulShutdownManager.is_shutting_down() is True
+
+
 def test_drain_with_token_configured_accepts_correct_header(
     client, enable_drain_with_token
 ):
