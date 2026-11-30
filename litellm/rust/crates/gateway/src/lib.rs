@@ -187,11 +187,23 @@ pub(crate) async fn inference_over(
             )
             .collect(),
     );
+    #[cfg(feature = "python-logger")]
+    let python_logger = callbacks::registration::python_success_logger(config)
+        .map(|(name, path)| {
+            callbacks::python_logger::load(name, Some(path)).map_err(|source| Error::PythonLogger {
+                name: name.to_owned(),
+                source,
+            })
+        })
+        .transpose()?;
+    #[cfg(not(feature = "python-logger"))]
+    let python_logger = None;
     let callbacks = Callbacks::new(
         budget_check
             .iter()
             .map(BudgetCheck::registered)
             .chain(configured)
+            .chain(python_logger)
             .chain([key_limiter.registered()])
             .chain(spend_log.map(SpendLog::registered))
             .collect(),

@@ -1163,7 +1163,7 @@ def should_redact_message_logging(model_call_details: dict) -> bool:
 
 
 def redact_message_input_output_from_logging(
-    model_call_details: dict, result: object, input: object | None = None
+    model_call_details: dict[str, object], result: object, input: object | None = None
 ) -> object:
     """
     Removes messages, prompts, input, response from logging. This modifies the data in-place

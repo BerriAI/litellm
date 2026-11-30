@@ -28,7 +28,7 @@ use serde_json::{Map, Value};
 use super::{
     Registered,
     flushing::{BatchedSink, FlushSupervisor, SinkKey},
-    registration::{Batching, Registration, S3_LOG_READS, S3_LOG_SPELLINGS},
+    registration::{Batching, Registration, S3_LOG_SPELLINGS, STANDARD_LOG_READS},
 };
 use crate::{Error, Resources};
 
@@ -37,10 +37,6 @@ pub const PARAMS: &str = "s3_callback_params";
 /// The variable the sink's credentials fall back to for a web identity token, which it asks its
 /// host to resolve.
 pub const WEB_IDENTITY_TOKEN_VARIABLE: &str = "AWS_WEB_IDENTITY_TOKEN";
-/// The variable that renames the header a client passes an MCP credential in, which Python's
-/// `upstream_credential_headers` drops from the headers s3_v2 logs.
-const MCP_CLIENT_SIDE_AUTH_HEADER_VARIABLE: &str = "LITELLM_MCP_CLIENT_SIDE_AUTH_HEADER_NAME";
-
 /// How the gateway answers what the sink asks its host. Python counts a failed upload with
 /// `handle_callback_failure`, which only a Prometheus callback reads, and admit sends a config
 /// with one to Python. A web identity token is never asked for, since admit sends a config that
@@ -61,7 +57,7 @@ const DRAIN_WITHIN: Duration = Duration::from_secs(30);
 pub(crate) fn registration(environment: &Environment) -> Registration {
     Registration {
         spellings: S3_LOG_SPELLINGS,
-        reads: S3_LOG_READS,
+        reads: STANDARD_LOG_READS,
         batching: Some(Batching {
             every: Duration::from_secs(environment.s3_flush_interval_seconds().max(1)),
             drain_within: DRAIN_WITHIN,
@@ -118,8 +114,7 @@ const PYTHON_HOSTED: [&str; 3] = [
 
 /// What of the config's `s3_v2` settings only the Python host answers, named as the config
 /// spells it: `s3_v2` named more than once, params that are not a mapping, a param of
-/// [`PYTHON_HOSTED`], or, for a config that names `s3_v2`, a web identity token or a renamed MCP
-/// credential header the environment holds.
+/// [`PYTHON_HOSTED`], or, for a config that names `s3_v2`, a web identity token the environment holds.
 pub(crate) fn python_hosted(config: &Config, environment: &Environment) -> Option<Box<str>> {
     if named(config) > 1 {
         return Some("litellm_settings.callbacks".into());
@@ -134,23 +129,8 @@ pub(crate) fn python_hosted(config: &Config, environment: &Environment) -> Optio
     }) {
         return Some(format!("litellm_settings.{PARAMS}.{key}").into());
     }
-    let renamed_mcp_auth_header = environment
-        .litellm_mcp_client_side_auth_header_name
-        .as_deref()
-        .is_some_and(|name| !name.is_empty());
-    [
-        (
-            environment.aws_web_identity_token.is_some(),
-            WEB_IDENTITY_TOKEN_VARIABLE,
-        ),
-        (
-            renamed_mcp_auth_header,
-            MCP_CLIENT_SIDE_AUTH_HEADER_VARIABLE,
-        ),
-    ]
-    .into_iter()
-    .find(|(set, _)| named(config) == 1 && *set)
-    .map(|(_, variable)| variable.into())
+    (named(config) == 1 && environment.aws_web_identity_token.is_some())
+        .then(|| WEB_IDENTITY_TOKEN_VARIABLE.into())
 }
 
 /// What `S3Logger()` hands the sink of the constants litellm/constants.py reads from the
@@ -407,24 +387,6 @@ mod tests {
         };
         assert_eq!(
             python_hosted(&config(settings), &environment).as_deref(),
-            named
-        );
-    }
-
-    #[rstest]
-    #[case::renamed(Some("x-upstream-auth"), Some(MCP_CLIENT_SIDE_AUTH_HEADER_VARIABLE))]
-    #[case::set_empty(Some(""), None)]
-    #[case::unset(None, None)]
-    fn a_renamed_mcp_credential_header_sends_s3_v2_to_python(
-        #[case] header_name: Option<&str>,
-        #[case] named: Option<&str>,
-    ) {
-        let environment = Environment {
-            litellm_mcp_client_side_auth_header_name: header_name.map(str::to_owned),
-            ..Environment::default()
-        };
-        assert_eq!(
-            python_hosted(&config("  callbacks: [s3_v2]\n"), &environment).as_deref(),
             named
         );
     }

@@ -4,7 +4,10 @@
 //! models go in after, each reading a reference only where `_resolve_db_litellm_param` does, so
 //! `os.environ/` text a stored row holds anywhere else stays text.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use litellm_config::{
     Config, Value,
@@ -22,11 +25,39 @@ use crate::{ConfigEnvironment, Error, environ, environment_values, includes};
 /// The config file with every file its `include` names merged in, its `os.environ/` references
 /// not read yet. It holds whatever the file holds in plain text, so it has no `Debug`.
 #[derive(Clone)]
-pub struct Document(Value);
+pub struct Document {
+    value: Value,
+    file_success_logger: Option<(String, PathBuf)>,
+}
+
+fn local_success_logger(document: &Value) -> Option<&str> {
+    let entries = document
+        .get("litellm_settings")?
+        .get("success_callback")?
+        .as_sequence()?;
+    let [entry] = entries.as_slice() else {
+        return None;
+    };
+    let name = entry.as_str()?;
+    let identifier = |part: &str| {
+        let mut chars = part.chars();
+        chars
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    };
+    (name.contains('.') && name.split('.').all(identifier)).then_some(name)
+}
 
 impl Document {
     pub fn read(path: &Path) -> Result<Self, Error> {
-        includes::load(path).map(Self)
+        let value = includes::load(path)?;
+        let file_success_logger =
+            local_success_logger(&value).map(|name| (name.to_owned(), path.to_owned()));
+        Ok(Self {
+            value,
+            file_success_logger,
+        })
     }
 
     /// The typed config, with every `os.environ/` reference read through `secrets` and the
@@ -35,8 +66,8 @@ impl Document {
     /// variable.
     pub async fn resolve(self, secrets: SecretResolver) -> Result<Config, Error> {
         let process = secrets.environment();
-        let (document, _) = environ::resolve(self.0, secrets).await?;
-        typed(document, process)
+        let (document, _) = environ::resolve(self.value, secrets).await?;
+        typed(document, process, self.file_success_logger)
     }
 
     /// [`Self::resolve`] with `models` added to the model list and every model's named credential
@@ -50,7 +81,7 @@ impl Document {
         credentials: impl IntoIterator<Item = DbCredential>,
     ) -> Result<(Config, Box<[MissingCredential]>), Error> {
         let process = secrets.environment();
-        let (document, layered) = environ::resolve(self.0, secrets).await?;
+        let (document, layered) = environ::resolve(self.value, secrets).await?;
         let layered = &layered;
         let mut resolved = Vec::new();
         for model in models {
@@ -68,20 +99,29 @@ impl Document {
                 "a model calls a host its credential's oidc/ api_key is not bound to, so the key is left out and python answers the model"
             );
         }
-        Ok((typed(merged.document, process)?, merged.missing_credentials))
+        Ok((
+            typed(merged.document, process, self.file_success_logger)?,
+            merged.missing_credentials,
+        ))
     }
 
     /// The document with the stored settings rows under it, and the stored keys the file
     /// shadows.
     pub fn overlay(self, rows: &SettingsRows) -> (Self, Box<[Shadowed]>) {
-        let overlaid = settings::overlay(self.0, rows);
-        (Self(overlaid.document), overlaid.shadowed)
+        let overlaid = settings::overlay(self.value, rows);
+        (
+            Self {
+                value: overlaid.document,
+                ..self
+            },
+            overlaid.shadowed,
+        )
     }
 
     /// The keys of `section` and the value each holds, which after [`Self::overlay`] is the
     /// stored value when the file leaves the key unset.
     pub fn section(&self, section: &str) -> impl Iterator<Item = (&str, &Value)> {
-        self.0
+        self.value
             .get(section)
             .and_then(Value::as_mapping)
             .into_iter()
@@ -93,7 +133,7 @@ impl Document {
     /// [`Self::overlay`] is the stored value when the file leaves it unset.
     pub fn supported_db_objects(&self) -> SupportedDbObjects {
         SupportedDbObjects::written(
-            self.0
+            self.value
                 .get("general_settings")
                 .and_then(|general| general.get("supported_db_objects")),
         )
@@ -103,8 +143,18 @@ impl Document {
 /// The resolved `document` as the typed config, with its `environment_variables` in front of
 /// `process` under it, so a key the config leaves unset is read from its variable, and `process`
 /// alone under the keys the proxy reads before it exports `environment_variables`.
-fn typed(document: Value, process: Arc<dyn Lookup + Send + Sync>) -> Result<Config, Error> {
-    let config = Config::from_value(document)?;
+fn typed(
+    document: Value,
+    process: Arc<dyn Lookup + Send + Sync>,
+    file_success_logger: Option<(String, PathBuf)>,
+) -> Result<Config, Error> {
+    let success_callback_config_file = file_success_logger
+        .filter(|(name, _)| local_success_logger(&document) == Some(name.as_str()))
+        .map(|(_, path)| path);
+    let config = Config {
+        success_callback_config_file,
+        ..Config::from_value(document)?
+    };
     let environment = ConfigEnvironment::new(
         environment_values(&config.environment_variables)?,
         Arc::clone(&process),
@@ -135,7 +185,10 @@ mod tests {
     }
 
     fn document(yaml: &str) -> Document {
-        Document(litellm_yaml::from_str(yaml).unwrap())
+        Document {
+            value: litellm_yaml::from_str(yaml).unwrap(),
+            file_success_logger: None,
+        }
     }
 
     fn object(yaml: &str) -> Object {
@@ -150,6 +203,42 @@ mod tests {
             model_info: Object::default(),
             blocked: false,
         }
+    }
+
+    #[rstest]
+    #[case::file_wins("{success_callback: [hooks.local_logger]}", Some("hooks.local_logger"))]
+    #[case::database_only("{}", None)]
+    #[case::indirect("{success_callback: [os.environ/LOGGER]}", None)]
+    #[case::several("{success_callback: [hooks.one, hooks.two]}", None)]
+    #[case::remote("{success_callback: [s3://bucket/hooks.logger]}", None)]
+    #[tokio::test]
+    async fn only_a_literal_local_success_logger_keeps_the_config_file_for_imports(
+        secrets: SecretResolver,
+        #[case] settings: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), format!("litellm_settings: {settings}")).unwrap();
+        let rows = SettingsRows {
+            litellm_settings: object("success_callback: [hooks.from_database]"),
+            environment_variables: BTreeMap::from([(
+                "LOGGER".to_owned(),
+                SecretValue::new("hooks.from_database".to_owned()),
+            )]),
+            ..SettingsRows::default()
+        };
+        let (document, _) = Document::read(file.path()).unwrap().overlay(&rows);
+        let config = document.resolve(secrets).await.unwrap();
+        let logger = config
+            .success_callback_config_file
+            .as_deref()
+            .and_then(|path| {
+                let [name] = config.litellm_settings.success_callback.as_deref()? else {
+                    return None;
+                };
+                Some((path, name.as_str()?))
+            });
+        assert_eq!(logger, expected.map(|name| (file.path(), name)));
     }
 
     #[rstest]

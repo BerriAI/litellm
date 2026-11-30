@@ -22,6 +22,13 @@ pub enum Error {
     Router(#[from] litellm_router_core::Error),
     #[error(transparent)]
     Callback(#[from] crate::callbacks::Unregistrable),
+    #[cfg(feature = "python-logger")]
+    #[error("could not load success callback {name}")]
+    PythonLogger {
+        name: String,
+        #[source]
+        source: pyo3::PyErr,
+    },
     #[error(transparent)]
     Metrics(#[from] litellm_callbacks_prometheus::families::FamiliesError),
     #[error("MODEL_COST_MAP_MAX_SHRINK_RATIO must be between 0 and 1, got {0}")]

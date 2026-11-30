@@ -804,6 +804,23 @@ def same_attempt_marker(first: object, second: object) -> bool:
     return first is second or first == second
 
 
+def log_custom_success(
+    callback: CustomLogger,
+    call_details: dict[str, object],  # mutable-ok: a legacy logger receives the live call details
+    result: object,
+    start_time: datetime.datetime,
+    end_time: datetime.datetime,
+) -> None:
+    callback.log_success_event(
+        kwargs=redacted_model_call_details_for_custom_logger(
+            callback.redact_standard_logging_payload_from_model_call_details(call_details), callback
+        ),
+        response_obj=redacted_response_obj_for_custom_logger(result, callback),
+        start_time=start_time,
+        end_time=end_time,
+    )
+
+
 class UsageObservation(Enum):
     KNOWN = "known"
     UNKNOWN = "unknown"
@@ -5161,17 +5178,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         call_details["complete_response"] = call_details.get("complete_streaming_response", {})
                         result = call_details_view["complete_response"]  # rebind-ok: seen by later callbacks
 
-                    callback.log_success_event(
-                        kwargs=redacted_model_call_details_for_custom_logger(
-                            model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
-                                call_details
-                            ),
-                            custom_logger=callback,
-                        ),
-                        response_obj=redacted_response_obj_for_custom_logger(result, callback),
-                        start_time=start_time,
-                        end_time=end_time,
-                    )
+                    log_custom_success(callback, call_details, result, start_time, end_time)
             if callable(callback) is True and is_sync_request and sends_success_log:  # custom logger functions
                 function_logger: Final = customLogger if customLogger is not None else CustomLogger()
                 print_verbose(f"success callbacks: Running Custom Callback Function - {callback}")

@@ -70,6 +70,9 @@ pub struct Config {
     pub policies: Object,
     pub policy_attachments: Box<[Object]>,
     pub include: Box<[String]>,
+    /// The source of a single literal local success callback, when it survived config layering.
+    #[serde(skip)]
+    pub success_callback_config_file: Option<std::path::PathBuf>,
     /// Which keys the environment set, once `with_environment` has put it under this config.
     #[serde(skip)]
     pub origins: Origins,

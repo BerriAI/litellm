@@ -16,6 +16,8 @@ pub mod model_capacity;
 pub mod parallel_request_limiter;
 pub mod payloads;
 pub mod prometheus;
+#[cfg(feature = "python-logger")]
+pub(crate) mod python_logger;
 pub mod registration;
 pub mod s3_log;
 pub mod spend_log;

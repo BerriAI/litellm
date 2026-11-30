@@ -4312,6 +4312,7 @@ dependencies = [
  "litellm-yaml",
  "moka",
  "parking_lot",
+ "pyo3",
  "rand 0.8.7",
  "rcgen",
  "rstest",
