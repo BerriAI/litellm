@@ -4,12 +4,19 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
-from sdk_watch.implement import pytest_command, test_env
+from sdk_watch.implement import pytest_command
 from sdk_watch.report import DemoVerdict, PrDraft
+from sdk_watch.sandbox import run_isolated
 
 
 def run_demo(
-    repo: Path, patch: Path, draft: PrDraft, python: Path, echo: Callable[[str], None], timeout_seconds: float
+    repo: Path,
+    patch: Path,
+    draft: PrDraft,
+    python: Path,
+    echo: Callable[[str], None],
+    timeout_seconds: float,
+    test_user: str | None,
 ) -> DemoVerdict:
     command: Final = (*pytest_command(python, draft.test_files), "--tb=line")
     shown: Final = shlex.join(("python", *command[1:]))
@@ -19,13 +26,13 @@ def run_demo(
     echo("# Before: the PR's tests on main, without the fix")
     _apply(repo, "--include=tests/*", str(patch))
     echo(f"$ {shown}")
-    passed_before: Final = _passes(repo, command, echo, timeout_seconds)
+    passed_before: Final = _passes(repo, command, echo, timeout_seconds, test_user)
     _apply(repo, "--reverse", "--include=tests/*", str(patch))
     echo("")
     echo("# After: the same tests with the fix")
     _apply(repo, str(patch))
     echo(f"$ {shown}")
-    passed_after: Final = _passes(repo, command, echo, timeout_seconds)
+    passed_after: Final = _passes(repo, command, echo, timeout_seconds, test_user)
     _apply(repo, "--reverse", str(patch))
     verdict: Final = DemoVerdict(fails_before=not passed_before, passes_after=passed_after)
     echo("")
@@ -35,13 +42,13 @@ def run_demo(
     return verdict
 
 
-def _passes(repo: Path, command: tuple[str, ...], echo: Callable[[str], None], timeout_seconds: float) -> bool:
-    try:
-        completed: Final = subprocess.run(command, cwd=repo, env=test_env(), check=False, timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
+def _passes(
+    repo: Path, command: tuple[str, ...], echo: Callable[[str], None], timeout_seconds: float, test_user: str | None
+) -> bool:
+    exit_code: Final = run_isolated(command, repo, test_user, timeout_seconds)
+    if exit_code is None:
         echo(f"# Timed out after {timeout_seconds:g} s")
-        return False
-    return completed.returncode == 0
+    return exit_code == 0
 
 
 def _apply(repo: Path, *args: str) -> None:

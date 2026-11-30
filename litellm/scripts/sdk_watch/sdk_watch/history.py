@@ -8,7 +8,7 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict
 
 from sdk_watch.changelog import Release
-from sdk_watch.graph import WatchState
+from sdk_watch.graph import Handled, WatchState
 from sdk_watch.implement import Implementation, Outcome
 from sdk_watch.sources import Candidate, Sdk
 from sdk_watch.triage import Finding, NeededChange
@@ -60,8 +60,20 @@ def next_history(previous: RunHistory, since: date, state: WatchState) -> RunHis
     checked_now: Final = map(_checked, state.candidates)
     return RunHistory(
         checked=tuple(dict.fromkeys(itertools.chain(still_in_window, checked_now))),
-        carried=tuple(map(_carried, itertools.chain(state.deferred, _unfinished(state.implementations, since)))),
+        carried=tuple(
+            map(
+                _carried,
+                itertools.chain(
+                    state.deferred, _unfinished(state.implementations, since), _still_open(state.handled, since)
+                ),
+            )
+        ),
     )
+
+
+def _still_open(handled: tuple[Handled, ...], since: date) -> Iterator[Finding]:
+    open_findings: Final = (item.finding for item in handled if item.match.open)
+    return (finding for finding in open_findings if finding.candidate.release.released >= since)
 
 
 def _unfinished(implementations: tuple[Implementation, ...], since: date) -> Iterator[Finding]:

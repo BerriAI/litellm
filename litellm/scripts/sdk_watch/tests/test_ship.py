@@ -7,9 +7,11 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
+import httpx
 import pytest
 from conftest import git
 from sdk_watch.demo import run_demo
+from sdk_watch.github import PullRequest
 from sdk_watch.implement import collect_patch
 from sdk_watch.report import DemoVerdict, PrDraft
 from sdk_watch.ship import Opened, Skipped, asset_path, is_allowed, ship
@@ -25,8 +27,11 @@ class FakeGitHub:
     opened: list[dict[str, str]] = field(default_factory=list)
     create_error: Exception | None = None
 
-    def first_pr(self, query: str) -> str | None:
-        return None
+    def search_prs(self, query: str) -> tuple[PullRequest, ...]:
+        return ()
+
+    def branch_prs(self, branch: str) -> tuple[PullRequest, ...]:
+        return ()
 
     def branch_exists(self, branch: str) -> bool:
         return branch in self.existing_branches
@@ -147,13 +152,30 @@ def test_a_failed_push_keeps_the_token_out_of_the_error(repo: Path, tmp_path: Pa
     assert base64.b64encode(f"x-access-token:{token}".encode()).decode() not in rendered
 
 
-def test_a_pr_that_fails_to_open_leaves_no_branch_so_the_next_run_tries_again(repo: Path, tmp_path: Path) -> None:
+def github_answer(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://api.github.com/repos/BerriAI/litellm/pulls")
+    return httpx.HTTPStatusError(
+        f"GitHub answered {status}", request=request, response=httpx.Response(status, request=request)
+    )
+
+
+@pytest.mark.parametrize(
+    ("failure", "branch_kept"),
+    [
+        (github_answer(422), False),
+        (github_answer(502), True),
+        (httpx.ReadTimeout("GitHub did not answer"), True),
+    ],
+    ids=["refused", "server_error", "timeout"],
+)
+def test_only_a_pr_github_refused_has_its_branch_deleted(
+    repo: Path, tmp_path: Path, failure: httpx.HTTPError, branch_kept: bool
+) -> None:
     patch = make_patch(repo, tmp_path, {"litellm/shout.py": FIX, "tests/unit/test_shout.py": TEST})
     gif = tmp_path / "demo.gif"
     gif.write_bytes(b"GIF89a")
-    refusal = RuntimeError("422 Validation Failed")
 
-    with pytest.raises(RuntimeError) as failure:
+    with pytest.raises(httpx.HTTPError) as raised:
         ship(
             repo,
             "BerriAI/litellm",
@@ -163,13 +185,13 @@ def test_a_pr_that_fails_to_open_leaves_no_branch_so_the_next_run_tries_again(re
             draft(),
             DemoVerdict(fails_before=True, passes_after=True),
             gif,
-            FakeGitHub(create_error=refusal),
+            FakeGitHub(create_error=failure),
             "token",
             "https://run",
         )
 
-    assert failure.value is refusal
-    assert git(repo, "ls-remote", "origin", f"refs/heads/{draft().branch}") == ""
+    assert raised.value is failure
+    assert bool(git(repo, "ls-remote", "origin", f"refs/heads/{draft().branch}")) is branch_kept
 
 
 @pytest.mark.parametrize(
@@ -268,7 +290,7 @@ def test_the_demo_shows_the_tests_failing_on_main_and_passing_with_the_fix(repo:
     patch = make_patch(repo, tmp_path, {"litellm/shout.py": FIX, "tests/unit/test_shout.py": TEST})
     lines = []
 
-    verdict = run_demo(repo, patch, draft(), Path(sys.executable), lines.append, 900)
+    verdict = run_demo(repo, patch, draft(), Path(sys.executable), lines.append, 900, None)
 
     assert verdict == DemoVerdict(fails_before=True, passes_after=True)
     assert lines[-1] == "# Before: failed. After: passed"
@@ -280,7 +302,7 @@ def test_a_test_run_that_hangs_counts_as_failed_once_its_time_is_up(repo: Path, 
     patch = make_patch(repo, tmp_path, {"litellm/shout.py": FIX, "tests/unit/test_shout.py": SLOW_TEST})
     lines = []
 
-    verdict = run_demo(repo, patch, draft(), Path(sys.executable), lines.append, 2)
+    verdict = run_demo(repo, patch, draft(), Path(sys.executable), lines.append, 2, None)
 
     assert verdict == DemoVerdict(fails_before=True, passes_after=False)
     assert lines.count("# Timed out after 2 s") == 2

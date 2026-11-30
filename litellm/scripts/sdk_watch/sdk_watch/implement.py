@@ -1,4 +1,3 @@
-import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -14,7 +13,10 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool, tool
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, ConfigDict, Field
+from typing_extensions import assert_never
 
+from sdk_watch.lint import LintFailure
+from sdk_watch.sandbox import Finished, TimedOut, run_captured
 from sdk_watch.sources import Sdk
 from sdk_watch.triage import Finding
 
@@ -24,7 +26,7 @@ TEST_TIMEOUT_SECONDS: Final = 900
 
 PERMISSIONS: Final = (
     FilesystemPermission(operations=["read", "write"], paths=["/**/.env*"], mode="deny"),
-    FilesystemPermission(operations=["write"], paths=["/litellm/scripts/**"], mode="deny"),
+    FilesystemPermission(operations=["write"], paths=["/litellm/scripts/**", "/**/schema.prisma"], mode="deny"),
     FilesystemPermission(
         operations=["write"],
         paths=["/litellm/**", "/tests/**", "/model_prices_and_context_window.json"],
@@ -43,11 +45,13 @@ is, stop with outcome not_needed and say where it is handled.
 3. Use fetch_sdk_diff on the commit linked in the release note to read the exact field names and types.
 4. Never invent a fact you cannot see in the repo or the SDK diff, such as a model price or a context window. \
 When the change needs one, stop with outcome not_needed and say what is missing.
-5. Change only files under /litellm, /tests and /model_prices_and_context_window.json, never /litellm/scripts.
+5. Change only files under /litellm, /tests and /model_prices_and_context_window.json, never /litellm/scripts \
+or a schema.prisma.
 6. Add or extend a unit test under /tests/unit, in the test file that already covers the code you change, that \
 fails without your change and passes with it. Tests never call the network. Run them with run_tests until \
 they pass.
-7. Return the report. pr_title is a conventional commit title. walkthrough is markdown for a reviewer: the SDK \
+7. Run run_lint and fix everything it reports until it passes. A change that fails lint is thrown away.
+8. Return the report. pr_title is a conventional commit title. walkthrough is markdown for a reviewer: the SDK \
 change with its link, what LiteLLM did before, what it does now, then each changed file and why."""
 
 
@@ -96,34 +100,39 @@ def pytest_command(python: Path, test_files: tuple[str, ...]) -> tuple[str, ...]
     )
 
 
-def test_env() -> dict[str, str]:
-    return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", "/tmp"),
-        "LITELLM_LOCAL_MODEL_COST_MAP": "True",
-    }
-
-
-def run_tests_tool(repo: Path, python: Path) -> BaseTool:
+def run_tests_tool(repo: Path, python: Path, test_user: str | None) -> BaseTool:
     @tool
     def run_tests(test_files: list[str]) -> str:
         """Run pytest on repo-relative test files under tests/ and return the tail of the output."""
         rejected: Final = tuple(path for path in test_files if not is_test_path(path))
         if rejected or not test_files:
             return f"Refused: pass one or more .py files under tests/, got {test_files}"
-        completed: Final = subprocess.run(
-            pytest_command(python, tuple(test_files)),
-            cwd=repo,
-            env=test_env(),
-            capture_output=True,
-            text=True,
-            timeout=TEST_TIMEOUT_SECONDS,
-            check=False,
-        )
-        output: Final = completed.stdout + completed.stderr
-        return f"exit code {completed.returncode}\n{output[-OUTPUT_TAIL_CHARS:]}"
+        match run_captured(pytest_command(python, tuple(test_files)), repo, test_user, TEST_TIMEOUT_SECONDS):
+            case Finished(exit_code=exit_code, output=output):
+                return f"exit code {exit_code}\n{output[-OUTPUT_TAIL_CHARS:]}"
+            case TimedOut(output=output):
+                return f"timed out after {TEST_TIMEOUT_SECONDS} s\n{output[-OUTPUT_TAIL_CHARS:]}"
+            case unknown:
+                assert_never(unknown)
 
     return run_tests
+
+
+def run_lint_tool(repo: Path, lint: Callable[[Path], tuple[LintFailure, ...]]) -> BaseTool:
+    @tool
+    def run_lint() -> str:
+        """Run the lint checks of LiteLLM's required `lint passed` CI check on your change and return what fails."""
+        failures: Final = lint(repo)
+        return "\n\n".join(failure.render() for failure in failures) if failures else "All lint checks pass"
+
+    return run_lint
+
+
+def checked_report(report: ImplementationReport, failures: tuple[LintFailure, ...]) -> ImplementationReport:
+    if report.outcome is not Outcome.CHANGED or not failures:
+        return report
+    failing: Final = ", ".join(failure.command for failure in failures)
+    return report.model_copy(update={"outcome": Outcome.FAILED, "reason": f"The change fails lint: {failing}"})
 
 
 def fetch_sdk_diff_tool(sdk: Sdk, fetch_text: Callable[[str], str]) -> BaseTool:
@@ -170,12 +179,21 @@ def task_prompt(finding: Finding) -> str:
 
 
 def agent_implement(
-    model: BaseChatModel, repo: Path, python: Path, fetch_text: Callable[[str], str]
+    model: BaseChatModel,
+    repo: Path,
+    python: Path,
+    fetch_text: Callable[[str], str],
+    test_user: str | None,
+    lint: Callable[[Path], tuple[LintFailure, ...]],
 ) -> Callable[[Finding], Implementation]:
     def implement(finding: Finding) -> Implementation:
         agent: Final = create_deep_agent(
             model=model,
-            tools=[run_tests_tool(repo, python), fetch_sdk_diff_tool(finding.candidate.sdk, fetch_text)],
+            tools=[
+                run_tests_tool(repo, python, test_user),
+                run_lint_tool(repo, lint),
+                fetch_sdk_diff_tool(finding.candidate.sdk, fetch_text),
+            ],
             system_prompt=IMPLEMENT_PROMPT,
             backend=FilesystemBackend(root_dir=repo, virtual_mode=True),
             permissions=list(PERMISSIONS),
@@ -183,8 +201,11 @@ def agent_implement(
             name="sdk-watch-implementer",
         )
         report: Final = _run_agent(agent, finding)
+        checked: Final = checked_report(report, lint(repo) if report.outcome is Outcome.CHANGED else ())
         patch: Final = collect_patch(repo)
-        return Implementation(finding=finding, report=report, patch=patch if report.outcome is Outcome.CHANGED else "")
+        return Implementation(
+            finding=finding, report=checked, patch=patch if checked.outcome is Outcome.CHANGED else ""
+        )
 
     return implement
 

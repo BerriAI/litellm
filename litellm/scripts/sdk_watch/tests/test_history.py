@@ -2,7 +2,8 @@ from datetime import date
 from pathlib import Path
 
 from sdk_watch.changelog import Release
-from sdk_watch.graph import WatchState
+from sdk_watch.dedupe import Match
+from sdk_watch.graph import Handled, WatchState
 from sdk_watch.history import CheckedRelease, RunHistory, carried_findings, load_history, next_history, save_history
 from sdk_watch.implement import Implementation, ImplementationReport, Outcome
 from sdk_watch.sources import Candidate, Sdk
@@ -65,3 +66,22 @@ def test_a_change_that_failed_or_shipped_is_tried_again_while_its_release_is_in_
     history = next_history(RunHistory(), date(2026, 11, 18), WatchState(implementations=implementations))
 
     assert [finding.change.slug for finding in carried_findings(history, (ANTHROPIC,))] == ["failed", "shipped"]
+
+
+def handled(slug: str, released: date, still_open: bool) -> Handled:
+    finding = tried(slug, released, Outcome.CHANGED).finding
+    return Handled(finding=finding, match=Match(by="https://github.com/BerriAI/litellm/pull/9", open=still_open))
+
+
+def test_a_change_an_open_pr_covers_is_checked_again_while_its_release_is_in_the_window() -> None:
+    state = WatchState(
+        handled=(
+            handled("open_pr", date(2026, 11, 24), True),
+            handled("merged_pr", date(2026, 11, 24), False),
+            handled("open_pr_before_window", date(2026, 11, 17), True),
+        )
+    )
+
+    history = next_history(RunHistory(), date(2026, 11, 18), state)
+
+    assert [finding.change.slug for finding in carried_findings(history, (ANTHROPIC,))] == ["open_pr"]

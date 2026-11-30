@@ -91,7 +91,7 @@ New Feature
 
 
 def _outcome(state: WatchState, finding: Finding) -> str:
-    handled_by: Final = {handled.finding.branch: handled.by for handled in state.handled}
+    handled_by: Final = {handled.finding.branch: handled.match.by for handled in state.handled}
     if finding.branch in handled_by:
         return f"already handled by {handled_by[finding.branch]}"
     implemented: Final = {impl.finding.branch: impl for impl in state.implementations}

@@ -10,6 +10,7 @@ from langgraph.graph.state import CompiledStateGraph
 from typing_extensions import assert_never
 
 from sdk_watch.changelog import Release, parse_changelog
+from sdk_watch.dedupe import Match
 from sdk_watch.implement import Implementation
 from sdk_watch.sources import Candidate, Sdk
 from sdk_watch.triage import Finding, TriageVerdict
@@ -39,14 +40,14 @@ Selector = OnDay | Exact | Recent
 @dataclass(frozen=True, slots=True)
 class Handled:
     finding: Finding
-    by: str
+    match: Match
 
 
 @dataclass(frozen=True, slots=True)
 class WatchDeps:
     fetch_text: Callable[[str], str]
     triage: Callable[[Candidate], TriageVerdict]
-    already_handled: Callable[[Finding], str | None]
+    already_handled: Callable[[Finding], Match | None]
     implement: Callable[[Finding], Implementation]
     sdks: tuple[Sdk, ...]
     selector: Selector
@@ -99,8 +100,8 @@ def _triage(deps: WatchDeps, state: WatchState) -> dict[str, tuple[Finding, ...]
 def _dedupe(deps: WatchDeps, state: WatchState) -> dict[str, tuple[Finding, ...] | tuple[Handled, ...]]:
     verdicts: Final = tuple((finding, deps.already_handled(finding)) for finding in state.findings)
     return {
-        "fresh": tuple(finding for finding, by in verdicts if by is None),
-        "handled": tuple(Handled(finding=finding, by=by) for finding, by in verdicts if by is not None),
+        "fresh": tuple(finding for finding, match in verdicts if match is None),
+        "handled": tuple(Handled(finding=finding, match=match) for finding, match in verdicts if match is not None),
     }
 
 

@@ -64,7 +64,12 @@ jobs:
       - name: Install the agent
         run: uv sync --frozen --group dev
 
+      - name: Add the user the agent's code runs as
+        run: ./add_test_user.sh sdkwatch-tests
+
       - name: Run the agent's tests
+        env:
+          SDK_WATCH_TEST_USER: sdkwatch-tests
         run: uv run --no-sync pytest -q -p no:cacheprovider
 
   bridge:
@@ -92,7 +97,7 @@ jobs:
     name: watch
     needs: bridge
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 240
     permissions:
       contents: read
       pull-requests: read
@@ -122,7 +127,7 @@ jobs:
 
       - name: Install LiteLLM with its unit test dependencies
         run: |
-          .github/scripts/uv_sync_with_retries.sh --frozen --group ci --group proxy-dev \
+          .github/scripts/uv_sync_with_retries.sh --frozen --group ci --group proxy-dev --group dev \
             --extra google --extra proxy --extra semantic-router --extra switchyard --extra saml \
             --extra extra_proxy --extra proxy-runtime --extra utils \
             --no-install-project --no-install-package litellm-proxy
@@ -144,11 +149,11 @@ jobs:
 
       - name: Start the LiteLLM proxy the agent calls its models through
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.SDK_WATCH_ANTHROPIC_API_KEY }}
           PROXY_IMAGE: ghcr.io/berriai/litellm@sha256:ce00096d012719d58c52cecfa373f7c6256dd1b0ff08f6fa607e10e9628f1f46
         run: |
           if [ -z "${ANTHROPIC_API_KEY}" ]; then
-            echo "::error::The ANTHROPIC_API_KEY repository secret is not set, so the agent has no model to call"
+            echo "::error::The SDK_WATCH_ANTHROPIC_API_KEY repository secret is not set, so the agent has no model to call"
             exit 1
           fi
           LITELLM_MASTER_KEY="sk-$(openssl rand -hex 32)"
@@ -168,6 +173,9 @@ jobs:
           docker logs --tail 50 sdk-watch-proxy
           echo "::error::The LiteLLM proxy did not come up"
           exit 1
+
+      - name: Add the user the agent's code runs as
+        run: litellm/scripts/sdk_watch/add_test_user.sh sdkwatch-tests
 
       - name: Lock the runner user out of the proxy's environment
         run: |
@@ -211,10 +219,14 @@ jobs:
           if [ -n "${INPUT_SDK}" ]; then
             args+=(--sdk "${INPUT_SDK}" --version "${INPUT_VERSION}")
           fi
-          uv run --no-sync python -m sdk_watch watch "${args[@]}"
+          uv run --no-sync python -m sdk_watch watch --test-user sdkwatch-tests "${args[@]}"
           cat "${RUNNER_TEMP}/sdk-watch/summary.md" >> "${GITHUB_STEP_SUMMARY}"
           drafts="$(find "${RUNNER_TEMP}/sdk-watch" -mindepth 2 -name pr.json -printf '%h\n' | xargs -r -n1 basename | jq -Rnc '[inputs]')"
           echo "drafts=${drafts}" >> "${GITHUB_OUTPUT}"
+
+      - name: Stop whatever the agent's code left running
+        if: always()
+        run: sudo -n -u sdkwatch-tests -- kill -KILL -1 || true
 
       - name: Save this run's history for the next scheduled run
         if: always() && github.event_name == 'schedule'
@@ -299,6 +311,9 @@ jobs:
           name: sdk-watch-drafts
           path: ${{ runner.temp }}/sdk-watch
 
+      - name: Add the user the agent's code runs as
+        run: litellm/scripts/sdk_watch/add_test_user.sh sdkwatch-tests
+
       - name: Record each change's tests failing on main and passing with the fix
         working-directory: litellm/scripts/sdk_watch
         run: |
@@ -308,7 +323,8 @@ jobs:
             out="${RUNNER_TEMP}/sdk-watch-videos/${name}"
             mkdir -p "${out}"
             demo="$(printf '%q ' uv run --no-sync python -m sdk_watch demo --repo "${GITHUB_WORKSPACE}" \
-              --change "${change}" --python "${GITHUB_WORKSPACE}/.venv/bin/python" --verdict "${out}/verdict.json")"
+              --change "${change}" --python "${GITHUB_WORKSPACE}/.venv/bin/python" --verdict "${out}/verdict.json" \
+              --test-user sdkwatch-tests)"
             if ! uv run --no-sync asciinema rec --quiet --overwrite --cols 110 --rows 36 -c "${demo}" "${out}/demo.cast" < /dev/null; then
               echo "::warning::Recording ${name} failed, so it gets no PR"
               continue
@@ -317,6 +333,10 @@ jobs:
               echo "::warning::Rendering the video for ${name} failed, so it gets no PR"
             fi
           done
+
+      - name: Stop whatever the agent's code left running
+        if: always()
+        run: sudo -n -u sdkwatch-tests -- kill -KILL -1 || true
 
       - name: Upload the recordings
         uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
@@ -370,6 +390,7 @@ jobs:
 
       - name: Open a PR for each verified change and ping the team
         working-directory: litellm/scripts/sdk_watch
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
           SDK_WATCH_SLACK_WEBHOOK_URL: ${{ secrets.SDK_WATCH_SLACK_WEBHOOK_URL }}

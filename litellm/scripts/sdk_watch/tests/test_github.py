@@ -1,67 +1,28 @@
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, datetime
 
 import httpx
 import pytest
-from sdk_watch.changelog import Release
-from sdk_watch.github import RestGitHub, already_handled
-from sdk_watch.sources import Candidate, Sdk
-from sdk_watch.triage import ChangeKind, Finding, NeededChange
-
-FINDING = Finding(
-    candidate=Candidate(
-        sdk=Sdk(name="anthropic", repo="anthropics/anthropic-sdk-python"),
-        release=Release(version="0.110.0", released=date(2026, 11, 20), entries=()),
-    ),
-    change=NeededChange(
-        kind=ChangeKind.NEW_REQUEST_PARAM,
-        slug="billing_policy",
-        sdk_change="**api:** add billing_policy",
-        litellm_change="Pass billing_policy through",
-        search_terms=("billing_policy", "BillingPolicy"),
-    ),
-)
-
+from sdk_watch.github import PullRequest, RestGitHub
 
 PR = "https://github.com/BerriAI/litellm/pull/2"
+SEARCH_ITEM = {
+    "html_url": PR,
+    "title": "feat(anthropic): billing_policy",
+    "state": "closed",
+    "body": None,
+    "user": {"login": "someone"},
+    "pull_request": {"merged_at": "2026-11-21T10:00:00Z"},
+}
 
 
-@dataclass(frozen=True)
-class FakeGitHub:
-    prs: Mapping[str, str] = field(default_factory=dict)
-    branches: frozenset[str] = frozenset()
-
-    def first_pr(self, query: str) -> str | None:
-        return self.prs.get(query)
-
-    def branch_exists(self, branch: str) -> bool:
-        return branch in self.branches
-
-    def create_pr(self, title: str, head: str, base: str, body: str) -> str:
-        raise AssertionError("dedupe never opens a PR")
-
-
-@pytest.mark.parametrize(
-    ("github", "handled"),
-    [
-        (FakeGitHub(), None),
-        (FakeGitHub(prs={'is:open in:title "BillingPolicy"': PR}), PR),
-        (FakeGitHub(prs={'is:merged merged:>=2026-11-20 in:title "billing_policy"': PR}), PR),
-        (FakeGitHub(branches=frozenset({FINDING.branch})), f"branch {FINDING.branch}"),
-    ],
-    ids=["nothing-yet", "open-pr-title-names-it", "merged-since-the-release", "agent-branch-exists"],
-)
-def test_a_change_is_handled_once_an_open_pr_a_recent_merge_or_the_agent_branch_covers_it(
-    github: FakeGitHub, handled: str | None
-) -> None:
-    assert already_handled(github, FINDING) == handled
+def github_on(transport: httpx.MockTransport, waits: list[float]) -> RestGitHub:
+    client = httpx.Client(base_url="https://api.github.com", transport=transport)
+    return RestGitHub(client=client, repo="BerriAI/litellm", sleep=waits.append, clock=lambda: 1000.0)
 
 
 def github_answering(responses: tuple[httpx.Response, ...], waits: list[float]) -> RestGitHub:
     replies = iter(responses)
-    client = httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(lambda _: next(replies)))
-    return RestGitHub(client=client, repo="BerriAI/litellm", sleep=waits.append, clock=lambda: 1000.0)
+    return github_on(httpx.MockTransport(lambda _: next(replies)), waits)
 
 
 @pytest.mark.parametrize(
@@ -75,16 +36,36 @@ def github_answering(responses: tuple[httpx.Response, ...], waits: list[float]) 
 def test_a_rate_limited_lookup_waits_for_github_and_retries(limit_headers: dict[str, str], wait: float) -> None:
     waits: list[float] = []
     limited = httpx.Response(403, headers=limit_headers)
-    github = github_answering((limited, httpx.Response(200, json={"items": [{"html_url": PR}]})), waits)
+    github = github_answering((limited, httpx.Response(200, json={"items": [SEARCH_ITEM]})), waits)
 
-    assert github.first_pr('is:open in:title "billing_policy"') == PR
+    assert [pr.html_url for pr in github.search_prs('in:title "billing_policy"')] == [PR]
     assert waits == [wait]
 
 
-def test_a_search_with_no_matching_pr_finds_none() -> None:
-    github = github_answering((httpx.Response(200, json={"total_count": 0, "items": []}),), [])
+def test_a_search_result_carries_state_author_and_merge_time() -> None:
+    github = github_answering((httpx.Response(200, json={"items": [SEARCH_ITEM]}),), [])
 
-    assert github.first_pr('is:open in:title "billing_policy"') is None
+    assert github.search_prs('in:title "billing_policy"') == (
+        PullRequest(
+            html_url=PR,
+            title="feat(anthropic): billing_policy",
+            state="closed",
+            author="someone",
+            merged_at=datetime(2026, 11, 21, 10, tzinfo=UTC),
+        ),
+    )
+
+
+def test_the_prs_on_a_branch_include_closed_ones() -> None:
+    closed = {**SEARCH_ITEM, "pull_request": None, "merged_at": None, "user": {"login": "github-actions[bot]"}}
+
+    def pulls(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["head"] == "BerriAI:litellm_sdk_watch_x"
+        return httpx.Response(200, json=[closed] if request.url.params.get("state") == "all" else [])
+
+    [pr] = github_on(httpx.MockTransport(pulls), []).branch_prs("litellm_sdk_watch_x")
+
+    assert (pr.state, pr.author, pr.merged_at) == ("closed", "github-actions[bot]", None)
 
 
 def test_a_limit_that_resets_much_later_fails_at_once_instead_of_stalling_the_run() -> None:
@@ -94,4 +75,23 @@ def test_a_limit_that_resets_much_later_fails_at_once_instead_of_stalling_the_ru
 
     with pytest.raises(httpx.HTTPStatusError):
         github.branch_exists("litellm_sdk_watch_anthropic_0_110_0_billing_policy")
+    assert waits == []
+
+
+def test_a_rate_limit_that_names_no_wait_is_retried_after_one_two_then_four_minutes() -> None:
+    waits: list[float] = []
+    limited = httpx.Response(403, json={"message": "You have exceeded a secondary rate limit."})
+    github = github_answering((limited, limited, limited, httpx.Response(200, json={"items": [SEARCH_ITEM]})), waits)
+
+    assert [pr.html_url for pr in github.search_prs('in:title "billing_policy"')] == [PR]
+    assert waits == [60.0, 120.0, 240.0]
+
+
+def test_a_refusal_that_is_no_rate_limit_fails_at_once() -> None:
+    waits: list[float] = []
+    refused = httpx.Response(403, json={"message": "Resource not accessible by integration"})
+    github = github_answering((refused,), waits)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        github.search_prs('in:title "billing_policy"')
     assert waits == []

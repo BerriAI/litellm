@@ -92,8 +92,9 @@ def ship(
     gif_url: Final = f"https://github.com/{repository}/blob/{recording_sha}/{asset_path(draft)}?raw=true"
     try:
         return Opened(url=github.create_pr(draft.title, draft.branch, base_branch, pr_body(draft, gif_url, run_url)))
-    except Exception:
-        _push(repo, f":refs/heads/{draft.branch}", token)
+    except httpx.HTTPStatusError as answer:
+        if answer.response.is_client_error:
+            _push(repo, f":refs/heads/{draft.branch}", token)
         raise
 
 

@@ -3,7 +3,16 @@ from pathlib import Path
 
 import pytest
 from conftest import git
-from sdk_watch.implement import collect_patch, fetch_sdk_diff_tool, is_test_path, run_tests_tool
+from sdk_watch.implement import (
+    ImplementationReport,
+    Outcome,
+    checked_report,
+    collect_patch,
+    fetch_sdk_diff_tool,
+    is_test_path,
+    run_tests_tool,
+)
+from sdk_watch.lint import LintFailure
 from sdk_watch.sources import Sdk
 
 SDK_DIFF = (
@@ -31,7 +40,7 @@ def test_only_python_files_under_tests_can_be_run(path: str, allowed: bool) -> N
 
 
 def test_run_tests_refuses_a_path_outside_tests_without_running_anything(repo: Path) -> None:
-    output = run_tests_tool(repo, Path(sys.executable)).invoke({"test_files": ["litellm/shout.py"]})
+    output = run_tests_tool(repo, Path(sys.executable), None).invoke({"test_files": ["litellm/shout.py"]})
 
     assert output.startswith("Refused")
 
@@ -41,7 +50,7 @@ def test_run_tests_reports_the_pytest_exit_code_and_output(repo: Path) -> None:
         "from litellm.shout import shout\n\ndef test_shout():\n    assert shout('hi') == 'HI'\n"
     )
 
-    output = run_tests_tool(repo, Path(sys.executable)).invoke({"test_files": ["tests/unit/test_shout.py"]})
+    output = run_tests_tool(repo, Path(sys.executable), None).invoke({"test_files": ["tests/unit/test_shout.py"]})
 
     assert output.startswith("exit code 1")
     assert "assert 'hi' == 'HI'" in output
@@ -78,3 +87,25 @@ def test_fetch_sdk_diff_refuses_anything_but_a_commit_sha() -> None:
     tool = fetch_sdk_diff_tool(Sdk(name="openai", repo="openai/openai-python"), lambda url: SDK_DIFF)
 
     assert tool.invoke({"commit_sha": "../../evil"}).startswith("Refused")
+
+
+def report(outcome: Outcome) -> ImplementationReport:
+    return ImplementationReport(outcome=outcome, reason="done", pr_title="feat: x", walkthrough="w", test_files=())
+
+
+def test_a_change_that_still_fails_lint_counts_as_failed_and_names_the_check() -> None:
+    failures = (LintFailure(command="ruff check .", output="exit code 1\nLIT010"),)
+
+    checked = checked_report(report(Outcome.CHANGED), failures)
+
+    assert checked.outcome is Outcome.FAILED
+    assert "ruff check ." in checked.reason
+
+
+@pytest.mark.parametrize(
+    ("outcome", "failures"),
+    [(Outcome.CHANGED, ()), (Outcome.NOT_NEEDED, (LintFailure(command="ruff check .", output=""),))],
+    ids=["lint-clean-change", "no-change-to-lint"],
+)
+def test_a_clean_change_or_no_change_keeps_its_report(outcome: Outcome, failures: tuple[LintFailure, ...]) -> None:
+    assert checked_report(report(outcome), failures) == report(outcome)

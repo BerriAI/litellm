@@ -2,6 +2,7 @@ from datetime import date
 
 import pytest
 from sdk_watch.changelog import ChangelogEntry, Release
+from sdk_watch.dedupe import Match
 from sdk_watch.graph import Exact, OnDay, Recent, WatchDeps, run_watch
 from sdk_watch.implement import Implementation, ImplementationReport, Outcome
 from sdk_watch.report import summary
@@ -112,7 +113,10 @@ def test_a_recent_window_checks_each_release_in_it_that_no_earlier_run_checked(
 
 def test_changes_already_handled_upstream_are_never_implemented() -> None:
     pr = "https://github.com/BerriAI/litellm/pull/9"
-    state = run_watch(deps(already_handled=lambda finding: pr if finding.change.slug == "healthcare_models" else None))
+    match = Match(by=pr, open=True)
+    state = run_watch(
+        deps(already_handled=lambda finding: match if finding.change.slug == "healthcare_models" else None)
+    )
 
     assert slugs(tuple(impl.finding for impl in state.implementations)) == ["mid_conversation_system"]
     assert f"| openai 3.59.0 | healthcare_models | already handled by {pr} |" in summary(state)
@@ -139,7 +143,7 @@ def test_changes_an_earlier_run_deferred_are_implemented_even_with_no_new_releas
     [
         {"selector": OnDay(day=date(2026, 1, 1)), "triage": never, "already_handled": never, "implement": never},
         {"triage": lambda candidate: TriageVerdict(changes=()), "already_handled": never, "implement": never},
-        {"already_handled": lambda finding: f"branch {finding.branch}", "implement": never},
+        {"already_handled": lambda finding: Match(by=f"branch {finding.branch}", open=True), "implement": never},
     ],
     ids=["no-release-that-day", "nothing-needs-litellm-work", "everything-already-handled"],
 )
