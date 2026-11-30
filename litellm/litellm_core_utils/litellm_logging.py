@@ -137,6 +137,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     is_expected_client_error,
     native_messages_reported_cost,
+    prompt_management_callback_names,
     provider_reported_usage_cost,
     proxy_stamped_kubernetes_pod_routing,
     proxy_stamped_used_client_oauth_token,
@@ -1035,6 +1036,14 @@ class _FailureRun:
     for_async_request: bool
 
 
+class _Copyable(Protocol):
+    def copy(self) -> object: ...
+
+
+def _is_dict(value: object) -> bool:
+    return isinstance(value, dict)
+
+
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
@@ -1752,11 +1761,11 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def update_from_kwargs(
         self,
-        kwargs: dict,
-        litellm_params: dict | None = None,
-        optional_params: dict | None = None,
+        kwargs: Mapping[str, object],
+        litellm_params: dict[str, object] | None = None,  # mutable-ok: "metadata" is popped from it below
+        optional_params: dict[str, object] | None = None,  # mutable-ok: kept as the logging object's own dict
         model: str | None = None,
-        user: str | None = None,
+        user: object = None,
         **additional_params: object,
     ):
         """
@@ -1766,12 +1775,14 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         base_litellm_params: Final[dict[str, object]] = {}
 
-        if isinstance(kwargs.get("metadata"), dict):
-            base_litellm_params["metadata"] = kwargs["metadata"].copy()
-        if "litellm_metadata" in kwargs and isinstance(kwargs["litellm_metadata"], dict):
-            base_litellm_params["litellm_metadata"] = kwargs["litellm_metadata"]
+        metadata: Final = kwargs.get("metadata")
+        if _is_dict(metadata):
+            base_litellm_params["metadata"] = require_attributes(metadata, _Copyable, "copy").copy()
+        litellm_metadata: Final = kwargs.get("litellm_metadata")
+        if _is_dict(litellm_metadata):
+            base_litellm_params["litellm_metadata"] = litellm_metadata
             if "metadata" not in base_litellm_params:
-                base_litellm_params["metadata"] = kwargs["litellm_metadata"].copy()
+                base_litellm_params["metadata"] = require_attributes(litellm_metadata, _Copyable, "copy").copy()
 
         if litellm_params:
             # Merge metadata carefully — don't overwrite the merged metadata
@@ -2086,7 +2097,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> CustomLogger | None:
         # First check if model starts with a known custom logger compatible callback
         # This takes precedence for backward compatibility
-        for callback_name in litellm._known_custom_logger_compatible_callbacks:
+        for callback_name in prompt_management_callback_names(litellm._known_custom_logger_compatible_callbacks):
             if model.startswith(callback_name):
                 custom_logger = _init_custom_logger_compatible_class(
                     logging_integration=callback_name,
@@ -4817,7 +4828,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
             self.shadow_eval_request_snapshot = None
             content_before_hook: Final = logged_content_fingerprint(before, prepared.result)
-            hooked_details, hooked_result = callback.logging_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # logging_hook is typed with a bare dict
+            hooked_details, hooked_result = callback.logging_hook(
                 kwargs=before,
                 result=prepared.result,
                 call_type=self.call_type,
@@ -4826,7 +4837,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 logs_without_prompt_fields_once_masked(
                     self.logging_only_guardrail_masked,
                     content_before_hook,
-                    hooked_details,  # pyright: ignore[reportUnknownArgumentType]  # logging_hook is typed with a bare dict
+                    hooked_details,
                     hooked_result,
                 )
             )
@@ -5483,7 +5494,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
                 self.shadow_eval_request_snapshot = None
                 content_before_hook: Final = logged_content_fingerprint(self.model_call_details, prepared.result)
-                hooked_details, hooked_result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # async_logging_hook is typed with a bare dict
+                hooked_details, hooked_result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook is typed with a bare dict
                     kwargs=self.model_call_details,
                     result=prepared.result,
                     call_type=self.call_type,
@@ -5492,7 +5503,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     logs_without_prompt_fields_once_masked(
                         self.logging_only_guardrail_masked,
                         content_before_hook,
-                        hooked_details,  # pyright: ignore[reportUnknownArgumentType]  # async_logging_hook is typed with a bare dict
+                        hooked_details,
                         hooked_result,
                     )
                 )
@@ -6093,14 +6104,14 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             if callback == "logfire" and logfireLogger is not None:
                 verbose_logger.debug("reaches logfire for failure logging!")
-                kwargs = {}  # rebind-ok: each integration branch binds its own
-                for k, v in self._model_call_details_view.items():
-                    if k != "original_response":  # copy.deepcopy raises errors as this could be a coroutine
-                        kwargs[k] = v
-                kwargs["exception"] = exception
+                logfire_kwargs: Final[Mapping[str, object]] = {
+                    # copy.deepcopy raises errors on original_response as this could be a coroutine
+                    **{k: v for k, v in self._model_call_details_view.items() if k != "original_response"},
+                    "exception": exception,
+                }
 
                 logfireLogger.log_event(
-                    kwargs=kwargs,
+                    kwargs=logfire_kwargs,
                     response_obj=result,
                     start_time=start_time,
                     end_time=end_time,
@@ -7302,6 +7313,18 @@ def build_custom_logger_compatible_class(
         _levo_otel_logger: Final = LevoLogger(config=otel_config, callback_name="levo")
         _in_memory_loggers.append(_levo_otel_logger)
         return _levo_otel_logger
+    elif logging_integration == "lens":
+        from litellm.integrations.lens.sdk_callback import LensLogger, build_lens_logger
+
+        for callback in _in_memory_loggers:
+            if isinstance(callback, LensLogger):
+                return callback
+        lens_logger: Final = build_lens_logger(
+            _get_custom_logger_settings_from_proxy_server(callback_name=logging_integration),  # pyright: ignore[reportUnknownArgumentType]  # legacy config reader leaves dict parameters untyped
+        )
+        if lens_logger is not None:
+            _in_memory_loggers.append(lens_logger)
+        return lens_logger
     elif logging_integration == "otel":
         # Gate the new typed V2 adapter behind LITELLM_OTEL_V2. When off,
         # the legacy 3,227-line god-class is used unchanged. The two are
@@ -8041,6 +8064,12 @@ def get_custom_logger_compatible_class(
         elif logging_integration == "langfuse":
             for callback in _in_memory_loggers:
                 if isinstance(callback, LangfusePromptManagement):
+                    return callback
+        elif logging_integration == "lens":
+            from litellm.integrations.lens.sdk_callback import LensLogger
+
+            for callback in _in_memory_loggers:
+                if isinstance(callback, LensLogger):
                     return callback
         elif logging_integration == "otel":
             from litellm.integrations.opentelemetry import OpenTelemetry

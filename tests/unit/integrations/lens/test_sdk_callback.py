@@ -1,0 +1,270 @@
+import logging
+from collections.abc import Iterator
+from datetime import datetime, timezone
+from typing import Final
+
+import pytest
+import requests_mock
+from opentelemetry import trace
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+import litellm
+from litellm.integrations.arize.arize import ArizeLogger
+from litellm.integrations.lens.sdk_callback import LensLogger
+from litellm.integrations.opentelemetry import OpenTelemetryConfig
+from litellm.litellm_core_utils.litellm_logging import Logging, build_custom_logger_compatible_class
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+
+
+def _spans_in_batch(batch: ExportTraceServiceRequest) -> Iterator[Span]:
+    for resource in batch.resource_spans:
+        for scope in resource.scope_spans:
+            yield from scope.spans
+
+
+@pytest.mark.parametrize(
+    ("url", "key", "endpoint_url"),
+    (
+        ("https://lens.example/", "test-tracing-key", "https://lens.example/v1/traces"),
+        ("https://gateway.example/proxy", "sk-test-virtual-key", "https://gateway.example/proxy/v1/traces"),
+    ),
+)
+def test_lens_callback_exports_authenticated_otlp_without_replacing_global_provider(
+    url: str,
+    key: str,
+    endpoint_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    monkeypatch.setenv("LENS_URL", url)
+    monkeypatch.setenv("LENS_TRACING_KEY", key)
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [])
+    endpoint: Final = requests_mock.post(endpoint_url, content=b"")
+    global_provider: Final = trace.get_tracer_provider()
+    callback: Final = build_custom_logger_compatible_class("lens", internal_usage_cache=None, llm_router=None)
+    assert isinstance(callback, LensLogger)
+    with callback.tracer.start_as_current_span("lens-test"):
+        pass
+    assert callback._tracer_provider.force_flush()
+    assert trace.get_tracer_provider() is global_provider
+    assert endpoint.call_count == 1
+    assert endpoint.last_request.headers["Authorization"] == f"Bearer {key}"
+    batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
+    assert batch.resource_spans[0].scope_spans[0].spans[0].name == "lens-test"
+
+
+@pytest.mark.parametrize("missing", ("LENS_URL", "LENS_TRACING_KEY"))
+def test_lens_callback_without_credentials_is_not_registered(
+    missing: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    monkeypatch.delenv(missing)
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [])
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        callback: Final = build_custom_logger_compatible_class("lens", internal_usage_cache=None, llm_router=None)
+
+    assert callback is None
+    assert "Set LENS_URL and LENS_TRACING_KEY to use the Lens callback" in caplog.text
+
+
+@pytest.mark.parametrize(("setting", "value"), (("message_logging", False), ("turn_off_message_logging", True)))
+def test_lens_callback_does_not_export_content_when_disabled(
+    setting: str, value: bool, monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker
+) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_AND_EVENT")
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    monkeypatch.setattr(litellm, "callback_settings", {"lens": {setting: value}})
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [])
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = build_custom_logger_compatible_class("lens", internal_usage_cache=None, llm_router=None)
+    assert isinstance(callback, LensLogger)
+
+    callback.log_success_event(
+        {
+            "litellm_params": {"metadata": {}},
+            "standard_logging_object": {"metadata": {}},
+            "messages": [{"role": "user", "content": "lens-private-prompt"}],
+            "additional_args": {"complete_input_dict": {"prompt": "lens-private-prompt"}},
+            "original_response": '{"text": "lens-private-response"}',
+        },
+        None,
+        datetime(2026, 1, 1, tzinfo=timezone.utc),
+        datetime(2026, 1, 1, second=1, tzinfo=timezone.utc),
+    )
+
+    assert callback._tracer_provider.force_flush()
+    assert endpoint.call_count == 1
+    assert b"lens-private-prompt" not in endpoint.last_request.body
+    assert b"lens-private-response" not in endpoint.last_request.body
+    batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
+    assert tuple(span.name for span in _spans_in_batch(batch)) == ("litellm_request",)
+
+
+def test_lens_model_prefix_does_not_select_a_prompt_manager(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [])
+    logger: Final = Logging(
+        model="lens/custom-model",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp(),
+        litellm_call_id="test-lens-model",
+        function_id="test-function",
+    )
+
+    assert logger.get_custom_logger_for_prompt_management("lens/custom-model", {}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_hook", (False, True))
+@pytest.mark.parametrize("failed", (False, True))
+@pytest.mark.parametrize("enabled", (False, True))
+async def test_lens_callback_respects_authenticated_export_policy(
+    async_hook: bool,
+    failed: bool,
+    enabled: bool,
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger("https://lens.example", "test-tracing-key")
+    kwargs: Final = {
+        "litellm_params": {
+            "metadata": {"user_api_key_auth": UserAPIKeyAuth(metadata={"lens_enabled": enabled})},
+        },
+        "standard_logging_object": {"metadata": {}},
+    }
+    start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    end: Final = datetime(2026, 1, 1, second=1, tzinfo=timezone.utc)
+    if async_hook:
+        log_async: Final = callback.async_log_failure_event if failed else callback.async_log_success_event
+        await log_async(kwargs, None, start, end)
+    else:
+        log_sync: Final = callback.log_failure_event if failed else callback.log_success_event
+        log_sync(kwargs, None, start, end)
+
+    assert callback._tracer_provider.force_flush()
+    assert bool(endpoint.call_count) is enabled
+
+
+@pytest.mark.asyncio
+async def test_lens_callback_skips_proxy_failure_export_for_an_opted_out_team(
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger("https://lens.example", "test-tracing-key")
+    provider: Final = TracerProvider()
+    with provider.get_tracer("proxy").start_as_current_span("proxy-request") as parent:
+        auth: Final = UserAPIKeyAuth(parent_otel_span=parent, team_metadata={"lens_enabled": False})
+        await callback.async_post_call_failure_hook({}, ValueError("test error"), auth)
+        assert parent.is_recording()
+
+    assert callback._tracer_provider.force_flush()
+    assert endpoint.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_lens_callback_queues_async_exports_until_flushed(
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: requests_mock.Mocker,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "3600000")
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+        callback: Final = LensLogger("https://lens.example", "test-tracing-key")
+        await callback.async_log_success_event(
+            {"litellm_params": {"metadata": {}}, "standard_logging_object": {"metadata": {}}},
+            None,
+            datetime(2026, 1, 1, tzinfo=timezone.utc),
+            datetime(2026, 1, 1, second=1, tzinfo=timezone.utc),
+        )
+
+    assert "OTEL config settings=" in caplog.text
+    assert "test-tracing-key" not in caplog.text
+    assert endpoint.call_count == 0
+    assert callback._tracer_provider.force_flush()
+    assert endpoint.call_count == 1
+
+
+@pytest.mark.parametrize("failed", (False, True))
+def test_lens_callback_exports_request_span_under_a_foreign_parent(
+    failed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    monkeypatch.delenv("USE_OTEL_LITELLM_REQUEST_SPAN", raising=False)
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger("https://lens.example", "test-tracing-key")
+    provider: Final = TracerProvider()
+    log: Final = callback.log_failure_event if failed else callback.log_success_event
+    with provider.get_tracer("app").start_as_current_span("app-request") as parent:
+        log(
+            {"litellm_params": {"metadata": {}}, "standard_logging_object": {"metadata": {}}},
+            None,
+            datetime(2026, 1, 1, tzinfo=timezone.utc),
+            datetime(2026, 1, 1, second=1, tzinfo=timezone.utc),
+        )
+        parent_id: Final = parent.get_span_context().span_id.to_bytes(8, "big")
+
+    assert callback._tracer_provider.force_flush()
+    batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
+    assert tuple(span.parent_span_id for span in _spans_in_batch(batch) if span.name == "litellm_request") == (
+        parent_id,
+    )
+
+
+def test_trace_agent_exports_the_named_root_and_requests_to_lens(
+    monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker
+) -> None:
+    monkeypatch.setenv("LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "test-tracing-key")
+    monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "3600000")
+    monkeypatch.delenv("USE_OTEL_LITELLM_REQUEST_SPAN", raising=False)
+    preset_exporter: Final = InMemorySpanExporter()
+    preset_provider: Final = TracerProvider()
+    preset_provider.add_span_processor(SimpleSpanProcessor(preset_exporter))
+    preset: Final = ArizeLogger(
+        config=OpenTelemetryConfig(exporter=preset_exporter), callback_name="arize", tracer_provider=preset_provider
+    )
+    monkeypatch.setattr(litellm, "callbacks", ["arize"])
+    monkeypatch.setattr(litellm, "success_callback", ["lens"])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [preset])
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+
+    with litellm.trace_agent("pipeline"):
+        callback: Final = build_custom_logger_compatible_class("lens", internal_usage_cache=None, llm_router=None)
+        assert isinstance(callback, LensLogger)
+        for _ in range(2):
+            callback.log_success_event(
+                {"litellm_params": {"metadata": {}}, "standard_logging_object": {"metadata": {}}},
+                None,
+                datetime(2026, 1, 1, tzinfo=timezone.utc),
+                datetime(2026, 1, 1, second=1, tzinfo=timezone.utc),
+            )
+
+    assert callback._tracer_provider.force_flush()
+    assert endpoint.call_count == 1
+    batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
+    spans: Final = tuple(_spans_in_batch(batch))
+    (agent,) = tuple(span for span in spans if not span.parent_span_id)
+    assert agent.name == "pipeline"
+    attributes: Final = {attribute.key: attribute.value.string_value for attribute in agent.attributes}
+    assert attributes["openinference.span.kind"] == "AGENT"
+    assert attributes["gen_ai.agent.name"] == "pipeline"
+    assert tuple(span.name for span in spans if span.parent_span_id == agent.span_id) == (
+        "litellm_request",
+        "litellm_request",
+    )
+    assert {span.trace_id for span in spans} == {agent.trace_id}
+    assert preset_exporter.get_finished_spans() == ()
