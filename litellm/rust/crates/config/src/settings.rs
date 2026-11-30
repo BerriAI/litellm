@@ -302,6 +302,8 @@ pub struct LiteLlmSettings {
     pub failure_callback: Option<Vec<Value>>,
     pub json_logs: Option<bool>,
     pub set_verbose: Option<bool>,
+    /// As written: the proxy leaves `/metrics` open only when this is exactly `false`.
+    pub require_auth_for_metrics_endpoint: Option<Value>,
     /// In the order written, which the proxy's dict keeps.
     #[serde_as(as = "Option<Map<_, _>>")]
     pub priority_reservation: Option<Vec<(String, PriorityReservation)>>,
