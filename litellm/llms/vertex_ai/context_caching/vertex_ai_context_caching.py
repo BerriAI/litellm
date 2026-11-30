@@ -371,8 +371,7 @@ class ContextCachingEndpoints(VertexBase):
 
         if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
             verbose_logger.debug(
-                "Vertex AI context caching: %s caches implicitly and rejects cachedContents. "
-                "Skipping context caching.",
+                "Vertex AI context caching: %s caches implicitly and rejects cachedContents. Skipping context caching.",
                 model,
             )
             return messages, optional_params, None
@@ -548,8 +547,7 @@ class ContextCachingEndpoints(VertexBase):
 
         if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
             verbose_logger.debug(
-                "Vertex AI context caching: %s caches implicitly and rejects cachedContents. "
-                "Skipping context caching.",
+                "Vertex AI context caching: %s caches implicitly and rejects cachedContents. Skipping context caching.",
                 model,
             )
             return messages, optional_params, None
