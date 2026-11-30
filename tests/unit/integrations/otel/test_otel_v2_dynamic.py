@@ -47,6 +47,18 @@ def test_arize_space_key_overrides_space_id():
     assert headers == {"arize-space-id": "SK"}
 
 
+@pytest.mark.parametrize(
+    ("callback", "params", "expected"),
+    [
+        ("arize", {"arize_space_key": 789, "arize_api_key": 456}, {"arize-space-id": "789", "api_key": "456"}),
+        ("newrelic", {"newrelic_api_key": 456}, {"api-key": "456"}),
+        ("signoz", {"signoz_ingestion_key": 456}, {"signoz-ingestion-key": "456"}),
+    ],
+)
+def test_non_text_dynamic_credentials_are_sent_as_their_text(callback, params, expected):
+    assert dynamic_otlp_headers(callback, params) == expected
+
+
 def test_langfuse_dynamic_headers_need_both_keys():
     assert dynamic_otlp_headers("langfuse_otel", {"langfuse_public_key": "pk"}) is None
     headers = dynamic_otlp_headers("langfuse_otel", {"langfuse_public_key": "pk", "langfuse_secret_key": "sk"})
