@@ -3518,7 +3518,7 @@ class ProxyBaseLLMRequestProcessing:
                     prefetch_model,
                     llm_router,
                     lambda group: _may_call_model_group(group, user_api_key_dict, llm_router),
-                    reroutable=is_latest_alias_reroutable(self.data, route_type),
+                    reroutable=is_latest_alias_reroutable(self.data, route_type),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
                 ),
                 user_api_key_dict,
                 llm_router,
