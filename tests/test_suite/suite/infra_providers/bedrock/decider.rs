@@ -91,8 +91,16 @@ async fn decide_plain(
     decide(target, credentials, Default::default()).await
 }
 
-fn default_session(arn: &str) -> String {
-    format!("litellm-decider-{:x}", Sha256::digest(arn.as_bytes()))
+const PINNED_SESSION: &str = "tenant_session-0123456789-0123456789-ab";
+
+/// A gateway-built session id: the prefix and a ULID, at least AgentCore's 33 characters.
+fn assert_fresh_session(value: &str) {
+    let ulid = value.strip_prefix("litellm-decider-").unwrap_or_default();
+    assert!(ulid.len() == 26 && value.len() >= 33, "{value}");
+    assert!(
+        ulid.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+        "{value}"
+    );
 }
 
 #[tokio::test]
@@ -119,7 +127,31 @@ async fn the_runtime_is_invoked_at_its_encoded_arn_under_a_signature_for_agentco
         authorization.contains(SESSION),
         "the session header is signed: {authorization}"
     );
-    assert_eq!(sent.headers[SESSION], default_session(ARN));
+    assert_fresh_session(&sent.headers[SESSION]);
+}
+
+#[tokio::test]
+async fn two_requests_on_one_deployment_get_different_sessions_and_the_opt_in_pins_one() {
+    let fake = Fake::start(vec![answered()]).await;
+    let open = deployment(&fake.base, &with_arn(ARN, &[]));
+    decide_plain(&open, &sigv4()).await.unwrap();
+    decide_plain(&open, &sigv4()).await.unwrap();
+    let seen = fake.requests();
+    assert_eq!(seen.len(), 2);
+    assert_fresh_session(&seen[0].headers[SESSION]);
+    assert_fresh_session(&seen[1].headers[SESSION]);
+    assert_ne!(seen[0].headers[SESSION], seen[1].headers[SESSION]);
+
+    let pinned_fake = Fake::start(vec![answered()]).await;
+    let pinned = deployment(
+        &pinned_fake.base,
+        &with_arn(ARN, &[(PARAM_SESSION_ID, PINNED_SESSION)]),
+    );
+    decide_plain(&pinned, &sigv4()).await.unwrap();
+    decide_plain(&pinned, &sigv4()).await.unwrap();
+    let seen = pinned_fake.requests();
+    assert_eq!(seen[0].headers[SESSION], PINNED_SESSION);
+    assert_eq!(seen[1].headers[SESSION], PINNED_SESSION);
 }
 
 #[tokio::test]
@@ -127,7 +159,7 @@ async fn the_session_id_is_the_deployments_and_never_the_clients() {
     let fake = Fake::start(vec![answered()]).await;
     let target = deployment(
         &fake.base,
-        &with_arn(ARN, &[(PARAM_SESSION_ID, "tenant_session-1")]),
+        &with_arn(ARN, &[(PARAM_SESSION_ID, PINNED_SESSION)]),
     );
     let client_headers = litellm_ports::provider::ClientHeaders {
         api_version: Some("2026-10-21".to_owned()),
@@ -135,12 +167,18 @@ async fn the_session_id_is_the_deployments_and_never_the_clients() {
     };
     decide(&target, &sigv4(), client_headers).await.unwrap();
     let sent = fake.only();
-    assert_eq!(sent.headers[SESSION], "tenant_session-1");
+    assert_eq!(sent.headers[SESSION], PINNED_SESSION);
     assert!(!sent.headers.contains_key("anthropic-version"));
     assert!(!sent.headers.contains_key("anthropic-beta"));
 
     let long = "s".repeat(257);
-    for bad in ["", "a b", "a\r\nx-amz-target: y", long.as_str()] {
+    for bad in [
+        "",
+        "short_session",
+        "a b",
+        "a\r\nx-amz-target: y",
+        long.as_str(),
+    ] {
         let fake = Fake::start(vec![answered()]).await;
         let target = deployment(&fake.base, &with_arn(ARN, &[(PARAM_SESSION_ID, bad)]));
         let error = decide_plain(&target, &sigv4()).await.unwrap_err();
@@ -307,7 +345,7 @@ async fn a_deployment_key_is_sent_as_the_bearer_and_the_request_is_not_signed() 
     let sent = fake.only();
     assert_eq!(sent.headers["authorization"], "Bearer runtime-key");
     assert!(!sent.headers.contains_key("x-amz-date"));
-    assert_eq!(sent.headers[SESSION], default_session(ARN));
+    assert_fresh_session(&sent.headers[SESSION]);
 }
 
 #[tokio::test]

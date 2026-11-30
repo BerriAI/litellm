@@ -10,8 +10,8 @@
 //! under the deployment's own AWS identity, or carry the deployment's key as a bearer, as the
 //! reference does for an `api_key`; an organization's deployment without a credential is refused
 //! and its endpoint must be an official `bedrock-agentcore[-fips]` host. The session header is
-//! built by the gateway (the deployment's `agentcore_runtime_session_id`, else a digest of the
-//! ARN); the adapter reads no other client header, so a caller cannot set it, `host` or any
+//! built by the gateway (a fresh ULID based id per request, so callers never share runtime
+//! session state, unless the operator pins one with the deployment's `agentcore_runtime_session_id`); the adapter reads no other client header, so a caller cannot set it, `host` or any
 //! `x-amz-*` header. The runtime answers `{"error": {"code", "message"}, "answers": null}` for a
 //! failure it reports itself: `bad_request` and `invalid_request` are the tenant's `BadRequest`,
 //! `loading` is `Overloaded`, any other code is `Server`. A runtime reports no token usage, so
@@ -42,7 +42,7 @@ use litellm_ports::provider::{
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use ulid::Ulid;
 
 use crate::bound::fail;
 use crate::transport::{Attempt, Host, Wire, encode_segment};
@@ -57,6 +57,8 @@ const SERVICE: &str = "bedrock-agentcore";
 const JSON: &str = "application/json";
 const SESSION_HEADER: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
 const SESSION_PREFIX: &str = "litellm-decider-";
+/// AgentCore requires a runtime session id of at least 33 characters.
+const MIN_SESSION_ID_BYTES: usize = 33;
 const MAX_SESSION_ID_BYTES: usize = 256;
 const MAX_RUNTIME_NAME_BYTES: usize = 128;
 const MAX_ERROR_CODE_BYTES: usize = 64;
@@ -107,14 +109,6 @@ impl<'a> RuntimeArn<'a> {
             region,
         })
     }
-
-    /// The session id of a deployment that names none.
-    fn default_session_id(&self) -> String {
-        format!(
-            "{SESSION_PREFIX}{}",
-            hex::encode(Sha256::digest(self.arn.as_bytes()))
-        )
-    }
 }
 
 /// The region of the runtime ARN `model` names, for the signing region of the AgentCore host.
@@ -158,13 +152,15 @@ fn runtime_of<'a>(d: &DeploymentView<'a>) -> Result<RuntimeArn<'a>, UpstreamErro
     Ok(arn)
 }
 
-/// The runtime session id: the deployment's, restricted to header safe characters, else the
-/// digest of the ARN.
-fn session_id(d: &DeploymentView<'_>, arn: &RuntimeArn<'_>) -> Result<String, UpstreamError> {
+/// The runtime session id. Without the deployment parameter every request gets a fresh id, so
+/// callers of one deployment never share runtime session state; a fixed session exists only when
+/// the operator pins one with `agentcore_runtime_session_id` (opt-in, restricted to header safe
+/// characters and AgentCore's length rule).
+fn session_id(d: &DeploymentView<'_>, fresh: Ulid) -> Result<String, UpstreamError> {
     let Some(configured) = d.provider_params.get(PARAM_SESSION_ID) else {
-        return Ok(arn.default_session_id());
+        return Ok(format!("{SESSION_PREFIX}{fresh}"));
     };
-    let valid = (1..=MAX_SESSION_ID_BYTES).contains(&configured.len())
+    let valid = (MIN_SESSION_ID_BYTES..=MAX_SESSION_ID_BYTES).contains(&configured.len())
         && configured
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
@@ -249,7 +245,7 @@ impl DeciderAdapter {
         let attempt = Attempt::of(&call).on(Host::AgentCore);
         let d: &DeploymentView<'_> = call.deployment;
         let arn = runtime_of(d)?;
-        let session = session_id(d, &arn)?;
+        let session = session_id(d, self.aws.deps.ids.ulid())?;
         let model = upstream_model_of(d.row, d.captured_model);
         let request = call.request.request;
         let body = request_body(DecisionsWire::SystemOne, &model, &request)?;
