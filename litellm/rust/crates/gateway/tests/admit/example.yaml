@@ -53,16 +53,17 @@ config:
 # Test setup supplies the license, Postgres rows and a local JWKS endpoint.
 enterprise: true
 database: true
-teams: {engineering: {models: [claude]}}
-keys: {sk-example: {models: [claude]}}
+# Both callers need access to the fallback group for the router to use it.
+teams: {engineering: {models: [claude, claude-backup]}}
+keys: {sk-example: {models: [claude, claude-backup]}}
 requests:
   - name: A team JWT can stream Claude with Bedrock as its fallback
     path: /v1/messages
-    jwt: {claims: {sub: user-1, roles: [engineering]}}
+    jwt: &team_jwt {claims: {sub: user-1, roles: [engineering]}}
     body: &stream {model: claude, max_tokens: 16, stream: true, messages: &prompt [{role: user, content: Say hello}]}
     expect: rust
   - name: A virtual key can call its allowed model
-    headers: {x-api-key: sk-example}
+    headers: &virtual_key {x-api-key: sk-example}
     body: {model: claude, max_tokens: 16, messages: *prompt}
     expect: rust
   - name: Python returns the auth error for a JWT without a team
@@ -84,3 +85,11 @@ requests:
     expect: python
     reason: route
     over: unserved_route
+  - name: The team JWT can use the fallback group
+    jwt: *team_jwt
+    body: &backup {model: claude-backup, max_tokens: 16, messages: *prompt}
+    expect: rust
+  - name: The virtual key can use the fallback group
+    headers: *virtual_key
+    body: *backup
+    expect: rust
