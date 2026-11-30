@@ -398,4 +398,15 @@
       "/v1/completions"
     ]
   }
+,
+  "exaone": {
+    "base_url": "https://api.exaone.ai/v1",
+    "api_key_env": "EXAONE_API_KEY",
+    "api_base_env": "EXAONE_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": ["/v1/chat/completions"]
+  }
 }
