@@ -23,6 +23,7 @@ MAX_TOOLS_LIST_CACHE_TTL_SECONDS: Final = 365 * 24 * 60 * 60
 _TOOLS_LIST_CACHE_TTL_SECONDS: Final = TypeAdapter[int](
     Annotated[int, Field(ge=0, le=MAX_TOOLS_LIST_CACHE_TTL_SECONDS)]
 )
+_TOOL_IDLE_TIMEOUT_SECONDS: Final = TypeAdapter[float](Annotated[float, Field(gt=0, allow_inf_nan=False)])
 
 
 MCPResourceURIMatch: TypeAlias = Literal["strict", "path_only"]
@@ -38,6 +39,8 @@ def _validate_mcp_protocol_metadata(value: dict[str, object]) -> dict[str, objec
         TypeAdapter[MCPResourceURIMatch](MCPResourceURIMatch).validate_python(value["resource_uri_match"])
     if "tools_list_cache_ttl_seconds" in value:
         _TOOLS_LIST_CACHE_TTL_SECONDS.validate_python(value["tools_list_cache_ttl_seconds"], strict=True)
+    if "tool_idle_timeout_seconds" in value:
+        _TOOL_IDLE_TIMEOUT_SECONDS.validate_python(value["tool_idle_timeout_seconds"], strict=True)
     return value
 
 
@@ -346,6 +349,11 @@ class MCPServer(LiteLLMBaseModel):
     @property
     def skip_tool_output_validation(self) -> bool:
         return (self.mcp_info or {}).get("skip_tool_output_validation") is True
+
+    @property
+    def tool_idle_timeout_seconds(self) -> float | None:
+        configured: Final[object] = (self.mcp_info or {}).get("tool_idle_timeout_seconds")
+        return float(configured) if isinstance(configured, (int, float)) else None
 
     @property
     def resource_uri_match(self) -> MCPResourceURIMatch:
