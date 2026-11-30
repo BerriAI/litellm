@@ -1,4 +1,5 @@
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import chain
 from typing import Final, Protocol
 
 from litellm._logging import verbose_proxy_logger
@@ -28,35 +29,60 @@ class _Database(Protocol):
 
 def _deployment_limits(deployment: Mapping[str, object]) -> tuple[str, ...]:
     params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
-    return tuple(name for name in _DEPLOYMENT_LIMITS if params.get(name) is not None or deployment.get(name) is not None)
+    return tuple(
+        name for name in _DEPLOYMENT_LIMITS if params.get(name) is not None or deployment.get(name) is not None
+    )
+
+
+def _limits_set_on(name: str, llm_router: RegistryReader) -> tuple[str, ...]:
+    deployments: Final = llm_router.registry().deployments(name) or ()
+    return tuple(dict.fromkeys(chain.from_iterable(map(_deployment_limits, deployments))))
 
 
 def _config_warnings(llm_router: RegistryReader, served_as: Mapping[str, Sequence[str]]) -> Iterable[str]:
-    registry: Final = llm_router.registry()
-    for name, targets in served_as.items():
-        limits = tuple(
-            dict.fromkeys(
-                limit for deployment in registry.deployments(name) or () for limit in _deployment_limits(deployment)
-            )
-        )
-        if limits:
-            yield (
-                f"model_list entry {name} sets {', '.join(limits)}, which no longer apply. Requests for {name} "
-                f"are served and counted as {', '.join(targets)}."
-            )
+    return (
+        f"model_list entry {name} sets {', '.join(limits)}, which no longer apply. Requests for {name} "
+        f"are served and counted as {', '.join(targets)}."
+        for name, targets in served_as.items()
+        if (limits := _limits_set_on(name, llm_router))
+    )
 
 
-async def _table_warnings(
-    table: _ModelsTable, label: str, id_field: str, served_as: Mapping[str, Sequence[str]]
-) -> tuple[str, ...]:
-    rows: Final = await table.find_many(where={"models": {"hasSome": list(served_as)}}, take=_ROWS_NAMED_PER_TABLE)
-    return tuple(
-        f"{label} {getattr(row, id_field, None)} lists {name} in its models, which no longer grants access. Requests "
+def _row_name(row: _HasModels, id_fields: Sequence[str]) -> str:
+    return next((str(value) for field in id_fields if (value := getattr(row, field, None))), "unnamed")
+
+
+def _row_warnings(
+    row: _HasModels, label: str, id_fields: Sequence[str], served_as: Mapping[str, Sequence[str]]
+) -> Iterable[str]:
+    return (
+        f"{label} {_row_name(row, id_fields)} lists {name} in its models, which no longer grants access. Requests "
         f"for {name} are authorized as {', '.join(served_as[name])}."
-        for row in rows
         for name in row.models
         if name in served_as
     )
+
+
+async def _table_warnings(
+    table: _ModelsTable, label: str, id_fields: Sequence[str], served_as: Mapping[str, Sequence[str]]
+) -> tuple[str, ...]:
+    rows: Final = await table.find_many(where={"models": {"hasSome": list(served_as)}}, take=_ROWS_NAMED_PER_TABLE)
+    return tuple(chain.from_iterable(_row_warnings(row, label, id_fields, served_as) for row in rows))
+
+
+async def _stored_warnings(db: _Database, served_as: Mapping[str, Sequence[str]]) -> tuple[str, ...]:
+    from prisma.errors import PrismaError
+
+    try:
+        return (
+            *await _table_warnings(db.litellm_verificationtoken, "Key", ("key_alias", "key_name"), served_as),
+            *await _table_warnings(db.litellm_teamtable, "Team", ("team_alias", "team_id"), served_as),
+        )
+    except (PrismaError, TimeoutError) as e:
+        verbose_proxy_logger.warning(
+            "Latest alias: could not check keys and teams for settings on a latest alias: %s", e
+        )
+        return ()
 
 
 async def warn_of_settings_on_latest_aliases(llm_router: RegistryReader | None, db: _Database | None) -> None:
@@ -67,13 +93,6 @@ async def warn_of_settings_on_latest_aliases(llm_router: RegistryReader | None, 
     served_as: Final = latest_alias_config_models(llm_router)
     if not served_as:
         return
-    stored: Final = (
-        ()
-        if db is None
-        else (
-            *await _table_warnings(db.litellm_verificationtoken, "Key", "key_alias", served_as),
-            *await _table_warnings(db.litellm_teamtable, "Team", "team_id", served_as),
-        )
-    )
+    stored: Final = () if db is None else await _stored_warnings(db, served_as)
     for warning in (*_config_warnings(llm_router, served_as), *stored):
         verbose_proxy_logger.warning("Latest alias: %s", warning)

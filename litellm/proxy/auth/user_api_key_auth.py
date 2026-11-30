@@ -13,7 +13,7 @@ import re
 import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from functools import partial, reduce
+from functools import lru_cache, partial, reduce
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 
 import anyio
@@ -489,6 +489,15 @@ def _sets_something_on(valid_token: UserAPIKeyAuth, model: str) -> bool:
     )
 
 
+@lru_cache(maxsize=1024)
+def _warn_once_of_settings_on_latest_alias(key: str | None, team_id: str | None, requested: str, target: str) -> None:
+    verbose_proxy_logger.warning(
+        "Latest alias: key=%s team_id=%s sets model access, a rate limit or a budget on %s, which no longer "
+        "applies. Requests for it are authorized and counted as %s.",
+        *(str(value).replace("\r", "").replace("\n", "") for value in (key, team_id, requested, target)),
+    )
+
+
 async def _resolve_latest_alias_model(
     request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
     valid_token: UserAPIKeyAuth,
@@ -513,13 +522,8 @@ async def _resolve_latest_alias_model(
         return
     target: Final = await _first_callable_model(candidates, valid_token, llm_router)
     if _sets_something_on(valid_token, requested):
-        verbose_proxy_logger.warning(
-            "Latest alias: key_alias=%s team_id=%s sets model access, a rate limit or a budget on %s, which no longer "
-            "applies. Requests for it are authorized and counted as %s.",
-            *(
-                str(value).replace("\r", "").replace("\n", "")
-                for value in (valid_token.key_alias, valid_token.team_id, requested, target)
-            ),
+        _warn_once_of_settings_on_latest_alias(
+            valid_token.key_alias or valid_token.key_name, valid_token.team_id, requested, target
         )
     request.scope.setdefault(CLIENT_REQUESTED_MODEL_SCOPE_KEY, requested)
     rewrite_request_model(request_data, request, target)

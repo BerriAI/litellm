@@ -36,7 +36,9 @@ def _model_groups_serving_only(target: str, deployments: Iterable[Mapping[str, o
     )
 
 
-def latest_alias_versioned_models(model: str, llm_router: RegistryReader, team_id: str | None = None) -> tuple[str, ...]:
+def latest_alias_versioned_models(
+    model: str, llm_router: RegistryReader, team_id: str | None = None
+) -> tuple[str, ...]:
     """
     The models a request for ``model`` is served and counted as, in config order. A config model whose every
     deployment points at one latest alias becomes the config models that point only at the alias's versioned

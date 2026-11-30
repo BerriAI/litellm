@@ -2089,10 +2089,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     register_prompt_cache_alerts(general_settings_view(), prisma_client, resources)
     from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 
-    try:
-        await warn_of_settings_on_latest_aliases(llm_router, None if prisma_client is None else prisma_client.db)
-    except Exception as e:
-        verbose_proxy_logger.warning("Could not check keys and teams for settings on latest aliases: %s", e)
+    await warn_of_settings_on_latest_aliases(llm_router, None if prisma_client is None else prisma_client.db)
 
     from litellm.proxy.common_utils.ldap_sync import ldap_sync_settings
 

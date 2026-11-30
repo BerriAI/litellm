@@ -18,7 +18,10 @@ VERSIONED = expand_model_latest_alias(ALIAS)[1]
 def _router(*entries: tuple[str, str] | tuple[str, str, dict[str, object]]) -> litellm.Router:
     return litellm.Router(
         model_list=[
-            {"model_name": entry[0], "litellm_params": {"model": entry[1], "api_key": "k", **(entry[2] if len(entry) > 2 else {})}}
+            {
+                "model_name": entry[0],
+                "litellm_params": {"model": entry[1], "api_key": "k", **(entry[2] if len(entry) > 2 else {})},
+            }
             for entry in entries
         ]
     )
@@ -54,9 +57,16 @@ async def _model_auth_sees(
 @pytest.mark.parametrize(
     ("entries", "requested", "expected"),
     [
-        pytest.param((("flash-latest", ALIAS), ("flash-pinned", VERSIONED)), "flash-latest", ("flash-pinned",), id="config model on the alias"),
+        pytest.param(
+            (("flash-latest", ALIAS), ("flash-pinned", VERSIONED)),
+            "flash-latest",
+            ("flash-pinned",),
+            id="config model on the alias",
+        ),
         pytest.param((("flash-latest", ALIAS),), "flash-latest", (), id="no config model on the versioned model"),
-        pytest.param((("flash-latest", ALIAS), ("flash-pinned", VERSIONED)), "flash-pinned", (), id="versioned config model"),
+        pytest.param(
+            (("flash-latest", ALIAS), ("flash-pinned", VERSIONED)), "flash-pinned", (), id="versioned config model"
+        ),
         pytest.param((("gemini/*", "gemini/*"),), ALIAS, (VERSIONED,), id="provider name through a wildcard"),
         pytest.param(
             (("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED)), "flash-latest", ("a", "b"), id="config order"
@@ -87,7 +97,9 @@ def test_latest_alias_request_is_served_as_the_versioned_models(
     [
         pytest.param(["b"], "b", id="the config model the key may call"),
         pytest.param(["a", "b"], "a", id="first allowed in config order"),
-        pytest.param(["flash-latest"], "b", id="a grant on the alias selects nothing, auth refuses the versioned model"),
+        pytest.param(
+            ["flash-latest"], "b", id="a grant on the alias selects nothing, auth refuses the versioned model"
+        ),
     ],
 )
 async def test_auth_checks_the_versioned_config_model_for_a_latest_alias_request(
@@ -103,7 +115,9 @@ async def test_a_latest_alias_with_no_versioned_config_model_is_authorized_as_it
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     router = _router(("flash-latest", ALIAS))
-    seen = await _model_auth_sees(monkeypatch, router, "flash-latest", UserAPIKeyAuth(token="t", models=["flash-latest"]))
+    seen = await _model_auth_sees(
+        monkeypatch, router, "flash-latest", UserAPIKeyAuth(token="t", models=["flash-latest"])
+    )
     assert seen == "flash-latest"
 
 
@@ -120,7 +134,7 @@ async def test_a_key_that_sets_access_on_the_alias_is_warned_about(
             monkeypatch, router, "flash-latest", UserAPIKeyAuth(token="t", key_alias="fine", models=["flash-pinned"])
         )
     warned = [record.getMessage() for record in caplog.records if "Latest alias" in record.getMessage()]
-    assert len(warned) == 1 and "key_alias=ops" in warned[0] and "flash-pinned" in warned[0], warned
+    assert len(warned) == 1 and "key=ops" in warned[0] and "flash-pinned" in warned[0], warned
 
 
 class _Row:
@@ -138,7 +152,9 @@ class _Table:
 
 
 class _Db:
-    litellm_verificationtoken = _Table(_Row(key_alias="ops", models=["flash-latest"]), _Row(key_alias="fine", models=["flash-pinned"]))
+    litellm_verificationtoken = _Table(
+        _Row(key_alias="ops", models=["flash-latest"]), _Row(key_alias="fine", models=["flash-pinned"])
+    )
     litellm_teamtable = _Table(_Row(team_id="team-1", models=["other", "flash-latest"]))
 
 
@@ -150,7 +166,9 @@ async def test_startup_names_each_config_entry_key_and_team_that_sets_something_
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         await warn_of_settings_on_latest_aliases(router, _Db())
     warned = [record.getMessage() for record in caplog.records]
-    assert [(("model_list entry flash-latest sets rpm" in w), ("Key ops" in w), ("Team team-1" in w)) for w in warned] == [
+    assert [
+        (("model_list entry flash-latest sets rpm" in w), ("Key ops" in w), ("Team team-1" in w)) for w in warned
+    ] == [
         (True, False, False),
         (False, True, False),
         (False, False, True),
