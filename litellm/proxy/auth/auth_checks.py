@@ -7753,7 +7753,7 @@ async def _user_multi_budget_check(user_object: LiteLLM_UserTable | None) -> Non
             raise native.error()
 
 
-def _enforced_team_window(window: dict[str, object]) -> tuple[datetime | None, str] | None:
+def _enforced_team_window(window: Mapping[str, object]) -> tuple[datetime | None, str] | None:
     window_start: Final = get_budget_window_start(window)
     duration: Final = str(window["budget_duration"])
     if window_start is None and is_scheduled_duration(duration):
