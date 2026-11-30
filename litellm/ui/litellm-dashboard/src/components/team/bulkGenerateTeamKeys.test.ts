@@ -3,6 +3,8 @@ import {
   buildBulkGenerateKeysRequest,
   buildCreatedKeysCsv,
   EMPTY_BULK_GENERATE_KEYS_FORM,
+  keysNotEmailed,
+  memberIdsWithoutEmail,
   validateBulkGenerateKeysForm,
 } from "./bulkGenerateTeamKeys";
 
@@ -86,5 +88,31 @@ describe("buildCreatedKeysCsv", () => {
     const csv = buildCreatedKeysCsv([{ user_id: "=HYPERLINK(1)", key: "sk-x", email_status: "not_requested" }]);
 
     expect(csv.split("\r\n")[1]).toMatch(/^"'=HYPERLINK\(1\)",/);
+  });
+});
+
+describe("memberIdsWithoutEmail", () => {
+  it("lists members whose email is missing or blank and leaves out members with no user ID", () => {
+    const members = [
+      { user_id: "alice", user_email: "alice@example.com" },
+      { user_id: "bob", user_email: null },
+      { user_id: "carol" },
+      { user_id: "dave", user_email: "  " },
+      { user_id: null, user_email: null },
+    ];
+
+    expect(memberIdsWithoutEmail(members)).toEqual(["bob", "carol", "dave"]);
+  });
+});
+
+describe("keysNotEmailed", () => {
+  it("keeps only the keys whose email was requested and not sent", () => {
+    const createdKeys = [
+      { user_id: "alice", key: "sk-a", email_status: "sent" as const },
+      { user_id: "bob", key: "sk-b", email_status: "not_sent" as const },
+      { user_id: "carol", key: "sk-c", email_status: "not_requested" as const },
+    ];
+
+    expect(keysNotEmailed(createdKeys).map((created) => created.user_id)).toEqual(["bob"]);
   });
 });

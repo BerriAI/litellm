@@ -350,7 +350,12 @@ export default function TeamMemberTab({
 
   return (
     <>
-      <BulkGenerateKeysButton teamId={teamData.team_id} canEdit={canEditTeam} onKeysCreated={onMemberKeysCreated} />
+      <BulkGenerateKeysButton
+        teamId={teamData.team_id}
+        members={teamData.team_info.members_with_roles}
+        canEdit={canEditTeam}
+        onKeysCreated={onMemberKeysCreated}
+      />
       <MemberTable
         key={teamData.team_id}
         members={teamData.team_info.members_with_roles}

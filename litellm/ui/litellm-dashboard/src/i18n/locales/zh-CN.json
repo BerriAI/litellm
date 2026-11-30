@@ -17646,7 +17646,9 @@
         },
         "wholeNumber": "请输入不小于 0 的整数",
         "sendEmail": {
-          "label": "通过邮件将密钥发送给每位成员"
+          "label": "通过邮件将密钥发送给每位成员",
+          "noEmailTitle_other": "{{count}} 位成员在此团队中没有邮箱地址",
+          "noEmailDescription": "在此为他们创建的密钥无法通过邮件发送，需要您自行转交。"
         }
       },
       "results": {
@@ -17667,6 +17669,8 @@
         },
         "copyKey": "复制 {{member}} 的密钥",
         "keyCopied": "密钥已复制到剪贴板",
+        "notEmailedTitle_other": "{{count}} 个密钥未通过邮件发送",
+        "notEmailedDescription": "请自行将密钥转交给这些成员。原因显示在每个密钥旁。",
         "failedTitle": "未能为以下成员创建密钥",
         "remaining_other": "还有 {{count}} 位成员没有密钥。请再次运行以创建。",
         "downloadCsv": "下载 CSV",

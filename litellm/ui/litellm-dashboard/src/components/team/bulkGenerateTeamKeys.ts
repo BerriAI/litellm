@@ -55,6 +55,18 @@ export const buildBulkGenerateKeysRequest = (
   },
 });
 
+type CreatedKey = BulkGenerateTeamKeysResponse["created_keys"][number];
+
+export const memberIdsWithoutEmail = (
+  members: readonly { user_id: string | null; user_email?: string | null }[],
+): string[] =>
+  members.flatMap((member) =>
+    member.user_id !== null && (member.user_email ?? "").trim() === "" ? [member.user_id] : [],
+  );
+
+export const keysNotEmailed = (createdKeys: readonly CreatedKey[]): CreatedKey[] =>
+  createdKeys.filter((created) => created.email_status === "not_sent");
+
 export const buildCreatedKeysCsv = (createdKeys: BulkGenerateTeamKeysResponse["created_keys"]): string =>
   Papa.unparse(
     createdKeys.map((created) => ({

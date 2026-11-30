@@ -16,22 +16,26 @@ import { Input } from "@/components/ui/input";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { toast } from "@/lib/toast";
+import type { Member } from "@/components/networking";
 import {
   buildBulkGenerateKeysRequest,
   buildCreatedKeysCsv,
   downloadCreatedKeysCsv,
   EMPTY_BULK_GENERATE_KEYS_FORM,
+  keysNotEmailed,
+  memberIdsWithoutEmail,
   validateBulkGenerateKeysForm,
   type BulkGenerateKeysFormValues,
 } from "./bulkGenerateTeamKeys";
 
 interface BulkGenerateKeysButtonProps {
   teamId: string;
+  members: Member[];
   canEdit: boolean;
   onKeysCreated: () => void;
 }
 
-export function BulkGenerateKeysButton({ teamId, canEdit, onKeysCreated }: BulkGenerateKeysButtonProps) {
+export function BulkGenerateKeysButton({ teamId, members, canEdit, onKeysCreated }: BulkGenerateKeysButtonProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   if (!canEdit) return null;
@@ -43,6 +47,7 @@ export function BulkGenerateKeysButton({ teamId, canEdit, onKeysCreated }: BulkG
       </Button>
       <BulkGenerateKeysDialog
         teamId={teamId}
+        members={members}
         open={open}
         onClose={() => setOpen(false)}
         onKeysCreated={onKeysCreated}
@@ -53,6 +58,7 @@ export function BulkGenerateKeysButton({ teamId, canEdit, onKeysCreated }: BulkG
 
 interface BulkGenerateKeysDialogProps {
   teamId: string;
+  members: Member[];
   open: boolean;
   onClose: () => void;
   onKeysCreated: () => void;
@@ -64,13 +70,21 @@ const EMAIL_STATUS_KEYS = {
   not_requested: "teams.bulkGenerateKeys.results.emailStatus.notRequested",
 } as const;
 
-export default function BulkGenerateKeysDialog({ teamId, open, onClose, onKeysCreated }: BulkGenerateKeysDialogProps) {
+export default function BulkGenerateKeysDialog({
+  teamId,
+  members,
+  open,
+  onClose,
+  onKeysCreated,
+}: BulkGenerateKeysDialogProps) {
   const { t } = useTranslation();
   const fieldId = useId();
   const [values, setValues] = useState<BulkGenerateKeysFormValues>(EMPTY_BULK_GENERATE_KEYS_FORM);
   const [result, setResult] = useState<BulkGenerateTeamKeysResponse | null>(null);
   const { mutate, isPending } = useBulkGenerateTeamKeys();
   const errors = validateBulkGenerateKeysForm(values);
+  const withoutEmail = memberIdsWithoutEmail(members);
+  const notEmailed = result === null ? [] : keysNotEmailed(result.created_keys);
 
   const setValue = <K extends keyof BulkGenerateKeysFormValues>(key: K, value: BulkGenerateKeysFormValues[K]) =>
     setValues((current) => ({ ...current, [key]: value }));
@@ -184,6 +198,17 @@ export default function BulkGenerateKeysDialog({ teamId, open, onClose, onKeysCr
                   {t("teams.bulkGenerateKeys.fields.sendEmail.label")}
                 </FieldLabel>
               </Field>
+              {values.sendInviteEmail && withoutEmail.length > 0 && (
+                <Alert>
+                  <AlertTitle>
+                    {t("teams.bulkGenerateKeys.fields.sendEmail.noEmailTitle", { count: withoutEmail.length })}
+                  </AlertTitle>
+                  <AlertDescription>
+                    <p>{t("teams.bulkGenerateKeys.fields.sendEmail.noEmailDescription")}</p>
+                    <p className="font-mono text-xs">{withoutEmail.join(", ")}</p>
+                  </AlertDescription>
+                </Alert>
+              )}
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={close} disabled={isPending}>
@@ -248,6 +273,17 @@ export default function BulkGenerateKeysDialog({ teamId, open, onClose, onKeysCr
                   </Table>
                 </div>
               </>
+            )}
+            {notEmailed.length > 0 && (
+              <Alert variant="destructive">
+                <AlertTitle>
+                  {t("teams.bulkGenerateKeys.results.notEmailedTitle", { count: notEmailed.length })}
+                </AlertTitle>
+                <AlertDescription>
+                  <p>{t("teams.bulkGenerateKeys.results.notEmailedDescription")}</p>
+                  <p className="font-mono text-xs">{notEmailed.map((created) => created.user_id).join(", ")}</p>
+                </AlertDescription>
+              </Alert>
             )}
             {result.failed_members.length > 0 && (
               <Alert variant="destructive">

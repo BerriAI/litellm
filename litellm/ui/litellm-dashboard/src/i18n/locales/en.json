@@ -17646,7 +17646,10 @@
         },
         "wholeNumber": "Enter a whole number of 0 or more",
         "sendEmail": {
-          "label": "Email each member their key"
+          "label": "Email each member their key",
+          "noEmailTitle_one": "{{count}} member has no email address on this team",
+          "noEmailTitle_other": "{{count}} members have no email address on this team",
+          "noEmailDescription": "A key created for them here cannot be emailed. You will need to give it to them yourself."
         }
       },
       "results": {
@@ -17667,6 +17670,9 @@
         },
         "copyKey": "Copy key for {{member}}",
         "keyCopied": "Key copied to clipboard",
+        "notEmailedTitle_one": "{{count}} key was not emailed",
+        "notEmailedTitle_other": "{{count}} keys were not emailed",
+        "notEmailedDescription": "Give these members their key yourself. The reason is shown next to each key.",
         "failedTitle": "No key was created for these members",
         "remaining_one": "{{count}} more member still has no key. Run this again to create it.",
         "remaining_other": "{{count}} more members still have no key. Run this again to create them.",

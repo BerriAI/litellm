@@ -10,8 +10,15 @@ vi.mock("@/lib/http/api", () => ({ fetchClient: { POST } }));
 const onClose = vi.fn();
 const onKeysCreated = vi.fn();
 
+const members = [
+  { role: "user", user_id: "alice", user_email: "alice@example.com" },
+  { role: "user", user_id: "bob", user_email: null },
+];
+
 const renderDialog = () =>
-  renderWithProviders(<BulkGenerateKeysDialog teamId="team-1" open onClose={onClose} onKeysCreated={onKeysCreated} />);
+  renderWithProviders(
+    <BulkGenerateKeysDialog teamId="team-1" members={members} open onClose={onClose} onKeysCreated={onKeysCreated} />,
+  );
 
 describe("BulkGenerateKeysDialog", () => {
   beforeEach(() => {
@@ -57,6 +64,7 @@ describe("BulkGenerateKeysDialog", () => {
     expect(screen.getByText("2 created, 1 skipped because they already have a key, 1 failed")).toBeInTheDocument();
     expect(screen.getByText("sk-bob-secret")).toBeInTheDocument();
     expect(screen.getByText("Email is not configured on this proxy")).toBeInTheDocument();
+    expect(screen.getByText("1 key was not emailed")).toBeInTheDocument();
     expect(screen.getByText("dave: Budget exceeded")).toBeInTheDocument();
     expect(screen.getByText("3 more members still have no key. Run this again to create them.")).toBeInTheDocument();
     expect(onKeysCreated).toHaveBeenCalledTimes(1);
@@ -71,6 +79,18 @@ describe("BulkGenerateKeysDialog", () => {
     expect(
       screen.getByText("The pattern must contain {user_id} so every key gets a different alias"),
     ).toBeInTheDocument();
+  });
+
+  it("warns about members with no email address only once emailing is chosen", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+
+    expect(screen.queryByText("1 member has no email address on this team")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("checkbox", { name: "Email each member their key" }));
+
+    expect(screen.getByText("1 member has no email address on this team")).toBeInTheDocument();
+    expect(screen.getByText("bob")).toBeInTheDocument();
   });
 
   it("keeps the form open and does not refresh the team when the request fails", async () => {
