@@ -20,9 +20,8 @@ from litellm.constants import (
     AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT,
     PROVIDER_BILLING_TIMEOUT_SECONDS,
 )
-from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+from litellm.llms.custom_httpx.provider_billing import provider_billing_client
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.llms.custom_http import httpxSpecialProvider
 
 AZURE_COST_MANAGEMENT_ENDPOINT_ENV_VAR: Final = "AZURE_COST_MANAGEMENT_ENDPOINT"
 _COST_COLUMN: Final = "CostUSD"
@@ -67,7 +66,7 @@ async def azure_management_token(endpoint: str) -> str:
 async def provider_billing_post_json(
     url: str, body: Mapping[str, object], headers: Mapping[str, str]
 ) -> httpx.Response:
-    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.ProviderBilling)
+    client: Final = provider_billing_client()
     return await client.post(url, json=dict(body), headers=dict(headers), timeout=PROVIDER_BILLING_TIMEOUT_SECONDS)
 
 

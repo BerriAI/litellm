@@ -21,10 +21,9 @@ from litellm.constants import (
     AWS_COST_EXPLORER_SIGNING_REGION,
     PROVIDER_BILLING_TIMEOUT_SECONDS,
 )
-from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+from litellm.llms.custom_httpx.provider_billing import provider_billing_client
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.llms.custom_http import httpxSpecialProvider
 
 AWS_COST_EXPLORER_ROLE_ARN_ENV_VAR: Final = "AWS_COST_EXPLORER_ROLE_ARN"
 AWS_COST_EXPLORER_ENDPOINT_ENV_VAR: Final = "AWS_COST_EXPLORER_ENDPOINT"
@@ -91,7 +90,7 @@ async def sign_cost_explorer_request(url: str, body: bytes, headers: Mapping[str
 
 
 async def provider_billing_post(url: str, body: bytes, headers: Mapping[str, str]) -> httpx.Response:
-    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.ProviderBilling)
+    client: Final = provider_billing_client()
     return await client.post(url, data=body, headers=dict(headers), timeout=PROVIDER_BILLING_TIMEOUT_SECONDS)
 
 

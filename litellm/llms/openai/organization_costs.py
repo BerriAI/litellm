@@ -15,9 +15,8 @@ from litellm.constants import (
     OPENAI_ORGANIZATION_COSTS_PAGE_LIMIT,
     PROVIDER_BILLING_TIMEOUT_SECONDS,
 )
-from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+from litellm.llms.custom_httpx.provider_billing import provider_billing_client
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.llms.custom_http import httpxSpecialProvider
 
 OPENAI_ADMIN_KEY_ENV_VAR: Final = "OPENAI_ADMIN_KEY"
 OPENAI_ADMIN_API_BASE_ENV_VAR: Final = "OPENAI_ADMIN_API_BASE"
@@ -67,7 +66,7 @@ class _OpenAICostsPage(LiteLLMBaseModel):
 
 
 async def provider_billing_get(url: str, params: Mapping[str, object], headers: Mapping[str, str]) -> httpx.Response:
-    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.ProviderBilling)
+    client: Final = provider_billing_client()
     return await client.get(
         url,
         params=dict(params),

@@ -193,6 +193,12 @@ class AwsBillingTransport:
     http_post: BillingHttpPost = provider_billing_post
 
 
+_DEFAULT_BEDROCK_SCOPE: Final = BedrockBillingScope()
+_DEFAULT_AWS_TRANSPORT: Final = AwsBillingTransport()
+_DEFAULT_AZURE_SCOPE: Final = AzureBillingScope()
+_DEFAULT_AZURE_TRANSPORT: Final = AzureBillingTransport()
+
+
 async def _provider_bill(
     provider: SpendCaptureProvider,
     start_date: date,
@@ -273,11 +279,11 @@ async def capture_rate_report(
     threshold: float,
     upper_threshold: float | None = None,
     openai_project_ids: Sequence[str] = (),
-    bedrock_scope: BedrockBillingScope = BedrockBillingScope(),
-    azure_scope: AzureBillingScope = AzureBillingScope(),
+    bedrock_scope: BedrockBillingScope = _DEFAULT_BEDROCK_SCOPE,
+    azure_scope: AzureBillingScope = _DEFAULT_AZURE_SCOPE,
     http_get: BillingHttpGet = provider_billing_get,
-    aws_transport: AwsBillingTransport = AwsBillingTransport(),
-    azure_transport: AzureBillingTransport = AzureBillingTransport(),
+    aws_transport: AwsBillingTransport = _DEFAULT_AWS_TRANSPORT,
+    azure_transport: AzureBillingTransport = _DEFAULT_AZURE_TRANSPORT,
 ) -> CheckResult:
     billed: Final = await _provider_bill(
         provider,
@@ -401,8 +407,8 @@ async def run_spend_capture_rate_check(
     publish: CaptureRatePublisher,
     today: date | None = None,
     http_get: BillingHttpGet = provider_billing_get,
-    aws_transport: AwsBillingTransport = AwsBillingTransport(),
-    azure_transport: AzureBillingTransport = AzureBillingTransport(),
+    aws_transport: AwsBillingTransport = _DEFAULT_AWS_TRANSPORT,
+    azure_transport: AzureBillingTransport = _DEFAULT_AZURE_TRANSPORT,
 ) -> tuple[CheckResult, ...]:
     """Check every configured provider, publish each rate, and alert on every outcome that warrants one."""
     results: Final = await _check_every_provider(
@@ -428,8 +434,8 @@ async def run_scheduled_spend_capture_rate_check(
     publish: CaptureRatePublisher,
     today: date | None = None,
     http_get: BillingHttpGet = provider_billing_get,
-    aws_transport: AwsBillingTransport = AwsBillingTransport(),
-    azure_transport: AzureBillingTransport = AzureBillingTransport(),
+    aws_transport: AwsBillingTransport = _DEFAULT_AWS_TRANSPORT,
+    azure_transport: AzureBillingTransport = _DEFAULT_AZURE_TRANSPORT,
 ) -> tuple[CheckResult, ...]:
     """Every worker publishes its own gauge; the first replica whose finished check has an alert claims the window."""
     results: Final = await _check_every_provider(
