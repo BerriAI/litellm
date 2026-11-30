@@ -4,7 +4,7 @@ import json
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -23,7 +23,6 @@ from litellm.constants import (
 )
 from litellm.llms.cohere.chat.transformation import CohereChatConfig
 from litellm.llms.cohere.chat.v2_transformation import CohereV2ChatConfig
-from unittest.mock import AsyncMock, patch
 
 COHERE_V1_CHAT_URL: Final = "https://api.cohere.ai/v1/chat"
 COHERE_V2_CHAT_URL: Final = "https://api.cohere.com/v2/chat"
@@ -1912,8 +1911,10 @@ def test_cohere_v2_resent_thinking_goes_only_to_models_that_reason(
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
-@pytest.mark.parametrize(("alias", "resends_thinking"), [("command-z", False), ("command-z-reasoning", True)])
-def test_cohere_v2_alias_resends_thinking_only_when_its_dated_version_reasons(
+@pytest.mark.parametrize(
+    ("alias", "resends_thinking"), [("command-z", False), ("command-z-reasoning", True), ("command-y", False)]
+)
+def test_cohere_v2_alias_resends_thinking_only_when_its_versioned_name_reasons(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, alias: str, resends_thinking: bool
 ) -> None:
     monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
@@ -1925,6 +1926,7 @@ def test_cohere_v2_alias_resends_thinking_only_when_its_dated_version_reasons(
                 "mode": "chat",
                 "supports_reasoning": True,
             },
+            "command-y-1.0": {"litellm_provider": "cohere_chat", "mode": "chat", "supports_reasoning": False},
         }
     )
     route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
@@ -1978,6 +1980,46 @@ def test_cohere_v2_conversation_resending_the_returned_message_keeps_its_thinkin
         "role": "assistant",
         "content": [{"type": "thinking", "thinking": "17 * 23 is 391."}, {"type": "text", "text": "391"}],
     }
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_conversation_resending_a_cited_answer_sends_cohere_only_its_text(
+    respx_mock: respx.MockRouter,
+) -> None:
+    citation: Final = {
+        "start": 0,
+        "end": 3,
+        "text": "391",
+        "type": "TEXT_CONTENT",
+        "sources": [{"type": "document", "id": "doc:0", "document": {"id": "doc:0", "title": "Times table"}}],
+    }
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        side_effect=[
+            httpx.Response(
+                200, json=_cohere_v2_response({"content": [{"type": "text", "text": "391"}], "citations": [citation]})
+            ),
+            httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "23"}]})),
+        ]
+    )
+    follow_up: Final = {"role": "user", "content": "Now divide that by 17."}
+    documents: Final = [{"data": {"title": "Times table", "snippet": "17 * 23 = 391"}}]
+    first: Final = litellm.completion(
+        model=f"cohere_chat/v2/{NON_REASONING_MODEL}",
+        messages=[ARITHMETIC_QUESTION],
+        documents=documents,
+        api_key="cohere-test-key",
+    )
+
+    litellm.completion(
+        model=f"cohere_chat/v2/{NON_REASONING_MODEL}",
+        messages=[ARITHMETIC_QUESTION, first.choices[0].message, follow_up],
+        documents=documents,
+        api_key="cohere-test-key",
+    )
+
+    assert first.choices[0].message.annotations
+    assert _sent_body(route)["messages"][1] == {"role": "assistant", "content": "391"}
 
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
