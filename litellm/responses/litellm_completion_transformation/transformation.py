@@ -1057,9 +1057,7 @@ def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bo
     return isinstance(chat_config, AmazonConverseConfig) or chat_config_builds_anthropic_request(chat_config)
 
 
-_PROVIDERS_NEEDING_ASSISTANT_CONTENT: Final = frozenset(
-    ("hosted_vllm", "llamafile", "lm_studio", "openai", "openai_like")
-)
+_PROVIDERS_NEEDING_ASSISTANT_CONTENT: Final = frozenset(("hosted_vllm", "llamafile", "lm_studio", "openai"))
 
 
 def _is_reasoning_only_turn(message: object) -> bool:

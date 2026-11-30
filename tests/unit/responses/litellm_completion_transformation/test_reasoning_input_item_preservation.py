@@ -293,7 +293,6 @@ _OPENAI_WIRE_TARGETS: Final = (
     ("lm_studio/m", "lm_studio"),
     ("hosted_vllm/m", "hosted_vllm"),
     ("openai/m", "openai"),
-    ("openai_like/m", "openai_like"),
 )
 _TARGETS_LEFT_AS_BUILT: Final = (
     ("anthropic/claude-haiku-5-5", "anthropic"),
