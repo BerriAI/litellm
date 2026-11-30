@@ -72,7 +72,10 @@ from litellm.llms.vertex_ai.common_utils import (
     convert_vertex_datetime_to_openai_datetime,
     get_vertex_ai_fine_tuned_endpoint_id,
 )
-from litellm.llms.vertex_ai.files.batch_json_schema_branches import json_schema_with_branch_keys_aligned
+from litellm.llms.vertex_ai.files.batch_json_schema_branches import (
+    UnloadableJsonSchema,
+    json_schema_with_branch_keys_aligned,
+)
 from litellm.llms.vertex_ai.gemini.transformation import transform_request_body
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     VERTEX_SHARED_REQUEST_TIERS,
@@ -1030,7 +1033,11 @@ def _bigquery_loadable_schema(json_schema: Mapping[str, object], drop_params: bo
         defs_unpacked(inlinable, keep_ref_siblings=True),
         partial(_bigquery_loadable_schema_object, drop_params=drop_params),
     )
-    return json_schema_with_branch_keys_aligned(loadable)
+    match json_schema_with_branch_keys_aligned(loadable):
+        case UnloadableJsonSchema(reason=reason):
+            raise ValueError(reason)
+        case aligned:
+            return aligned
 
 
 def _with_json_schema_config_in_its_own_column(
@@ -1044,8 +1051,8 @@ def _with_json_schema_config_in_its_own_column(
     dropped under drop_params when it is an annotation, else refused, and always refused inside a literal value.
     Keys next to a `$ref` that do not carry over to its inlined target follow the same drop_params rule.
     BigQuery also merges the keys of every schema in one `anyOf` (or `oneOf`, `allOf`, `prefixItems`), so a schema
-    missing a key a sibling sets gets a copy of it when it is an annotation or does not apply to that schema's type,
-    and the upload is refused otherwise.
+    missing a key a sibling sets gets an empty title, description, readOnly, or nullable, or a copy of a key that does
+    not apply to its type, and the upload is refused otherwise.
     """
     generation_config: Final = vertex_request_body.get("generationConfig")
     if not isinstance(generation_config, Mapping) or "response_json_schema" not in generation_config:
