@@ -257,10 +257,20 @@ async def prepare_upstream_client(
             if isinstance(spec.config, PassthroughConfig)
             else (subject_token, extra_headers)
         )
+        locked_to_verified_inbound: Final = (
+            server.forward_authorized_token
+            and user_api_key_auth is not None
+            and user_api_key_auth.mcp_forwards_caller_authorization
+            and server.server_id in user_api_key_auth.mcp_authorized_forward_server_ids
+        )
         per_server_token: Final = (
-            passthrough_token_from_mcp_auth_header(mcp_auth_header)
-            if isinstance(spec.config, PassthroughConfig)
-            else None
+            None
+            if locked_to_verified_inbound
+            else (
+                passthrough_token_from_mcp_auth_header(mcp_auth_header)
+                if isinstance(spec.config, PassthroughConfig)
+                else None
+            )
         )
         resolved_auth, resolved_headers = await resolve_upstream_auth(
             server=server,

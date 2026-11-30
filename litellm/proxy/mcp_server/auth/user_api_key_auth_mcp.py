@@ -723,10 +723,21 @@ class MCPRequestHandler:
         async with global_manager().catalog.operation():
             headers: Final = MCPRequestHandler.safe_get_headers_from_scope(scope)
 
-            # Check if there is an explicit LiteLLM API key (primary header)
-            has_explicit_litellm_key: Final = (
-                headers.get(MCPRequestHandler.LITELLM_API_KEY_HEADER_NAME_PRIMARY) is not None
+            # Check if there is an explicit LiteLLM API key (primary or configured custom header)
+            from litellm.proxy.mcp_server.utils import (  # noqa: PLC0415
+                _custom_litellm_key_header_name,  # pyright: ignore[reportPrivateUsage]  # reuse the shared credential-header setting
             )
+
+            custom_key_header_name: Final = _custom_litellm_key_header_name()
+            configured_key_value: Final = (
+                headers.get(custom_key_header_name)
+                if custom_key_header_name is not None
+                and custom_key_header_name.lower() != MCPRequestHandler.LITELLM_API_KEY_HEADER_NAME_SECONDARY.lower()
+                else None
+            )
+            has_explicit_litellm_key: Final = headers.get(
+                MCPRequestHandler.LITELLM_API_KEY_HEADER_NAME_PRIMARY
+            ) is not None or bool(configured_key_value)
 
             litellm_api_key: Final = MCPRequestHandler.get_litellm_api_key_from_headers(headers) or ""
 
@@ -795,11 +806,17 @@ class MCPRequestHandler:
                     route=request_route,
                 )
             elif has_explicit_litellm_key:
-                # An explicit x-litellm-api-key is always a LiteLLM credential, even
-                # for a delegated server, so validate it: identity / spend / rate
-                # limits resolve and any stored upstream token can be forwarded.
+                # An explicit x-litellm-api-key (or configured litellm_key_header_name)
+                # is always a LiteLLM credential, even for a delegated server, so validate
+                # it: identity / spend / rate limits resolve and any stored upstream token
+                # can be forwarded.
+                explicit_key_value: Final = (
+                    headers.get(MCPRequestHandler.LITELLM_API_KEY_HEADER_NAME_PRIMARY)
+                    or configured_key_value
+                    or litellm_api_key
+                )
                 validated_user_api_key_auth = await user_api_key_auth(
-                    api_key=f"Bearer {_get_bearer_token_or_received_api_key(litellm_api_key)}",
+                    api_key=f"Bearer {_get_bearer_token_or_received_api_key(explicit_key_value)}",
                     request=request,
                 )
             elif MCPRequestHandler._target_servers_are_true_passthrough(
@@ -819,12 +836,21 @@ class MCPRequestHandler:
             ):
                 validated_user_api_key_auth = UserAPIKeyAuth()
             elif (
-                bridge_delegate_target := MCPRequestHandler._single_dcr_bridge_delegate_target(
-                    path=request_route,
-                    mcp_servers=mcp_servers,
-                    client_ip=IPAddressUtils.get_mcp_client_ip(request),
+                (
+                    bridge_delegate_target := MCPRequestHandler._single_dcr_bridge_delegate_target(
+                        path=request_route,
+                        mcp_servers=mcp_servers,
+                        client_ip=IPAddressUtils.get_mcp_client_ip(request),
+                    )
                 )
-            ) is not None and oauth2_headers:
+                is not None
+                and oauth2_headers
+                and not (
+                    bridge_delegate_target.server.forward_authorized_token
+                    and not is_session_bearer_shaped(oauth2_headers["Authorization"])
+                    and not is_bridge_envelope_shaped(oauth2_headers["Authorization"])
+                )
+            ):
                 (
                     validated_user_api_key_auth,
                     mcp_server_auth_headers,
@@ -862,6 +888,20 @@ class MCPRequestHandler:
                     litellm_api_key=litellm_api_key,
                     targets=legacy_delegate_targets,
                     request=request,
+                )
+            elif oauth2_headers and (
+                forward_authorized_targets := MCPRequestHandler._forward_authorized_token_targets(
+                    path=request_route,
+                    mcp_servers=mcp_servers,
+                    client_ip=IPAddressUtils.get_mcp_client_ip(request),
+                )
+            ):
+                validated_user_api_key_auth = await MCPRequestHandler.admit_forward_authorized_token_bearer(  # rebind-ok: one assignment per admission arm, like its siblings
+                    authorization_value=oauth2_headers["Authorization"],
+                    litellm_api_key=litellm_api_key,
+                    targets=forward_authorized_targets,
+                    request=request,
+                    route=request_route,
                 )
             elif oauth2_headers:
                 # Authorization on a non-delegated server: the bearer must be a real
@@ -1122,6 +1162,362 @@ class MCPRequestHandler:
             if all(server.server_id in allowed for server in targets):
                 return identity.model_copy(update={"mcp_forwards_caller_authorization": True})
         return UserAPIKeyAuth().model_copy(update={"mcp_forwards_caller_authorization": True})
+
+    @staticmethod
+    def _forward_authorized_token_targets(
+        path: str, mcp_servers: Sequence[str] | None, client_ip: str | None
+    ) -> tuple[MCPServer, ...]:
+        """Every server the request targets when ALL of them are ``oauth_delegate`` with
+        ``forward_authorized_token=True``, else ``()``."""
+        from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # manager imports this module
+            global_mcp_server_manager,
+            is_forward_authorized_token_server,
+        )
+
+        servers: Final = tuple(
+            global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)
+            for name in MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers)
+        )
+        eligible: Final = tuple(
+            server for server in servers if server is not None and is_forward_authorized_token_server(server)
+        )
+        return eligible if servers and len(eligible) == len(servers) else ()
+
+    _SCOPE_SEQUENCE_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+    _JWT_CLAIMS_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
+    _REQUEST_DATA_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+    @staticmethod
+    def _lookup_jwt_claim(claims: Mapping[object, object], field: str) -> object:
+        if field in claims:
+            return claims[field]
+        if "." not in field:
+            return None
+        parts: Final = field.split(".", 1)
+        nested: Final = claims.get(parts[0])
+        if not isinstance(nested, Mapping):
+            return None
+        return MCPRequestHandler._lookup_jwt_claim(
+            MCPRequestHandler._JWT_CLAIMS_ADAPTER.validate_python(nested), parts[1]
+        )
+
+    @staticmethod
+    def _extract_jwt_scopes(claims: Mapping[object, object], scopes_jwt_field: str) -> frozenset[str]:
+        """Read scopes from ``claims[scopes_jwt_field]`` (supports space-separated strings and string lists)."""
+        field: Final = (scopes_jwt_field or "scp").strip() or "scp"
+        raw: Final = MCPRequestHandler._lookup_jwt_claim(claims, field)
+        if isinstance(raw, str):
+            return frozenset(part for part in raw.split() if part)
+        if isinstance(raw, (list, tuple)):
+            items: Final = MCPRequestHandler._SCOPE_SEQUENCE_ADAPTER.validate_python(raw)
+            return frozenset(item.strip() for item in items if isinstance(item, str) and item.strip())
+        return frozenset()
+
+    @staticmethod
+    def _enforce_required_scopes(server: MCPServer, claims: Mapping[object, object]) -> None:
+        required: Final = server.required_scopes
+        if not required:
+            return
+        present: Final = MCPRequestHandler._extract_jwt_scopes(claims, server.scopes_jwt_field)
+        missing: Final = [scope for scope in required if scope not in present]
+        if missing:
+            server_label: Final = server.alias or server.server_name or server.server_id
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "insufficient_scope",
+                    "error_description": (
+                        f"Token is missing required scope(s) for MCP server '{server_label}': {', '.join(missing)}"
+                    ),
+                },
+            )
+
+    @staticmethod
+    def _resolve_forward_authorized_token_audiences(
+        targets: Sequence[MCPServer],
+    ) -> list[str] | None:  # mutable-ok: passed to Rust authorize_jwt audience parameter
+        """Union ``accepted_audiences`` across targets that configure them; ``None`` if none configure them."""
+        audiences: Final = list(
+            dict.fromkeys(  # comprehension-ok: deduplicate target audiences in insertion order
+                cleaned
+                for server in targets
+                for raw_aud in (server.accepted_audiences or ())
+                if (cleaned := raw_aud.strip())
+            )
+        )
+        return audiences or None
+
+    @staticmethod
+    def _extract_verified_jwt_audiences(claims: Mapping[object, object]) -> frozenset[str]:
+        raw_aud: Final[object] = claims.get("aud")
+        if isinstance(raw_aud, str):
+            stripped: Final = raw_aud.strip()
+            return frozenset({stripped}) if stripped else frozenset()
+        if isinstance(raw_aud, Sequence) and not isinstance(raw_aud, (str, bytes)):
+            items: Final = MCPRequestHandler._SCOPE_SEQUENCE_ADAPTER.validate_python(raw_aud)
+            return frozenset(item.strip() for item in items if isinstance(item, str) and item.strip())
+        return frozenset()
+
+    @staticmethod
+    def _enforce_target_audiences(
+        targets: Sequence[MCPServer],
+        claims: Mapping[object, object],
+    ) -> None:
+        token_audiences: Final = MCPRequestHandler._extract_verified_jwt_audiences(claims)
+        for server in targets:
+            allowed: Final = tuple(aud.strip() for aud in (server.accepted_audiences or ()) if aud.strip())
+            if allowed and not any(aud in token_audiences for aud in allowed):
+                server_label: Final = server.alias or server.server_name or server.server_id
+                raise HTTPException(
+                    status_code=401,
+                    detail={
+                        "error": "invalid_token",
+                        "error_description": f"Token audience is not accepted for MCP server '{server_label}'.",
+                    },
+                )
+
+    @staticmethod
+    async def _maybe_run_custom_auth(
+        request: Request,
+        token: str,
+        user_custom_auth: Callable[..., Awaitable[object]] | None,
+    ) -> UserAPIKeyAuth | str | None:
+        from litellm.proxy.auth import (
+            user_api_key_auth as user_api_key_auth_module,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        )
+
+        enterprise_custom_auth: Final[object] = getattr(user_api_key_auth_module, "enterprise_custom_auth", None)
+        if enterprise_custom_auth is None and user_custom_auth is None:
+            return None
+        try:
+            raw_custom_auth: Final = await user_api_key_auth_module.custom_auth(request, token, user_custom_auth)
+        except (HTTPException, ProxyException):
+            raise
+        except Exception as e:
+            raise HTTPException(
+                status_code=401,
+                detail={"error": f"Authentication Error: {e}"},
+            ) from e
+        if isinstance(raw_custom_auth, (UserAPIKeyAuth, str)):
+            return raw_custom_auth
+        return None
+
+    @staticmethod
+    async def _verify_forward_token_jwt_claims(
+        *,
+        auth_settings: RustAuthSettings,
+        token: str,
+        audience_override: list[str] | None,
+    ) -> Mapping[str, object]:
+        from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+
+        try:
+            return await proxy_jwt.verify(auth_settings, token, audience=audience_override)
+        except (HTTPException, ProxyException):
+            raise
+        except Exception as e:  # noqa: BLE001  # RustDenial.Plain raises bare Exception; fail closed 401
+            MCPRequestHandler._raise_503_if_db_unavailable(e)
+            raise HTTPException(status_code=401, detail=f"Authentication Error, {e}") from None
+
+    @staticmethod
+    async def admit_forward_authorized_token_bearer(
+        authorization_value: str,
+        litellm_api_key: str,
+        targets: Sequence[MCPServer],
+        request: Request,
+        route: str,
+    ) -> UserAPIKeyAuth:
+        """Fail-closed single-token JWT admission for ``oauth_delegate`` + ``forward_authorized_token=True``.
+
+        LiteLLM virtual keys (``sk-...``) or other non-JWT LiteLLM credentials run normal admission and are
+        never marked for upstream forwarding. IdP JWTs are verified in Rust against per-server
+        ``accepted_audiences``, checked against LiteLLM common checks and per-server ``required_scopes``,
+        and then marked for byte-for-byte upstream forwarding.
+        """
+        from litellm.proxy.auth import (
+            core as auth_core,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        )
+        from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        from litellm.proxy.auth import (
+            user_api_key_auth as user_api_key_auth_module,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        )
+        from litellm.proxy.mcp_server.mcp_server_manager import (
+            LITELLM_VIRTUAL_KEY_PREFIX,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        )
+
+        token: Final = _normalize_caller_admission_credential(authorization_value)
+        if not token:
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "invalid_token", "error_description": "Missing bearer token."},
+            )
+        if token.startswith(LITELLM_VIRTUAL_KEY_PREFIX) or await _bearer_is_litellm_credential(token):
+            # LiteLLM virtual key / credential: run normal admission and NEVER forward upstream.
+            return await user_api_key_auth(api_key=litellm_api_key, request=request)
+        if not proxy_jwt.is_jwt(token):
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "error": "invalid_token",
+                    "error_description": "forward_authorized_token requires a verifiable JWT bearer token.",
+                },
+            )
+
+        from litellm.proxy import (  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+            proxy_server as proxy_server_module,
+        )
+
+        parsed_body: Final = MCPRequestHandler._REQUEST_DATA_ADAPTER.validate_python(
+            await read_request_body(request=request)
+        )
+        request_data: Final[dict[str, object]] = dict(parsed_body)  # mutable-ok: proxy auth helpers expect mutable dict
+        await user_api_key_auth_module.pre_db_read_auth_checks(
+            request_data=request_data,
+            request=request,
+            route=route,
+            defer_team_checks=False,
+        )
+
+        custom_auth_result: Final = await MCPRequestHandler._maybe_run_custom_auth(
+            request=request, token=token, user_custom_auth=proxy_server_module.user_custom_auth
+        )
+        if isinstance(custom_auth_result, str):
+            # Custom auth substituted a bare LiteLLM key: run the full auth/authorization
+            # pipeline without re-parsing inbound headers or re-invoking custom auth, and
+            # NEVER forward the caller's token upstream.
+            return await user_api_key_auth_module.authenticate_custom_auth_replacement_key(
+                request=request,
+                api_key=custom_auth_result,
+                request_data=request_data,
+                route=route,
+            )
+
+        if custom_auth_result is None and not bool((proxy_server_module.general_settings or {}).get("enable_jwt_auth")):
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication Error, JWT authentication is disabled on this proxy.",
+            )
+
+        audience_override: Final = MCPRequestHandler._resolve_forward_authorized_token_audiences(targets)
+        litellm_jwtauth: Final = proxy_server_module.litellm_jwtauth
+        if (
+            audience_override is None
+            and custom_auth_result is None
+            and litellm_jwtauth.is_virtual_key_mapping_configured()
+        ):
+            if any(server.required_scopes for server in targets):
+                try:
+                    pre_claims: Final = await proxy_jwt.verify(auth_core.proxy_settings(), token)
+                except (HTTPException, ProxyException):
+                    raise
+                except Exception as e:  # noqa: BLE001  # RustDenial.Plain raises bare Exception; fail closed 401
+                    MCPRequestHandler._raise_503_if_db_unavailable(e)
+                    raise HTTPException(status_code=401, detail=f"Authentication Error, {e}") from None
+                for server in targets:
+                    MCPRequestHandler._enforce_required_scopes(server, pre_claims)
+            mapped_auth: Final = await user_api_key_auth(api_key=litellm_api_key, request=request)
+            return mapped_auth.model_copy(
+                update={
+                    "mcp_forwards_caller_authorization": True,
+                    "mcp_authorized_forward_server_ids": tuple(s.server_id for s in targets),
+                }
+            )
+
+        auth_settings: Final = auth_core.proxy_settings()
+        raw_claims: Final = await MCPRequestHandler._verify_forward_token_jwt_claims(
+            auth_settings=auth_settings,
+            token=token,
+            audience_override=audience_override,
+        )
+        has_unset_audience_target: Final = any(
+            not any(aud.strip() for aud in (server.accepted_audiences or ())) for server in targets
+        )
+        if audience_override is not None and has_unset_audience_target:
+            # Mixed-target request (some servers set accepted_audiences, others inherit
+            # the proxy's global/per-issuer audience policy): verify the inherited policy
+            # too so adding a custom-audience target never weakens audience checks for
+            # targets without accepted_audiences.
+            await MCPRequestHandler._verify_forward_token_jwt_claims(
+                auth_settings=auth_settings,
+                token=token,
+                audience_override=None,
+            )
+        claims: Final[Mapping[object, object]] = MCPRequestHandler._JWT_CLAIMS_ADAPTER.validate_python(raw_claims)
+        raw_issuer: Final[object] = claims.get("iss")
+        issuer: Final = raw_issuer if isinstance(raw_issuer, str) else None
+        if custom_auth_result is None and litellm_jwtauth.get_virtual_key_claim_field(issuer) is not None:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "jwt_mapping_unsupported_with_accepted_audiences",
+                    "error_description": (
+                        "Per-server accepted_audiences cannot be combined with "
+                        "virtual_key_claim_field JWT-to-key mapping."
+                    ),
+                },
+            )
+        MCPRequestHandler._enforce_target_audiences(targets, claims)
+        for server in targets:
+            MCPRequestHandler._enforce_required_scopes(server, claims)
+        if custom_auth_result is not None:
+            auth = await user_api_key_auth_module.custom_auth_identity(
+                custom_auth_result, request, request_data, route, getattr(request.state, "parent_otel_span", None)
+            )
+        else:
+            provisioned_result: Final = await MCPRequestHandler._authorize_forward_token_jwt(
+                auth_settings=auth_settings,
+                token=token,
+                route=route,
+                request=request,
+                audience_override=audience_override,
+                provisioning=True,
+            )
+            auth = proxy_jwt.auth_from_result(provisioned_result)
+        final_auth: Final = await user_api_key_auth_module.finalize_authenticated_request(
+            authenticated=auth,
+            request=request,
+            request_data=request_data,
+            route=route,
+            api_key=token,
+        )
+        finalized: Final = final_auth.model_copy(
+            update={
+                "mcp_forwards_caller_authorization": True,
+                "mcp_authorized_forward_server_ids": tuple(s.server_id for s in targets),
+            }
+        )
+        user_api_key_auth_module.REQUEST_AUTH.set(finalized)
+        return finalized
+
+    @staticmethod
+    async def _authorize_forward_token_jwt(
+        *,
+        auth_settings: object,
+        token: str,
+        route: str,
+        request: Request,
+        audience_override: list[str] | None,
+        provisioning: bool,
+    ) -> dict[str, object]:
+        from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # lazy import avoids circular dependency
+
+        try:
+            return await proxy_jwt.authorize(
+                auth_settings,  # pyright: ignore[reportArgumentType]  # auth_core.proxy_settings() opaque Rust handle
+                token,
+                route,
+                request.method,
+                headers=dict(request.headers),
+                provisioning=provisioning,
+                audience=audience_override,
+            )
+        except (HTTPException, ProxyException):
+            raise
+        except litellm.BudgetExceededError as e:
+            raise HTTPException(status_code=getattr(e, "status_code", 429), detail=str(e)) from None
+        except Exception as e:  # noqa: BLE001  # RustDenial.Plain raises bare Exception; surface DB outages as 503, else fail closed 401
+            MCPRequestHandler._raise_503_if_db_unavailable(e)
+            raise HTTPException(status_code=401, detail=f"Authentication Error, {e}") from None
 
     @staticmethod
     def _single_dcr_bridge_delegate_target(
@@ -1887,7 +2283,7 @@ class MCPRequestHandler:
         """
         oauth2_headers: Final = {}
         for header_name, header_value in headers.items():
-            if header_name.lower().startswith("authorization"):
+            if header_name.lower() == "authorization":
                 oauth2_headers["Authorization"] = header_value
         return oauth2_headers
 

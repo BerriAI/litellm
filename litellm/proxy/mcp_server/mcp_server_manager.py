@@ -1270,12 +1270,16 @@ def should_strip_caller_authorization(
     - **Every other mode**: forward. The caller's ``Authorization`` only reaches
       the upstream because the admin listed it in ``extra_headers``.
     """
-    if (
-        user_api_key_auth is not None
-        and user_api_key_auth.mcp_forwards_caller_authorization
-        and is_legacy_upstream_delegate(mcp_server)
-    ):
-        return False
+    if user_api_key_auth is not None and user_api_key_auth.mcp_forwards_caller_authorization:
+        if is_legacy_upstream_delegate(mcp_server) and not user_api_key_auth.mcp_authorized_forward_server_ids:
+            return False
+        if (
+            is_forward_authorized_token_server(mcp_server)
+            and mcp_server.server_id in user_api_key_auth.mcp_authorized_forward_server_ids
+        ):
+            # Defense in depth: never forward a LiteLLM virtual key (sk-...) upstream.
+            auth_header: Final = _raw_header_value(raw_headers, "authorization")
+            return bool(auth_header and strip_auth_scheme(auth_header, "Bearer").startswith(LITELLM_VIRTUAL_KEY_PREFIX))
     if _authorization_is_admission_jwt(raw_headers, user_api_key_auth):
         return True
     if mcp_server.auth_type == MCPAuth.oauth2_token_exchange:
@@ -1329,12 +1333,23 @@ LITELLM_VIRTUAL_KEY_PREFIX: Final = "sk-"
 
 
 def _raw_header_value(raw_headers: Mapping[str, str] | None, name: str) -> str | None:
-    return next((v for k, v in (raw_headers or {}).items() if isinstance(k, str) and k.lower() == name), None)
+    return next((v for k, v in (raw_headers or {}).items() if k.lower() == name), None)
 
 
 def _has_explicit_litellm_admission_header(raw_headers: Mapping[str, str] | None) -> bool:
-    """Admission only consumes a non-empty ``x-litellm-api-key``; an empty one falls back to ``Authorization``."""
-    return bool(_raw_header_value(raw_headers, "x-litellm-api-key"))
+    """Admission consumes a non-empty ``x-litellm-api-key`` or configured ``litellm_key_header_name``."""
+    if _raw_header_value(raw_headers, "x-litellm-api-key"):
+        return True
+    from litellm.proxy.mcp_server.utils import (  # noqa: PLC0415
+        _custom_litellm_key_header_name,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    custom_name: Final = _custom_litellm_key_header_name()
+    return bool(
+        custom_name is not None
+        and custom_name.lower() != "authorization"
+        and _raw_header_value(raw_headers, custom_name.lower())
+    )
 
 
 _GENERAL_SETTINGS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
@@ -1686,6 +1701,11 @@ async def _materialize_auth_headers(auth: httpx2.Auth | None) -> dict[str, str] 
         await flow.aclose()
     header_value: Final = first_request.headers.get(header_name)
     return {header_name: header_value} if header_value else None
+
+
+def is_forward_authorized_token_server(server: MCPServer) -> bool:
+    """True for an ``oauth_delegate`` server opted into single-token verified JWT forwarding."""
+    return server.is_oauth_delegate and server.forward_authorized_token is True
 
 
 def is_legacy_upstream_delegate(server: MCPServer) -> bool:
@@ -7493,7 +7513,15 @@ class MCPServerManager:
             )
         elif isinstance(spec.config, PassthroughConfig):
             inbound_token, forwarded_headers = take_forwarded_authorization(forwarded_headers)
-            per_server_token: Final = passthrough_token_from_mcp_auth_header(mcp_auth_header)
+            locked_to_verified_inbound: Final = (
+                mcp_server.forward_authorized_token
+                and user_api_key_auth is not None
+                and user_api_key_auth.mcp_forwards_caller_authorization
+                and mcp_server.server_id in user_api_key_auth.mcp_authorized_forward_server_ids
+            )
+            per_server_token: Final = (
+                None if locked_to_verified_inbound else passthrough_token_from_mcp_auth_header(mcp_auth_header)
+            )
             subject_token = per_server_token if per_server_token is not None else inbound_token
 
         resolved_auth, forwarded_headers = await resolve_upstream_auth(
