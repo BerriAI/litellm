@@ -1,4 +1,5 @@
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from itertools import chain
 from typing import Final
 
@@ -7,6 +8,10 @@ from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_
 from litellm.router_api import RegistryReader
 
 LATEST_ALIAS_REQUESTED_MODEL_GROUP_METADATA_KEY: Final = "latest_alias_requested_model_group"
+
+_caller_allowed_model_group: Final[ContextVar[tuple[str, str] | None]] = ContextVar(
+    "latest_alias_caller_allowed_model_group", default=None
+)
 
 
 def underlying_models(deployments: Iterable[Mapping[str, object]] | None) -> Iterator[tuple[str, str]]:
@@ -54,12 +59,37 @@ def model_groups_serving_only(target: str, deployments: Iterable[Mapping[str, ob
     )
 
 
-def latest_alias_versioned_model_group(model: str, llm_router: RegistryReader) -> str | None:
+def latest_alias_versioned_model_groups(model: str, llm_router: RegistryReader) -> tuple[str, ...]:
     registry: Final = llm_router.registry()
     target: Final = sole_latest_alias_target(name for _, name in underlying_models(registry.deployments(model)))
     if target is None:
-        return None
-    return next((name for name in model_groups_serving_only(target, registry.deployments()) if name != model), None)
+        return ()
+    return tuple(name for name in model_groups_serving_only(target, registry.deployments()) if name != model)
+
+
+def latest_alias_versioned_model_group(model: str, llm_router: RegistryReader) -> str | None:
+    """
+    The model group a latest-alias request is rerouted to. Several groups can serve the versioned model with
+    different credentials, and then only the one ``select_caller_allowed_model_group`` found for this request counts.
+    """
+    groups: Final = latest_alias_versioned_model_groups(model, llm_router)
+    if len(groups) <= 1:
+        return next(iter(groups), None)
+    selected: Final = _caller_allowed_model_group.get()
+    return selected[1] if selected is not None and selected[0] == model and selected[1] in groups else None
+
+
+async def select_caller_allowed_model_group(
+    model: str, llm_router: RegistryReader, is_allowed: Callable[[str], Awaitable[bool]]
+) -> None:
+    groups: Final = latest_alias_versioned_model_groups(model, llm_router)
+    _ = _caller_allowed_model_group.set(None)
+    if len(groups) <= 1:
+        return
+    for group in groups:
+        if await is_allowed(group):
+            _ = _caller_allowed_model_group.set((model, group))
+            return
 
 
 def expand_latest_alias_model_groups(model: str) -> tuple[str, ...]:

@@ -156,6 +156,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     get_tags_from_request_body,
     resolve_inference_model,
 )
+from litellm.proxy.common_utils.latest_alias_model_group import select_caller_allowed_model_group
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     OverloadedProxyException,
@@ -2994,6 +2995,14 @@ def _metadata_logged_on(logged_on: LiteLLMLoggingObj) -> Mapping[str, object]:
     )
 
 
+async def _may_call_model_group(group: str, user_api_key_dict: UserAPIKeyAuth, llm_router: Router) -> bool:
+    try:
+        await can_key_call_resolved_model(group, None, user_api_key_dict, llm_router)
+    except (ProxyException, HTTPException):
+        return False
+    return True
+
+
 class ProxyBaseLLMRequestProcessing:
     def __init__(self, data: dict, served_model: str | None = None):
         self.data = data
@@ -3485,6 +3494,11 @@ class ProxyBaseLLMRequestProcessing:
         prefetch_model = self.data.get("model")
         if llm_router is not None and isinstance(prefetch_model, str):
             RoutingContext(llm_router).arm_read_prefetch(prefetch_model, self.data)
+            await select_caller_allowed_model_group(
+                prefetch_model,
+                llm_router,
+                lambda group: _may_call_model_group(group, user_api_key_dict, llm_router),
+            )
         self.data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=self.data,

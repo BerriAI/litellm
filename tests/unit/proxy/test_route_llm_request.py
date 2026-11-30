@@ -3985,7 +3985,8 @@ def _deployment(name: str, model: str, **info: str) -> dict[str, object]:
 @pytest.mark.parametrize(
     ("pinned", "served_by"),
     [
-        pytest.param(["first", "second"], "first", id="first_config_order_group_of_the_versioned_model"),
+        pytest.param(["first"], "first", id="only_group_of_the_versioned_model"),
+        pytest.param(["first", "second"], "latest", id="several_groups_and_no_caller_to_choose_between_them"),
         pytest.param([], "latest", id="no_group_of_the_versioned_model"),
         pytest.param(["team-owned"], "latest", id="team_owned_group_is_not_a_target"),
         pytest.param(["mixed"], "latest", id="latest_group_pointing_at_two_models"),
@@ -4016,3 +4017,63 @@ async def test_a_latest_alias_request_is_served_by_the_shared_model_group_of_its
     await _serve_latest_alias_from_versioned_model_group(data, router)
     assert data["model"] == served_by
     assert data["metadata"].get("latest_alias_requested_model_group") == (None if served_by == "latest" else "latest")
+
+
+def _latest_alias_router_with_two_groups_for_the_versioned_model() -> litellm.Router:
+    from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
+
+    alias, target = next(iter(get_model_latest_aliases()["openai"].items()))
+    return litellm.Router(
+        model_list=[
+            {"model_name": "latest", "litellm_params": {"model": f"openai/{alias}", "api_key": "latest-key"}},
+            {"model_name": "restricted", "litellm_params": {"model": f"openai/{target}", "api_key": "restricted-key"}},
+            {"model_name": "allowed", "litellm_params": {"model": f"openai/{target}", "api_key": "allowed-key"}},
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_models", "served_by"),
+    [
+        (["allowed"], "allowed"),
+        (["restricted"], "restricted"),
+        (["allowed", "restricted"], "restricted"),
+        (["latest"], "latest"),
+        ([], "restricted"),
+    ],
+)
+async def test_a_latest_alias_request_is_rerouted_only_to_a_model_group_its_caller_may_call(
+    key_models: list[str], served_by: str
+) -> None:
+    from litellm.proxy.common_request_processing import _may_call_model_group
+    from litellm.proxy.common_utils.latest_alias_model_group import select_caller_allowed_model_group
+    from litellm.proxy.route_llm_request import _serve_latest_alias_from_versioned_model_group
+
+    router: Final = _latest_alias_router_with_two_groups_for_the_versioned_model()
+    caller: Final = UserAPIKeyAuth(api_key="sk-caller", models=key_models)
+    await select_caller_allowed_model_group(
+        "latest", router, lambda group: _may_call_model_group(group, caller, router)
+    )
+    data: Final = {"model": "latest", "metadata": {}}
+    await _serve_latest_alias_from_versioned_model_group(data, router)
+    assert data["model"] == served_by
+
+
+@pytest.mark.asyncio
+async def test_a_latest_alias_request_keeps_its_own_deployment_when_no_caller_chose_among_several_model_groups() -> (
+    None
+):
+    from litellm.proxy.common_utils.latest_alias_model_group import select_caller_allowed_model_group
+    from litellm.proxy.route_llm_request import _serve_latest_alias_from_versioned_model_group
+
+    router: Final = _latest_alias_router_with_two_groups_for_the_versioned_model()
+
+    async def allowed_only(group: str) -> bool:
+        return group == "allowed"
+
+    await select_caller_allowed_model_group("latest", router, allowed_only)
+    await select_caller_allowed_model_group("unrelated", router, allowed_only)
+    data: Final = {"model": "latest", "metadata": {}}
+    await _serve_latest_alias_from_versioned_model_group(data, router)
+    assert data == {"model": "latest", "metadata": {}}
