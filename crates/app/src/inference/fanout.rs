@@ -31,13 +31,13 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::CallEndpoint;
-use super::PartMerge;
 use super::attempt::{AttemptEnd, DriveState, Opened, Prepared, Served, Stop, Success};
 use super::continuity::unwrap_request;
 use super::embeddings::malformed;
 use super::pipeline::{CallPipeline, Frozen, Source, deployment_url, frozen_request, plugin_error};
 use super::settle::{Admitted, extra_tokens, failed, settle_with_retries, tokens_of};
 use super::stream::{LiveAttempt, PartState, PartsLive, UpstreamStream, sum_usage};
+use super::{PartMerge, PartMergeFailed};
 use crate::admission::{CallPlan, PlannedOp};
 use crate::auth::Principal;
 use crate::error::AppError;
@@ -1174,7 +1174,7 @@ fn merge_streams<C: Send + 'static>(
                             Ok(chunks) => {
                                 out.extend(chunks.into_iter().map(|c| Ok(StreamItem::Event(c))))
                             }
-                            Err(()) => {
+                            Err(PartMergeFailed) => {
                                 *done = true;
                                 out.push(Err(buffer_exceeded()));
                             }
@@ -1194,7 +1194,7 @@ fn merge_streams<C: Send + 'static>(
                             Ok(chunks) => {
                                 out.extend(chunks.into_iter().map(|c| Ok(StreamItem::Event(c))))
                             }
-                            Err(()) => {
+                            Err(PartMergeFailed) => {
                                 *done = true;
                                 out.push(Err(buffer_exceeded()));
                             }

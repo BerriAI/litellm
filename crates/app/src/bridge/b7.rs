@@ -3028,7 +3028,9 @@ impl FanOutStreamMerge {
     /// nothing is left of it.
     fn shaped(&mut self, slot: usize, mut chunk: completions::Chunk) -> Option<completions::Chunk> {
         if let Some(usage) = chunk.usage.take() {
-            self.reported[slot] = true;
+            if let Some(flag) = self.reported.get_mut(slot) {
+                *flag = true;
+            }
             self.usage = Some(match self.usage.take() {
                 Some(total) => add_usage(&total, &usage),
                 None => with_total(&usage),
@@ -3063,22 +3065,28 @@ impl FanOutStreamMerge {
         if slot == self.current {
             return Ok(vec![shaped]);
         }
-        if self.held[slot].len() >= self.bound {
+        let held = self
+            .held
+            .get_mut(slot)
+            .ok_or(FanOutStreamError::UnknownPart { part })?;
+        if held.len() >= self.bound {
             return Err(FanOutStreamError::BufferExceeded { part });
         }
-        self.held[slot].push_back(shaped);
+        held.push_back(shaped);
         Ok(Vec::new())
     }
 
     /// The stream of part `part` ended: the held chunks of the parts behind it that are now due.
     pub fn end(&mut self, part: u32) -> Result<Vec<completions::Chunk>, FanOutStreamError> {
         let slot = self.slot(part)?;
-        self.ended[slot] = true;
-        if !self.reported[slot] {
+        if let Some(flag) = self.ended.get_mut(slot) {
+            *flag = true;
+        }
+        if !self.reported.get(slot).copied().unwrap_or(false) {
             self.usage_missing = true;
         }
         let mut out = Vec::new();
-        while self.current < self.held.len() && self.ended[self.current] {
+        while self.ended.get(self.current).copied().unwrap_or(false) {
             self.current += 1;
             if let Some(held) = self.held.get_mut(self.current) {
                 out.extend(held.drain(..));

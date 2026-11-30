@@ -18,7 +18,7 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use litellm_protocol::chat;
 
-use super::{CallEndpoint, InferenceConfig, MOCK_TEXT, PartMerge};
+use super::{CallEndpoint, InferenceConfig, MOCK_TEXT, PartMerge, PartMergeFailed};
 use crate::bridge::b7::{self, ReplyCx, ResponseError, StreamFault, Streamed};
 use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
 
@@ -32,12 +32,12 @@ impl PartMerge<completions::Chunk> for CompletionsMerge {
         &mut self,
         part: u32,
         chunk: completions::Chunk,
-    ) -> Result<Vec<completions::Chunk>, ()> {
-        self.0.push(part, chunk).map_err(drop)
+    ) -> Result<Vec<completions::Chunk>, PartMergeFailed> {
+        self.0.push(part, chunk).map_err(|_| PartMergeFailed)
     }
 
-    fn end(&mut self, part: u32) -> Result<Vec<completions::Chunk>, ()> {
-        self.0.end(part).map_err(drop)
+    fn end(&mut self, part: u32) -> Result<Vec<completions::Chunk>, PartMergeFailed> {
+        self.0.end(part).map_err(|_| PartMergeFailed)
     }
 
     fn finish(&mut self) -> Option<completions::Chunk> {

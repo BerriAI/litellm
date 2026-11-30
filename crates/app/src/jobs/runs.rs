@@ -1426,7 +1426,6 @@ pub struct ContinuedRun {
 const CONTINUED_BACKLOG: usize = 32;
 
 /// A background interaction's request as the provider is to see it.
-
 pub struct InteractionCreate {
     pub body: interactions::CreateRequest,
 }
