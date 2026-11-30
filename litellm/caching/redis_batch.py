@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final, Generic, Literal, Protocol, TypeAlias, 
 from litellm.integrations.otel.runtime import background_job_span
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import RequestRedis, RustSend
+    from litellm.rust_bridge._rust import RequestRedis, RustSend
 
 _T = TypeVar("_T")
 _T_co = TypeVar("_T_co", covariant=True)
@@ -45,7 +45,7 @@ NativeRequestFactory: TypeAlias = Callable[[float], "RequestRedis"]
 
 
 def _native_request(post_call_deadline: float) -> RequestRedis:
-    from litellm.rust_bridge._native import RequestRedis
+    from litellm.rust_bridge._rust import RequestRedis
 
     return RequestRedis(post_call_deadline)
 
@@ -65,7 +65,7 @@ NativeSendFactory: TypeAlias = Callable[[RequestPhase, "RequestRedis"], "RustSen
 
 
 def _native_send(phase: RequestPhase, request: RequestRedis) -> RustSend:
-    from litellm.rust_bridge._native import RustSend
+    from litellm.rust_bridge._rust import RustSend
 
     match phase:
         case Batch.PRE_CALL:
@@ -162,7 +162,7 @@ async def flush_post_call_redis_batches() -> None:
 
 async def drain_post_call_redis_batches() -> None:
     """Sends every request's post-call batch still waiting on its callbacks or deadline; for the shutdown path."""
-    from litellm.rust_bridge._native import drain_post_call_redis_batches as drain_native
+    from litellm.rust_bridge._rust import drain_post_call_redis_batches as drain_native
 
     with background_job_span("drain_post_call_redis_batches"):
         await drain_native()

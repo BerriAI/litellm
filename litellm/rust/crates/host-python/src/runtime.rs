@@ -16,14 +16,14 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::time::{self, MissedTickBehavior};
 
 pyo3::create_exception!(
-    _native,
+    _rust,
     ForkedAfterRustRuntimeStarted,
     PyRuntimeError,
     "This process was forked after the Rust runtime started. Runtime threads do not survive fork(), so Rust routes cannot run here."
 );
 
 pyo3::create_exception!(
-    _native,
+    _rust,
     ProcessReservedForForking,
     PyRuntimeError,
     "This process was reserved for forking workers, so Rust routes cannot run here."

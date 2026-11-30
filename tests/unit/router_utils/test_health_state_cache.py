@@ -8,7 +8,7 @@ import pytest
 
 from litellm.redis.stores.deployment_health import DeploymentHealthStates, DeploymentHealthStore
 from litellm.router_utils.health_state_cache import DeploymentHealthCache
-from litellm.rust_bridge._native import DeploymentHealth, RedisClient
+from litellm.rust_bridge._rust import DeploymentHealth, RedisClient
 
 
 @pytest.fixture

@@ -19,7 +19,7 @@ import litellm.proxy.proxy_server as ps
 from litellm.redis.store_settings import RedisStoreSettings
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.rust_bridge._native import RedisClient, SpendCounters
+from litellm.rust_bridge._rust import RedisClient, SpendCounters
 from litellm.rust_bridge.host import redis_events
 from tests.unit.proxy.spend_tracking.native_budgets_replica import RespRedis
 

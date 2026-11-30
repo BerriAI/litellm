@@ -26,7 +26,7 @@ from litellm.proxy.db.native_database import (
 )
 from litellm.proxy.db.pgbouncer import PGBOUNCER_POOLED_ENV_VAR
 from litellm.proxy.db.token_auth import IAMEndpoint, RdsIamTokenAuth
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     DatabaseEndpoint,
     RustDatabase,
     RustDatabaseFailure,

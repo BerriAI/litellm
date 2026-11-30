@@ -120,7 +120,7 @@ if TYPE_CHECKING:
 
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
     from litellm.router import Router
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         ModelCapacityState,
         ParallelRequestLimiter,
         ParallelRequestLimiterState,

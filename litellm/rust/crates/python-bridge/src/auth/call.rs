@@ -269,7 +269,7 @@ pub(crate) struct RegisteredAgentFacts {
 }
 
 /// The question Python answers next, or the call's result.
-#[pyclass(frozen, name = "RustAuthStep", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "RustAuthStep", module = "litellm.rust_bridge._rust")]
 pub(crate) enum AuthStep {
     ValidatedEndUserId {
         end_user_id: String,
@@ -493,11 +493,7 @@ enum Ended {
 
 /// What a call ended with. Python projects an identity into `UserAPIKeyAuth` and maps a denial to
 /// its public error, each in one place (`core.project`, `core.raise_denial`).
-#[pyclass(
-    frozen,
-    name = "RustAuthOutcome",
-    module = "litellm.rust_bridge._native"
-)]
+#[pyclass(frozen, name = "RustAuthOutcome", module = "litellm.rust_bridge._rust")]
 pub(crate) struct AuthOutcome(Ended);
 
 /// Which path authenticates the request, for the host's dispatch.
@@ -506,7 +502,7 @@ pub(crate) struct AuthOutcome(Ended);
     eq,
     skip_from_py_object,
     name = "RustPlan",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlanView {
@@ -541,7 +537,7 @@ enum Planned {
 }
 
 /// The team values a virtual key carries, for `core.project`.
-#[pyclass(frozen, name = "RustTeamGrant", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "RustTeamGrant", module = "litellm.rust_bridge._rust")]
 pub(crate) enum TeamGrantView {
     NoTeam(),
     Loaded {
@@ -558,7 +554,7 @@ pub(crate) enum TeamGrantView {
     frozen,
     get_all,
     name = "RustKeyContext",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct KeyContextView {
     key: Py<PyAny>,
@@ -616,7 +612,7 @@ impl KeyContextView {
 }
 
 /// Who the request authenticated as, for `core.project`.
-#[pyclass(frozen, name = "RustIdentity", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "RustIdentity", module = "litellm.rust_bridge._rust")]
 pub(crate) enum IdentityView {
     NoMasterKey {
         token: Option<String>,
@@ -780,7 +776,7 @@ impl IdentityView {
     frozen,
     get_all,
     name = "RustClaimIdentity",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct ClaimIdentityView {
     user_id: Option<String>,
@@ -794,7 +790,7 @@ pub(crate) struct ClaimIdentityView {
     eq,
     skip_from_py_object,
     name = "RustJwtMapping",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MappingView {
@@ -804,7 +800,7 @@ pub(crate) enum MappingView {
 }
 
 /// A denial as the exception the proxy raises for it; `core.raise_denial` only constructs it.
-#[pyclass(frozen, name = "RustDenial", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "RustDenial", module = "litellm.rust_bridge._rust")]
 pub(crate) enum DenialView {
     Proxy {
         status: u16,
@@ -1291,7 +1287,7 @@ fn ended<T>(result: Result<T, Error>, end: impl FnOnce(Result<T, Error>) -> Ende
 /// One authentication call, driven from Python by `core.drive`: `resume()` returns the next
 /// `RustAuthStep`, Python answers it with the method for its reply type, and resumes again until
 /// `Done`. A step Python could not answer is reported with `fail`.
-#[pyclass(frozen, name = "RustAuth", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "RustAuth", module = "litellm.rust_bridge._rust")]
 pub(crate) struct AuthCall {
     stepper: Stepper<AuthHostCall, Called>,
 }

@@ -2035,7 +2035,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let locals = PyDict::new(py);
-            locals.set_item("rust", crate::native_module(py)).unwrap();
+            locals.set_item("rust", crate::rust_module(py)).unwrap();
             locals.set_item("config", CONFIG).unwrap();
             locals.set_item("pair", PAIR).unwrap();
             py.run(
@@ -2158,7 +2158,7 @@ assert drive(call, [None])["kind"] == "done"
     ) {
         Python::initialize();
         Python::attach(|py| {
-            let error = crate::native_module(py)
+            let error = crate::rust_module(py)
                 .getattr("RouterCoreHandle")
                 .and_then(|handle| handle.call1((config, "{}")))
                 .unwrap_err();

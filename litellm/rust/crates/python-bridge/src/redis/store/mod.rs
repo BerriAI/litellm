@@ -172,7 +172,7 @@ impl RustPending {
 }
 
 pyo3::create_exception!(
-    _native,
+    _rust,
     RedisStoreError,
     pyo3::exceptions::PyException,
     "A native Redis store operation failed. Args are (kind, message), kind spelled as litellm-redis-store's ErrorKind."

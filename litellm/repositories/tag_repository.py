@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Final
 from litellm.models.tag import LiteLLM_TagTable
 from litellm.repositories import rust_database
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.rust_bridge._native import RustTagRepository
+from litellm.rust_bridge._rust import RustTagRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models  # noqa: F401  # used by quoted base-class subscripts

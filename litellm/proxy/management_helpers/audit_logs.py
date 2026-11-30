@@ -25,7 +25,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.repositories.table_repositories import AuditLogRepository, NewAuditLog
-from litellm.rust_bridge._native import RustDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.utils import StandardAuditLogPayload
 
 if TYPE_CHECKING:

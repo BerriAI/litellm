@@ -2,7 +2,7 @@ import asyncio
 from typing import Final
 
 from litellm.proxy.db.native_database import ServiceLoggingEvents
-from litellm.rust_bridge._native import DatabaseEndpoint, RustDatabase
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase
 
 _NEVER_DIALED_URL: Final = "postgresql://litellm:secret@db.invalid:5432/proxy"
 

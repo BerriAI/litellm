@@ -34,7 +34,7 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
 from litellm.proxy.spend_tracking.native_budgets import reservation_inputs
 from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spend_log_success_input
 from litellm.proxy.utils import BilledFailedAttempt, PrismaClient
-from litellm.rust_bridge._native import DatabaseEndpoint, RustDatabase, RustSpendLogWriter, SpendCounters
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendLogWriter, SpendCounters
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
 

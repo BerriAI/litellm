@@ -558,7 +558,7 @@ class _OpenBreakerRedis:
         from litellm._service_logger import ServiceLogging
         from litellm.caching.redis_cache import RedisHealth
         from litellm.redis.store_settings import RedisBreakerSettings
-        from litellm.rust_bridge._native import RedisBreaker
+        from litellm.rust_bridge._rust import RedisBreaker
 
         breaker: Final = RedisBreaker(
             RedisBreakerSettings(failure_threshold=1, recovery_timeout=60.0, timeout_min_duration=5.0)

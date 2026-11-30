@@ -81,7 +81,7 @@ from litellm.litellm_core_utils.redact_messages import should_redact_message_log
 from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SERVICE_TIERS
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.utils import ResponseAPILoggingUtils
-from litellm.rust_bridge._native import RustReceipt, billable_service_tier
+from litellm.rust_bridge._rust import RustReceipt, billable_service_tier
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.decisions import (
     DecisionsResponse,

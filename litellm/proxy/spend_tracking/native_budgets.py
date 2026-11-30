@@ -25,7 +25,7 @@ from litellm.types.integrations.custom_logger_v2 import BudgetPlan, BudgetReserv
 from litellm.types.proxy.native_budgets import BudgetCheck, NativeSettlement
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import Budgets
+    from litellm.rust_bridge._rust import Budgets
 
 
 def new_reservation_id() -> str:
@@ -158,7 +158,7 @@ def native_budgets() -> Budgets | None:
 
     if _engine and _engine[0][0] is spend_counter_store:
         return _engine[0][1]
-    from litellm.rust_bridge._native import Budgets, SpendCounters
+    from litellm.rust_bridge._rust import Budgets, SpendCounters
 
     handle: Final = spend_counter_store.handle
     if not isinstance(handle, SpendCounters):
@@ -324,6 +324,6 @@ class BudgetDecision(BaseModel):
 
 
 def native_budget_decision(check: Mapping[str, object]) -> BudgetDecision:
-    from litellm.rust_bridge._native import budget_check_decision
+    from litellm.rust_bridge._rust import budget_check_decision
 
     return BudgetDecision.model_validate(budget_check_decision(_CHECK.validate_python(check)))

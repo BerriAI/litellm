@@ -10,21 +10,21 @@ use pyo3::{
 use reqwest::header::HeaderMap;
 
 pyo3::create_exception!(
-    _native,
+    _rust,
     RustBridgeDeclined,
     pyo3::exceptions::PyException,
     "The route declined before calling the provider, so the host may retry on its own path."
 );
 
 pyo3::create_exception!(
-    _native,
+    _rust,
     RustUpstreamError,
     pyo3::exceptions::PyException,
     "The provider call was already issued and the provider answered with a failure. Args are (status, body); the headers attribute holds the provider's (name, value) response headers."
 );
 
 pyo3::create_exception!(
-    _native,
+    _rust,
     RustDocumentFetchError,
     PyValueError,
     "The OCR route could not reach the caller's document, so the provider was never called."
@@ -138,7 +138,7 @@ fn missing_profile(error: &Error) -> Option<&str> {
     frozen,
     get_all,
     name = "StsFailure",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct StsFailure {

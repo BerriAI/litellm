@@ -10,7 +10,7 @@ from litellm.caching.redis_cache import RedisCache
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.sensitive_route_pins import SensitiveRoutePinStore
-from litellm.rust_bridge._native import RedisBreaker, RedisClient, redis_breaker_states
+from litellm.rust_bridge._rust import RedisBreaker, RedisClient, redis_breaker_states
 
 _BREAKER: Final = RedisBreakerSettings(failure_threshold=5, recovery_timeout=60.0, timeout_min_duration=5.0)
 

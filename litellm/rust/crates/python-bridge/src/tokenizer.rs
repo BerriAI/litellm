@@ -153,7 +153,7 @@ impl Codec {
 
 /// The loaded model is shared: `TokenCounter::from_tokenizer` counts with the same parse,
 /// and the opt-in count-only counter is derived from it once, on first use.
-#[pyclass(frozen, module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, module = "litellm.rust_bridge._rust")]
 pub(crate) struct Tokenizer {
     inner: Arc<Codec>,
     #[cfg(feature = "fast")]
@@ -641,7 +641,7 @@ fn direction<T>(value: &str, left: T, right: T, what: &'static str) -> PyResult<
 /// `tokenizers.Encoding`, mutable like the original: `pad`, `truncate` and `set_sequence_id`
 /// change it in place.
 #[cfg(feature = "huggingface")]
-#[pyclass(module = "litellm.rust_bridge._native")]
+#[pyclass(module = "litellm.rust_bridge._rust")]
 pub(crate) struct HuggingFaceEncoding {
     inner: Encoding,
 }

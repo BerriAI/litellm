@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     ActiveTeams,
     AuthCache,
     DeploymentHealth,

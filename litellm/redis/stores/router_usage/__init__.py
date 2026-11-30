@@ -17,7 +17,7 @@ from litellm.redis.stores.router_usage.types import (
     CounterScope,
     UsageCounter,
 )
-from litellm.rust_bridge._native import RedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 if TYPE_CHECKING:
     from litellm.redis.stores.connection import RedisStores

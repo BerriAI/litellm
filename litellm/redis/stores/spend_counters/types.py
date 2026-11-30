@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Final, Literal, TypeAlias
 from urllib.parse import quote, unquote
 
-from litellm.rust_bridge._native import RedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 SPEND_COUNTERS_TARGET: Final = "spend_counters"
 SPEND_COUNTER_PREFIX: Final = "spend:"

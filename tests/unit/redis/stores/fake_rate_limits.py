@@ -29,7 +29,7 @@ from litellm.redis.stores.rate_limits import (
     RateLimitStore,
     WindowCount,
 )
-from litellm.rust_bridge._native import RateLimits
+from litellm.rust_bridge._rust import RateLimits
 
 _T = TypeVar("_T")
 RawScript = Callable[..., Awaitable[object]]

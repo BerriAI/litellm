@@ -5,7 +5,7 @@ from typing import Protocol
 
 from litellm.caching.redis_batch import RustPending
 from litellm.redis.stores.spend_counters.types import SpendIncrement
-from litellm.rust_bridge._native import RedisClient, RequestRedis, RustSend, SpendRead
+from litellm.rust_bridge._rust import RedisClient, RequestRedis, RustSend, SpendRead
 
 
 class SpendCountersHandle(Protocol):

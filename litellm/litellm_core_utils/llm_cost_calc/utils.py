@@ -16,7 +16,7 @@ import litellm
 from litellm._internal_context import current_billing_time
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
-from litellm.rust_bridge._native import RustCallContext, RustPrices, RustQuote, RustTokenUsage
+from litellm.rust_bridge._rust import RustCallContext, RustPrices, RustQuote, RustTokenUsage
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.utils import (
     CacheCreationTokenDetails,

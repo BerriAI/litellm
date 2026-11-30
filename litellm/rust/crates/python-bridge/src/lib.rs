@@ -44,7 +44,7 @@ fn crypto_provider() -> rustls::crypto::CryptoProvider {
 }
 
 #[pymodule(gil_used = true)]
-mod _native {
+mod _rust {
     #[pymodule_export]
     use litellm_host_python::{ForkedAfterRustRuntimeStarted, ProcessReservedForForking};
     use pyo3::{prelude::*, types::PyModule};
@@ -209,8 +209,8 @@ mod _native {
 use pyo3::prelude::*;
 
 #[cfg(test)]
-pub(crate) fn native_module(py: Python<'_>) -> Bound<'_, PyModule> {
-    pyo3::wrap_pymodule!(_native)(py).into_bound(py)
+pub(crate) fn rust_module(py: Python<'_>) -> Bound<'_, PyModule> {
+    pyo3::wrap_pymodule!(_rust)(py).into_bound(py)
 }
 
 #[cfg(test)]
@@ -385,7 +385,7 @@ mod tests {
             expected.push("HuggingFaceEncoding");
             expected.sort_unstable();
 
-            let mut public_names: Vec<String> = native_module(py)
+            let mut public_names: Vec<String> = rust_module(py)
                 .dict()
                 .keys()
                 .extract::<Vec<String>>()
@@ -401,11 +401,11 @@ mod tests {
     fn module_import_installs_the_build_crypto_provider() {
         Python::initialize();
         Python::attach(|py| {
-            native_module(py);
+            rust_module(py);
         });
 
         let installed = rustls::crypto::CryptoProvider::get_default()
-            .expect("importing _native should install a process crypto provider");
+            .expect("importing _rust should install a process crypto provider");
         assert_eq!(
             format!("{installed:?}"),
             format!("{:?}", crate::crypto_provider())

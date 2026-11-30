@@ -33,7 +33,7 @@ from litellm.redis.stores.spend_counters.types import (
     user_counter,
     user_window_counter,
 )
-from litellm.rust_bridge._native import SpendCounters
+from litellm.rust_bridge._rust import SpendCounters
 
 if TYPE_CHECKING:
     from litellm.redis.stores.connection import RedisStores

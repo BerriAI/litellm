@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from litellm._internal_context import with_service_target
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import AUTH_OBJECTS_TARGET
-from litellm.rust_bridge._native import RustCacheInvalidation
+from litellm.rust_bridge._rust import RustCacheInvalidation
 
 if TYPE_CHECKING:
     from litellm.redis.stores.auth_cache import AuthCacheStore

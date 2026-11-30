@@ -10,7 +10,7 @@ from litellm.caching.redis_cache import RedisCache
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.router_session_pins import DeploymentSessionPin, RouterSessionPinStore
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
-from litellm.rust_bridge._native import RedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.redis.stores.router_session_pins_memory import memory_pins
 
 _KEY: Final = DeploymentSessionPin(model_group="group", caller=None, session_id="session")

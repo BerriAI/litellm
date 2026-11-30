@@ -49,7 +49,7 @@ from litellm.redis.stores.spend_counters import user_window_counter
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
 from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.rust_bridge._native import RedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters

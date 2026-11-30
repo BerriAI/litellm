@@ -12,7 +12,7 @@ from litellm.proxy.auth.auth_checks import TeamNotFoundError
 from litellm.proxy.auth.auth_utils import is_invalid_virtual_key_error
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
-from litellm.rust_bridge._native import RustDenial
+from litellm.rust_bridge._rust import RustDenial
 
 
 def test_proxy_denial_keeps_its_status_type_and_param() -> None:

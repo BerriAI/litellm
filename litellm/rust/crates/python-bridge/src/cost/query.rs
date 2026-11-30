@@ -66,7 +66,7 @@ enum FlatFacts {
     frozen,
     get_all,
     name = "RateCard",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct RateCard {
     /// `priced`, `explicitly_free` or `unpriced`
@@ -245,7 +245,7 @@ pub(crate) fn rates<V: CatalogView + ?Sized>(
     frozen,
     get_all,
     name = "AdjustedCost",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 #[derive(Debug, PartialEq)]
 pub(crate) struct AdjustedCost {

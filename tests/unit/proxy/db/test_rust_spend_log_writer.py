@@ -27,7 +27,7 @@ from litellm.proxy.utils import (
     enqueue_spend_logs,
     update_spend,
 )
-from litellm.rust_bridge._native import DatabaseEndpoint, RustDatabase, RustDatabaseFailure, RustSpendLogWriter
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDatabaseFailure, RustSpendLogWriter
 
 _UNREACHABLE: Final = "postgresql://litellm:secret@db.invalid:5432/proxy?pool_timeout=1"
 _REFUSED: Final = "postgresql://litellm:secret@127.0.0.1:1/proxy?pool_timeout=1"

@@ -9,7 +9,7 @@ use pyo3::prelude::*;
     frozen,
     get_all,
     name = "RustReceipt",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub struct RustReceipt {
     /// The candidate model that priced
@@ -36,7 +36,7 @@ pub struct RustReceipt {
     frozen,
     get_all,
     name = "BilledRates",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub struct PyBilledRates {
     input: f64,

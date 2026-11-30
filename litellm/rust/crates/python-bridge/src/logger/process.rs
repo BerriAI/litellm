@@ -54,7 +54,7 @@ impl Drop for Delivering {
 }
 
 fn litellm_target(target: &str) -> bool {
-    target.starts_with("litellm_") || target.starts_with("_native::")
+    target.starts_with("litellm_") || target.starts_with("_rust::")
 }
 
 fn call_span(metadata: &Metadata<'_>) -> bool {
@@ -409,7 +409,7 @@ mod tests {
         "litellm_redis_store::cache_invalidation",
         true
     )]
-    #[case::below_the_sdk_floor(litellm_tracing::Level::DEBUG, "_native::redis::events", false)]
+    #[case::below_the_sdk_floor(litellm_tracing::Level::DEBUG, "_rust::redis::events", false)]
     #[case::at_the_proxy_floor(
         litellm_tracing::Level::ERROR,
         "litellm_callbacks_parallel_request_limiter::hosted",
@@ -520,7 +520,7 @@ mod tests {
             locals
                 .set_item("http_warning", wrap_pyfunction!(http_warning, py).unwrap())
                 .unwrap();
-            locals.set_item("rust", crate::native_module(py)).unwrap();
+            locals.set_item("rust", crate::rust_module(py)).unwrap();
             let importable = py
                 .eval(
                     c"__import__('importlib.util', fromlist=['util']).find_spec('dotenv') is not None",
@@ -542,7 +542,7 @@ import logging
 import sys
 import time
 sys.path.insert(0, repo_root)
-sys.modules['litellm.rust_bridge._native'] = rust
+sys.modules['litellm.rust_bridge._rust'] = rust
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger, session_id_var, trace_id_var
 

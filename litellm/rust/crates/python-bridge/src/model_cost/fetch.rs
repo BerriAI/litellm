@@ -12,7 +12,7 @@ use pyo3::types::PyBytes;
 /// A cost map URL and how to connect to it. An `s3://` URL reaches S3 as an AWS SDK finds it in the environment,
 /// with LiteLLM's `AWS_REGION_NAME` winning over the region it finds. A `gs://` URL reaches Cloud Storage with Google
 /// application default credentials
-#[pyclass(frozen, name = "CostMapSource", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "CostMapSource", module = "litellm.rust_bridge._rust")]
 pub(crate) struct CostMapSource(pub(super) Connection);
 
 /// What a `RemoteSource` is built from. Plain data, so a caller can clone it and build the source off the GIL
@@ -114,7 +114,7 @@ fn access() -> Access {
     }
 }
 
-#[pyclass(frozen, name = "FetchPolicy", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "FetchPolicy", module = "litellm.rust_bridge._rust")]
 pub(crate) struct FetchPolicy(pub(super) RetryPolicy);
 
 #[pymethods]
@@ -162,7 +162,7 @@ impl FetchPolicy {
     }
 }
 
-#[pyclass(frozen, name = "RustFetched", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "RustFetched", module = "litellm.rust_bridge._rust")]
 pub(crate) struct RustFetched {
     #[pyo3(get)]
     body: Py<PyBytes>,
@@ -174,7 +174,7 @@ pub(crate) struct RustFetched {
     frozen,
     skip_from_py_object,
     name = "RustFetchFailed",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct RustFetchFailed(pub(super) Failed);
 

@@ -62,7 +62,7 @@ pub(crate) fn route_pricing(py: Python<'_>) -> PyResult<cost::RoutePricing> {
 }
 
 /// The cost map's inputs, the name index over `litellm.model_cost` and its pricing snapshots
-#[pyclass(frozen, name = "ModelCostMap", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "ModelCostMap", module = "litellm.rust_bridge._rust")]
 pub(crate) struct ModelCostMap {
     inputs: RwLock<Inputs>,
     limits: IntegrityLimits,
@@ -70,7 +70,7 @@ pub(crate) struct ModelCostMap {
     snapshots: Snapshots,
 }
 
-#[pyclass(frozen, name = "RustInstalled", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "RustInstalled", module = "litellm.rust_bridge._rust")]
 pub(crate) struct RustInstalled {
     /// The new live table, the document without registrations
     #[pyo3(get)]
@@ -83,7 +83,7 @@ pub(crate) struct RustInstalled {
     fallback_generalizations: Py<PyAny>,
 }
 
-#[pyclass(frozen, name = "RustRejected", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "RustRejected", module = "litellm.rust_bridge._rust")]
 pub(crate) struct RustRejected {
     #[pyo3(get)]
     reason: String,
@@ -96,12 +96,12 @@ pub(crate) struct RustRejected {
 #[pyclass(
     frozen,
     name = "CostMapRefreshed",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct CostMapRefreshed(CostMap);
 
 /// A refresh that installed nothing, with why in the words every host reports
-#[pyclass(frozen, name = "CostMapKept", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "CostMapKept", module = "litellm.rust_bridge._rust")]
 pub(crate) struct CostMapKept {
     /// The cause as the failure itself tells it, for a log line
     #[pyo3(get)]
@@ -123,7 +123,7 @@ pub(crate) struct CostMapKept {
 #[pyclass(
     frozen,
     name = "CostMapRefreshStop",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct CostMapRefreshStop {
     stopped: tokio::sync::watch::Sender<bool>,
@@ -149,11 +149,7 @@ impl CostMapRefreshStop {
 }
 
 /// A finished registration pass, with the registrations no built-in row matched, by registered key
-#[pyclass(
-    frozen,
-    name = "RustRegistered",
-    module = "litellm.rust_bridge._native"
-)]
+#[pyclass(frozen, name = "RustRegistered", module = "litellm.rust_bridge._rust")]
 pub(crate) struct RustRegistered {
     #[pyo3(get)]
     unmatched: Py<PyDict>,
@@ -163,7 +159,7 @@ pub(crate) struct RustRegistered {
 #[pyclass(
     frozen,
     name = "RustTableSwapped",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct RustTableSwapped;
 
@@ -171,15 +167,11 @@ pub(crate) struct RustTableSwapped;
 #[pyclass(
     frozen,
     name = "ModelCostMapState",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct ModelCostMapState(Inputs);
 
-#[pyclass(
-    frozen,
-    name = "RustProvenance",
-    module = "litellm.rust_bridge._native"
-)]
+#[pyclass(frozen, name = "RustProvenance", module = "litellm.rust_bridge._rust")]
 pub(crate) struct RustProvenance {
     #[pyo3(get)]
     revision: String,

@@ -4,7 +4,7 @@ from collections.abc import Awaitable
 from typing import Protocol
 
 from litellm.redis.stores.deployment_health.types import DeploymentHealthStates
-from litellm.rust_bridge._native import RedisClient
+from litellm.rust_bridge._rust import RedisClient
 
 
 class DeploymentHealthHandle(Protocol):

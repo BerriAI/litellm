@@ -14,7 +14,7 @@ from litellm.proxy.db.rust_spend_log_writer import (
     uninstall_rust_spend_log_writer,
 )
 from litellm.proxy.utils import PrismaClient, dequeue_spend_logs, enqueue_spend_logs
-from litellm.rust_bridge._native import DatabaseEndpoint, RustDatabase, RustDatabaseFailure
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDatabaseFailure
 
 _REFUSED: Final = "postgresql://litellm:secret@127.0.0.1:1/proxy?pool_timeout=1"
 _LEDGER_ON: Final[Mapping[str, object]] = {"use_spend_logs_ledger": True}

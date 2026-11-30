@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Final, Literal, TypeVar
 
 from litellm.redis.stores.spend_counters import SpendCounterStore, SpendIncrement
-from litellm.rust_bridge._native import RedisClient, RedisStoreError, SpendRead
+from litellm.rust_bridge._rust import RedisClient, RedisStoreError, SpendRead
 
 T = TypeVar("T")
 

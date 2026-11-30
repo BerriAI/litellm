@@ -144,7 +144,7 @@ def test_native_redis_timeouts_share_the_redis_py_timeout_throttle(
     ),
 )
 def test_native_credential_patterns_match_python(text: str) -> None:
-    from litellm.rust_bridge._native import DiagnosticProcessor
+    from litellm.rust_bridge._rust import DiagnosticProcessor
 
     processor: Final = DiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH)
     assert processor.redact_text(text) == python_redact_string(text)
@@ -154,7 +154,7 @@ def test_native_credential_patterns_match_python(text: str) -> None:
 
 
 def test_native_client_redaction_matches_python() -> None:
-    from litellm.rust_bridge._native import DiagnosticProcessor
+    from litellm.rust_bridge._rust import DiagnosticProcessor
 
     text: Final = "error at /etc/secrets/config on db.internal\nTraceback (most recent call last):\nsecret"
     processor: Final = DiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH)
@@ -162,7 +162,7 @@ def test_native_client_redaction_matches_python() -> None:
 
 
 def test_native_diagnostic_batch_matches_python() -> None:
-    from litellm.rust_bridge._native import DiagnosticProcessor
+    from litellm.rust_bridge._rust import DiagnosticProcessor
 
     message: Final = "é" * 110 + "sk-" + "q" * 48 + "界" * 1000
     exception: Final = "document=" + "Q" * 200

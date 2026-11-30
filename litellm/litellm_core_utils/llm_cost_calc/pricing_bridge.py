@@ -17,7 +17,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     BilledUsage,
     billed_usage,
 )
-from litellm.rust_bridge._native import AdjustedCost, RateCard, RustReceipt
+from litellm.rust_bridge._rust import AdjustedCost, RateCard, RustReceipt
 from litellm.types.utils import Usage
 
 SearchContextSize = Literal["low", "medium", "high"]

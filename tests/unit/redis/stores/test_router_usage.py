@@ -11,7 +11,7 @@ from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.caching.redis_cache import RedisCache
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
-from litellm.rust_bridge._native import RedisClient
+from litellm.rust_bridge._rust import RedisClient
 from litellm.types.utils import ModelResponse
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
 

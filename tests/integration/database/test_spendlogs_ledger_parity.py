@@ -1375,7 +1375,7 @@ async def test_queued_request_detail_respects_the_policy_at_flush(
     from litellm.proxy.db.native_database import ServiceLoggingEvents
     from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
     from litellm.proxy.utils import update_spend_logs_job
-    from litellm.rust_bridge._native import DatabaseEndpoint, RustDatabase
+    from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase
 
     async with _ledger_client(parity_database, monkeypatch) as client:
         writer = DBSpendUpdateWriter()

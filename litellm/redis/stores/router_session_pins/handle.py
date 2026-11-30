@@ -5,7 +5,7 @@ from typing import Protocol
 
 from litellm.caching.redis_batch import RustPending
 from litellm.redis.stores.router_session_pins.keys import PinKey
-from litellm.rust_bridge._native import RedisClient, RustSend
+from litellm.rust_bridge._rust import RedisClient, RustSend
 
 
 class RouterSessionPinsHandle(Protocol):

@@ -14,7 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_QUEUE_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
-from litellm.rust_bridge._native import RustDatabase, RustDatabaseFailure, RustSpendLogWriter
+from litellm.rust_bridge._rust import RustDatabase, RustDatabaseFailure, RustSpendLogWriter
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient, ProxyLogging

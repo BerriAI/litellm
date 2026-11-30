@@ -46,7 +46,7 @@ from litellm.litellm_core_utils.model_cost_table import (
     AliasedCostEntry as AliasedCostEntry,  # noqa: PLC0414  # main exported the row type from here
 )
 from litellm.litellm_core_utils.offline_mode import is_offline_mode
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     CostMapKept,
     CostMapRefreshed,
     CostMapRefreshStop,

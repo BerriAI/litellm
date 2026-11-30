@@ -6,7 +6,7 @@ from typing import Final, Generic, TypeVar, final
 
 from litellm._internal_context import current_service_target, service_target
 from litellm.caching.redis_batch import Batch, RequestRedisBatches, RustPending, active_request_redis_batches
-from litellm.rust_bridge._native import RequestRedis, RustSend
+from litellm.rust_bridge._rust import RequestRedis, RustSend
 
 _T = TypeVar("_T")
 _U = TypeVar("_U")

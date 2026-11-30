@@ -27,7 +27,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     install_model_cost_map,
     model_cost_inputs,
 )
-from litellm.rust_bridge._native import RustTableSwapped
+from litellm.rust_bridge._rust import RustTableSwapped
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.types.utils import (
     Choices,

@@ -10,7 +10,7 @@ from litellm.caching.redis_batch import Batch, active_request_redis_batches
 from litellm.redis.stores._route import route
 from litellm.redis.stores.auth_cache.handle import AuthCacheHandle, TeamRoster
 from litellm.redis.stores.auth_cache.types import AUTH_CACHE_TARGET, AuthCacheSettings, WriteBack
-from litellm.rust_bridge._native import AuthCache, AuthObject, LocalSizes, RequestRedis
+from litellm.rust_bridge._rust import AuthCache, AuthObject, LocalSizes, RequestRedis
 
 if TYPE_CHECKING:
     from litellm.redis.stores.connection import RedisStores

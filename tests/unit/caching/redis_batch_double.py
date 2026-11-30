@@ -10,7 +10,7 @@ from typing import Any, Final, Generic, NoReturn, TypeVar
 from litellm._service_logger import ServiceLogging
 from litellm.caching.redis_cache import RedisCache, RedisHealth
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
-from litellm.rust_bridge._native import RedisBreaker
+from litellm.rust_bridge._rust import RedisBreaker
 
 _Answer = TypeVar("_Answer")
 

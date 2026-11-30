@@ -80,7 +80,7 @@ from litellm.types.utils import PriorityReservationSettings, Usage
 
 if TYPE_CHECKING:
     from litellm.integrations.prometheus import PrometheusLogger
-    from litellm.rust_bridge._native import ModelCapacity, ModelCapacityState, RequestRedis
+    from litellm.rust_bridge._rust import ModelCapacity, ModelCapacityState, RequestRedis
 
 _METADATA_BUCKETS: Final = ("metadata", "litellm_metadata")
 _TRACES: Final = frozenset({"untraced", "attempt", "key"})
@@ -281,7 +281,7 @@ _PAIRS: Final = TypeAdapter(tuple[tuple[str, object], ...])
 
 
 def _registry_unavailable(error: Exception) -> bool:
-    from litellm.rust_bridge._native import RedisStoreError
+    from litellm.rust_bridge._rust import RedisStoreError
 
     if isinstance(error, RedisCircuitBreakerOpenError | ValidationError | RedisStoreError):
         return True
@@ -684,7 +684,7 @@ class NativeDynamicRateLimiter(RustLogger):
         rate_limits: RateLimitStore | None = None,
         media_model_resolver: MediaModelResolver | None = None,
     ) -> "NativeDynamicRateLimiter":
-        from litellm.rust_bridge._native import ModelCapacity, RateLimits
+        from litellm.rust_bridge._rust import ModelCapacity, RateLimits
 
         register_abort_error(RATE_LIMIT_KIND, _rate_limit_error)
         register_abort_error(RERAISE_KIND, _reraise)

@@ -7,7 +7,7 @@ These are target invariants. Where the code still lags them, the Notion page lis
 ## One implementation per component
 
 - Each rule, route table and keyspace codec lives in Rust or in Python, never both. JWT is all Rust, `handle_jwt.py` stays deleted, and every Python caller (SSO, MCP, pass-through, agents) goes through `litellm/proxy/auth/jwt.py`
-- A rule that a core path and a Python-only path both need (route groups, OAuth2 routing) lives here and Python calls it through `_native`
+- A rule that a core path and a Python-only path both need (route groups, OAuth2 routing) lives here and Python calls it through `_rust`
 - The only allowed duplicates are the Redis client (redis-py and `redis-client`), the DB client (Prisma and SQLx) and request extraction (FastAPI dependency and axum extractor). Keyspace names and value encoding still live in one place
 
 ## The core decides, hosts fetch
@@ -53,7 +53,7 @@ These are target invariants. Where the code still lags them, the Notion page lis
 - Methods return the row they read (key, user, team, membership, end user, org, project), next to the facts the core decides on. No method returns `()` to leave data behind in the host, and no host keeps per-request state between calls. The request is the one exception. It is an argument the whole call takes in and hands back, so a host step that still resolves the model (`normalize_model`, the budget fallback) rewrites it in place, where the budget steps, the handlers after auth and the Python-only path read it. Returning the model for the core to pass along would only echo what is already on the request. Once the core resolves the model itself, the rewrite comes back in the outcome and the host applies it once
 - A record such as `KeyRecord` holds only what the stored row says. A value one stage derives from the request or a claim reaches the next stage as an argument, never through a field a host fills from a row. A JWT's end-user claim reaches the key path as `Credential::Resolved::end_user_id`
 - One reader per row, with one set of facts beside it. The read policy (cache only, cache then database, database only, upsert) is a typed argument, never a second method
-- Pass-through grants are decided in `routes/passthrough.rs` from the team's facts and the request's forwarded routes. `RouteChecks` calls the same functions through `_native`
+- Pass-through grants are decided in `routes/passthrough.rs` from the team's facts and the request's forwarded routes. `RouteChecks` calls the same functions through `_rust`
 - Success is one `AuthContext` holding those rows. The host only converts it, to `UserAPIKeyAuth` in `litellm/proxy/auth/host/identity.py`
 
 ## Failures are values
@@ -123,5 +123,5 @@ These are target invariants. Where the code still lags them, the Notion page lis
   - `admission/` runs the checks that need reads after identity: the key's temporary budget, the model it resolves to and its budgets
   - `commit.rs` applies the grants (`record_agent_authentication`, `add_team_member`, `create_key_mapping`) once nothing refuses the request, and is the only caller of those methods
 - `pipeline/` holds the orchestrators the entry points call. Each runs every check at the earliest point its input exists, so nothing is read or written for a request a check that could have run earlier refuses
-- `routes/` decides whether a route may be called. `template.rs` matches starlette route templates, `groups.rs` the `LiteLLMRoutes` group lookups and an operator's `allowed_routes`, `managed.rs` the managed-agent routes, and `passthrough.rs` the pass-through grants, which Python also calls through `_native`. The `LiteLLMRoutes` groups stay Python's, and the host hands them in as `HostFacts::route_groups`, read through `litellm/rust_bridge/host/route_groups.py`
+- `routes/` decides whether a route may be called. `template.rs` matches starlette route templates, `groups.rs` the `LiteLLMRoutes` group lookups and an operator's `allowed_routes`, `managed.rs` the managed-agent routes, and `passthrough.rs` the pass-through grants, which Python also calls through `_rust`. The `LiteLLMRoutes` groups stay Python's, and the host hands them in as `HostFacts::route_groups`, read through `litellm/rust_bridge/host/route_groups.py`
 - `routes/table.rs` is the only file in the core that names a path or a `LiteLLMRoutes` group. The core reads a group through `RouteGroup`, never by its string name, and `RouteGroups::new` refuses a table that lacks one. A fixed set of templates is a `RouteSet` there. Only an operator's `allowed_routes` entries reach `RouteGroups` as strings
