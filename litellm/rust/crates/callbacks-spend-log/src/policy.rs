@@ -6,7 +6,7 @@
 use litellm_python_compat::{json, truthy::json_truthy};
 use serde_json::Value as Json;
 
-use litellm_callbacks_spend_log::{VIDEO_STATUS_CALL_TYPES, guardrail_information_cost};
+use litellm_spend_log_row::{VIDEO_STATUS_CALL_TYPES, guardrail_information_cost};
 
 use crate::hook_input::Success;
 

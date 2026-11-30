@@ -1,6 +1,6 @@
 //! Drives the spend log callback through its hooks with a scripted host, over a writer whose
 //! ledger store records what it is asked to insert. Row inputs come from the row builder's
-//! goldens, which `callbacks-spend-log/scripts/record_goldens.py` recorded from Python.
+//! goldens, which `spend-log-row/scripts/record_goldens.py` recorded from Python.
 
 use std::{
     path::PathBuf,
@@ -16,7 +16,7 @@ use litellm_callbacks::{
     PatchOp, ReservationEntry, Verdict, hosted,
 };
 use litellm_callbacks_budgets::{Budgets, CounterStep, charge_counters};
-use litellm_callbacks_spend_logger::{SpendLogCallback, SpendLogParts};
+use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
 use litellm_coroutine::CoroutineState;
 use litellm_redaction::TokenRedactor;
 use litellm_redis_client::{
@@ -96,8 +96,8 @@ fn harness_over(store: Store, counters: Arc<SpendCounters>) -> Harness {
 /// callback takes from `spend_log_id`.
 #[fixture]
 fn golden() -> (Json, Json) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../callbacks-spend-log/tests/goldens/rows.jsonl");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../spend-log-row/tests/goldens/rows.jsonl");
     let text = std::fs::read_to_string(path).unwrap();
     let mut record: Json = text
         .lines()

@@ -12,8 +12,8 @@
 
 use litellm_callbacks::HostCall;
 use litellm_callbacks_budgets::{CounterStep, CustomerWindow};
-use litellm_callbacks_spend_log::{AccountingSavings, AccountingWindow, SpendLogRow};
 use litellm_redis_store::spend_counters::SpendCounter;
+use litellm_spend_log_row::{AccountingSavings, AccountingWindow, SpendLogRow};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 /// `_enrich_failure_metadata_with_key_info`: the key's and team's identity from the auth cache

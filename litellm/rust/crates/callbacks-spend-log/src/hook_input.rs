@@ -7,11 +7,11 @@
 //!
 //! Each row's builder input stays a JSON document until the row is built, because the enrichment
 //! and the search free tier rewrite parts of it first; it is parsed into
-//! [`litellm_callbacks_spend_log::RowInput`] once, at build time.
+//! [`litellm_spend_log_row::RowInput`] once, at build time.
 
 use litellm_callbacks_budgets::CustomerScopeSpend;
-use litellm_callbacks_spend_log::RowConfig;
 use litellm_redis_store::spend_counters::SpendCounter;
+use litellm_spend_log_row::RowConfig;
 use litellm_spend_log_writer::Retention;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::Value;

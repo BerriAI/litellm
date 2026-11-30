@@ -262,12 +262,12 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use litellm_callbacks_spend_log::{RowConfig, RowInput, SpendLogRowBuilder, SpendLogStatus};
-    use litellm_callbacks_spend_logger::SpendLogInput as Parsed;
+    use litellm_callbacks_spend_log::SpendLogInput as Parsed;
     use litellm_gateway_auth_core::record::Label;
     use litellm_llms_types::formats::chat_completions::PromptTokensDetails;
     use litellm_redaction::TokenRedactor;
     use litellm_router_core::{Deployment, DeploymentSpec};
+    use litellm_spend_log_row::{RowConfig, RowInput, SpendLogRowBuilder, SpendLogStatus};
     use rstest::rstest;
     use serde_json::{Value, json};
 
@@ -360,7 +360,7 @@ mod tests {
     }
 
     /// The row the spend log callback builds from `input`, under the id `spend_log_id` names.
-    fn row(input: &Value) -> litellm_callbacks_spend_log::SpendLogRow {
+    fn row(input: &Value) -> litellm_spend_log_row::SpendLogRow {
         let mut document = input["row"]["row"].clone();
         document["request_id"] = json!("msg_1");
         let builder = SpendLogRowBuilder::new(
@@ -394,7 +394,7 @@ mod tests {
                 Some("ci".to_owned()),
                 Some("anthropic_messages"),
                 false,
-                litellm_callbacks_spend_logger::hook_input::Settings::default(),
+                litellm_callbacks_spend_log::hook_input::Settings::default(),
             )
         );
     }
