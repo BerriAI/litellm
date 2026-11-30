@@ -24,6 +24,15 @@ def dynamic_param_text(params: Mapping[str, object], key: str) -> str | None:
     return str(value) if value else None
 
 
+def dynamic_param_str_or_raise(params: Mapping[str, object], key: str) -> str | None:
+    value: Final = params.get(key)
+    if not value:
+        return None
+    if isinstance(value, str):
+        return value
+    raise TypeError(f"{key} must be a string, got {type(value).__name__}")
+
+
 def credential_gated_exporters(
     exporters: "Iterable[ExporterSpec]", owner: "ExporterOwner"
 ) -> "tuple[ExporterSpec, ...]":

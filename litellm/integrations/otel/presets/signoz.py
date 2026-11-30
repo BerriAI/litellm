@@ -13,7 +13,7 @@ from litellm.integrations.otel.model.config import (
     ExporterSpec,
     OpenTelemetryV2Config,
 )
-from litellm.integrations.otel.presets.utils import dynamic_param_text, ensure_mappers
+from litellm.integrations.otel.presets.utils import dynamic_param_str_or_raise, dynamic_param_text, ensure_mappers
 from litellm.litellm_core_utils.url_utils import is_url_destination_allowed_by_host
 
 SIGNOZ_INGESTION_ENDPOINT_ENV: Final = "SIGNOZ_INGESTION_ENDPOINT"
@@ -74,7 +74,7 @@ def _tenant_endpoint_is_unusable(params: Mapping[str, object]) -> bool:
 
 
 def signoz_dynamic_endpoint(params: Mapping[str, object]) -> str | None:
-    endpoint: Final = dynamic_param_text(params, "signoz_ingestion_endpoint")
+    endpoint: Final = dynamic_param_str_or_raise(params, "signoz_ingestion_endpoint")
     if not endpoint or not endpoint.startswith(("http://", "https://")):
         return None
     if not params.get("signoz_ingestion_key"):

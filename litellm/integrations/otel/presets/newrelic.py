@@ -14,7 +14,7 @@ from litellm.integrations.otel.model.config import (
     ExporterSpec,
     OpenTelemetryV2Config,
 )
-from litellm.integrations.otel.presets.utils import dynamic_param_text, ensure_mappers
+from litellm.integrations.otel.presets.utils import dynamic_param_str_or_raise, dynamic_param_text, ensure_mappers
 
 #: Region -> OTLP base endpoint. A fixed table by design: team config picks a
 #: region enum rather than a free-form endpoint, so callback vars can never
@@ -94,7 +94,7 @@ def newrelic_dynamic_endpoint(params: Mapping[str, object]) -> str:
     spans rejected by an EU-configured default (or vice versa). An unknown
     region likewise resolves to the documented US default rather than a guess.
     """
-    region: Final = dynamic_param_text(params, "newrelic_region")
+    region: Final = dynamic_param_str_or_raise(params, "newrelic_region")
     default_endpoint: Final = NEWRELIC_OTLP_ENDPOINT_BY_REGION[_DEFAULT_REGION]
     if not region:
         return default_endpoint

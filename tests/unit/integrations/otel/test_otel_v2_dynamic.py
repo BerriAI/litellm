@@ -59,6 +59,20 @@ def test_non_text_dynamic_credentials_are_sent_as_their_text(callback, params, e
     assert dynamic_otlp_headers(callback, params) == expected
 
 
+@pytest.mark.parametrize(
+    ("callback", "params"),
+    [
+        ("mixpanel", {"mixpanel_project_token": 456}),
+        ("mixpanel", {"mixpanel_project_token": "tok", "mixpanel_region": 1}),
+        ("newrelic", {"newrelic_api_key": "k", "newrelic_region": 1}),
+        ("signoz", {"signoz_ingestion_endpoint": 456, "signoz_ingestion_key": "k"}),
+    ],
+)
+def test_non_text_routing_params_refuse_to_route_instead_of_falling_back(callback, params):
+    with pytest.raises(TypeError):
+        dynamic_otlp_endpoint(callback, params)
+
+
 def test_langfuse_dynamic_headers_need_both_keys():
     assert dynamic_otlp_headers("langfuse_otel", {"langfuse_public_key": "pk"}) is None
     headers = dynamic_otlp_headers("langfuse_otel", {"langfuse_public_key": "pk", "langfuse_secret_key": "sk"})

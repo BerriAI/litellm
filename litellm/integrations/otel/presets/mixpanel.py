@@ -12,7 +12,11 @@ from litellm.integrations.otel.model.config import (
     ExporterSpec,
     OpenTelemetryV2Config,
 )
-from litellm.integrations.otel.presets.utils import credential_gated_exporters, dynamic_param_text, ensure_mappers
+from litellm.integrations.otel.presets.utils import (
+    credential_gated_exporters,
+    dynamic_param_str_or_raise,
+    ensure_mappers,
+)
 
 MIXPANEL_PROJECT_TOKEN_ENV: Final = "MIXPANEL_PROJECT_TOKEN"
 
@@ -99,7 +103,7 @@ def mixpanel_preset(
 def mixpanel_dynamic_headers(
     params: Mapping[str, object],
 ) -> dict[str, str]:  # mutable-ok: DYNAMIC_HEADERS_BY_CALLBACK returns a dict
-    token: Final = (dynamic_param_text(params, "mixpanel_project_token") or "").strip()
+    token: Final = (dynamic_param_str_or_raise(params, "mixpanel_project_token") or "").strip()
     if not token:
         return {}
     return {"Authorization": mixpanel_authorization_header(token)}
@@ -107,6 +111,6 @@ def mixpanel_dynamic_headers(
 
 def mixpanel_dynamic_endpoint(params: Mapping[str, object]) -> str | None:
     """The region endpoint of the project ``params`` name, or ``None`` to keep the operator's own endpoint."""
-    if not (dynamic_param_text(params, "mixpanel_project_token") or "").strip():
+    if not (dynamic_param_str_or_raise(params, "mixpanel_project_token") or "").strip():
         return None
-    return _resolve_region_endpoint(dynamic_param_text(params, "mixpanel_region"))
+    return _resolve_region_endpoint(dynamic_param_str_or_raise(params, "mixpanel_region"))
