@@ -407,7 +407,7 @@ def resolve_claude_picker_model(
     """Resolve a Claude Code compatibility picker ID against the caller's model namespace."""
     if route not in CLAUDE_MODEL_ROUTES or llm_router is None:
         return requested
-    if not requested.startswith(_CLAUDE_CODE_ALIAS_PREFIX) and not requested.lower().endswith(_ONE_MILLION_SUFFIX):
+    if not claude_code_looks_listed(requested):
         return requested
     resolved: Final = claude_code_requested_group(requested, llm_router, team_id, alias_maps)
     return resolved if resolved is not None else requested
