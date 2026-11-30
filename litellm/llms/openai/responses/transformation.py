@@ -1,3 +1,5 @@
+import hashlib
+import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from functools import lru_cache, partial
 from types import MappingProxyType
@@ -113,6 +115,22 @@ _NO_TOOL_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
 _MODEL_FAMILIES_REJECTING_TOP_LEVEL_SCHEMA_COMBINATORS: Final = ("gpt-4", "gpt-3.5", "chatgpt-4o", "o1", "o3", "o4")
 _PROVIDERS_WITH_OPENAI_SCHEMA_VALIDATOR: Final = frozenset({LlmProviders.AZURE, LlmProviders.OPENAI})
 _PROVIDERS_VALIDATING_TOOL_CALL_ITEM_IDS: Final = frozenset({LlmProviders.AZURE, LlmProviders.OPENAI})
+_PORTABLE_TOOL_CALL_ID_RE: Final = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _portable_tool_call_id(raw_id: str) -> str:
+    """Strip Gemini thought signatures and enforce `[A-Za-z0-9_-]{1,64}` deterministically."""
+    from litellm.litellm_core_utils.prompt_templates.factory import (
+        THOUGHT_SIGNATURE_SEPARATOR,
+    )
+
+    base: Final = raw_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] if THOUGHT_SIGNATURE_SEPARATOR in raw_id else raw_id
+    if _PORTABLE_TOOL_CALL_ID_RE.fullmatch(base):
+        return base
+    digest: Final = hashlib.sha256((base or raw_id).encode("utf-8")).hexdigest()[:32]
+    return f"call_{digest}"
+
+
 _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING: Final = frozenset(
     {LlmProviders.AZURE, LlmProviders.BEDROCK, LlmProviders.BEDROCK_MANTLE, LlmProviders.OPENAI}
 )
@@ -814,7 +832,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         sanitized_tools: Final = self._sanitized_tool_schemas_for_openai(
             model=model, tools=object_schema_tools, litellm_params=litellm_params
         )
-        return self._drop_foreign_tool_call_item_ids(stripped_input), sanitized_tools
+        return (
+            self._drop_foreign_tool_call_item_ids(stripped_input, model=model, litellm_params=litellm_params),
+            sanitized_tools,
+        )
 
     def _replayable_input(
         self, input: str | ResponseInputParam, reads_breakpoints: bool, maps_anthropic_tool_search: bool
@@ -983,23 +1004,100 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         replayable_items: Final = [item for item in input if not is_litellm_minted_reasoning_item(item)]
         return cast("ResponseInputParam", replayable_items)  # cast-ok: the surviving items keep their shape
 
-    def _drop_foreign_tool_call_item_ids(self, input: str | ResponseInputParam) -> str | ResponseInputParam:
-        if self.custom_llm_provider not in _PROVIDERS_VALIDATING_TOOL_CALL_ITEM_IDS or not isinstance(input, list):
+    def _targets_gemini_model(self, model: str, litellm_params: GenericLiteLLMParams | None) -> bool:
+        provider_override: Final[object] = (
+            getattr(litellm_params, "custom_llm_provider", None) if litellm_params else None
+        )
+        provider_name: Final[str] = (
+            provider_override
+            if isinstance(provider_override, str) and provider_override
+            else self.custom_llm_provider.value
+        )
+        model_info: Final = deployment_model_info(litellm_params) if litellm_params else None
+        base_model: Final[object] = model_info.get("base_model") if model_info else None
+        info_provider: Final[object] = model_info.get("litellm_provider") if model_info else None
+        effective_provider: Final[str] = (
+            info_provider if isinstance(info_provider, str) and info_provider else provider_name
+        )
+        if effective_provider == "gemini" or "gemini" in model.lower():
+            return True
+        return isinstance(base_model, str) and bool(base_model) and "gemini" in base_model.lower()
+
+    def _drop_foreign_tool_call_item_ids(
+        self,
+        input: str | ResponseInputParam,
+        model: str = "",
+        litellm_params: GenericLiteLLMParams | None = None,
+    ) -> str | ResponseInputParam:
+        if not isinstance(input, list) or self._targets_gemini_model(model=model, litellm_params=litellm_params):
             return input
-        sanitized_items: Final = [self._without_foreign_tool_call_item_id(item) for item in input]
+        validate_item_id_prefix: Final = self.custom_llm_provider in _PROVIDERS_VALIDATING_TOOL_CALL_ITEM_IDS
+        sanitized_items: Final = [
+            self._without_foreign_tool_call_item_id(item, validate_item_id_prefix=validate_item_id_prefix)
+            for item in input
+        ]
         return cast("ResponseInputParam", sanitized_items)  # cast-ok: items keep their shape, minus a rejected id
 
     @staticmethod
-    def _without_foreign_tool_call_item_id(item: object) -> object:
+    def _without_foreign_tool_call_item_id(
+        item: object,
+        *,
+        validate_item_id_prefix: bool = True,
+    ) -> object:
         fields: Final = _json_object_or_none(item)
         if fields is None:
             return item
         item_type: Final = fields.get("type")
-        item_id: Final = fields.get("id")
         genuine_prefix: Final = TOOL_CALL_ITEM_ID_PREFIX_BY_TYPE.get(item_type) if isinstance(item_type, str) else None
-        if genuine_prefix is None or not isinstance(item_id, str) or item_id.startswith(genuine_prefix):
+        raw_call_id: Final = fields.get("call_id")
+        is_tool_item: Final = (
+            genuine_prefix is not None
+            or (isinstance(raw_call_id, str) and bool(raw_call_id))
+            or (isinstance(item_type, str) and item_type.endswith(("_call", "_call_output")))
+        )
+        if not is_tool_item:
             return item
-        return {key: value for key, value in fields.items() if key != "id"}
+
+        from litellm.litellm_core_utils.prompt_templates.factory import (
+            THOUGHT_SIGNATURE_SEPARATOR,
+        )
+
+        new_call_id: Final = (
+            _portable_tool_call_id(raw_call_id) if isinstance(raw_call_id, str) and raw_call_id else raw_call_id
+        )
+        call_id_changed: Final = isinstance(raw_call_id, str) and new_call_id != raw_call_id
+
+        item_id: Final = fields.get("id")
+        clean_id: Final = (
+            (item_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] if THOUGHT_SIGNATURE_SEPARATOR in item_id else item_id)
+            if isinstance(item_id, str)
+            else None
+        )
+        prefix_ok: Final = clean_id is not None and (
+            not validate_item_id_prefix or genuine_prefix is None or clean_id.startswith(genuine_prefix)
+        )
+        keep_clean_id: Final = (
+            clean_id is not None and prefix_ok and _PORTABLE_TOOL_CALL_ID_RE.fullmatch(clean_id) is not None
+        )
+        drop_id: Final = (
+            isinstance(item_id, str)
+            and not keep_clean_id
+            and (
+                genuine_prefix is not None
+                or THOUGHT_SIGNATURE_SEPARATOR in item_id
+                or _PORTABLE_TOOL_CALL_ID_RE.fullmatch(item_id) is None
+            )
+        )
+        id_changed: Final = keep_clean_id and clean_id != item_id
+
+        if not call_id_changed and not id_changed and not drop_id:
+            return item
+        call_id_entry: Final[tuple[tuple[str, object], ...]] = (("call_id", new_call_id),) if call_id_changed else ()
+        id_entry: Final[tuple[tuple[str, object], ...]] = (("id", clean_id),) if id_changed else ()
+        return {
+            **{key: value for key, value in fields.items() if not (drop_id and key == "id")},
+            **dict(call_id_entry + id_entry),
+        }
 
     def _sanitized_tool_schemas_for_openai(
         self,
