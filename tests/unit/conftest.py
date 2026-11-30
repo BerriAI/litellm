@@ -239,8 +239,8 @@ RESTORED_GLOBALS: Final = (
     "anthropic_models",
     "token_counter",
     "initialized_langfuse_clients",
-    "_known_custom_logger_compatible_callbacks",
 )
+REFILLED_LISTS: Final = ("_known_custom_logger_compatible_callbacks",)
 MODULE_LEVEL_CLIENTS: Final = ("module_level_client", "module_level_aclient")
 SESSION_CLIENTS: Final = ("base_llm_aiohttp_handler", "httpx_client", "aclient", "client")
 ONE_PIXEL_PNG: Final = base64.b64decode(
@@ -400,6 +400,7 @@ def isolate_litellm_globals() -> Iterator[None]:
     original_callback_holders: Final = frozenset(routers_holding_global_callbacks)
     original_reset: Final = {name: getattr(litellm, name) for name in RESET_TO_NONE_GLOBALS}
     original_restored: Final = {name: getattr(litellm, name) for name in RESTORED_GLOBALS if hasattr(litellm, name)}
+    original_lists: Final = {name: (getattr(litellm, name), tuple(getattr(litellm, name))) for name in REFILLED_LISTS}
     original_clients: Final = {
         name: litellm.__dict__[name] for name in MODULE_LEVEL_CLIENTS if name in litellm.__dict__
     }
@@ -428,6 +429,9 @@ def isolate_litellm_globals() -> Iterator[None]:
     litellm.__dict__.update(original_clients)
     for name, value in (original_callbacks | original_reset | original_restored).items():
         setattr(litellm, name, value)
+    for name, (original_list, entries) in original_lists.items():
+        original_list[:] = entries
+        setattr(litellm, name, original_list)
     routers_holding_global_callbacks.clear()
     routers_holding_global_callbacks.update(original_callback_holders)
     for logger, (level, disabled, propagate, handlers, filters) in original_loggers.items():
