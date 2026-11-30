@@ -4,6 +4,7 @@ NoOpAuth must attach nothing; StaticHeaderAuth must set exactly the configured h
 pin the header emission the api_key family and passthrough depend on.
 """
 
+from typing import Final
 from unittest.mock import AsyncMock
 
 import httpx2
@@ -56,14 +57,14 @@ def test_static_header_auth_masks_credential_from_introspection():
 
 @pytest.mark.asyncio
 async def test_per_user_auth_refreshes_once_after_an_upstream_401_and_retries():
-    refresh_now = AsyncMock(return_value=Ok(OAuthToken(access_token="fresh")))
-    auth = PerUserOAuthBearerAuth("dead", refresh_now, AuthorizationCodeConfig())
-    request = httpx2.Request("POST", "https://upstream.example/mcp")
-    flow = auth.async_auth_flow(request)
-    outbound = await flow.__anext__()
+    refresh_now: Final = AsyncMock(return_value=Ok(OAuthToken(access_token="fresh")))
+    auth: Final = PerUserOAuthBearerAuth("dead", refresh_now, AuthorizationCodeConfig())
+    request: Final = httpx2.Request("POST", "https://upstream.example/mcp")
+    flow: Final = auth.async_auth_flow(request)
+    outbound: Final = await flow.__anext__()
     assert outbound.headers["authorization"] == "Bearer dead"
-    rejected = httpx2.Response(401, request=request)
-    retry = await flow.asend(rejected)
+    rejected: Final = httpx2.Response(401, request=request)
+    retry: Final = await flow.asend(rejected)
     assert retry.headers["authorization"] == "Bearer fresh"
     with pytest.raises(StopAsyncIteration):
         await flow.asend(httpx2.Response(200, request=request))
@@ -75,14 +76,14 @@ async def test_per_user_auth_marks_the_rejection_when_recovery_is_impossible():
     async def refresh_now(failed_access_token: str):
         return Error(CredError.of_unauthorized("sign in again"))
 
-    auth = PerUserOAuthBearerAuth("dead", refresh_now, AuthorizationCodeConfig())
-    request = httpx2.Request("POST", "https://upstream.example/mcp")
-    flow = auth.async_auth_flow(request)
+    auth: Final = PerUserOAuthBearerAuth("dead", refresh_now, AuthorizationCodeConfig())
+    request: Final = httpx2.Request("POST", "https://upstream.example/mcp")
+    flow: Final = auth.async_auth_flow(request)
     await flow.__anext__()
-    rejected = httpx2.Response(401, request=request)
+    rejected: Final = httpx2.Response(401, request=request)
     with pytest.raises(StopAsyncIteration):
         await flow.asend(rejected)
-    error = rejected.extensions[PER_USER_OAUTH_RECOVERY_EXTENSION]
+    error: Final = rejected.extensions[PER_USER_OAUTH_RECOVERY_EXTENSION]
     assert error.tag == "unauthorized"
 
 
@@ -91,14 +92,14 @@ async def test_per_user_auth_marks_a_second_401_for_reauth():
     async def refresh_now(failed_access_token: str):
         return Ok(OAuthToken(access_token="fresh-but-rejected"))
 
-    auth = PerUserOAuthBearerAuth("dead", refresh_now, AuthorizationCodeConfig())
-    request = httpx2.Request("POST", "https://upstream.example/mcp")
-    flow = auth.async_auth_flow(request)
+    auth: Final = PerUserOAuthBearerAuth("dead", refresh_now, AuthorizationCodeConfig())
+    request: Final = httpx2.Request("POST", "https://upstream.example/mcp")
+    flow: Final = auth.async_auth_flow(request)
     await flow.__anext__()
-    retry = await flow.asend(httpx2.Response(401, request=request))
+    retry: Final = await flow.asend(httpx2.Response(401, request=request))
     assert retry.headers["authorization"] == "Bearer fresh-but-rejected"
-    second_rejection = httpx2.Response(401, request=request)
+    second_rejection: Final = httpx2.Response(401, request=request)
     with pytest.raises(StopAsyncIteration):
         await flow.asend(second_rejection)
-    error = second_rejection.extensions[PER_USER_OAUTH_RECOVERY_EXTENSION]
+    error: Final = second_rejection.extensions[PER_USER_OAUTH_RECOVERY_EXTENSION]
     assert error.tag == "unauthorized"

@@ -858,9 +858,9 @@ async def test_scope_middleware_preserves_non_http_requests():
 def test_managed_reauth_metadata_follows_the_route_the_client_addressed(
     server_name: str, path: str, resource: str
 ) -> None:
-    error = MCPUpstreamAuthError(401, None, server_name, managed_reauth=True)
+    error: Final = MCPUpstreamAuthError(401, None, server_name, managed_reauth=True)
 
-    response = error.to_http_exception("https://gateway.test", path)
+    response: Final = error.to_http_exception("https://gateway.test", path)
 
     assert response.headers["www-authenticate"] == (
         f'Bearer resource_metadata="https://gateway.test/.well-known/oauth-protected-resource{resource}"'
