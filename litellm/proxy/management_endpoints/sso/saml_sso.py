@@ -38,13 +38,13 @@ from pydantic import ValidationError
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
-from litellm.proxy._experimental.mcp_server.outbound_credentials.sso_assertion_store import (
-    SSOIdentityAssertion,
-    assertion_from_saml_login,
-)
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.management_endpoints.sso_helper_utils import SSO_SESSIONS_TARGET
 from litellm.proxy.management_endpoints.types import CustomOpenID, get_litellm_user_role
+from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
+    SSOIdentityAssertion,
+    assertion_from_saml_login,
+)
 from litellm.proxy.utils import get_custom_url
 
 try:
@@ -316,7 +316,7 @@ class SAMLAuthHandler:
 
     @staticmethod
     async def handle_acs(
-        request: Request, cache: DualCache, post_data: Mapping[str, str]
+        request: Request, cache: DualCache, post_data: Mapping[str, str], *, require_sp_initiated: bool = False
     ) -> tuple[CustomOpenID, SSOIdentityAssertion | None]:
         auth: Final = await SAMLAuthHandler._build_auth(request, cache, post_data=post_data)
         browser_request_id: Final = request.cookies.get(_SAML_AUTHN_STATE_COOKIE)
@@ -336,6 +336,11 @@ class SAMLAuthHandler:
                 detail=f"SAML authentication failed: {reason or ', '.join(errors)}",
             )
 
+        if require_sp_initiated and SAMLAuthHandler._response_in_response_to(auth) is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="CLI/Claude Code sign-in must start from the CLI.",
+            )
         await SAMLAuthHandler._enforce_response_binding(auth, cache, browser_request_id)
         return SAMLAuthHandler._result_from_auth(auth), SAMLAuthHandler._retained_assertion(auth)
 
