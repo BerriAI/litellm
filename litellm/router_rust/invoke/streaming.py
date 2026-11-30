@@ -1025,9 +1025,15 @@ class _AsyncChatStream(FallbackAwareStreamWrapper):
         if error is not None:
             self._attempt.report_failure(error)
         else:
-            # a drain that began after the last chunk was returned reaches the end without an item
+            # a drain that began after the last chunk was returned reaches the end without an item,
+            # and one stopped early has only the usage its partial spend was billed on
             self._attempt.report_success(
-                _chat_total_tokens(last) or _usage_total_tokens(self._source_stream.final_usage()), last
+                _chat_total_tokens(last)
+                or _usage_total_tokens(self._source_stream.final_usage())
+                or _usage_total_tokens(
+                    self._source_stream.logging_obj.model_call_details.get("standard_logging_object")
+                ),
+                last,
             )
 
     async def aclose(self) -> None:

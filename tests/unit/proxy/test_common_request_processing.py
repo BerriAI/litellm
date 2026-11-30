@@ -387,9 +387,7 @@ class _ManagedFilesCreatedBy(CustomLogger):
         super().__init__()
         self.creators: Final = creators
 
-    async def can_user_call_unified_file_id(
-        self, unified_file_id: str, user_api_key_dict: ProxyUserAPIKeyAuth
-    ) -> bool:
+    async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: ProxyUserAPIKeyAuth) -> bool:
         if unified_file_id not in self.creators:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"File not found: {unified_file_id}")
         return self.creators[unified_file_id] == user_api_key_dict.user_id
@@ -405,9 +403,7 @@ class _ManagedFilesCountingLookups(_ManagedFilesCreatedBy):
         super().__init__(creators)
         self.looked_up: Final[list[str]] = []  # mutable-ok: the fake records the lookups the gate makes
 
-    async def can_user_call_unified_file_id(
-        self, unified_file_id: str, user_api_key_dict: ProxyUserAPIKeyAuth
-    ) -> bool:
+    async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: ProxyUserAPIKeyAuth) -> bool:
         self.looked_up.append(unified_file_id)
         return await super().can_user_call_unified_file_id(unified_file_id, user_api_key_dict)
 
@@ -6907,7 +6903,9 @@ class TestStreamingClientDisconnectLogging:
             "litellm_params": copy.deepcopy(logged_litellm_params),
         }
 
-        recorded: Final = await _record_streaming_client_disconnect_if_needed(None, request_data, client_disconnected=True)
+        recorded: Final = await _record_streaming_client_disconnect_if_needed(
+            None, request_data, client_disconnected=True
+        )
 
         logged: Final = get_litellm_metadata_from_kwargs(logging_obj.model_call_details)
         assert recorded is True
@@ -12601,7 +12599,6 @@ class TestStreamingClientDisconnectBilling:
         assert usage.prompt_tokens_details is not None
         assert usage.prompt_tokens_details.cached_tokens == 7
 
-
     @pytest.mark.asyncio
     async def test_building_the_responses_disconnect_partial_leaves_the_event_loop_serving(self):
         other_request_served: Final = threading.Event()
@@ -12797,8 +12794,9 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert provider.tail_streamed is False, "the provider stream kept running past the drain cap"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
     async def test_drain_past_its_time_limit_bills_what_was_read_and_closes_the_provider(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
     ) -> None:
         import litellm.proxy.common_request_processing as common_request_processing
 
@@ -12807,18 +12805,23 @@ class TestStreamingDisconnectDrainsProviderUsage:
         provider: Final = _ProviderWithLateUsage()
         recorder: Final = _RecordingSuccessLogger()
 
-        await self._disconnect_mid_read(monkeypatch, provider, recorder, release_tail=False)
+        router: Final = await self._disconnect_mid_read(
+            monkeypatch, provider, recorder, use_router=use_router, release_tail=False
+        )
 
         assert len(recorder.success_events) == 1
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
+        if router is not None:
+            assert await router.get_model_group_usage("m") == (logged["total_tokens"], 1)
         assert provider.tail_streamed is False
         assert provider.stream_closed is True, "the stalled provider read was left running past the drain limit"
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
     async def test_drain_stopped_at_shutdown_bills_what_was_read_and_closes_the_provider(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
     ) -> None:
         import litellm.proxy.common_request_processing as common_request_processing
 
@@ -12826,10 +12829,11 @@ class TestStreamingDisconnectDrainsProviderUsage:
         provider: Final = _ProviderWithLateUsage()
         recorder: Final = _RecordingSuccessLogger()
 
-        await self._disconnect_mid_read(
+        router: Final = await self._disconnect_mid_read(
             monkeypatch,
             provider,
             recorder,
+            use_router=use_router,
             release_tail=False,
             settle=partial(common_request_processing.bill_detached_stream_drains_on_shutdown, 5.0),
         )
@@ -12837,6 +12841,8 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert len(recorder.success_events) == 1
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
+        if router is not None:
+            assert await router.get_model_group_usage("m") == (logged["total_tokens"], 1)
         assert provider.tail_streamed is False
         assert provider.stream_closed is True
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
@@ -16983,9 +16989,7 @@ async def test_a_chained_proxy_redacts_secrets_and_internal_details_from_relayed
     assert [value for value in _DOWNSTREAM_LEAKABLE_VALUES if value in json.dumps(answered)] == []
 
 
-_VLLM_BACKEND: Final = MappingProxyType(
-    {"api_base": "https://vllm-backend.example.com/v1", "api_key": "sk-vllm-key"}
-)
+_VLLM_BACKEND: Final = MappingProxyType({"api_base": "https://vllm-backend.example.com/v1", "api_key": "sk-vllm-key"})
 
 _VLLM_ROUTES: Final = (
     (
@@ -17030,9 +17034,7 @@ async def test_openai_compatible_backend_400_relays_param_and_unwrapped_message_
         }
     }
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(
-            return_value=httpx.Response(400, json=body)
-        )
+        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(return_value=httpx.Response(400, json=body))
         with pytest.raises(litellm.BadRequestError) as caught:
             _ = call()
     with pytest.raises(ProxyException) as relayed:
@@ -17089,7 +17091,10 @@ async def test_azure_responses_400_relays_param_and_unwrapped_message() -> None:
 
 @pytest.mark.usefixtures("httpx_transport")
 async def test_azure_chat_content_filter_400_relays_the_param_and_the_provider_code_next_to_azures_fields() -> None:
-    inner_error: Final = {"code": "ResponsibleAIPolicyViolation", "content_filter_result": {"jailbreak": {"filtered": True}}}
+    inner_error: Final = {
+        "code": "ResponsibleAIPolicyViolation",
+        "content_filter_result": {"jailbreak": {"filtered": True}},
+    }
     body: Final = {
         "error": {
             "message": "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
@@ -17248,9 +17253,7 @@ async def test_openai_compatible_backend_400_redacts_secrets_and_internal_detail
         }
     }
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(
-            return_value=httpx.Response(400, json=body)
-        )
+        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(return_value=httpx.Response(400, json=body))
         with pytest.raises(litellm.BadRequestError) as caught:
             _ = call()
     with pytest.raises(ProxyException) as relayed:
@@ -17288,9 +17291,7 @@ async def test_openai_compatible_backend_400_relays_the_error_fields_beyond_open
         }
     }
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(
-            return_value=httpx.Response(400, json=body)
-        )
+        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(return_value=httpx.Response(400, json=body))
         with pytest.raises(litellm.BadRequestError) as caught:
             _ = call()
     with pytest.raises(ProxyException) as relayed:
@@ -17390,9 +17391,7 @@ async def test_openai_compatible_backend_error_with_a_structured_message_relays_
         "code": None,
     }
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(
-            return_value=httpx.Response(422, json=body)
-        )
+        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(return_value=httpx.Response(422, json=body))
         with pytest.raises((litellm.BadRequestError, litellm.UnprocessableEntityError)) as caught:
             _ = call()
     with pytest.raises(ProxyException) as relayed:
@@ -17484,9 +17483,7 @@ async def test_openai_compatible_backend_400_redacts_internal_hosts_used_as_keys
         }
     }
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(
-            return_value=httpx.Response(400, json=body)
-        )
+        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(return_value=httpx.Response(400, json=body))
         with pytest.raises(litellm.BadRequestError) as caught:
             _ = call()
     with pytest.raises(ProxyException) as relayed:

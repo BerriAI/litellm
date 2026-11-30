@@ -729,11 +729,11 @@ async def _bill_drained_stream_after_disconnect(stream: CustomStreamWrapper, dis
             len(stream.chunks),
         )
         with anyio.CancelScope(shield=True):
-            await _settle_detached_stream(disconnected, drained=False, bills_partial_spend=True)
+            await _settle_detached_stream(disconnected, drained=False, partially_read=owner)
         return
     except BaseException:
         with anyio.CancelScope(shield=True):
-            await _settle_detached_stream(disconnected, drained=False, bills_partial_spend=True)
+            await _settle_detached_stream(disconnected, drained=False, partially_read=owner)
         raise
     with anyio.CancelScope(shield=True):
         await _settle_detached_stream(disconnected, drained=drained)
@@ -757,11 +757,12 @@ async def bill_detached_stream_drains_on_shutdown(timeout: float) -> None:
 
 
 async def _settle_detached_stream(
-    disconnected: _DisconnectedStream, drained: bool, *, bills_partial_spend: bool = False
+    disconnected: _DisconnectedStream, drained: bool, *, partially_read: CustomStreamWrapper | None = None
 ) -> None:
     try:
-        if bills_partial_spend:
+        if partially_read is not None:
             await disconnected.bill_partial_spend()
+            partially_read.report_disconnect_drain(None)
         if drained:
             disconnected.fire_deferred_logging()
         if disconnected.proxy_logging_obj is not None and disconnected.user_api_key_dict is not None:
