@@ -468,6 +468,7 @@ class MCPServerConfig(TypedDict, total=False):
     token_exchange_profile: str
     audience: str
     subject_token_type: str
+    requested_token_type: ReadOnly[str]
     upstream_resource: str
     upstream_token_header: ReadOnly[str]
     id_jag_resource_token_endpoint: str
