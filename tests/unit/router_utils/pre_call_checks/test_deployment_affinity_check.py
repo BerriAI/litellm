@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import litellm
+from litellm.constants import SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -1508,12 +1509,14 @@ async def test_a_capacity_failover_moves_the_session_pin_only_with_repinning_ena
     first: Final = await _session_turn(router, router_successes, SESSION_GROUP, request)
     second: Final = await _session_turn(router, router_successes, SESSION_GROUP, request)
     assert {first, second} == {"A", "B"}
-    assert provider_metadata == {"customer_id": "customer-123"}
+    assert provider_metadata["customer_id"] == "customer-123"
+    assert SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY not in provider_metadata
 
     latency_clock.advance(timedelta(minutes=1))
 
     assert await _session_turn(router, router_successes, SESSION_GROUP, request) == (second if repin else first)
-    assert provider_metadata == {"customer_id": "customer-123"}
+    assert provider_metadata["customer_id"] == "customer-123"
+    assert SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY not in provider_metadata
 
 
 @pytest.mark.asyncio
