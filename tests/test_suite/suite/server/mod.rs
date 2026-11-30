@@ -9,6 +9,7 @@ mod p4_wiring;
 mod p5_tokenizer_wiring;
 mod p6_wiring;
 mod p8_wiring;
+mod mcp_assembly;
 mod mcp_wiring;
 mod p9_wiring;
 mod roles;

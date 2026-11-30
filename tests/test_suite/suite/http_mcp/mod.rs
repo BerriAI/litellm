@@ -36,6 +36,9 @@ use ulid::Ulid;
 use crate::app::mcp::features::mcp_principal;
 
 mod admin;
+mod admin_servers;
+mod admin_catalog;
+mod admin_me;
 mod downstream;
 mod legacy;
 mod rest;
@@ -61,6 +64,8 @@ pub(super) struct StubFlows {
     pub seen: Seen,
     /// Releases the calls of the tool `slow`.
     pub release: tokio::sync::Notify,
+    /// The permission generation every principal this stub authenticates carries.
+    pub generation: std::sync::atomic::AtomicU64,
 }
 
 impl StubFlows {
@@ -68,6 +73,7 @@ impl StubFlows {
         Arc::new(StubFlows {
             seen: Seen::default(),
             release: tokio::sync::Notify::new(),
+            generation: std::sync::atomic::AtomicU64::new(1),
         })
     }
 
@@ -82,6 +88,7 @@ impl StubFlows {
         principal.key = Some(ApiKeyId::new(id));
         principal.org = OrgId::new(id);
         principal.team = TeamId::new(id);
+        principal.snapshot_generation = self.generation.load(Ordering::SeqCst);
         McpPrincipal {
             principal: Arc::new(principal),
             ..base
@@ -196,20 +203,6 @@ impl McpFlows for StubFlows {
         })
     }
 
-    fn check_continuation(
-        &self,
-        _principal: &McpPrincipal,
-        _scope: &RouteScope,
-        _request: &ToolCallRequest,
-        token: &str,
-    ) -> Result<(), litellm_app::mcp::continuation::ContinuationError> {
-        if token == "sealed-by-this-gateway" {
-            Ok(())
-        } else {
-            Err(litellm_app::mcp::continuation::ContinuationError::Invalid)
-        }
-    }
-
     fn call_tool<'a>(
         &'a self,
         _principal: &'a McpPrincipal,
@@ -218,6 +211,11 @@ impl McpFlows for StubFlows {
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<ToolReply, McpFlowError>> {
         Box::pin(async move {
+            if let Some(resume) = &request.resume
+                && resume.request_state.as_deref() != Some("sealed-by-this-gateway")
+            {
+                return Ok(ToolReply::InvalidContinuation);
+            }
             self.seen.calls.fetch_add(1, Ordering::SeqCst);
             self.seen
                 .sources

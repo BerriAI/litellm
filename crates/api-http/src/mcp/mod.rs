@@ -10,6 +10,7 @@
 pub mod handler;
 pub mod legacy;
 pub mod policy;
+pub mod public;
 pub mod rest;
 pub mod routes;
 pub mod stateless;

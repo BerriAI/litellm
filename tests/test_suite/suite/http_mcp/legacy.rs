@@ -249,11 +249,14 @@ mod across_instances {
 
     use litellm_api_http::mcp::legacy::LegacySessions;
     use litellm_domain::ids::InstanceId;
-    use litellm_domain::mcp::session::SessionId;
+    use litellm_domain::mcp::session::{OwnerFp, SessionId};
     use litellm_infra_mcp::{
-        ClientResponseSink, InstanceChannel, RedisLegacyRelay, spawn_listener,
+        ClientResponseSink, InstanceChannel, InstanceRevoker, RedisLegacyRelay, spawn_listener,
     };
     use litellm_infra_redis::{KeySpace, RedisMcpEvents, RedisMcpSessions};
+    use litellm_ports::mcp::{
+        InstanceMsg, LegacySender, McpEventBus, McpSessionStore, SessionRevoker,
+    };
     use litellm_test_suite::redis::TestRedis;
     use serde_json::Value;
     use tower::layer::util::Identity;
@@ -278,21 +281,39 @@ mod across_instances {
         fn deliver_legacy(
             &self,
             sid: SessionId,
+            sender: LegacySender,
             body: Value,
         ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-            Box::pin(async move { self.0.deliver_forwarded(sid.as_str(), body).await })
+            Box::pin(async move {
+                self.0.deliver_forwarded(sid.as_str(), &sender, body).await;
+            })
+        }
+
+        fn revoke_legacy(&self, sid: SessionId) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move { self.0.revoke(sid.as_str()) })
         }
     }
 
-    async fn two_nodes(case: &str) -> (Rig, Rig, TestRedis) {
+    struct Nodes {
+        a: Rig,
+        b: Rig,
+        a_instance: InstanceId,
+        sessions: Arc<RedisMcpSessions>,
+        events: Arc<RedisMcpEvents>,
+        _redis: TestRedis,
+    }
+
+    async fn two_nodes(case: &str) -> Nodes {
         let redis = TestRedis::new(case).unwrap();
         let client = connect(&redis).await;
         let keys = KeySpace::new(redis.prefix());
         let sessions = Arc::new(RedisMcpSessions::new(client.clone(), keys.clone(), cfg()));
         let events = Arc::new(RedisMcpEvents::new(client, keys, cfg(), TAG_KEY));
         let mut nodes = Vec::new();
+        let mut instances = Vec::new();
         for _ in 0..2 {
             let instance = InstanceId::new(ulid::Ulid::new());
+            instances.push(instance);
             let legacy = Arc::new(LegacySessions::default());
             let relay = Arc::new(RedisLegacyRelay::new(
                 sessions.clone(),
@@ -316,12 +337,19 @@ mod across_instances {
         }
         let b = nodes.pop().unwrap();
         let a = nodes.pop().unwrap();
-        (a, b, redis)
+        Nodes {
+            a,
+            b,
+            a_instance: instances[0],
+            sessions,
+            events,
+            _redis: redis,
+        }
     }
 
     #[tokio::test]
     async fn messages_on_other_instance_are_handed_to_the_holder() {
-        let (a, b, _redis) = two_nodes("http_mcp_legacy_handoff").await;
+        let Nodes { a, b, .. } = two_nodes("http_mcp_legacy_handoff").await;
         let (mut stream, mut buffer, endpoint) = open(&a, "good-a").await;
         // The message lands on the other instance; the answer arrives on the holder's stream.
         assert_eq!(
@@ -356,7 +384,7 @@ mod across_instances {
 
     #[tokio::test]
     async fn handed_off_message_of_another_owner_is_404_and_reaches_nothing() {
-        let (a, b, _redis) = two_nodes("http_mcp_legacy_handoff_foreign").await;
+        let Nodes { a, b, .. } = two_nodes("http_mcp_legacy_handoff_foreign").await;
         let (_stream, _buffer, endpoint) = open(&a, "good-a").await;
         assert_eq!(
             post(&b, &endpoint, "good-b", &initialize_body("2024-11-05")).await,
@@ -376,7 +404,7 @@ mod across_instances {
 
     #[tokio::test]
     async fn handed_off_messages_are_404_once_the_holder_is_gone() {
-        let (a, b, _redis) = two_nodes("http_mcp_legacy_holder_gone").await;
+        let Nodes { a, b, .. } = two_nodes("http_mcp_legacy_holder_gone").await;
         let (stream, _buffer, endpoint) = open(&a, "good-a").await;
         drop(stream);
         let mut status = StatusCode::ACCEPTED;
@@ -388,5 +416,134 @@ mod across_instances {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    fn session_of(endpoint: &str) -> SessionId {
+        let id = endpoint.split("session_id=").nth(1).expect("a session id");
+        SessionId::new(id).expect("a valid session id")
+    }
+
+    /// The stream of a revoked session ends: nothing more is written and the body closes.
+    async fn stream_ends(stream: &mut Body) -> bool {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(frame) = stream.frame().await {
+                if frame.is_err() {
+                    return true;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn forward_after_a_permission_change_is_refused() {
+        let nodes = two_nodes("http_mcp_legacy_generation_forward").await;
+        let (_stream, _buffer, endpoint) = open(&nodes.a, "good-a").await;
+        // The receiving instance now resolves the caller at a newer permission generation.
+        nodes
+            .b
+            .flows
+            .generation
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            post(
+                &nodes.b,
+                &endpoint,
+                "good-a",
+                &initialize_body("2024-11-05")
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn holder_refuses_a_forward_whose_sender_is_not_the_stream_owner_and_ends_the_session() {
+        let nodes = two_nodes("http_mcp_legacy_holder_checks_sender").await;
+        let (mut stream, _buffer, endpoint) = open(&nodes.a, "good-a").await;
+        let sid = session_of(&endpoint);
+        let owner = OwnerFp::parse(&"ab".repeat(32)).unwrap();
+        // A forward that bypasses the receiving side's checks: another owner, same session.
+        nodes
+            .events
+            .publish_instance(
+                &nodes.a_instance,
+                &InstanceMsg::LegacyMessage {
+                    sid,
+                    sender: LegacySender {
+                        owner,
+                        principal_ref: "someone-else".to_owned(),
+                        generation: 1,
+                    },
+                    body: rpc_body(1, "tools/list", json!({})),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(stream_ends(&mut stream).await, "the stale session is ended");
+        assert_eq!(
+            post(
+                &nodes.a,
+                &endpoint,
+                "good-a",
+                &initialize_body("2024-11-05")
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn message_after_terminate_is_refused_locally_and_remotely() {
+        let nodes = two_nodes("http_mcp_legacy_terminated").await;
+        let (_stream, _buffer, endpoint) = open(&nodes.a, "good-a").await;
+        let sid = session_of(&endpoint);
+        assert_eq!(
+            post(
+                &nodes.a,
+                &endpoint,
+                "good-a",
+                &initialize_body("2024-11-05")
+            )
+            .await,
+            StatusCode::ACCEPTED
+        );
+        nodes.sessions.terminate(&sid).await.unwrap();
+        // The holder still has the stream open, but the store record is the fact.
+        assert_eq!(
+            post(
+                &nodes.a,
+                &endpoint,
+                "good-a",
+                &initialize_body("2024-11-05")
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "local path"
+        );
+        assert_eq!(
+            post(
+                &nodes.b,
+                &endpoint,
+                "good-a",
+                &initialize_body("2024-11-05")
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "remote path"
+        );
+    }
+
+    #[tokio::test]
+    async fn holder_cancels_the_session_on_revoke() {
+        let nodes = two_nodes("http_mcp_legacy_revoke").await;
+        let (mut stream, _buffer, endpoint) = open(&nodes.a, "good-a").await;
+        let sid = session_of(&endpoint);
+        InstanceRevoker::new(nodes.sessions.clone(), nodes.events.clone())
+            .revoke(&sid)
+            .await;
+        assert!(stream_ends(&mut stream).await, "the stream is closed");
     }
 }

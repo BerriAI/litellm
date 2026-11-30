@@ -10,7 +10,7 @@ use litellm_domain::mcp::session::UpstreamRef;
 use litellm_infra_http::{Egress, HttpClients, UrlPolicy};
 use litellm_ports::mcp::{
     CallContext, ConnectError, CredentialSource, ItemPage, ResolvedCredential, ToolPage,
-    UpstreamClient, UpstreamConnector, UpstreamError,
+    ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
 };
 use rmcp::ServiceExt;
 use rmcp::model::ClientConfig;
@@ -377,6 +377,19 @@ fn json_of<T: serde::Serialize>(value: &T) -> Result<Value, UpstreamError> {
         .map_err(|_| UpstreamError::Protocol("unserializable upstream result".to_owned()))
 }
 
+/// The resume fields of a `tools/call` next to its name and arguments (2026-07-28).
+pub(crate) fn with_resume(mut params: Value, resume: Option<&ToolResume>) -> Value {
+    if let (Some(resume), Value::Object(map)) = (resume, &mut params) {
+        if let Some(state) = &resume.request_state {
+            map.insert("requestState".to_owned(), Value::String(state.clone()));
+        }
+        if let Some(responses) = &resume.input_responses {
+            map.insert("inputResponses".to_owned(), responses.clone());
+        }
+    }
+    params
+}
+
 fn arguments_object(arguments: Option<Value>) -> Result<Option<Value>, UpstreamError> {
     match arguments {
         None | Some(Value::Object(_)) => Ok(arguments),
@@ -444,11 +457,14 @@ impl UpstreamClient for Pooled {
         &'a self,
         name: &'a str,
         arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
         Box::pin(async move {
-            let request =
-                params(json!({ "name": name, "arguments": arguments_object(arguments)? }))?;
+            let request = params(with_resume(
+                json!({ "name": name, "arguments": arguments_object(arguments)? }),
+                resume,
+            ))?;
             let result = self
                 .run(cancel, self.service.peer().call_tool(request))
                 .await?;

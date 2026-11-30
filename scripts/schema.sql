@@ -419,9 +419,10 @@ CREATE TABLE mcp_stdio_specs (
   UNIQUE (name, version)
 );
 CREATE TABLE mcp_openapi_specs (
-  id uuid PRIMARY KEY, name text NOT NULL, source_url text, content text NOT NULL, content_sha256 bytea NOT NULL CHECK (octet_length(content_sha256) = 32),
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL, source_url text, content text NOT NULL, content_sha256 bytea NOT NULL CHECK (octet_length(content_sha256) = 32),
   fetched_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  UNIQUE NULLS NOT DISTINCT (owner_org, name)
 );
 CREATE TABLE mcp_servers (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id),

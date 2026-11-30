@@ -8,6 +8,8 @@ mod config;
 mod guardrail_registry_gen;
 mod hot_reload;
 mod identity_wiring;
+mod mcp_adapters;
+mod mcp_gateway;
 mod mcp_wiring;
 mod p4_wiring;
 mod p8_wiring;

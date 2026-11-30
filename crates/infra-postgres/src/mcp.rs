@@ -376,19 +376,25 @@ async fn fetch_grants(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<McpGrantRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        r#"SELECT g.id, g.mcp_server_id, g.mcp_toolset_id, g.org_id, g.team_id, g.project_id,
+        r#"SELECT g.id, COALESCE(g.mcp_server_id, m.mcp_server_id) AS server_id, g.mcp_toolset_id,
+                  g.org_id, g.team_id, g.project_id,
                   COALESCE(g.org_id, t.org_id, p.org_id) AS "grantee_org!"
              FROM grants g
              LEFT JOIN teams t ON t.id = g.team_id
              LEFT JOIN projects p ON p.id = g.project_id
-             LEFT JOIN mcp_servers s ON s.id = g.mcp_server_id
+             LEFT JOIN access_groups ag ON ag.id = g.access_group_id
+             LEFT JOIN access_group_members m
+               ON m.access_group_id = g.access_group_id AND m.mcp_server_id IS NOT NULL
+             LEFT JOIN mcp_servers s ON s.id = COALESCE(g.mcp_server_id, m.mcp_server_id)
              LEFT JOIN mcp_toolsets ts ON ts.id = g.mcp_toolset_id
-            WHERE (g.mcp_server_id IS NOT NULL OR g.mcp_toolset_id IS NOT NULL)
+            WHERE (g.mcp_server_id IS NOT NULL OR g.mcp_toolset_id IS NOT NULL
+                   OR m.mcp_server_id IS NOT NULL)
+              AND (ag.owner_org IS NULL OR ag.owner_org = COALESCE(g.org_id, t.org_id, p.org_id))
               AND COALESCE(g.org_id, t.org_id, p.org_id) = ANY($1)
               AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND s.deleted_at IS NULL
               AND (s.owner_org IS NULL OR s.owner_org = COALESCE(g.org_id, t.org_id, p.org_id))
               AND (ts.owner_org IS NULL OR ts.owner_org = COALESCE(g.org_id, t.org_id, p.org_id))
-            ORDER BY g.id"#,
+            ORDER BY g.id, m.mcp_server_id"#,
         org_ids
     )
     .fetch_all(conn)
@@ -396,7 +402,7 @@ async fn fetch_grants(
     .map_err(snapshot_db)?;
     let mut out: BTreeMap<OrgId, Vec<McpGrantRow>> = BTreeMap::new();
     for r in rows {
-        let target = match (r.mcp_server_id, r.mcp_toolset_id) {
+        let target = match (r.server_id, r.mcp_toolset_id) {
             (Some(s), None) => McpGrantTarget::Server(McpServerId::new(from_uuid(s))),
             (None, Some(t)) => McpGrantTarget::Toolset(McpToolsetId::new(from_uuid(t))),
             _ => return Err(decode("grants", r.id, "not exactly one mcp resource")),
@@ -422,7 +428,7 @@ fn non_empty<T: Ord>(ids: Vec<Uuid>, make: impl Fn(Uuid) -> T) -> Option<BTreeSe
     (!ids.is_empty()).then(|| ids.into_iter().map(make).collect())
 }
 
-fn permission_set(
+pub(crate) fn permission_set(
     id: Uuid,
     servers: Vec<Uuid>,
     toolsets: Vec<Uuid>,
@@ -545,45 +551,7 @@ pub(crate) async fn fetch_mcp(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HealthStatus {
-    Healthy,
-    Reachable,
-    Unhealthy,
-    Unknown,
-}
-
-impl HealthStatus {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Healthy => "healthy",
-            Self::Reachable => "reachable",
-            Self::Unhealthy => "unhealthy",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HealthErrorClass {
-    Timeout,
-    Unreachable,
-    UpstreamError,
-    AuthRequired,
-    Internal,
-}
-
-impl HealthErrorClass {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Timeout => "timeout",
-            Self::Unreachable => "unreachable",
-            Self::UpstreamError => "upstream_error",
-            Self::AuthRequired => "auth_required",
-            Self::Internal => "internal",
-        }
-    }
-}
+pub use litellm_ports::mcp_server_ops::{HealthErrorClass, HealthStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum McpRepoError {
@@ -709,7 +677,7 @@ pub(crate) async fn insert_row(
     Ok(())
 }
 
-async fn record_health_row(
+pub(crate) async fn record_health_row(
     pool: &PgPool,
     server: McpServerId,
     status: HealthStatus,

@@ -22,13 +22,14 @@ use futures_util::StreamExt;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderValue, Request, StatusCode};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
-use litellm_app::mcp::session::{McpFlows, RelayError, session_origin};
+use litellm_app::mcp::session::{LegacySender, McpFlows, RelayError, session_origin};
 use litellm_domain::mcp::session::{DEFAULT_PER_OWNER_SESSIONS, OwnerFp, RouteScope, SessionId};
 use rand::RngCore;
 use rmcp::model::{ClientJsonRpcMessage, GetExtensions, ServerJsonRpcMessage};
 use rmcp::service::{RoleServer, serve_server_with_ct};
 use rmcp::transport::Transport;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::Authenticated;
 use super::handler::GatewayHandler;
@@ -44,6 +45,12 @@ const KEEP_ALIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60)
 
 struct LegacySession {
     owner: OwnerFp,
+    /// The principal reference and permission generation the stream was opened under; a forwarded
+    /// message must come from the same principal at the same generation.
+    principal_ref: String,
+    generation: u64,
+    /// Ends the session service and the stream.
+    cancel: CancellationToken,
     to_service: mpsc::Sender<ClientJsonRpcMessage>,
     /// Who opened the stream: the identity a message forwarded from another instance runs as.
     /// The instance that received that message has authenticated and authorized it first, and no
@@ -77,12 +84,39 @@ fn attach_parts(message: &mut ClientJsonRpcMessage, parts: http::request::Parts)
 
 impl LegacySessions {
     /// Delivers a message another instance forwarded to the session this instance holds.
-    pub async fn deliver_forwarded(&self, sid: &str, body: serde_json::Value) {
+    /// The holder has no credential of the sender, so it cannot resolve the principal afresh: the
+    /// sender (resolved by the receiving instance) has to be the stream's owner at the stream's
+    /// permission generation, otherwise the message is dropped and the session ended, because the
+    /// identity it would run as is stale.
+    pub async fn deliver_forwarded(
+        &self,
+        sid: &str,
+        sender: &LegacySender,
+        body: serde_json::Value,
+    ) {
         let target = {
-            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            sessions
-                .get(sid)
-                .map(|session| (session.to_service.clone(), session.authenticated.clone()))
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let verdict = sessions.get(sid).map(|session| {
+                let current = session.owner == sender.owner
+                    && session.principal_ref == sender.principal_ref
+                    && session.generation == sender.generation;
+                (
+                    current,
+                    session.to_service.clone(),
+                    session.authenticated.clone(),
+                )
+            });
+            match verdict {
+                Some((true, to_service, authenticated)) => Some((to_service, authenticated)),
+                Some((false, ..)) => {
+                    tracing::warn!("mcp_legacy_forward_refused_stale_identity");
+                    if let Some(stale) = sessions.remove(sid) {
+                        stale.cancel.cancel();
+                    }
+                    None
+                }
+                None => None,
+            }
         };
         let Some((sender, authenticated)) = target else {
             tracing::debug!("mcp_legacy_forward_without_session");
@@ -112,6 +146,18 @@ impl LegacySessions {
         }
         sessions.insert(id, session);
         true
+    }
+
+    /// Ends the session of `id` held here, if any.
+    pub fn revoke(&self, id: &str) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id)
+        {
+            session.cancel.cancel();
+        }
     }
 
     fn remove(&self, id: &str) {
@@ -217,6 +263,9 @@ async fn open<F: McpFlows>(State(st): State<Arc<McpHttp<F>>>, request: Request<B
     let cancel = st.config.shutdown.child_token();
     let session = LegacySession {
         owner: origin.owner_fp.clone(),
+        principal_ref: origin.principal_ref.clone(),
+        generation: origin.config_generation,
+        cancel: cancel.clone(),
         to_service,
         authenticated,
     };
@@ -333,11 +382,17 @@ async fn message<F: McpFlows>(
     let Ok(mut message) = serde_json::from_value::<ClientJsonRpcMessage>(body.clone()) else {
         return refusal(StatusCode::BAD_REQUEST, "invalid_message");
     };
+    let held = SessionId::new(wanted);
     let Some(sender) = local else {
-        let (Some(relay), Some(held)) = (&st.config.relay, SessionId::new(wanted)) else {
+        let (Some(relay), Some(held)) = (&st.config.relay, &held) else {
             return refusal(StatusCode::NOT_FOUND, "session_not_found");
         };
-        return match relay.forward(&held, &origin.owner_fp, body).await {
+        let from = LegacySender {
+            owner: origin.owner_fp.clone(),
+            principal_ref: origin.principal_ref.clone(),
+            generation: origin.config_generation,
+        };
+        return match relay.forward(held, &from, body).await {
             Ok(()) => accepted(),
             Err(RelayError::NotHeld) => refusal(StatusCode::NOT_FOUND, "session_not_found"),
             Err(RelayError::Unavailable) => {
@@ -345,6 +400,19 @@ async fn message<F: McpFlows>(
             }
         };
     };
+    // The store record is the fact: a session ended by an administrator is gone here too.
+    if let (Some(relay), Some(held)) = (&st.config.relay, &held) {
+        match relay.keep_alive(held).await {
+            Ok(()) => {}
+            Err(RelayError::NotHeld) => {
+                st.config.legacy.revoke(wanted);
+                return refusal(StatusCode::NOT_FOUND, "session_not_found");
+            }
+            Err(RelayError::Unavailable) => {
+                return refusal(StatusCode::SERVICE_UNAVAILABLE, "session_store_unavailable");
+            }
+        }
+    }
     parts.extensions.insert(origin);
     parts.extensions.insert(authenticated);
     attach_parts(&mut message, parts);

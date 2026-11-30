@@ -5,9 +5,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use litellm_app::mcp::call::{CallSource, McpCallError, RequestMeta, ToolCallRequest};
+use litellm_app::mcp::call::{CallSource, McpCallError, RequestMeta, ToolCallRequest, ToolResume};
 use litellm_app::mcp::catalog::CatalogError;
-use litellm_app::mcp::continuation::ContinuationError;
 use litellm_app::mcp::session::{McpFlowError, McpFlows, ToolReply};
 use litellm_domain::admission::end_user::RequestIdentities;
 use rmcp::ErrorData;
@@ -78,6 +77,23 @@ fn flow_error(error: &McpFlowError) -> ErrorData {
             internal("the catalog is unavailable")
         }
     }
+}
+
+/// The resume fields of a `tools/call`; the token stays opaque here and is opened by the gateway.
+fn resume_of(request: &CallToolRequestParams) -> Result<Option<ToolResume>, ErrorData> {
+    if request.request_state.is_none() && request.input_responses.is_none() {
+        return Ok(None);
+    }
+    let input_responses = request
+        .input_responses
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| invalid_params("the input responses are not valid"))?;
+    Ok(Some(ToolResume {
+        request_state: request.request_state.clone(),
+        input_responses,
+    }))
 }
 
 fn call_error(error: &McpCallError) -> ErrorData {
@@ -174,13 +190,14 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
     ) -> Result<CallToolResponse, ErrorData> {
         self.require(Capability::Tools)?;
         let caller = caller(&context)?;
-        let resume_token = request.request_state.clone();
+        let resume = resume_of(&request)?;
         let call = ToolCallRequest {
             name: request.name.into_owned(),
             arguments: request.arguments.unwrap_or_default(),
             meta: None::<RequestMeta>,
             source: CallSource::JsonRpc,
             tags: Vec::new(),
+            resume,
             end_user: RequestIdentities {
                 header: None,
                 body_user: None,
@@ -188,16 +205,6 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
                 safety_identifier: None,
             },
         };
-        if let Some(token) = resume_token {
-            self.flows
-                .check_continuation(&caller.principal, &caller.scope, &call, &token)
-                .map_err(|error| match error {
-                    ContinuationError::KeyUnavailable => {
-                        internal("the continuation is unavailable")
-                    }
-                    _ => invalid_params("the continuation is not valid"),
-                })?;
-        }
         let reply = self
             .flows
             .call_tool(&caller.principal, &caller.scope, call, context.ct.clone())
@@ -213,6 +220,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
                 Err(invalid_params("the arguments do not match the schema"))
             }
             ToolReply::UnknownTool => Err(invalid_params("unknown tool")),
+            ToolReply::InvalidContinuation => Err(invalid_params("the continuation is not valid")),
         }
     }
 

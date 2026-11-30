@@ -11,7 +11,7 @@ use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use http::StatusCode;
-use litellm_app::mcp::servers::{McpServerRow, ServerAdminError, ServerFlows};
+use litellm_app::mcp::servers::{IdempotencyRequest, McpServerRow, ServerAdminError, ServerFlows};
 use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, McpStdioSpecId, OrgId};
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::server::{
@@ -20,10 +20,13 @@ use litellm_domain::mcp::server::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::error::AdminError;
-use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
+use super::extract::{
+    AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, Page, json_body,
+};
 use super::{created, no_content, ok, parsed, path_id, query_param};
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
@@ -90,6 +93,28 @@ impl From<ServerAdminError> for AdminError {
                 "stdio_not_submittable",
                 "a stdio server cannot be submitted for review",
             ),
+            ServerAdminError::IdempotencyMismatch => AdminError::idempotency_mismatch(),
+            ServerAdminError::NotTestable => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_testable",
+                "a stdio or spec-backed server is not probed through the upstream",
+            ),
+            ServerAdminError::PinRequiresCredential => AdminError::new(
+                StatusCode::CONFLICT,
+                "pin_requires_credential",
+                "the server takes per-user credentials; connect it as yourself before pinning",
+            ),
+            ServerAdminError::TooLarge => AdminError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "the request carries more servers than allowed",
+            ),
+            ServerAdminError::ProbeFailed(class) => AdminError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_check_failed",
+                "the upstream server could not be read",
+            )
+            .with_details(json!({"error_class": class})),
             ServerAdminError::Unavailable => AdminError::unavailable(),
         }
     }
@@ -97,7 +122,7 @@ impl From<ServerAdminError> for AdminError {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ServerBody {
+pub(super) struct ServerBody {
     #[serde(default)]
     owner_org: Option<String>,
     name: String,
@@ -125,7 +150,7 @@ struct ServerBody {
     network_exposure: Option<String>,
 }
 
-fn definition(body: ServerBody) -> Result<McpServerDef, AdminError> {
+pub(super) fn definition(body: ServerBody) -> Result<McpServerDef, AdminError> {
     let protocol = match body.protocol_version.as_deref() {
         None | Some("auto") => ProtocolPin::Auto,
         Some(raw) => ProtocolPin::Fixed(parsed::<ProtocolVersion>(raw, "protocol_version")?),
@@ -178,7 +203,38 @@ fn definition(body: ServerBody) -> Result<McpServerDef, AdminError> {
     })
 }
 
-fn row_json(row: &McpServerRow) -> Result<Value, AdminError> {
+pub(super) fn idempotent(
+    key: IdempotencyKey,
+    request_sha256: [u8; 32],
+) -> Option<IdempotencyRequest> {
+    key.0.map(|key| IdempotencyRequest {
+        key,
+        request_sha256,
+    })
+}
+
+/// The digest an idempotency record keeps of a write: the request with the values of its static
+/// headers reduced to their names.
+pub(super) fn request_digest(request: &Value) -> [u8; 32] {
+    let mut canonical = request.clone();
+    if let Some(Value::Object(headers)) = canonical
+        .as_object_mut()
+        .and_then(|map| map.get_mut("static_headers"))
+    {
+        let names: Vec<Value> = headers.keys().cloned().map(Value::String).collect();
+        canonical["static_headers"] = Value::Array(names);
+    }
+    Sha256::digest(canonical.to_string().as_bytes()).into()
+}
+
+/// A server definition read from a stored body (a draft).
+pub(super) fn definition_from_value(value: &Value) -> Result<McpServerDef, AdminError> {
+    let body: ServerBody = serde_json::from_value(value.clone())
+        .map_err(|_| AdminError::bad_request("the body is not a valid server"))?;
+    definition(body)
+}
+
+pub(super) fn row_json(row: &McpServerRow) -> Result<Value, AdminError> {
     let def = &row.def;
     let protocol = match def.protocol {
         ProtocolPin::Auto => "auto",
@@ -232,11 +288,22 @@ async fn read<Au: AdminAuthority, S: ServerFlows>(
 async fn create_server<Au: AdminAuthority, S: ServerFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
+    idempotency: IdempotencyKey,
     request: Request,
 ) -> Result<Response, AdminError> {
     let (parts, body) = request.into_parts();
-    let body: ServerBody = json_body(&parts.headers, body).await?;
-    let id = st.service.create(&caller.actor, definition(body)?).await?;
+    let raw: Value = json_body(&parts.headers, body).await?;
+    let digest = request_digest(&raw);
+    let body: ServerBody = serde_json::from_value(raw)
+        .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
+    let id = st
+        .service
+        .create(
+            &caller.actor,
+            definition(body)?,
+            idempotent(idempotency, digest),
+        )
+        .await?;
     let row = st.service.get(&caller.actor, id).await?;
     Ok(created(&row_json(&row)?))
 }
@@ -244,11 +311,22 @@ async fn create_server<Au: AdminAuthority, S: ServerFlows>(
 async fn submit<Au: AdminAuthority, S: ServerFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
+    idempotency: IdempotencyKey,
     request: Request,
 ) -> Result<Response, AdminError> {
     let (parts, body) = request.into_parts();
-    let body: ServerBody = json_body(&parts.headers, body).await?;
-    let id = st.service.submit(&caller.actor, definition(body)?).await?;
+    let raw: Value = json_body(&parts.headers, body).await?;
+    let digest = request_digest(&raw);
+    let body: ServerBody = serde_json::from_value(raw)
+        .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
+    let id = st
+        .service
+        .submit(
+            &caller.actor,
+            definition(body)?,
+            idempotent(idempotency, digest),
+        )
+        .await?;
     // The submitter may not be able to read the pending row back; the reply is the id alone.
     Ok(created(
         &json!({"id": id.to_string(), "approval_status": "pending_review"}),
