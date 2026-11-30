@@ -169,7 +169,11 @@ fn every_messages_provider_keeps_thinking_for_a_clear_thinking_edit_like_the_pyt
     let mismatched: Vec<&str> = cases
         .iter()
         .filter(|case| {
-            let mut body = replay["request"].clone();
+            let mut body = if case["thinking_blocks"].as_bool().unwrap() {
+                replay["request"].clone()
+            } else {
+                replay["stripped_request"].clone()
+            };
             body["thinking"] = table["thinking"].clone();
             body["context_management"] = case["context_management"].clone();
             let mut expected = replay["stripped_request"].clone();
@@ -182,10 +186,13 @@ fn every_messages_provider_keeps_thinking_for_a_clear_thinking_edit_like_the_pyt
                 table["error_text"].as_str().unwrap(),
                 &body,
                 &MessagesTransformContext::default(),
-            ) != Some(RetriedRequest {
-                reasons: vec![RetryReason::ThinkingSignature],
-                body: expected,
-            })
+            ) != case["retried"]
+                .as_bool()
+                .unwrap()
+                .then_some(RetriedRequest {
+                    reasons: vec![RetryReason::ThinkingSignature],
+                    body: expected,
+                })
         })
         .map(|case| case["name"].as_str().unwrap())
         .collect();

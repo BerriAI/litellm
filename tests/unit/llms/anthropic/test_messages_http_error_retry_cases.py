@@ -50,6 +50,8 @@ class _ClearThinkingRetryCase(TypedDict):
     name: ReadOnly[str]
     context_management: ReadOnly[object]
     keeps_thinking: ReadOnly[bool]
+    thinking_blocks: ReadOnly[bool]
+    retried: ReadOnly[bool]
 
 
 class _ClearThinkingRetryTable(TypedDict):
@@ -200,16 +202,20 @@ def test_the_http_error_retry_keeps_thinking_for_a_clear_thinking_edit_like_the_
     config: BaseAnthropicMessagesConfig, case: _ClearThinkingRetryCase
 ) -> None:
     body: Final = {
-        **copy.deepcopy(RETRY["request"]),
+        **copy.deepcopy(RETRY["request"] if case["thinking_blocks"] else RETRY["stripped_request"]),
         "thinking": CLEAR_THINKING_RETRY["thinking"],
         "context_management": copy.deepcopy(case["context_management"]),
     }
     kept_thinking: Final = {"thinking": CLEAR_THINKING_RETRY["thinking"]} if case["keeps_thinking"] else {}
 
+    retried: Final = config.should_retry_anthropic_messages_on_http_error(
+        e=_rejection(CLEAR_THINKING_RETRY), litellm_params={}, request_body=body
+    )
     transformed: Final = config.transform_anthropic_messages_request_on_http_error(
         e=_rejection(CLEAR_THINKING_RETRY), request_data=copy.deepcopy(body)
     )
 
+    assert retried is case["retried"]
     assert transformed == {
         **RETRY["stripped_request"],
         "context_management": case["context_management"],

@@ -2462,7 +2462,7 @@ def _effort_decides_thinking(params: Mapping[str, object], model: str, custom_ll
     ) and not AnthropicConfig.model_supports_effort_param(model, custom_llm_provider)
 
 
-def _has_clear_thinking_edit(params: Mapping[str, object]) -> bool:
+def _has_clear_thinking_edit(params: Mapping[str, object] | Mapping[object, object]) -> bool:
     raw_context_management: Final = params.get("context_management")
     if not isinstance(raw_context_management, dict):
         return False
@@ -2558,7 +2558,8 @@ def strip_thinking_blocks_from_anthropic_messages_request_dict(
 
 def strips_thinking_from_anthropic_messages_request(request_body: Mapping[object, object]) -> bool:
     messages: Final = as_object_list(request_body.get("messages"))
-    return "thinking" in request_body or (
+    drops_thinking: Final = "thinking" in request_body and not _has_clear_thinking_edit(request_body)
+    return drops_thinking or (
         messages is not None and strip_thinking_blocks_from_anthropic_messages(messages) != messages
     )
 

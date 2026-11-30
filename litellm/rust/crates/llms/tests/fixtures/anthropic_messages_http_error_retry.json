@@ -269,7 +269,9 @@
             }
           ]
         },
-        "keeps_thinking": true
+        "keeps_thinking": true,
+        "thinking_blocks": true,
+        "retried": true
       },
       {
         "name": "any_clear_thinking_version_keeps_thinking",
@@ -280,7 +282,9 @@
             }
           ]
         },
-        "keeps_thinking": true
+        "keeps_thinking": true,
+        "thinking_blocks": true,
+        "retried": true
       },
       {
         "name": "other_edits_drop_thinking",
@@ -291,7 +295,9 @@
             }
           ]
         },
-        "keeps_thinking": false
+        "keeps_thinking": false,
+        "thinking_blocks": true,
+        "retried": true
       },
       {
         "name": "edits_not_a_list_drop_thinking",
@@ -300,7 +306,36 @@
             "type": "clear_thinking_20251015"
           }
         },
-        "keeps_thinking": false
+        "keeps_thinking": false,
+        "thinking_blocks": true,
+        "retried": true
+      },
+      {
+        "name": "clear_thinking_edit_with_no_thinking_blocks_left",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20251015",
+              "keep": "all"
+            }
+          ]
+        },
+        "keeps_thinking": true,
+        "thinking_blocks": false,
+        "retried": false
+      },
+      {
+        "name": "other_edits_with_no_thinking_blocks_left",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_tool_uses_20250919"
+            }
+          ]
+        },
+        "keeps_thinking": false,
+        "thinking_blocks": false,
+        "retried": true
       }
     ]
   },
