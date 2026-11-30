@@ -323,6 +323,19 @@ impl AdminRig {
             public_edge.clone(),
         )
         .merge(litellm_api_http::admin::settings::public_router(settings));
+        let key_views = Arc::new(litellm_app::admin::key_views::KeyViews::new(
+            litellm_infra_postgres::admin_keys::PgKeyAdminRepo::new(&base.pools),
+            PgKeyRepo::new(&base.pools),
+            PgTenancyRepo::new(&base.pools),
+            SystemClock,
+            UlidGen,
+            gate(),
+        ));
+        let key_view_routes = litellm_api_http::admin::keys::views_router(
+            admin_auth.clone(),
+            key_views,
+            public_edge.clone(),
+        );
         let app = admin_router(state)
             .merge(playground_router(
                 admin_auth,
@@ -336,6 +349,7 @@ impl AdminRig {
             ))
             .merge(settings_routes)
             .merge(budget_routes)
+            .merge(key_view_routes)
             .merge(public);
         AdminRig {
             base,

@@ -192,6 +192,9 @@ pub enum KeyError {
     /// The idempotency key was used with a different request (422).
     #[error("idempotency key reused with a different request")]
     IdempotencyMismatch,
+    /// An edit at a version the key has moved past (409 `version_conflict`).
+    #[error("the key changed since it was read")]
+    VersionConflict,
     #[error("claim window has passed")]
     ClaimExpired,
     /// The owner user is not active or no longer a member covering the key's team, or the
@@ -364,4 +367,74 @@ pub struct KeyIssue<'a> {
 /// is the hook's to record.
 pub trait KeyIssuedHook: Send + Sync {
     fn issued<'a>(&'a self, issue: &'a KeyIssue<'a>) -> futures_util::future::BoxFuture<'a, ()>;
+}
+
+/// A key as the management API lists and shows it: never its hash or secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRow {
+    pub id: ApiKeyId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    pub owner: Option<UserId>,
+    pub owner_service_account: Option<ServiceAccountId>,
+    pub name: Option<String>,
+    pub state: String,
+    pub prefix: Option<String>,
+    pub scopes: Vec<String>,
+    pub allowed_models: Vec<String>,
+    pub allowed_tags: Vec<String>,
+    pub default_tags: Vec<String>,
+    pub expires_at: Option<Timestamp>,
+    pub origin: String,
+    pub version: u64,
+    pub deleted: bool,
+}
+
+/// What a key list is narrowed to, beside the caller's visible scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyListFilter {
+    /// Matches the start of the key's name or its prefix.
+    pub q: Option<String>,
+    /// Shows the deleted keys only.
+    pub deleted: bool,
+    pub project: Option<ProjectId>,
+    pub owner: Option<UserId>,
+}
+
+/// The fields of a key an administrator may change in place; `None` leaves a field alone. Wider
+/// access (more scopes, a later expiry, other network controls) is a new key by rotation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyPatch {
+    pub name: Option<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub allowed_tags: Option<Vec<String>>,
+    pub default_tags: Option<Vec<String>>,
+    pub policies: Option<Vec<String>>,
+    pub allowed_prompts: Option<Vec<String>>,
+    pub allowed_search_tools: Option<Vec<String>>,
+}
+
+/// Listing, reading and editing keys for the management API (design §8.11.3).
+pub trait KeyAdminRepo: Send + Sync {
+    /// The keys `scope` can see, narrowed by `filter`, ordered by id after `after`; the
+    /// visibility predicate is part of the query.
+    fn list_keys(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        filter: &KeyListFilter,
+        after: Option<ApiKeyId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<KeyRow>, KeyError>> + Send;
+
+    fn get_key(&self, id: ApiKeyId) -> impl Future<Output = Result<KeyRow, KeyError>> + Send;
+
+    /// Updates the key at `expected_version` (`Validation` naming the version when it moved),
+    /// audits the write and bumps its organization's revision; returns the new version.
+    fn update_key(
+        &self,
+        w: &KeyWrite,
+        id: ApiKeyId,
+        expected_version: u64,
+        patch: &KeyPatch,
+    ) -> impl Future<Output = Result<u64, KeyError>> + Send;
 }
