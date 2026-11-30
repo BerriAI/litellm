@@ -567,11 +567,7 @@ function KeyEditSession({
             )}
           </FormField>
 
-          <FormField
-            control={form.control}
-            name="enable_prompt_caching"
-            label={<PromptCachingLabel />}
-          >
+          <FormField control={form.control} name="enable_prompt_caching" label={<PromptCachingLabel />}>
             {({ value, onChange, ref: _ref, ...field }) => (
               <Switch {...field} checked={Boolean(value)} onCheckedChange={onChange} />
             )}

@@ -1415,11 +1415,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                           />
                         )}
                       </MountedFormField>
-                      <MountedFormField
-                        className="mt-4"
-                        label={<PromptCachingLabel />}
-                        name="enable_prompt_caching"
-                      >
+                      <MountedFormField className="mt-4" label={<PromptCachingLabel />} name="enable_prompt_caching">
                         {(control) => (
                           <Switch
                             id={control.id}
