@@ -8,8 +8,8 @@ use litellm_domain::admin::VisibleScope;
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{MembershipId, OrgId, ProjectId, TeamId, UserId};
 use litellm_ports::tenancy::{
-    AuditEntry, MemberRow, OrgPatch, OrgRow, ProjectPatch, ProjectRow, TeamDetail, TeamPatch,
-    TeamRow, TenancyAdminRepo, TenancyError, TenancyReadRepo,
+    AuditEntry, MemberRow, OrgPatch, OrgRow, ProjectPatch, ProjectRow, TeamDetail, TeamJoinRepo,
+    TeamPatch, TeamRow, TenancyAdminRepo, TenancyError, TenancyReadRepo,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -630,5 +630,125 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
                 })
             })
             .collect()
+    }
+}
+
+impl TeamJoinRepo for PgTenancyAdminRepo {
+    async fn list_joinable_teams(
+        &self,
+        user: UserId,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> Result<Vec<TeamRow>, TenancyError> {
+        let (after_name, after_id) = match after {
+            Some((name, id)) => (Some(name), Some(to_uuid(id.ulid()))),
+            None => (None, None),
+        };
+        let rows = sqlx::query!(
+            r#"SELECT t.id, t.org_id, t.name, t.version, t.blocked
+                 FROM teams t
+                WHERE t.joinable AND t.deleted_at IS NULL AND NOT t.is_system AND NOT t.blocked
+                  AND t.org_id IN (SELECT org_id FROM memberships WHERE user_id = $1)
+                  AND NOT EXISTS (SELECT 1 FROM memberships m
+                                   WHERE m.user_id = $1 AND m.team_id = t.id)
+                  AND ($2::text IS NULL OR (t.name, t.id) > ($2, $3::uuid))
+                ORDER BY t.name, t.id
+                LIMIT $4"#,
+            to_uuid(user.ulid()),
+            after_name,
+            after_id,
+            i64::from(limit)
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(TeamRow {
+                    id: TeamId::new(from_uuid(r.id)),
+                    org: OrgId::new(from_uuid(r.org_id)),
+                    name: r.name,
+                    version: nonneg(r.version)?,
+                    blocked: r.blocked,
+                    deleted: false,
+                })
+            })
+            .collect()
+    }
+
+    async fn join_team(
+        &self,
+        audit: &AuditEntry,
+        team: TeamId,
+        user: UserId,
+        id: MembershipId,
+    ) -> Result<MembershipId, TenancyError> {
+        let team_raw = to_uuid(team.ulid());
+        let user_raw = to_uuid(user.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        // The team row is locked `FOR KEY SHARE`, so it cannot be deleted or edited out of
+        // `joinable` while the membership goes in.
+        let found = sqlx::query!(
+            r#"SELECT org_id FROM teams
+                WHERE id = $1 AND joinable AND deleted_at IS NULL AND NOT is_system AND NOT blocked
+                FOR KEY SHARE"#,
+            team_raw
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        let Some(found) = found else {
+            return Err(TenancyError::Forbidden);
+        };
+        let in_org = sqlx::query_scalar!(
+            r#"SELECT true AS "x!" FROM memberships WHERE user_id = $1 AND org_id = $2 LIMIT 1"#,
+            user_raw,
+            found.org_id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .is_some();
+        if !in_org {
+            return Err(TenancyError::Forbidden);
+        }
+        let existing = sqlx::query_scalar!(
+            "SELECT id FROM memberships WHERE user_id = $1 AND org_id = $2 AND team_id = $3 AND project_id IS NULL",
+            user_raw,
+            found.org_id,
+            team_raw
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        if let Some(existing) = existing {
+            return Ok(MembershipId::new(from_uuid(existing)));
+        }
+        sqlx::query!(
+            "INSERT INTO memberships (id, user_id, org_id, team_id, role) VALUES ($1, $2, $3, $4, 'member')",
+            to_uuid(id.ulid()),
+            user_raw,
+            found.org_id,
+            team_raw
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(check_violation)?;
+        let org = OrgId::new(from_uuid(found.org_id));
+        record(
+            &mut tx,
+            audit,
+            Audited {
+                action: "membership.create",
+                target_kind: "membership",
+                target_id: id.to_string(),
+                org: Some(org),
+                team: Some(team),
+            },
+        )
+        .await?;
+        bump_org(&mut tx, org).await?;
+        tx.commit().await.map_err(persistence)?;
+        Ok(id)
     }
 }

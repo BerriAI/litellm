@@ -27,6 +27,7 @@ pub mod policy_templates;
 pub mod prompts;
 pub mod sandbox;
 pub mod search_tools;
+pub mod teams;
 pub mod settings;
 
 use std::str::FromStr;

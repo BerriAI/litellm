@@ -214,7 +214,9 @@ pub enum TenancyError {
     Validation(String),
     /// The write uses a feature the license does not grant (403 `license_required`).
     #[error("feature `{}` requires a license", feature.id())]
-    LicenseRequired { feature: litellm_domain::license::feature::FeatureId },
+    LicenseRequired {
+        feature: litellm_domain::license::feature::FeatureId,
+    },
     /// A hard-limit write that would exceed a license limit (§8.17.9); nothing was written.
     #[error("license limit exceeded: {} would be {}, the limit is {}", .0.counter, .0.value, .0.limit)]
     LicenseLimit(LimitRejected),
@@ -633,4 +635,29 @@ pub trait TenancyReadRepo: Send + Sync {
         after: Option<MembershipId>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<MemberRow>, TenancyError>> + Send;
+}
+
+/// Joining a team that opted in (design §8.11.2 `?joinable=true`, `join`).
+pub trait TeamJoinRepo: Send + Sync {
+    /// The live, non-system teams marked joinable, in organizations where `user` already holds a
+    /// membership and that `user` is not yet in, ordered by `(name, id)` after `after`. Teams of
+    /// other organizations are never listed.
+    fn list_joinable_teams(
+        &self,
+        user: UserId,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<TeamRow>, TenancyError>> + Send;
+
+    /// Makes `user` a `member` of `team`, in one transaction that re-checks that the team is live,
+    /// joinable and not a system team and that `user` holds a membership in its organization.
+    /// Anything else is `Forbidden`, a missing team too (D3). Joining twice returns the existing
+    /// membership.
+    fn join_team(
+        &self,
+        audit: &AuditEntry,
+        team: TeamId,
+        user: UserId,
+        id: MembershipId,
+    ) -> impl Future<Output = Result<MembershipId, TenancyError>> + Send;
 }
