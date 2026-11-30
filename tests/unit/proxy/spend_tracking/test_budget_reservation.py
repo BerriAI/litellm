@@ -2363,6 +2363,75 @@ async def test_a_strict_key_refuses_a_long_prompt_to_an_azure_deployment_of_a_mo
 
 
 @pytest.mark.asyncio
+async def test_a_strict_key_refuses_a_long_prompt_to_a_group_named_for_a_tokenizer_its_model_does_not_use(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router("deepseek-chat", "vertex_ai/claude-haiku-5-5"),
+            "deepseek-chat",
+            max_budget=len(_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE / 2,
+            fail_closed=True,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("group", "backend_model", "route", "fields"),
+    [
+        (
+            "gemini-3.8-flash",
+            "gemini/gemini-3.8-flash",
+            "/v1/responses",
+            {"prompt": {"id": "pmpt_template"}, "input": _LONG_PROMPT, "max_output_tokens": 16},
+        ),
+        (
+            "gpt-5.5",
+            "openai/gpt-5.5",
+            "/v1/responses",
+            {"prompt": {"id": "pmpt_template"}, "input": _LONG_PROMPT, "max_output_tokens": 16},
+        ),
+        (
+            "gpt-5.5",
+            "openai/gpt-5.5",
+            "/v1/responses",
+            {"prompt": {"id": "pmpt_template"}, "input": "hi", "instructions": _LONG_PROMPT, "max_output_tokens": 16},
+        ),
+        (
+            "gemini-3.8-flash",
+            "gemini/gemini-3.8-flash",
+            "/v1beta/models/gemini-3.8-flash:generateContent",
+            {
+                "input": "hi",
+                "contents": [{"role": "user", "parts": [{"text": _LONG_PROMPT}]}],
+                "generationConfig": {"maxOutputTokens": 16},
+            },
+        ),
+    ],
+    ids=[
+        "gemini-responses-prompt-template",
+        "gpt-responses-prompt-template",
+        "gpt-responses-instructions-beside-prompt-template",
+        "gemini-contents-beside-input",
+    ],
+)
+async def test_a_strict_key_refuses_a_long_prompt_beside_a_prompt_field_the_count_reads_first(
+    spend_counter_store: SpendCounterStore, group: str, backend_model: str, route: str, fields: dict[str, object]
+) -> None:
+    billed_at_least: Final = litellm.token_counter(model=backend_model, text=_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE
+
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router(group, backend_model),
+            group,
+            max_budget=billed_at_least / 2,
+            fail_closed=True,
+            request_body={"model": group} | fields,
+            route=route,
+        )
+
+
+@pytest.mark.asyncio
 async def test_a_strict_key_refuses_a_long_llama_prompt_counted_offline_with_tiktoken(
     spend_counter_store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

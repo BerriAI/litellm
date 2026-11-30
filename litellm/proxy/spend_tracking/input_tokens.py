@@ -246,8 +246,9 @@ def _count_input_token_bounds(
 
 
 async def count_unread_input_tokens(request_body: Mapping[str, object], models: Sequence[str]) -> Mapping[str, int]:
-    """Input tokens per model in the billed fields `count_input_tokens_for_model` skips: an Anthropic Messages `system`
-    and a Responses `instructions` and `tools`."""
+    """Input tokens per model in the billed fields `count_input_tokens_for_model` skips: an Anthropic Messages `system`,
+    a Responses `instructions` and `tools`, and every prompt field after the first it reads, such as a Responses `input`
+    beside a `prompt` template."""
     unread: Final = _unread_input(request_body)
     if not unread:
         return MappingProxyType({})
@@ -258,11 +259,14 @@ async def count_unread_input_tokens(request_body: Mapping[str, object], models: 
 
 
 _UNREAD_INPUT_FIELDS: Final = MappingProxyType({"messages": ("system",), "input": ("instructions", "tools")})
+_PROMPT_FIELDS: Final = (("messages",), ("prompt",), ("input",), ("query", "documents"), ("contents",))
 
 
 def _unread_input(request_body: Mapping[str, object]) -> tuple[object, ...]:
-    read: Final = next((field for field in ("messages", "prompt", "input") if field in request_body), "")
-    return tuple(request_body[field] for field in _UNREAD_INPUT_FIELDS.get(read, ()) if field in request_body)
+    present: Final = tuple(fields for fields in _PROMPT_FIELDS if not request_body.keys().isdisjoint(fields))
+    beside: Final = chain.from_iterable(_UNREAD_INPUT_FIELDS.get(fields[0], ()) for fields in present)
+    unread: Final = (*beside, *chain.from_iterable(present[1:]))
+    return tuple(request_body[field] for field in unread if field in request_body)
 
 
 def models_counted_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
@@ -284,8 +288,8 @@ def models_held_for(model: str, llm_router: Router | None, team_id: str | None) 
     """The names to bound a request for `model` from `team_id` at one token per UTF-8 byte with, one per deployment
     whose name in `models_counted_for` counts with a tokenizer that only stands in for the serving model's own, so a
     long prompt can bill several times that count. That is any deployment serving a model tiktoken does not encode,
-    bar the Cohere, DeepSeek and Llama tokenizers once loaded, since offline mode or a failed load counts those names
-    with tiktoken. An Azure OpenAI deployment serves its `base_model`, since `azure/<name>` names the deployment, so
+    bar a Cohere, DeepSeek or Llama name served by a model whose name selects the same tokenizer, once it has loaded,
+    since offline mode or a failed load counts those names with tiktoken. An Azure OpenAI deployment serves its `base_model`, since `azure/<name>` names the deployment, so
     one without a `base_model` keeps its count. A deployment counted under an OpenAI name is bounded under the name of
     the model it serves, since `token_counter` keeps an OpenAI name's own encoding."""
     deployments: Final = _routed_deployments(model, llm_router, team_id) if llm_router else ()
@@ -303,13 +307,13 @@ def _held_name(model: str, deployment: object) -> str | None:
 
 
 def _held_served_name(served: str, counted: str) -> str | None:
-    if _encoded_by_tiktoken(served) or not _counted_with_stand_in(counted):
+    if _encoded_by_tiktoken(served) or _counted_with_own_tokenizer(counted, served):
         return None
     return served if is_openai_model(counted) else counted
 
 
 def _unrouted_held_name(model: str) -> str | None:
-    return model if not _encoded_by_tiktoken(model) and _counted_with_stand_in(model) else None
+    return None if _encoded_by_tiktoken(model) or _counted_with_own_tokenizer(model, model) else model
 
 
 def _encoded_by_tiktoken(model: str) -> bool:
@@ -323,11 +327,13 @@ def _tiktoken_model_encoding(model: str) -> str | None:
         return None
 
 
-def _counted_with_stand_in(model: str) -> bool:
+def _counted_with_own_tokenizer(counted: str, served: str) -> bool:
+    kind: Final = huggingface_tokenizer_kind(counted)
     return (
-        litellm.disable_hf_tokenizer_download is True
-        or huggingface_tokenizer_kind(model) not in _OWN_HUGGINGFACE_TOKENIZERS
-        or not huggingface_tokenizer_loaded(model)
+        litellm.disable_hf_tokenizer_download is not True
+        and kind in _OWN_HUGGINGFACE_TOKENIZERS
+        and kind == huggingface_tokenizer_kind(served)
+        and huggingface_tokenizer_loaded(counted)
     )
 
 
