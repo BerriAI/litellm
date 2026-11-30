@@ -3764,13 +3764,14 @@ def test_openai_error_matched_by_its_message_keeps_the_upstream_body(
     assert error_response.request.content == b""
 
 
+@pytest.mark.parametrize("flat", (False, True), ids=("wrapped_in_error", "flat_object_error"))
 def test_openai_compatible_error_relayed_as_json_text_keeps_its_param_and_plain_message(
+    flat: bool,
     quiet_exception_mapping: None,
 ) -> None:
     upstream_message: Final = "max_tokens must be at least 1, got -5. (parameter=max_tokens, value=-5)"
-    relayed_text: Final = json.dumps(
-        {"error": {"message": upstream_message, "type": "BadRequestError", "param": "max_tokens", "code": 400}}
-    )
+    error_object: Final = {"message": upstream_message, "type": "BadRequestError", "param": "max_tokens", "code": 400}
+    relayed_text: Final = json.dumps({"object": "error", **error_object} if flat else {"error": error_object})
 
     with pytest.raises(litellm.BadRequestError) as raised:
         exception_type(
@@ -3783,7 +3784,16 @@ def test_openai_compatible_error_relayed_as_json_text_keeps_its_param_and_plain_
     assert raised.value.message == f"litellm.BadRequestError: Hosted_vllmException - {upstream_message}"
 
 
-@pytest.mark.parametrize("message", ("plain text failure", '{"error": "plain text failure"}', "[1, 2]"))
+@pytest.mark.parametrize(
+    "message",
+    (
+        "plain text failure",
+        '{"error": "plain text failure"}',
+        "[1, 2]",
+        '{"message": "plain text failure", "param": "max_tokens"}',
+        '{"object": "error", "message": {"detail": "plain text failure"}, "param": "max_tokens"}',
+    ),
+)
 def test_openai_compatible_error_without_a_relayed_error_object_keeps_its_message(
     message: str, quiet_exception_mapping: None
 ) -> None:
