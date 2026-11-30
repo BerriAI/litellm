@@ -1,6 +1,6 @@
 import inspect
 from collections.abc import Mapping, Sequence
-from typing import Final, cast
+from typing import Any, Final, cast
 
 from openai.resources.completions import Completions
 
@@ -16,7 +16,9 @@ from litellm.types.llms.openai import (
 _CREATE_KEYWORDS: Final = frozenset(inspect.signature(Completions.create).parameters)
 
 
-def as_create_arguments(request: Mapping[str, object]) -> dict[str, object]:
+def as_create_arguments(
+    request: Mapping[str, object],
+) -> dict[str, Any]:  # mutable-ok: splatted into the SDK call, whose typed keywords only accept Any from a dict
     """Request fields `completions.create()` has no keyword for go in `extra_body`, so the provider still gets them."""
     body_only: Final = {key: value for key, value in request.items() if key not in _CREATE_KEYWORDS}
     if not body_only:
