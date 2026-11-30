@@ -483,3 +483,22 @@ fn endpoint_abbreviations(cell: &str) -> Vec<String> {
         .filter(|part| !part.is_empty())
         .collect()
 }
+
+/// Every gate row of the design: appendix A.1, A.2, A.3, A.4, A.4.1 and the section 11 scenario
+/// table, with the A.2 domain counts and the baseline commit of [`extract_a1_a2`].
+pub fn extract_all(design: &str) -> Result<Inventory, XtaskError> {
+    let mut inventory = extract_a1_a2(design)?;
+    inventory.rows.extend(extract_a3_a4(design)?);
+    inventory.rows.extend(extract_s11(design)?);
+    Ok(inventory)
+}
+
+/// The rows of an older design revision for the ratchet. A revision from before the keyed A.3
+/// tables has no A.3, A.4 or A.4.1 rows, so those are empty for it; A.1, A.2 and section 11 must
+/// parse.
+pub fn extract_base_rows(design: &str) -> Result<Vec<Row>, XtaskError> {
+    let mut rows = extract_a1_a2(design)?.rows;
+    rows.extend(extract_a3_a4(design).unwrap_or_default());
+    rows.extend(extract_s11(design)?);
+    Ok(rows)
+}

@@ -874,7 +874,7 @@ fn startup_probe_command(flags: &[String]) -> ExitCode {
     }
 }
 
-const REPLAY_GATE_USAGE: &str = "usage: xtask replay-gate --fixtures <dir> --results <json> --as-of <timestamp> --root <repo> --rehearsal <file>";
+const REPLAY_GATE_USAGE: &str = "usage: xtask replay-gate --fixtures <dir> --results <json> --as-of <timestamp> --root <repo> --rehearsal <file> [--record-run <dir>]";
 
 fn replay_gate_args(flags: &[String]) -> Option<ReplayGateArgs> {
     let mut parsed = parse_flags(
@@ -883,6 +883,7 @@ fn replay_gate_args(flags: &[String]) -> Option<ReplayGateArgs> {
     )
     .ok()?;
     Some(ReplayGateArgs {
+        record_run: parsed.remove("record-run").map(Into::into),
         fixtures: parsed.remove("fixtures")?.into(),
         results: parsed.remove("results")?.into(),
         as_of: parsed.remove("as-of")?.parse().ok()?,

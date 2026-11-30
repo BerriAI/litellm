@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ::xtask::parity::rows::{Inventory, RowStatus, extract_a1_a2, extract_a3_a4, extract_s11};
+use ::xtask::parity::rows::{
+    Inventory, RowStatus, extract_a1_a2, extract_a3_a4, extract_all, extract_base_rows, extract_s11,
+};
 use litellm_test_suite::workspace_root;
 
 fn design() -> String {
@@ -1555,5 +1557,31 @@ mod a3_a4_tables {
         let escaped = rows.iter().find(|r| r.id.0 == "A3.1:a\\|b").unwrap();
         assert_eq!(escaped.status.0, RowStatus::NotApplicable);
         assert!(escaped.marker);
+    }
+
+    #[test]
+    fn extract_all_is_the_union_of_the_extractors_and_keeps_the_a2_counts() {
+        let design = design();
+        let all = extract_all(&design).unwrap();
+        let a1a2 = extract_a1_a2(&design).unwrap();
+        let expected = a1a2.rows.len()
+            + extract_a3_a4(&design).unwrap().len()
+            + extract_s11(&design).unwrap().len();
+        assert_eq!(all.rows.len(), expected);
+        assert_eq!(all.a2_domain_counts, a1a2.a2_domain_counts);
+        assert_eq!(all.baseline_commit, a1a2.baseline_commit);
+        let ids: BTreeSet<&str> = all.rows.iter().map(|row| row.id.0.as_str()).collect();
+        assert_eq!(ids.len(), all.rows.len());
+    }
+
+    #[test]
+    fn a_base_revision_without_keyed_a3_tables_yields_no_a3_rows_but_must_parse_the_rest() {
+        let design = design();
+        let old = design.replacen("| 名称 | 来源 | 状态 |", "| 名称 | 来源 | 备注 |", 1);
+        assert!(extract_a3_a4(&old).is_err());
+        let rows = extract_base_rows(&old).unwrap();
+        assert!(rows.iter().all(|row| !row.id.0.starts_with("A3.")));
+        assert!(rows.iter().any(|row| row.id.0.starts_with("A1:")));
+        assert!(rows.iter().any(|row| row.id.0.starts_with("S11:")));
     }
 }
