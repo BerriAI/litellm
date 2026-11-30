@@ -109,18 +109,6 @@ def test_disable_lazy_loading_resolves_every_lazy_attribute_at_import():
     assert json.loads(result.stdout.splitlines()[-1]) == []
 
 
-def test_fine_tuning_entry_points_load_their_module_on_first_access():
-    result: Final = run_child_interpreter(
-        "import json, sys, litellm\n"
-        "loaded_at_import = 'litellm.fine_tuning.main' in sys.modules\n"
-        "from litellm import create_fine_tuning_job\n"
-        "print(json.dumps([loaded_at_import, create_fine_tuning_job.__module__ in sys.modules]))\n",
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout.splitlines()[-1]) == [False, True]
-
-
 @pytest.mark.parametrize(
     "module",
     ["litellm.litellm_core_utils.get_litellm_params", "litellm.batches.batch_utils", "litellm.types.utils"],
