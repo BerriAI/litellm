@@ -1718,3 +1718,116 @@ async fn tier_of_the_wrong_type_is_a_malformed_fault_in_every_stream_reader() {
         }
     }
 }
+
+// ---- the streams of a string-array prompt's parts, merged in part order (UD-36) ----
+
+mod fan_out_stream {
+    use litellm_app::bridge::b7::{FanOutStreamError, FanOutStreamMerge};
+    use litellm_protocol::completions;
+    use serde_json::{Value, json};
+
+    fn chunk(id: &str, index: u32, text: &str) -> completions::Chunk {
+        serde_json::from_value(json!({
+            "id": id, "object": "text_completion", "created": 7, "model": "m",
+            "choices": [{ "text": text, "index": index, "finish_reason": null }],
+        }))
+        .unwrap()
+    }
+
+    fn usage(id: &str, prompt: u64, completion: u64) -> completions::Chunk {
+        serde_json::from_value(json!({
+            "id": id, "object": "text_completion", "created": 7, "model": "m", "choices": [],
+            "usage": { "prompt_tokens": prompt, "completion_tokens": completion,
+                       "total_tokens": prompt + completion },
+        }))
+        .unwrap()
+    }
+
+    fn texts(chunks: &[completions::Chunk]) -> Vec<(u32, String)> {
+        chunks
+            .iter()
+            .flat_map(|chunk| chunk.choices.iter().map(|c| (c.index, c.text.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn parts_reach_the_client_in_part_order_whatever_the_arrival_order() {
+        let mut merge = FanOutStreamMerge::new(2, 1, 8, false);
+        assert!(merge.push(1, chunk("b", 0, "second")).unwrap().is_empty());
+        let first = merge.push(0, chunk("a", 0, "first")).unwrap();
+        assert_eq!(texts(&first), [(0, "first".to_owned())]);
+        assert!(merge.end(1).unwrap().is_empty(), "part 0 has not ended");
+        let rest = merge.end(0).unwrap();
+        assert_eq!(texts(&rest), [(1, "second".to_owned())]);
+        assert!(merge.finish().is_none(), "no usage was asked for");
+    }
+
+    #[test]
+    fn a_later_part_goes_straight_through_once_the_one_before_it_ended() {
+        let mut merge = FanOutStreamMerge::new(2, 1, 8, false);
+        assert!(merge.end(0).unwrap().is_empty());
+        let live = merge.push(1, chunk("b", 0, "now")).unwrap();
+        assert_eq!(texts(&live), [(1, "now".to_owned())]);
+    }
+
+    #[test]
+    fn choices_are_numbered_across_the_parts_and_share_one_identity() {
+        let mut merge = FanOutStreamMerge::new(2, 2, 8, false);
+        let first = merge.push(0, chunk("a", 1, "x")).unwrap();
+        merge.end(0).unwrap();
+        let second = merge.push(1, chunk("b", 1, "y")).unwrap();
+        assert_eq!(texts(&first), [(1, "x".to_owned())]);
+        assert_eq!(
+            texts(&second),
+            [(3, "y".to_owned())],
+            "part 1, choice 1, n = 2"
+        );
+        assert_eq!(second[0].id, "a", "one stream, one id");
+    }
+
+    #[test]
+    fn usage_is_one_summed_chunk_and_only_for_a_client_that_asked() {
+        let mut merge = FanOutStreamMerge::new(2, 1, 8, true);
+        merge.push(0, chunk("a", 0, "x")).unwrap();
+        assert!(merge.push(0, usage("a", 3, 4)).unwrap().is_empty());
+        merge.end(0).unwrap();
+        assert!(merge.push(1, usage("b", 10, 20)).unwrap().is_empty());
+        merge.end(1).unwrap();
+        let closing = merge.finish().expect("a usage chunk");
+        let total = closing.usage.as_ref().unwrap();
+        assert_eq!(
+            (
+                total.prompt_tokens,
+                total.completion_tokens,
+                total.total_tokens
+            ),
+            (Some(13), Some(24), Some(37))
+        );
+        assert!(closing.choices.is_empty());
+    }
+
+    #[test]
+    fn a_part_without_usage_leaves_the_total_out_rather_than_report_a_partial_sum() {
+        let mut merge = FanOutStreamMerge::new(2, 1, 8, true);
+        merge.push(0, usage("a", 3, 4)).unwrap();
+        merge.end(0).unwrap();
+        merge.push(1, chunk("b", 0, "no usage")).unwrap();
+        merge.end(1).unwrap();
+        assert!(merge.finish().is_none());
+    }
+
+    #[test]
+    fn a_part_that_runs_ahead_past_the_bound_ends_the_merge() {
+        let mut merge = FanOutStreamMerge::new(2, 1, 1, false);
+        merge.push(1, chunk("b", 0, "1")).unwrap();
+        assert_eq!(
+            merge.push(1, chunk("b", 0, "2")).unwrap_err(),
+            FanOutStreamError::BufferExceeded { part: 1 }
+        );
+        assert_eq!(
+            merge.push(5, chunk("c", 0, "?")).unwrap_err(),
+            FanOutStreamError::UnknownPart { part: 5 }
+        );
+        let _: Value = json!(null);
+    }
+}

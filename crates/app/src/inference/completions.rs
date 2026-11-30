@@ -11,9 +11,39 @@ use litellm_protocol::Extra;
 use litellm_protocol::chat::StreamOptions;
 
 use super::mock_stream::pieces;
-use super::{CallEndpoint, MOCK_TEXT};
+use std::num::NonZeroU32;
+use std::ops::Range;
+
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
+use litellm_protocol::chat;
+
+use super::{CallEndpoint, InferenceConfig, MOCK_TEXT, PartMerge};
+use crate::bridge::b7::{self, ReplyCx, ResponseError, StreamFault, Streamed};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
 
 pub struct CompletionsEndpoint;
+
+/// The merge of the streams of a string-array prompt's parts (§8.7, UD-36).
+struct CompletionsMerge(b7::FanOutStreamMerge);
+
+impl PartMerge<completions::Chunk> for CompletionsMerge {
+    fn push(
+        &mut self,
+        part: u32,
+        chunk: completions::Chunk,
+    ) -> Result<Vec<completions::Chunk>, ()> {
+        self.0.push(part, chunk).map_err(drop)
+    }
+
+    fn end(&mut self, part: u32) -> Result<Vec<completions::Chunk>, ()> {
+        self.0.end(part).map_err(drop)
+    }
+
+    fn finish(&mut self) -> Option<completions::Chunk> {
+        self.0.finish()
+    }
+}
 
 impl CallEndpoint for CompletionsEndpoint {
     type Req = completions::Request;
@@ -21,6 +51,101 @@ impl CallEndpoint for CompletionsEndpoint {
     type Chunk = completions::Chunk;
     const PROTOCOL: Protocol = Protocol::TextCompletion;
     const DONE: Option<&'static [u8]> = Some(sse::DONE);
+    // A string-array prompt is one call per element on a deployment that serves the endpoint only
+    // through a bridge (§8.7, D32, UD-36).
+    const BATCHED: bool = true;
+
+    fn bridged_capacity() -> Option<NonZeroU32> {
+        Some(NonZeroU32::MIN)
+    }
+
+    fn part_merge(
+        parts: u32,
+        n: u32,
+        bound: usize,
+    ) -> Option<Box<dyn PartMerge<completions::Chunk>>> {
+        Some(Box::new(CompletionsMerge(b7::FanOutStreamMerge::new(
+            parts, n, bound, true,
+        ))))
+    }
+
+    fn serves_bridge(bridge: Bridge) -> bool {
+        bridge == Bridge::B7a
+    }
+
+    fn to_chat(
+        req: &completions::Request,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(chat::Request, LossyReport), BridgeError>> {
+        Some(b7::to_chat(req, cx))
+    }
+
+    fn from_chat_response(
+        resp: chat::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(completions::Response, LossyReport), ResponseError>> {
+        Some(b7::from_chat(resp, cx))
+    }
+
+    fn from_chat_stream(
+        stream: BoxStream<'static, Result<chat::Chunk, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<completions::Chunk>, StreamFault>>> {
+        Some(b7::stream_from_chat(stream, cx).boxed())
+    }
+
+    fn check(req: &completions::Request, cfg: &InferenceConfig) -> Result<(), String> {
+        let prompts = match &req.prompt {
+            completions::Prompt::Texts(texts) => texts.len(),
+            _ => return Ok(()),
+        };
+        if prompts == 0 {
+            return Err("the prompt array is empty".to_owned());
+        }
+        if req.stream == Some(true) && prompts > cfg.part_concurrency.get() {
+            return Err(format!(
+                "a streamed prompt array has at most {} prompts",
+                cfg.part_concurrency
+            ));
+        }
+        Ok(())
+    }
+
+    fn parts(req: &completions::Request, capacity: Option<NonZeroU32>) -> Vec<Range<usize>> {
+        let (completions::Prompt::Texts(texts), Some(capacity)) = (&req.prompt, capacity) else {
+            return Vec::new();
+        };
+        let size = usize::try_from(capacity.get()).unwrap_or(usize::MAX);
+        (0..texts.len())
+            .step_by(size)
+            .map(|start| start..texts.len().min(start.saturating_add(size)))
+            .collect()
+    }
+
+    fn part(req: &completions::Request, range: Range<usize>) -> completions::Request {
+        let completions::Prompt::Texts(texts) = &req.prompt else {
+            return req.clone();
+        };
+        let chosen = texts.get(range).unwrap_or_default();
+        let prompt = match chosen {
+            [one] => completions::Prompt::Text(one.clone()),
+            many => completions::Prompt::Texts(many.to_vec()),
+        };
+        completions::Request {
+            prompt,
+            ..req.clone()
+        }
+    }
+
+    fn merge(parts: Vec<(Range<usize>, completions::Response)>) -> Option<completions::Response> {
+        let mut parts = parts;
+        parts.sort_by_key(|(range, _)| range.start);
+        let numbered = (0u32..)
+            .zip(parts)
+            .map(|(index, (_, response))| (index, response))
+            .collect();
+        b7::merge_fan_out(numbered).ok().map(|(merged, _)| merged)
+    }
 
     fn model(req: &completions::Request) -> &str {
         &req.model

@@ -17,7 +17,7 @@ use axum::response::Response;
 use axum::routing::{MethodRouter, post};
 use axum::{Extension, Router};
 use futures_util::StreamExt;
-use litellm_app::auth::{AuthError, Credentials, RequestContext};
+use litellm_app::auth::{AuthError, Credentials, Principal, RequestContext};
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::ocr::MAX_DOCUMENT_BYTES;
@@ -172,6 +172,17 @@ pub(crate) async fn admit<A: ApiAuthentication + 'static>(
     parts: &Parts,
     pattern: &str,
 ) -> Result<Admitted, AppError> {
+    admit_as(http, parts, pattern)
+        .await
+        .map(|(_, admitted)| admitted)
+}
+
+/// [`admit`] for a route that also needs the caller it authenticated.
+pub(crate) async fn admit_as<A: ApiAuthentication + 'static>(
+    http: &Http<A>,
+    parts: &Parts,
+    pattern: &str,
+) -> Result<(Arc<Principal>, Admitted), AppError> {
     let in_flight = http.edge.drain.enter().ok_or(AppError::ShuttingDown)?;
     let creds = credentials(&parts.headers)?.ok_or(AppError::Auth(AuthError::Unauthenticated))?;
     let ctx = http.context(parts, pattern)?;
@@ -182,14 +193,16 @@ pub(crate) async fn admit<A: ApiAuthentication + 'static>(
         .await?;
     let cancel = http.edge.shutdown.child_token();
     let client_gone = cancel.clone().drop_guard();
-    Ok(Admitted {
-        scope: FetchScope::Org(principal.org),
+    let scope = FetchScope::Org(principal.org);
+    let admitted = Admitted {
+        scope,
         creds,
         ctx,
         in_flight,
         cancel,
         client_gone,
-    })
+    };
+    Ok((principal, admitted))
 }
 
 impl Admitted {
