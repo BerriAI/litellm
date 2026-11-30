@@ -1,0 +1,97 @@
+# Hostinger AI Router (plan P5 Task 29, batch C6). Evidence: https://www.hostinger.com/support/?p=19146 (checked 2026-11-15, doc, not recorded) for the base URL https://router.hostinger.com/v1, the chat completions path and Bearer auth with sk-hstgr- keys, and the reference litellm/llms/openai_like/providers.json (pre-rewrite gateway) for the embeddings, messages and responses endpoints and the two model rules.
+# The vendor page documents only model and messages, no parameter table, no usage fields, no error codes, and no endpoint besides chat completions. The parameter tables are the OpenAI-shaped unions of the other config-only specs, reachability of messages and responses and the key header of the messages endpoint are live cases. Model rules: the last matching rule wins, any model is chat and embeddings, claude-sonnet-5 is messages only and gpt-5.2 is responses only (reference).
+schema_version = 1
+id = "hostinger_router"
+display_name = "Hostinger AI Router"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://router.hostinger.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+responses = "/responses"
+messages = "/messages"
+embeddings = "/embeddings"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[protocols.responses]
+stream = true
+
+[protocols.messages]
+stream = true
+stream_usage = "none"
+
+[protocols.embeddings]
+
+[[protocols.model_rules]]
+match = "*"
+endpoints = ["chat", "embeddings"]
+
+[[protocols.model_rules]]
+match = "claude-sonnet-5"
+endpoints = ["messages"]
+
+[[protocols.model_rules]]
+match = "gpt-5.2"
+endpoints = ["responses"]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs", "logit_bias",
+  "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = [
+  "max_output_tokens", "instructions", "previous_response_id", "tools", "tool_choice",
+  "parallel_tool_calls", "temperature", "top_p", "stream", "store", "reasoning", "text", "include",
+  "user",
+]
+
+[params.messages]
+supported = [
+  "stop_sequences", "stream", "temperature", "top_p", "thinking", "tools", "tool_choice", "metadata",
+]
+
+[params.embeddings]
+supported = ["encoding_format", "dimensions", "user"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# The page says a request is declined when the balance is too low but gives no status code: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

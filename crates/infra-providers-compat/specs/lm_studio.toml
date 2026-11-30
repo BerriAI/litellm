@@ -1,0 +1,70 @@
+# LM Studio (plan P5 Task 29, batch C6, E-P5E-4). Evidence: https://lmstudio.ai/docs/developer/openai-compat and its chat-completions, embeddings, structured-output and tools pages, https://lmstudio.ai/docs/developer/core/authentication (all checked 2026-11-15, doc, not recorded). The server is the user's own, its address is only known to the deployment: base_url_override = "required" pins none, 1234 is only the port the pages' examples use. The endpoints /v1/chat/completions, /v1/embeddings, /v1/models, /v1/completions, /v1/responses and /v1/decisions are listed, the last belongs to P9 and is not declared.
+# Authentication is off by default and a Bearer API token when switched on, so the key is optional. The chat page lists model, top_p, top_k, messages, temperature, max_tokens, stream, stop, presence_penalty, frequency_penalty, logit_bias, repeat_penalty and seed, the tools page adds tools, and the structured-output page shows response_format only as json_schema, so json_object is refused (the reference accepted it). top_k and repeat_penalty are not OpenAI names and are not declared. stream_options and tool_choice are not documented. The embeddings page lists model and input only. allow_private_network is for this built-in local spec only and still needs a platform_admin allowance per deployment (design 8.14).
+schema_version = 1
+id = "lm_studio"
+display_name = "LM Studio"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+allow_private_network = true
+
+[endpoint.paths]
+chat = "/chat/completions"
+embeddings = "/embeddings"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+optional = true
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[protocols.embeddings]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stop", "stream", "tools", "response_format", "seed",
+  "logit_bias", "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.allowed_values]
+"response_format.type" = ["json_schema"]
+
+[params.embeddings]
+supported = []
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

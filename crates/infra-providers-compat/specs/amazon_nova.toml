@@ -1,0 +1,55 @@
+# Amazon Nova API (plan P5 Task 30, batch D1). Evidence: reference litellm/llms/amazon_nova (pre-rewrite gateway) for the base URL https://api.nova.amazon.com/v1 and the parameter list, https://reference.langchain.com/python/langchain-amazon-nova/chat_models/ChatAmazonNova (search result, checked 2026-11-16, not read in full) for the OpenAI-compatible endpoint. nova.amazon.com/dev/documentation returns an empty page to the fetcher and no readable API reference was found, so nothing else is documented here.
+# The reference hook only renames the response model to amazon-nova/<model> for its own cost lookup, which no settlement here reads (OD-15), so the spec needs no hook and is config only. The parameter list is the reference's, reasoning_effort values are not restricted (AWS pages list low and high for the SageMaker custom models, a third party lists low, medium and high). The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+schema_version = 1
+id = "amazon_nova"
+display_name = "Amazon Nova"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.nova.amazon.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "top_p", "temperature", "max_tokens", "metadata", "stop", "stream", "stream_options", "tools",
+  "tool_choice", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

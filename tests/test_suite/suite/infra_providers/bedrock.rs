@@ -51,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use url::Url;
 
+mod p5_aws_services;
 mod p5_s4a;
 mod p5_s4b;
 
@@ -451,6 +452,7 @@ impl Target {
             captured_model: None,
             base_url: &self.base,
             provider_params: &self.row.params.provider,
+            flags: None,
         }
     }
 

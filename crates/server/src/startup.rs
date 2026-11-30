@@ -58,6 +58,7 @@ use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
+use litellm_app::providers::aliases::{AliasTable, AliasedSource};
 use litellm_app::resources::BindingSealer;
 use litellm_app::responses::ResponseStore;
 use litellm_app::responses::background::BackgroundRegistry;
@@ -414,6 +415,8 @@ struct Bootstrap {
     specs: Arc<[StoredSpec]>,
     /// The same specs, validated, for the adapters.
     spec_set: SpecSet,
+    /// The names the adapters answer to besides their ids.
+    aliases: AliasTable,
     /// The body limit table of the routes that accept file bytes.
     limits: BodyLimits,
 }
@@ -473,7 +476,8 @@ async fn start(
     if let Some(exports) = &life.exports {
         exports.register(&metrics);
     }
-    let (reloader, snapshot) = load_config(cfg, &pools, &secrets, &metrics, life).await?;
+    let (reloader, snapshot) =
+        load_config(cfg, &pools, &secrets, &metrics, boot.aliases.clone(), life).await?;
     let limiter = RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL);
     let auth = authenticator(cfg, &pools, limiter, &snapshot, secrets.master_key.clone())?;
     let credential_service = Arc::new(CredentialService::new(
@@ -978,6 +982,7 @@ fn provider_services(
     };
     let built = providers::build(
         &boot.spec_set,
+        &boot.aliases,
         &deps,
         native,
         cfg.providers.anthropic.betas.clone(),
@@ -1418,6 +1423,11 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
     let spec_set = SpecSet::builtin(&builtin_names(), &litellm_infra_providers_openai::QUIRKS)
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Other, "builtin_specs_invalid"))?;
+    let aliases = providers::alias_table(&spec_set).map_err(fail(
+        BOOTSTRAP_CONFIG,
+        Exit::Other,
+        "provider_aliases_invalid",
+    ))?;
     let specs = spec_set.stored().into();
     let limits = loaded.config.uploads.body_limits().map_err(fail(
         BOOTSTRAP_CONFIG,
@@ -1431,6 +1441,7 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         catalog_source,
         specs,
         spec_set,
+        aliases,
         limits,
     })
 }
@@ -1740,7 +1751,7 @@ fn reload_failure(step: &'static str, error: ReloadError) -> StartupError {
 }
 
 /// The reloader of this instance's configuration snapshot.
-type PgReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
+type PgReloader = Reloader<AliasedSource<PgSnapshotSource>, PgCatalogStore, SystemClock>;
 
 /// The authenticator of this instance (its callers, the HTTP entry points, arrive with P10).
 pub(crate) type PgAuthenticator =
@@ -1753,15 +1764,19 @@ async fn load_config(
     pools: &PgPools,
     secrets: &Secrets,
     metrics: &Arc<MetricsRegistry>,
+    aliases: AliasTable,
     life: &mut Lifecycle,
 ) -> Result<(PgReloader, SnapshotHandle), StartupError> {
     let platform = Arc::clone(metrics) as Arc<dyn PlatformMetrics>;
-    let source = PgSnapshotSource::new(
-        pools,
-        secrets.listen_url.clone(),
-        format!("litellm_listen_{}", instance_suffix(life.instance)),
-    )
-    .with_metrics(Arc::clone(&platform));
+    let source = AliasedSource::new(
+        PgSnapshotSource::new(
+            pools,
+            secrets.listen_url.clone(),
+            format!("litellm_listen_{}", instance_suffix(life.instance)),
+        )
+        .with_metrics(Arc::clone(&platform)),
+        aliases,
+    );
     let (reloader, snapshot) = Reloader::new(
         source,
         PgCatalogStore::new(pools, Arc::new(UlidGen)),

@@ -1,0 +1,59 @@
+# Heroku Managed Inference (plan P5 Task 30, batch D1). Evidence: https://devcenter.heroku.com/articles/heroku-inference-api-v1-chat-completions (checked 2026-11-16, doc, not recorded) for POST /v1/chat/completions on the app's INFERENCE_URL, Bearer INFERENCE_KEY, the parameter table, tool_choice, the content types (text, image_url) and the usage fields. The base address is only known to the deployment (the add-on's INFERENCE_URL), so base_url_override = "required" pins none.
+# The reference flattens every content list to a string and drops non-text parts, the page lists image_url as a content type, so the hook flattens a list of text parts only and sends any list with another part as it is. The page documents no streamed usage, no error codes and no cap enforcement, so usage is estimated for streams, nothing settles at zero and a hard budget refuses. frequency_penalty and logprobs are accepted and ignored upstream and are not declared. temperature is documented as 0.0 to 1.0, a larger value is the upstream's 400. top_k and extended_thinking are the page's own parameters.
+schema_version = 1
+id = "heroku"
+display_name = "Heroku Managed Inference"
+family = "compat_quirks"
+quirks = "heroku"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+
+[endpoint.paths]
+chat = "/v1/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_completion_tokens"
+supported = ["max_completion_tokens", "temperature", "top_p", "stop", "stream", "tools", "tool_choice"]
+renames = { max_tokens = "max_completion_tokens" }
+
+[params.chat.extra.top_k]
+type = "integer"
+min = 0
+
+[params.chat.extra.extended_thinking]
+type = "object"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

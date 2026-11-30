@@ -14,7 +14,7 @@ use litellm_infra_cloud_auth::aws::encode_s3_key;
 use litellm_ports::provider::{DeleteOutcome, DeploymentView, ResolvedCredentials, UpstreamError};
 use url::Url;
 
-use crate::transport::{Attempt, Wire, encode_segment, region_of, region_of_host};
+use crate::transport::{Attempt, Host, Wire, encode_segment, region_of};
 use crate::{BedrockAdapter, MAX_RESPONSE_BYTES, malformed, refused};
 
 /// Deployment parameter: the bucket that holds the gateway's files for this deployment.
@@ -85,7 +85,11 @@ pub fn object_url(
 ) -> Result<String, UpstreamError> {
     let bucket = bucket_of(d)?;
     let encoded = encode_s3_key(key);
-    let official = d.base_url.host_str().and_then(region_of_host).is_some();
+    let official = d
+        .base_url
+        .host_str()
+        .and_then(|name| Host::BedrockRuntime.region_of(name))
+        .is_some();
     let mut text = if official {
         let region = region_of(d, "").ok_or_else(|| misconfigured("bedrock_region_unresolved"))?;
         let domain = if region.starts_with("cn-") {
@@ -192,6 +196,7 @@ impl BedrockAdapter {
             method,
             content_type,
             accept: ANY,
+            target: None,
         };
         self.outbound_wire(attempt, url, S3_SERVICE, "", body, wire)
             .await

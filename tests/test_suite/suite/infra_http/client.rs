@@ -7,7 +7,7 @@ use bytes::Bytes;
 use ipnet::IpNet;
 use litellm_infra_http::{
     ClientIdentity, HttpClients, HttpConfig, HttpError, OutboundClient, PolicyViolation, PoolKey,
-    TlsProfile, UrlPolicy,
+    TlsProfile, TrustRoots, UrlPolicy,
 };
 use litellm_test_suite::http_fixture::{
     BIG_BODY_LEN, HttpFixture, StaticResolver, generate_identity,
@@ -486,4 +486,54 @@ fn config_debug_prints_only_the_proxy_origin() {
     for leaked in ["SECRET", "user:", "/path"] {
         assert!(!text.contains(leaked), "{leaked} in {text}");
     }
+}
+
+#[test]
+fn extra_trust_roots_key_the_pool_by_their_content() {
+    let dir = dist_dir("infra_http_trust_roots").unwrap();
+    let (cert_a, _) = generate_identity(&dir, "root-a").unwrap();
+    let (cert_b, _) = generate_identity(&dir, "root-b").unwrap();
+    let roots = |pem: &[u8]| Arc::new(TrustRoots::from_pem(pem).unwrap());
+    let pool_key = |roots: Arc<TrustRoots>| PoolKey {
+        tls: TlsProfile::ExtraRoots(roots),
+        ..key("https://gigachat.example:443", Some("c1"))
+    };
+    let k1 = pool_key(roots(&cert_a));
+    let k2 = pool_key(roots(&cert_a));
+    assert_eq!(k1, k2);
+    assert_eq!(hash_of(&k1), hash_of(&k2));
+    assert_ne!(k1, pool_key(roots(&cert_b)));
+    assert_ne!(k1, key("https://gigachat.example:443", Some("c1")));
+    assert!(!format!("{:?}", roots(&cert_a)).contains("BEGIN CERTIFICATE"));
+}
+
+#[test]
+fn trust_roots_refuse_what_is_not_a_bounded_bundle_of_certificates() {
+    let dir = dist_dir("infra_http_trust_roots_refused").unwrap();
+    let (cert, key_pem) = generate_identity(&dir, "root").unwrap();
+    assert!(TrustRoots::from_pem(&cert).is_ok());
+    let mut bundle = cert.clone();
+    bundle.extend_from_slice(&cert);
+    assert!(TrustRoots::from_pem(&bundle).is_ok());
+    for pem in [
+        Vec::new(),
+        b"not a pem".to_vec(),
+        key_pem.into_bytes(),
+        vec![b'#'; TrustRoots::MAX_PEM_BYTES + 1],
+    ] {
+        assert!(
+            matches!(TrustRoots::from_pem(&pem), Err(HttpError::Tls(_))),
+            "{} bytes",
+            pem.len()
+        );
+    }
+    let mut exact = cert.clone();
+    exact.resize(TrustRoots::MAX_PEM_BYTES, b'\n');
+    assert!(TrustRoots::from_pem(&exact).is_ok());
+    let mut padded = cert;
+    padded.resize(TrustRoots::MAX_PEM_BYTES + 1, b'\n');
+    assert!(matches!(
+        TrustRoots::from_pem(&padded),
+        Err(HttpError::Tls(_))
+    ));
 }

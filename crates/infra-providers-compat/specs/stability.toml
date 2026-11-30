@@ -1,0 +1,46 @@
+# Stability AI image generation (plan P5 follow-up to Task 38). Evidence: litellm/llms/stability/image_generation and litellm/types/llms/stability.py (reference gateway, read 2026-11-28, not recorded), no vendor page was read. POST {base}/v2beta/stable-image/generate/{sd3|ultra|core} is a multipart form of text fields (prompt, output_format, aspect_ratio, negative_prompt, seed, style_preset and, for an sd3 variant, model) authorized by a Bearer key, and the answer is JSON with a base64 image and a finish_reason. The model picks the endpoint from an exact list (sd3, the six sd3 variants, stable-image-ultra, stable-image-core), the reference's substring match and its fallback to the sd3 endpoint for any other model are refused. An sd3 variant is sent as the model field, which the reference leaves out. Size becomes aspect_ratio only for the reference's five sizes and anything else is refused, as is an aspect_ratio next to a size. Only n of 1, response_format b64_json, output_format jpeg, png or webp (png by default) and the fields above are carried, every other field and streaming are refused. Only finish_reason SUCCESS is an answer, CONTENT_FILTERED is a refusal of the request and every other value, an errors member, an image that is not base64 of a JPEG, PNG or WebP, or one over 32 MiB fails closed. Images are metered by count.
+schema_version = 1
+id = "stability"
+display_name = "Stability AI"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.stability.ai"
+base_url_override = "deployment"
+
+[endpoint.paths]
+image_generations = "/"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.images_generate]
+units = "count"
+native = "stability_images"
+
+[capabilities]
+tools = false

@@ -400,6 +400,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 captured_model: captured,
                 base_url: &base,
                 provider_params: &row.params.provider,
+                flags: None,
             })
             .assistant_prefill;
         adapter

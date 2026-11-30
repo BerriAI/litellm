@@ -14,6 +14,7 @@ use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
 use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
+use litellm_infra_providers_native::rest::RestDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_tokenizer::builtin_names;
 use litellm_ports::passthrough::{FaultKind, UpstreamFault};
@@ -52,6 +53,16 @@ fn cohere_deps() -> CohereDeps {
         global_policy: loopback(),
         prices: Arc::new(RealCatalog),
         clock: Arc::new(FixedClock),
+    }
+}
+
+fn rest_deps() -> RestDeps {
+    RestDeps {
+        http: http(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
     }
 }
 
@@ -111,7 +122,7 @@ fn every_family(specs: &SpecSet) -> Vec<ProviderPorts> {
         estimate_margin_permille: 0,
     };
     [
-        litellm_infra_providers_native::all(ollama_deps(), cohere_deps()),
+        litellm_infra_providers_native::all(ollama_deps(), cohere_deps(), rest_deps()),
         litellm_infra_providers_anthropic::all(anthropic, skills),
         litellm_infra_providers_openai::all(&deps, openai).unwrap(),
         litellm_infra_providers_google::all(google, google_native),
@@ -137,12 +148,25 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
     let native = [
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,
+        litellm_infra_providers_native::petals::PROVIDER_ID,
+        litellm_infra_providers_native::replicate::PROVIDER_ID,
+        litellm_infra_providers_native::triton::PROVIDER_ID,
+        litellm_infra_providers_native::nlp_cloud::PROVIDER_ID,
+        litellm_infra_providers_native::predibase::PROVIDER_ID,
+        litellm_infra_providers_native::oci::PROVIDER_ID,
+        litellm_infra_providers_native::sagemaker::PROVIDER_ID,
+        litellm_infra_providers_native::sap::PROVIDER_ID,
+        litellm_infra_providers_native::watsonx::PROVIDER_ID,
+        litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
+        litellm_infra_providers_native::gigachat::PROVIDER_ID,
         litellm_infra_providers_anthropic::PROVIDER_ID,
         litellm_infra_providers_openai::OPENAI_ID,
         litellm_infra_providers_openai::AZURE_ID,
         litellm_infra_providers_google::gemini::PROVIDER_ID,
         litellm_infra_providers_google::vertex::PROVIDER_ID,
         litellm_infra_providers_aws::PROVIDER_ID,
+        litellm_infra_providers_aws::POLLY_ID,
+        litellm_infra_providers_aws::TEXTRACT_ID,
         litellm_infra_providers_azure_ai::PROVIDER_ID,
     ];
     let compat = specs.iter().map(|spec| spec.spec().id.as_str());
@@ -218,7 +242,7 @@ impl CostBoundProvider for Another {
 
 #[test]
 fn a_second_native_adapter_registers_without_touching_server_providers() {
-    let mut ports = litellm_infra_providers_native::all(ollama_deps(), cohere_deps());
+    let mut ports = litellm_infra_providers_native::all(ollama_deps(), cohere_deps(), rest_deps());
     ports.push(ProviderPorts {
         chat: None,
         messages: None,
@@ -236,6 +260,17 @@ fn a_second_native_adapter_registers_without_touching_server_providers() {
         BTreeSet::from([
             litellm_infra_providers_native::ollama::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::cohere::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::petals::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::replicate::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::triton::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::nlp_cloud::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::predibase::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::oci::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::sagemaker::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::sap::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::watsonx::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::gigachat::PROVIDER_ID.to_owned(),
             "another_native".to_owned(),
         ])
     );
@@ -244,4 +279,44 @@ fn a_second_native_adapter_registers_without_touching_server_providers() {
             .get(&ProviderId("another_native".to_owned()))
             .is_some()
     );
+}
+
+#[test]
+fn every_declared_alias_resolves_to_the_adapter_it_stands_for() {
+    use litellm_app::providers::aliases::{AliasTable, Declared, builtin_aliases};
+    let specs = builtin_specs();
+    let from_specs = specs.iter().map(|spec| Declared {
+        provider: ProviderId(spec.spec().id.clone()),
+        aliases: spec.spec().aliases.clone(),
+        variants: Default::default(),
+    });
+    let table = AliasTable::from_adapters(builtin_aliases().into_iter().chain(from_specs)).unwrap();
+    let registry = assembled().with_aliases(table.providers()).unwrap();
+    let expected = [
+        ("aiohttp_openai", litellm_infra_providers_openai::OPENAI_ID),
+        (
+            "text-completion-openai",
+            litellm_infra_providers_openai::OPENAI_ID,
+        ),
+        ("azure_text", litellm_infra_providers_openai::AZURE_ID),
+        (
+            "cohere_chat",
+            litellm_infra_providers_native::cohere::PROVIDER_ID,
+        ),
+        (
+            "ollama_chat",
+            litellm_infra_providers_native::ollama::PROVIDER_ID,
+        ),
+        ("vllm", "hosted_vllm"),
+        ("ai21_chat", "ai21"),
+        ("custom_openai", "openai_like"),
+    ];
+    for (alias, id) in expected {
+        let ports = registry.resolve(alias).unwrap();
+        assert_eq!(ports.provider().id(), ProviderId(id.to_owned()), "{alias}");
+        assert!(
+            registry.get(&ProviderId(alias.to_owned())).is_none(),
+            "{alias}"
+        );
+    }
 }

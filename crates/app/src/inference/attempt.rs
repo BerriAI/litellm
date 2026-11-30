@@ -776,6 +776,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             captured_model: target.captured.as_deref(),
             base_url: base,
             provider_params: &row.params.provider,
+            flags: None,
         };
         if ports
             .provider()
@@ -939,6 +940,20 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             captured_model: target.captured.as_deref(),
             base_url: &prepared.base,
             provider_params: &prepared.row.params.provider,
+            flags: f
+                .snapshot
+                .catalog
+                .as_deref()
+                .and_then(|catalog| {
+                    lookup(
+                        catalog,
+                        &prepared.row.provider,
+                        &upstream_model_of(&prepared.row, target.captured.as_deref()),
+                    )
+                })
+                .map(|entry| {
+                    litellm_ports::provider::ModelFlags::from_supports(&entry.capabilities.supports)
+                }),
         };
         let span = tracing::info_span!(
             "provider.call",
@@ -1418,6 +1433,7 @@ fn family_of(row: &DeploymentRow, base: &url::Url, captured: Option<&str>) -> St
         captured_model: captured,
         base_url: base,
         provider_params: &row.params.provider,
+        flags: None,
     })
 }
 
@@ -1561,6 +1577,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                         captured_model: target.captured.as_deref(),
                         base_url: base,
                         provider_params: &row.params.provider,
+                        flags: None,
                     })
                     .params
                     .supported
@@ -1587,6 +1604,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             captured_model: captured,
             base_url: &base,
             provider_params: &deployment.params.provider,
+            flags: None,
         })
     }
 }

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::header::{ACCEPT, CONTENT_TYPE};
-use http::{HeaderMap, HeaderValue, Method};
+use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_infra_cloud_auth::aws::is_valid_region;
 use litellm_infra_http::{HttpError, OutboundResponse};
@@ -37,10 +37,12 @@ const JSON: &str = "application/json";
 pub(crate) const ACCEPT_JSON: &str = JSON;
 pub(crate) const ACCEPT_EVENT_STREAM: &str = "application/vnd.amazon.eventstream";
 const ERROR_TYPE_HEADER: &str = "x-amzn-errortype";
+const TARGET_HEADER: &str = "x-amz-target";
 const INPUT_TOO_LONG: &str = "Input is too long";
 
 /// What one attempt needs besides the request body.
 pub(crate) struct Attempt<'a> {
+    pub(crate) host: Host,
     pub(crate) deployment: &'a DeploymentView<'a>,
     pub(crate) credentials: &'a ResolvedCredentials,
     pub(crate) timeouts: Timeouts,
@@ -56,6 +58,7 @@ impl<'a> Attempt<'a> {
     ) -> Attempt<'a> {
         let timeouts = Timeouts::default();
         Attempt {
+            host: Host::BedrockRuntime,
             deployment,
             credentials,
             timeouts,
@@ -71,12 +74,18 @@ impl<'a> Attempt<'a> {
 
     pub(crate) fn of<R>(call: &Call<'a, R>) -> Attempt<'a> {
         Attempt {
+            host: Host::BedrockRuntime,
             deployment: call.deployment,
             credentials: call.credentials,
             timeouts: call.timeouts,
             request_budget: call.request_budget,
             route: PodRoute::of(call),
         }
+    }
+
+    /// The same attempt against the endpoint family of `host`.
+    pub(crate) fn on(self, host: Host) -> Attempt<'a> {
+        Attempt { host, ..self }
     }
 }
 
@@ -85,6 +94,8 @@ pub(crate) struct Wire {
     pub(crate) method: Method,
     pub(crate) content_type: Option<&'static str>,
     pub(crate) accept: &'static str,
+    /// The `x-amz-target` operation of a JSON-protocol service.
+    pub(crate) target: Option<&'static str>,
 }
 
 pub(crate) struct Outbound {
@@ -92,20 +103,39 @@ pub(crate) struct Outbound {
     request: http::Request<Bytes>,
 }
 
-/// `[a-z0-9-]` region of a `bedrock-runtime[-fips].<region>.amazonaws.com[.cn]` host.
-pub(crate) fn region_of_host(host: &str) -> Option<&str> {
-    let mut labels = host.split('.');
-    let service = labels.next()?;
-    if service != "bedrock-runtime" && service != "bedrock-runtime-fips" {
-        return None;
+/// The AWS service whose official hosts a deployment's endpoint may name. A request is signed
+/// only for the host family of the service its adapter declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Host {
+    BedrockRuntime,
+    Polly,
+    Textract,
+}
+
+impl Host {
+    fn service_labels(self) -> [&'static str; 2] {
+        match self {
+            Host::BedrockRuntime => ["bedrock-runtime", "bedrock-runtime-fips"],
+            Host::Polly => ["polly", "polly-fips"],
+            Host::Textract => ["textract", "textract-fips"],
+        }
     }
-    let region = labels.next()?;
-    let rest: Vec<&str> = labels.collect();
-    matches!(
-        rest.as_slice(),
-        ["amazonaws", "com"] | ["amazonaws", "com", "cn"]
-    )
-    .then_some(region)
+
+    /// The region of a `<service>[-fips].<region>.amazonaws.com[.cn]` host of this service.
+    pub(crate) fn region_of(self, host: &str) -> Option<&str> {
+        let mut labels = host.split('.');
+        let service = labels.next()?;
+        if !self.service_labels().contains(&service) {
+            return None;
+        }
+        let region = labels.next().filter(|region| is_valid_region(region))?;
+        let rest: Vec<&str> = labels.collect();
+        matches!(
+            rest.as_slice(),
+            ["amazonaws", "com"] | ["amazonaws", "com", "cn"]
+        )
+        .then_some(region)
+    }
 }
 
 /// The region of an `arn:<partition>:bedrock:<region>:<account>:...` model id.
@@ -118,15 +148,15 @@ pub(crate) fn region_of_arn(model: &str) -> Option<&str> {
 }
 
 /// A platform deployment may override the runtime endpoint (D23, a gateway-wide private
-/// endpoint or a replay upstream). An organization's deployment reaches only an official
-/// `bedrock-runtime` host over https, in the region it names, so its credentials and the request
+/// endpoint or a replay upstream). An organization's deployment reaches only an official host of
+/// `host`'s service over https, in the region it names, so its credentials and the request
 /// never go to a host the tenant picked.
-pub(crate) fn endpoint_allowed(d: &DeploymentView<'_>) -> bool {
+pub(crate) fn endpoint_allowed(d: &DeploymentView<'_>, host: Host) -> bool {
     if d.row.owner_org.is_none() {
         return true;
     }
     let url = d.base_url;
-    let host_region = url.host_str().and_then(region_of_host);
+    let host_region = url.host_str().and_then(|name| host.region_of(name));
     url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()
@@ -139,10 +169,15 @@ pub(crate) fn endpoint_allowed(d: &DeploymentView<'_>) -> bool {
 
 /// The signing region: the deployment's `region`, else the endpoint host's, else the model ARN's.
 pub(crate) fn region_of(d: &DeploymentView<'_>, model: &str) -> Option<String> {
+    region_in(Host::BedrockRuntime, d, model)
+}
+
+/// `region_of` for the endpoint family of `host`.
+pub(crate) fn region_in(host: Host, d: &DeploymentView<'_>, model: &str) -> Option<String> {
     d.provider_params
         .get(PARAM_REGION)
         .map(String::as_str)
-        .or_else(|| d.base_url.host_str().and_then(region_of_host))
+        .or_else(|| d.base_url.host_str().and_then(|name| host.region_of(name)))
         .or_else(|| region_of_arn(model))
         .filter(|region| is_valid_region(region))
         .map(str::to_owned)
@@ -232,6 +267,7 @@ impl BedrockAdapter {
             method: Method::POST,
             content_type: Some(JSON),
             accept,
+            target: None,
         };
         self.outbound_wire(attempt, url, service, model, body, call)
             .await
@@ -247,10 +283,11 @@ impl BedrockAdapter {
         body: Bytes,
         wire: Wire,
     ) -> Result<Outbound, UpstreamError> {
-        if !endpoint_allowed(attempt.deployment) {
+        if !endpoint_allowed(attempt.deployment, attempt.host) {
             tracing::error!(
                 deployment = %attempt.deployment.row.id,
-                "bedrock_endpoint_is_not_an_aws_runtime_host"
+                host = ?attempt.host,
+                "aws_endpoint_is_not_an_official_host_of_the_service"
             );
             return Err(refused(UpstreamErrorClass::Server));
         }
@@ -266,6 +303,13 @@ impl BedrockAdapter {
             request
                 .headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
+        if let Some(target) = wire.target {
+            let target =
+                HeaderValue::from_str(target).map_err(|_| refused(UpstreamErrorClass::Server))?;
+            request
+                .headers_mut()
+                .insert(HeaderName::from_static(TARGET_HEADER), target);
         }
         self.authorize(&mut request, attempt, service, model)
             .await?;
@@ -302,13 +346,14 @@ impl BedrockAdapter {
                 Ok(())
             }
             ResolvedCredentials::AwsSigV4(signer) => {
-                let region = region_of(attempt.deployment, model).ok_or_else(|| {
-                    tracing::error!(
-                        deployment = %attempt.deployment.row.id,
-                        "bedrock_region_unresolved"
-                    );
-                    refused(UpstreamErrorClass::Server)
-                })?;
+                let region =
+                    region_in(attempt.host, attempt.deployment, model).ok_or_else(|| {
+                        tracing::error!(
+                            deployment = %attempt.deployment.row.id,
+                            "bedrock_region_unresolved"
+                        );
+                        refused(UpstreamErrorClass::Server)
+                    })?;
                 let at = SystemTime::from(self.deps.clock.now());
                 signer
                     .sign(request, service, &region, at)

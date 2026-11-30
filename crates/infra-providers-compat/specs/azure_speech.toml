@@ -1,0 +1,46 @@
+# Azure AI Speech text to speech (plan P5 follow-up to Task 39). Evidence: litellm/llms/azure/text_to_speech (reference gateway, read 2026-11-28, not recorded), no vendor page was read. POST {base}/cognitiveservices/v1 carries an SSML document built from the plain text input and the Ocp-Apim-Subscription-Key header, the output format goes in the X-Microsoft-OutputFormat header and the answer is the audio bytes. The deployment's base URL must be the text to speech host of its region (https://{region}.tts.speech.microsoft.com), the reference's rewrite of a cognitive services host is not done and the default host is a placeholder. Token based auth is not declared. The voice is one of the reference's six OpenAI names or a plain Azure voice name of letters, digits, dash and underscore, the format is the reference's four mapped names (aac and flac are refused, the reference silently answers mp3) or a vendor name of a known prefix, and speed becomes a prosody rate of -50 to +200 percent rounded to a whole percent. Input that already holds a speak element, instructions, streaming and every extra field (style, styledegree, role, lang) are refused. An empty audio answer fails closed. Speech is metered by characters.
+schema_version = 1
+id = "azure_speech"
+display_name = "Azure AI Speech"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://eastus.tts.speech.microsoft.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+audio_speech = "/cognitiveservices/v1"
+
+[auth]
+kind = "header"
+header = "Ocp-Apim-Subscription-Key"
+format = "{key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.audio_speech]
+units = "characters"
+native = "azure_speech"
+
+[capabilities]
+tools = false

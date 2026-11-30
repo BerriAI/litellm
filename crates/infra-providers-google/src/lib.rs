@@ -6,12 +6,12 @@
 //! location addressing, the Google access token, and Claude through its `rawPredict` publisher
 //! path (`vertex`).
 
-pub mod embeddings;
-pub mod gemini;
 mod batches;
+pub mod embeddings;
 mod files;
 mod fine_tuning;
 pub mod gcs;
+pub mod gemini;
 mod gemini_batches;
 mod gemini_files;
 mod images;

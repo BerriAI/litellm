@@ -1,0 +1,63 @@
+# Novita AI (plan P5 Task 29, batch C6). Evidence: https://docs.novita.ai/llms.txt and https://docs.novita.ai/guides/llm-api.md (OpenAI-compatible base https://api.novita.ai/openai, chat at /openai/v1/chat/completions), https://docs.novita.ai/api-reference/model-apis-llm-create-chat-completion.md and model-apis-llm-create-embeddings.md (parameters, usage fields, Bearer auth, model baai/bge-m3), https://docs.novita.ai/api-reference/basic-error-code.md (all checked 2026-11-15, doc, not recorded). The static attribution header X-Novita-Source is the reference's (litellm/llms/novita).
+# The chat page documents max_tokens as the number of tokens to generate, reasoning tokens counting toward it, finish_reason length when it is reached, and streamed usage under stream_options.include_usage. The embeddings page does not state its path, the OpenAI-compatible base and the SDK usage put it at /embeddings. Rerank is not declared: the rerank page lists no path and the older blog posts (/v3/openai/rerank) disagree with the search listing (/openai/v1/rerank). The error table maps names to statuses and never says a request was not processed, so nothing settles at zero on a status.
+schema_version = 1
+id = "novita"
+display_name = "Novita AI"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.novita.ai/openai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+embeddings = "/embeddings"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+static_headers = { "X-Novita-Source" = "litellm" }
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[protocols.embeddings]
+encoding_formats = ["float", "base64"]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "response_format",
+  "seed", "logprobs", "top_logprobs", "logit_bias", "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.embeddings]
+supported = ["encoding_format"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = true
+server_tools = "none"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+reasoning = true

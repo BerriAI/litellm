@@ -183,6 +183,7 @@ async fn drive(
         captured_model: None,
         base_url: base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let span = tracing::Span::none();
     macro_rules! call {

@@ -4,7 +4,11 @@
 
 use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
-use litellm_infra_http::{Egress, HttpClients, HttpError, PoolKey, TlsProfile, UrlPolicy};
+use std::sync::Arc;
+
+use litellm_infra_http::{
+    Egress, HttpClients, HttpError, PoolKey, TlsProfile, TrustRoots, UrlPolicy,
+};
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
 use url::Url;
@@ -23,6 +27,7 @@ pub struct TokenEgress {
     http: HttpClients,
     policy: UrlPolicy,
     egress: Egress,
+    tls: TlsProfile,
 }
 
 impl std::fmt::Debug for TokenEgress {
@@ -40,7 +45,14 @@ impl TokenEgress {
             http,
             policy,
             egress,
+            tls: TlsProfile::Default,
         }
+    }
+
+    /// This egress with `roots` added to the platform roots for its token endpoints.
+    pub fn with_trust_roots(mut self, roots: Arc<TrustRoots>) -> TokenEgress {
+        self.tls = TlsProfile::ExtraRoots(roots);
+        self
     }
 
     pub(crate) fn check_endpoint(&self, endpoint: &Url) -> Result<(), CloudAuthError> {
@@ -67,7 +79,7 @@ impl TokenEgress {
         let key = PoolKey {
             purpose: purpose.to_owned(),
             origin,
-            tls: TlsProfile::Default,
+            tls: self.tls.clone(),
             credential: Some(purpose.to_owned()),
         };
         let client = self
@@ -106,12 +118,7 @@ impl TokenEgress {
             body,
             issued_at,
         } = self.send(purpose, request).await?;
-        if !status.is_success() {
-            return Err(token_error(&format!(
-                "the token endpoint answered {}",
-                status.as_u16()
-            )));
-        }
+        require_success(status)?;
         let granted: Granted = serde_json::from_slice(&body)
             .map_err(|_| token_error("the token endpoint did not answer with a token"))?;
         if granted.access_token.is_empty() {
@@ -128,6 +135,44 @@ impl TokenEgress {
     }
 }
 
+impl TokenEgress {
+    /// `fetch` for a token endpoint that names the expiry as a millisecond epoch, `expires_at`.
+    pub(crate) async fn fetch_expiring_at(
+        &self,
+        purpose: &str,
+        request: http::Request<Bytes>,
+    ) -> Result<Fetched<SecretValue>, CloudAuthError> {
+        let TokenReply {
+            status,
+            body,
+            issued_at,
+        } = self.send(purpose, request).await?;
+        require_success(status)?;
+        let granted: GrantedAt = serde_json::from_slice(&body)
+            .map_err(|_| token_error("the token endpoint did not answer with a token"))?;
+        if granted.access_token.is_empty() {
+            return Err(token_error(
+                "the token endpoint answered with an empty token",
+            ));
+        }
+        Ok(Fetched {
+            value: SecretValue::new(granted.access_token),
+            issued_at,
+            expires_at: expiry_of(issued_at, granted.expires_at)?,
+        })
+    }
+}
+
+pub(crate) fn require_success(status: http::StatusCode) -> Result<(), CloudAuthError> {
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(token_error(&format!(
+        "the token endpoint answered {}",
+        status.as_u16()
+    )))
+}
+
 pub(crate) struct TokenReply {
     pub(crate) status: http::StatusCode,
     pub(crate) body: Bytes,
@@ -135,9 +180,35 @@ pub(crate) struct TokenReply {
 }
 
 #[derive(Deserialize)]
+struct GrantedAt {
+    #[serde(alias = "tok")]
+    access_token: String,
+    #[serde(alias = "exp")]
+    expires_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct Granted {
     access_token: String,
     expires_in: Option<u64>,
+}
+
+fn expiry_of(
+    issued_at: Timestamp,
+    expires_at_millis: Option<u64>,
+) -> Result<Option<Timestamp>, CloudAuthError> {
+    let latest = issued_at.checked_add(MAX_LIFETIME).ok();
+    let Some(millis) = expires_at_millis else {
+        return Ok(issued_at.checked_add(DEFAULT_LIFETIME).ok());
+    };
+    let expires_at = i64::try_from(millis)
+        .ok()
+        .and_then(|millis| Timestamp::from_millisecond(millis).ok())
+        .filter(|at| *at > issued_at)
+        .ok_or_else(|| token_error("the token endpoint answered with an expired token"))?;
+    Ok(Some(
+        latest.map_or(expires_at, |latest| expires_at.min(latest)),
+    ))
 }
 
 pub(crate) fn granted_lifetime(expires_in: Option<u64>) -> SignedDuration {

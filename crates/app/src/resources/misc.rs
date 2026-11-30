@@ -683,6 +683,7 @@ impl<P: ?Sized> Upstream<P> {
             captured_model: captured,
             base_url: &self.base,
             provider_params: &row.params.provider,
+            flags: None,
         }
     }
 
@@ -2538,6 +2539,7 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
             captured_model: None,
             base_url: &base,
             provider_params: &row.params.provider,
+            flags: None,
         })
     }
 

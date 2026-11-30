@@ -3964,6 +3964,7 @@ dependencies = [
  "litellm-util",
  "moka",
  "p256 0.13.2",
+ "rand 0.8.8",
  "rsa 0.9.10",
  "serde",
  "serde_json",
@@ -3972,6 +3973,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4467,6 +4469,7 @@ dependencies = [
  "litellm-util",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "url",
 ]

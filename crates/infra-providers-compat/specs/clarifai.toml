@@ -1,0 +1,52 @@
+# Clarifai (plan P5 follow-up to Task 31). Evidence: litellm/llms/clarifai/chat/transformation.py (reference gateway, read 2026-11-25, not recorded) for the base https://api.clarifai.com/v2/ext/openai/v1, Bearer PAT auth and the supported parameter list. The reference turns user.app.model into https://clarifai.com/<user>/<app>/models/<model>: here the deployment names the upstream model by that URL, nothing rewrites it. The reference rewrites the response model to clarifai/<model>, the gateway reports its own model name instead.
+schema_version = 1
+id = "clarifai"
+display_name = "Clarifai"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.clarifai.com/v2/ext/openai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stream", "stream_options", "tools", "tool_choice", "response_format", "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

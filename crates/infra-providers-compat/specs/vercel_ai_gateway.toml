@@ -1,0 +1,58 @@
+# Vercel AI Gateway (plan P5 Task 32, batch D3). Evidence: https://vercel.com/docs/ai-gateway/openai-compat (last updated 2026-10-07, checked 2026-11-15, doc, not recorded) for the base https://ai-gateway.vercel.sh/v1, GET /models, POST /chat/completions and /embeddings, Authorization: Bearer with a gateway API key, and models named provider/model. The sub-pages on provider options, bring-your-own-key, fallbacks and prompt caching were not read, so none of those is declared.
+# The supported parameters, usage fields, streamed usage and cap enforcement are not on the page read, so the matrix is the smallest common set, stream_options is not sent, nothing settles at zero and the cap is not treated as enforced. The model listing carries only id, object, created and owned_by.
+schema_version = 1
+id = "vercel_ai_gateway"
+display_name = "Vercel AI Gateway"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://ai-gateway.vercel.sh/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+embeddings = "/embeddings"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[protocols.embeddings]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens", "temperature", "top_p", "stop", "stream"]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.embeddings]
+supported = ["encoding_format"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[model_listing]
+kind = "openai_models"

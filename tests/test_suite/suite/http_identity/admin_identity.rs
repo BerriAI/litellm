@@ -92,6 +92,16 @@ impl WebhookCredentials for NoWebhookSecrets {
     }
 }
 
+type DiagnosticsOf<W> = ProviderDiagnostics<
+    PgIdentityRepo,
+    OpenIdClient,
+    JwtVerifier,
+    Secrets,
+    HttpIntrospector,
+    W,
+    RedisFlowStore,
+>;
+
 type Diagnostics = ProviderDiagnostics<
     PgIdentityRepo,
     OpenIdClient,
@@ -111,21 +121,11 @@ fn diagnostics(base: &Base) -> Diagnostics {
     .unwrap()
 }
 
-type TestDiagnostics<W> = ProviderDiagnostics<
-    PgIdentityRepo,
-    OpenIdClient,
-    JwtVerifier,
-    Secrets,
-    HttpIntrospector,
-    W,
-    RedisFlowStore,
->;
-
 pub(super) fn diagnostics_with<W: AuthWebhookClient + SsoWebhookClient>(
     base: &Base,
     webhook: W,
     public_base_url: &Url,
-) -> Result<TestDiagnostics<W>, SsoError> {
+) -> Result<DiagnosticsOf<W>, SsoError> {
     let oidc = OidcSettings {
         platform_policy: loopback_policy(),
         jwks_refresh_cooldown: Duration::ZERO,

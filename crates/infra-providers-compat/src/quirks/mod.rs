@@ -9,12 +9,21 @@ use serde_json::value::RawValue;
 
 pub use litellm_infra_providers_core::quirks::*;
 
+mod deepinfra;
 mod deepseek;
 mod fireworks_ai;
+mod flat_text;
+mod friendliai;
 mod groq;
+mod hosted_vllm;
 mod mistral;
+mod moonshot;
+mod ovhcloud;
+mod perplexity;
+mod tencent;
 mod together_ai;
 mod xai;
+mod zai;
 
 pub use mistral::MAGISTRAL_REASONING_PROMPT;
 
@@ -26,6 +35,19 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "groq" => &groq::GROQ,
     "fireworks_ai" => &fireworks_ai::FIREWORKS_AI,
     "together_ai" => &together_ai::TOGETHER_AI,
+    "friendliai" => &friendliai::FRIENDLIAI,
+    "heroku" => &flat_text::HEROKU,
+    "modelscope" => &flat_text::MODELSCOPE,
+    "sambanova" => &flat_text::SAMBANOVA,
+    "deepinfra" => &deepinfra::DEEPINFRA,
+    "moonshot" => &moonshot::MOONSHOT,
+    "docker_model_runner" => &flat_text::DOCKER_MODEL_RUNNER,
+    "hosted_vllm" => &hosted_vllm::HOSTED_VLLM,
+    "ovhcloud" => &ovhcloud::OVHCLOUD,
+    "zai" => &zai::ZAI,
+    "bigmodel" => &zai::BIGMODEL,
+    "tencent" => &tencent::TENCENT,
+    "perplexity" => &perplexity::PERPLEXITY,
 };
 
 pub fn builtin_registry() -> &'static QuirkRegistry {

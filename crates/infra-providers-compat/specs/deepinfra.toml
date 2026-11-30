@@ -1,0 +1,58 @@
+# DeepInfra (plan P5 Task 30, batch D1). Evidence: https://docs.deepinfra.com/chat/overview (checked 2026-11-16, doc, not recorded) for the base https://api.deepinfra.com/v1/openai, POST /chat/completions, Bearer key, the parameter list (max_tokens, temperature 0 to 2, top_p, stop up to 4, n, presence_penalty and frequency_penalty -2 to 2, stream, response_format, tools, tool_choice, reasoning_effort) and the 429 statements: a request rejected with engine_overloaded or as a rejected flex request never reaches the model and is not billed, which is the only status proven not to have run. The tool_choice limit to auto and none is the reference's (litellm/llms/deepinfra, the vendor tool calling page was not read).
+# The hook turns the content list of a tool message into a string (one text part becomes its text, anything else the list's own JSON text) because the reference says DeepInfra requires it, the overview does not document the tool role at all, and sends temperature 0 to mistralai/Mistral-7B-Instruct-v0.1 as 0.0001 (reference, the model does not take 0). Legacy function_call and functions, stream_options and service_tier are not declared (the page documents service_tier only on tagged models). reasoning_effort is declared for every model, the reference opened it only for catalog reasoning models, the upstream answers for the others. max_tokens is called a hard cap of 16384 for most models, a limit not an enforcement statement, so the cap is not declared enforced.
+schema_version = 1
+id = "deepinfra"
+display_name = "DeepInfra"
+family = "compat_quirks"
+quirks = "deepinfra"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.deepinfra.com/v1/openai"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "tools", "tool_choice", "response_format",
+  "logit_bias", "presence_penalty", "frequency_penalty", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.allowed_values]
+tool_choice = ["auto", "none"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = [429]
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

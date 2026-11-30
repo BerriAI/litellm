@@ -2,12 +2,12 @@
 //! registry of compiled-in implementations and the ports a spec's declared services fill. The
 //! images and audio services of a spec without `native` speak the OpenAI wire.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use http::Method;
+use http::{HeaderName, HeaderValue, Method};
 use litellm_domain::decisions::extraction;
 use litellm_domain::decisions::ir::{IrRequest, IrResponse};
 use litellm_domain::money::Quantity;
@@ -33,6 +33,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::adapter::{
     ANY_CONTENT, CompatAdapter, JSON, ResourcePath, ResourceRequest, ServiceBody,
@@ -50,8 +51,11 @@ use crate::transport::PodRoute;
 const IMAGE_EDIT_FIELDS: [&str; 3] = ["image", "image[]", MASK];
 const IMAGE_VARIATION_FIELDS: [&str; 1] = ["image"];
 const AUDIO_FIELDS: [&str; 1] = ["file"];
+const OCTET_STREAM: &str = "application/octet-stream";
 const MASK: &str = "mask";
 const SSE: &str = "sse";
+const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const MAX_POLLS: u32 = 200;
 const ANNOTATION_FIELDS: [&str; 2] = ["bbox_annotation_format", "document_annotation_format"];
 
 /// A service implementation compiled in for an upstream whose wire format is not OpenAI shaped.
@@ -72,6 +76,10 @@ pub trait ServiceImpl: Send + Sync {
 
     fn billed_queries(&self, requested: u64, _response: &search::Response) -> u64 {
         requested
+    }
+
+    fn http_get(&self) -> bool {
+        false
     }
 
     fn job_response(&self, _job: Option<&str>, wire: Bytes) -> Result<Bytes, UpstreamError> {
@@ -108,6 +116,92 @@ pub trait ServiceImpl: Send + Sync {
     fn results_page(&self, _wire: Bytes) -> Result<ResultsPage, UpstreamError> {
         Err(refusal(UpstreamErrorClass::BadRequest))
     }
+
+    /// Whether the submit answer starts a job the call polls to its end. `polling_url` reads the
+    /// URL of the job from the submit answer and `poll_result` reads one poll answer: the
+    /// `PollStep` the answer says, an error when the job failed or the answer is not one it knows.
+    /// A URL, the first or a later one, must lie in the deployment's origin or the call is
+    /// refused, so the key never leaves it. `submit_path` names the segments the job is created
+    /// below, from the deployment's model.
+    fn polls(&self) -> bool {
+        false
+    }
+
+    fn submit_path(&self, _model: &str) -> Result<Vec<String>, UpstreamError> {
+        Ok(Vec::new())
+    }
+
+    fn polling_url(&self, _submitted: Bytes) -> Result<PollTarget, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::Server))
+    }
+
+    fn poll_result(&self, _polled: Bytes) -> Result<PollStep, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::Server))
+    }
+
+    /// Where an unpolled call goes below the service's declared path, and its query, read from
+    /// the canonical request. A request the upstream cannot carry is refused here, before any
+    /// send.
+    fn target(&self, _request: &Value) -> Result<ServiceTarget, UpstreamError> {
+        Ok(ServiceTarget::default())
+    }
+
+    /// Whether a transcription sends its one audio part as the whole request body, with the
+    /// query `target` names, instead of as a multipart form.
+    fn raw_audio(&self) -> bool {
+        false
+    }
+
+    /// A request body that is not JSON, with its content type and the extra headers it needs
+    /// (lowercase names), read from the canonical request. `None` sends `request` as JSON.
+    fn raw_request(&self, _request: &Value) -> Result<Option<RawBody>, UpstreamError> {
+        Ok(None)
+    }
+
+    /// The text fields of a multipart body that carries the whole request, read from the
+    /// canonical request. `None` sends the request as JSON.
+    fn form_request(&self, _request: &Value) -> Result<Option<Value>, UpstreamError> {
+        Ok(None)
+    }
+
+    /// Whether the answer is the bytes of a file, not JSON.
+    fn binary_answer(&self) -> bool {
+        false
+    }
+
+    /// The text fields of a multipart transcription or variation, from the canonical fields.
+    fn form_fields(&self, fields: Value) -> Result<Value, UpstreamError> {
+        Ok(fields)
+    }
+}
+
+pub struct RawBody {
+    pub content_type: &'static str,
+    pub body: Bytes,
+    pub headers: Vec<(&'static str, String)>,
+}
+
+/// The segments below the service's declared path and the query of one call.
+#[derive(Default)]
+pub struct ServiceTarget {
+    pub segments: Vec<String>,
+    pub query: Vec<(String, String)>,
+}
+
+/// Where the first poll reads: a URL the upstream named, or segments below the service path of the
+/// deployment.
+pub enum PollTarget {
+    Url(String),
+    Under(Vec<String>),
+}
+
+/// What one poll answer says: the job still runs, its result lives at another URL the next poll
+/// reads (held to the deployment's origin like the first), or it is done with the canonical
+/// response.
+pub enum PollStep {
+    Running,
+    Next(String),
+    Done(Bytes),
 }
 
 /// One page of a paginated batch result listing: its rows in the OpenAI batch row shape and the
@@ -440,10 +534,33 @@ fn refusal(class: UpstreamErrorClass) -> UpstreamError {
     }
 }
 
+fn sent(err: UpstreamError) -> UpstreamError {
+    UpstreamError { sent: true, ..err }
+}
+
 fn json_body<T: Serialize>(request: &T) -> Result<ServiceBody, UpstreamError> {
     serde_json::to_vec(request)
         .map(|bytes| ServiceBody::Json(Bytes::from(bytes)))
         .map_err(|_| refusal(UpstreamErrorClass::Server))
+}
+
+fn raw_body(raw: RawBody) -> Result<ServiceBody, UpstreamError> {
+    let invalid = || refusal(UpstreamErrorClass::Server);
+    let headers = raw
+        .headers
+        .into_iter()
+        .map(|(name, value)| {
+            Ok((
+                HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?,
+                HeaderValue::from_str(&value).map_err(|_| invalid())?,
+            ))
+        })
+        .collect::<Result<Vec<_>, UpstreamError>>()?;
+    Ok(ServiceBody::Raw {
+        content_type: HeaderValue::from_static(raw.content_type),
+        body: raw.body,
+        headers,
+    })
 }
 
 impl CompatAdapter {
@@ -480,7 +597,61 @@ impl CompatAdapter {
         };
         let canonical =
             serde_json::to_value(request).map_err(|_| refusal(UpstreamErrorClass::Server))?;
-        json_body(&native.request(canonical)?)
+        if let Some(fields) = native.form_request(&canonical)? {
+            let form = Form::new(&format!("litellm-{}", self.ids.ulid()))
+                .fields(&fields)
+                .map_err(|_| refusal(UpstreamErrorClass::Server))?;
+            let (content_type, body) = form.finish()?;
+            return Ok(ServiceBody::Raw {
+                content_type,
+                body,
+                headers: Vec::new(),
+            });
+        }
+        match native.raw_request(&canonical)? {
+            Some(raw) => raw_body(raw),
+            None => json_body(&native.request(canonical)?),
+        }
+    }
+
+    fn service_target<T: Serialize>(
+        &self,
+        service: SpecService,
+        request: &T,
+    ) -> Result<ServiceTarget, UpstreamError> {
+        let Some(native) = self.native(service)? else {
+            return Ok(ServiceTarget::default());
+        };
+        let canonical =
+            serde_json::to_value(request).map_err(|_| refusal(UpstreamErrorClass::Server))?;
+        native.target(&canonical)
+    }
+
+    fn form_fields<T: Serialize>(
+        &self,
+        service: SpecService,
+        fields: &T,
+    ) -> Result<Value, UpstreamError> {
+        let canonical =
+            serde_json::to_value(fields).map_err(|_| refusal(UpstreamErrorClass::Server))?;
+        match self.native(service)? {
+            Some(native) => native.form_fields(canonical),
+            None => Ok(canonical),
+        }
+    }
+
+    fn audio_body(env: &Env<'_>, files: Vec<UploadPart>) -> Result<ServiceBody, UpstreamError> {
+        let Ok([part]) = <[UploadPart; 1]>::try_from(files) else {
+            return Err(refusal(UpstreamErrorClass::BadRequest));
+        };
+        if !AUDIO_FIELDS.contains(&part.field.as_str()) {
+            return Err(refusal(UpstreamErrorClass::BadRequest));
+        }
+        Ok(ServiceBody::Upload {
+            content_type: HeaderValue::from_static(OCTET_STREAM),
+            source: part.body,
+            cancel: env.cancel.clone(),
+        })
     }
 
     fn units(&self, service: SpecService) -> Option<ServiceUnits> {
@@ -514,15 +685,116 @@ impl CompatAdapter {
         env: &Env<'_>,
         service: SpecService,
         body: ServiceBody,
+        target: &ServiceTarget,
     ) -> Result<Bytes, UpstreamError> {
-        let out = self.service_outbound(env.d, env.credentials, env.route, service, body, false)?;
+        let native = self.native(service)?;
+        let out = match native.filter(|native| native.polls()) {
+            Some(native) => {
+                let segments = native.submit_path(&model_of(env.d))?;
+                let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+                let target = ResourceRequest {
+                    method: Method::POST,
+                    path: ResourcePath::Under(&segments),
+                    query: &[],
+                    accept: JSON,
+                    streaming: false,
+                };
+                self.resource_outbound(env.d, env.credentials, env.route, service, &target, body)?
+            }
+            None => {
+                let segments: Vec<&str> = target.segments.iter().map(String::as_str).collect();
+                let query: Vec<(&str, &str)> = target
+                    .query
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                let accept = if service == SpecService::AudioSpeech
+                    || native.is_some_and(|native| native.binary_answer())
+                {
+                    ANY_CONTENT
+                } else {
+                    JSON
+                };
+                let request = ResourceRequest {
+                    method: Method::POST,
+                    path: ResourcePath::Under(&segments),
+                    query: &query,
+                    accept,
+                    streaming: false,
+                };
+                self.resource_outbound(env.d, env.credentials, env.route, service, &request, body)?
+            }
+        };
         let wire = self
             .exchange(out, service.protocol(), &env.timeouts, env.budget)
             .await?;
-        match self.native(service)? {
+        match native {
+            Some(native) if native.polls() => self.poll_job(env, service, native, wire).await,
             Some(native) => native.response(wire),
             None => Ok(wire),
         }
+    }
+
+    /// Polls the job a submit answer started until it is done, within the attempt's window and at
+    /// most `MAX_POLLS` times. Every failure after the submit may have reached the upstream.
+    async fn poll_job(
+        &self,
+        env: &Env<'_>,
+        service: SpecService,
+        native: &dyn ServiceImpl,
+        submitted: Bytes,
+    ) -> Result<Bytes, UpstreamError> {
+        let mut location = native.polling_url(submitted)?;
+        let deadline = attempt_deadline(Instant::now(), env.timeouts.total_non_stream, env.budget);
+        let polling = async {
+            for _ in 0..MAX_POLLS {
+                let named;
+                let segments: Vec<&str>;
+                let path = match &location {
+                    PollTarget::Url(text) => {
+                        named = Url::parse(text).map_err(|_| malformed())?;
+                        ResourcePath::Vendor(&named)
+                    }
+                    PollTarget::Under(parts) => {
+                        segments = parts.iter().map(String::as_str).collect();
+                        ResourcePath::Under(&segments)
+                    }
+                };
+                let target = ResourceRequest {
+                    method: Method::GET,
+                    path,
+                    query: &[],
+                    accept: JSON,
+                    streaming: false,
+                };
+                let out = self
+                    .resource_outbound(
+                        env.d,
+                        env.credentials,
+                        env.route,
+                        service,
+                        &target,
+                        ServiceBody::Empty,
+                    )
+                    .map_err(sent)?;
+                let wire = self
+                    .exchange(out, service.protocol(), &env.timeouts, env.budget)
+                    .await
+                    .map_err(sent)?;
+                match native.poll_result(wire)? {
+                    PollStep::Done(done) => return Ok(done),
+                    PollStep::Next(next) => {
+                        if matches!(&location, PollTarget::Url(current) if *current == next) {
+                            return Err(malformed());
+                        }
+                        location = PollTarget::Url(next);
+                    }
+                    PollStep::Running => tokio::time::sleep(POLL_INTERVAL).await,
+                }
+            }
+            Err(sent_failure(UpstreamErrorClass::Timeout))
+        };
+        complete_by(polling, deadline).await
     }
 
     async fn events<C: Send + 'static>(
@@ -535,9 +807,10 @@ impl CompatAdapter {
         let out = self.service_outbound(env.d, env.credentials, env.route, service, body, true)?;
         let first_by = attempt_deadline(Instant::now(), env.timeouts.ttft, env.budget);
         let model = out.model.clone();
+        let flags = out.flags;
         let opened = async {
             let sent = out.transport.send(out.request, &env.timeouts).await?;
-            self.success(sent.response, service.protocol(), &model)
+            self.success(sent.response, service.protocol(), &model, flags)
                 .await
         };
         let response = complete_by(opened, first_by).await?;
@@ -556,18 +829,18 @@ impl CompatAdapter {
         service: SpecService,
         body: ServiceBody,
         tier: ImageTier,
-        input_images: Option<u64>,
         streaming: bool,
+        target: &ServiceTarget,
     ) -> Result<Outcome<images::Response, ImageStreamEvent>, UpstreamError> {
         if streaming {
             return Ok(Outcome::Stream(
                 self.events(env, service, body, wire::image_event).await?,
             ));
         }
-        let bytes = self.unary(env, service, body).await?;
+        let bytes = self.unary(env, service, body, target).await?;
         let response: images::Response = parse_json(&bytes)?;
         let units = self.units(service).unwrap_or(ServiceUnits::Count);
-        let usage = image_usage(units, &tier, &response, input_images);
+        let usage = image_usage(units, &tier, &response, tier.input_images);
         Ok(Outcome::Complete(response, usage))
     }
 }
@@ -575,6 +848,7 @@ impl CompatAdapter {
 struct ImageTier {
     size: Option<String>,
     quality: Option<String>,
+    input_images: Option<u64>,
 }
 
 /// The usage of an image response: the tokens it reports, else the images it carries in the
@@ -658,17 +932,32 @@ impl ImagesProvider for CompatAdapter {
             let tier = ImageTier {
                 size: request.size.clone(),
                 quality: request.quality.clone(),
+                input_images: None,
             };
-            let body = json_body(&request)?;
-            self.image_call(
-                &env,
-                SpecService::ImagesGenerate,
-                body,
-                tier,
-                None,
-                streaming,
-            )
-            .await
+            let target = self.service_target(SpecService::ImagesGenerate, &request)?;
+            let body = self.service_body(SpecService::ImagesGenerate, &request)?;
+            let outcome = self
+                .image_call(
+                    &env,
+                    SpecService::ImagesGenerate,
+                    body,
+                    tier,
+                    streaming,
+                    &target,
+                )
+                .await?;
+            let polled = self
+                .native(SpecService::ImagesGenerate)?
+                .is_some_and(|native| native.polls());
+            let asked = usize::try_from(request.n.unwrap_or(1)).unwrap_or(usize::MAX);
+            let over = matches!(
+                &outcome,
+                Outcome::Complete(response, _) if polled && response.data.len() > asked
+            );
+            if over {
+                return Err(malformed());
+            }
+            Ok(outcome)
         })
     }
 
@@ -688,6 +977,7 @@ impl ImagesProvider for CompatAdapter {
             let tier = ImageTier {
                 size: fields.size.clone(),
                 quality: fields.quality.clone(),
+                input_images: u64::try_from(inputs).ok(),
             };
             let body = self.upload(&env, &fields, files, &IMAGE_EDIT_FIELDS)?;
             self.image_call(
@@ -695,8 +985,8 @@ impl ImagesProvider for CompatAdapter {
                 SpecService::ImagesEdit,
                 body,
                 tier,
-                u64::try_from(inputs).ok(),
                 streaming,
+                &ServiceTarget::default(),
             )
             .await
         })
@@ -718,13 +1008,17 @@ impl ImagesProvider for CompatAdapter {
             let tier = ImageTier {
                 size: fields.size.clone(),
                 quality: None,
+                input_images: Some(1),
             };
-            let body = self.upload(&env, &fields, files, &IMAGE_VARIATION_FIELDS)?;
             let service = SpecService::ImagesVariation;
-            let bytes = self.unary(&env, service, body).await?;
+            let form = self.form_fields(service, &fields)?;
+            let body = self.upload(&env, &form, files, &IMAGE_VARIATION_FIELDS)?;
+            let bytes = self
+                .unary(&env, service, body, &ServiceTarget::default())
+                .await?;
             let response: images::Response = parse_json(&bytes)?;
             let units = self.units(service).unwrap_or(ServiceUnits::Count);
-            let usage = image_usage(units, &tier, &response, Some(1));
+            let usage = image_usage(units, &tier, &response, tier.input_images);
             Ok((response, usage))
         })
     }
@@ -743,14 +1037,23 @@ impl AudioProvider for CompatAdapter {
             }
             fields.model = model_of(env.d).into_owned();
             let service = SpecService::AudioTranscription;
-            let body = self.upload(&env, &fields, files, &AUDIO_FIELDS)?;
+            let target = self.service_target(service, &fields)?;
+            let raw = self
+                .native(service)?
+                .is_some_and(|native| native.raw_audio());
+            let body = if raw {
+                Self::audio_body(&env, files)?
+            } else {
+                let form = self.form_fields(service, &fields)?;
+                self.upload(&env, &form, files, &AUDIO_FIELDS)?
+            };
             if fields.stream == Some(true) {
                 return Ok(Outcome::Stream(
                     self.events(&env, service, body, wire::transcript_event)
                         .await?,
                 ));
             }
-            let bytes = self.unary(&env, service, body).await?;
+            let bytes = self.unary(&env, service, body, &target).await?;
             let response: audio::TranscriptionResponse = parse_json(&bytes)?;
             let units = self.units(service).unwrap_or(ServiceUnits::Seconds);
             let usage = transcript_usage(units, &response);
@@ -773,13 +1076,14 @@ impl AudioProvider for CompatAdapter {
             let mut request = call.request;
             request.model = model_of(env.d).into_owned();
             let service = SpecService::AudioSpeech;
+            let target = self.service_target(service, &request)?;
             let body = self.service_body(service, &request)?;
             if request.stream_format.as_deref() == Some(SSE) {
                 return Ok(Outcome::Stream(
                     self.events(&env, service, body, wire::speech_event).await?,
                 ));
             }
-            let audio = self.unary(&env, service, body).await?;
+            let audio = self.unary(&env, service, body, &target).await?;
             Ok(Outcome::Complete(audio, wire::requested()))
         })
     }
@@ -873,7 +1177,9 @@ impl CompatAdapter {
         request: &Req,
     ) -> Result<Resp, UpstreamError> {
         let body = self.service_body(service, request)?;
-        let bytes = self.unary(env, service, body).await?;
+        let bytes = self
+            .unary(env, service, body, &ServiceTarget::default())
+            .await?;
         parse_json(&bytes)
     }
 }
@@ -1127,9 +1433,10 @@ impl CompatAdapter {
         )?;
         let first_by = attempt_deadline(Instant::now(), env.timeouts.ttft, env.budget);
         let model = out.model.clone();
+        let flags = out.flags;
         let opened = async {
             let sent = out.transport.send(out.request, &env.timeouts).await?;
-            self.success(sent.response, None, &model).await
+            self.success(sent.response, None, &model, flags).await
         };
         let response = complete_by(opened, first_by).await?;
         let chunks = response
@@ -1586,6 +1893,35 @@ impl BatchesProvider for CompatAdapter {
     }
 }
 
+/// A search call carries at least one query and none of them is blank: an empty list would run at
+/// the vendor while metering no unit, a blank string runs a call that returns nothing.
+fn has_usable_queries(request: &search::Request) -> bool {
+    match &request.query {
+        search::Query::One(query) => !query.trim().is_empty(),
+        search::Query::Many(queries) => {
+            !queries.is_empty() && queries.iter().all(|query| !query.trim().is_empty())
+        }
+    }
+}
+
+fn query_pairs(body: &ServiceBody) -> Result<Vec<(String, String)>, UpstreamError> {
+    let ServiceBody::Json(bytes) = body else {
+        return Err(refusal(UpstreamErrorClass::Server));
+    };
+    let Ok(Value::Object(fields)) = serde_json::from_slice(bytes) else {
+        return Err(refusal(UpstreamErrorClass::Server));
+    };
+    fields
+        .into_iter()
+        .map(|(name, value)| match value {
+            Value::String(text) => Ok((name, text)),
+            Value::Number(number) => Ok((name, number.to_string())),
+            Value::Bool(flag) => Ok((name, flag.to_string())),
+            _ => Err(refusal(UpstreamErrorClass::BadRequest)),
+        })
+        .collect()
+}
+
 impl SearchProvider for CompatAdapter {
     fn default_base_url(&self) -> Option<url::Url> {
         self.spec().deployment_base_url(None).ok()
@@ -1593,19 +1929,38 @@ impl SearchProvider for CompatAdapter {
 
     fn search<'a>(&'a self, call: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
         Box::pin(async move {
+            if !has_usable_queries(&call.request) {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
             let env = Env::of(&call);
             let queries = call.request.query_count();
+            let native = self.native(SpecService::Search)?;
             let body = self.service_body(SpecService::Search, &call.request)?;
-            let wire = self
-                .resource_bytes(
+            let wire = if native.is_some_and(|native| native.http_get()) {
+                let pairs = query_pairs(&body)?;
+                let pairs: Vec<(&str, &str)> = pairs
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                self.resource_bytes_query(
+                    &env,
+                    SpecService::Search,
+                    Method::GET,
+                    ResourcePath::Under(&[]),
+                    &pairs,
+                    ServiceBody::Empty,
+                )
+                .await?
+            } else {
+                self.resource_bytes(
                     &env,
                     SpecService::Search,
                     Method::POST,
                     ResourcePath::Under(&[]),
                     body,
                 )
-                .await?;
-            let native = self.native(SpecService::Search)?;
+                .await?
+            };
             let canonical = match native {
                 Some(native) => native.response(wire)?,
                 None => wire,

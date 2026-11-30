@@ -14,7 +14,7 @@ use litellm_ports::provider::{
 use litellm_protocol::responses;
 use url::Url;
 
-use crate::transport::endpoint_allowed;
+use crate::transport::{Host, endpoint_allowed};
 use crate::{BedrockAdapter, BedrockDeps, refused};
 
 const SPEC: &str = include_str!("../specs/bedrock_responses.toml");
@@ -67,7 +67,7 @@ impl ResponsesProvider for BedrockAdapter {
             if !serves(&upstream_model_of(d.row, d.captured_model)) {
                 return Err(refused(UpstreamErrorClass::BadRequest));
             }
-            if !endpoint_allowed(d) {
+            if !endpoint_allowed(d, Host::BedrockRuntime) {
                 tracing::error!(
                     deployment = %d.row.id,
                     "bedrock_endpoint_is_not_an_aws_runtime_host"

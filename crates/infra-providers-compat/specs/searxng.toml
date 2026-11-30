@@ -1,0 +1,47 @@
+# SearXNG search (plan P5 follow-up to Task 42). Evidence: litellm/llms/searxng/search/transformation.py (reference gateway, read 2026-11-25, not recorded). Only the request fields the reference passes and the vendor page shows are declared, the mapper refuses any other field before it is sent. One query is one flat billed unit, so no field that raises the vendor's own price per call is passed and the result count is capped. A status that proves the request did not run is not documented, so nothing settles at zero on a status alone. GET {base}/search with q and format=json as the query string, an optional Bearer key, results[] with title, url, content and publishedDate. The server is self-hosted and the deployment writes its base: allow_private_network is for this built-in local spec only and still needs a platform_admin allowance per deployment (design 8.14). The reference does not send a result count, so a request with max_results is refused.
+schema_version = 1
+id = "searxng"
+display_name = "SearXNG"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+allow_private_network = true
+
+[endpoint.paths]
+search = "/search"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+optional = true
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.search]
+units = "queries"
+native = "searxng_search"
+
+[capabilities]
+tools = false

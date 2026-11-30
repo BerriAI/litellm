@@ -111,6 +111,7 @@ pub(super) async fn list_deployment(
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let listed = tokio::time::timeout(LIST_TIMEOUT, lister.list_models(&view, &resolved))
         .await
