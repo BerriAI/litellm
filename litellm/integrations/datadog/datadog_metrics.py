@@ -16,6 +16,7 @@ from litellm.integrations.datadog.datadog_handler import (
     get_datadog_service,
     normalize_datadog_tag_value,
 )
+from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -129,7 +130,8 @@ class DatadogMetricsLogger(CustomBatchLogger):
         timestamp: Final = int(end_time_dt.timestamp())
 
         # 1. Total Request Latency Metric (End to End)
-        start_time_dt: Final = kwargs.get("start_time")
+        received_at: Final = get_litellm_metadata_from_kwargs(dict(kwargs)).get("litellm_received_at")
+        start_time_dt: Final = received_at if isinstance(received_at, datetime) else kwargs.get("start_time")
         if start_time_dt and end_time_dt:
             total_duration: Final = (end_time_dt - start_time_dt).total_seconds()
             series_total_latency: Final[DatadogMetricSeries] = {
