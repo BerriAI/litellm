@@ -1,4 +1,3 @@
-import asyncio
 from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from concurrent.futures import Future as _Future
@@ -6,7 +5,7 @@ from types import MappingProxyType
 from typing import Final
 
 import litellm
-from litellm._logging import print_verbose
+from litellm._logging import print_verbose, verbose_logger
 from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     length_of,
@@ -146,7 +145,6 @@ def batch_completion(
     return results
 
 
-# send one request to multiple models
 def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[str, object], ...]:
     entries: Final = tuple(unpackable_mapping(entry) for entry in model_list)
     deployments: Final = tuple(
@@ -167,55 +165,21 @@ def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[s
     return deployments
 
 
-async def _response_or_error(
-    call: Coroutine[object, object, ModelResponse | CustomStreamWrapper],
-) -> ModelResponse | CustomStreamWrapper | Exception:
-    try:
-        return await call
-    except Exception as error:  # noqa: BLE001  # a failed deployment leaves the answer to the others
-        return error
-
-
-async def _first_answer(
-    attempts: Sequence[asyncio.Future[ModelResponse | CustomStreamWrapper | Exception]],
-) -> ModelResponse | CustomStreamWrapper:
-    for finished in asyncio.as_completed(attempts):
-        if not isinstance(outcome := await finished, Exception):
-            return outcome
-    last_outcome: Final = attempts[-1].result()
-    if isinstance(last_outcome, Exception):
-        raise last_outcome
-    return last_outcome
-
-
-async def _close_streams_besides(
-    attempts: Sequence[asyncio.Future[ModelResponse | CustomStreamWrapper | Exception]],
-    answer: ModelResponse | CustomStreamWrapper,
-) -> None:
-    outcomes: Final = await asyncio.gather(*attempts, return_exceptions=True)
-    for outcome in outcomes:
-        if isinstance(outcome, CustomStreamWrapper) and outcome is not answer:
-            await outcome.aclose()
-
-
-async def async_batch_completion_models(
+async def acompletion_from_deployments(
     deployments: Sequence[Mapping[str, object]],
     request: Mapping[str, object],
     nested_kwargs: Mapping[str, object],
 ) -> ModelResponse | CustomStreamWrapper:
-    attempts: Final = tuple(
-        asyncio.ensure_future(_response_or_error(litellm.acompletion(**{**request, **deployment, **nested_kwargs})))
-        for deployment in deployments
-    )
-    try:
-        answer: Final = await _first_answer(attempts)
-    finally:
-        for attempt in attempts:
-            attempt.cancel()
-    await _close_streams_besides(attempts, answer)
-    return answer
+    *earlier, last = deployments
+    for deployment in earlier:
+        try:
+            return await litellm.acompletion(**{**request, **deployment, **nested_kwargs})
+        except Exception as error:  # noqa: BLE001  # a failed deployment moves the call on to the next one
+            verbose_logger.exception("model_list deployment %s failed: %s", deployment["model"], error)
+    return await litellm.acompletion(**{**request, **last, **nested_kwargs})
 
 
+# send one request to multiple models
 # return as soon as one of the llms responds
 def batch_completion_models(*args: object, **kwargs: object):
     """

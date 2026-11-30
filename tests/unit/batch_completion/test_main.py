@@ -1,7 +1,7 @@
 import asyncio
 import copy
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, cast
 
 import httpx
@@ -9,6 +9,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.utils import ModelResponse
 
 msg1 = [{"role": "user", "content": "hi 1"}]
@@ -284,10 +285,10 @@ def test_a_deployment_without_an_api_key_does_not_borrow_another_deployments_key
     assert second.calls[0].request.headers["authorization"] == "Bearer env-key"
 
 
-def _deployment(name: str, host: str) -> dict[str, object]:
+def _deployment(name: str, host: str, model: str = "openai/shared-model") -> dict[str, object]:
     return {
         "model_name": name,
-        "litellm_params": {"model": "openai/shared-model", "api_base": f"https://{host}/v1", "api_key": f"{host}-key"},
+        "litellm_params": {"model": model, "api_base": f"https://{host}/v1", "api_key": f"{host}-key"},
     }
 
 
@@ -360,53 +361,51 @@ async def test_async_model_list_raises_the_last_deployments_error_when_every_dep
         )
 
 
-class _ClosableStream(httpx.AsyncByteStream):
+class _SuccessRecorder(CustomLogger):
     def __init__(self) -> None:
-        self.closed: Final = asyncio.Event()
+        super().__init__()
+        self.models: Final = asyncio.Queue[str]()
 
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        chunk: Final = {
-            "id": "chatcmpl-deployment",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o-mini",
-            "choices": [{"index": 0, "delta": {"content": "streamed"}, "finish_reason": "stop"}],
-        }
-        yield f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
-
-    async def aclose(self) -> None:
-        self.closed.set()
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.models.put_nowait(str(kwargs["model"]))
 
 
-async def test_async_streaming_model_list_closes_every_stream_it_does_not_return(
+async def test_async_model_list_calls_and_logs_only_the_first_deployment_that_answers(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    hosts: Final = ("first.deployment.test", "second.deployment.test")
-    streams: Final = {host: _ClosableStream() for host in hosts}
-    both_called: Final = asyncio.Barrier(len(hosts))
+    recorder: Final = _SuccessRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
 
-    def answer_with(stream: _ClosableStream) -> Callable[[httpx.Request], Awaitable[httpx.Response]]:
+    hosts: Final = ("first.deployment.test", "second.deployment.test")
+    reached: Final = {host: asyncio.Event() for host in hosts}
+
+    def reply_after(seconds: float, host: str) -> Callable[[httpx.Request], Awaitable[httpx.Response]]:
         async def reply(request: httpx.Request) -> httpx.Response:
-            await both_called.wait()
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+            reached[host].set()
+            await asyncio.sleep(seconds)
+            return _chat_reply(f"from {host}")
 
         return reply
 
-    for host in hosts:
-        respx_mock.post(f"https://{host}/v1/chat/completions").mock(side_effect=answer_with(streams[host]))
+    for seconds, host in zip((0.1, 0.3), hosts):
+        respx_mock.post(f"https://{host}/v1/chat/completions").mock(side_effect=reply_after(seconds, host))
 
     response: Final = await litellm.acompletion(
         model="chat",
         messages=[{"role": "user", "content": "Hey, how's it going?"}],
-        model_list=[_deployment("chat", host) for host in hosts],
-        stream=True,
+        model_list=[_deployment("chat", host, f"openai/{host.split('.')[0]}-model") for host in hosts],
         max_retries=0,
     )
+    logged_model: Final = await asyncio.wait_for(recorder.models.get(), timeout=5)
 
-    assert [stream.closed.is_set() for stream in streams.values()].count(False) == 1
-    assert "".join([chunk.choices[0].delta.content or "" async for chunk in response]) == "streamed"
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "from first.deployment.test"
+    assert [event.is_set() for event in reached.values()] == [True, False]
+    assert logged_model == "first-model"
 
 
 async def _complete(acompletion: bool, request: Mapping[str, object]) -> object:
