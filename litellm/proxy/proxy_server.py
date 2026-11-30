@@ -68,7 +68,7 @@ from openai.types.audio import TranscriptionStreamEvent
 from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter, ValidationError, with_config
 from pydantic.fields import PydanticUndefined
 from pydantic.main import IncEx
-from pydantic_core import PydanticSerializationError, to_jsonable_python
+from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 from typing_extensions import Never, NotRequired, ReadOnly, TypedDict, assert_never
 
 from litellm._uuid import uuid
@@ -229,6 +229,7 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     ModelResponseStream,
+    StreamingChoices,
     TextCompletionResponse,
     TokenCountMessagesFormat,
     TokenCountResponse,
@@ -354,7 +355,9 @@ import litellm._redis
 from litellm import Router
 from litellm._internal_context import service_target, with_service_target
 from litellm._logging import (
+    RUST_LOG_DRAIN_TIMEOUT_SECONDS,
     STARTUP_OUTPUT_SETTINGS,
+    drain_rust_log_lines,
     print_startup_message,
     redact_internal_details_from_client_message,
     redact_string,
@@ -404,6 +407,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.integrations.lens.proxy.adapter import router as lens_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
+from litellm.integrations.otel.runtime import background_job_span, traced_background_job
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.agentic_loop_settings import (
     validated_max_agentic_loops,
@@ -753,6 +757,7 @@ from litellm.proxy.discovery_endpoints import (
 )
 from litellm.proxy.fine_tuning_endpoints.endpoints import router as fine_tuning_router
 from litellm.proxy.fine_tuning_endpoints.endpoints import set_fine_tuning_config
+from litellm.proxy.google_endpoints.endpoints import google_token_count_request
 from litellm.proxy.google_endpoints.endpoints import router as google_router
 from litellm.proxy.guardrails.init_guardrails import (
     init_guardrails_v2,
@@ -1013,6 +1018,7 @@ from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMi
 from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
 from litellm.proxy.middleware.request_size_limit_middleware import (
     RequestSizeLimitMiddleware,
+    max_request_size_bytes,
 )
 from litellm.proxy.middleware.security_headers_middleware import (
     SecurityHeadersMiddleware,
@@ -1458,10 +1464,11 @@ async def _flush_spend_logs_queue_on_shutdown() -> None:
 async def _flush_spend_on_shutdown() -> None:
     from litellm.proxy.utils import update_daily_tag_spend
 
-    await flush_spend_counters_on_shutdown()
-    if prisma_client is not None:
-        await update_daily_tag_spend(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
-    await _flush_spend_logs_queue_on_shutdown()
+    with background_job_span("shutdown_spend_flush"):
+        await flush_spend_counters_on_shutdown()
+        if prisma_client is not None:
+            await update_daily_tag_spend(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
+        await _flush_spend_logs_queue_on_shutdown()
 
 
 async def flush_rust_callbacks_on_shutdown() -> None:
@@ -1577,6 +1584,8 @@ async def proxy_shutdown_event(worker_heartbeat: ProxyWorkerHeartbeat | None = N
         except Exception as e:  # noqa: BLE001  # shutdown must continue even if the flush fails
             verbose_proxy_logger.exception("Error flushing Langfuse export channels on shutdown: %s", e)
 
+    await drain_rust_log_lines(GracefulShutdownManager.remaining(RUST_LOG_DRAIN_TIMEOUT_SECONDS))
+
     ## RESET CUSTOM VARIABLES ##
     cleanup_router_config_variables()
 
@@ -1622,6 +1631,10 @@ _ANTHROPIC_BETA_HEADERS_RELOAD_CONFIG: Final = TypeAdapter(_AnthropicBetaHeaders
 _LITELLM_PARAMS_COPY: Final = TypeAdapter(dict[str, object])
 _WEBSEARCH_INTERCEPTION_LITELLM_SETTINGS: Final = TypeAdapter(_WebsearchInterceptionLitellmSettings)
 _UNTYPED_VALUE: Final = TypeAdapter(object)
+
+
+class _CacheConstructorKwargs(TypedDict, total=False, extra_items=object):
+    pass
 
 
 class _AiohttpConnectorKwargs(TypedDict, total=False):
@@ -2149,7 +2162,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     )
     if model_info_scheduler is not None:
         model_info_scheduler.add_job(
-            ProxyStartupEvent.refresh_model_info,
+            traced_background_job("model_info_refresh", ProxyStartupEvent.refresh_model_info),
             "interval",
             seconds=MODEL_INFO_REFRESH_SECONDS,
             id="refresh_model_info",
@@ -2377,7 +2390,14 @@ from litellm.integrations.otel.mount import (
     trace_response_headers,
 )
 
-instrument_fastapi_app(app)
+
+def _max_request_body_bytes(scope: Scope) -> int | None:
+    return max_request_size_bytes(
+        scope, configured_max_request_size_mb() if premium_user is True else None, _ROUTE_MAX_REQUEST_SIZE_MB
+    )
+
+
+instrument_fastapi_app(app, max_request_body_bytes=_max_request_body_bytes)
 
 vertex_live_passthrough_vertex_base: Final = VertexBase()
 
@@ -3273,12 +3293,12 @@ if docs_url != "/" and root_redirect_url is not None:
         return RedirectResponse(url=root_redirect_url)
 
 
-user_api_base = None
+user_api_base: str | None = None
 user_model = None
 user_debug = False
-user_max_tokens = None
-user_request_timeout = None
-user_temperature = None
+user_max_tokens: int | None = None
+user_request_timeout: float | None = None
+user_temperature: float | None = None
 user_config: Final = None
 user_headers = None
 user_config_file_path: str | None = None
@@ -4656,7 +4676,8 @@ def _schedule_background_health_check_db_save(
         start_time,
         checked_by=checked_by,
     )
-    asyncio.create_task(_window_gated_health_check_db_save(save, pod_lock_manager, lock_ttl))
+    save_job: Final = traced_background_job("health_check_db_save", _window_gated_health_check_db_save)
+    asyncio.create_task(save_job(save, pod_lock_manager, lock_ttl))
 
 
 def _get_endpoint_exception_status(endpoint: dict, exceptions: dict[str, object]) -> int:
@@ -5682,8 +5703,9 @@ def _reject_required_customer_headers_update(fields: Iterable[str]) -> None:
 
 
 def _bind_general_settings_store(settings: SettingsStore) -> None:
-    global general_settings
+    global general_settings, disable_spend_logs
     general_settings = settings  # pyright: ignore[reportAssignmentType]  # legacy global accepts mappings
+    disable_spend_logs = coerce_bool(settings.get("disable_spend_logs")) is True
 
 
 def current_general_settings() -> Mapping[str, object]:
@@ -6449,7 +6471,8 @@ class ProxyConfig:
         if "default_redis_ttl" in cache_params:
             litellm.default_redis_ttl = cache_params["default_redis_ttl"]
 
-        litellm.cache = Cache(**without(cache_params, "default_redis_ttl"))
+        cache_settings: Final[Mapping[str, object]] = cache_params
+        litellm.cache = Cache(**_CacheConstructorKwargs(**without(cache_settings, "default_redis_ttl")))
 
         resolved_usage_cache = redis_usage_cache
         cache_backend: Final = litellm.cache.cache if litellm.cache is not None else None
@@ -6748,7 +6771,6 @@ class ProxyConfig:
             ui_access_mode, \
             litellm_master_key_hash, \
             proxy_batch_write_at, \
-            disable_spend_logs, \
             prompt_injection_detection_obj, \
             redis_usage_cache, \
             store_model_in_db, \
@@ -7381,8 +7403,6 @@ class ProxyConfig:
             proxy_config_reload_interval_seconds = general_settings.get(
                 "proxy_config_reload_interval_seconds", proxy_config_reload_interval_seconds
             )
-            ## DISABLE SPEND LOGS ## - gives a perf improvement
-            disable_spend_logs = general_settings.get("disable_spend_logs", disable_spend_logs)
             ### BACKGROUND HEALTH CHECKS ###
             # Enable background health checks
             use_background_health_checks = general_settings.get("background_health_checks", False)
@@ -8470,6 +8490,7 @@ class ProxyConfig:
     async def _apply_boolean_settings(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         for key in (
             "store_prompts_in_spend_logs",
+            "disable_error_logs",
             "disable_auto_add_proxy_admin_to_teams",
             "apply_user_budget_to_team_keys",
         ):
@@ -8812,6 +8833,7 @@ class ProxyConfig:
         proxy_logging_obj: ProxyLogging,
         *,
         ui_settings_already_synced: bool = False,
+        skip_unchanged_mcp_catalog: bool = False,
     ) -> ReconcileOutcome:
         """
         - Check db for new models
@@ -8838,12 +8860,18 @@ class ProxyConfig:
             await sync_ui_settings_to_general_settings(prisma_client)
 
         async with DB_RECONCILE_LOCK:
-            return await self.add_deployment_locked(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
+            return await self.add_deployment_locked(
+                prisma_client=prisma_client,
+                proxy_logging_obj=proxy_logging_obj,
+                skip_unchanged_mcp_catalog=skip_unchanged_mcp_catalog,
+            )
 
     async def add_deployment_locked(
         self,
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
+        *,
+        skip_unchanged_mcp_catalog: bool = False,
     ) -> ReconcileOutcome:
         """add_deployment's body, minus the locking. DB_RECONCILE_LOCK MUST already
         be held. Split out for clear_cache, which already holds the lock and would
@@ -8887,6 +8915,7 @@ class ProxyConfig:
             await self._init_non_llm_objects_in_db(
                 prisma_client=prisma_client,
                 refresh_pass_through_endpoints=_general_settings_row_is_readable(db_general_settings),
+                skip_unchanged_mcp_catalog=skip_unchanged_mcp_catalog,
             )
 
         except Exception as e:
@@ -8968,7 +8997,11 @@ class ProxyConfig:
         channel.stop()
 
     async def _init_non_llm_objects_in_db(
-        self, prisma_client: PrismaClient, *, refresh_pass_through_endpoints: bool = True
+        self,
+        prisma_client: PrismaClient,
+        *,
+        refresh_pass_through_endpoints: bool = True,
+        skip_unchanged_mcp_catalog: bool = False,
     ):
         """
         Use this to read non-llm objects from the db and initialize them
@@ -8988,7 +9021,7 @@ class ProxyConfig:
             await self._init_vector_store_indexes_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="mcp"):
-            await self._init_mcp_servers_in_db()
+            await self._init_mcp_servers_in_db(skip_unchanged=skip_unchanged_mcp_catalog)
 
         if self._should_load_db_object(object_type="agents"):
             await self._init_agents_in_db(prisma_client=prisma_client)
@@ -9661,7 +9694,7 @@ class ProxyConfig:
                 "litellm.proxy.proxy_server.py::ProxyConfig:_init_vector_stores_in_db - %s", e
             )
 
-    async def _init_mcp_servers_in_db(self):
+    async def _init_mcp_servers_in_db(self, *, skip_unchanged: bool = False) -> None:
         from litellm.proxy.mcp_server.utils import is_mcp_available
 
         if not is_mcp_available():
@@ -9695,7 +9728,7 @@ class ProxyConfig:
             )
 
         try:
-            await global_mcp_server_manager.reload_servers_from_database()
+            await global_mcp_server_manager.reload_servers_from_database(skip_unchanged=skip_unchanged)
         except Exception as e:
             verbose_proxy_logger.exception("litellm.proxy.proxy_server.py::ProxyConfig:_init_mcp_servers_in_db - %s", e)
 
@@ -10308,6 +10341,8 @@ _SSE_NESTED_RESPONSE_MARKER: Final = b'"response"'
 _SSE_EVENT_OBJECT: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _JSON_OBJECT: Final = TypeAdapter(dict[object, object])
 _JSON_ARRAY: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+_NULLABLE_CHAT_CHOICE_FIELDS: Final = ("finish_reason", *VLLM_CHOICE_FIELDS)
+_JSON_OBJECTS: Final = TypeAdapter(tuple[dict[str, object], ...])
 
 
 def _restamp_nested_response_model_in_sse_frame(frame: bytes, target_model: str) -> bytes:
@@ -10377,71 +10412,76 @@ def _unencodable_indexes(items: Iterable[tuple[int, object]], lineage: frozenset
     return {index: _unencodable_part(item, lineage) for index, item in items if not _json_encodes(item)}
 
 
-def _serialize_chat_chunk_leniently(chunk: ModelResponseStream) -> bytes:
-    exclude: Final = _unencodable_keys(iter(chunk), frozenset({id(chunk)}))
-    if exclude:
-        verbose_proxy_logger.warning("Dropping streamed chunk fields that JSON cannot encode: %s", exclude)
-    jsonable: Final = chunk.model_dump(mode="json", exclude_none=True, exclude_unset=True, exclude=exclude)
-    return json.dumps(jsonable, ensure_ascii=True, separators=(",", ":")).encode()
-
-
 def _serialize_chat_chunk(chunk: ModelResponseStream) -> bytes:
+    null_choice_fields: Final = tuple(_null_chat_choice_fields(choice) for choice in chunk.choices)
     try:
-        return chunk.model_dump_json(exclude_none=True, exclude_unset=True).encode()
-    except PydanticSerializationError:
-        return _serialize_chat_chunk_leniently(chunk)
+        return _serialize_keeping_null_choice_fields(chunk, null_choice_fields)
+    except ValueError:
+        return _json_bytes(_with_null_choice_fields(_dump_encodable_fields(chunk), null_choice_fields))
 
 
 def _serialize_streaming_chunk(chunk: BaseModel) -> bytes:
-    choices: Final = _streaming_chunk_choices(chunk)
-    null_choice_fields: Final = tuple(_null_vllm_choice_fields(choice) for choice in choices)
-    if any(null_choice_fields):
-        serialized_chunk: Final = _serialize_keeping_null_choice_fields(chunk, choices, null_choice_fields)
-        if serialized_chunk is not None:
-            return serialized_chunk
-    if isinstance(chunk, ModelResponseStream):
-        return _serialize_chat_chunk(chunk)
-    return chunk.model_dump_json(exclude_none=True, exclude_unset=True).encode()
-
-
-def _serialize_keeping_null_choice_fields(
-    chunk: BaseModel, choices: Sequence[BaseModel], null_choice_fields: Sequence[Mapping[str, None]]
-) -> bytes | None:
-    try:
-        return json.dumps(
-            {
-                **_dump_set_fields(chunk, exclude=frozenset({"choices"})),
-                "choices": [
-                    {**_dump_set_fields(choice), **nulls}
-                    for choice, nulls in zip(choices, null_choice_fields, strict=True)
-                ],
-            },
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode()
-    except ValueError:
-        return None
-
-
-def _streaming_chunk_choices(chunk: BaseModel) -> Sequence[BaseModel]:
     match chunk:
-        case ModelResponseStream() | TextCompletionResponse():
-            return chunk.choices
+        case ModelResponseStream():
+            return _serialize_chat_chunk(chunk)
+        case TextCompletionResponse():
+            null_choice_fields: Final = tuple(_null_vllm_choice_fields(choice) for choice in chunk.choices)
+            return _serialize_keeping_null_choice_fields(chunk, null_choice_fields)
         case _:
-            return ()
+            return chunk.model_dump_json(exclude_none=True, exclude_unset=True).encode()
+
+
+def _serialize_keeping_null_choice_fields(chunk: BaseModel, null_choice_fields: Sequence[Mapping[str, None]]) -> bytes:
+    if not any(null_choice_fields):
+        return chunk.model_dump_json(exclude_none=True, exclude_unset=True).encode()
+    payload: Final = chunk.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+    return _json_bytes(_with_null_choice_fields(payload, null_choice_fields))
+
+
+def _with_null_choice_fields(
+    payload: Mapping[str, object], null_choice_fields: Sequence[Mapping[str, None]]
+) -> Mapping[str, object]:
+    choices: Final = _JSON_OBJECTS.validate_python(payload.get("choices", ()))
+    return {
+        **payload,
+        "choices": [{**choice, **nulls} for choice, nulls in zip(choices, null_choice_fields, strict=True)],
+    }
+
+
+def _json_bytes(payload: Mapping[str, object]) -> bytes:
+    try:
+        return to_json(payload, inf_nan_mode="null")
+    except PydanticSerializationError:
+        return json.dumps(
+            to_jsonable_python(payload, inf_nan_mode="null"), ensure_ascii=True, separators=(",", ":")
+        ).encode()
+
+
+def _null_chat_choice_fields(choice: StreamingChoices) -> Mapping[str, None]:
+    choice_extras: Final = choice.model_extra or {}
+    return MappingProxyType(
+        {
+            field: None
+            for field in _NULLABLE_CHAT_CHOICE_FIELDS
+            if field in choice_extras and choice_extras[field] is None
+        }
+    )
 
 
 def _null_vllm_choice_fields(choice: BaseModel) -> Mapping[str, None]:
     return MappingProxyType({field: None for field, value in _vllm_choice_fields(choice).items() if value is None})
 
 
-def _dump_set_fields(model: BaseModel, exclude: AbstractSet[str] = frozenset()) -> Mapping[str, object]:
-    return model.model_dump(mode="json", exclude_none=True, exclude_unset=True, exclude=set(exclude))
+def _dump_encodable_fields(chunk: ModelResponseStream) -> Mapping[str, object]:
+    exclude: Final = _unencodable_keys(iter(chunk), frozenset({id(chunk)}))
+    if exclude:
+        verbose_proxy_logger.warning("Dropping streamed chunk fields that JSON cannot encode: %s", exclude)
+    return chunk.model_dump(mode="json", exclude_none=True, exclude_unset=True, exclude=exclude)
 
 
 async def _apply_streaming_chunk_hooks(
     *,
-    chunk: Any,
+    chunk: object,
     user_api_key_dict: UserAPIKeyAuth,
     request_data: dict[str, object],
     str_so_far: str,
@@ -11592,7 +11632,7 @@ class ProxyStartupEvent:
         worker_heartbeat: Final = ProxyWorkerHeartbeat(prisma_client=prisma_client)
         await worker_heartbeat.beat()
         scheduler.add_job(
-            worker_heartbeat.beat,
+            traced_background_job("worker_heartbeat", worker_heartbeat.beat),
             "interval",
             seconds=PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS,
             id="proxy_worker_heartbeat_job",
@@ -11610,7 +11650,7 @@ class ProxyStartupEvent:
             )
 
             scheduler.add_job(
-                budget_reset_job.reset_budget,
+                traced_background_job("budget_reset", budget_reset_job.reset_budget),
                 "interval",
                 seconds=budget_interval,
                 # REMOVED jitter parameter - major cause of memory leak
@@ -11621,7 +11661,7 @@ class ProxyStartupEvent:
 
         ### UPDATE SPEND ###
         scheduler.add_job(
-            update_spend,
+            traced_background_job("update_spend", update_spend),
             "interval",
             seconds=batch_writing_interval,
             # REMOVED jitter parameter - major cause of memory leak
@@ -11635,7 +11675,7 @@ class ProxyStartupEvent:
         from litellm.proxy.utils import commit_tool_discoveries
 
         scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
-            commit_tool_discoveries,
+            traced_background_job("commit_tool_discoveries", commit_tool_discoveries),
             "interval",
             seconds=batch_writing_interval,
             args=[prisma_client, proxy_logging_obj],
@@ -11650,7 +11690,7 @@ class ProxyStartupEvent:
         from litellm.proxy.utils import update_daily_tag_spend
 
         scheduler.add_job(
-            update_daily_tag_spend,
+            traced_background_job("update_daily_tag_spend", update_daily_tag_spend),
             "interval",
             seconds=tag_spend_update_interval,
             args=[prisma_client, proxy_logging_obj],
@@ -11665,7 +11705,7 @@ class ProxyStartupEvent:
 
         ### UPDATE GATEWAY REQUEST COUNTS (SGR) ###
         scheduler.add_job(
-            flush_gateway_requests,
+            traced_background_job("flush_gateway_requests", flush_gateway_requests),
             "interval",
             seconds=batch_writing_interval,
             args=(prisma_client, gateway_request_accumulator, _gateway_request_redis_buffer()),
@@ -11676,7 +11716,7 @@ class ProxyStartupEvent:
 
         ### UPDATE FAILED REQUEST COUNTS BY CALLER AND STATUS ###
         scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
-            flush_request_errors,
+            traced_background_job("flush_request_errors", flush_request_errors),
             "interval",
             seconds=batch_writing_interval,
             args=(prisma_client, request_error_accumulator, _request_error_redis_buffer()),
@@ -11727,7 +11767,7 @@ class ProxyStartupEvent:
 
         ### PERIODIC RELOADS (model cost map, anthropic beta headers) ###
         scheduler.add_job(
-            proxy_config.check_periodic_reloads,
+            traced_background_job("periodic_config_reload", proxy_config.check_periodic_reloads),
             "interval",
             seconds=config_reload_interval_seconds,
             args=[prisma_client],
@@ -11745,11 +11785,12 @@ class ProxyStartupEvent:
             # MEMORY LEAK FIX: Increase interval from 10s to 30s minimum
             # Frequent polling was causing excessive memory allocations
             scheduler.add_job(
-                proxy_config.add_deployment,
+                traced_background_job("deployment_reload", proxy_config.add_deployment),
                 "interval",
                 seconds=config_reload_interval_seconds,
                 # REMOVED jitter parameter - major cause of memory leak
                 args=[prisma_client, proxy_logging_obj],
+                kwargs={"skip_unchanged_mcp_catalog": True},
                 id="add_deployment_job",
                 replace_existing=True,
                 misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
@@ -11771,7 +11812,7 @@ class ProxyStartupEvent:
             await proxy_config.reload_search_tools_from_db()
             if prisma_client is not None:
                 scheduler.add_job(
-                    proxy_config.reload_search_tools_from_db,
+                    traced_background_job("search_tools_reload", proxy_config.reload_search_tools_from_db),
                     "interval",
                     seconds=config_reload_interval_seconds,
                     id="reload_search_tools_job",
@@ -11786,7 +11827,7 @@ class ProxyStartupEvent:
                 if not isinstance(mcp_reload_interval_seconds, int) or mcp_reload_interval_seconds <= 0:
                     mcp_reload_interval_seconds = 30
                 scheduler.add_job(
-                    proxy_config.reload_mcp_servers_from_db,
+                    traced_background_job("mcp_servers_reload", proxy_config.reload_mcp_servers_from_db),
                     "interval",
                     seconds=mcp_reload_interval_seconds,
                     id="reload_mcp_servers_job",
@@ -11837,7 +11878,7 @@ class ProxyStartupEvent:
                 await run_performance_alerts(PerformanceAlertRepository(prisma_client, enterprise=premium_user is True))
 
         scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # APScheduler does not provide typed job methods
-            run_performance_alerts_job,
+            traced_background_job("performance_alerts", run_performance_alerts_job),
             "interval",
             seconds=RUN_INTERVAL.total_seconds(),
             id="performance_alerts",
@@ -11866,7 +11907,7 @@ class ProxyStartupEvent:
             ).run(slack)
 
         scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # APScheduler does not provide typed job methods
-            send_performance_alert_summaries,
+            traced_background_job("performance_alert_summaries", send_performance_alert_summaries),
             "interval",
             minutes=5,
             next_run_time=datetime.now(timezone.utc),
@@ -11905,7 +11946,7 @@ class ProxyStartupEvent:
                 )
 
             scheduler.add_job(
-                _scheduled_ptu_rollup,
+                traced_background_job("ptu_rollup", _scheduled_ptu_rollup),
                 "cron",
                 hour=0,
                 minute=15,
@@ -12117,7 +12158,7 @@ class ProxyStartupEvent:
                         LITELLM_KEY_ROTATION_CHECK_INTERVAL_SECONDS,
                     )
                     scheduler.add_job(
-                        key_rotation_manager.process_rotations,
+                        traced_background_job("key_rotation", key_rotation_manager.process_rotations),
                         "interval",
                         seconds=LITELLM_KEY_ROTATION_CHECK_INTERVAL_SECONDS,
                         id="key_rotation_job",
@@ -12134,7 +12175,7 @@ class ProxyStartupEvent:
             from litellm.constants import LITELLM_KEY_EXPIRY_ALERT_CHECK_INTERVAL_SECONDS
 
             scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # APScheduler stubs are incomplete
-                expiry_alert_manager.process_alerts,
+                traced_background_job("key_expiry_alerts", expiry_alert_manager.process_alerts),
                 "interval",
                 seconds=LITELLM_KEY_EXPIRY_ALERT_CHECK_INTERVAL_SECONDS,
                 id="key_expiry_alert_job",
@@ -12222,7 +12263,10 @@ class ProxyStartupEvent:
                         LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_INTERVAL_SECONDS,
                     )
                     scheduler.add_job(
-                        expired_ui_session_key_cleanup_manager.cleanup_expired_keys,
+                        traced_background_job(
+                            "expired_ui_session_key_cleanup",
+                            expired_ui_session_key_cleanup_manager.cleanup_expired_keys,
+                        ),
                         "interval",
                         seconds=LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_INTERVAL_SECONDS,
                         id=EXPIRED_UI_SESSION_KEY_CLEANUP_JOB_NAME,
@@ -12280,7 +12324,7 @@ class ProxyStartupEvent:
             )
 
         scheduler.add_job(
-            check,
+            traced_background_job("budget_alerts", check),
             "cron",
             hour=1,
             minute=15,
@@ -12346,7 +12390,7 @@ class ProxyStartupEvent:
                 await proxy_logging_obj.slack_alerting_instance.send_monthly_spend_report()
 
             scheduler.add_job(
-                _scheduled_weekly_spend_report,
+                traced_background_job("weekly_spend_report", _scheduled_weekly_spend_report),
                 "interval",
                 days=days,
                 next_run_time=datetime.now(timezone.utc) + timedelta(seconds=10 + random.randint(0, 300)),
@@ -12356,7 +12400,7 @@ class ProxyStartupEvent:
             )
 
             scheduler.add_job(
-                _scheduled_monthly_spend_report,
+                traced_background_job("monthly_spend_report", _scheduled_monthly_spend_report),
                 "cron",
                 day=1,
                 id=MONTHLY_SPEND_REPORT_JOB_ID,
@@ -12383,7 +12427,7 @@ class ProxyStartupEvent:
                 await proxy_logging_obj.slack_alerting_instance.send_user_spend_alerts()
 
             scheduler.add_job(
-                _scheduled_user_spend_alerts,
+                traced_background_job("user_spend_alerts", _scheduled_user_spend_alerts),
                 "interval",
                 seconds=user_spend_check_interval,
                 next_run_time=datetime.now(timezone.utc) + timedelta(seconds=10 + random.randint(0, 60)),
@@ -12406,7 +12450,7 @@ class ProxyStartupEvent:
                     await proxy_logging_obj.slack_alerting_instance.send_fallback_stats_from_prometheus()
 
                 scheduler.add_job(
-                    _scheduled_fallback_stats,
+                    traced_background_job("fallback_stats", _scheduled_fallback_stats),
                     "cron",
                     hour=PROMETHEUS_FALLBACK_STATS_SEND_TIME_HOURS,
                     minute=0,
@@ -16410,23 +16454,27 @@ async def token_counter(
         user_api_key_dict: the caller, whose team picks the deployment the count runs on
     """
     call_id: Final = resolve_litellm_call_id(litellm_call_id)
-    return await answered_with_litellm_call_id(
-        count_request_tokens(
-            request=request,
-            call_endpoint=call_endpoint,
-            request_litellm_params=MappingProxyType(
-                {}
-                if request.additional_drop_params is None
-                else {"additional_drop_params": request.additional_drop_params}
-            ),
-            litellm_call_id=call_id,
-            caller=user_api_key_dict,
-            request_routing=request_routing_metadata(http_request, {}, user_api_key_dict),
-        ),
-        call_id,
-        http_request,
-        fastapi_response,
-    )
+    match google_token_count_request(request):
+        case ProxyException() as invalid_body:
+            raise with_litellm_call_id(rejected_token_count(invalid_body, call_id, request.model), call_id)
+        case counted_request:
+            return await answered_with_litellm_call_id(
+                count_request_tokens(
+                    request=counted_request,
+                    call_endpoint=call_endpoint,
+                    request_litellm_params=MappingProxyType(
+                        {}
+                        if counted_request.additional_drop_params is None
+                        else {"additional_drop_params": counted_request.additional_drop_params}
+                    ),
+                    litellm_call_id=call_id,
+                    caller=user_api_key_dict,
+                    request_routing=request_routing_metadata(http_request, {}, user_api_key_dict),
+                ),
+                call_id,
+                http_request,
+                fastapi_response,
+            )
 
 
 async def count_request_tokens(
@@ -21541,6 +21589,8 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "pass_through_endpoints": "PydanticModel",
         "store_model_in_db": "Boolean",
         "return_wildcard_routes": "Boolean",
+        "disable_spend_logs": "Boolean",
+        "disable_error_logs": "Boolean",
         "store_prompts_in_spend_logs": "Boolean",
         "disable_requester_ip_address_logging": "Boolean",
         "disable_fallbacks_on_per_model_rate_limits": "Boolean",
@@ -21717,6 +21767,7 @@ async def update_config_general_settings(
     )
     await invalidate_config_param("general_settings")
     proxy_config.settings.apply_db_row("general_settings", general_settings)
+    _bind_general_settings_store(proxy_config.settings)
     if is_resource_list("general_settings", data.field_name):
         stored_endpoints: Final = general_settings.get("pass_through_endpoints")
         await proxy_config.serve_pass_through_endpoints(stored_endpoints if isinstance(stored_endpoints, list) else ())
@@ -22362,6 +22413,7 @@ async def delete_config_general_settings(
     )
     await invalidate_config_param("general_settings")
     proxy_config.settings.apply_db_row("general_settings", remaining)
+    _bind_general_settings_store(proxy_config.settings)
     if is_resource_list("general_settings", data.field_name):
         stored_endpoints: Final = remaining.get("pass_through_endpoints")
         await proxy_config.serve_pass_through_endpoints(stored_endpoints if isinstance(stored_endpoints, list) else ())
