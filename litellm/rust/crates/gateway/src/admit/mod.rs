@@ -18,7 +18,9 @@ use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::{Auth, Authenticated, Preauthenticated};
-use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, authz::ModelList};
+use litellm_gateway_auth_core::{
+    Allowlists, Caller, Credential, Model, authz::ModelList, identity::jwt::TeamJoin,
+};
 use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
 use litellm_router_core::{Router, registry::DeploymentFilter};
 use serde_json::Value;
@@ -182,6 +184,14 @@ impl Admit {
             inference: Some(state.inference.clone()),
             mcp_servers: state.mcp_servers.clone(),
             ..Self::built(config, state.inference.router.clone(), deployed)
+        }
+    }
+
+    /// Makes the team join a served request earned, through the store the caller was read from.
+    async fn joined(&self, join: &TeamJoin, team_alias: Option<&str>) -> bool {
+        match &self.end_users {
+            EndUsers::Store(store) => Box::pin(store.joined(join, team_alias)).await,
+            EndUsers::NoDatabase | EndUsers::Unread => false,
         }
     }
 
@@ -431,6 +441,12 @@ impl Admit {
             && !Box::pin(owed.settle()).await
         {
             let reason = Reason::new(Refused::Credential, "sign_in");
+            return Err(refused(parts, body, reason));
+        }
+        if let Some((join, team_alias)) = authenticated.as_ref().and_then(host::auth::team_join)
+            && !self.joined(join, team_alias).await
+        {
+            let reason = Reason::new(Refused::Credential, "team_join");
             return Err(refused(parts, body, reason));
         }
         if let Some(caller) = authenticated {

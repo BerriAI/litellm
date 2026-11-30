@@ -388,6 +388,7 @@ impl Sent {
 #[case::jwt_team_id_upsert("jwt_team_id_upsert")]
 #[case::jwt_user_claim("jwt_user_claim")]
 #[case::jwt_user_id_upsert("jwt_user_id_upsert")]
+#[case::jwt_team_join_under_prometheus("jwt_team_join_under_prometheus")]
 #[case::jwt_user_id_upsert_with_defaults("jwt_user_id_upsert_with_defaults")]
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {

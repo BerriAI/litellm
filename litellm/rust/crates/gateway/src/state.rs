@@ -7,7 +7,6 @@ use litellm_db::Pools;
 use litellm_env::{Lookup, ProcessEnvironment};
 use litellm_gateway_auth::Auth;
 use litellm_license::Entitlements;
-use litellm_redis_client::RedisClient;
 use litellm_redis_store::{
     Clock, Remote,
     auth_cache::{AuthCache, Settings},
@@ -280,10 +279,17 @@ pub(crate) fn auth_store(
     database: Database,
     spend_counters: Arc<SpendCounters>,
 ) -> AuthStore {
-    if let Some(client) = &redis.coordination {
-        hear_evictions(&cache, spend_counters, client);
-    }
-    AuthStore::new(cache, database)
+    let store = AuthStore::new(cache.clone(), database);
+    let Some(client) = &redis.coordination else {
+        return store;
+    };
+    let channel = CacheInvalidation::new(
+        client.clone(),
+        client.namespace().as_str(),
+        Handle::current(),
+    );
+    hear_evictions(&cache, spend_counters, &channel);
+    store.with_evictions(channel)
 }
 
 /// Drops from this process's memory every key a pod evicts, Python or native, for as long as
@@ -293,13 +299,8 @@ pub(crate) fn auth_store(
 fn hear_evictions(
     cache: &Arc<AuthCache>,
     spend_counters: Arc<SpendCounters>,
-    client: &RedisClient,
+    channel: &CacheInvalidation,
 ) {
-    let channel = CacheInvalidation::new(
-        client.clone(),
-        client.namespace().as_str(),
-        Handle::current(),
-    );
     let mut evictions = channel.subscribe();
     let cache = Arc::downgrade(cache);
     litellm_call_scope::spawn_detached(async move {

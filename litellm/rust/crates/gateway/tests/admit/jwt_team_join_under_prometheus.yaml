@@ -1,0 +1,42 @@
+# Python sets the Prometheus team members gauge when it adds a user to a team, which the native
+# app does not, so under the Prometheus callback a JWT that would join a team goes to Python, which
+# makes the join. One whose user is in the team already is served.
+enterprise: true
+
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    callbacks: [prometheus]
+  general_settings:
+    master_key: gateway-key
+    enable_jwt_auth: true
+    litellm_jwtauth:
+      user_id_jwt_field: sub
+      team_ids_jwt_field: groups
+
+teams:
+  team-1: {members_with_roles: [{user_id: user-member, role: user}]}
+
+users:
+  user-member: {sso_user_id: user-member, teams: [team-1]}
+  user-joiner: {sso_user_id: user-joiner}
+
+users_after:
+  user-joiner: {teams: []}
+
+requests:
+  - name: a JWT whose user is in the team it lists
+    jwt: {claims: {sub: user-member, groups: [team-1]}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a JWT whose user is not in the team it lists yet
+    jwt: {claims: {sub: user-joiner, groups: [team-1]}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: team_members_metric

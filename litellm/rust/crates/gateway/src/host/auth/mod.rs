@@ -57,7 +57,7 @@ pub use key::Key;
 pub(crate) use models::{allowed_models, layers};
 use sign_in::Owed;
 pub use sign_in::UserRow;
-pub(crate) use sign_in::owed;
+pub(crate) use sign_in::{owed, team_join};
 pub use store::AuthStore;
 use store::Found;
 

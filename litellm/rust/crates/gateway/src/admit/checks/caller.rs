@@ -4,7 +4,7 @@ use litellm_gateway_auth_core::{Credential, Holder, Named, Team, Via, record::Pr
 
 use super::{Admit, Authentication, Reason, Refused, head::TEAM_HEADER};
 use crate::{
-    callbacks::budgets,
+    callbacks::{budgets, registration},
     host::{
         NativeRows,
         auth::{unserved, unserved_membership, unserved_org, unserved_project, unserved_user},
@@ -20,7 +20,8 @@ use crate::{
 /// that sends the team header also stays with Python, which reads that header after auth.
 /// A JWT whose caller belongs to a team or names a user is served, unless its team or its user
 /// holds a column nothing native reads yet, which it goes to Python over. A JWT that earned a
-/// team join goes to Python, which makes the join.
+/// team join is served and the join made natively, except under the Prometheus callback, whose
+/// team members gauge Python sets on the join.
 pub(super) fn caller(
     admit: &Admit,
     request: &Parts,
@@ -67,9 +68,8 @@ pub(super) fn caller(
                     .or_else(|| customer_claims(admit)),
                 Credential::Jwt { joins, .. } => customer_claims(admit)
                     .or_else(|| {
-                        joins
-                            .is_some()
-                            .then(|| Reason::new(Refused::Credential, "team_join"))
+                        (joins.is_some() && registration::PROMETHEUS.named(&admit.config) > 0)
+                            .then(|| Reason::new(Refused::Credential, "team_members_metric"))
                     })
                     .or_else(|| {
                         let column = unserved_held(&caller.affiliation.holder)?;

@@ -6,7 +6,8 @@
 //! links its SSO id, fills its email and under `user_id_upsert` creates it, like
 //! `get_user_object`, through the repository Python writes through. Authentication only reads
 //! the user (`found`), and the sign-in is made (`signed_in`) once the request is certain to be
-//! served here.
+//! served here, and so is the team join a JWT earned (`joined`), which evicts what it changed on
+//! every pod.
 
 use std::{
     future::Future,
@@ -15,10 +16,10 @@ use std::{
 };
 
 use litellm_auth_store::{
-    AliasMatch, EndUserDatabase, Error, KeyDatabase, OrganizationDatabase, ProjectDatabase,
-    SignedIn, TeamDatabase, TeamMembershipDatabase, UserDatabase,
+    AliasMatch, EndUserDatabase, Error, KeyDatabase, MemberAdded, OrganizationDatabase,
+    ProjectDatabase, SignedIn, TeamDatabase, TeamMembershipDatabase, UserDatabase,
 };
-use litellm_gateway_auth_core::{KeyHash, authn::jwt::MappedClaim};
+use litellm_gateway_auth_core::{KeyHash, authn::jwt::MappedClaim, identity::jwt::TeamJoin};
 use litellm_redis_store::{
     FromValue, IntoValue,
     auth_cache::{
@@ -26,11 +27,12 @@ use litellm_redis_store::{
         RestrictedEndUsers, Settings, TeamEntry, TeamMembershipEntry, TeamMembershipReservation,
         UserEntry,
     },
+    cache_invalidation::CacheInvalidation,
 };
 use litellm_repositories::{
-    Database, EndUserRepository, Inserted, JwtKeyMappingRepository, KeyRepository, NewUserDefaults,
-    ObjectPermissionRepository, OrganizationRepository, ProjectRepository, Side, SignIn,
-    TeamMembershipRepository, TeamRepository, UserRepository,
+    Database, EndUserRepository, Inserted, JwtKeyMappingRepository, KeyRepository, MemberBudget,
+    NewUserDefaults, ObjectPermissionRepository, OrganizationRepository, ProjectRepository, Side,
+    SignIn, TeamMembershipRepository, TeamRepository, UserRepository,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -67,6 +69,9 @@ pub struct AuthStore {
     /// Lets one request at a time load the restricted end-user ids (`_END_USER_REGISTRY_LOAD_LOCK`).
     restricted_ids_loading: Mutex<()>,
     lookup_deadline: Duration,
+    /// The channel a write's evictions reach every other pod on, when a coordination Redis
+    /// carries one.
+    evictions: Option<CacheInvalidation>,
 }
 
 /// What the store read of an end user.
@@ -108,6 +113,55 @@ impl AuthStore {
             end_users: EndUserDatabase::new(Arc::new(EndUserRepository::new(database))),
             restricted_ids_loading: Mutex::new(()),
             lookup_deadline: LOOKUP_DEADLINE,
+            evictions: None,
+        }
+    }
+
+    /// This store, with its evictions published on `channel` for every other pod.
+    pub fn with_evictions(self, channel: CacheInvalidation) -> Self {
+        Self {
+            evictions: Some(channel),
+            ..self
+        }
+    }
+
+    /// `team_member_add` as a `user` for a team with no member budget to resolve, which `admit`
+    /// makes once the request is certain to be served: the membership in one transaction, then
+    /// the team under its id and `team_alias`, its customer app, the user and both copies of the
+    /// membership evicted here and on every pod. `false` when the team or the user went away
+    /// before the write, or the write failed, so nothing was written.
+    pub async fn joined(&self, join: &TeamJoin, team_alias: Option<&str>) -> bool {
+        let added = self
+            .memberships
+            .add_member(&join.user_id, &join.team_id, MemberBudget::None)
+            .await;
+        match added {
+            Ok(MemberAdded::Added { .. }) => {
+                self.evict(&joined_keys(join, team_alias)).await;
+                true
+            }
+            Ok(MemberAdded::AlreadyMember) => true,
+            Ok(MemberAdded::TeamMissing | MemberAdded::UserMissing) => false,
+            Err(error) => {
+                tracing::warn!(
+                    error = %litellm_error::Report::new(&error),
+                    "a team join the request earned was not made"
+                );
+                false
+            }
+        }
+    }
+
+    /// `evict_and_broadcast`: dropped here and from Redis, then from every other pod's memory.
+    async fn evict(&self, keys: &[String]) {
+        if let Err(error) = self.cache.delete(keys).await {
+            tracing::warn!(
+                error = %litellm_error::Report::new(&error),
+                "an object a write changed was not evicted"
+            );
+        }
+        if let Some(evictions) = &self.evictions {
+            evictions.broadcast_evictions(keys).await;
         }
     }
 
@@ -543,6 +597,33 @@ fn usable(cached: RestrictedEndUsers) -> Option<Vec<String>> {
     }
 }
 
+/// The keys `team_member_add` evicts once it added `join`'s user: `delete_cache_team_object`'s,
+/// the user's, and `invalidate_team_member_spend_state`'s two copies of the membership.
+fn joined_keys(join: &TeamJoin, team_alias: Option<&str>) -> Vec<String> {
+    let TeamJoin { user_id, team_id } = join;
+    [
+        Some(AuthObject::Team(team_id.clone())),
+        team_alias.map(|alias| AuthObject::TeamAlias(alias.to_owned())),
+        Some(AuthObject::CustomerApp {
+            resource_type: "team".to_owned(),
+            resource_id: team_id.clone(),
+        }),
+        Some(AuthObject::User(user_id.clone())),
+        Some(AuthObject::TeamMembership {
+            team_id: team_id.clone(),
+            user_id: user_id.clone(),
+        }),
+        Some(AuthObject::TeamMembershipReservation {
+            user_id: user_id.clone(),
+            team_id: team_id.clone(),
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|object| object.key())
+    .collect()
+}
+
 fn object(hash: &KeyHash) -> AuthObject {
     AuthObject::Key(hash.as_str().to_owned())
 }
@@ -623,6 +704,61 @@ mod tests {
         let cached = read().await;
 
         assert_eq!((from_database, cached), (member, member));
+    }
+
+    /// A join writes the membership and evicts every copy it changed, so the next read of the
+    /// team, by id or alias, of the membership and of the user comes from the database.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_team_join_evicts_what_it_changed() {
+        let held = Held::start().await;
+        held.insert_named(
+            "LiteLLM_TeamTable",
+            &json!({"team_id": "team-1", "team_alias": "alpha"}),
+        )
+        .await;
+        held.insert_named("LiteLLM_UserTable", &json!({"user_id": "user-1"}))
+            .await;
+        let store = store(&held);
+        let read = async || {
+            let listed = |team: Option<TeamEntry>| {
+                team.is_some_and(|team| {
+                    team.members_with_roles
+                        .iter()
+                        .any(|member| member.user_id.as_deref() == Some("user-1"))
+                })
+            };
+            let by_alias = match store.team_by_alias("alpha").await.unwrap() {
+                AliasMatch::Found(team) => Some(team),
+                AliasMatch::Absent | AliasMatch::Ambiguous => None,
+            };
+            let user_teams = match store.found(&SignIn::by_id("user-1")).await.unwrap() {
+                Found::Settled(user) | Found::Owing(user) => user.teams,
+                Found::Absent => Vec::new(),
+            };
+            (
+                listed(store.team("team-1").await.unwrap()),
+                listed(by_alias),
+                store
+                    .team_membership("user-1", "team-1")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                user_teams,
+            )
+        };
+        let join = TeamJoin {
+            user_id: "user-1".to_owned(),
+            team_id: "team-1".to_owned(),
+        };
+
+        let before = read().await;
+        let joined = store.joined(&join, Some("alpha")).await;
+        let after = read().await;
+
+        assert_eq!(before, (false, false, false, Vec::<String>::new()));
+        assert!(joined);
+        assert_eq!(after, (true, true, true, vec!["team-1".to_owned()]));
     }
 
     #[rstest]
