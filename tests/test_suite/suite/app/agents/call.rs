@@ -1217,14 +1217,16 @@ async fn settlement_total_equals_the_sum_of_events_for_a_bridged_agent() {
 
         let total: Money = items
             .iter()
-            .fold(Money::ZERO, |sum, item| sum + item.cost.total);
+            .try_fold(Money::ZERO, |sum, item| sum.checked_add(item.cost.total))
+            .unwrap();
         assert_eq!(total, Money::new(dec("0.25")));
         for item in &items {
             let lines: Money = item
                 .cost
                 .lines
                 .iter()
-                .fold(Money::ZERO, |sum, line| sum + line.amount);
+                .try_fold(Money::ZERO, |sum, line| sum.checked_add(line.amount))
+                .unwrap();
             assert_eq!(
                 lines, item.cost.total,
                 "an event's lines add up to its total"

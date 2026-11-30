@@ -757,6 +757,75 @@ async fn post_call_pipeline_on_a_stream_waits_for_the_full_response_by_default()
 }
 
 #[tokio::test]
+async fn secret_split_across_chunks_is_blocked_in_buffered_mode() {
+    let blocker = open_guard(1, "probe_block", Behavior::BlockOnSecret);
+    let plugin = plugin_of(
+        pipeline(PipelineMode::PostCall, vec![step("pii")]),
+        &[("pii", &blocker)],
+    );
+    let buffered = PluginBinding {
+        full_buffer_limit: Some(4096),
+        ..plugin.binding()
+    };
+    let chain = PluginChain::new(vec![buffered], true)
+        .expect("a stream with a buffer limit can run a post_call pipeline");
+    let ctx = context("hi");
+
+    let (head, tail) = SECRET.split_at(SECRET.len() / 2);
+    let chunks = [format!("the {head}"), format!("{tail} is out")];
+    for chunk in &chunks {
+        assert!(
+            chain.post_call(&ctx, answer(chunk)).await.is_ok(),
+            "neither chunk holds the secret on its own: {chunk}"
+        );
+    }
+    let whole = chunks.concat();
+    match chain.post_call(&ctx, answer(&whole)).await {
+        Err(PluginRejection::Rejected { code, .. }) => assert_eq!(code, BLOCKED_CODE),
+        other => panic!("the buffered response must be blocked, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn buffered_post_call_modify_response_ends_the_call_with_a_content_filter_block() {
+    let blocker = open_guard(1, "probe_block", Behavior::BlockOnSecret);
+    let plugin = plugin_of(
+        pipeline(
+            PipelineMode::PostCall,
+            vec![Step {
+                on_fail: Action::ModifyResponse,
+                modify_response_message: Some("Sorry, I cannot help with that.".to_owned()),
+                ..step("pii")
+            }],
+        ),
+        &[("pii", &blocker)],
+    );
+    let buffered = PluginBinding {
+        full_buffer_limit: Some(4096),
+        ..plugin.binding()
+    };
+    let chain = PluginChain::new(vec![buffered], true).unwrap();
+    let ctx = context("hi");
+
+    assert!(chain.post_call(&ctx, answer("all good")).await.is_ok());
+    let refused = chain
+        .post_call(&ctx, answer(&format!("the {SECRET}")))
+        .await;
+    let Err(PluginRejection::Rejected {
+        status,
+        code,
+        detail: Some(RejectDetail::GuardrailBlocked(blocked)),
+        ..
+    }) = refused
+    else {
+        panic!("a modify_response verdict is a rejection, never a clean pass: {refused:?}");
+    };
+    assert_eq!((status, code.as_str()), (400, BLOCKED_CODE));
+    assert_eq!(blocked.presentation, BlockPresentation::ContentFilter);
+    assert_eq!(blocked.public_reason(), "Sorry, I cannot help with that.");
+}
+
+#[tokio::test]
 async fn post_call_pipeline_checks_the_complete_response() {
     let blocker = open_guard(1, "probe_block", Behavior::BlockOnSecret);
     let plugin = plugin_of(
