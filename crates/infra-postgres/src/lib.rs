@@ -65,5 +65,6 @@ pub mod skills;
 pub mod snapshot;
 pub mod spec_attestations;
 pub mod team_deks;
+pub mod admin_tenancy;
 pub mod tenancy;
 pub mod workflows;
