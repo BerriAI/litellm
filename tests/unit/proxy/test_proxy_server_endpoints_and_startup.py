@@ -878,8 +878,15 @@ def test_ui_extensionless_route_requires_restructure(tmp_path):
     assert "login" in response.text
 
 
-def test_admin_ui_export_serves_nested_extensionless_routes():
-    out_dir = Path(litellm.__file__).parent / "proxy" / "_experimental" / "out"
+def test_admin_ui_export_serves_nested_extensionless_routes(tmp_path: Path):
+    out_dir = tmp_path / "out"
+    (out_dir / "_next").mkdir(parents=True)
+    (out_dir / "index.html").write_text("<html>Dashboard</html>")
+    callback_html = out_dir / "mcp" / "oauth" / "callback.html"
+    callback_html.parent.mkdir(parents=True)
+    callback_html.write_text("<html>MCP OAuth callback</html>")
+    proxy_server_module._restructure_ui_html_files(str(out_dir))
+
     assert out_dir.is_dir(), f"missing UI export at {out_dir}"
 
     nested_html_offenders = [
