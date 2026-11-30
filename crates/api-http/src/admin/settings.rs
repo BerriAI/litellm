@@ -118,17 +118,11 @@ async fn put_value<Au: AdminAuthority, S: SettingsFlows>(
 ) -> Result<Response, AdminError> {
     let (parts, body) = req.into_parts();
     let value: Value = json_body(&parts.headers, body).await?;
-    let version = st
+    let stored = st
         .service
         .put(&caller.actor, ns, &value, if_match.0)
         .await?;
-    Ok(view(
-        ns,
-        &SettingView {
-            value: litellm_app::admin::settings::validated(ns, &value)?,
-            version,
-        },
-    ))
+    Ok(view(ns, &stored))
 }
 
 async fn write<Au: AdminAuthority, S: SettingsFlows>(

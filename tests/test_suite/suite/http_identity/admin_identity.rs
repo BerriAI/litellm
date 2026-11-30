@@ -319,6 +319,7 @@ impl AdminRig {
             litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
             UlidGen,
             gate(),
+            30,
         ));
         let settings_routes = litellm_api_http::admin::settings::router(
             admin_auth.clone(),
