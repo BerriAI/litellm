@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use futures_util::Stream;
 use futures_util::stream;
 use litellm_domain::sandbox::harness_wire::{HarnessEventWire, StopReason};
+use litellm_util::secret::SecretValue;
 use nix::unistd::Pid;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
@@ -32,6 +33,7 @@ const EVENT_QUEUE: usize = 1024;
 const NOFILE: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 const REAP_EXTRA: Duration = Duration::from_secs(5);
+const MIN_REDACTED_SECRET_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LimitSpec {
@@ -49,7 +51,10 @@ pub struct LocalLauncher {
 }
 
 impl LocalLauncher {
-    pub fn new(bin_dirs: &[PathBuf], helper: Option<&PathBuf>) -> Result<LocalLauncher, HarnessError> {
+    pub fn new(
+        bin_dirs: &[PathBuf],
+        helper: Option<&PathBuf>,
+    ) -> Result<LocalLauncher, HarnessError> {
         let helper = match helper {
             Some(path) => path.clone(),
             None => std::env::current_exe().map_err(|e| HarnessError::Io(e.to_string()))?,
@@ -178,7 +183,11 @@ impl HarnessTurn {
     }
 }
 
-async fn emit(tx: &mpsc::Sender<HarnessEventWire>, cancel: &CancellationToken, event: HarnessEventWire) {
+async fn emit(
+    tx: &mpsc::Sender<HarnessEventWire>,
+    cancel: &CancellationToken,
+    event: HarnessEventWire,
+) {
     if tx.send(event).await.is_err() {
         cancel.cancel();
     }
@@ -303,15 +312,17 @@ async fn drive(spec: TurnSpec, cancel: CancellationToken, tx: mpsc::Sender<Harne
         }
         None => {}
     }
-    if let Some(message) = &error_text {
-        tracing::warn!(reason = %message, "harness turn ended with a runtime error");
+    if error_text.is_some() {
+        tracing::warn!(stop = ?stop, "harness turn ended with a runtime error");
     }
     let after = snapshot_of(root.clone()).await;
     let changes = {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || workspace::file_changes(&root, &before, &after, &contents))
-            .await
-            .unwrap_or_default()
+        tokio::task::spawn_blocking(move || {
+            workspace::file_changes(&root, &before, &after, &contents)
+        })
+        .await
+        .unwrap_or_default()
     };
     for change in changes {
         emit(&tx, &cancel, change).await;
@@ -342,6 +353,16 @@ async fn drive(spec: TurnSpec, cancel: CancellationToken, tx: mpsc::Sender<Harne
     .await;
 }
 
+fn redact_secrets(mut message: String, env: &[(String, SecretValue)]) -> String {
+    for (_, value) in env {
+        let secret = value.expose();
+        if secret.len() >= MIN_REDACTED_SECRET_LEN {
+            message = message.replace(secret, "[REDACTED]");
+        }
+    }
+    message
+}
+
 type SharedStdin = Arc<tokio::sync::Mutex<Option<ChildStdin>>>;
 
 async fn write_line(stdin: &SharedStdin, line: String) {
@@ -357,7 +378,10 @@ async fn stop_process(pgid: Option<Pid>, mut child: Child, grace: Duration) {
     if let Some(pgid) = pgid {
         terminate_group(pgid, grace).await;
     }
-    if tokio::time::timeout(grace + REAP_EXTRA, child.wait()).await.is_err() {
+    if tokio::time::timeout(grace + REAP_EXTRA, child.wait())
+        .await
+        .is_err()
+    {
         tracing::warn!("a harness process did not exit after SIGKILL");
     }
 }
@@ -421,13 +445,14 @@ async fn run_process(
     grace: Duration,
     max_line: usize,
 ) -> ProducerResult {
-    let mut child = match turn
-        .launcher
-        .spawn(&turn.plan, &turn.limits, &turn.cwd, &turn.home, &turn.tmp)
-    {
-        Ok(child) => child,
-        Err(e) => return failed(e.to_string()),
-    };
+    let mut child =
+        match turn
+            .launcher
+            .spawn(&turn.plan, &turn.limits, &turn.cwd, &turn.home, &turn.tmp)
+        {
+            Ok(child) => child,
+            Err(e) => return failed(e.to_string()),
+        };
     let pgid = pgid_of(&child);
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -508,7 +533,10 @@ async fn run_process(
     }
     let lines = tail.lock().unwrap_or_else(PoisonError::into_inner).lines();
     ProducerResult {
-        text: turn.state.finish(code, &lines),
+        text: turn
+            .state
+            .finish(code, &lines)
+            .map_err(|message| redact_secrets(message, &turn.plan.env)),
         native_session_id: turn.state.native_session_id(),
     }
 }
