@@ -1,0 +1,24 @@
+[package]
+name = "litellm-infra-guardrails-cloud"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+litellm-util.workspace = true
+litellm-infra-cloud-auth.workspace = true
+litellm-infra-guardrails-core.workspace = true

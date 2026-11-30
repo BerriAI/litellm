@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO guardrail_rollups (day, subject_kind, subject_id, org_id, team_id, decision, count)\n             VALUES ('2026-02-10', 'guardrail', gen_random_uuid(), $1, $2, 'success', 7)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "61bada1126fdb4c3c20cd1f07db5382ee6080dfca3568f0844eeb847a6aa89e1"
+}

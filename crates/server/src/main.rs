@@ -5,11 +5,14 @@
 
 mod cli;
 mod config;
+mod guardrail_registry_gen;
 mod hot_reload;
 mod identity_wiring;
 mod p4_wiring;
+mod p8_wiring;
 mod p9_wiring;
 mod providers;
+mod registry_gen;
 mod signals;
 mod startup;
 

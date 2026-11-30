@@ -762,3 +762,44 @@ fn the_workspace_passes_the_p8_guards() {
     let violations = p8_guards::run(&workspace_root()).unwrap();
     assert_eq!(violations, vec![]);
 }
+
+#[test]
+fn p8_guards_keep_the_external_key_store_out_of_authentication() {
+    let source = |path: &str, content: &str| SourceFile {
+        path: path.to_owned(),
+        content: content.to_owned(),
+    };
+    let violating = [
+        source(
+            "crates/app/src/auth/cache.rs",
+            "let w: &dyn SecretWriter = writer;",
+        ),
+        source(
+            "crates/infra-postgres/src/auth.rs",
+            "use litellm_ports::key_storage::KeyStorageRepo;",
+        ),
+        source(
+            "crates/app/src/auth/mod.rs",
+            "fn f(r: &impl SecretResolver) {}",
+        ),
+    ];
+    let found = p8_guards::check(&violating);
+    assert_eq!(found.len(), violating.len(), "{found:?}");
+    assert!(found.iter().all(|violation| violation.rule == "R2"));
+
+    let clean = [
+        source(
+            "crates/app/src/auth/mod.rs",
+            "// the SecretWriters module is elsewhere",
+        ),
+        source(
+            "crates/app/src/admin/key_storage.rs",
+            "use litellm_ports::secrets::SecretWriter;",
+        ),
+        source(
+            "crates/infra-postgres/src/key_storage.rs",
+            "use litellm_ports::key_storage::KeyStorageRepo;",
+        ),
+    ];
+    assert_eq!(p8_guards::check(&clean), vec![]);
+}

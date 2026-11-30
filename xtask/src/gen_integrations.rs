@@ -75,6 +75,10 @@ pub struct DriverEntry {
     pub license_feature: Option<String>,
     #[serde(default)]
     pub default_api_base: Option<String>,
+    /// The driver this entry is a preset of: its own registered name and license feature, the
+    /// behaviour of the driver it names.
+    #[serde(default)]
+    pub preset_of: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -161,6 +165,29 @@ fn variant_of(id: &str) -> String {
         .collect()
 }
 
+fn check_preset(entry: &DriverEntry, all: &[DriverEntry]) -> Result<(), XtaskError> {
+    let Some(base) = &entry.preset_of else {
+        return Ok(());
+    };
+    if entry.license_feature.is_none() {
+        return Err(invalid(
+            &entry.id,
+            "a preset exists to carry its own license feature",
+        ));
+    }
+    match all.iter().find(|other| &other.id == base) {
+        Some(target) if target.preset_of.is_none() => Ok(()),
+        Some(_) => Err(invalid(
+            &entry.id,
+            "a preset cannot be a preset of a preset",
+        )),
+        None => Err(invalid(
+            &entry.id,
+            &format!("preset_of `{base}` is not a registered driver"),
+        )),
+    }
+}
+
 pub fn parse_manifest(src: &str) -> Result<Manifest, XtaskError> {
     let manifest: Manifest =
         toml::from_str(src).map_err(|err| XtaskError::Manifest(err.to_string()))?;
@@ -185,6 +212,9 @@ pub fn parse_manifest(src: &str) -> Result<Manifest, XtaskError> {
                 "id collides with another driver's enum variant",
             ));
         }
+    }
+    for entry in &manifest.driver {
+        check_preset(entry, &manifest.driver)?;
     }
     Ok(manifest)
 }

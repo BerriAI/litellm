@@ -567,6 +567,57 @@ fn missing(s: KeyScope) -> Decision {
 )]
 #[case::int_key_scope(api_key(&[KeyScope::Inference], Some(user(ME)), vec![grant(Role::OrgAdmin, RoleScope::Org(org(1)))]), Action::Read(R::Integrations), in_org(1), missing(KeyScope::AdminRead))]
 #[case::int_key_read_only(api_key(&[KeyScope::AdminRead], Some(user(ME)), vec![grant(Role::OrgAdmin, RoleScope::Org(org(1)))]), Action::Write(R::Integrations), in_org(1), missing(KeyScope::AdminWrite))]
+// guardrails (§8.22.6): platform and org admins write, the platform viewer reads, nobody below
+#[case::gr_pa_global(
+    platform(Role::PlatformAdmin),
+    Action::Write(R::Guardrails),
+    global(),
+    ALLOW
+)]
+#[case::gr_pv_read(
+    platform(Role::PlatformViewer),
+    Action::Read(R::Guardrails),
+    global(),
+    ALLOW
+)]
+#[case::gr_pv_write(
+    platform(Role::PlatformViewer),
+    Action::Write(R::Guardrails),
+    in_org(1),
+    NOT_PERMITTED
+)]
+#[case::gr_billing_read(
+    platform(Role::BillingAdmin),
+    Action::Read(R::Guardrails),
+    in_org(1),
+    NOT_PERMITTED
+)]
+#[case::gr_oa_own_org(org_admin(1), Action::Write(R::Guardrails), in_org(1), ALLOW)]
+#[case::gr_oa_other_org(org_admin(1), Action::Read(R::Guardrails), in_org(2), NOT_PERMITTED)]
+#[case::gr_oa_global_write(org_admin(1), Action::Write(R::Guardrails), global(), NOT_PERMITTED)]
+#[case::gr_ta_read(
+    team_role(Role::TeamAdmin, 1),
+    Action::Read(R::Guardrails),
+    in_team(1, 1),
+    NOT_PERMITTED
+)]
+#[case::gr_member_read(
+    team_role(Role::Member, 1),
+    Action::Read(R::Guardrails),
+    in_team(1, 1),
+    NOT_PERMITTED
+)]
+#[case::gr_key_scope(api_key(&[KeyScope::GuardrailsApply], Some(user(ME)), vec![grant(Role::OrgAdmin, RoleScope::Org(org(1)))]), Action::Read(R::Guardrails), in_org(1), missing(KeyScope::AdminRead))]
+#[case::gr_review_platform_admin(
+    platform(Role::PlatformAdmin),
+    Action::ReviewGuardrail,
+    in_org(1),
+    ALLOW
+)]
+#[case::gr_review_org_admin(org_admin(1), Action::ReviewGuardrail, in_org(1), NOT_PERMITTED)]
+#[case::gr_review_key_needs_its_own_scope(api_key(&[KeyScope::AdminWrite], Some(user(ME)), vec![grant(Role::PlatformAdmin, RoleScope::Platform)]), Action::ReviewGuardrail, in_org(1), missing(KeyScope::GuardrailsReview))]
+#[case::gr_review_key_with_scope_and_role(api_key(&[KeyScope::GuardrailsReview], Some(user(ME)), vec![grant(Role::PlatformAdmin, RoleScope::Platform)]), Action::ReviewGuardrail, in_org(1), ALLOW)]
+#[case::gr_review_key_scope_without_role(api_key(&[KeyScope::GuardrailsReview], Some(user(ME)), vec![grant(Role::OrgAdmin, RoleScope::Org(org(1)))]), Action::ReviewGuardrail, in_org(1), NOT_PERMITTED)]
 fn authorize_table(
     #[case] subject: Subject,
     #[case] action: Action,
@@ -668,6 +719,7 @@ fn key_scopes_round_trip_their_persisted_names() {
         (KeyScope::AdminRead, "admin:read"),
         (KeyScope::AdminWrite, "admin:write"),
         (KeyScope::GuardrailsApply, "guardrails:apply"),
+        (KeyScope::GuardrailsReview, "guardrails:review"),
         (KeyScope::WorkflowsWrite, "workflows:write"),
         (KeyScope::KeyClaimSelf, "key:claim_self"),
     ];

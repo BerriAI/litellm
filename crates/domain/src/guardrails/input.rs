@@ -169,7 +169,7 @@ pub fn is_credential_name(name: &str) -> bool {
 
 /// Instance parameters the framework reads for every driver (scan scope, routing and billing
 /// switches), which a driver's own configuration parser must leave alone.
-pub const FRAMEWORK_PARAMS: [&str; 14] = [
+pub const FRAMEWORK_PARAMS: [&str; 17] = [
     "latest_role_message_only",
     "only_scan_new_messages",
     "skip_system_message",
@@ -184,6 +184,9 @@ pub const FRAMEWORK_PARAMS: [&str; 14] = [
     "sticky_session_routing",
     "in_spend",
     "data_categories",
+    "stream_holdback_chars",
+    "sampling_rate",
+    "scan_descriptions",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -342,12 +345,32 @@ pub fn apply_oversize(mut input: GuardrailInput, scope: &ScanScope) -> OversizeO
         OnOversize::Skip => OversizeOutcome::Skipped { unscanned_chars },
         OnOversize::EvaluatePrefix => {
             input.texts = truncate_texts(std::mem::take(&mut input.texts), max);
+            input.structured_messages = input
+                .structured_messages
+                .take()
+                .map(|messages| truncate_messages(messages, max));
             OversizeOutcome::Prefix {
                 input,
                 unscanned_chars,
             }
         }
     }
+}
+
+fn truncate_messages(messages: Vec<Message>, mut budget: usize) -> Vec<Message> {
+    let mut kept = Vec::with_capacity(messages.len());
+    for mut message in messages {
+        if budget == 0 {
+            break;
+        }
+        let chars = message.text.chars().count();
+        if chars > budget {
+            message.text = message.text.chars().take(budget).collect();
+        }
+        budget = budget.saturating_sub(chars);
+        kept.push(message);
+    }
+    kept
 }
 
 fn truncate_texts(texts: Vec<TextRef>, mut budget: usize) -> Vec<TextRef> {

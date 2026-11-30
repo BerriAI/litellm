@@ -75,6 +75,22 @@ pub struct Planned {
     pub closed: bool,
 }
 
+/// `planned` plus the open day of `now` when the plan does not hold it: a manual run always exports
+/// the day in progress again.
+pub fn with_open_day(now: Timestamp, mut planned: Vec<Planned>) -> Vec<Planned> {
+    let start = day_start(now);
+    if planned.iter().all(|p| p.window.start != start) {
+        planned.push(Planned {
+            window: DayWindow {
+                start,
+                end: plus(start, DAY),
+            },
+            closed: false,
+        });
+    }
+    planned
+}
+
 fn day_start(at: Timestamp) -> Timestamp {
     at.to_zoned(TimeZone::UTC)
         .start_of_day()

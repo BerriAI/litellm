@@ -146,6 +146,7 @@ struct IntegrationFamilies {
 pub(crate) struct ServiceFamilies {
     cooldowns: CounterVec,
     k8s_pods: GaugeVec,
+    spend_capture_rate: GaugeVec,
     k8s_dns_errors: Counter,
     deployments: DeploymentFamilies,
     guardrails: GuardrailFamilies,
@@ -175,6 +176,12 @@ impl ServiceFamilies {
                 "lgw_k8s_pods",
                 "Pods the last DNS lookup of a K8s Service deployment found.",
                 &["deployment"],
+            )?,
+            spend_capture_rate: gauge(
+                registry,
+                "litellm_spend_capture_rate",
+                "Spend the gateway captured as a share of the provider bill on the last checked day.",
+                &["provider"],
             )?,
             k8s_dns_errors: plain_counter(
                 registry,
@@ -399,6 +406,21 @@ impl ServiceMetrics for MetricsRegistry {
             .k8s_pods
             .with_label_values(&[deployment])
             .set(f64::from(pods));
+    }
+
+    fn spend_capture_rate(&self, provider: &str, ratio: Option<f64>) {
+        match ratio {
+            Some(ratio) => self
+                .service
+                .spend_capture_rate
+                .with_label_values(&[provider])
+                .set(ratio),
+            None => {
+                if let Err(error) = self.service.spend_capture_rate.remove_label_values(&[provider]) {
+                    tracing::debug!(%error, provider, "capture rate series was not present");
+                }
+            }
+        }
     }
 
     fn k8s_dns_error(&self) {

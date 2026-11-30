@@ -17,6 +17,7 @@ fn permissive() -> LoggingPolicy {
         redact_identity: false,
         header_allowlist: vec!["user-agent".to_owned(), "x-litellm-*".to_owned()],
         allow_request_override: true,
+        allow_request_disable: true,
     }
 }
 
@@ -35,6 +36,7 @@ fn strict() -> LoggingPolicy {
         redact_identity: true,
         header_allowlist: vec!["user-agent".to_owned(), "x-custom".to_owned()],
         allow_request_override: false,
+        allow_request_disable: false,
     }
 }
 

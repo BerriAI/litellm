@@ -1,6 +1,8 @@
 //! The single usage event type (§6.4): the source of both the `spend_events`
 //! row and the `event_outbox(kind = usage)` metadata.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::billing::{
@@ -8,7 +10,8 @@ use crate::billing::{
 };
 use crate::cost::version::PriceVersion;
 use crate::ids::{
-    AgentId, ApiKeyId, EndUserId, EventId, OperationId, OrgId, ProjectId, RequestId, TeamId, UserId,
+    AgentId, ApiKeyId, EndUserId, EventId, IntegrationId, OperationId, OrgId, ProjectId, RequestId,
+    TeamId, UserId,
 };
 use crate::money::Money;
 use crate::resource::ResourceRef;
@@ -71,6 +74,43 @@ pub struct UsageEvent {
     pub agent_target_id: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_billing_id: Option<AgentId>,
+    /// What the request asked of the destinations that receive this event; `None` when it asked
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<EventControls>,
+}
+
+/// The request-level logging controls that survive the policy and licence checks (§8.19.5,
+/// §8.19.8): the destinations the request is left out of, and the content it masks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventControls {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_log: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled: BTreeSet<IntegrationId>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mask_input: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mask_output: bool,
+}
+
+impl EventControls {
+    /// What an operation row stores (`None` when the request asked nothing). A stored value that
+    /// cannot be read is treated as a request not to log: it can only ever tighten.
+    pub fn from_stored(stored: Option<serde_json::Value>) -> Option<EventControls> {
+        stored.map(|value| {
+            serde_json::from_value(value).unwrap_or_else(|_| EventControls {
+                no_log: true,
+                ..EventControls::default()
+            })
+        })
+    }
+
+    /// Whether the request leaves the destination `id` out.
+    pub fn disables(&self, id: IntegrationId) -> bool {
+        self.no_log || self.disabled.contains(&id)
+    }
 }
 
 /// The W3C trace context a request arrived with: its trace id and the span id of the caller's

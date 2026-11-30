@@ -47,5 +47,208 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["cel_rule"],
         Arc::new(litellm_infra_guardrails_local::cel::CelRuleDriver::new()),
     )?;
+    let registry = registry.register(
+        &["prompt_injection_heuristic"],
+        Arc::new(
+            litellm_infra_guardrails_local::prompt_injection::PromptInjectionHeuristicDriver::new(),
+        ),
+    )?;
+    let registry = registry.register(
+        &["sensitive_data_routing"],
+        Arc::new(
+            litellm_infra_guardrails_local::sensitive_routing::SensitiveDataRoutingDriver::new(),
+        ),
+    )?;
+    let registry = registry.register(
+        &["litellm_content_filter"],
+        Arc::new(litellm_infra_guardrails_local::content_filter::ContentFilterDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["banned_keywords"],
+        Arc::new(litellm_infra_guardrails_local::content_filter::BannedKeywordsDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["bedrock"],
+        Arc::new(litellm_infra_guardrails_cloud::bedrock::BedrockDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["azure/text_moderations", "azure_content_safety"],
+        Arc::new(litellm_infra_guardrails_cloud::azure_text::AzureTextModerationDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["azure/prompt_shield"],
+        Arc::new(
+            litellm_infra_guardrails_cloud::azure_prompt_shield::AzurePromptShieldDriver::new(),
+        ),
+    )?;
+    let registry = registry.register(
+        &["model_armor"],
+        Arc::new(litellm_infra_guardrails_cloud::model_armor::ModelArmorDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["google_text_moderation"],
+        Arc::new(litellm_infra_guardrails_cloud::google_text::GoogleTextModerationDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["microsoft_purview"],
+        Arc::new(litellm_infra_guardrails_cloud::purview::MicrosoftPurviewDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["aporia", "aporia_prompt_injection"],
+        Arc::new(litellm_infra_guardrails_saas::aporia::AporiaDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["dynamoai"],
+        Arc::new(litellm_infra_guardrails_saas::dynamoai::DynamoAiDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["lakera_v2"],
+        Arc::new(litellm_infra_guardrails_saas::lakera_v2::LakeraV2Driver::new()),
+    )?;
+    let registry = registry.register(
+        &["grayswan"],
+        Arc::new(litellm_infra_guardrails_saas::grayswan::GraySwanDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["promptguard"],
+        Arc::new(litellm_infra_guardrails_saas::promptguard::PromptGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["qualifire"],
+        Arc::new(litellm_infra_guardrails_saas::qualifire::QualifireDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["enkryptai"],
+        Arc::new(litellm_infra_guardrails_saas::enkryptai::EnkryptAiDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["akto"],
+        Arc::new(litellm_infra_guardrails_saas::akto::AktoDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["repelloai"],
+        Arc::new(litellm_infra_guardrails_saas::repello::RepelloDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["cisco_ai_defense"],
+        Arc::new(litellm_infra_guardrails_saas::cisco::CiscoAiDefenseDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["panw_prisma_airs"],
+        Arc::new(litellm_infra_guardrails_saas::panw::PanwPrismaAirsDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["presidio"],
+        Arc::new(litellm_infra_guardrails_saas::presidio::PresidioDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["guardrails_ai"],
+        Arc::new(litellm_infra_guardrails_saas::guardrails_ai::GuardrailsAiDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["ibm_guardrails"],
+        Arc::new(litellm_infra_guardrails_saas::ibm::IbmGuardrailsDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["llm_guard", "llmguard_moderations"],
+        Arc::new(litellm_infra_guardrails_saas::llm_guard::LlmGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["compresr"],
+        Arc::new(litellm_infra_guardrails_saas::compresr::CompresrDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["typesafe"],
+        Arc::new(litellm_infra_guardrails_saas::typesafe::TypesafeDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["headroom"],
+        Arc::new(litellm_infra_guardrails_saas::headroom::HeadroomDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["llm_as_a_judge"],
+        Arc::new(litellm_infra_guardrails_local::llm_judge::LlmAsAJudgeDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["semantic_guard"],
+        Arc::new(litellm_infra_guardrails_local::semantic_guard::SemanticGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["decision_model"],
+        Arc::new(litellm_infra_guardrails_local::decision_model::DecisionModelDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["llama_guard", "llamaguard_moderations"],
+        Arc::new(litellm_infra_guardrails_local::llama_guard::LlamaGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["openai_moderation"],
+        Arc::new(litellm_infra_guardrails_saas::openai_moderation::OpenAiModerationDriver::new()),
+    )?;
+    let registry = registry.register(&["openai_moderations"], Arc::new(litellm_infra_guardrails_saas::openai_moderation::OpenAiModerationsEnterpriseDriver::new()))?;
+    let registry = registry.register(
+        &["conduct"],
+        Arc::new(litellm_infra_guardrails_saas::conduct::ConductDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["onyx"],
+        Arc::new(litellm_infra_guardrails_saas::onyx::OnyxDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["airia"],
+        Arc::new(litellm_infra_guardrails_saas::airia::AiriaDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["ovalix"],
+        Arc::new(litellm_infra_guardrails_saas::ovalix::OvalixDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["noma_v2"],
+        Arc::new(litellm_infra_guardrails_saas::noma_v2::NomaV2Driver::new()),
+    )?;
+    let registry = registry.register(
+        &["zscaler_ai_guard"],
+        Arc::new(litellm_infra_guardrails_saas::zscaler_ai_guard::ZscalerAiGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["singulr"],
+        Arc::new(litellm_infra_guardrails_saas::singulr::SingulrDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["alice"],
+        Arc::new(litellm_infra_guardrails_saas::alice::AliceDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["xecguard"],
+        Arc::new(litellm_infra_guardrails_saas::xecguard::XecGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["vigil_guard"],
+        Arc::new(litellm_infra_guardrails_saas::vigil_guard::VigilGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["prompt_security"],
+        Arc::new(litellm_infra_guardrails_saas::prompt_security::PromptSecurityDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["pillar"],
+        Arc::new(litellm_infra_guardrails_saas::pillar::PillarDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["lasso"],
+        Arc::new(litellm_infra_guardrails_saas::lasso::LassoDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["hiddenlayer"],
+        Arc::new(litellm_infra_guardrails_saas::hiddenlayer::HiddenLayerDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["rubrik"],
+        Arc::new(litellm_infra_guardrails_saas::rubrik::RubrikDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["straiker"],
+        Arc::new(litellm_infra_guardrails_saas::straiker::StraikerDriver::new()),
+    )?;
     Ok(registry)
 }

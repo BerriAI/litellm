@@ -46,17 +46,20 @@ pub enum PartitionedTable {
     EventLog,
     /// `event_payloads`, partitioned on `event_day` (`date`).
     EventPayloads,
+    /// `guardrail_results`, partitioned on `created_at` (`timestamptz`); dropped by retention days.
+    GuardrailResults,
 }
 
 impl PartitionedTable {
     /// Every partitioned table; partitions of each are created ahead (`spend_events` is dropped
     /// by retention months, the archive carries the tombstone fence, §8.7.1, and the event log
     /// tables are dropped only once every destination cursor passed them, §8.19.3).
-    pub const ALL: [PartitionedTable; 4] = [
+    pub const ALL: [PartitionedTable; 5] = [
         PartitionedTable::SpendEvents,
         PartitionedTable::BillingArchive,
         PartitionedTable::EventLog,
         PartitionedTable::EventPayloads,
+        PartitionedTable::GuardrailResults,
     ];
 
     /// The parent table name; partitions are named `<name>_pYYYYMM` or `<name>_pYYYYMMDD`.
@@ -66,12 +69,15 @@ impl PartitionedTable {
             PartitionedTable::BillingArchive => "billing_operations_archive",
             PartitionedTable::EventLog => "event_log",
             PartitionedTable::EventPayloads => "event_payloads",
+            PartitionedTable::GuardrailResults => "guardrail_results",
         }
     }
 
     pub fn granularity(&self) -> Granularity {
         match self {
-            PartitionedTable::SpendEvents | PartitionedTable::BillingArchive => Granularity::Month,
+            PartitionedTable::SpendEvents
+            | PartitionedTable::BillingArchive
+            | PartitionedTable::GuardrailResults => Granularity::Month,
             PartitionedTable::EventLog | PartitionedTable::EventPayloads => Granularity::Day,
         }
     }

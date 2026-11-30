@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_name AS \"job_name!\", consecutive_failures AS \"failures!\"\n                     FROM job_runs\n                    WHERE consecutive_failures >= $1\n                    ORDER BY job_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "failures!",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "73e4d7e602420c497108904668680169593cd33405c4b706fac8dbad923857e8"
+}

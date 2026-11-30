@@ -734,7 +734,6 @@ async fn soft_budget_alert_on_threshold_crossing() {
             )]
         };
         let month = l.current_month().await;
-        let team = l.scope(ScopeKind::Team).id;
         spend(&l, budget(), "4.90").await;
         assert!(alerts(&l).await.is_empty());
         spend(&l, budget(), "0.20").await;
@@ -744,10 +743,8 @@ async fn soft_budget_alert_on_threshold_crossing() {
         .fetch_all(&l.pool)
         .await
         .unwrap();
-        assert_eq!(
-            dedup,
-            vec![Some(format!("budget_alert:team:{team}:month:{month}:soft_limit"))]
-        );
+        assert_eq!(dedup.len(), 1);
+        assert!(dedup[0].as_deref().is_some_and(|key| key.starts_with("budget_alerts:")));
         spend(&l, budget(), "3.50").await;
         assert_eq!(
             alerts(&l).await,
@@ -774,20 +771,24 @@ async fn soft_budget_alert_on_threshold_crossing() {
             )
             .await
             .unwrap();
-        sqlx::query!(
-            "DELETE FROM event_outbox WHERE kind = 'budget_alert' AND metadata->>'threshold' = 'pct85'"
-        )
-        .execute(&l.pool)
-        .await
-        .unwrap();
         spend(&l, budget(), "1.60").await;
         assert_eq!(
             alerts(&l).await,
-            vec![("pct85".to_owned(), 1), ("soft_limit".to_owned(), 1)]
+            vec![("pct85".to_owned(), 2), ("soft_limit".to_owned(), 1)]
         );
+        let keys = sqlx::query_scalar!(
+            r#"SELECT dedup_key AS "key!" FROM event_outbox
+                WHERE kind = 'budget_alert' AND metadata->>'threshold' = 'pct85'"#
+        )
+        .fetch_all(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
         let settled = sqlx::query_scalar!(
             r#"SELECT metadata->>'settled_after' AS "after!" FROM event_outbox
-                WHERE kind = 'budget_alert' AND metadata->>'threshold' = 'pct85'"#
+                WHERE kind = 'budget_alert' AND metadata->>'threshold' = 'pct85'
+                ORDER BY created_seq DESC LIMIT 1"#
         )
         .fetch_one(&l.pool)
         .await

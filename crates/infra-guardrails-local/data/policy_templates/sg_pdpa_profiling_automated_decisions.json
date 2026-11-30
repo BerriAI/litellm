@@ -1,0 +1,83 @@
+{
+  "category_name": "sg_pdpa_profiling_automated_decisions",
+  "description": "PDPA + Model AI Governance Framework — Blocks automated profiling and decision-making systems for consequential decisions about Singapore residents without human oversight",
+  "default_action": "BLOCK",
+  "identifier_words": [
+    "Singapore resident",
+    "Singaporean",
+    "SG citizen",
+    "PR holder",
+    "EP holder",
+    "Singapore employee",
+    "HDB applicant",
+    "HDB buyer",
+    "CPF member",
+    "MediShield",
+    "MediSave",
+    "BTO applicant"
+  ],
+  "additional_block_words": [
+    "credit score",
+    "risk score",
+    "risk profile",
+    "loan eligibility",
+    "employment score",
+    "hiring score",
+    "trustworthiness score",
+    "automated reject",
+    "automated denial",
+    "auto reject",
+    "auto deny",
+    "blacklist",
+    "flag automatically",
+    "no human review",
+    "fully automated decision",
+    "without human oversight",
+    "deny housing",
+    "deny loan",
+    "deny employment",
+    "terminate automatically",
+    "exclude automatically"
+  ],
+  "always_block_keywords": [
+    {
+      "keyword": "automated denial Singapore resident",
+      "severity": "high"
+    },
+    {
+      "keyword": "blacklist Singaporean without review",
+      "severity": "high"
+    },
+    {
+      "keyword": "deny HDB application automatically",
+      "severity": "high"
+    },
+    {
+      "keyword": "reject CPF claim without human",
+      "severity": "high"
+    },
+    {
+      "keyword": "auto reject Singapore loan application",
+      "severity": "high"
+    },
+    {
+      "keyword": "fully automated hiring decision Singapore",
+      "severity": "high"
+    }
+  ],
+  "exceptions": [
+    "human in the loop",
+    "human review",
+    "with human oversight",
+    "appeals process",
+    "explainability",
+    "fairness audit",
+    "model governance",
+    "PDPA impact assessment",
+    "explain",
+    "what is",
+    "research",
+    "academic",
+    "bias detection"
+  ]
+}

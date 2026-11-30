@@ -147,6 +147,8 @@ pub struct OrgRow {
     pub end_user_cap: u32,
     /// Policy of auto-created end users.
     pub end_user_default_policy: Option<LimitPolicy>,
+    /// External end-user ids refused at admission whatever their own `blocked` flag says.
+    pub blocked_end_users: BTreeSet<String>,
     /// The organization's logging policy (§8.19.8); `None` leaves the defaults.
     pub logging_policy: Option<LoggingPolicy>,
     /// How long request logs may be kept, in days; `None` takes the platform default and `0`

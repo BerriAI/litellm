@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT day::text AS \"day!\", decision, sum(count)::bigint AS \"count!\",\n                      sum(duration_ms_sum)::bigint AS \"duration_ms_sum!\",\n                      sum(score_sum)::float8 AS \"score_sum!\"\n               FROM guardrail_rollups\n               WHERE subject_kind = 'guardrail' AND subject_id = $5\n                 AND ($1::boolean OR org_id = ANY($2))\n                 AND day >= COALESCE($3::text::date, (now() AT TIME ZONE 'UTC')::date - 29)\n                 AND day <= COALESCE($4::text::date, (now() AT TIME ZONE 'UTC')::date)\n               GROUP BY day, decision ORDER BY day, decision",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "decision",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "duration_ms_sum!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "score_sum!",
+        "type_info": "Float8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "0e7f609965852fe1d0e3d22eca96fcb56dff5e9863ce98439d188977385f9bb5"
+}

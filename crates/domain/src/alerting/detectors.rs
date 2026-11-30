@@ -91,3 +91,60 @@ pub fn deprecation_tier(today: Date, deprecation: Date) -> Option<Level> {
         .ok()?;
     (deprecation <= horizon).then_some(Level::Medium)
 }
+
+pub const PAGERDUTY_FAILURE_RATE: &str = "pagerduty_failure_rate";
+pub const PAGERDUTY_HANGING: &str = "pagerduty_hanging";
+
+/// The thresholds of the two legacy PagerDuty rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagerDutyArgs {
+    pub failure_threshold: u32,
+    pub failure_window: Duration,
+    pub hanging_after: Duration,
+    pub hanging_threshold: u32,
+    pub hanging_window: Duration,
+}
+
+impl Default for PagerDutyArgs {
+    fn default() -> PagerDutyArgs {
+        PagerDutyArgs {
+            failure_threshold: 60,
+            failure_window: Duration::from_secs(60),
+            hanging_after: Duration::from_secs(60),
+            hanging_threshold: 60,
+            hanging_window: Duration::from_secs(600),
+        }
+    }
+}
+
+/// A detector rule: `min_count` events inside `window` raise the alert. `item_age` is how long
+/// a request must have been pending to count as an event (hanging requests only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RulePreset {
+    pub name: &'static str,
+    pub min_count: u32,
+    pub window: Duration,
+    pub item_age: Option<Duration>,
+}
+
+pub fn pagerduty_presets(args: &PagerDutyArgs) -> [RulePreset; 2] {
+    [
+        RulePreset {
+            name: PAGERDUTY_FAILURE_RATE,
+            min_count: args.failure_threshold,
+            window: args.failure_window,
+            item_age: None,
+        },
+        RulePreset {
+            name: PAGERDUTY_HANGING,
+            min_count: args.hanging_threshold,
+            window: args.hanging_window,
+            item_age: Some(args.hanging_after),
+        },
+    ]
+}
+
+/// Whether `count` events inside the window meet the preset.
+pub fn preset_fires(preset: &RulePreset, count: u32) -> bool {
+    count >= preset.min_count
+}

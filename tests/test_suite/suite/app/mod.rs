@@ -1,4 +1,5 @@
 pub(crate) mod admission;
+pub(crate) mod alerting;
 mod agents;
 mod async_jobs;
 mod auth;
@@ -20,6 +21,7 @@ mod jobs;
 mod jobs_p2;
 mod jobs_p3;
 mod kek_rotation;
+mod key_storage;
 mod keys;
 mod license;
 mod mcp;

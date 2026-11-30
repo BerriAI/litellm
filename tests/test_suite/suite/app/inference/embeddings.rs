@@ -12,13 +12,18 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 
 use litellm_app::error::AppError;
+use litellm_app::integrations::RequestEventControls;
 use litellm_app::inference::{
     CallResponse, EmbeddingsEndpoint, ResponseBody, convert_encoding, effective_batch,
     merge_embeddings, split_embeddings,
 };
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::BillingEvent;
+use litellm_app::auth::Principal;
+use litellm_domain::controls::RequestControls;
 use litellm_domain::controls::ControlError;
+use litellm_domain::usage::event::EventControls;
+use litellm_ports::billing::AdmitEffect;
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::apply::{PricingContext, apply};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
@@ -401,6 +406,45 @@ async fn fan_out_plan_2048_parts_one_admission() {
         assert_eq!(response.headers.response_cost, Some(priced(&rig, tokens)));
         assert_eq!(rig.stack.in_state("settled").await, 2049);
         assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+struct Asks(EventControls);
+
+impl RequestEventControls for Asks {
+    fn resolve(&self, _: &Principal, _: &RequestControls) -> EventControls {
+        self.0.clone()
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_fanned_out_call_is_admitted_with_what_the_request_asked_of_the_destinations() {
+    bounded(async {
+        let mut rig = open("emb_fan_controls", Setup::default(), 8, 2).await;
+        rig.stub_embed.max_batch.store(1, Ordering::SeqCst);
+        stub_group(&mut rig, "embedder", &[DeploymentParams::default()]).await;
+        let asked = EventControls {
+            no_log: true,
+            mask_input: true,
+            ..EventControls::default()
+        };
+        rig.event_controls.install(std::sync::Arc::new(Asks(asked.clone())));
+        let (_, outcome) = embed(&rig, body("embedder", &texts(3))).await;
+        outcome.unwrap();
+        let plans = rig.plans.lock().unwrap().clone();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].ops.len(), 4, "the root and one operation per part");
+        assert!(
+            plans[0].admit_effects.iter().any(|effect| matches!(
+                effect,
+                AdmitEffect::StoreEventControls { controls } if *controls == asked
+            )),
+            "{:?}",
+            plans[0].admit_effects
+        );
         rig.close().await;
     })
     .await;

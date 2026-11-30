@@ -3,7 +3,7 @@
 
 use litellm_domain::integrations::IntegrationKind;
 
-pub(crate) const SCHEMAS: [(IntegrationKind, &str); 50] = [
+pub(crate) const SCHEMAS: [(IntegrationKind, &str); 51] = [
     (
         IntegrationKind::GenericApi,
         include_str!("../schemas/generic_api.schema.json"),
@@ -203,5 +203,9 @@ pub(crate) const SCHEMAS: [(IntegrationKind, &str); 50] = [
     (
         IntegrationKind::DatadogCostManagement,
         include_str!("../schemas/datadog_cost_management.schema.json"),
+    ),
+    (
+        IntegrationKind::Internal,
+        include_str!("../schemas/internal.schema.json"),
     ),
 ];

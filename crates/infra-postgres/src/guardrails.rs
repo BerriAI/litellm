@@ -61,31 +61,31 @@ fn on_fail(id: Uuid, field: &str, value: Option<String>) -> Result<Option<OnFail
         .transpose()
 }
 
-struct InstanceRecord {
-    id: Uuid,
-    name: String,
-    driver: String,
-    group_name: Option<String>,
-    modes: Vec<String>,
-    params: serde_json::Value,
-    credential_id: Option<Uuid>,
-    default_on: bool,
-    enforced: bool,
-    priority: i32,
-    weight: i32,
-    run_in_parallel: bool,
-    scan_raw_request: bool,
-    stream_policy: Option<String>,
-    on_unreachable: Option<String>,
-    on_error: Option<String>,
-    timeout_ms: Option<i32>,
-    num_retries: Option<i32>,
-    owner_org: Option<Uuid>,
-    status: String,
-    version: i64,
+pub(crate) struct InstanceRecord {
+    pub(crate) id: Uuid,
+    pub(crate) name: String,
+    pub(crate) driver: String,
+    pub(crate) group_name: Option<String>,
+    pub(crate) modes: Vec<String>,
+    pub(crate) params: serde_json::Value,
+    pub(crate) credential_id: Option<Uuid>,
+    pub(crate) default_on: bool,
+    pub(crate) enforced: bool,
+    pub(crate) priority: i32,
+    pub(crate) weight: i32,
+    pub(crate) run_in_parallel: bool,
+    pub(crate) scan_raw_request: bool,
+    pub(crate) stream_policy: Option<String>,
+    pub(crate) on_unreachable: Option<String>,
+    pub(crate) on_error: Option<String>,
+    pub(crate) timeout_ms: Option<i32>,
+    pub(crate) num_retries: Option<i32>,
+    pub(crate) owner_org: Option<Uuid>,
+    pub(crate) status: String,
+    pub(crate) version: i64,
 }
 
-fn instance_row(r: InstanceRecord) -> Result<GuardrailConfigRow, SnapshotError> {
+pub(crate) fn instance_row(r: InstanceRecord) -> Result<GuardrailConfigRow, SnapshotError> {
     let table = "guardrail_configs";
     let modes = r
         .modes

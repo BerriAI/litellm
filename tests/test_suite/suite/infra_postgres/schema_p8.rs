@@ -274,14 +274,36 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
         "email_event_settings",
         &["org_id", "event", "enabled", "template"],
     ),
+    ("alert_recipients", &["scope_kind", "scope_id", "email"]),
     (
         "spend_capture_checks",
         &["day", "provider", "captured", "billed", "ratio"],
+    ),
+    (
+        "key_storage_targets",
+        &[
+            "id",
+            "name",
+            "backend",
+            "settings",
+            "endpoint",
+            "credential_id",
+            "path_template",
+            "enabled",
+            "created_at",
+            "updated_at",
+            "version",
+        ],
+    ),
+    (
+        "key_storage_orgs",
+        &["org_id", "target_id", "enabled_by", "enabled_at"],
     ),
 ];
 
 const ADDED_COLUMNS: &[(&str, &str)] = &[
     ("billing_operations", "captured_model"),
+    ("billing_operations", "realtime"),
     ("organizations", "logging_policy"),
     ("teams", "logging_policy"),
     ("api_keys", "logging_policy"),
@@ -797,4 +819,97 @@ async fn guardrail_results_sources_are_a_closed_set_of_mount_sources() {
         violation(insert(vec!["somebody".to_owned()]).await).await,
         CHECK_VIOLATION
     );
+}
+
+#[tokio::test]
+async fn key_storage_targets_name_a_writable_backend_consistently_and_orgs_pick_one() {
+    let db = TestDb::fresh("p8_schema_key_storage").unwrap();
+    let pool = db.pool().await.unwrap();
+    let ids = tenant(&pool).await;
+    let credential = new_id();
+    sqlx::query!(
+        "INSERT INTO credentials (id, owner_org, name, credential_kind, ciphertext, wrapped_dek, kek_id)
+         VALUES ($1, NULL, 'ks', 'integration_secret', '\\x00'::bytea, '\\x00'::bytea, 'kek')",
+        credential
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let insert = |id: Uuid,
+                  name: &'static str,
+                  backend: &'static str,
+                  settings: serde_json::Value| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query!(
+                "INSERT INTO key_storage_targets (id, name, backend, settings, endpoint, credential_id, path_template)
+                 VALUES ($1, $2, $3, $4, 'https://vault.example.test/', $5, 'keys/{key_id}')",
+                id,
+                name,
+                backend,
+                settings,
+                credential
+            )
+            .execute(&pool)
+            .await
+        }
+    };
+    let first = new_id();
+    insert(first, "a", "vault", serde_json::json!({"backend": "vault"}))
+        .await
+        .unwrap();
+    for (name, backend) in [("b", "env"), ("c", "aws_kms"), ("d", "cyberark")] {
+        let bad = insert(
+            new_id(),
+            name,
+            backend,
+            serde_json::json!({"backend": backend}),
+        )
+        .await;
+        assert_eq!(violation(bad).await, CHECK_VIOLATION, "{backend}");
+    }
+    let mismatch = insert(
+        new_id(),
+        "e",
+        "vault",
+        serde_json::json!({"backend": "gcp_sm"}),
+    )
+    .await;
+    assert_eq!(violation(mismatch).await, CHECK_VIOLATION);
+    let twice = insert(
+        new_id(),
+        "a",
+        "vault",
+        serde_json::json!({"backend": "vault"}),
+    )
+    .await;
+    assert_eq!(violation(twice).await, UNIQUE_VIOLATION);
+    let plain_http = sqlx::query!(
+        "INSERT INTO key_storage_targets (id, name, backend, settings, endpoint, credential_id, path_template)
+         VALUES ($1, 'h', 'vault', '{\"backend\": \"vault\"}', 'http://vault.example.test/', $2, 'keys/{key_id}')",
+        new_id(),
+        credential
+    )
+    .execute(&pool)
+    .await;
+    assert_eq!(violation(plain_http).await, CHECK_VIOLATION);
+
+    let org = to_uuid(ids.org);
+    let pick = |target: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query!(
+                "INSERT INTO key_storage_orgs (org_id, target_id, enabled_by) VALUES ($1, $2, 'root')",
+                org,
+                target
+            )
+            .execute(&pool)
+            .await
+        }
+    };
+    let missing = pick(new_id()).await;
+    assert_eq!(violation(missing).await, "23503");
+    pick(first).await.unwrap();
+    let again = pick(first).await;
+    assert_eq!(violation(again).await, UNIQUE_VIOLATION);
 }

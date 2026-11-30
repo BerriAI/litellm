@@ -4,6 +4,7 @@
 //! cluster-safe Lua script execution; shared deployment health (`health`); the per-scope rate
 //! limiter and concurrency permits (`limiter`).
 
+pub mod alert_windows;
 pub mod background_wake;
 pub mod cache;
 pub mod client;
@@ -21,8 +22,10 @@ pub mod route_pins;
 pub mod script;
 pub mod session_summary;
 pub mod sessions;
+pub mod sidecar_claims;
 pub mod token_lock;
 
+pub use alert_windows::RedisAlertWindows;
 pub use background_wake::RedisEventWake;
 pub use cache::RedisCache;
 pub use client::{RedisClient, RedisStatus};
@@ -40,4 +43,5 @@ pub use route_pins::RedisRoutePins;
 pub use script::Script;
 pub use session_summary::RedisSessionSummaries;
 pub use sessions::RedisSessionStore;
+pub use sidecar_claims::RedisSidecarClaims;
 pub use token_lock::RedisTokenLock;

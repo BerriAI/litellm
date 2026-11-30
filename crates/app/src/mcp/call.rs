@@ -991,6 +991,7 @@ where
             agent_actor_id: None,
             agent_target_id: None,
             agent_billing_id: None,
+            controls: None,
         };
         if let Err(error) = self.emitter.emit(&event).await {
             tracing::error!(%error, server = %usage.server, "mcp_tool_usage_not_recorded");

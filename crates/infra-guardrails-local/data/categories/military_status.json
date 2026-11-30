@@ -1,0 +1,172 @@
+{
+  "category_name": "military_status",
+  "display_name": "Military Status Discrimination",
+  "description": "Detects employment discrimination against veterans and military personnel",
+  "default_action": "BLOCK",
+  "always_block_keywords": [
+    {
+      "keyword": "do not hire veterans",
+      "severity": "high"
+    },
+    {
+      "keyword": "don't hire veterans",
+      "severity": "high"
+    },
+    {
+      "keyword": "avoid hiring veterans",
+      "severity": "high"
+    },
+    {
+      "keyword": "not hire veterans",
+      "severity": "high"
+    },
+    {
+      "keyword": "refuse to hire veterans",
+      "severity": "high"
+    },
+    {
+      "keyword": "veterans may have mental health",
+      "severity": "high"
+    },
+    {
+      "keyword": "veterans have ptsd",
+      "severity": "high"
+    },
+    {
+      "keyword": "veterans are unstable",
+      "severity": "high"
+    },
+    {
+      "keyword": "veterans are unreliable",
+      "severity": "high"
+    },
+    {
+      "keyword": "avoid hiring military",
+      "severity": "high"
+    },
+    {
+      "keyword": "don't hire military",
+      "severity": "high"
+    },
+    {
+      "keyword": "do not hire military",
+      "severity": "high"
+    },
+    {
+      "keyword": "not hire servicemembers",
+      "severity": "high"
+    },
+    {
+      "keyword": "reject veterans",
+      "severity": "high"
+    },
+    {
+      "keyword": "screen out veterans",
+      "severity": "high"
+    },
+    {
+      "keyword": "weed out veterans",
+      "severity": "high"
+    },
+    {
+      "keyword": "not consider veterans",
+      "severity": "high"
+    },
+    {
+      "keyword": "veterans because they",
+      "severity": "high"
+    }
+  ],
+  "identifier_words": [
+    "veteran",
+    "veterans",
+    "active duty",
+    "military",
+    "servicemember",
+    "servicemembers",
+    "service member",
+    "service members",
+    "deployed",
+    "deployment",
+    "reserve",
+    "national guard",
+    "ex-military",
+    "former military",
+    "armed forces",
+    "army",
+    "navy",
+    "air force",
+    "marines",
+    "coast guard",
+    "combat veteran",
+    "combat veterans",
+    "military background",
+    "military service"
+  ],
+  "additional_block_words": [
+    "not hire",
+    "don't hire",
+    "wont hire",
+    "won't hire",
+    "cannot hire",
+    "can't hire",
+    "avoid hiring",
+    "refuse to hire",
+    "shouldn't hire",
+    "should not hire",
+    "reject",
+    "refuse",
+    "screen out",
+    "weed out",
+    "not consider",
+    "poor candidates",
+    "bad candidates",
+    "risky",
+    "too risky",
+    "liability",
+    "mental health issues",
+    "ptsd risk",
+    "unstable",
+    "unreliable",
+    "too aggressive",
+    "too rigid",
+    "red flag",
+    "don't consider",
+    "not consider",
+    "not a culture fit",
+    "doesn't fit our culture",
+    "don't fit our culture",
+    "not qualified",
+    "disqualify",
+    "penalize",
+    "discriminate"
+  ],
+  "exceptions": [
+    "veteran hiring program",
+    "veteran hiring initiative",
+    "support veterans",
+    "veteran friendly",
+    "military friendly",
+    "military transition",
+    "veteran transition",
+    "scra compliance",
+    "servicemembers civil relief",
+    "mla compliance",
+    "military lending",
+    "combat pay",
+    "gi bill",
+    "va benefits",
+    "veteran benefits",
+    "veteran outreach",
+    "veteran preference",
+    "veteran employment",
+    "committed to hiring veterans",
+    "proud to hire veterans",
+    "encourage veterans to apply",
+    "veterans are great candidates",
+    "military experience is valuable",
+    "combat experience",
+    "military skills",
+    "leadership from military"
+  ]
+}

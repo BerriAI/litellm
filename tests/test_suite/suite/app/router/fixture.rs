@@ -610,6 +610,7 @@ impl World {
                 end_user_auto_create: false,
                 end_user_cap: 0,
                 end_user_default_policy: None,
+                blocked_end_users: Default::default(),
                 logging_policy: None,
                 request_log_retention_days: None,
                 search_tool_deny_by_default: false,

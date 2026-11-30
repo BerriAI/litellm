@@ -513,7 +513,10 @@ fn scopes_of(cfg: &JwtConfig, claims: &Map<String, Value>) -> BTreeSet<KeyScope>
         .filter(|scope| match scope {
             KeyScope::Inference | KeyScope::Mcp => true,
             KeyScope::AdminRead | KeyScope::AdminWrite => cfg.allow_admin_scopes,
-            KeyScope::GuardrailsApply | KeyScope::WorkflowsWrite | KeyScope::KeyClaimSelf => false,
+            KeyScope::GuardrailsApply
+            | KeyScope::GuardrailsReview
+            | KeyScope::WorkflowsWrite
+            | KeyScope::KeyClaimSelf => false,
         });
     BTreeSet::from([KeyScope::Inference])
         .into_iter()

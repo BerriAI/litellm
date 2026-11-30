@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO alert_silences (id, matcher, starts_at, ends_at, created_by)\n             VALUES (gen_random_uuid(), $1, now() - interval '1 hour', now() + interval '1 hour', 'tests')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "39700395fe9a477de55b335087f4002ff8dc6fb61ec87b8ebd6b5c8bbd089ff6"
+}

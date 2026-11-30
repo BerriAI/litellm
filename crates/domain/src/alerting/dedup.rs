@@ -8,8 +8,9 @@ use jiff::civil::Date;
 use serde_json::Value;
 
 use crate::alerting::types::AlertType;
-use crate::ids::{EventId, McpServerId, OperationId, UserId};
+use crate::ids::{EventId, McpServerId, OperationId, OrgId, TeamId, UserId};
 use crate::integrations::EventKind;
+use crate::router::error_class::UpstreamErrorClass;
 
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -104,6 +105,8 @@ pub enum UserSpendPeriod {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlertFacts {
     LlmException {
+        org: OrgId,
+        team: TeamId,
         deployment: String,
         error_class: String,
         at: Timestamp,
@@ -167,13 +170,15 @@ fn component(s: &str) -> String {
 pub fn dedup_key(a: &AlertFacts) -> String {
     match a {
         AlertFacts::LlmException {
+            org,
+            team,
             deployment,
             error_class,
             at,
         } => {
             let t = AlertType::LlmExceptions;
             format!(
-                "{}:{}:{}:{}",
+                "{}:{org}:{team}:{}:{}:{}",
                 t.name(),
                 component(deployment),
                 component(error_class),
@@ -275,5 +280,23 @@ pub fn outbox_dedup_window(kind: EventKind, metadata: &Value) -> Duration {
         | EventKind::GuardrailVerdict
         | EventKind::UncertainBacklog
         | EventKind::ContractOverage => Duration::ZERO,
+    }
+}
+
+/// The class name an `llm_exceptions` alert is raised under: upstream failures only, never a
+/// client error (bad request, context window, content policy) or an authentication failure.
+pub fn exception_class(class: UpstreamErrorClass) -> Option<&'static str> {
+    match class {
+        UpstreamErrorClass::Auth
+        | UpstreamErrorClass::ContextWindow
+        | UpstreamErrorClass::ContentPolicy
+        | UpstreamErrorClass::BadRequest => None,
+        UpstreamErrorClass::RateLimited
+        | UpstreamErrorClass::PaymentRequired
+        | UpstreamErrorClass::NotFound
+        | UpstreamErrorClass::Timeout
+        | UpstreamErrorClass::Server
+        | UpstreamErrorClass::Overloaded
+        | UpstreamErrorClass::Connection => Some(class.name()),
     }
 }

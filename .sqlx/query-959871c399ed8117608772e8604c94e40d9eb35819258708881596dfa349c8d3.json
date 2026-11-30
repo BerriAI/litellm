@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO guardrail_rollups\n                   (day, subject_kind, subject_id, org_id, team_id, decision, count,\n                    duration_ms_sum, score_sum)\n                 VALUES (((timestamptz 'epoch' + $1::bigint * interval '1 microsecond')\n                            AT TIME ZONE 'UTC')::date,\n                         'guardrail', $2, $3, $4, $5, 1, $6, $7)\n                 ON CONFLICT (day, subject_kind, subject_id, org_id, team_id, decision)\n                 DO UPDATE SET count = guardrail_rollups.count + 1,\n                               duration_ms_sum = guardrail_rollups.duration_ms_sum\n                                                 + EXCLUDED.duration_ms_sum,\n                               score_sum = guardrail_rollups.score_sum + EXCLUDED.score_sum",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "959871c399ed8117608772e8604c94e40d9eb35819258708881596dfa349c8d3"
+}

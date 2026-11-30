@@ -48,15 +48,34 @@ pub enum Behavior {
     Truncated,
     /// Answers 302 pointing at `Location`.
     Redirect(String),
+    /// Adds response headers to what the wrapped behavior answers.
+    WithHeaders(Vec<(String, String)>, Box<Behavior>),
 }
 
 /// One request as the vendor saw it.
 #[derive(Debug, Clone)]
 pub struct Received {
     pub path: String,
+    pub query: Option<String>,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// Set when the request body could not be read to its end; `body` is then empty.
+    pub body_error: Option<String>,
     pub at: Instant,
+}
+
+impl Received {
+    /// The body as JSON. A body that was cut off or is not JSON fails with the reason, never as
+    /// a bare parse error of an empty body.
+    pub fn json(&self) -> Result<Value, String> {
+        if let Some(error) = &self.body_error {
+            return Err(format!(
+                "the vendor did not receive the whole request body: {error}"
+            ));
+        }
+        serde_json::from_slice(&self.body)
+            .map_err(|error| format!("the request body is not JSON ({error}): {:?}", self.body))
+    }
 }
 
 struct Inner {
@@ -80,10 +99,20 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 async fn respond(behavior: Behavior) -> Response {
     let mut behavior = behavior;
-    while let Behavior::Delayed(wait, next) = behavior {
-        tokio::time::sleep(wait).await;
-        behavior = *next;
-    }
+    let mut extra = Vec::new();
+    let behavior = loop {
+        match behavior {
+            Behavior::Delayed(wait, next) => {
+                tokio::time::sleep(wait).await;
+                behavior = *next;
+            }
+            Behavior::WithHeaders(headers, next) => {
+                extra.extend(headers);
+                behavior = *next;
+            }
+            settled => break settled,
+        }
+    };
     let location = match &behavior {
         Behavior::Redirect(to) => Some(to.clone()),
         _ => None,
@@ -100,7 +129,7 @@ async fn respond(behavior: Behavior) -> Response {
             ])),
         ),
         Behavior::Redirect(_) => (302, Body::empty()),
-        Behavior::Delayed(..) => (500, Body::empty()),
+        Behavior::Delayed(..) | Behavior::WithHeaders(..) => (500, Body::empty()),
     };
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -111,18 +140,29 @@ async fn respond(behavior: Behavior) -> Response {
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
+    for (name, value) in extra {
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(&value),
+        ) {
+            response.headers_mut().insert(name, value);
+        }
+    }
     response
 }
 
 async fn handle(State(inner): State<Arc<Inner>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let body = axum::body::to_bytes(body, 8 * 1024 * 1024)
-        .await
-        .unwrap_or_default();
+    let (body, body_error) = match axum::body::to_bytes(body, 8 * 1024 * 1024).await {
+        Ok(body) => (body, None),
+        Err(error) => (Bytes::new(), Some(error.to_string())),
+    };
     locked(&inner.received).push(Received {
         path: parts.uri.path().to_owned(),
+        query: parts.uri.query().map(str::to_owned),
         headers: parts.headers,
         body,
+        body_error,
         at: Instant::now(),
     });
     let next = locked(&inner.script).pop_front();

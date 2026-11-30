@@ -14,6 +14,7 @@ futures-util.workspace = true
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 url.workspace = true
 uuid.workspace = true
 litellm-domain.workspace = true

@@ -58,6 +58,7 @@ pub struct LoggingPolicy {
     pub redact_identity: bool,
     pub header_allowlist: Vec<String>,
     pub allow_request_override: bool,
+    pub allow_request_disable: bool,
 }
 
 impl Default for LoggingPolicy {
@@ -71,6 +72,7 @@ impl Default for LoggingPolicy {
             redact_identity: false,
             header_allowlist: vec!["user-agent".to_owned(), "x-litellm-*".to_owned()],
             allow_request_override: false,
+            allow_request_disable: false,
         }
     }
 }
@@ -156,6 +158,7 @@ pub fn merge(parent: &LoggingPolicy, child: &LoggingPolicy) -> LoggingPolicy {
         redact_identity: parent.redact_identity || child.redact_identity,
         header_allowlist: narrow_allowlist(&parent.header_allowlist, &child.header_allowlist),
         allow_request_override: parent.allow_request_override && child.allow_request_override,
+        allow_request_disable: parent.allow_request_disable && child.allow_request_disable,
     }
 }
 

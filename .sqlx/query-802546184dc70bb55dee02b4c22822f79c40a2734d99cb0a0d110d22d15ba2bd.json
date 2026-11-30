@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch FROM l.sequenced_at) * 1000000)::bigint AS \"at!\"\n                     FROM integrations i\n                     JOIN integration_cursors c ON c.integration_id = i.id\n                     JOIN event_log l ON l.seq > c.cursor_seq\n                    WHERE i.kind = 'internal' AND i.config->>'consumer' = $1\n                    ORDER BY l.seq\n                    LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "at!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "802546184dc70bb55dee02b4c22822f79c40a2734d99cb0a0d110d22d15ba2bd"
+}

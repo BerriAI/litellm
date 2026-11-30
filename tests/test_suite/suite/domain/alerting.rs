@@ -107,14 +107,15 @@ fn route(pattern: AlertPattern, scope: RouteScope, min_level: Level, ch: u64) ->
         channel: channel(ch),
         filter: None,
         enabled: true,
+        digest_interval: None,
     }
 }
 
-fn accept_all(_: &str) -> bool {
+fn accept_all(_: &str, _: &Alert) -> bool {
     true
 }
 
-fn reject_all(_: &str) -> bool {
+fn reject_all(_: &str, _: &Alert) -> bool {
     false
 }
 
@@ -163,6 +164,8 @@ fn every_type_has_a_dedup_rule_and_default_level() {
 fn llm_exceptions_dedup_is_60s_per_deployment_and_class() {
     let key = |dep: &str, class: &str, at| {
         dedup_key(&AlertFacts::LlmException {
+            org: org(1),
+            team: team(2),
             deployment: dep.to_owned(),
             error_class: class.to_owned(),
             at,
@@ -177,6 +180,22 @@ fn llm_exceptions_dedup_is_60s_per_deployment_and_class() {
     assert_ne!(base, key("dep-a", "rate_limited", t(60)));
     assert_ne!(base, key("dep-b", "rate_limited", t(0)));
     assert_ne!(base, key("dep-a", "timeout", t(0)));
+    let other_org = dedup_key(&AlertFacts::LlmException {
+        org: org(3),
+        team: team(2),
+        deployment: "dep-a".to_owned(),
+        error_class: "rate_limited".to_owned(),
+        at: t(0),
+    });
+    assert_ne!(base, other_org);
+    let other_team = dedup_key(&AlertFacts::LlmException {
+        org: org(1),
+        team: team(4),
+        deployment: "dep-a".to_owned(),
+        error_class: "rate_limited".to_owned(),
+        at: t(0),
+    });
+    assert_ne!(base, other_team);
 }
 
 #[test]
@@ -501,6 +520,8 @@ fn dedup_key_parts_cannot_be_forged_with_separators() {
 
     let exception = |dep: &str, class: &str| {
         dedup_key(&AlertFacts::LlmException {
+            org: org(1),
+            team: team(2),
             deployment: dep.to_owned(),
             error_class: class.to_owned(),
             at: t(0),
@@ -697,7 +718,7 @@ fn silence_matches_type_scope_and_expiry() {
         starts_at: t(100),
         ends_at: t(200),
     };
-    let check = |s: &Silence, alert: &Alert, now, f: &dyn Fn(&str) -> bool| {
+    let check = |s: &Silence, alert: &Alert, now, f: &dyn Fn(&str, &Alert) -> bool| {
         silenced(std::slice::from_ref(s), alert, t(now), f)
     };
     assert!(check(&silence, &a, 100, &accept_all));

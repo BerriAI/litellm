@@ -4,6 +4,8 @@
 
 pub mod a2a;
 pub mod admin;
+pub mod alerting;
+pub mod apply_guardrail;
 pub mod agents_list;
 pub mod auth;
 pub mod auth_v1;
@@ -12,6 +14,8 @@ pub mod content_filter;
 pub mod decisions;
 pub mod error;
 pub mod files;
+pub mod guardrail_lists;
+pub mod guardrails;
 pub mod inbound;
 pub mod inference;
 pub mod integrations;

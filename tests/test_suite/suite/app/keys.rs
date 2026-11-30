@@ -80,7 +80,7 @@ pub(super) type TestKeys = Keys<
     PgLicenseRepo,
 >;
 
-fn keys_over(pools: &PgPools, clock: &TestClock) -> TestKeys {
+pub(super) fn keys_over(pools: &PgPools, clock: &TestClock) -> TestKeys {
     Keys::new(
         KeyStores {
             repo: PgKeyRepo::new(pools),
@@ -185,14 +185,14 @@ fn key_actor(
 }
 
 /// The part after the prefix: the bytes that must never be stored or logged.
-fn secret32(issued: &Issued) -> String {
+pub(super) fn secret32(issued: &Issued) -> String {
     let (_, secret) = issued.secret.expose().rsplit_once('-').unwrap();
     assert_eq!(secret.len(), 32);
     secret.to_owned()
 }
 
 /// Rows of the four tables an issue writes whose text form contains `needle`.
-async fn plaintext_rows(pool: &PgPool, needle: &str) -> i64 {
+pub(super) async fn plaintext_rows(pool: &PgPool, needle: &str) -> i64 {
     sqlx::query_scalar!(
         r#"SELECT (SELECT count(*) FROM api_keys t WHERE t::text LIKE '%' || $1 || '%')
                 + (SELECT count(*) FROM idempotency_keys t WHERE t::text LIKE '%' || $1 || '%')

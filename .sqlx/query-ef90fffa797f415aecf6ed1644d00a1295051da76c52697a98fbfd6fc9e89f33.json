@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO export_requests (integration_id) VALUES ($1)\n               ON CONFLICT (integration_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ef90fffa797f415aecf6ed1644d00a1295051da76c52697a98fbfd6fc9e89f33"
+}

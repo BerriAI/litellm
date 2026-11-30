@@ -4,23 +4,28 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
-use litellm_domain::guardrails::failure::DriverFailure;
+use litellm_domain::guardrails::failure::{DriverFailure, GuardrailStatus};
 use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts};
-use litellm_domain::guardrails::mounts::MountCandidate;
+use litellm_domain::guardrails::mounts::{MountCandidate, MountSource};
 use litellm_domain::guardrails::verdict::Verdict;
-use litellm_domain::ids::{ApiKeyId, GuardrailId, ModelGroupId, OrgId, ProjectId, TeamId};
+use litellm_domain::ids::{
+    ApiKeyId, ContentFilterListId, GuardrailId, ModelGroupId, OrgId, ProjectId, RequestId, TeamId,
+};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::platform::policy::pipeline::Pipeline;
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_util::secret::SecretValue;
 
+use crate::config::{GuardrailConfigRow, MountScope};
 use crate::egress::Egress;
-use crate::integration::ConfigError;
+use crate::idempotency::IdempotencyKey;
+use crate::integration::{ConfigError, RepoError, Visibility};
+use crate::tenancy::AuditEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ModeSet(u8);
@@ -93,6 +98,28 @@ pub struct ModelCallReply {
     pub tokens_out: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbedReply {
+    pub vectors: Vec<Vec<f32>>,
+    pub tokens_in: u64,
+}
+
+/// One yes/no question put to a decisions model about a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredicateQuestion {
+    pub name: String,
+    pub instructions: String,
+}
+
+/// The answers to the questions of one decisions call, in the order they were asked. A question
+/// whose answer is not a probability between 0 and 1 for that same question is `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecideReply {
+    pub probabilities: Vec<Option<f64>>,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ModelCallError {
     #[error("model group unavailable")]
@@ -111,6 +138,26 @@ pub trait ModelCaller: Send + Sync {
         group: &'a str,
         req: ModelCallRequest,
     ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>>;
+
+    /// One embedding per input, in order. A caller that has no embedding route refuses.
+    fn embed<'a>(
+        &'a self,
+        _group: &'a str,
+        _inputs: Vec<String>,
+    ) -> BoxFuture<'a, Result<EmbedReply, ModelCallError>> {
+        Box::pin(async { Err(ModelCallError::Unavailable) })
+    }
+
+    /// The answers of a decisions model to `questions` about `text`. A caller that has no
+    /// decisions route refuses.
+    fn decide<'a>(
+        &'a self,
+        _group: &'a str,
+        _text: String,
+        _questions: Vec<PredicateQuestion>,
+    ) -> BoxFuture<'a, Result<DecideReply, ModelCallError>> {
+        Box::pin(async { Err(ModelCallError::Unavailable) })
+    }
 }
 
 /// The units a vendor bills one check for: a count per started `per_unit` characters of the
@@ -168,6 +215,128 @@ impl UnitMeter {
     }
 }
 
+/// The longest token a [`PiiVault`] hands out, so a stream that holds this many characters back
+/// can always find a token split across chunks.
+pub const MAX_TOKEN_CHARS: usize = 72;
+const VAULT_MAX_ENTRIES: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VaultError {
+    #[error("the vault holds as many tokens as one request may have")]
+    Full,
+    #[error("the entity name does not make a token the stream can hold back")]
+    TokenTooLong,
+}
+
+/// A stretch of text that is a vault token, and the value the request had there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSpan {
+    pub start: usize,
+    pub end: usize,
+    pub original: String,
+}
+
+#[derive(Default)]
+struct VaultState {
+    by_token: BTreeMap<String, String>,
+    by_entity: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// What a request was masked with, so its response can be restored: token to the original text.
+/// One vault belongs to one request and is shared by its pre call, post call and stream
+/// checks. It lives in memory only: `Debug` prints a count, and nothing in it reaches a log, a
+/// verdict row or a metric.
+#[derive(Clone, Default)]
+pub struct PiiVault(Arc<Mutex<VaultState>>);
+
+impl fmt::Debug for PiiVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PiiVault")
+            .field("tokens", &self.state().by_token.len())
+            .finish()
+    }
+}
+
+impl PiiVault {
+    fn state(&self) -> std::sync::MutexGuard<'_, VaultState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The token for `original` found as `entity`: the same text under the same entity always
+    /// gets the same token, a new one gets the next number.
+    pub fn token_for(&self, entity: &str, original: &str) -> Result<String, VaultError> {
+        let mut state = self.state();
+        if let Some(token) = state
+            .by_entity
+            .get(entity)
+            .and_then(|originals| originals.get(original))
+        {
+            return Ok(token.clone());
+        }
+        if state.by_token.len() >= VAULT_MAX_ENTRIES {
+            return Err(VaultError::Full);
+        }
+        let token = format!("<{entity}_{}>", state.by_token.len() + 1);
+        if entity.is_empty() || token.chars().count() > MAX_TOKEN_CHARS {
+            return Err(VaultError::TokenTooLong);
+        }
+        state.by_token.insert(token.clone(), original.to_owned());
+        state
+            .by_entity
+            .entry(entity.to_owned())
+            .or_default()
+            .insert(original.to_owned(), token.clone());
+        Ok(token)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.state().by_token.is_empty()
+    }
+
+    /// The tokens in `window`, leftmost first and the longest where several start together;
+    /// a token that overlaps an earlier one is dropped.
+    pub fn spans(&self, window: &str) -> Vec<VaultSpan> {
+        let state = self.state();
+        let mut found: Vec<VaultSpan> = state
+            .by_token
+            .iter()
+            .flat_map(|(token, original)| {
+                window
+                    .match_indices(token.as_str())
+                    .map(|(start, hit)| VaultSpan {
+                        start,
+                        end: start + hit.len(),
+                        original: original.clone(),
+                    })
+            })
+            .collect();
+        drop(state);
+        found.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
+        let mut last_end = 0;
+        found.retain(|span| {
+            let keep = span.start >= last_end;
+            if keep {
+                last_end = span.end;
+            }
+            keep
+        });
+        found
+    }
+
+    /// `text` with every token put back to the value the request had.
+    pub fn restore(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        for span in self.spans(text) {
+            out.push_str(text.get(at..span.start).unwrap_or_default());
+            out.push_str(&span.original);
+            at = span.end;
+        }
+        out.push_str(text.get(at..).unwrap_or_default());
+        out
+    }
+}
+
 pub struct GuardrailCx<'a> {
     pub cfg: &'a ResolvedGuardrail,
     pub mode: Mode,
@@ -177,6 +346,7 @@ pub struct GuardrailCx<'a> {
     pub egress: &'a dyn Egress,
     pub models: &'a dyn ModelCaller,
     pub units: &'a UnitMeter,
+    pub vault: &'a PiiVault,
 }
 
 pub trait GuardrailDriver: Send + Sync {
@@ -186,9 +356,22 @@ pub trait GuardrailDriver: Send + Sync {
 
     fn capabilities(&self) -> Capabilities;
 
+    /// The most characters of input the driver judges in bounded time when the instance sets no
+    /// `max_input_chars`; a larger input follows the instance's `on_oversize` (fail closed by
+    /// default). `None` leaves the input unbounded.
+    fn default_max_input_chars(&self) -> Option<usize> {
+        None
+    }
+
     /// `None` for a driver that costs nothing.
     fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
         None
+    }
+
+    /// Whether the instance masks the request into the request's [`PiiVault`] and puts the values
+    /// back in the response, instead of checking the response.
+    fn restores(&self, _cfg: &ResolvedGuardrail) -> bool {
+        false
     }
 
     fn check<'a>(
@@ -289,4 +472,293 @@ pub trait RoutePins: Send + Sync {
         group: ModelGroupId,
         ttl: Duration,
     ) -> BoxFuture<'a, Result<(), RoutePinError>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardrailCreateOutcome {
+    Created,
+    /// The idempotency key was used before with the same request: nothing was written.
+    Replayed(GuardrailId),
+}
+
+/// Where the management side of guardrail instances reads and writes (§8.22.6). Every write is one
+/// transaction that carries its audit record and bumps the configuration revision of the
+/// instance's scope, so the data plane sees it.
+pub trait GuardrailAdminRepo: Send + Sync {
+    fn by_id(
+        &self,
+        id: GuardrailId,
+    ) -> BoxFuture<'_, Result<Option<GuardrailConfigRow>, RepoError>>;
+
+    /// Instances in id order after `after`, narrowed to what `visible` can reach; the caller
+    /// still authorizes each row.
+    fn page<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        after: Option<GuardrailId>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<GuardrailConfigRow>, RepoError>>;
+
+    /// `Conflict` when the name is taken in the owner's namespace. With an idempotency key the
+    /// key's record is taken in the same transaction: the same request answers `Replayed`
+    /// without writing, another request is `IdempotencyMismatch`.
+    fn create_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        row: &'a GuardrailConfigRow,
+        idem: Option<&'a IdempotencyKey>,
+    ) -> BoxFuture<'a, Result<GuardrailCreateOutcome, RepoError>>;
+
+    /// Replaces the row when the stored version is `row.version` and stores `row.version + 1`;
+    /// `Conflict` when the version moved or the name is taken.
+    fn update_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        action: &'static str,
+        row: &'a GuardrailConfigRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn delete_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        row: &'a GuardrailConfigRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn mounts(&self, id: GuardrailId) -> BoxFuture<'_, Result<Vec<MountScope>, RepoError>>;
+
+    fn replace_mounts_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        row: &'a GuardrailConfigRow,
+        scopes: &'a [MountScope],
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    /// The organization of the entity a mount names, read from the stored rows: `None` when the
+    /// entity does not exist, `Some(None)` for a gateway-wide model group or deployment.
+    fn mount_owner(
+        &self,
+        scope: MountScope,
+    ) -> BoxFuture<'_, Result<Option<Option<OrgId>>, RepoError>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentFilterListRow {
+    pub id: ContentFilterListId,
+    pub owner_org: Option<OrgId>,
+    pub kind: String,
+    pub name: String,
+    pub content: Vec<u8>,
+    pub sha256: String,
+}
+
+/// Where uploaded blocked-word and category files are kept (§8.22.6). A write is one
+/// transaction that carries its audit record.
+pub trait ContentFilterListRepo: Send + Sync {
+    fn by_id(
+        &self,
+        id: ContentFilterListId,
+    ) -> BoxFuture<'_, Result<Option<ContentFilterListRow>, RepoError>>;
+
+    /// Lists in id order after `after`, narrowed to what `visible` can reach; the caller still
+    /// authorizes each row.
+    fn page<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        after: Option<ContentFilterListId>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ContentFilterListRow>, RepoError>>;
+
+    fn create_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        row: &'a ContentFilterListRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn delete_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        row: &'a ContentFilterListRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+}
+
+/// The files that ship with the gateway: content filter categories, policy templates and the
+/// airline list. Read only.
+pub trait ContentFilterCatalog: Send + Sync {
+    fn categories(&self) -> Vec<&'static str>;
+    fn category(&self, name: &str) -> Option<&'static str>;
+    fn templates(&self) -> Vec<&'static str>;
+    fn template(&self, name: &str) -> Option<&'static str>;
+    fn major_airlines(&self) -> &'static str;
+    /// Whether `text` is a category file the content filter driver would load.
+    fn check_category(&self, name: &str, text: &str) -> Result<(), String>;
+}
+
+/// Inclusive day range of a usage read; a missing end means the default window of the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UsageWindow {
+    pub from: Option<jiff::civil::Date>,
+    pub to: Option<jiff::civil::Date>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageTotals {
+    pub count: u64,
+    pub duration_ms_sum: u64,
+    pub score_sum: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageBucket {
+    pub guardrail: GuardrailId,
+    pub decision: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageDayBucket {
+    pub day: jiff::civil::Date,
+    pub decision: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultLogRow {
+    pub created_micros: i64,
+    pub request_id: RequestId,
+    pub guardrail: GuardrailId,
+    pub mode: String,
+    pub status: String,
+    pub duration_ms: u32,
+    pub cost: String,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+}
+
+/// Position after the last row of a log page, in the order of the primary key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultLogCursor {
+    pub created_micros: i64,
+    pub request_id: RequestId,
+    pub guardrail: GuardrailId,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResultLogFilter {
+    pub guardrail: Option<GuardrailId>,
+    pub request: Option<RequestId>,
+}
+
+/// Reads of the guardrail rollups and results, narrowed to the organizations `visible` reaches.
+pub trait GuardrailUsageRepo: Send + Sync {
+    fn overview<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        window: UsageWindow,
+    ) -> BoxFuture<'a, Result<Vec<UsageBucket>, RepoError>>;
+
+    fn daily<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        guardrail: GuardrailId,
+        window: UsageWindow,
+    ) -> BoxFuture<'a, Result<Vec<UsageDayBucket>, RepoError>>;
+
+    fn results<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        filter: &'a ResultLogFilter,
+        window: UsageWindow,
+        after: Option<&'a ResultLogCursor>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ResultLogRow>, RepoError>>;
+}
+
+/// What one guardrail check of one request ended with. It carries ids, the status, billed units
+/// and the mount sources, never the checked text or what the check found in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuardrailVerdict {
+    pub request: RequestId,
+    pub guardrail: GuardrailId,
+    pub mode: Mode,
+    pub status: GuardrailStatus,
+    pub took_ms: u64,
+    pub units: BTreeMap<String, u64>,
+    pub sources: Vec<MountSource>,
+    pub score: Option<f64>,
+    pub org: OrgId,
+    pub team: TeamId,
+}
+
+impl GuardrailVerdict {
+    /// The metadata of the `guardrail_verdict` event row; `at_micros` is when the check ended.
+    pub fn to_metadata(&self, at_micros: i64) -> serde_json::Value {
+        serde_json::json!({
+            "request_id": self.request.ulid().to_string(),
+            "guardrail_id": self.guardrail.ulid().to_string(),
+            "mode": self.mode.name(),
+            "status": self.status.as_str(),
+            "duration_ms": self.took_ms,
+            "units": self.units,
+            "sources": self.sources.iter().map(MountSource::as_str).collect::<Vec<_>>(),
+            "score": self.score,
+            "at_micros": at_micros,
+        })
+    }
+
+    /// Reads a verdict back from event metadata, with the organization and team of the event
+    /// row. `None` when the metadata is not a verdict this version wrote.
+    pub fn from_metadata(
+        metadata: &serde_json::Value,
+        org: OrgId,
+        team: TeamId,
+    ) -> Option<(GuardrailVerdict, i64)> {
+        let text = |key: &str| metadata.get(key)?.as_str();
+        let verdict = GuardrailVerdict {
+            request: RequestId::from_ulid(text("request_id")?.parse().ok()?),
+            guardrail: GuardrailId::new(text("guardrail_id")?.parse().ok()?),
+            mode: text("mode")?.parse().ok()?,
+            status: text("status")?.parse().ok()?,
+            took_ms: metadata.get("duration_ms")?.as_u64()?,
+            units: metadata
+                .get("units")?
+                .as_object()?
+                .iter()
+                .map(|(unit, count)| Some((unit.clone(), count.as_u64()?)))
+                .collect::<Option<_>>()?,
+            sources: metadata
+                .get("sources")?
+                .as_array()?
+                .iter()
+                .map(|source| source.as_str()?.parse().ok())
+                .collect::<Option<_>>()?,
+            score: metadata.get("score").and_then(serde_json::Value::as_f64),
+            org,
+            team,
+        };
+        Some((verdict, metadata.get("at_micros")?.as_i64()?))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("guardrail verdict was not written: {0}")]
+pub struct VerdictWriteError(pub String);
+
+/// Records a verdict after the request it belongs to has settled. Usage is best-effort: the
+/// write is not part of the settlement transaction, so a crash between the two loses the row
+/// and billing stays the atomic record of what a check cost.
+pub trait GuardrailVerdictWriter: Send + Sync {
+    fn write<'a>(
+        &'a self,
+        verdict: &'a GuardrailVerdict,
+    ) -> BoxFuture<'a, Result<(), VerdictWriteError>>;
+}
+
+/// Stores the verdicts the `guardrail_logging` consumer reads from the event log: one
+/// `guardrail_results` row each and the `guardrail_rollups` counters, in one transaction.
+pub trait GuardrailResultSink: Send + Sync {
+    fn store<'a>(
+        &'a self,
+        verdicts: &'a [(GuardrailVerdict, i64)],
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
 }

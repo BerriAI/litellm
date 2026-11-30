@@ -195,3 +195,835 @@ config_schema = "CelRuleConfig"
 secrets = []
 request_overridable = []
 data_categories = ["content", "tools"]
+
+[[driver]]
+id = "prompt_injection_heuristic"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "prompt_injection::PromptInjectionHeuristicDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "PromptInjectionHeuristicConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "sensitive_data_routing"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "sensitive_routing::SensitiveDataRoutingDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts"]
+capabilities = ["route"]
+cost_units = []
+config_schema = "SensitiveDataRoutingConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "litellm_content_filter"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "content_filter::ContentFilterDriver"
+supported_modes = ["pre_call", "post_call", "during_call", "pre_mcp_call", "post_mcp_call", "realtime_input_transcription"]
+inspects = ["texts", "tool_calls", "mcp_args"]
+capabilities = ["block", "mask", "modify", "flag"]
+cost_units = []
+config_schema = "ContentFilterConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "banned_keywords"
+owner = "p8"
+preset_of = "litellm_content_filter"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "content_filter::BannedKeywordsDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "BannedKeywordsConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+license_feature = "ent_guardrail.banned_keywords"
+
+[[driver]]
+id = "bedrock"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-cloud"
+driver = "bedrock::BedrockDriver"
+supported_modes = ["pre_call", "post_call", "during_call", "pre_mcp_call", "during_mcp_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify", "flag"]
+cost_units = ["contentPolicyUnits", "contentPolicyImageUnits", "topicPolicyUnits", "sensitiveInformationPolicyUnits", "sensitiveInformationPolicyFreeUnits", "contextualGroundingPolicyUnits", "automatedReasoningPolicyUnits", "wordPolicyUnits"]
+config_schema = "BedrockConfig"
+secrets = ["access_key_id", "secret_access_key", "session_token"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "azure/text_moderations"
+owner = "p8"
+aliases = []
+legacy_names = ["azure_content_safety"]
+crate = "infra-guardrails-cloud"
+driver = "azure_text::AzureTextModerationDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "AzureTextConfig"
+secrets = ["api_key", "bearer_token"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "azure/prompt_shield"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-cloud"
+driver = "azure_prompt_shield::AzurePromptShieldDriver"
+supported_modes = ["pre_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = ["text_records"]
+config_schema = "AzurePromptShieldConfig"
+secrets = ["api_key", "bearer_token"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "model_armor"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-cloud"
+driver = "model_armor::ModelArmorDriver"
+supported_modes = ["pre_call", "post_call", "during_call", "pre_mcp_call", "during_mcp_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "ModelArmorConfig"
+secrets = ["bearer_token", "service_account_json"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "google_text_moderation"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-cloud"
+driver = "google_text::GoogleTextModerationDriver"
+supported_modes = ["during_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "GoogleTextModerationConfig"
+default_api_base = "https://language.googleapis.com"
+secrets = ["bearer_token", "service_account_json"]
+request_overridable = []
+data_categories = ["content"]
+license_feature = "ent_guardrail.google_text_moderation"
+
+[[driver]]
+id = "microsoft_purview"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-cloud"
+driver = "purview::MicrosoftPurviewDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "MicrosoftPurviewConfig"
+default_api_base = "https://graph.microsoft.com"
+secrets = ["client_secret", "bearer_token"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "aporia"
+owner = "p8"
+aliases = []
+legacy_names = ["aporia_prompt_injection"]
+crate = "infra-guardrails-saas"
+driver = "aporia::AporiaDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "AporiaConfig"
+default_api_base = "https://gr-prd.aporia.com"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "dynamoai"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "dynamoai::DynamoAiDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "DynamoAiConfig"
+default_api_base = "https://api.dynamo.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "lakera_v2"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "lakera_v2::LakeraV2Driver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "LakeraV2Config"
+default_api_base = "https://api.lakera.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "grayswan"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "grayswan::GraySwanDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "GraySwanConfig"
+default_api_base = "https://api.grayswan.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "promptguard"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "promptguard::PromptGuardDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "PromptGuardConfig"
+default_api_base = "https://api.promptguard.co"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "qualifire"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "qualifire::QualifireDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "QualifireConfig"
+default_api_base = "https://api.qualifire.ai/api"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "enkryptai"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "enkryptai::EnkryptAiDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "EnkryptAiConfig"
+default_api_base = "https://api.enkryptai.com"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "akto"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "akto::AktoDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "AktoConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "repelloai"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "repello::RepelloDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "RepelloConfig"
+default_api_base = "https://argusapi.repello.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "cisco_ai_defense"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "cisco::CiscoAiDefenseDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "CiscoAiDefenseConfig"
+default_api_base = "https://us.api.inspect.aidefense.security.cisco.com"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "panw_prisma_airs"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "panw::PanwPrismaAirsDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "PanwPrismaAirsConfig"
+default_api_base = "https://service.api.aisecurity.paloaltonetworks.com"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "presidio"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "presidio::PresidioDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "mask", "modify", "flag", "reversible_mask"]
+cost_units = []
+config_schema = "PresidioConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "guardrails_ai"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "guardrails_ai::GuardrailsAiDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "GuardrailsAiConfig"
+secrets = ["bearer_token"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "ibm_guardrails"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "ibm::IbmGuardrailsDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "IbmGuardrailsConfig"
+secrets = ["bearer_token"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "llm_guard"
+owner = "p8"
+aliases = []
+legacy_names = ["llmguard_moderations"]
+crate = "infra-guardrails-saas"
+driver = "llm_guard::LlmGuardDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "LlmGuardConfig"
+secrets = ["bearer_token"]
+request_overridable = []
+data_categories = ["content"]
+license_feature = "ent_guardrail.llm_guard"
+
+[[driver]]
+id = "compresr"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "compresr::CompresrDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["modify"]
+cost_units = []
+config_schema = "CompresrConfig"
+default_api_base = "https://api.compresr.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "typesafe"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "typesafe::TypesafeDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["modify"]
+cost_units = []
+config_schema = "TypesafeConfig"
+default_api_base = "https://api.typesafe.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "headroom"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "headroom::HeadroomDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts"]
+capabilities = ["modify"]
+cost_units = []
+config_schema = "HeadroomConfig"
+secrets = ["bearer_token"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "llm_as_a_judge"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "llm_judge::LlmAsAJudgeDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "LlmAsAJudgeConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "semantic_guard"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "semantic_guard::SemanticGuardDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "SemanticGuardConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "decision_model"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "decision_model::DecisionModelDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "tool_calls"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "DecisionModelConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "llama_guard"
+owner = "p8"
+aliases = []
+legacy_names = ["llamaguard_moderations"]
+crate = "infra-guardrails-local"
+driver = "llama_guard::LlamaGuardDriver"
+supported_modes = ["during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "LlamaGuardConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+license_feature = "ent_guardrail.llama_guard"
+
+[[driver]]
+id = "openai_moderation"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "openai_moderation::OpenAiModerationDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "OpenAiModerationConfig"
+default_api_base = "https://api.openai.com/v1"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "openai_moderations"
+owner = "p8"
+preset_of = "openai_moderation"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "openai_moderation::OpenAiModerationsEnterpriseDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "OpenAiModerationConfig"
+default_api_base = "https://api.openai.com/v1"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+license_feature = "ent_guardrail.openai_moderation"
+
+[[driver]]
+id = "conduct"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "conduct::ConductDriver"
+supported_modes = ["pre_call", "pre_mcp_call"]
+inspects = ["texts", "structured_messages", "mcp_args"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "ConductConfig"
+default_api_base = "https://gateway.conductai.ai"
+secrets = ["agent_token"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "onyx"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "onyx::OnyxDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "OnyxConfig"
+default_api_base = "https://ai-guard.onyx.security"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "airia"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "airia::AiriaDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "AiriaConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "ovalix"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "ovalix::OvalixDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "OvalixConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "noma_v2"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "noma_v2::NomaV2Driver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "NomaV2Config"
+default_api_base = "https://api.noma.security"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "zscaler_ai_guard"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "zscaler_ai_guard::ZscalerAiGuardDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "ZscalerAiGuardConfig"
+default_api_base = "https://api.us1.zseclipse.net"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "singulr"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "singulr::SingulrDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "SingulrConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "alice"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "alice::AliceDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "AliceConfig"
+default_api_base = "https://api.alice.io"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "xecguard"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "xecguard::XecGuardDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "XecGuardConfig"
+default_api_base = "https://api-xecguard.cycraft.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "vigil_guard"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "vigil_guard::VigilGuardDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "VigilGuardConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "prompt_security"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "prompt_security::PromptSecurityDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "PromptSecurityConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "pillar"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "pillar::PillarDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "PillarConfig"
+default_api_base = "https://api.pillar.security"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "lasso"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "lasso::LassoDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "LassoConfig"
+default_api_base = "https://server.lasso.security/gateway/v3"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "hiddenlayer"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "hiddenlayer::HiddenLayerDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "HiddenLayerConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "rubrik"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "rubrik::RubrikDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "RubrikConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "straiker"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "straiker::StraikerDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "StraikerConfig"
+default_api_base = "https://api.prod.straiker.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]

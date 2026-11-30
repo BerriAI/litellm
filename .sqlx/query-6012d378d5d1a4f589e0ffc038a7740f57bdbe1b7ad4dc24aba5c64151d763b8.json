@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO alert_channels (id, kind, config) VALUES ($1, 'webhook', $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6012d378d5d1a4f589e0ffc038a7740f57bdbe1b7ad4dc24aba5c64151d763b8"
+}

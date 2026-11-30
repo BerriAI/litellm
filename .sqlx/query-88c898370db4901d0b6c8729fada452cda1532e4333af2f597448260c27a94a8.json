@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO job_runs (job_name, consecutive_failures) VALUES ('almost_failing', $1), ('failing', $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "88c898370db4901d0b6c8729fada452cda1532e4333af2f597448260c27a94a8"
+}

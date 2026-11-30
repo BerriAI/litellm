@@ -55,6 +55,7 @@ pub enum IntegrationKind {
     Ternary,
     Cloudzero,
     DatadogCostManagement,
+    Internal,
 }
 
 persisted_names!(IntegrationKind, id, {
@@ -108,6 +109,7 @@ persisted_names!(IntegrationKind, id, {
     Ternary => "ternary",
     Cloudzero => "cloudzero",
     DatadogCostManagement => "datadog_cost_management",
+    Internal => "internal",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -135,7 +137,7 @@ pub enum LegacyTarget {
 }
 
 impl IntegrationKind {
-    pub const ALL: [IntegrationKind; 50] = [
+    pub const ALL: [IntegrationKind; 51] = [
         IntegrationKind::GenericApi,
         IntegrationKind::GcsBucket,
         IntegrationKind::AzureBlob,
@@ -186,6 +188,7 @@ impl IntegrationKind {
         IntegrationKind::Ternary,
         IntegrationKind::Cloudzero,
         IntegrationKind::DatadogCostManagement,
+        IntegrationKind::Internal,
     ];
 
     /// The kinds a license feature controls.
@@ -247,6 +250,7 @@ impl IntegrationKind {
             IntegrationKind::Ternary => &[],
             IntegrationKind::Cloudzero => &[],
             IntegrationKind::DatadogCostManagement => &[],
+            IntegrationKind::Internal => &[],
         }
     }
 
@@ -302,6 +306,7 @@ impl IntegrationKind {
             IntegrationKind::Ternary => IntegrationFamily::Finops,
             IntegrationKind::Cloudzero => IntegrationFamily::Finops,
             IntegrationKind::DatadogCostManagement => IntegrationFamily::Finops,
+            IntegrationKind::Internal => IntegrationFamily::Logs,
         }
     }
 
@@ -359,6 +364,7 @@ impl IntegrationKind {
             IntegrationKind::Ternary => None,
             IntegrationKind::Cloudzero => None,
             IntegrationKind::DatadogCostManagement => None,
+            IntegrationKind::Internal => None,
         }
     }
 
@@ -414,6 +420,7 @@ impl IntegrationKind {
             IntegrationKind::Ternary => DeliveryMode::Scheduled,
             IntegrationKind::Cloudzero => DeliveryMode::Scheduled,
             IntegrationKind::DatadogCostManagement => DeliveryMode::Scheduled,
+            IntegrationKind::Internal => DeliveryMode::Event,
         }
     }
 
@@ -470,6 +477,7 @@ impl IntegrationKind {
             "ternary" => Some(IntegrationKind::Ternary),
             "cloudzero" => Some(IntegrationKind::Cloudzero),
             "datadog_cost_management" => Some(IntegrationKind::DatadogCostManagement),
+            "internal" => Some(IntegrationKind::Internal),
             _ => None,
         }
     }
@@ -538,6 +546,7 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         "datadog_cost_management" => {
             Some(LegacyTarget::Driver(IntegrationKind::DatadogCostManagement))
         }
+        "internal" => Some(LegacyTarget::Driver(IntegrationKind::Internal)),
         "prometheus" | "prometheus_services" | "sentry" => {
             Some(LegacyTarget::Elsewhere("infra-telemetry"))
         }

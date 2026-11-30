@@ -209,6 +209,7 @@ fn spec(modes: &[Mode], failure: FailurePolicy, protocol: Protocol) -> Guardrail
             scan: ScanScope::default(),
             models: RequestModels(Arc::new(NoModels)),
             request: RequestFacts::default(),
+            vault: litellm_ports::guardrail::PiiVault::default(),
         },
         modes: modes.iter().copied().collect::<BTreeSet<_>>(),
         protocol,

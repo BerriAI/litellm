@@ -45,7 +45,7 @@ use tracing::Instrument;
 
 use super::{
     ClientFrameKind, ClientSocket, SessionEnd, SessionEndpoint, SessionInbound, SessionOverrides,
-    SessionSummary, TranscriptionCheck, TurnObservation, UpstreamEventKind,
+    SessionSummary, TranscriptionCheck, TranscriptionCx, TurnObservation, UpstreamEventKind,
 };
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, NotArmed, PlannedOp, Ticket};
 use crate::auth::{Principal, resolve_requested_model};
@@ -149,6 +149,8 @@ struct Live {
     started: Instant,
     last_activity: Instant,
     settled_turns: u32,
+    /// Committed inputs whose transcription has not been reported yet, for a check that inspects.
+    held_responses: u32,
 }
 
 /// How a session is closed out.
@@ -263,6 +265,7 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             started: Instant::now(),
             last_activity: Instant::now(),
             settled_turns: 0,
+            held_responses: 0,
         };
         self.start(&mut live, inbound).await?;
         Ok(live)
@@ -446,7 +449,7 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
 
     fn plan(&self, live: &Live, ops: Vec<PlannedOp>, max_output: u64) -> CallPlan {
         CallPlan {
-        captured_model: None,
+            captured_model: None,
             served_group: live.requested.group,
             deployment: Some(live.deployment.id),
             provider: Some(live.deployment.provider.clone()),
@@ -817,12 +820,15 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
                     forward = false;
                     ended = self.turn_done(end, raw.clone()).await;
                 }
-                UpstreamEventKind::TranscriptionDone(usage) => {
+                UpstreamEventKind::TranscriptionDone { usage, transcript } => {
                     if self.live.overrides.transcription_only {
                         forward = false;
                         ended = self.transcription_done(usage, raw.clone()).await;
                     } else {
                         self.note_transcription(usage);
+                        if let Some(end) = self.release_held_response(transcript).await {
+                            ended = Some(end);
+                        }
                     }
                 }
                 other => {
@@ -878,28 +884,61 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
             }
             UpstreamEventKind::Other
             | UpstreamEventKind::TurnDone(_)
-            | UpstreamEventKind::TranscriptionDone(_) => {}
+            | UpstreamEventKind::TranscriptionDone { .. } => {}
         }
         None
     }
 
-    /// The gateway starts the response itself for an upstream told not to (§8.18.5.2), after
-    /// the transcription check.
+    fn transcription_cx(&self) -> TranscriptionCx<'_> {
+        TranscriptionCx {
+            principal: &self.live.principal,
+            model: self.live.requested.group,
+            request: self.live.request_id,
+        }
+    }
+
+    /// The gateway starts the response itself for an upstream told not to (§8.18.5.2). When a
+    /// transcription check inspects the session the response waits for the transcription.
     async fn start_response(&mut self) -> Option<SessionEnd> {
         if !self.live.overrides.can_disable_auto_reply {
             return None;
         }
-        if !self.pipe.check.allow(&self.live.principal).await {
-            let error = S::error_frame("content_policy_violation", "the input was refused");
-            if !self.send_client(error).await {
-                return Some(self.finish(Close::ClientGone).await);
-            }
+        let pipe = self.pipe;
+        if pipe.check.inspects(&self.transcription_cx()).await {
+            self.live.held_responses = self.live.held_responses.saturating_add(1);
             return None;
         }
+        self.create_response().await
+    }
+
+    async fn create_response(&mut self) -> Option<SessionEnd> {
         if self.send_upstream(S::create_response()).await {
             None
         } else {
             Some(self.finish(Close::UpstreamEnded).await)
+        }
+    }
+
+    /// The transcription of a held input arrived: the response starts when the check allows it.
+    /// A transcription the upstream did not carry cannot be checked, so it is refused.
+    async fn release_held_response(&mut self, transcript: Option<String>) -> Option<SessionEnd> {
+        if self.live.held_responses == 0 {
+            return None;
+        }
+        self.live.held_responses -= 1;
+        let pipe = self.pipe;
+        let allowed = match &transcript {
+            Some(text) => pipe.check.allow(&self.transcription_cx(), text).await,
+            None => false,
+        };
+        if allowed {
+            return self.create_response().await;
+        }
+        let error = S::error_frame("content_policy_violation", "the input was refused");
+        if self.send_client(error).await {
+            None
+        } else {
+            Some(self.finish(Close::ClientGone).await)
         }
     }
 

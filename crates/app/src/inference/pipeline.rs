@@ -24,8 +24,8 @@ use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::router::ContinuityDomain;
 use litellm_domain::usage::Usage;
-use litellm_domain::usage::event::TraceRef;
-use litellm_ports::billing::OperationKey;
+use litellm_domain::usage::event::{EventControls, TraceRef};
+use litellm_ports::billing::{AdmitEffect, OperationKey};
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, RejectDetail, ResponseView};
 use litellm_ports::provider::{
@@ -118,6 +118,9 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) internal: Option<InternalCall>,
     /// The `Capability` controls the request used, for the usage event (§8.4.1.4).
     pub(super) controls_used: Vec<Value>,
+    /// What the request asked of the destinations that receive its events, once the policy and the
+    /// licence allow it.
+    pub(super) event_controls: EventControls,
     pub(super) cancel: CancellationToken,
     pub(super) started: Instant,
     pub(super) deadline: Instant,
@@ -622,6 +625,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &rows,
             requested.captured.as_deref(),
         );
+        let event_controls = svc.event_controls.resolve(&principal, &controls);
         let policy = call_policy(&settings, &controls);
         let deadline = started + Duration::from_millis(policy.budget_ms);
         let attached = self
@@ -682,6 +686,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .into_iter()
                 .chain(expanded.iter().map(ExpandedPrompt::control))
                 .collect(),
+            event_controls,
             deadline,
             chain: Arc::new(chain),
             view: Arc::new(view),
@@ -1173,6 +1178,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .meta
                 .iter()
                 .flat_map(|meta| E::admit_effects(meta, key.attempt_index))
+                .chain((f.event_controls != EventControls::default()).then(|| {
+                    AdmitEffect::StoreEventControls {
+                        controls: f.event_controls.clone(),
+                    }
+                }))
                 .collect(),
             served_group: group,
             deployment: deployment.map(|d| d.id),

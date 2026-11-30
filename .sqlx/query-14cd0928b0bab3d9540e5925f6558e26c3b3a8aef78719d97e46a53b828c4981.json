@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_rollups (scope_type, scope_id, period_type, period_start, resource_kind,\n                                        resource_id, provider, cost)\n             VALUES ('org_team', gen_random_uuid()::text, 'day', $1::text::date, 'model_group',\n                     gen_random_uuid(), $2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Numeric"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "14cd0928b0bab3d9540e5925f6558e26c3b3a8aef78719d97e46a53b828c4981"
+}

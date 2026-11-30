@@ -91,6 +91,7 @@ async fn run(driver: &dyn GuardrailDriver, config: Value, mode: Mode, texts: &[&
         request: &RequestFacts::default(),
         now: jiff::Timestamp::UNIX_EPOCH,
         units: &UnitMeter::default(),
+        vault: &litellm_ports::guardrail::PiiVault::default(),
     };
     driver.check(&cx).await.unwrap()
 }
@@ -376,6 +377,7 @@ async fn run_tools(
         request: &RequestFacts::default(),
         now: jiff::Timestamp::UNIX_EPOCH,
         units: &UnitMeter::default(),
+        vault: &litellm_ports::guardrail::PiiVault::default(),
     };
     driver.check(&cx).await.unwrap()
 }

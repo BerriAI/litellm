@@ -1617,3 +1617,25 @@ enum = ["hourly", "daily"]
 
 [integration.schema.properties.backfill_days]
 type = "integer"
+
+[[integration]]
+id = "internal"
+aliases = []
+family = "logs"
+delivery = "event"
+consumes = ["usage", "usage_failed", "budget_alert", "key_lifecycle", "admin_audit", "guardrail_verdict", "alert", "uncertain_backlog", "failed_tracking_spend", "contract_overage", "end_user_capacity", "ops", "license", "identity", "mcp"]
+requires_content = "optional"
+scopes = ["global"]
+feature = "core"
+config_schema = "InternalConfig"
+secrets = []
+batch = { max_events = 256, max_bytes = "4MiB", max_linger = "1s" }
+legacy_names = []
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+required = ["consumer"]
+
+[integration.schema.properties.consumer]
+type = "string"
