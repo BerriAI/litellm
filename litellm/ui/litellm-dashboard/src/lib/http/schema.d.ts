@@ -33175,6 +33175,12 @@ export interface components {
              */
             disable_env_credential_login?: boolean | null;
             /**
+             * Disable Error Logs
+             * @description Do not persist request details for failed requests. Spend accounting remains enabled.
+             * @default false
+             */
+            disable_error_logs: boolean;
+            /**
              * Disable Fallbacks On Per Model Rate Limits
              * @description If true, a request rejected by a key/team/org/project per-model rate limit (model_rpm_limit / model_tpm_limit) returns 429 instead of retrying on the configured fallbacks
              */
@@ -33194,6 +33200,12 @@ export interface components {
              * @description If True, disables ownership enforcement on Responses API ids. Keys may then retrieve, cancel, delete, and chain from any response id, including ids belonging to another user or team and ids this proxy never issued. WARNING: this removes tenant isolation on /v1/responses
              */
             disable_responses_id_security?: boolean | null;
+            /**
+             * Disable Spend Logs
+             * @description Do not persist request details to SpendLogs. Spend accounting remains enabled.
+             * @default false
+             */
+            disable_spend_logs: boolean;
             /**
              * Enable Claude Code Gateway
              * @description serve the Claude Code gateway protocol (https://code.claude.com/docs/en/claude-apps-gateway) under /claude_code_gateway: OAuth device-flow sign-in reusing proxy SSO, plus managed settings and OTLP telemetry ingestion. Off by default
@@ -38842,6 +38854,10 @@ export interface components {
              * @default []
              */
             mcp_access_groups: string[] | null;
+            /** Mcp Auth Profiles */
+            mcp_auth_profiles?: {
+                [key: string]: string;
+            } | components["schemas"]["StoredProfileGrantError"] | null;
             /**
              * Mcp Servers
              * @default []
@@ -44950,6 +44966,12 @@ export interface components {
              * @description The route to be added to the LiteLLM Proxy Server.
              */
             path: string;
+            /**
+             * Preserve Trace Context
+             * @description Forward caller traceparent and tracestate even when forward_headers is disabled, without injecting LiteLLM trace context on this HTTP endpoint.
+             * @default false
+             */
+            preserve_trace_context: boolean;
             /**
              * Show In Model Hub
              * @description If True, this endpoint is published on the public Model Hub as a row in mode 'passthrough'.
@@ -51618,6 +51640,11 @@ export interface components {
              */
             user_ids: string[];
         };
+        /**
+         * StoredProfileGrantError
+         * @enum {string}
+         */
+        StoredProfileGrantError: "unreadable";
         /** StoredReport */
         StoredReport: {
             /** Id */
@@ -52960,6 +52987,8 @@ export interface components {
             response_format?: components["schemas"]["JsonValue"];
             /** System */
             system?: unknown | null;
+            /** @description Google systemInstruction, counted with contents */
+            systemInstruction?: components["schemas"]["JsonValue"];
             thinking?: components["schemas"]["JsonValue"];
             tool_choice?: components["schemas"]["JsonValue"];
             /** Tools */

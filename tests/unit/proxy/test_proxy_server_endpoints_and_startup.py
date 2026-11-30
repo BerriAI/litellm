@@ -878,8 +878,15 @@ def test_ui_extensionless_route_requires_restructure(tmp_path):
     assert "login" in response.text
 
 
-def test_admin_ui_export_serves_nested_extensionless_routes():
-    out_dir = Path(litellm.__file__).parent / "proxy" / "_experimental" / "out"
+def test_admin_ui_export_serves_nested_extensionless_routes(tmp_path: Path):
+    out_dir = tmp_path / "out"
+    (out_dir / "_next").mkdir(parents=True)
+    (out_dir / "index.html").write_text("<html>Dashboard</html>")
+    callback_html = out_dir / "mcp" / "oauth" / "callback.html"
+    callback_html.parent.mkdir(parents=True)
+    callback_html.write_text("<html>MCP OAuth callback</html>")
+    proxy_server_module._restructure_ui_html_files(str(out_dir))
+
     assert out_dir.is_dir(), f"missing UI export at {out_dir}"
 
     nested_html_offenders = [
@@ -1207,6 +1214,14 @@ async def test_initialize_scheduled_jobs_uses_configured_config_reload_interval(
         if "id" in job_call.kwargs
     }
     assert scheduled_seconds["add_deployment_job"] == configured_interval
+    scheduled = next(
+        call for call in mock_scheduler.add_job.call_args_list if call.kwargs.get("id") == "add_deployment_job"
+    )
+    assert scheduled.kwargs["kwargs"] == {"skip_unchanged_mcp_catalog": True}
+    mock_proxy_config.add_deployment.assert_awaited_once_with(
+        prisma_client=mock_prisma_client,
+        proxy_logging_obj=mock_proxy_logging,
+    )
     assert "get_credentials_job" not in scheduled_seconds
 
 
@@ -16240,7 +16255,7 @@ def _redis_cache_from_cache_params(namespace: str | None) -> RedisCache:
         pytest.param(
             lambda: _redis_cache_from_cache_params("rslcns"),
             "rslcns:litellm_proxy.auth_cache_invalidation",
-            id="cache_params-namespace-assigned-after-the-redis-cache-is-built",
+            id="cache_params-namespace",
         ),
         pytest.param(
             lambda: RedisCache(host="127.0.0.1", port=1, namespace="rslcns"),
