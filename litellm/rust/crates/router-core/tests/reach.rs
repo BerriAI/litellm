@@ -184,3 +184,119 @@ fn a_name_reaches_its_group_then_each_group_its_fallbacks_reach(
 fn a_name_that_is_no_model_group_reaches_nothing(#[case] settings: Value, #[case] name: &str) {
     assert_eq!(router(settings).reach(name), None);
 }
+
+#[rstest]
+#[case::no_team(None, vec!["claude", "backup"])]
+#[case::the_selected_team(Some("team-a"), vec!["claude-team-a", "backup-team-a"])]
+#[case::another_team(Some("team-b"), vec!["claude", "backup"])]
+fn reach_checks_the_selected_teams_deployments_and_fallbacks(
+    #[case] team: Option<&str>,
+    #[case] expected: Vec<&str>,
+) {
+    let settings = serde_json::from_value(json!({"fallbacks": [{"claude": ["backup"]}]})).unwrap();
+    let (mut config, dynamic) = RouterConfig::from_settings(&settings).unwrap();
+    config.model_list = serde_json::from_value(json!([
+        {"model_name": "claude", "litellm_params": {"model": "anthropic/claude"}},
+        {"model_name": "backup", "litellm_params": {"model": "anthropic/backup"}},
+        {"model_name": "claude-team-a", "litellm_params": {"model": "anthropic/private"},
+         "model_info": {"team_id": "team-a", "team_public_model_name": "claude"}},
+        {"model_name": "backup-team-a", "litellm_params": {"model": "anthropic/private-backup"},
+         "model_info": {"team_id": "team-a", "team_public_model_name": "backup"}}
+    ]))
+    .unwrap();
+    let router = Router::new(config, dynamic).unwrap();
+
+    let reached = router.reach_for_team("claude", team).unwrap();
+
+    assert_eq!(
+        reached
+            .into_iter()
+            .map(|group| group.group)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[rstest]
+#[case::no_fallbacks(json!({}), "claude", &[])]
+#[case::a_chain_of_fallbacks(
+    json!({"fallbacks": [{"claude": ["last"]}, {"last": ["backup"]}]}),
+    "claude",
+    &["backup", "last"]
+)]
+#[case::every_fallback_type(
+    json!({
+        "fallbacks": [{"claude": ["backup"]}],
+        "context_window_fallbacks": [{"claude": ["last"]}],
+        "content_policy_fallbacks": [{"claude": [{"model": "other", "temperature": 0}]}],
+    }),
+    "claude",
+    &["backup", "last", "other"]
+)]
+#[case::a_cycle_back_to_the_model(
+    json!({"fallbacks": [{"claude": ["backup"]}, {"backup": ["claude"]}]}),
+    "claude",
+    &["backup"]
+)]
+#[case::the_chain_of_every_group(json!({"fallbacks": [{"*": ["backup"]}]}), "other", &["backup"])]
+#[case::the_chain_of_every_group_beside_default_fallbacks(
+    json!({"fallbacks": [{"*": ["last"]}], "default_fallbacks": ["backup"]}),
+    "other",
+    &["backup", "last"]
+)]
+#[case::its_own_chain_over_default_fallbacks(
+    json!({"fallbacks": [{"claude": ["last"]}], "default_fallbacks": ["backup"]}),
+    "claude",
+    &["backup", "last"]
+)]
+#[case::a_list_of_bare_names(json!({"fallbacks": ["backup", "last"]}), "claude", &["backup", "last"])]
+#[case::an_alias_as_written(
+    json!({"fallbacks": [{"claude": ["spare"]}], "model_group_alias": {"spare": "backup"}}),
+    "claude",
+    &["spare"]
+)]
+fn fallback_model_names_follow_every_fallback_list_to_its_end(
+    #[case] settings: Value,
+    #[case] model: &str,
+    #[case] expected: &[&str],
+) {
+    let names = router(settings).fallback_model_names(model);
+
+    assert_eq!(
+        names.iter().map(String::as_str).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[rstest]
+#[case::the_requested_group(json!({}), &["claude"], vec![vec!["claude"]])]
+#[case::an_alias_by_its_group(json!({"model_group_alias": {"spare": "backup"}}), &["spare"], vec![vec!["backup"]])]
+#[case::its_fallbacks(
+    json!({"fallbacks": [{"claude": ["spare"]}, {"backup": ["last"]}], "model_group_alias": {"spare": "backup"}}),
+    &["claude"],
+    vec![vec!["backup"], vec!["claude"], vec!["last"]]
+)]
+#[case::a_name_no_deployment_serves(json!({}), &["unknown"], vec![vec![]])]
+fn opt_in_groups_hold_every_group_a_request_can_reach(
+    #[case] settings: Value,
+    #[case] requested: &[&str],
+    #[case] expected: Vec<Vec<&str>>,
+) {
+    let requested = requested.iter().map(|name| (*name).to_owned()).collect();
+
+    let groups = router(settings).opt_in_groups(&requested, None);
+
+    assert_eq!(
+        groups
+            .iter()
+            .map(|group| group
+                .iter()
+                .map(|deployment| deployment.model_name.as_str())
+                .collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|group| group.to_vec())
+            .collect::<Vec<_>>()
+    );
+}
