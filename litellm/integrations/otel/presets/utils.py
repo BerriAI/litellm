@@ -21,7 +21,11 @@ def ensure_mappers(mapper_names: Iterable[str], *names: str) -> list[str]:
 
 def dynamic_param_text(params: Mapping[str, object], key: str) -> str | None:
     value: Final = params.get(key)
-    return str(value) if value else None
+    if not value:
+        return None
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    raise TypeError(f"{key} must be text or a number, got {type(value).__name__}")
 
 
 def dynamic_param_str_or_raise(params: Mapping[str, object], key: str) -> str | None:

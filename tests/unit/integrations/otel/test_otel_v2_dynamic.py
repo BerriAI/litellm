@@ -73,6 +73,22 @@ def test_non_text_routing_params_refuse_to_route_instead_of_falling_back(callbac
         dynamic_otlp_endpoint(callback, params)
 
 
+@pytest.mark.parametrize(
+    ("callback", "params"),
+    [
+        ("arize", {"arize_api_key": [1]}),
+        ("arize", {"arize_space_key": {"a": 1}}),
+        ("langfuse_otel", {"langfuse_public_key": {"a": 1}, "langfuse_secret_key": "sk"}),
+        ("newrelic", {"newrelic_api_key": [1]}),
+        ("signoz", {"signoz_ingestion_key": [1]}),
+        ("weave_otel", {"wandb_api_key": [1]}),
+    ],
+)
+def test_list_or_dict_dynamic_credentials_build_no_tenant_tracer(callback, params):
+    with pytest.raises(TypeError):
+        _cache(callback).route_for(NoOpTracer(), params)
+
+
 def test_langfuse_dynamic_headers_need_both_keys():
     assert dynamic_otlp_headers("langfuse_otel", {"langfuse_public_key": "pk"}) is None
     headers = dynamic_otlp_headers("langfuse_otel", {"langfuse_public_key": "pk", "langfuse_secret_key": "sk"})
