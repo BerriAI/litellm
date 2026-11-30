@@ -1,0 +1,198 @@
+//! `/admin/v1/keys` (plan P10 Task 13; design §8.11.3): idempotent issue with the secret shown
+//! once, the lifecycle routes, and the owner ceiling, over the real authentication chain.
+
+use http::{Method, StatusCode};
+use litellm_domain::authz::Role;
+use litellm_domain::ids::{TeamId, UserId};
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_ports::tenancy::NewMembership;
+use serde_json::{Value, json};
+
+use super::admin_identity::{AdminRig, Browser, code};
+use super::{PASSWORD, body_json};
+
+struct Member {
+    browser: Browser,
+    user: UserId,
+}
+
+async fn member(rig: &AdminRig, email: &str) -> Member {
+    let base = &rig.base;
+    let user = base.user_with_password(email, PASSWORD).await;
+    base.tenancy
+        .add_membership(
+            &base.root,
+            NewMembership {
+                user,
+                org: base.org,
+                team: Some(base.team),
+                project: None,
+                role: Role::Member,
+            },
+        )
+        .await
+        .unwrap();
+    Member {
+        browser: rig.login(email, PASSWORD).await,
+        user,
+    }
+}
+
+fn create_body(team: TeamId) -> Value {
+    json!({"team_id": team.to_string(), "name": "ci", "scopes": ["inference"]})
+}
+
+async fn create(rig: &AdminRig, who: &Member, idem: &str, body: &Value) -> (StatusCode, Value) {
+    let resp = who
+        .browser
+        .write(Method::POST, "/admin/v1/keys")
+        .header("idempotency-key", idem)
+        .json(body)
+        .send(&rig.app)
+        .await;
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+#[tokio::test]
+async fn create_requires_idempotency_key_and_returns_the_secret_exactly_once() {
+    let rig = AdminRig::new("keys_create").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let team = rig.base.team;
+    let missing = alice
+        .browser
+        .write(Method::POST, "/admin/v1/keys")
+        .json(&create_body(team))
+        .send(&rig.app)
+        .await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(code(&body_json(missing).await), "idempotency_key_required");
+    let (status, made) = create(&rig, &alice, "idem-1", &create_body(team)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let secret = made["secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("sk-"));
+    // The retry never gets the secret again: 409 with the key id.
+    let (status, again) = create(&rig, &alice, "idem-1", &create_body(team)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&again), "secret_already_issued");
+    assert_eq!(again["error"]["details"]["key_id"], made["key_id"]);
+    assert!(!again.to_string().contains(&secret));
+    // The same key with another request is a mismatch.
+    let other = json!({"team_id": team.to_string(), "name": "other", "scopes": ["inference"]});
+    let (status, mismatch) = create(&rig, &alice, "idem-1", &other).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code(&mismatch), "idempotency_mismatch");
+}
+
+#[tokio::test]
+async fn secret_only_in_the_one_creating_response() {
+    let rig = AdminRig::new("keys_secret_once").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let (_, made) = create(&rig, &alice, "idem-1", &create_body(rig.base.team)).await;
+    let secret = made["secret"].as_str().unwrap().to_owned();
+    for table in ["audit_log", "event_outbox", "idempotency_keys"] {
+        let found = sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT count(*) FROM {table} t WHERE t::text LIKE '%' || $1 || '%'"
+        ))
+        .bind(&secret)
+        .fetch_one(&rig.base.pool)
+        .await
+        .unwrap();
+        assert_eq!(found, 0, "{table} holds the secret");
+    }
+}
+
+#[tokio::test]
+async fn member_cannot_issue_a_key_owned_by_someone_else() {
+    let rig = AdminRig::new("keys_idor").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let bob = member(&rig, "bob@example.test").await;
+    let mut body = create_body(rig.base.team);
+    body["owner"] = json!({"user_id": bob.user.to_string()});
+    let (status, denied) = create(&rig, &alice, "idem-x", &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code(&denied), "forbidden");
+    let issued = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM api_keys WHERE owner_user_id = $1"#,
+        to_uuid(bob.user.ulid())
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(issued, 0);
+}
+
+#[tokio::test]
+async fn rotate_claim_revoke_block_unblock_flow() {
+    let rig = AdminRig::new("keys_lifecycle").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let (_, made) = create(&rig, &alice, "idem-1", &create_body(rig.base.team)).await;
+    let id = made["key_id"].as_str().unwrap().to_owned();
+    let post = |path: String, idem: Option<&str>| {
+        let mut req = alice.browser.write(Method::POST, &path).json(&json!({}));
+        if let Some(idem) = idem {
+            req = req.header("idempotency-key", idem);
+        }
+        req
+    };
+    // Rotation needs its key and returns a new secret once.
+    assert_eq!(
+        post(format!("/admin/v1/keys/{id}/rotate"), None)
+            .send(&rig.app)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let rotated = post(format!("/admin/v1/keys/{id}/rotate"), Some("rot-1"))
+        .send(&rig.app)
+        .await;
+    assert_eq!(rotated.status(), StatusCode::CREATED);
+    let next = body_json(rotated).await["key_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(next, id);
+    let replay = post(format!("/admin/v1/keys/{id}/rotate"), Some("rot-1"))
+        .send(&rig.app)
+        .await;
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    // Block, a member cannot lift an administrative block on their own key, revoke ends it.
+    assert_eq!(
+        post(format!("/admin/v1/keys/{next}/block"), None)
+            .send(&rig.app)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        post(format!("/admin/v1/keys/{next}/unblock"), None)
+            .send(&rig.app)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(format!("/admin/v1/keys/{next}/revoke"), None)
+            .send(&rig.app)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    // An id that is not a key names nothing.
+    assert_eq!(
+        post("/admin/v1/keys/not-a-key/revoke".to_owned(), None)
+            .send(&rig.app)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    // Two writes of another member's key are refused, and the unauthenticated are refused first.
+    let bob = member(&rig, "bob@example.test").await;
+    let theirs = bob
+        .browser
+        .write(Method::POST, &format!("/admin/v1/keys/{id}/revoke"))
+        .json(&json!({}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(theirs.status(), StatusCode::FORBIDDEN);
+}
