@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 
 use litellm_app::UlidGen;
 use litellm_app::admin::tenancy::{Tenancy, TenancyAdmin};
-use litellm_app::license::LicenseHandle;
+use litellm_app::license::{Gate, GateCounters, LicenseHandle};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{OrgId, ProjectId, TeamId, UserId};
 use litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_ports::tenancy::{
@@ -19,10 +20,11 @@ use litellm_ports::tenancy::{
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
+use std::sync::Arc;
 use std::time::Duration;
 use ulid::Ulid;
 
-type Admin = TenancyAdmin<PgTenancyRepo, PgTenancyAdminRepo, UlidGen>;
+type Admin = TenancyAdmin<PgTenancyRepo, PgTenancyAdminRepo, UlidGen, PgLicenseRepo>;
 
 struct Rig {
     _db: TestDb,
@@ -122,7 +124,13 @@ async fn rig(case: &str) -> Rig {
         )
         .await
         .unwrap();
-    let admin = TenancyAdmin::new(make(), PgTenancyAdminRepo::new(&pools));
+    let gate = Gate::new(
+        license.clone(),
+        PgLicenseRepo::new(&pools, Arc::new(UlidGen)),
+        UlidGen,
+        Arc::new(GateCounters::default()),
+    );
+    let admin = TenancyAdmin::new(make(), PgTenancyAdminRepo::new(&pools), gate);
     Rig {
         _db: db,
         pool,
@@ -530,4 +538,219 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
         .await
         .unwrap();
     assert!(none.is_empty(), "a member lists no teams");
+}
+
+#[tokio::test]
+async fn get_by_id_hides_foreign_and_missing_rows_alike() {
+    let rig = rig("tenancy_admin_get").await;
+    let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
+    assert_eq!(
+        rig.admin.get_org(&boss, rig.org_a).await.unwrap().name,
+        "org-a"
+    );
+    assert_eq!(
+        rig.admin
+            .get_team(&boss, rig.team_a)
+            .await
+            .unwrap()
+            .row
+            .name,
+        "team-a"
+    );
+    assert_eq!(
+        rig.admin
+            .get_project(&boss, rig.project_a)
+            .await
+            .unwrap()
+            .name,
+        "proj-a"
+    );
+    assert_eq!(
+        rig.admin.get_org(&boss, rig.org_b).await,
+        Err(TenancyError::NotFound)
+    );
+    assert_eq!(
+        rig.admin.get_team(&boss, rig.team_b).await,
+        Err(TenancyError::NotFound)
+    );
+    assert_eq!(
+        rig.admin.get_team(&boss, TeamId::new(Ulid::new())).await,
+        Err(TenancyError::NotFound)
+    );
+    let member = actor(
+        user(&rig, "m@example.test").await,
+        Role::Member,
+        RoleScope::Team(rig.team_a),
+    );
+    assert_eq!(
+        rig.admin.get_project(&member, rig.project_a).await,
+        Err(TenancyError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn project_and_member_lists_are_scoped_in_sql() {
+    let rig = rig("tenancy_admin_lists").await;
+    rig.tenancy
+        .create_project(
+            &rig.root,
+            NewProject {
+                team: rig.team_b,
+                name: "proj-b".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
+    let projects = rig.admin.list_projects(&boss, None, 50).await.unwrap();
+    assert_eq!(
+        projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["proj-a"]
+    );
+    let everyone = rig.admin.list_projects(&rig.root, None, 50).await.unwrap();
+    assert_eq!(everyone.len(), 2);
+    let a = user(&rig, "ma@example.test").await;
+    let b = user(&rig, "mb@example.test").await;
+    for (who, org, team) in [(a, rig.org_a, rig.team_a), (b, rig.org_b, rig.team_b)] {
+        rig.tenancy
+            .add_membership(
+                &rig.root,
+                NewMembership {
+                    user: who,
+                    org,
+                    team: Some(team),
+                    project: None,
+                    role: Role::Member,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let members = rig.admin.list_members(&boss, None, None, 50).await.unwrap();
+    assert_eq!(members.iter().map(|m| m.user).collect::<Vec<_>>(), [a]);
+    let plain = actor(
+        user(&rig, "plain@example.test").await,
+        Role::Member,
+        RoleScope::Team(rig.team_a),
+    );
+    assert!(
+        rig.admin
+            .list_members(&plain, None, None, 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let one_team = rig
+        .admin
+        .list_members(&rig.root, Some(rig.team_b), None, 50)
+        .await
+        .unwrap();
+    assert_eq!(one_team.iter().map(|m| m.user).collect::<Vec<_>>(), [b]);
+}
+
+#[tokio::test]
+async fn team_policy_fields_validate_and_round_trip() {
+    use litellm_domain::responses::{StoreMode, StorePolicy};
+    let rig = rig("tenancy_admin_team_fields").await;
+    let v = team_version(&rig, rig.team_a).await;
+    let bad_share = TeamPatch {
+        ptu_share: Some(Some(rust_decimal::Decimal::new(15, 1))),
+        ..TeamPatch::default()
+    };
+    assert!(matches!(
+        rig.admin
+            .update_team(&rig.root, rig.team_a, v, bad_share)
+            .await,
+        Err(TenancyError::Validation(_))
+    ));
+    let policy = StorePolicy::new(StoreMode::Honor, Some(14)).unwrap();
+    let patch = TeamPatch {
+        ptu_share: Some(Some(rust_decimal::Decimal::new(25, 2))),
+        store_policy: Some(Some(policy)),
+        joinable: Some(true),
+        allowed_plugins: Some(vec!["plug".into()]),
+        ..TeamPatch::default()
+    };
+    rig.admin
+        .update_team(&rig.root, rig.team_a, v, patch)
+        .await
+        .unwrap();
+    let detail = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert_eq!(detail.ptu_share.as_deref(), Some("0.25"));
+    assert_eq!(
+        detail.store_policy,
+        Some(serde_json::to_value(policy).unwrap())
+    );
+    assert!(detail.joinable);
+    assert_eq!(detail.allowed_plugins, ["plug"]);
+    let v = team_version(&rig, rig.team_a).await;
+    let clear = TeamPatch {
+        ptu_share: Some(None),
+        store_policy: Some(None),
+        ..TeamPatch::default()
+    };
+    rig.admin
+        .update_team(&rig.root, rig.team_a, v, clear)
+        .await
+        .unwrap();
+    let cleared = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert_eq!((cleared.ptu_share, cleared.store_policy), (None, None));
+}
+
+#[tokio::test]
+async fn object_permission_lists_are_validated_and_policies_and_prompts_are_licensed() {
+    let rig = rig("tenancy_admin_object_lists").await;
+    let v = team_version(&rig, rig.team_a).await;
+    let too_many = TeamPatch {
+        allowed_search_tools: Some(vec!["not valid name!".into()]),
+        ..TeamPatch::default()
+    };
+    assert!(matches!(
+        rig.admin
+            .update_team(&rig.root, rig.team_a, v, too_many)
+            .await,
+        Err(TenancyError::Validation(_))
+    ));
+    // Without the license a first policy or prompt binding is refused; harnesses and plugins are not gated.
+    let policies = TeamPatch {
+        policies: Some(vec!["p1".into()]),
+        ..TeamPatch::default()
+    };
+    assert!(matches!(
+        rig.admin
+            .update_team(&rig.root, rig.team_a, v, policies)
+            .await,
+        Err(TenancyError::LicenseRequired { .. })
+    ));
+    let prompts = TeamPatch {
+        allowed_prompts: Some(vec!["greeting".into()]),
+        ..TeamPatch::default()
+    };
+    assert!(matches!(
+        rig.admin
+            .update_team(&rig.root, rig.team_a, v, prompts)
+            .await,
+        Err(TenancyError::LicenseRequired { .. })
+    ));
+    let harnesses = TeamPatch {
+        allowed_harnesses: Some(vec!["claude-code".into()]),
+        ..TeamPatch::default()
+    };
+    rig.admin
+        .update_team(&rig.root, rig.team_a, v, harnesses)
+        .await
+        .unwrap();
+    let project = ProjectPatch {
+        policies: Some(vec!["p1".into()]),
+        ..ProjectPatch::default()
+    };
+    assert!(matches!(
+        rig.admin
+            .update_project(&rig.root, rig.project_a, 1, project)
+            .await,
+        Err(TenancyError::LicenseRequired { .. })
+    ));
+    // The refused write changed nothing and bumped no revision beyond the allowed one.
+    let detail = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert!(detail.policies.is_empty() && detail.allowed_prompts.is_empty());
 }

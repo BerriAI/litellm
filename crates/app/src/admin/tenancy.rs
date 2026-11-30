@@ -14,16 +14,21 @@ use litellm_domain::ids::{
     EventId, GrantId, MembershipId, OrgId, ProjectId, ServiceAccountId, TagId, TeamId, UserId,
 };
 use litellm_domain::license::feature::FeatureId;
+use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::license::gate::{Entitlement, entitled};
 use litellm_domain::license::limits::{LimitPoint, Limits};
 use litellm_domain::limits::LimitPolicy;
 use litellm_ports::clock::IdGen;
+use litellm_ports::license::LicenseRepo;
 use litellm_ports::license::LimitContext;
 use litellm_ports::tenancy::{
-    Actor, AuditActorKind, AuditEntry, LimitTarget, NewGrant, NewMembership, NewOrg, NewProject,
-    NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, ProjectPatch, TeamPatch, TeamRow,
-    TenancyAdminRepo, TenancyError, TenancyRepo,
+    Actor, AuditActorKind, AuditEntry, LimitTarget, MemberRow, NewGrant, NewMembership, NewOrg,
+    NewProject, NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, OrgRow, ProjectPatch,
+    ProjectRow, TeamDetail, TeamPatch, TeamRow, TenancyAdminRepo, TenancyError, TenancyReadRepo,
+    TenancyRepo,
 };
+
+use crate::license::{Gate, GatedObject, LicenseError};
 
 use crate::license::LicenseHandle;
 
@@ -411,6 +416,44 @@ fn require_name(what: &str, name: &str) -> Result<(), TenancyError> {
     }
 }
 
+/// The object-permission lists of a team or project: names well formed and not too many.
+fn validate_object_lists(
+    policies: Option<&Vec<String>>,
+    prompts: Option<&Vec<String>>,
+    search_tools: Option<&Vec<String>>,
+) -> Result<(), TenancyError> {
+    use litellm_domain::platform::limits::{
+        MAX_ALLOWED_SEARCH_TOOLS, MAX_BOUND_POLICIES, MAX_BOUND_PROMPTS,
+    };
+    let bad = |what: &str| {
+        Err(TenancyError::Validation(format!(
+            "`{what}` holds too many or invalid names"
+        )))
+    };
+    if policies.is_some_and(|p| {
+        p.len() > MAX_BOUND_POLICIES
+            || p.iter()
+                .any(|n| !litellm_domain::platform::policy::wire::valid_policy_name(n))
+    }) {
+        return bad("policies");
+    }
+    if prompts.is_some_and(|p| {
+        p.len() > MAX_BOUND_PROMPTS
+            || p.iter()
+                .any(|n| !litellm_domain::platform::prompt::template::valid_name(n))
+    }) {
+        return bad("allowed_prompts");
+    }
+    if search_tools.is_some_and(|p| {
+        p.len() > MAX_ALLOWED_SEARCH_TOOLS
+            || p.iter()
+                .any(|n| !litellm_domain::platform::search::valid_name(n))
+    }) {
+        return bad("allowed_search_tools");
+    }
+    Ok(())
+}
+
 fn validate_policy(policy: Option<&LimitPolicy>) -> Result<(), TenancyError> {
     policy
         .map(LimitPolicy::validate)
@@ -422,14 +465,55 @@ fn validate_policy(policy: Option<&LimitPolicy>) -> Result<(), TenancyError> {
 /// Updates and scoped lists of organizations, teams, projects and memberships for the management
 /// API (plan P10 Task 8). Authorization comes first and uses a [`Target`] read from the rows; the
 /// version in `If-Match` is the `expected_version` of every update.
-pub struct TenancyAdmin<R: TenancyRepo, A: TenancyAdminRepo, G: IdGen> {
+pub struct TenancyAdmin<R: TenancyRepo, A, G: IdGen, L> {
     tenancy: Tenancy<R, G>,
     admin: A,
+    gate: Gate<L, G>,
 }
 
-impl<R: TenancyRepo, A: TenancyAdminRepo, G: IdGen> TenancyAdmin<R, A, G> {
-    pub fn new(tenancy: Tenancy<R, G>, admin: A) -> Self {
-        Self { tenancy, admin }
+impl<R, A, G, L> TenancyAdmin<R, A, G, L>
+where
+    R: TenancyRepo,
+    A: TenancyAdminRepo + TenancyReadRepo,
+    G: IdGen + 'static,
+    L: LicenseRepo + 'static,
+{
+    pub fn new(tenancy: Tenancy<R, G>, admin: A, gate: Gate<L, G>) -> Self {
+        Self {
+            tenancy,
+            admin,
+            gate,
+        }
+    }
+
+    /// Putting a policy or a prompt on a team or project is the licensed `scoped_*` feature; the
+    /// same names with no change, or none at all, pass.
+    async fn gate_names(
+        &self,
+        actor: &Actor,
+        object: GatedObject,
+        policies: Option<&Vec<String>>,
+        prompts: Option<&Vec<String>>,
+    ) -> Result<(), TenancyError> {
+        for (feature, names) in [
+            (FeatureId::ScopedPolicies, policies),
+            (FeatureId::ScopedPrompts, prompts),
+        ] {
+            let Some(names) = names.filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let after = GatedConfig::Names(names.iter().cloned().collect());
+            self.gate
+                .check_write(actor, feature, None, Some(&after), &object)
+                .await
+                .map_err(|error| match error {
+                    LicenseError::LicenseRequired { feature } => {
+                        TenancyError::LicenseRequired { feature }
+                    }
+                    other => TenancyError::Persistence(other.to_string()),
+                })?;
+        }
+        Ok(())
     }
 
     /// Changes an organization (`organizations:write` in that organization).
@@ -487,6 +571,30 @@ impl<R: TenancyRepo, A: TenancyAdminRepo, G: IdGen> TenancyAdmin<R, A, G> {
             let org = target.org.ok_or(TenancyError::Forbidden)?;
             self.validate_aliases(org, aliases).await?;
         }
+        validate_object_lists(
+            patch.policies.as_ref(),
+            patch.allowed_prompts.as_ref(),
+            patch.allowed_search_tools.as_ref(),
+        )?;
+        if let Some(Some(share)) = patch.ptu_share {
+            if share <= rust_decimal::Decimal::ZERO || share > rust_decimal::Decimal::ONE {
+                return Err(TenancyError::Validation(
+                    "ptu_share must be above 0 and at most 1".to_owned(),
+                ));
+            }
+        }
+        let object = GatedObject {
+            kind: "team",
+            id: id.to_string(),
+            org: target.org,
+        };
+        self.gate_names(
+            actor,
+            object,
+            patch.policies.as_ref(),
+            patch.allowed_prompts.as_ref(),
+        )
+        .await?;
         self.admin
             .update_team(&self.tenancy.audit(actor), id, expected_version, &patch)
             .await
@@ -521,9 +629,27 @@ impl<R: TenancyRepo, A: TenancyAdminRepo, G: IdGen> TenancyAdmin<R, A, G> {
         if let Some(name) = &patch.name {
             require_name("project name", name)?;
         }
-        self.tenancy
+        validate_object_lists(
+            patch.policies.as_ref(),
+            patch.allowed_prompts.as_ref(),
+            patch.allowed_search_tools.as_ref(),
+        )?;
+        let target = self
+            .tenancy
             .authorized_target(actor, AdminResource::Projects, LimitTarget::Project(id))
             .await?;
+        let object = GatedObject {
+            kind: "project",
+            id: id.to_string(),
+            org: target.org,
+        };
+        self.gate_names(
+            actor,
+            object,
+            patch.policies.as_ref(),
+            patch.allowed_prompts.as_ref(),
+        )
+        .await?;
         self.admin
             .update_project(&self.tenancy.audit(actor), id, expected_version, &patch)
             .await
@@ -555,6 +681,74 @@ impl<R: TenancyRepo, A: TenancyAdminRepo, G: IdGen> TenancyAdmin<R, A, G> {
         self.admin
             .update_membership_role(&self.tenancy.audit(actor), id, expected_version, role)
             .await
+    }
+
+    /// One organization (`organizations:read` in it); a missing one and one the caller cannot see
+    /// are the same `NotFound` (D3).
+    pub async fn get_org(&self, actor: &Actor, id: OrgId) -> Result<OrgRow, TenancyError> {
+        self.readable(actor, AdminResource::Organizations, LimitTarget::Org(id))
+            .await?;
+        self.admin.get_org(id).await
+    }
+
+    pub async fn get_team(&self, actor: &Actor, id: TeamId) -> Result<TeamDetail, TenancyError> {
+        self.readable(actor, AdminResource::Teams, LimitTarget::Team(id))
+            .await?;
+        self.admin.get_team(id).await
+    }
+
+    pub async fn get_project(
+        &self,
+        actor: &Actor,
+        id: ProjectId,
+    ) -> Result<ProjectRow, TenancyError> {
+        self.readable(actor, AdminResource::Projects, LimitTarget::Project(id))
+            .await?;
+        self.admin.get_project(id).await
+    }
+
+    /// The projects the caller may list, by id after `after`.
+    pub async fn list_projects(
+        &self,
+        actor: &Actor,
+        after: Option<ProjectId>,
+        limit: u32,
+    ) -> Result<Vec<ProjectRow>, TenancyError> {
+        let scope = litellm_domain::admin::visible_scope(&actor.subject, AdminResource::Projects);
+        self.admin.list_projects(&scope, after, limit).await
+    }
+
+    /// The memberships the caller may list (`memberships:read`), optionally of one team.
+    pub async fn list_members(
+        &self,
+        actor: &Actor,
+        team: Option<TeamId>,
+        after: Option<MembershipId>,
+        limit: u32,
+    ) -> Result<Vec<MemberRow>, TenancyError> {
+        let scope =
+            litellm_domain::admin::visible_scope(&actor.subject, AdminResource::Memberships);
+        self.admin.list_members(&scope, team, after, limit).await
+    }
+
+    /// The target of `r` from its rows when the caller may read `resource` there; anything else,
+    /// a missing row included, is `NotFound`.
+    async fn readable(
+        &self,
+        actor: &Actor,
+        resource: AdminResource,
+        r: LimitTarget,
+    ) -> Result<(), TenancyError> {
+        let target = self
+            .tenancy
+            .repo
+            .load_target(r)
+            .await
+            .map_err(|_| TenancyError::NotFound)?;
+        match authorize(&actor.subject, &Action::Read(resource), &target) {
+            Decision::Allow => Ok(()),
+            Decision::Deny(_) => Err(TenancyError::NotFound),
+        }
     }
 
     /// The teams the caller may list, in `(name, id)` order after `after`. `deleted` shows the

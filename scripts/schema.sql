@@ -25,6 +25,7 @@ CREATE TABLE teams (
   allowed_tags text[] NOT NULL DEFAULT '{}', default_tags text[] NOT NULL DEFAULT '{}',
   end_user_sources text[] NOT NULL DEFAULT '{header,body_user}', priority_class text, is_system boolean NOT NULL DEFAULT false,
   ptu_share numeric CHECK (ptu_share > 0 AND ptu_share <= 1),
+  joinable boolean NOT NULL DEFAULT false,   -- P10：true = 成员可自助加入（设计 §8.11.2 `?joinable=true`、`join`）
   store_policy jsonb,   -- P4：NULL 等于 honor 加 30 天（§8.15）
   logging_policy jsonb,   -- P8（§8.19.8）
   allow_request_modification boolean NOT NULL DEFAULT false,   -- P8 H-T39-2：false = 请求体不得带 guardrails 等字段（fail closed）
