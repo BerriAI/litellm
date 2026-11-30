@@ -132,7 +132,7 @@ export const dateRangeFromParams = (params: DateParams): DateRangePickerValue | 
   return customRangeFromParams(params.from, params.to);
 };
 
-export const defaultUsageDateRange = (setting: unknown): { value: DateRangePickerValue; preset: string | null } => {
+export const defaultUsageDateRange = (setting: unknown) => {
   const option = getUsageTimeRangeOption(setting);
   if (option.settingValue === "last_7_days") {
     const now = new Date();

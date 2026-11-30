@@ -9258,13 +9258,13 @@
     "page": {
       "title": "首页",
       "createKey": "创建虚拟密钥",
-      "usageAria": "最近 {{days}} 天的用量",
+      "usageRange": "用量 · {{range}}",
       "usageFailed": "用量加载失败",
       "retry": "重试",
       "whatsNew": "LiteLLM 最新动态",
       "leaderboard": {
         "title": "排行榜",
-        "subtitle": "最近 {{days}} 天的 Token 占比，以及前后半段时间的变化"
+        "subtitle": "Token 占比（{{range}}），以及前后半段时间的变化"
       }
     },
     "updatesFeed": {

@@ -1,4 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
+import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
+import { defaultUsageDateRange } from "@/app/(dashboard)/usage/_components/usageUrlState";
+import { getUsageTimeRangeOption, type RelativeTimeOption } from "@/components/shared/date_range_presets";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { gatewayDailyActivityCall } from "@/components/networking";
@@ -14,9 +17,9 @@ import {
   type OverviewTotals,
 } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
 
-export const HOME_USAGE_DAYS = 7;
 
 export interface HomeUsage {
+  rangeLabel: RelativeTimeOption["label"] | null;
   results: readonly DailyData[];
   totals: OverviewTotals;
   loading: boolean;
@@ -26,34 +29,34 @@ export interface HomeUsage {
   retry: () => void;
 }
 
-/** Last HOME_USAGE_DAYS of the signed-in user's view of usage: deployment-wide for admins, their own otherwise. */
 export function useHomeUsage(): HomeUsage {
   const { accessToken, userRole, userId } = useAuthorized();
   const { data: currentUser } = useCurrentUser();
   const isAdmin = all_admin_roles.includes(userRole || "");
   const [attempt, setAttempt] = useState(0);
+  const { data: settings, isLoading: settingsLoading } = useUISettings();
+  const setting = settings?.values?.usage_default_time_range;
   const range = useMemo(() => {
-    const endTime = new Date();
-    const startTime = new Date(endTime.getTime() - HOME_USAGE_DAYS * 24 * 60 * 60 * 1000);
-    return { startTime, endTime };
-  }, []);
+    const { value } = defaultUsageDateRange(setting);
+    return { startTime: value.from, endTime: value.to };
+  }, [setting]);
 
   const request = useMemo<DailyActivityRequest | null>(
     () =>
-      accessToken && (isAdmin || userId)
+      !settingsLoading && accessToken && (isAdmin || userId)
         ? { accessToken, ...range, entityIds: isAdmin ? null : [userId as string] }
         : null,
-    [accessToken, isAdmin, range, userId],
+    [accessToken, isAdmin, range, userId, settingsLoading],
   );
   const { data, loading, failed } = useAggregatedDailyActivity({
     fetch: () => ENTITY_API.user.aggregated(request as DailyActivityRequest),
     enabled: request !== null,
-    deps: [accessToken, isAdmin, userId, range.startTime.toISOString(), attempt],
+    deps: [accessToken, isAdmin, userId, range.startTime, range.endTime, attempt],
   });
 
   const [gateway, setGateway] = useState<GatewayActivity | null>(null);
   useEffect(() => {
-    if (!isAdmin || !accessToken) return;
+    if (settingsLoading || !isAdmin || !accessToken) return;
     let cancelled = false;
     gatewayDailyActivityCall(accessToken, range.startTime, range.endTime)
       .then((activity: GatewayActivity) => {
@@ -66,7 +69,7 @@ export function useHomeUsage(): HomeUsage {
     return () => {
       cancelled = true;
     };
-  }, [isAdmin, accessToken, range, attempt]);
+  }, [isAdmin, accessToken, range, attempt, settingsLoading]);
 
   const results = useMemo(() => toDailyData(data), [data]);
   const totals = useMemo(
@@ -75,10 +78,11 @@ export function useHomeUsage(): HomeUsage {
   );
 
   return {
+    rangeLabel: settingsLoading ? null : getUsageTimeRangeOption(setting).label,
     results,
     totals,
-    loading,
-    requestCountsPending: loading && gateway === null,
+    loading: settingsLoading || loading,
+    requestCountsPending: settingsLoading || (loading && gateway === null),
     failed,
     budget: currentUser?.max_budget ?? null,
     retry: () => setAttempt((n) => n + 1),

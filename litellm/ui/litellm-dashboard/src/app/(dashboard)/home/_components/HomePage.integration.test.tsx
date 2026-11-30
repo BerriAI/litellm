@@ -25,11 +25,13 @@ const network = vi.hoisted(() => ({
   aggregated: vi.fn(),
   gateway: vi.fn(),
   userInfo: vi.fn(),
+  uiSettings: vi.fn(),
 }));
 vi.mock("@/components/networking", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/networking")>()),
   dailyActivityAggregatedCall: (...args: unknown[]) => network.aggregated(...args),
   gatewayDailyActivityCall: (...args: unknown[]) => network.gateway(...args),
+  getUiSettings: () => network.uiSettings(),
   userGetInfoV2: (...args: unknown[]) => network.userInfo(...args),
   getProxyBaseUrl: () => "http://proxy.test",
 }));
@@ -118,6 +120,7 @@ describe("HomePage", () => {
     auth.userRole = all_admin_roles[0]!;
     network.aggregated.mockReset().mockResolvedValue(activity);
     network.gateway.mockReset().mockResolvedValue({ total_successful_requests: 0, total_failed_requests: 0 });
+    network.uiSettings.mockReset().mockResolvedValue({ values: {} });
     network.userInfo.mockReset().mockResolvedValue({ user_info: { max_budget: null } });
     blogPosts.posts = [post("Post one", "2026-10-09"), post("mid", "2026-10-06", ["day 0 support"])];
     vi.stubGlobal("fetch", vi.fn(fakeFetch));
@@ -137,6 +140,27 @@ describe("HomePage", () => {
       expect.stringMatching(/\/api-keys\?create=true$/),
     );
     expect(network.aggregated).toHaveBeenCalledWith("user", expect.objectContaining({ accessToken: "sk-test" }));
+  });
+
+  it.each([
+    [undefined, "Month to date", 1],
+    ["today", "Today", 18],
+  ] as const)("uses the Usage date range for Home when the setting is %s", async (setting, label, day) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2026, 5, 18, 12));
+      network.uiSettings.mockResolvedValue({ values: { usage_default_time_range: setting } });
+      renderHome();
+      expect(await screen.findByRole("heading", { name: `Usage · ${label}` })).toBeInTheDocument();
+      expect(await screen.findByText("$501.74")).toBeInTheDocument();
+      const startTime = new Date(2026, 5, day);
+      const endTime = new Date(2026, 5, 18, 23, 59, 59, 999);
+      expect(network.aggregated).toHaveBeenCalledTimes(1);
+      expect(network.aggregated).toHaveBeenCalledWith("user", expect.objectContaining({ startTime, endTime }));
+      expect(network.gateway).toHaveBeenCalledWith("sk-test", startTime, endTime);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("hides Create New Virtual Key from view-only users", () => {
