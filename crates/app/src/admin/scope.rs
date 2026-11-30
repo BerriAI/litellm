@@ -45,6 +45,9 @@ pub fn failure(error: TenancyError) -> AdminFailure {
         TenancyError::NotFound => AdminFailure::NotFound,
         TenancyError::Forbidden | TenancyError::RoleAboveActor => AdminFailure::Forbidden,
         TenancyError::Validation(reason) => AdminFailure::InvalidRequest { reason },
+        TenancyError::LicenseRequired { feature } => AdminFailure::LicenseRequired {
+            feature: feature.id().to_owned(),
+        },
         TenancyError::CascadeConflict { kind, count } => AdminFailure::CascadeConflict {
             kind: format!("{kind:?}"),
             count,

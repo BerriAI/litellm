@@ -223,6 +223,7 @@ impl From<TenancyError> for KeyError {
             TenancyError::NotFound => KeyError::NotFound,
             TenancyError::Validation(why) => KeyError::Validation(why),
             TenancyError::Persistence(why) => KeyError::Persistence(why),
+            TenancyError::LicenseRequired { feature } => KeyError::LicenseRequired { feature },
             other @ (TenancyError::Conflict(_)
             | TenancyError::CascadeConflict { .. }
             | TenancyError::LicenseLimit(_)) => KeyError::Persistence(other.to_string()),

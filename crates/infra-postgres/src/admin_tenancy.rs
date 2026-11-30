@@ -6,9 +6,10 @@ use std::collections::BTreeSet;
 
 use litellm_domain::admin::VisibleScope;
 use litellm_domain::authz::Role;
-use litellm_domain::ids::{MembershipId, OrgId, ProjectId, TeamId};
+use litellm_domain::ids::{MembershipId, OrgId, ProjectId, TeamId, UserId};
 use litellm_ports::tenancy::{
-    AuditEntry, OrgPatch, ProjectPatch, TeamPatch, TeamRow, TenancyAdminRepo, TenancyError,
+    AuditEntry, MemberRow, OrgPatch, OrgRow, ProjectPatch, ProjectRow, TeamDetail, TeamPatch,
+    TeamRow, TenancyAdminRepo, TenancyError, TenancyReadRepo,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -138,6 +139,15 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             .map(serde_json::to_value)
             .transpose()
             .map_err(persistence)?;
+        let ptu_set = patch.ptu_share.is_some();
+        let ptu = patch.ptu_share.flatten();
+        let store_set = patch.store_policy.is_some();
+        let store = patch
+            .store_policy
+            .flatten()
+            .map(|policy| serde_json::to_value(policy))
+            .transpose()
+            .map_err(persistence)?;
         let priority_set = patch.priority_class.is_some();
         let priority = patch.priority_class.clone().flatten();
         let raw = to_uuid(id.ulid());
@@ -152,6 +162,14 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                       default_tags = COALESCE($8::text[], default_tags),
                       end_user_sources = COALESCE($9::text[], end_user_sources),
                       priority_class = CASE WHEN $10 THEN $11 ELSE priority_class END,
+                      ptu_share = CASE WHEN $12 THEN $13::numeric ELSE ptu_share END,
+                      store_policy = CASE WHEN $14 THEN $15::jsonb ELSE store_policy END,
+                      joinable = COALESCE($16, joinable),
+                      policies = COALESCE($17::text[], policies),
+                      allowed_prompts = COALESCE($18::text[], allowed_prompts),
+                      allowed_plugins = COALESCE($19::text[], allowed_plugins),
+                      allowed_search_tools = COALESCE($20::text[], allowed_search_tools),
+                      allowed_harnesses = COALESCE($21::text[], allowed_harnesses),
                       version = version + 1, updated_at = now()
                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL
             RETURNING org_id, version"#,
@@ -165,7 +183,17 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             patch.default_tags.as_deref(),
             patch.end_user_sources.as_deref(),
             priority_set,
-            priority
+            priority,
+            ptu_set,
+            ptu,
+            store_set,
+            store,
+            patch.joinable,
+            patch.policies.as_deref(),
+            patch.allowed_prompts.as_deref(),
+            patch.allowed_plugins.as_deref(),
+            patch.allowed_search_tools.as_deref(),
+            patch.allowed_harnesses.as_deref()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -216,6 +244,11 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                   SET name = COALESCE($3, name),
                       allowed_models = COALESCE($4::text[], allowed_models),
                       priority_class = CASE WHEN $5 THEN $6 ELSE priority_class END,
+                      policies = COALESCE($7::text[], policies),
+                      allowed_prompts = COALESCE($8::text[], allowed_prompts),
+                      allowed_plugins = COALESCE($9::text[], allowed_plugins),
+                      allowed_search_tools = COALESCE($10::text[], allowed_search_tools),
+                      allowed_harnesses = COALESCE($11::text[], allowed_harnesses),
                       version = version + 1, updated_at = now()
                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL
             RETURNING org_id, team_id, version"#,
@@ -224,7 +257,12 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             patch.name,
             patch.allowed_models.as_deref(),
             priority_set,
-            priority
+            priority,
+            patch.policies.as_deref(),
+            patch.allowed_prompts.as_deref(),
+            patch.allowed_plugins.as_deref(),
+            patch.allowed_search_tools.as_deref(),
+            patch.allowed_harnesses.as_deref()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -379,4 +417,200 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
 
 fn ids(ulids: impl Iterator<Item = ulid::Ulid>) -> Vec<Uuid> {
     ulids.map(to_uuid).collect()
+}
+
+fn scope_arrays(scope: &VisibleScope) -> Option<(bool, Vec<Uuid>, Vec<Uuid>)> {
+    match scope {
+        VisibleScope::Platform => Some((true, Vec::new(), Vec::new())),
+        VisibleScope::Orgs(orgs) => Some((false, ids(orgs.iter().map(|o| o.ulid())), Vec::new())),
+        VisibleScope::Teams(teams) => {
+            Some((false, Vec::new(), ids(teams.iter().map(|t| t.ulid()))))
+        }
+        VisibleScope::Scoped { orgs, teams, .. } => Some((
+            false,
+            ids(orgs.iter().map(|o| o.ulid())),
+            ids(teams.iter().map(|t| t.ulid())),
+        )),
+        VisibleScope::Own { .. } | VisibleScope::Nothing => None,
+    }
+}
+
+fn nonneg(v: i64) -> Result<u64, TenancyError> {
+    u64::try_from(v).map_err(persistence)
+}
+
+impl TenancyReadRepo for PgTenancyAdminRepo {
+    async fn get_org(&self, id: OrgId) -> Result<OrgRow, TenancyError> {
+        let r = sqlx::query!(
+            r#"SELECT name, version, allowed_models, end_user_auto_create, end_user_cap
+                 FROM organizations WHERE id = $1 AND deleted_at IS NULL"#,
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?;
+        Ok(OrgRow {
+            id,
+            name: r.name,
+            version: nonneg(r.version)?,
+            allowed_models: r.allowed_models,
+            end_user_auto_create: r.end_user_auto_create,
+            end_user_cap: r.end_user_cap,
+        })
+    }
+
+    async fn get_team(&self, id: TeamId) -> Result<TeamDetail, TenancyError> {
+        let r = sqlx::query!(
+            r#"SELECT org_id, name, version, blocked, deleted_at IS NOT NULL AS "deleted!",
+                      allowed_models, model_aliases, allowed_tags, default_tags, end_user_sources,
+                      priority_class, ptu_share::text AS ptu_share, store_policy, joinable,
+                      policies, allowed_prompts, allowed_plugins, allowed_search_tools,
+                      allowed_harnesses
+                 FROM teams WHERE id = $1"#,
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?;
+        Ok(TeamDetail {
+            row: TeamRow {
+                id,
+                org: OrgId::new(from_uuid(r.org_id)),
+                name: r.name,
+                version: nonneg(r.version)?,
+                blocked: r.blocked,
+                deleted: r.deleted,
+            },
+            allowed_models: r.allowed_models,
+            model_aliases: r.model_aliases,
+            allowed_tags: r.allowed_tags,
+            default_tags: r.default_tags,
+            end_user_sources: r.end_user_sources,
+            priority_class: r.priority_class,
+            ptu_share: r.ptu_share,
+            store_policy: r.store_policy,
+            joinable: r.joinable,
+            policies: r.policies,
+            allowed_prompts: r.allowed_prompts,
+            allowed_plugins: r.allowed_plugins,
+            allowed_search_tools: r.allowed_search_tools,
+            allowed_harnesses: r.allowed_harnesses,
+        })
+    }
+
+    async fn get_project(&self, id: ProjectId) -> Result<ProjectRow, TenancyError> {
+        let r = sqlx::query!(
+            r#"SELECT org_id, team_id, name, version, allowed_models, priority_class, policies,
+                      allowed_prompts, allowed_plugins, allowed_search_tools, allowed_harnesses
+                 FROM projects WHERE id = $1 AND deleted_at IS NULL"#,
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?;
+        Ok(ProjectRow {
+            id,
+            org: OrgId::new(from_uuid(r.org_id)),
+            team: TeamId::new(from_uuid(r.team_id)),
+            name: r.name,
+            version: nonneg(r.version)?,
+            allowed_models: r.allowed_models,
+            priority_class: r.priority_class,
+            policies: r.policies,
+            allowed_prompts: r.allowed_prompts,
+            allowed_plugins: r.allowed_plugins,
+            allowed_search_tools: r.allowed_search_tools,
+            allowed_harnesses: r.allowed_harnesses,
+        })
+    }
+
+    async fn list_projects(
+        &self,
+        scope: &VisibleScope,
+        after: Option<ProjectId>,
+        limit: u32,
+    ) -> Result<Vec<ProjectRow>, TenancyError> {
+        let Some((platform, orgs, teams)) = scope_arrays(scope) else {
+            return Ok(Vec::new());
+        };
+        let rows = sqlx::query!(
+            r#"SELECT id, org_id, team_id, name, version, allowed_models, priority_class, policies,
+                      allowed_prompts, allowed_plugins, allowed_search_tools, allowed_harnesses
+                 FROM projects
+                WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3))
+                  AND deleted_at IS NULL AND ($4::uuid IS NULL OR id > $4)
+                ORDER BY id LIMIT $5"#,
+            platform,
+            &orgs,
+            &teams,
+            after.map(|p| to_uuid(p.ulid())),
+            i64::from(limit)
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(ProjectRow {
+                    id: ProjectId::new(from_uuid(r.id)),
+                    org: OrgId::new(from_uuid(r.org_id)),
+                    team: TeamId::new(from_uuid(r.team_id)),
+                    name: r.name,
+                    version: nonneg(r.version)?,
+                    allowed_models: r.allowed_models,
+                    priority_class: r.priority_class,
+                    policies: r.policies,
+                    allowed_prompts: r.allowed_prompts,
+                    allowed_plugins: r.allowed_plugins,
+                    allowed_search_tools: r.allowed_search_tools,
+                    allowed_harnesses: r.allowed_harnesses,
+                })
+            })
+            .collect()
+    }
+
+    async fn list_members(
+        &self,
+        scope: &VisibleScope,
+        team: Option<TeamId>,
+        after: Option<MembershipId>,
+        limit: u32,
+    ) -> Result<Vec<MemberRow>, TenancyError> {
+        let Some((platform, orgs, teams)) = scope_arrays(scope) else {
+            return Ok(Vec::new());
+        };
+        let rows = sqlx::query!(
+            r#"SELECT id, user_id, org_id, team_id, project_id, role, version
+                 FROM memberships
+                WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3))
+                  AND ($4::uuid IS NULL OR team_id = $4)
+                  AND ($5::uuid IS NULL OR id > $5)
+                ORDER BY id LIMIT $6"#,
+            platform,
+            &orgs,
+            &teams,
+            team.map(|t| to_uuid(t.ulid())),
+            after.map(|m| to_uuid(m.ulid())),
+            i64::from(limit)
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(MemberRow {
+                    id: MembershipId::new(from_uuid(r.id)),
+                    user: UserId::new(from_uuid(r.user_id)),
+                    org: OrgId::new(from_uuid(r.org_id)),
+                    team: r.team_id.map(|t| TeamId::new(from_uuid(t))),
+                    project: r.project_id.map(|p| ProjectId::new(from_uuid(p))),
+                    role: r.role.parse().map_err(persistence)?,
+                    version: nonneg(r.version)?,
+                })
+            })
+            .collect()
+    }
 }
