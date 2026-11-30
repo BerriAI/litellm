@@ -139,6 +139,17 @@ pub async fn verify(
     settings: &JwtSettings,
     now: Timestamp,
 ) -> Result<Claims, Error> {
+    verify_with_audience(host, token, settings, now, None).await
+}
+
+/// `auth_jwt` with an optional per-call audience list overriding the global or issuer audience.
+pub async fn verify_with_audience(
+    host: &impl AuthHost,
+    token: &Token,
+    settings: &JwtSettings,
+    now: Timestamp,
+    audience_override: Option<&[String]>,
+) -> Result<Claims, Error> {
     let token = token.expose();
     let header = match header(token) {
         Ok(header) => header,
@@ -154,7 +165,10 @@ pub async fn verify(
             Ok(key) => key,
             Err(failure) => return Err(VerifyDenial::Key(failure).into()),
         };
-        let audience = issuer.audience.as_ref().map(OneOrMany::values);
+        let audience = match audience_override {
+            Some(override_aud) => Some(override_aud),
+            None => issuer.audience.as_ref().map(OneOrMany::values),
+        };
         if audience.is_none() && !issuer.disable_audience_validation {
             return Err(VerifyDenial::Invalid(TokenError::AudienceRequired).into());
         }
@@ -174,8 +188,12 @@ pub async fn verify(
         Ok(key) => key,
         Err(failure) => return Err(VerifyDenial::Key(failure).into()),
     };
+    let audience = match audience_override {
+        Some(override_aud) => Some(override_aud),
+        None => settings.audience.as_ref().map(std::slice::from_ref),
+    };
     let checks = Checks {
-        audience: settings.audience.as_ref().map(std::slice::from_ref),
+        audience,
         issuer: settings.issuer.as_deref(),
         require: &[],
         leeway,
@@ -825,7 +843,7 @@ fn without_leading_zeros(bytes: &[u8]) -> &[u8] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{collections::HashMap, sync::Mutex};
 
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -1027,6 +1045,12 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             .try_sign(input.as_bytes())
             .unwrap();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    pub(crate) fn test_rs256_token_and_jwks(kid: &str, claims: Value) -> (String, Value) {
+        let jwt = token(Algorithm::RS256, Signer::RsaA, Some(kid), claims);
+        let jwks = json!({ "keys": [rsa_jwk(kid, RSA_A_N)] });
+        (jwt, jwks)
     }
 
     fn token(algorithm: Algorithm, signer: Signer, kid: Option<&str>, claims: Value) -> String {
@@ -2223,5 +2247,80 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             expected.map_err(|rejection| VerifyDenial::Assertion(rejection).into())
         );
         assert_eq!(host.calls().contains(&"custom_validate".to_owned()), called);
+    }
+
+    #[rstest]
+    #[case::override_matches_server_aud(
+        Some(vec!["api://att-billing-mcp".to_owned()]),
+        "api://att-billing-mcp",
+        Ok(())
+    )]
+    #[case::override_rejects_global_aud(
+        Some(vec!["api://att-billing-mcp".to_owned()]),
+        "global-llm",
+        Err(VerifyDenial::Invalid(TokenError::WrongAudience))
+    )]
+    #[case::empty_override_fails_closed(
+        Some(vec![]),
+        "api://att-billing-mcp",
+        Err(VerifyDenial::Invalid(TokenError::WrongAudience))
+    )]
+    #[case::none_preserves_global_aud(None, "global-llm", Ok(()))]
+    #[case::none_rejects_server_aud(
+        None,
+        "api://att-billing-mcp",
+        Err(VerifyDenial::Invalid(TokenError::WrongAudience))
+    )]
+    #[tokio::test]
+    async fn verify_with_audience_overrides_global_audience(
+        settings: JwtSettings,
+        #[case] audience_override: Option<Vec<String>>,
+        #[case] token_aud: &str,
+        #[case] expected: Result<(), VerifyDenial>,
+    ) {
+        let settings = JwtSettings {
+            public_key_urls: vec![JWKS.to_owned()],
+            audience: Some("global-llm".to_owned()),
+            ..settings
+        };
+        let host = host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+        let token = Token::new(rs256(Some("k"), json!({"sub": "u1", "aud": token_aud})));
+
+        let verified =
+            verify_with_audience(&host, &token, &settings, AT, audience_override.as_deref()).await;
+
+        assert_eq!(verified.map(|_| ()), expected.map_err(Error::from));
+    }
+
+    #[rstest]
+    #[case::matches("api://att-billing-mcp", Ok(()))]
+    #[case::rejects_even_when_issuer_disables_audience_validation(
+        "other-aud",
+        Err(VerifyDenial::Invalid(TokenError::WrongAudience))
+    )]
+    #[tokio::test]
+    async fn verify_with_audience_overrides_configured_issuer_audience(
+        settings: JwtSettings,
+        #[case] token_aud: &str,
+        #[case] expected: Result<(), VerifyDenial>,
+    ) {
+        let issuer = JwtIssuerConfig {
+            issuer: ISSUER.to_owned(),
+            jwks_url: Some(JWKS.to_owned()),
+            disable_audience_validation: true,
+            ..issuer_config()
+        };
+        let settings = with_issuer(settings, issuer);
+        let host = host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+        let token = Token::new(rs256(
+            Some("k"),
+            json!({"sub": "u1", "iss": ISSUER, "aud": token_aud}),
+        ));
+        let override_aud = vec!["api://att-billing-mcp".to_owned()];
+
+        let verified =
+            verify_with_audience(&host, &token, &settings, AT, Some(&override_aud)).await;
+
+        assert_eq!(verified.map(|_| ()), expected.map_err(Error::from));
     }
 }
