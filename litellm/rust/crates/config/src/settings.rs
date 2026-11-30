@@ -118,6 +118,22 @@ pub struct TracingSettings {
     pub additional_fields: AdditionalFields,
 }
 
+/// Wraps present null and invalid flag values so admission can distinguish them from an omitted key.
+fn lax_bool_with_presence<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<bool>>, D::Error> {
+    let value =
+        serde_with::de::DeserializeAsWrap::<Option<bool>, LaxBool>::deserialize(deserializer)?;
+    Ok(Some(value.into_inner()))
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub enum RetentionPeriod {
+    Days(i64),
+    Text(String),
+}
+
 #[serde_as]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -147,10 +163,20 @@ pub struct GeneralSettings {
     pub max_response_size_mb: Option<u64>,
     /// `None` when neither the config nor `PROXY_CONFIG_RELOAD_INTERVAL_SECONDS` sets it.
     pub proxy_config_reload_interval_seconds: Option<i64>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub proxy_batch_write_at: Option<Option<f64>>,
     pub background_health_checks: Option<bool>,
     pub health_check_interval: u64,
     pub health_check_concurrency: Option<u64>,
     pub store_model_in_db: Option<bool>,
+    #[serde(default, deserialize_with = "lax_bool_with_presence")]
+    pub disable_error_logs: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "lax_bool_with_presence")]
+    pub store_prompts_in_spend_logs: Option<Option<bool>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub maximum_spend_logs_retention_period: Option<Option<RetentionPeriod>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub maximum_spend_logs_retention_interval: Option<Option<String>>,
     pub forward_client_headers_to_llm_api: Option<bool>,
     pub cancel_on_disconnect: Option<bool>,
     pub infer_model_from_keys: Option<bool>,
@@ -229,10 +255,15 @@ impl Default for GeneralSettings {
             max_request_size_mb: None,
             max_response_size_mb: None,
             proxy_config_reload_interval_seconds: None,
+            proxy_batch_write_at: None,
             background_health_checks: None,
             health_check_interval: 300,
             health_check_concurrency: None,
             store_model_in_db: None,
+            disable_error_logs: None,
+            store_prompts_in_spend_logs: None,
+            maximum_spend_logs_retention_period: None,
+            maximum_spend_logs_retention_interval: None,
             forward_client_headers_to_llm_api: None,
             cancel_on_disconnect: None,
             infer_model_from_keys: None,
@@ -342,7 +373,7 @@ mod tests {
 
     use std::{num::NonZeroUsize, time::Duration};
 
-    use super::{GeneralSettings, LiteLlmSettings};
+    use super::{GeneralSettings, LiteLlmSettings, RetentionPeriod};
     use crate::{Config, JwtAuthSettings, RouteList};
 
     #[rstest]
@@ -373,6 +404,134 @@ mod tests {
                 .iter()
                 .map(|(key, fraction)| ((*key).to_owned(), *fraction))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[rstest]
+    fn general_settings_keep_written_values_and_nulls() {
+        let settings: GeneralSettings = serde_yaml_ng::from_str(
+            "proxy_batch_write_at: 60.5\n\
+             disable_error_logs: false\n\
+             store_prompts_in_spend_logs: null\n\
+             maximum_spend_logs_retention_period: 0\n\
+             maximum_spend_logs_retention_interval: \"duration\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(settings.proxy_batch_write_at, Some(Some(60.5)));
+        assert_eq!(settings.disable_error_logs, Some(Some(false)));
+        assert_eq!(settings.store_prompts_in_spend_logs, Some(None));
+        assert_eq!(
+            settings.maximum_spend_logs_retention_period,
+            Some(Some(RetentionPeriod::Days(0)))
+        );
+        assert_eq!(
+            settings.maximum_spend_logs_retention_interval,
+            Some(Some("duration".to_owned()))
+        );
+    }
+
+    #[rstest]
+    #[case::disable_error_logs_text("disable_error_logs: \"false\"\n", Some(Some(false)), None)]
+    #[case::store_prompts_text("store_prompts_in_spend_logs: \"true\"\n", None, Some(Some(true)))]
+    #[case::invalid_flag_text("disable_error_logs: \"invalid\"\n", Some(None), None)]
+    fn general_settings_flags_use_lax_bool(
+        #[case] yaml: &str,
+        #[case] disable_error_logs: Option<Option<bool>>,
+        #[case] store_prompts_in_spend_logs: Option<Option<bool>>,
+    ) {
+        let settings: GeneralSettings = serde_yaml_ng::from_str(yaml).unwrap();
+
+        assert_eq!(settings.disable_error_logs, disable_error_logs);
+        assert_eq!(
+            settings.store_prompts_in_spend_logs,
+            store_prompts_in_spend_logs
+        );
+    }
+
+    #[rstest]
+    #[case::stored_json_booleans(
+        r#"{"general_settings":{"disable_error_logs":false,"store_prompts_in_spend_logs":true}}"#,
+        Some(Some(false)),
+        Some(Some(true))
+    )]
+    #[case::stored_json_text_flags(
+        r#"{"general_settings":{"disable_error_logs":"false","store_prompts_in_spend_logs":"true"}}"#,
+        Some(Some(false)),
+        Some(Some(true))
+    )]
+    #[case::stored_json_numeric_flags(
+        r#"{"general_settings":{"disable_error_logs":0,"store_prompts_in_spend_logs":1}}"#,
+        Some(Some(false)),
+        Some(Some(true))
+    )]
+    fn stored_json_general_settings_flags_use_lax_bool(
+        #[case] json: &str,
+        #[case] disable_error_logs: Option<Option<bool>>,
+        #[case] store_prompts_in_spend_logs: Option<Option<bool>>,
+    ) {
+        let document: crate::Value = serde_json::from_str(json).unwrap();
+        let config = crate::Config::from_value(document).unwrap();
+
+        assert_eq!(
+            config.general_settings.disable_error_logs,
+            disable_error_logs
+        );
+        assert_eq!(
+            config.general_settings.store_prompts_in_spend_logs,
+            store_prompts_in_spend_logs
+        );
+    }
+
+    #[rstest]
+    fn fractional_proxy_batch_write_at_is_deserializable() {
+        let settings: GeneralSettings =
+            serde_yaml_ng::from_str("proxy_batch_write_at: 60.5\n").unwrap();
+
+        assert_eq!(settings.proxy_batch_write_at, Some(Some(60.5)));
+    }
+
+    #[rstest]
+    #[case::text("\"period\"", RetentionPeriod::Text("period".to_owned()))]
+    #[case::days("7", RetentionPeriod::Days(7))]
+    fn retention_period_keeps_string_and_integer_shapes(
+        #[case] value: &str,
+        #[case] expected: RetentionPeriod,
+    ) {
+        let yaml = format!("maximum_spend_logs_retention_period: {value}\n");
+        let settings: GeneralSettings = serde_yaml_ng::from_str(&yaml).unwrap();
+
+        assert_eq!(
+            settings.maximum_spend_logs_retention_period,
+            Some(Some(expected))
+        );
+    }
+
+    #[rstest]
+    fn new_general_settings_fields_default_to_unset() {
+        let default = GeneralSettings::default();
+        let parsed: GeneralSettings = serde_yaml_ng::from_str("{}\n").unwrap();
+        let unset = (None, None, None, None, None);
+
+        assert_eq!(
+            (
+                default.proxy_batch_write_at,
+                default.disable_error_logs,
+                default.store_prompts_in_spend_logs,
+                default.maximum_spend_logs_retention_period,
+                default.maximum_spend_logs_retention_interval,
+            ),
+            unset
+        );
+        assert_eq!(
+            (
+                parsed.proxy_batch_write_at,
+                parsed.disable_error_logs,
+                parsed.store_prompts_in_spend_logs,
+                parsed.maximum_spend_logs_retention_period,
+                parsed.maximum_spend_logs_retention_interval,
+            ),
+            unset
         );
     }
 
