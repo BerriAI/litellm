@@ -146,6 +146,7 @@ pub struct ModelInfoFields {
     pub supports_prompt_caching: Option<bool>,
     pub supports_prompt_cache_breakpoint: Option<bool>,
     pub supports_thinking_cache_preservation: Option<bool>,
+    pub supports_explicit_context_caching: Option<bool>,
     pub supports_audio_input: Option<bool>,
     pub supports_video_input: Option<bool>,
     pub supports_box_questions: Option<bool>,

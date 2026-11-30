@@ -1,4 +1,3 @@
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -26,7 +25,11 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.openai.openai import AllMessageValues
 from litellm.types.llms.openai import ChatCompletionToolParam
-from litellm.utils import get_prompt_cache_min_tokens, is_prompt_caching_valid_prompt
+from litellm.utils import (
+    get_prompt_cache_min_tokens,
+    is_explicitly_disabled_factory,
+    is_prompt_caching_valid_prompt,
+)
 
 from ..common_utils import (
     GEMINI_FILES_API_URI_PREFIXES,
@@ -154,11 +157,8 @@ def _prompt_cache_min_tokens(models: Sequence[str], custom_llm_provider: str) ->
     )
 
 
-_GEMINI_4_OR_NEWER_MODEL: Final = re.compile(r"(?:^|/)gemini-[4-9](?:[.-]|$)", re.IGNORECASE)
-
-
-def _is_implicit_caching_only(model: str) -> bool:
-    return _GEMINI_4_OR_NEWER_MODEL.search(model) is not None
+def _is_implicit_caching_only(model: str, custom_llm_provider: str) -> bool:
+    return is_explicitly_disabled_factory(model, custom_llm_provider, "supports_explicit_context_caching")
 
 
 def _conversation_turns_start(
@@ -242,7 +242,9 @@ def _context_caching_skip_reason(
     cache_model: str,
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
 ) -> str | None:
-    if _is_implicit_caching_only(cache_model) or _is_implicit_caching_only(deployment_model):
+    if _is_implicit_caching_only(cache_model, custom_llm_provider) or _is_implicit_caching_only(
+        deployment_model, custom_llm_provider
+    ):
         return f"Vertex AI context caching: {cache_model} caches implicitly and rejects cachedContents."
     if not cached_messages_end_on_supported_turn(cached_messages):
         return (
