@@ -1,5 +1,6 @@
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
@@ -109,3 +110,40 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
         verbose_proxy_logger.warning("Could not read MCP auth profile grants (%s)", type(exc).__name__)
         verbose_proxy_logger.debug("MCP auth profile grant read failure", exc_info=True)
         return UnreadableGrants()
+
+
+KeyPermissionReader: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[LiteLLM_ObjectPermissionTable | None]]
+
+
+async def _readable_key_permission(
+    caller: UserAPIKeyAuth, read_key_permission: KeyPermissionReader
+) -> LiteLLM_ObjectPermissionTable | None:
+    try:
+        return await read_key_permission(caller)
+    except Exception as exc:  # noqa: BLE001  # store and cache backends can raise different read failures
+        verbose_proxy_logger.warning("Could not read the key permission for a toolset scope (%s)", type(exc).__name__)
+        return None
+
+
+async def toolset_scope_permission(
+    caller: UserAPIKeyAuth,
+    mcp_servers: Sequence[str],
+    mcp_tool_permissions: Mapping[str, list[str]],
+    *,
+    read_key_permission: KeyPermissionReader = MCPRequestHandler.key_object_permission_hydrated,
+) -> LiteLLM_ObjectPermissionTable:
+    """The permission that pins a key with no loaded permission row to a toolset, keeping the key's profile grants."""
+    key: Final = await _readable_key_permission(caller, read_key_permission) if caller.object_permission_id else None
+    grants: Final = (
+        {"mcp_auth_profiles": key.mcp_auth_profiles}
+        if key is not None and "mcp_auth_profiles" in key.model_fields_set
+        else {}
+    )
+    return LiteLLM_ObjectPermissionTable.model_validate(
+        {
+            "object_permission_id": "toolset-scope" if key is None else key.object_permission_id,
+            "mcp_servers": list(mcp_servers),
+            "mcp_tool_permissions": dict(mcp_tool_permissions),
+            **grants,
+        }
+    )

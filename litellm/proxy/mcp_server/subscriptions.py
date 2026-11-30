@@ -52,6 +52,10 @@ from litellm.mcp_client.client import MCPClient
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server import operations
+from litellm.proxy.mcp_server.auth_profile_selection import (
+    raise_unusable_profile,
+    resolve_effective_servers,
+)
 from litellm.proxy.mcp_server.catalog import (
     ToolListingFailedOutright,
 )
@@ -200,7 +204,13 @@ async def _targets(context: OperationContext) -> tuple[SubscriptionTarget, ...]:
     manager: Final = operations.global_mcp_server_manager
     auth, token, servers, server_headers, oauth_headers, headers, ip = context.legacy_auth()
     async with manager.catalog.operation():
-        allowed: Final = await operations._get_allowed_mcp_servers(auth, servers, ip)
+        resolutions: Final = await resolve_effective_servers(
+            await operations._get_allowed_mcp_servers(auth, servers, ip),
+            auth,
+        )
+        if resolutions.left_out:
+            raise_unusable_profile(resolutions.left_out[0][1])
+        allowed: Final = resolutions.usable
 
         async def prepare(server: MCPServer) -> SubscriptionTarget:
             server_auth, extra = operations._prepare_mcp_server_headers(
