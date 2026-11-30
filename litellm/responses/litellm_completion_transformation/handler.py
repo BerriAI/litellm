@@ -3,13 +3,15 @@ Handler for transforming responses api requests to litellm.completion requests
 """
 
 import sys
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sized
+from functools import partial
 from typing import Final
 
 from pydantic import TypeAdapter
 
 import litellm
 from litellm.exceptions import UnknownPreviousResponseError, UnresolvablePreviousResponseError
+from litellm.integrations.anthropic_cache_control_hook import configured_injection_points, lands_in_the_last
 from litellm.litellm_core_utils.allowed_tools_tool_choice import unenforced_allowed_tools_tool_choice
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -49,6 +51,32 @@ def _with_the_tool_choice_sent(
     ):
         return responses_api_request
     return {**responses_api_request, "tool_choice": None}
+
+
+def _the_next_replay_reads_back(request_input: str | ResponseInputParam) -> bool:
+    if not _proxy_database_connected() or litellm.cold_storage_custom_logger is not None:
+        return True
+    from litellm.proxy.spend_tracking.spend_tracking_utils import kept_whole_in_spend_logs
+
+    return kept_whole_in_spend_logs(request_input)
+
+
+def _messages_from_this_input(litellm_completion_request: Mapping[str, object], instructions: object) -> int:
+    messages: Final = litellm_completion_request.get("messages")
+    return (len(messages) if isinstance(messages, Sized) else 0) - (1 if instructions else 0)
+
+
+def _with_cache_points_the_next_replay_reads(
+    completion_kwargs: Mapping[str, object], request_input: str | ResponseInputParam, input_messages: int
+) -> Mapping[str, object]:
+    points: Final = configured_injection_points(completion_kwargs.get("cache_control_injection_points"))
+    on_this_input: Final = partial(lands_in_the_last, input_messages)
+    if not any(map(on_this_input, points)) or _the_next_replay_reads_back(request_input):
+        return completion_kwargs
+    return {
+        **completion_kwargs,
+        "cache_control_injection_points": [point for point in points if not on_this_input(point)],
+    }
 
 
 def _proxy_database_connected() -> bool:
@@ -218,12 +246,13 @@ class LiteLLMCompletionTransformationHandler:
         **kwargs,
     ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
         request_fields: Final = _REQUEST_KWARGS_ADAPTER.validate_python(litellm_completion_request)
+        instructions: Final = responses_api_request.get("instructions")
         completion_request: Final[Mapping[str, object]] = (
             _REQUEST_KWARGS_ADAPTER.validate_python(
                 await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
                     previous_response_id=previous_response_id,
                     litellm_completion_request=dict(request_fields),
-                    instructions=responses_api_request.get("instructions"),
+                    instructions=instructions,
                     request_kwargs=_REQUEST_KWARGS_ADAPTER.validate_python(kwargs),
                     previous_response_client_ids=previous_response_client_ids,
                     request_input=request_input,
@@ -233,10 +262,20 @@ class LiteLLMCompletionTransformationHandler:
             else request_fields
         )
 
-        acompletion_args: Final = {}
-        acompletion_args.update(kwargs)
-        acompletion_args.update(completion_request)
-        acompletion_args["_skip_responses_api_bridge"] = True
+        sent_kwargs: Final[Mapping[str, object]] = {
+            **_REQUEST_KWARGS_ADAPTER.validate_python(kwargs),
+            **completion_request,
+        }
+        acompletion_args: Final[Mapping[str, object]] = {
+            **(
+                _with_cache_points_the_next_replay_reads(
+                    sent_kwargs, request_input, _messages_from_this_input(request_fields, instructions)
+                )
+                if previous_response_id
+                else sent_kwargs
+            ),
+            "_skip_responses_api_bridge": True,
+        }
 
         _log_full_tool_names(_REQUEST_KWARGS_ADAPTER.validate_python(kwargs), responses_api_request)
         with error_param_named_as_a_responses_field(

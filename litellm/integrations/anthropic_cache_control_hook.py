@@ -352,9 +352,22 @@ def _injection_index(point: CacheControlMessageInjectionPoint) -> int | None:
     return _parsed_index(index) if isinstance(index, str) else index
 
 
-def _resolved_on_the_final_messages(point: CacheControlMessageInjectionPoint) -> bool:
+def _counted_from_the_end(point: CacheControlMessageInjectionPoint) -> bool:
     index: Final = _injection_index(point)
-    return point.get("index") is None or (index is not None and index < 0)
+    return index is not None and index < 0
+
+
+def lands_in_the_last(message_count: int, point: CacheControlInjectionPoint) -> bool:
+    match point:
+        case {"location": "message"}:
+            index: Final = _injection_index(point)
+            return index is not None and -message_count <= index < 0
+        case _:
+            return False
+
+
+def _resolved_on_the_final_messages(point: CacheControlMessageInjectionPoint) -> bool:
+    return point.get("index") is None or _counted_from_the_end(point)
 
 
 EXTERNAL_BREAKPOINTS_STAMP: Final = "_litellm_external_breakpoints"

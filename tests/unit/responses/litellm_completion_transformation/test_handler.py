@@ -25,6 +25,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 import respx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import RESPONSES_SESSION_LOOKUP_MAX_ATTEMPTS
@@ -998,6 +999,119 @@ async def test_bridged_follow_up_replays_the_stored_previous_turn():
         ("assistant", json.dumps([{"type": "text", "text": "Noted."}])),
         ("user", json.dumps([{"type": "text", "text": "Double it"}])),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous_response_id", "follow_up_length", "cold_storage", "marks_the_follow_up"),
+    [
+        pytest.param(_TURN_ONE_ID, 64, None, True, id="replay-kept-whole"),
+        pytest.param(_TURN_ONE_ID, 65, None, False, id="replay-cut-by-the-spend-log"),
+        pytest.param(_TURN_ONE_ID, 65, "s3_v2", True, id="replay-read-from-cold-storage"),
+        pytest.param(None, 65, None, True, id="first-turn"),
+    ],
+)
+async def test_a_point_counted_from_the_end_skips_input_the_next_replay_cannot_read_back(
+    monkeypatch: pytest.MonkeyPatch,
+    previous_response_id: str | None,
+    follow_up_length: int,
+    cold_storage: str | None,
+    marks_the_follow_up: bool,
+):
+    monkeypatch.setenv("MAX_STRING_LENGTH_PROMPT_IN_DB", "64")
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", cold_storage)
+    provider: Final = _RecordingAnthropicHandler(_ANTHROPIC_MESSAGE_PAYLOAD)
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+
+    with patch(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=_StoredTurns((_stored_turn(_TURN_ONE_RESPONSE_ID),)))
+    ):
+        await litellm.aresponses(
+            model="anthropic/claude-sonnet-5-5",
+            api_base="https://fake-anthropic.test",
+            api_key="fake-api-key",
+            instructions="You are a documentation assistant.",
+            tools=[{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}],
+            cache_control_injection_points=[
+                {"location": "tool_config"},
+                {"location": "message", "role": "system"},
+                {"location": "message", "index": -1},
+            ],
+            input="x" * follow_up_length,
+            previous_response_id=previous_response_id,
+            client=client,
+        )
+
+    assert provider.request_body is not None, "the bridged turn never reached the provider"
+    messages: Final = TypeAdapter(list[object]).validate_python(provider.request_body["messages"])
+    tools: Final = TypeAdapter(list[object]).validate_python(provider.request_body["tools"])
+    assert "cache_control" in json.dumps(tools[-1])
+    assert "cache_control" in json.dumps(provider.request_body["system"])
+    assert [i for i, message in enumerate(messages) if "cache_control" in json.dumps(message)] == (
+        [len(messages) - 1] if marks_the_follow_up else []
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_point_counted_past_a_cut_input_still_marks_the_replayed_turn(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MAX_STRING_LENGTH_PROMPT_IN_DB", "64")
+    provider: Final = _RecordingAnthropicHandler(_ANTHROPIC_MESSAGE_PAYLOAD)
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+
+    with patch(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=_StoredTurns((_stored_turn(_TURN_ONE_RESPONSE_ID),)))
+    ):
+        await litellm.aresponses(
+            model="anthropic/claude-sonnet-5-5",
+            api_base="https://fake-anthropic.test",
+            api_key="fake-api-key",
+            instructions="You are a documentation assistant.",
+            cache_control_injection_points=[
+                {"location": "message", "index": -1},
+                {"location": "message", "index": -2},
+            ],
+            input="x" * 65,
+            previous_response_id=_TURN_ONE_ID,
+            client=client,
+        )
+
+    assert provider.request_body is not None, "the bridged turn never reached the provider"
+    messages: Final = TypeAdapter(list[object]).validate_python(provider.request_body["messages"])
+    assert [i for i, message in enumerate(messages) if "cache_control" in json.dumps(message)] == [len(messages) - 2]
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_without_a_proxy_database_keeps_a_point_counted_from_the_end(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("MAX_STRING_LENGTH_PROMPT_IN_DB", "64")
+    provider: Final = _RecordingAnthropicHandler(_ANTHROPIC_MESSAGE_PAYLOAD)
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", None),
+        patch.dict(sys.modules, {"litellm.proxy.spend_tracking.spend_tracking_utils": None}),
+    ):
+        await litellm.aresponses(
+            model="anthropic/claude-sonnet-5-5",
+            api_base="https://fake-anthropic.test",
+            api_key="fake-api-key",
+            cache_control_injection_points=[{"location": "message", "index": -1}],
+            input=[
+                {"role": "user", "content": "My favorite number is 7."},
+                {"role": "assistant", "content": "Noted."},
+                {"role": "user", "content": "x" * 65},
+            ],
+            previous_response_id=_TURN_ONE_ID,
+            client=client,
+        )
+
+    assert provider.request_body is not None, "the follow-up never reached the provider"
+    messages: Final = TypeAdapter(list[object]).validate_python(provider.request_body["messages"])
+    assert [i for i, message in enumerate(messages) if "cache_control" in json.dumps(message)] == [len(messages) - 1]
 
 
 @pytest.mark.asyncio

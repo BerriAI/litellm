@@ -480,7 +480,9 @@ class AmazonConverseConfig(BaseConfig):
                     )
                 base_text: Final = convert_content_list_to_str(message)
                 text: Final = "\n".join(part for part in (base_text, *call_texts) if part)
-                return ChatCompletionAssistantMessage(role="assistant", content=text)
+                return cast(  # cast-ok: the assistant message keeps the tool call's cache mark, read off a loose dict
+                    AllMessageValues, {"role": "assistant", "content": text, **_cache_mark_of(message)}
+                )
             if role in ("tool", "function"):
                 tool_call_id = message.get("tool_call_id")
                 name = message.get("name")
