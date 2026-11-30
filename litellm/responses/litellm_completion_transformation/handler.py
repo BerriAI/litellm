@@ -12,7 +12,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.caching.caching import responses_input_message_count, with_caller_message_count
-from litellm.exceptions import UnknownPreviousResponseError, UnresolvablePreviousResponseError
+from litellm.exceptions import MissingMessageRoleError, UnknownPreviousResponseError, UnresolvablePreviousResponseError
 from litellm.litellm_core_utils.allowed_tools_tool_choice import unenforced_allowed_tools_tool_choice
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -96,6 +96,27 @@ def _sync_follow_up_refusal(
         if _proxy_database_connected()
         else previous_response_not_found(client_response_ids, model, provider)
     )
+
+
+def _missing_message_role(
+    input: str | ResponseInputParam, model: str, provider: str | None
+) -> MissingMessageRoleError | None:
+    if not isinstance(input, list):
+        return None
+    for index, item in enumerate(input):
+        if not isinstance(item, Mapping) or "role" in item:
+            continue
+        if item.get("type") != "message" and ("type" in item or "content" not in item):
+            continue
+        param: Final = f"input[{index}].role"
+        message: Final = f"Missing required parameter: '{param}'."
+        return MissingMessageRoleError(
+            message=message,
+            model=model,
+            llm_provider=provider,
+            body={"type": "invalid_request_error", "param": param},
+        )
+    return None
 
 
 def _invalid_previous_response_id(
@@ -222,6 +243,9 @@ class LiteLLMCompletionTransformationHandler:
         | BaseResponsesAPIStreamingIterator
         | Coroutine[object, object, ResponsesAPIResponse | BaseResponsesAPIStreamingIterator]
     ):
+        missing_role: Final = _missing_message_role(input, model, custom_llm_provider)
+        if missing_role is not None:
+            raise missing_role
         summarizes: Final = ends_in_compaction_trigger(input)
         request: Final = without_a_forced_tool(responses_api_request) if summarizes else responses_api_request
         hoisted: Final = hoist_additional_tools(

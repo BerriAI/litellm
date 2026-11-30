@@ -49,6 +49,63 @@ from tests._support.clock_loops import AutojumpClockLoop
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(
+    ("request_input", "param"),
+    [
+        pytest.param([{"content": "hello"}], "input[0].role", id="implicit_message"),
+        pytest.param(
+            [{"role": "user", "content": "hello"}, {"type": "message", "content": "again"}],
+            "input[1].role",
+            id="explicit_message_after_valid_turn",
+        ),
+    ],
+)
+async def test_chat_bridged_responses_rejects_missing_message_role_before_any_provider_call(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, request_input: list[dict[str, str]], param: str
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    chat_base: Final = "https://chat.example/v1"
+    native_base: Final = "https://native.example/v1"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat-backed-model",
+                "litellm_params": {
+                    "model": "openai/chat_completions/chat-model",
+                    "api_base": chat_base,
+                    "api_key": "test-key",
+                },
+            },
+            {
+                "model_name": "native-model",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_base": native_base, "api_key": "test-key"},
+            },
+        ],
+        fallbacks=[{"chat-backed-model": ["native-model"]}],
+        num_retries=0,
+    )
+    monkeypatch.setattr(ps, "llm_router", router)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _auth_override)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://testserver") as client:
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(chat_base + "/chat/completions").respond(500)
+            transport.post(native_base + "/responses").respond(500)
+            result: Final = await client.post(
+                "/v1/responses", json={"model": "chat-backed-model", "input": request_input, "stream": stream}
+            )
+
+    assert result.status_code == 400, result.text
+    assert result.headers["content-type"] == "application/json"
+    error: Final = result.json()["error"]
+    assert (error["type"], error["param"]) == ("invalid_request_error", param)
+    assert transport.calls.call_count == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path,error_kind",
     [
