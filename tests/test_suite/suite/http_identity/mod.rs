@@ -10,6 +10,7 @@ mod admin_mcp_stdio;
 mod admin_playground;
 pub(crate) mod admin_license;
 mod admin_policies;
+mod admin_settings;
 mod admin_prompts;
 mod admin_sandbox;
 mod admin_search_tools;

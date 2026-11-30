@@ -293,12 +293,23 @@ impl AdminRig {
             RotationPolicy::default(),
             gate(),
         ));
+        let settings = Arc::new(litellm_app::admin::settings::SettingsAdmin::new(
+            litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
+            UlidGen,
+        ));
+        let settings_routes = litellm_api_http::admin::settings::router(
+            admin_auth.clone(),
+            Arc::clone(&settings),
+            public_edge.clone(),
+        )
+        .merge(litellm_api_http::admin::settings::public_router(settings));
         let app = admin_router(state)
             .merge(playground_router(
                 admin_auth,
                 playground,
                 public_edge.clone(),
             ))
+            .merge(settings_routes)
             .merge(public);
         AdminRig {
             base,

@@ -51,6 +51,7 @@ pub mod session_summary;
 pub mod sessions;
 pub mod spec_attestation;
 pub mod telemetry;
+pub mod settings;
 pub mod tenancy;
 pub mod tokenizer;
 pub mod upload;

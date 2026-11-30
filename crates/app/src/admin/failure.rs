@@ -46,6 +46,9 @@ pub enum AdminFailure {
     /// 413.
     #[error("the request body is too large")]
     PayloadTooLarge,
+    /// 415 `unsupported_media_type`: a body of a kind the route does not take.
+    #[error("the body is not a supported media type")]
+    UnsupportedMediaType,
     /// 429 `rate_limited`, with the seconds to wait.
     #[error("too many requests")]
     RateLimited { retry_after: u64 },
