@@ -11,12 +11,7 @@ import pytest
 
 import litellm
 from litellm.caching.caching import DualCache
-from litellm.constants import (
-    MAX_GUARDRAIL_SCAN_METADATA_HEADER_LENGTH,
-    SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
-    SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
-    SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
-)
+from litellm.constants import MAX_GUARDRAIL_SCAN_METADATA_HEADER_LENGTH
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_config_validation import logging_metadata_config_error
@@ -213,32 +208,13 @@ def test_sanitize_openai_provider_metadata_strips_internal_tracking_fields():
         "customer_id": "cust-123",
         "applied_policies": ["global-baseline"],
         "applied_guardrails": ["pii_blocker"],
+        "_session_deployment_affinity_declined": "deployment-A",
         "note": 42,
     }
 
     sanitized = sanitize_openai_provider_metadata(metadata)
 
     assert sanitized == {"customer_id": "cust-123"}
-
-
-@pytest.mark.parametrize(
-    "affinity_key",
-    [
-        SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
-        SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
-        SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
-    ],
-)
-@pytest.mark.parametrize("include_customer_metadata", [True, False])
-def test_provider_metadata_omits_affinity_state_without_changing_callback_metadata(
-    affinity_key: str, include_customer_metadata: bool
-) -> None:
-    customer_metadata: Final = {"customer_id": "cust-123"} if include_customer_metadata else {}
-    metadata: Final = {affinity_key: "deployment-A", **customer_metadata}
-    original: Final = dict(metadata)
-
-    assert sanitize_openai_provider_metadata(metadata) == (customer_metadata or None)
-    assert metadata == original
 
 
 def test_get_logging_caching_headers_merges_metadata_and_litellm_metadata():

@@ -14,7 +14,7 @@ where routing to a consistent deployment is still beneficial.
 
 import hashlib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Final, Protocol, TypeVar, cast
+from typing import Final, TypeVar, cast
 
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -44,16 +44,6 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import CallTypes
 
 _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
-
-
-class SessionPinAdmits(Protocol):
-    def __call__(
-        self,
-        model_group: str,
-        deployment: Mapping[str, object],
-        messages: Sequence[AllMessageValues] | None,
-        request_kwargs: Mapping[str, object],
-    ) -> Awaitable[bool]: ...
 
 
 class DeploymentAffinityCacheValue(TypedDict, closed=True):
@@ -129,7 +119,10 @@ class DeploymentAffinityCheck(CustomLogger):
         model_group_affinity_config: dict[str, list[str]] | None = None,
         is_priority_group: Callable[[str], bool] | None = None,
         session_affinity_repin_on_failover: bool = False,
-        session_pin_admits: SessionPinAdmits | None = None,
+        session_pin_admits: Callable[
+            [str, Mapping[str, object], Sequence[AllMessageValues] | None, Mapping[str, object]], Awaitable[bool]
+        ]
+        | None = None,
     ):
         super().__init__()
         self.session_pin_admits: Final = session_pin_admits

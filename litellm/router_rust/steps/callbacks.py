@@ -43,6 +43,7 @@ from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.outcomes import Patch
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs, set_item
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
+from litellm.router_rust.steps.selection import pick_async, picked_id
 from litellm.router_strategy.base_routing_strategy import BaseRoutingStrategy
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
@@ -271,10 +272,10 @@ class OptionalChecks:
         admits: Final = (
             strategy != "latency-based-routing"
             or not isinstance(selector, LowestLatencyLoggingHandler)
-            or await selector.async_deployment_within_limits(name, deployment, messages, pick_input)
+            or await pick_async(strategy, selector, name, [dict(deployment)], messages, pick_input, None) is not None
         )
         if self.session_affinity_repin_on_failover:
-            _note_declined_session_pin(request_kwargs, None if admits else _deployment_id_of(deployment))
+            _note_declined_session_pin(request_kwargs, None if admits else picked_id(deployment))
         return admits
 
     def _own(self, callback: CustomLogger) -> None:
@@ -615,19 +616,6 @@ class OptionalChecks:
 _ENCRYPTED_PIN: Final = "_encrypted_content_affinity_pinned"
 
 
-def _metadata_buckets(request_kwargs: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
-    return tuple(
-        bucket
-        for field in ("metadata", "litellm_metadata")
-        if (bucket := as_str_mapping(request_kwargs.get(field))) is not None
-    )
-
-
-def _deployment_id_of(deployment: Mapping[str, object]) -> str | None:
-    found: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
-    return None if found is None else str(found)
-
-
 def _note_declined_session_pin(request_kwargs: Mapping[str, object], declined_id: str | None) -> None:
     """Record, in the request's own metadata, the session pin this pick declined, for the repin after its
     success; a pick that keeps the pin clears an earlier attempt's record."""
@@ -641,8 +629,13 @@ def _note_declined_session_pin(request_kwargs: Mapping[str, object], declined_id
 def _declined_session_pin(litellm_params: Mapping[str, object]) -> frozenset[str]:
     return frozenset(
         declined
-        for bucket in _metadata_buckets(litellm_params)
-        if isinstance(declined := bucket.get(SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY), str)
+        for field in ("metadata", "litellm_metadata")
+        if isinstance(
+            declined := (as_str_mapping(litellm_params.get(field)) or {}).get(
+                SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
+            ),
+            str,
+        )
     )
 
 

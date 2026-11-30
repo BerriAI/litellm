@@ -760,13 +760,12 @@ def _prices_embedding_media(
 
 
 def embedding_aware_token_count(
-    messages: Sequence[Mapping[str, object]] | None,
-    text: object,
+    messages: Sequence[Mapping[str, str]] | None,
+    text: str | list[str] | None,  # mutable-ok: litellm.token_counter only takes text as list[str]
     media_models: Callable[[], Sequence[str]],
 ) -> int:
     embedding_text, media_tokens = split_embedding_input_tokens(text, media_models)
-    counted: Final = cast(str | list[str] | None, embedding_text)  # cast-ok: token_counter branches on its shape
-    return litellm.token_counter(messages=messages, text=counted) + media_tokens
+    return litellm.token_counter(messages=messages, text=embedding_text) + media_tokens
 
 
 TokenCounterFunction = Callable[[str], int]

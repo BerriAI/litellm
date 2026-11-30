@@ -1,9 +1,9 @@
 import asyncio
 import itertools
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
-from typing import Final
+from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -15,7 +15,6 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import (
     DeploymentAffinityCheck,
-    SessionPinAdmits,
 )
 from tests.unit.redis.stores.router_session_pins_memory import memory_pins
 
@@ -1243,7 +1242,10 @@ SESSION_DEPLOYMENTS: Final = (
 )
 
 
-def _admitting(admits: bool) -> SessionPinAdmits:
+_PinCheck: TypeAlias = Callable[[str, Mapping[str, object], object, Mapping[str, object]], Awaitable[bool]]
+
+
+def _admitting(admits: bool) -> _PinCheck:
     async def session_pin_admits(
         model_group: str,
         deployment: Mapping[str, object],
@@ -1261,7 +1263,7 @@ async def _session_affinity_check(
     user_key_pin: str | None = None,
     responses_api: bool = False,
     session_pin: str = "A",
-    pin_check: SessionPinAdmits | None = None,
+    pin_check: _PinCheck | None = None,
 ) -> DeploymentAffinityCheck:
     pins: Final = memory_pins()
     await pins.set(
