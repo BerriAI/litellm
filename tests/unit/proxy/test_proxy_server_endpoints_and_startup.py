@@ -11521,6 +11521,18 @@ class TestSortModelsByDisplayName:
     UI shows them under a normal-looking name.
     """
 
+    def test_equal_sort_values_are_ordered_by_deployment_id(self):
+        from litellm.proxy.proxy_server import _sort_models
+
+        def model(model_id):
+            return {"model_name": "gpt-4o", "model_info": {"id": model_id, "created_at": "2026-01-01T00:00:00"}}
+
+        for sort_by in ("model_name", "created_at"):
+            first = _sort_models([model("b"), model("c"), model("a")], sort_by, "asc")
+            second = _sort_models([model("c"), model("a"), model("b")], sort_by, "asc")
+            assert [m["model_info"]["id"] for m in first] == ["a", "b", "c"]
+            assert first == second
+
     def test_byok_models_sort_by_team_public_model_name(self):
         from litellm.proxy.proxy_server import _sort_models
 

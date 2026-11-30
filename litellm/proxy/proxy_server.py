@@ -18029,7 +18029,15 @@ def _sort_models(
         return None
 
     try:
-        sorted_models: Final = sorted(all_models, key=lambda model: _orderable(get_sort_key(model)), reverse=reverse)
+        # Tiebreak on deployment id so equal sort values page the same way on every replica.
+        sorted_models: Final = sorted(
+            all_models,
+            key=lambda model: (
+                _orderable(get_sort_key(model)),
+                str(_with_get(model.get("model_info", {})).get("id") or ""),
+            ),
+            reverse=reverse,
+        )
         return sorted_models
     except Exception as e:
         verbose_proxy_logger.exception("Error sorting models by %s: %s", sort_by, e)
