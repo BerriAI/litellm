@@ -127809,5 +127809,100 @@
         "supported_output_modalities": [
             "video"
         ]
+    },
+    "ide/qwen3.6-35b-a3b": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 1.11e-07,
+        "litellm_provider": "ide",
+        "max_input_tokens": 260096,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 9.41e-07,
+        "source": "https://infer.industrialdata.ca/v1/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "ide/qwen3.8-27b": {
+        "cache_read_input_token_cost": 1.1e-07,
+        "input_cost_per_token": 2.69e-07,
+        "litellm_provider": "ide",
+        "max_input_tokens": 63488,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 2.321e-06,
+        "source": "https://infer.industrialdata.ca/v1/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "ide/gemma-4-31b-it": {
+        "cache_read_input_token_cost": 1.04e-07,
+        "input_cost_per_token": 2.19e-07,
+        "litellm_provider": "ide",
+        "max_input_tokens": 55296,
+        "max_output_tokens": 28672,
+        "mode": "chat",
+        "output_cost_per_token": 4.58e-07,
+        "source": "https://infer.industrialdata.ca/v1/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "ide/nemotron-3.5-lightning": {
+        "cache_read_input_token_cost": 2.5e-08,
+        "input_cost_per_token": 5.6e-08,
+        "litellm_provider": "ide",
+        "max_input_tokens": 129024,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 1.87e-07,
+        "source": "https://infer.industrialdata.ca/v1/models",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
     }
 }

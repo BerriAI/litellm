@@ -397,5 +397,15 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "ide": {
+    "base_url": "https://infer.industrialdata.ca/v1",
+    "api_key_env": "IDE_API_KEY",
+    "api_base_env": "IDE_API_BASE",
+    "base_class": "openai_gpt",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    }
   }
 }

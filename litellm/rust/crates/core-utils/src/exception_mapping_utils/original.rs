@@ -109,6 +109,7 @@ const OPENAI_COMPATIBLE_PROVIDERS: &[&str] = &[
     "docker_model_runner",
     "ragflow",
     "pinstripes",
+    "ide",
     "openinfer",
     "darkbloom",
     "meta",
