@@ -4743,7 +4743,6 @@ def test_deleting_a_finished_gemini_interaction_reads_it_with_the_key_the_route_
     monkeypatch: pytest.MonkeyPatch, local_model_cost_map
 ) -> None:
     from litellm.proxy import proxy_server
-    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
 
     interaction_id: Final = "v1_ChdZ0hPM2ZhYWJwOG8x"
     interactions_url: Final = "https://generativelanguage.googleapis.com/v1beta/interactions"
@@ -4751,9 +4750,6 @@ def test_deleting_a_finished_gemini_interaction_reads_it_with_the_key_the_route_
 
     async def record_creator_bill(*, logging_obj: LiteLLMLoggingObj, **kwargs: object) -> None:
         billed.append(logging_obj.litellm_call_id)
-
-    async def authenticated(**kwargs: object) -> UserAPIKeyAuth:
-        return UserAPIKeyAuth(api_key="sk-virtual")
 
     creators: Final = _TrackedCreators()
     creators.rows.clear()
@@ -4789,7 +4785,6 @@ def test_deleting_a_finished_gemini_interaction_reads_it_with_the_key_the_route_
     monkeypatch.setenv("GEMINI_API_KEY", "upstream-gemini-key")
     monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(llm_passthrough_endpoints, "user_api_key_auth", authenticated)
     litellm.in_memory_llm_clients_cache.flush_cache()
 
     with (
