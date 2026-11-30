@@ -1495,28 +1495,40 @@ async def test_a_session_moves_off_its_pin_only_when_latency_routing_finds_the_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("repin", [True, False], ids=["repin-on-failover", "default"])
-@pytest.mark.parametrize("separate_metadata", [True, False], ids=["separate-metadata", "legacy-metadata"])
 async def test_a_capacity_failover_moves_the_session_pin_only_with_repinning_enabled(
-    router_successes: _SuccessSeen, latency_clock: _LatencyClock, repin: bool, separate_metadata: bool
+    router_successes: _SuccessSeen, latency_clock: _LatencyClock, repin: bool
 ) -> None:
     router: Final = _capped_session_router({**LATENCY_SESSION, "session_affinity_repin_on_failover": repin})
-    provider_metadata: Final = {"customer_id": "customer-123"}
-    request: Final = (
-        {"metadata": provider_metadata, "litellm_metadata": {"session_id": "capped-session"}}
-        if separate_metadata
-        else {}
-    )
-    first: Final = await _session_turn(router, router_successes, SESSION_GROUP, request)
-    second: Final = await _session_turn(router, router_successes, SESSION_GROUP, request)
+    first: Final = await _session_turn(router, router_successes, SESSION_GROUP, {})
+    second: Final = await _session_turn(router, router_successes, SESSION_GROUP, {})
     assert {first, second} == {"A", "B"}
-    assert provider_metadata["customer_id"] == "customer-123"
-    assert SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY not in provider_metadata
 
     latency_clock.advance(timedelta(minutes=1))
 
-    assert await _session_turn(router, router_successes, SESSION_GROUP, request) == (second if repin else first)
+    assert await _session_turn(router, router_successes, SESSION_GROUP, {}) == (second if repin else first)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("latency_clock")
+@pytest.mark.parametrize(
+    "session_in_provider_metadata", [True, False], ids=["session-in-provider-metadata", "session-in-internal-metadata"]
+)
+async def test_capacity_failover_keeps_declined_pin_out_of_provider_metadata(
+    router_successes: _SuccessSeen, session_in_provider_metadata: bool
+) -> None:
+    router: Final = _capped_session_router({**LATENCY_SESSION, "session_affinity_repin_on_failover": True})
+    session: Final = {"session_id": "capped-session"}
+    provider_metadata: Final = {"customer_id": "customer-123", **(session if session_in_provider_metadata else {})}
+    internal_metadata: Final = {} if session_in_provider_metadata else dict(session)
+    request: Final = {"metadata": provider_metadata, "litellm_metadata": internal_metadata}
+
+    first: Final = await _session_turn(router, router_successes, SESSION_GROUP, request)
+    second: Final = await _session_turn(router, router_successes, SESSION_GROUP, request)
+
+    assert {first, second} == {"A", "B"}
     assert provider_metadata["customer_id"] == "customer-123"
     assert SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY not in provider_metadata
+    assert internal_metadata[SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY] == first
 
 
 @pytest.mark.asyncio
