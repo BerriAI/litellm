@@ -36,6 +36,20 @@ struct PriceBlocks {
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
     /// Context-length or result-count tiered rates; each tier's costs apply within its range.
     tiered_pricing: Option<Vec<TieredRate>>,
+    /// Price changes the provider announced for a date. Every entry at or before the call's billing time replaces the prices it names, oldest first.
+    scheduled_pricing: Option<Vec<ScheduledPriceChange>>,
+}
+
+/// The prices that replace the row's same-named prices from `effective_at` on. A null price removes the row's.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct ScheduledPriceChange {
+    /// A calendar date (YYYY-MM-DD, read as 00:00 UTC) or an RFC 3339 timestamp with a UTC offset.
+    effective_at: String,
+    /// Where the provider announced the change.
+    source: Option<String>,
+    search_context_cost_per_query: Option<SearchContextCostPerQuery>,
+    tiered_pricing: Option<Vec<TieredRate>>,
 }
 
 /// Rates that replace the same-named base fields inside the stated UTC windows.
@@ -74,6 +88,9 @@ pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r"|browser_open_cost_per_request|cost_per_additional_result",
     r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|batches|decisions))?$",
 );
+
+const EFFECTIVE_AT_PATTERN: &str =
+    r"^\d{4}-\d{2}-\d{2}([Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}(:?\d{2})?))?$";
 
 /// JSON Schema for one model entry, including registry validation constraints.
 pub fn model_entry_json_schema() -> Schema {
@@ -177,6 +194,12 @@ fn decorate_model_entry(schema: &mut Value) {
         definitions[definition]["patternProperties"] = rates.clone();
         definitions[definition]["additionalProperties"] = Value::Bool(false);
     }
+    definitions["ScheduledPriceChange"]["patternProperties"] =
+        json!({FLAT_KEY_PATTERN: {"type": ["number", "null"], "minimum": 0}});
+    definitions["ScheduledPriceChange"]["additionalProperties"] = Value::Bool(false);
+    definitions["ScheduledPriceChange"]["minProperties"] = json!(2);
+    definitions["ScheduledPriceChange"]["properties"]["effective_at"]["pattern"] =
+        json!(EFFECTIVE_AT_PATTERN);
     definitions["OffPeakPricing"]["anyOf"] = json!([
         {"required": ["hours_utc"]},
         {"required": ["windows"]}
@@ -190,8 +213,43 @@ fn decorate_model_entry(schema: &mut Value) {
 mod tests {
     use rstest::rstest;
 
-    use super::FLAT_KEY_PATTERN;
+    use super::{FLAT_KEY_PATTERN, model_entry_json_schema};
+    use crate::scheduled::effective_at;
     use crate::wire::FlatKey;
+
+    #[rstest]
+    #[case::calendar_date("2026-12-01")]
+    #[case::zulu("2026-12-01T00:00:00Z")]
+    #[case::offset("2026-12-01T00:00:00-08:00")]
+    #[case::fraction("2026-12-01T00:00:00.5+05:30")]
+    #[case::no_offset("2026-12-01T00:00:00")]
+    #[case::words("next tuesday")]
+    #[case::us_order("12/01/2026")]
+    fn the_schema_accepts_the_effective_at_spellings_billing_reads(#[case] written: &str) {
+        let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
+        let row = serde_json::json!({
+            "litellm_provider": "openai",
+            "scheduled_pricing": [{"effective_at": written, "input_cost_per_token": 1e-6}],
+        });
+
+        assert_eq!(validator.is_valid(&row), effective_at(written).is_some());
+    }
+
+    #[rstest]
+    #[case::a_price_and_a_block(serde_json::json!({
+        "effective_at": "2026-12-01", "source": "https://example.com", "input_cost_per_token": null,
+        "tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 1e-6}]
+    }), true)]
+    #[case::no_price(serde_json::json!({"effective_at": "2026-12-01"}), false)]
+    #[case::no_date(serde_json::json!({"input_cost_per_token": 1e-6}), false)]
+    #[case::not_a_price(serde_json::json!({"effective_at": "2026-12-01", "max_tokens": 5}), false)]
+    #[case::negative_price(serde_json::json!({"effective_at": "2026-12-01", "input_cost_per_token": -1}), false)]
+    fn the_schema_checks_a_scheduled_entry(#[case] entry: serde_json::Value, #[case] valid: bool) {
+        let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
+        let row = serde_json::json!({"litellm_provider": "openai", "scheduled_pricing": [entry]});
+
+        assert_eq!(validator.is_valid(&row), valid);
+    }
 
     #[rstest]
     #[case::input_token("input_cost_per_token")]

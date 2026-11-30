@@ -4,9 +4,12 @@
 mod query;
 
 pub(crate) use query::{
-    NativeRateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
+    NativeRateCard, RoutePricing, adjust, adjustment_config, bound, price, rates, token_call,
 };
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::model_cost::row_fields;
@@ -21,10 +24,13 @@ use litellm_cost::priced::Outcome;
 use litellm_cost::query::TokenUsage;
 use litellm_cost::quote::Quote;
 use litellm_cost::usage::Usage;
-use litellm_host_python::from_py_argument;
+use litellm_host_python::{from_py_argument, json_from_py, to_py};
 use litellm_model_catalog::wire::{EntryWire, Fields};
-use litellm_model_catalog::{BilledPrices, billed_prices};
+use litellm_model_catalog::{
+    BilledPrices, SCHEDULED_PRICING, billed_prices, changes_at, priced_at, switches, window_at,
+};
 use pyo3::exceptions::PyValueError;
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
 use serde_json::Value;
@@ -41,10 +47,67 @@ pub(crate) fn billable_service_tier(
     litellm_inference_messages::billable_tier(requested, served)
 }
 
+/// What a row's `scheduled_pricing` changes at `at`: the prices every entry in effect replaces, `None` for one it
+/// removes, then the switch at or before `at` and the first one after it. The answer holds between those two
+#[pyfunction]
+pub(crate) fn scheduled_prices(
+    py: Python<'_>,
+    scheduled: &Bound<'_, PyAny>,
+    at: Timestamp,
+) -> PyResult<(Py<PyAny>, Option<Timestamp>, Option<Timestamp>)> {
+    let scheduled = json_from_py(scheduled).unwrap_or_default();
+    let (since, until) = window_at(&scheduled, at);
+    Ok((to_py(py, &changes_at(&scheduled, at))?, since, until))
+}
+
+/// Every moment a row's `scheduled_pricing` changes a price, oldest first
+#[pyfunction]
+pub(crate) fn scheduled_switches(scheduled: &Bound<'_, PyAny>) -> Vec<Timestamp> {
+    let scheduled = json_from_py(scheduled).unwrap_or_default();
+    let mut switches = switches(&scheduled);
+    switches.sort();
+    switches
+}
+
 #[pyclass(frozen, name = "NativePrices", module = "litellm.rust_bridge._native")]
 pub(crate) struct NativePrices {
+    lowered: Lowered,
+    scheduled: Option<Scheduled>,
+}
+
+#[derive(Clone)]
+struct Lowered {
     prices: BilledPrices,
     adjustments: Adjustments,
+}
+
+/// A row with `scheduled_pricing`, kept as written so each call lowers it as it prices at the call's own moment
+struct Scheduled {
+    fields: Arc<Fields>,
+    registered: BTreeSet<String>,
+}
+
+impl Lowered {
+    fn of(fields: &Fields) -> Self {
+        let wire = EntryWire::read(fields);
+        Self {
+            prices: billed_prices(&wire),
+            adjustments: Adjustments::from(&wire),
+        }
+    }
+}
+
+impl NativePrices {
+    fn at(&self, call: &CallContext) -> Cow<'_, Lowered> {
+        match &self.scheduled {
+            None => Cow::Borrowed(&self.lowered),
+            Some(scheduled) => Cow::Owned(Lowered::of(&priced_at(
+                Arc::clone(&scheduled.fields),
+                &scheduled.registered,
+                call.at,
+            ))),
+        }
+    }
 }
 
 #[pyclass(
@@ -101,16 +164,22 @@ impl NativePrices {
     /// `provider` is the call's provider and replaces the row's `litellm_provider`
     #[new]
     fn new(row: &Bound<'_, PyMapping>, provider: Option<&str>) -> PyResult<Self> {
-        let wire = EntryWire::read(&fields(row, provider)?);
-        Ok(Self {
-            prices: billed_prices(&wire),
-            adjustments: Adjustments::from(&wire),
-        })
+        let fields = fields(row, provider)?;
+        let lowered = Lowered::of(&fields);
+        let scheduled = fields.contains_key(SCHEDULED_PRICING).then(|| Scheduled {
+            registered: row
+                .getattr(intern!(row.py(), "registered_fields"))
+                .and_then(|registered| registered.extract())
+                .unwrap_or_default(),
+            fields: Arc::new(fields),
+        });
+        Ok(Self { lowered, scheduled })
     }
 
     fn calculate(&self, usage: &NativeTokenUsage, call: &NativeCallContext) -> NativePriced {
-        let prices = self.prices.for_prompt(usage.0.prompt_tokens);
-        match litellm_cost::calculate(prices, &self.adjustments, &usage.0, &call.0) {
+        let lowered = self.at(&call.0);
+        let prices = lowered.prices.for_prompt(usage.0.prompt_tokens);
+        match litellm_cost::calculate(prices, &lowered.adjustments, &usage.0, &call.0) {
             Outcome::Priced(priced) => NativePriced {
                 prompt_cost: priced.prompt.get(),
                 completion_cost: priced.completion.get(),
@@ -123,7 +192,8 @@ impl NativePrices {
     }
 
     fn quote(&self, prompt_tokens: u64, call: &NativeCallContext) -> NativeQuote {
-        let quote = self
+        let lowered = self.at(&call.0);
+        let quote = lowered
             .prices
             .for_prompt(prompt_tokens)
             .quote(&call.0, prompt_tokens);
@@ -153,7 +223,7 @@ impl NativePrices {
             cache_write: cache_write(CacheTtl::Default),
             cache_write_1h: cache_write(CacheTtl::OneHour),
             cache_write_12h: cache_write(CacheTtl::TwelveHours),
-            uplift: self
+            uplift: lowered
                 .adjustments
                 .for_call(&call.0)
                 .fold(1.0, |uplift, multiplier| uplift * multiplier.get()),

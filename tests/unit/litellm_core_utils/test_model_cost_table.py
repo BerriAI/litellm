@@ -1,11 +1,13 @@
+from datetime import datetime, timedelta, timezone
 from typing import Final
 
 import pytest
 
 import litellm
+from litellm._internal_context import pinned_billing_time
 from litellm.cost_calculator import cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
-from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish, write
+from litellm.litellm_core_utils.model_cost_table import changed_in_place, priced_now, publish, write
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
 
@@ -55,3 +57,101 @@ def test_a_provider_changed_in_place_regroups_the_key_once_the_change_is_reporte
 
     assert model_cost_inputs.keys_in(litellm.model_cost, "lit-moved") == ["gpt-4o"]
     assert "gpt-4o" not in model_cost_inputs.keys_in(litellm.model_cost, "openai")
+
+
+_SWITCH: Final = datetime(2026, 12, 1, tzinfo=timezone.utc)
+_PROMO: Final = 1.0
+_REGULAR: Final = 2.0
+
+
+def _scheduled_row(effective_at: str = "2026-12-01", **written: object) -> dict[str, object]:
+    return {
+        **_row(_PROMO),
+        "scheduled_pricing": [
+            {"effective_at": effective_at, "input_cost_per_token": _REGULAR, "output_cost_per_token": _REGULAR}
+        ],
+        **written,
+    }
+
+
+@pytest.mark.parametrize(
+    ("effective_at", "billed_at", "expected"),
+    [
+        pytest.param("2026-12-01", _SWITCH - timedelta(seconds=1), _PROMO, id="the second before a bare date"),
+        pytest.param("2026-12-01", _SWITCH, _REGULAR, id="a bare date starts at midnight UTC"),
+        pytest.param("2026-12-01T00:00:00-08:00", _SWITCH + timedelta(hours=7), _PROMO, id="before a Pacific midnight"),
+        pytest.param("2026-12-01T00:00:00-08:00", _SWITCH + timedelta(hours=8), _REGULAR, id="at a Pacific midnight"),
+    ],
+)
+def test_a_scheduled_price_is_billed_and_shown_from_its_effective_moment(
+    effective_at: str, billed_at: datetime, expected: float
+) -> None:
+    publish({**litellm.model_cost, _MODEL: _scheduled_row(effective_at)})
+
+    with pinned_billing_time(billed_at):
+        assert _billed() == expected
+        assert litellm.get_model_info(_MODEL)["input_cost_per_token"] == expected
+        assert litellm.get_model_info(_MODEL)["output_cost_per_token"] == expected
+
+
+def test_a_price_read_before_the_switch_is_not_served_after_it() -> None:
+    publish({**litellm.model_cost, _MODEL: _scheduled_row()})
+    with pinned_billing_time(_SWITCH - timedelta(hours=1)):
+        assert litellm.get_model_info(_MODEL)["input_cost_per_token"] == _PROMO
+        assert _billed() == _PROMO
+
+    with pinned_billing_time(_SWITCH + timedelta(hours=1)):
+        assert litellm.get_model_info(_MODEL)["input_cost_per_token"] == _REGULAR
+        assert _billed() == _REGULAR
+
+    with pinned_billing_time(_SWITCH - timedelta(hours=1)):
+        assert litellm.get_model_info(_MODEL)["input_cost_per_token"] == _PROMO
+        assert _billed() == _PROMO
+
+
+def test_every_entry_in_effect_applies_oldest_first_whatever_order_they_are_written_in() -> None:
+    restored: Final = {"effective_at": "2027-01-01", "input_cost_per_token": 3.0}
+    row: Final = _scheduled_row()
+    publish({**litellm.model_cost, _MODEL: {**row, "scheduled_pricing": [restored, *row["scheduled_pricing"]]}})  # pyright: ignore[reportGeneralTypeIssues]  # the list written just above
+
+    with pinned_billing_time(datetime(2027, 1, 1, tzinfo=timezone.utc)):
+        info: Final = litellm.get_model_info(_MODEL)
+        assert (info["input_cost_per_token"], info["output_cost_per_token"]) == (3.0, _REGULAR)
+        assert _billed() == 3.0
+
+
+def test_a_price_the_customer_registered_wins_over_the_schedule_of_the_cost_map() -> None:
+    publish({**litellm.model_cost, _MODEL: _scheduled_row()})
+    litellm.register_model({_MODEL: {"input_cost_per_token": 7.0}})
+
+    with pinned_billing_time(_SWITCH):
+        info: Final = litellm.get_model_info(_MODEL)
+        assert (info["input_cost_per_token"], info["output_cost_per_token"]) == (7.0, _REGULAR)
+        assert _billed() == 7.0
+
+
+def test_a_schedule_the_customer_registered_changes_the_prices_registered_with_it() -> None:
+    publish({**litellm.model_cost, _MODEL: _row(5.0)})
+    litellm.register_model({_MODEL: _scheduled_row()})
+
+    with pinned_billing_time(_SWITCH):
+        assert litellm.get_model_info(_MODEL)["input_cost_per_token"] == _REGULAR
+        assert _billed() == _REGULAR
+
+
+def test_a_row_without_a_schedule_is_handed_back_as_it_is() -> None:
+    row: Final = _row(1.0)
+
+    assert priced_now(row) is row
+
+
+def test_a_scheduled_row_is_resolved_once_until_its_next_switch() -> None:
+    row: Final = _scheduled_row()
+    with pinned_billing_time(_SWITCH - timedelta(days=2)):
+        before: Final = priced_now(row)
+    with pinned_billing_time(_SWITCH - timedelta(days=1)):
+        assert priced_now(row) is before
+
+    with pinned_billing_time(_SWITCH):
+        assert priced_now(row) is not before
+        assert priced_now(row)["input_cost_per_token"] == _REGULAR

@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use serde_with::de::DeserializeAsWrap;
 
 use crate::error::{Error, Repr, pointer_child, pointer_for_key};
+use crate::scheduled::{EFFECTIVE_AT, SCHEDULED_PRICING, SOURCE, effective_at, is_price_key};
 use crate::wire::flat_key::FlatKey;
 use crate::wire::lax::Count;
 
@@ -24,6 +25,13 @@ pub struct TierRow {
     pub range: Option<[u64; 2]>,
     pub max_results_range: Option<[u64; 2]>,
     pub prices: Vec<FlatPrice>,
+}
+
+/// One `scheduled_pricing` entry: the moment it takes effect and the price keys it replaces
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScheduledChange {
+    pub effective_at: jiff::Timestamp,
+    pub prices: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -197,6 +205,88 @@ impl Reader<'_> {
                 },
             })
         })
+    }
+
+    pub(crate) fn scheduled(&mut self, value: &Value) -> Option<Vec<ScheduledChange>> {
+        let path = pointer_for_key(SCHEDULED_PRICING);
+        let entries: Vec<Value> = self.value(path.clone(), value)?;
+        Some(
+            entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    self.scheduled_change(format!("{path}/{index}"), entry)
+                })
+                .collect(),
+        )
+    }
+
+    /// Every key but `effective_at` and `source` is a price the entry replaces, checked as the row's own key of
+    /// that name is. `null` removes the price
+    fn scheduled_change(&mut self, path: String, value: &Value) -> Option<ScheduledChange> {
+        let fields = self.object(&path, value)?;
+        let mut prices = Vec::new();
+        for (name, value) in fields {
+            let child_path = pointer_child(&path, name);
+            match name.as_str() {
+                EFFECTIVE_AT => {}
+                SOURCE => {
+                    self.value::<String>(child_path, value);
+                }
+                name if !is_price_key(name) => self
+                    .problems
+                    .push(Error::new(child_path, Repr::UnknownBlockKey)),
+                name => {
+                    prices.push(name.to_owned());
+                    self.scheduled_price(name, child_path, value);
+                }
+            }
+        }
+        if prices.is_empty() {
+            self.problems
+                .push(Error::new(path.clone(), Repr::NoScheduledPrices));
+        }
+        let at_path = pointer_child(&path, EFFECTIVE_AT);
+        let Some(effective_at) = fields
+            .get(EFFECTIVE_AT)
+            .and_then(Value::as_str)
+            .and_then(effective_at)
+        else {
+            self.problems
+                .push(Error::new(at_path, Repr::InvalidEffectiveAt));
+            return None;
+        };
+        Some(ScheduledChange {
+            effective_at,
+            prices,
+        })
+    }
+
+    fn scheduled_price(&mut self, name: &str, path: String, value: &Value) {
+        let mut found = Vec::new();
+        let mut nested = Reader {
+            problems: &mut found,
+        };
+        match name {
+            _ if value.is_null() => {}
+            "tiered_pricing" => {
+                nested.tier_rows(value);
+            }
+            "search_context_cost_per_query" => {
+                nested.value::<SearchContextCostPerQuery>(String::new(), value);
+            }
+            _ => {
+                nested.value::<UnitPrice>(String::new(), value);
+            }
+        }
+        self.problems.extend(found.into_iter().map(|problem| {
+            let below = problem
+                .path()
+                .strip_prefix("/tiered_pricing")
+                .unwrap_or(problem.path())
+                .to_owned();
+            problem.at(format!("{path}{below}"))
+        }));
     }
 
     pub(crate) fn off_peak(&mut self, value: &Value) -> Option<OffPeakBlock> {

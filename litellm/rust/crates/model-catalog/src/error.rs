@@ -118,6 +118,12 @@ pub(crate) enum Repr {
         #[source]
         cause: Option<DateCause>,
     },
+    #[error("expected a calendar date YYYY-MM-DD or a timestamp with a UTC offset")]
+    #[strum_discriminants(strum(serialize = "invalid_effective_at"))]
+    InvalidEffectiveAt,
+    #[error("the entry changes no price")]
+    #[strum_discriminants(strum(serialize = "no_scheduled_prices"))]
+    NoScheduledPrices,
     #[error("not a field litellm reads")]
     #[strum_discriminants(strum(serialize = "unread_field"))]
     UnreadField,
@@ -166,7 +172,9 @@ impl Error {
             | Repr::NoOffPeakPrices
             | Repr::NoOffPeakHours
             | Repr::EmptyList
-            | Repr::InvalidDate { .. } => Rejects::Row,
+            | Repr::InvalidDate { .. }
+            | Repr::InvalidEffectiveAt
+            | Repr::NoScheduledPrices => Rejects::Row,
             Repr::MissingProvider | Repr::UnreadField | Repr::NoFallbackRules => Rejects::Nothing,
         }
     }
@@ -200,6 +208,8 @@ impl Error {
             | Repr::NoOffPeakHours
             | Repr::EmptyList
             | Repr::InvalidDate { .. }
+            | Repr::InvalidEffectiveAt
+            | Repr::NoScheduledPrices
             | Repr::MissingProvider
             | Repr::UnreadField
             | Repr::NoFallbackRules => false,
@@ -235,6 +245,8 @@ impl Error {
             | Repr::NoOffPeakHours
             | Repr::EmptyList
             | Repr::InvalidDate { .. }
+            | Repr::InvalidEffectiveAt
+            | Repr::NoScheduledPrices
             | Repr::MissingProvider
             | Repr::UnreadField
             | Repr::NoFallbackRules => false,
@@ -301,6 +313,11 @@ impl Error {
             .map(unescape_pointer_segment)
             .collect();
         (!segments.is_empty()).then(|| segments.join("/"))
+    }
+
+    pub(crate) fn at(self, path: String) -> Self {
+        let (Context::Bare(cause) | Context::At { cause, .. }) = *self.0;
+        Self::new(path, cause)
     }
 
     pub(crate) fn prepend(self, key: &str) -> Self {
@@ -426,6 +443,8 @@ mod tests {
     #[case::no_off_peak_hours(Repr::NoOffPeakHours, Rejects::Row)]
     #[case::empty_list(Repr::EmptyList, Rejects::Row)]
     #[case::invalid_date(Repr::InvalidDate { cause: None }, Rejects::Row)]
+    #[case::invalid_effective_at(Repr::InvalidEffectiveAt, Rejects::Row)]
+    #[case::no_scheduled_prices(Repr::NoScheduledPrices, Rejects::Row)]
     #[case::unread_field(Repr::UnreadField, Rejects::Nothing)]
     #[case::no_fallback_rules(Repr::NoFallbackRules, Rejects::Nothing)]
     fn policy_classifies_each_error(#[case] error: Repr, #[case] expected: Rejects) {

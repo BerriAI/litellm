@@ -8,6 +8,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     get_cost_per_unit,
     resolve_image_model_info,
 )
+from litellm.litellm_core_utils.model_cost_table import priced_now
 from litellm.types.utils import ImageResponse, ModelInfo
 
 
@@ -16,7 +17,7 @@ def _input_cost_per_pixel(resolved: ModelInfo) -> float:
     if deployment_price is not None:
         return deployment_price
     model_cost_key: Final = resolved.get("key")
-    shared_entry: Final = litellm.model_cost.get(model_cost_key) if model_cost_key is not None else None
+    shared_entry: Final = priced_now(litellm.model_cost.get(model_cost_key)) if model_cost_key is not None else None
     if shared_entry is None:
         return 0.0
     return shared_entry.get("input_cost_per_pixel") or 0.0

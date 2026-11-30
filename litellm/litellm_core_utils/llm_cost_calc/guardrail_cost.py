@@ -12,6 +12,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import (
     redact_nested_match_and_regex_keys,  # pyright: ignore[reportUnknownVariableType]  # signature uses bare dict
 )
+from litellm.litellm_core_utils.model_cost_table import priced_now
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import CostBreakdown, GuardrailStatus, StandardLoggingGuardrailInformation
@@ -71,7 +72,7 @@ def _bedrock_guardrail_pricing(aws_region_name: str | None) -> GuardrailPricing 
         if key is None or key not in litellm.model_cost:
             continue
         try:
-            return GuardrailPricing.model_validate(litellm.model_cost[key])
+            return GuardrailPricing.model_validate(priced_now(litellm.model_cost[key]))
         except ValidationError as e:
             verbose_logger.warning("Ignoring malformed guardrail pricing entry %s: %s", key, e)
     return None

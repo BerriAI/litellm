@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import time
+from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from functools import lru_cache
 from typing import Final, Generic, ParamSpec, TypeVar
 
+from litellm._internal_context import current_billing_time
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+from litellm.rust_bridge._native import scheduled_prices, scheduled_switches
+
+SCHEDULED_PRICING: Final = "scheduled_pricing"
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -65,8 +71,100 @@ def publish(table: dict[str, object]) -> None:
 
 def write(rows: dict[str, object], written: Mapping[str, object]) -> None:
     """Writes one registration's rows into ``rows``, the published table."""
+    current: Final = _SWITCHES.version == model_cost_version()
     rows.update(written)
     _WRITES.record()
+    if current:
+        _SWITCHES.add(written.values(), model_cost_version())
+
+
+class _Switches:
+    """Every moment a ``scheduled_pricing`` entry of the published table changes a price, oldest first. A moment a
+    row no longer has may stay listed, which only prices a row again that did not change."""
+
+    __slots__ = ("moments", "version")
+
+    def __init__(self) -> None:
+        self.version: ModelCostVersion | None = None
+        self.moments: tuple[datetime, ...] = ()
+
+    def add(self, rows: Iterable[object], version: ModelCostVersion) -> None:
+        added: Final = _switches_of(rows)
+        self.moments = tuple(sorted({*self.moments, *added})) if added else self.moments
+        self.version = version
+
+    def read(self) -> tuple[datetime, ...]:
+        version: Final = model_cost_version()
+        if self.version != version:
+            self.moments = tuple(sorted(set(_switches_of(published().values()))))
+            self.version = version
+        return self.moments
+
+
+def _switches_of(rows: Iterable[object]) -> tuple[datetime, ...]:
+    return tuple(
+        moment
+        for row in rows
+        if isinstance(row, Mapping) and SCHEDULED_PRICING in row
+        for moment in scheduled_switches(row[SCHEDULED_PRICING])  # pyright: ignore[reportUnknownArgumentType]  # an untyped cost map row
+    )
+
+
+_SWITCHES: Final = _Switches()
+
+
+def pricing_epoch() -> int:
+    """How many scheduled price changes of the published table are in effect at the current billing time. Anything
+    derived from a row's prices is cached under it beside the table version, so it is read again at each switch."""
+    moments: Final = _SWITCHES.read()
+    return bisect_right(moments, current_billing_time()) if moments else 0
+
+
+@dataclass(frozen=True, slots=True)
+class _Priced:
+    written: Mapping[str, object]
+    version: ModelCostVersion
+    since: datetime | None
+    until: datetime | None
+    row: Mapping[str, object]
+
+    def holds(self, written: Mapping[str, object], version: ModelCostVersion, at: datetime) -> bool:
+        return (
+            self.written is written
+            and self.version == version
+            and (self.since is None or self.since <= at)
+            and (self.until is None or at < self.until)
+        )
+
+
+_PRICED: Final = OrderedDict[int, _Priced]()
+
+RowT = TypeVar("RowT", bound=Mapping[str, object] | None)
+
+
+def priced_now(row: RowT) -> RowT:
+    """``row`` as it prices at the current billing time: each ``scheduled_pricing`` entry in effect replaces the
+    prices it names, oldest first. A price ``register_model`` wrote stays unless it registered the schedule too.
+    A row with no schedule is returned as is, and a row with one is kept until its next switch."""
+    if row is None or SCHEDULED_PRICING not in row:
+        return row
+    at: Final = current_billing_time()
+    version: Final = model_cost_version()
+    kept: Final = _PRICED.get(id(row))
+    if kept is not None and kept.holds(row, version, at):
+        return kept.row  # pyright: ignore[reportReturnType]  # the row kept for this very object
+    changes, since, until = scheduled_prices(row[SCHEDULED_PRICING], at)
+    registered: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset[str]()
+    applied: Final = {
+        key: value for key, value in changes.items() if SCHEDULED_PRICING in registered or key not in registered
+    }
+    merged: Final = {key: value for key, value in {**row, **applied}.items() if applied.get(key, value) is not None}
+    priced: Final = AliasedCostEntry(merged, row.names, registered) if isinstance(row, AliasedCostEntry) else merged
+    _PRICED.pop(id(row), None)
+    _PRICED[id(row)] = _Priced(row, version, since, until, priced)
+    if len(_PRICED) > DEFAULT_MAX_LRU_CACHE_SIZE:
+        _PRICED.popitem(last=False)
+    return priced  # pyright: ignore[reportReturnType]  # a copy of the row with the same type
 
 
 def changed_in_place() -> None:
@@ -106,6 +204,7 @@ class VersionCached(Generic[P, R]):
 
         def at(
             _version: ModelCostVersion,
+            _pricing_epoch: int,
             *args: P.args,
             **kwargs: P.kwargs,  # kwargs-ok: forwards a ParamSpec unchanged
         ) -> R:
@@ -119,12 +218,12 @@ class VersionCached(Generic[P, R]):
 
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
             version: Final = model_cost_version()
-            key: Final = (version, args, tuple(sorted(kwargs.items())))
+            key: Final = (version, pricing_epoch(), args, tuple(sorted(kwargs.items())))
             recent: Final = failures.get(key)
             if recent is not None and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS:
                 return recent.value
             try:
-                return lasting(version, *args, **kwargs)
+                return lasting(version, key[1], *args, **kwargs)
             except Failed as failed:
                 failures.pop(key, None)
                 failures[key] = _Failure(failed.value, time.monotonic())

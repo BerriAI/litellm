@@ -131,6 +131,7 @@ from litellm.litellm_core_utils.model_cost_table import (
     VersionCached,
     changed_in_place,
     model_cost_version,
+    priced_now,
 )
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
@@ -7393,7 +7394,7 @@ _get_model_cost_key = get_model_cost_key
 
 
 def _get_model_info_from_model_cost(key: str) -> dict[str, object]:
-    return litellm.model_cost[key]
+    return priced_now(litellm.model_cost[key])
 
 
 def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> bool:

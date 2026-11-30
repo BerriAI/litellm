@@ -75,12 +75,12 @@ mod _native {
         claude_code_read_back,
     };
     #[pymodule_export]
-    use crate::cost::billable_service_tier;
-    #[pymodule_export]
     use crate::cost::{
         NativeCallContext, NativePriced, NativePrices, NativeQuote, NativeRateCard,
         NativeTokenUsage,
     };
+    #[pymodule_export]
+    use crate::cost::{billable_service_tier, scheduled_prices, scheduled_switches};
     #[pymodule_export]
     use crate::db::{DatabaseEndpoint, NativeDatabase, NativeDatabaseFailure};
     #[pymodule_export]
@@ -344,6 +344,8 @@ mod tests {
                 "NativeBudgets",
                 "billable_route_passthrough_prefixes",
                 "billable_service_tier",
+                "scheduled_prices",
+                "scheduled_switches",
                 "classify_billable_route",
                 "claude_code_listed_id",
                 "claude_code_looks_listed",

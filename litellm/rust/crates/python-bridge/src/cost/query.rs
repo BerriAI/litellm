@@ -117,14 +117,17 @@ fn margin_rule(rule: &Value) -> MarginRule {
     }
 }
 
+pub(crate) fn token_call(document: &Bound<'_, PyAny>) -> PyResult<TokenCall> {
+    from_py_argument(document)
+}
+
 /// Prices a token call, `None` when the core leaves it to Python
 pub(crate) fn price<V: CatalogView + ?Sized>(
     py: Python<'_>,
     lookup: &CostLookup<'_, V>,
-    document: &Bound<'_, PyAny>,
+    call: TokenCall,
     row: Option<&Bound<'_, PyMapping>>,
 ) -> PyResult<Option<NativeReceipt>> {
-    let call: TokenCall = from_py_argument(document)?;
     let row = row.map(row_fields).transpose()?;
     let per_call =
         row.map(|fields| move |provider: &str| LoweredRow::lower(Arc::new(fields), provider));
@@ -148,8 +151,9 @@ impl RoutePricing {
 
 impl litellm_inference_messages::Pricing for RoutePricing {
     fn price(&self, call: &PricedCall) -> Option<Receipt> {
-        self.snapshot.lookup(|lookup| {
-            litellm_inference_messages::price_call(lookup, call, jiff::Timestamp::now())
+        let at = jiff::Timestamp::now();
+        self.snapshot.lookup(at, |lookup| {
+            litellm_inference_messages::price_call(lookup, call, at)
         })
     }
 }

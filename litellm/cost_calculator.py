@@ -77,6 +77,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     uses_inclusive_token_thresholds,
 )
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_ms_since_logging_start
+from litellm.litellm_core_utils.model_cost_table import priced_now
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SERVICE_TIERS
 from litellm.llms.base_llm.search.transformation import SearchResponse
@@ -3151,7 +3152,7 @@ def _priced_candidates_before_unpriced_rules(candidates: tuple[_CostCandidate, .
 
 def _raw_cost_map_entry(key: str) -> Mapping[str, object] | None:
     raw_entry: Final = litellm.model_cost.get(key)
-    return raw_entry if isinstance(raw_entry, Mapping) else None
+    return priced_now(raw_entry) if isinstance(raw_entry, Mapping) else None
 
 
 def pricing_entry_for_cost_calc(
@@ -3520,7 +3521,7 @@ def default_image_cost_calculator(
     if matched_model is None and model_info is None:
         raise Exception(f"Model not found in cost map. Tried checking {models_to_check}")
 
-    shared_cost_info: Final = litellm.model_cost[matched_model] if matched_model is not None else None
+    shared_cost_info: Final = priced_now(litellm.model_cost[matched_model]) if matched_model is not None else None
     price_tables: Final = tuple(table for table in (model_info, shared_cost_info) if table is not None)
     image_count: Final = n if n is not None else 1
     unit_counts: Final = (
@@ -3597,14 +3598,14 @@ def default_video_cost_calculator(
         ]
         for _model in models_to_check:
             if _model is not None and _model in litellm.model_cost:
-                cost_info = litellm.model_cost[_model]
+                cost_info = priced_now(litellm.model_cost[_model])
                 break
 
         # If still not found, try with custom_llm_provider prefix
         if cost_info is None and custom_llm_provider:
             prefixed_model: Final = f"{custom_llm_provider}/{model}"
             if prefixed_model in litellm.model_cost:
-                cost_info = litellm.model_cost[prefixed_model]
+                cost_info = priced_now(litellm.model_cost[prefixed_model])
 
     if cost_info is None:
         raise Exception(f"Model not found in cost map for model={model}")

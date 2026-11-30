@@ -36,7 +36,7 @@ use litellm_inference::Error as InferenceError;
 use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity, price_call};
 use litellm_llms::{bedrock_mantle::messages::transformation as mantle, vertex_ai::common_utils};
 use litellm_model_catalog::wire::EntryWire;
-use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, PricingContext};
+use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, PricedAt, PricingContext};
 use litellm_router_core::Deployment;
 use litellm_secrets::source::SecretSource;
 use litellm_token_counter::TokenCounter;
@@ -123,8 +123,10 @@ fn context(catalog: &Catalog, config: Arc<CostConfig>) -> PricingContext {
 impl Pricing for CostMapPricing {
     fn price(&self, call: &PricedCall) -> Option<Receipt> {
         let read = self.read();
-        let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
-        price_call(&lookup, call, jiff::Timestamp::now())
+        let at = jiff::Timestamp::now();
+        let table = PricedAt::new(read.cost_map.catalog(), at);
+        let lookup = CostLookup::new(&table, &read.context);
+        price_call(&lookup, call, at)
     }
 
     fn output_count(&self) -> Option<&dyn OutputCount> {

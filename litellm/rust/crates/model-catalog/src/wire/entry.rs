@@ -4,8 +4,11 @@ use litellm_cost::money::{Multiplier, UnitPrice};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Repr, pointer_for_key};
+use crate::scheduled::SCHEDULED_PRICING;
 use crate::wire::attributes::Attributes;
-use crate::wire::blocks::{FlatPrice, OffPeakBlock, Reader, SearchContextCostPerQuery, TierRow};
+use crate::wire::blocks::{
+    FlatPrice, OffPeakBlock, Reader, ScheduledChange, SearchContextCostPerQuery, TierRow,
+};
 use crate::wire::flat_key::FlatKey;
 
 pub type Fields = Map<String, Value>;
@@ -19,6 +22,7 @@ pub struct EntryWire {
     pub capabilities: BTreeMap<String, bool>,
     pub tier_rows: Option<Vec<TierRow>>,
     pub off_peak: Option<OffPeakBlock>,
+    pub scheduled: Option<Vec<ScheduledChange>>,
     pub search_context: Option<SearchContextCostPerQuery>,
     pub guardrail: Option<BTreeMap<String, UnitPrice>>,
     pub output_cost_per_video_clip: Option<BTreeMap<String, BTreeMap<String, UnitPrice>>>,
@@ -48,6 +52,7 @@ impl EntryWire {
         match key {
             "tiered_pricing" => self.tier_rows = reader.tier_rows(value),
             "off_peak_pricing" => self.off_peak = reader.off_peak(value),
+            SCHEDULED_PRICING => self.scheduled = reader.scheduled(value),
             "search_context_cost_per_query" => self.search_context = reader.value(path(), value),
             "guardrail_cost_per_unit" => self.guardrail = reader.value(path(), value),
             "output_cost_per_video_clip" => {
@@ -282,5 +287,74 @@ mod tests {
     )]
     fn a_bad_block_is_reported_at_the_block(#[case] entry: Value, #[case] expected: &str) {
         assert_eq!(problem_keys(&read(entry)), [expected]);
+    }
+
+    #[rstest]
+    fn a_schedule_reads_each_entry_with_the_prices_it_changes() {
+        let wire = read(json!({"scheduled_pricing": [
+            {"effective_at": "2026-12-01", "source": "https://example.com", "input_cost_per_token": 2e-6,
+             "cache_read_input_token_cost": null},
+            {"effective_at": "2027-01-01T00:00:00-08:00",
+             "tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 1e-6}],
+             "search_context_cost_per_query": {"search_context_size_low": 0.01}},
+        ]}));
+
+        assert_eq!(wire.problems.len(), 0);
+        assert!(wire.unknown.is_empty());
+        let scheduled = wire.scheduled.unwrap();
+        assert_eq!(
+            scheduled
+                .iter()
+                .map(|change| change.effective_at.to_string())
+                .collect::<Vec<_>>(),
+            ["2026-12-01T00:00:00Z", "2027-01-01T08:00:00Z"]
+        );
+        assert_eq!(
+            scheduled[0].prices,
+            ["cache_read_input_token_cost", "input_cost_per_token"]
+        );
+    }
+
+    #[rstest]
+    #[case::not_a_list(json!({"effective_at": "2026-12-01"}), "/scheduled_pricing")]
+    #[case::entry_not_an_object(json!(["2026-12-01"]), "/scheduled_pricing/0")]
+    #[case::no_date(json!([{"input_cost_per_token": 1e-6}]), "/scheduled_pricing/0/effective_at")]
+    #[case::date_without_an_offset(
+        json!([{"effective_at": "2026-12-01T00:00:00", "input_cost_per_token": 1e-6}]),
+        "/scheduled_pricing/0/effective_at"
+    )]
+    #[case::date_not_a_string(
+        json!([{"effective_at": 20261201, "input_cost_per_token": 1e-6}]),
+        "/scheduled_pricing/0/effective_at"
+    )]
+    #[case::no_price(json!([{"effective_at": "2026-12-01", "source": "x"}]), "/scheduled_pricing/0")]
+    #[case::not_a_price(
+        json!([{"effective_at": "2026-12-01", "input_cost_per_token": 1e-6, "max_tokens": 5}]),
+        "/scheduled_pricing/0/max_tokens"
+    )]
+    #[case::negative_price(
+        json!([{"effective_at": "2026-12-01", "input_cost_per_token": -1}]),
+        "/scheduled_pricing/0/input_cost_per_token"
+    )]
+    #[case::source_not_a_string(
+        json!([{"effective_at": "2026-12-01", "input_cost_per_token": 1e-6, "source": 4}]),
+        "/scheduled_pricing/0/source"
+    )]
+    #[case::bad_tier_row(
+        json!([{"effective_at": "2026-12-01", "tiered_pricing": [3]}]),
+        "/scheduled_pricing/0/tiered_pricing/0"
+    )]
+    #[case::second_entry(
+        json!([{"effective_at": "2026-12-01", "input_cost_per_token": 1e-6}, {"effective_at": "soon", "input_cost_per_token": 1e-6}]),
+        "/scheduled_pricing/1/effective_at"
+    )]
+    fn a_bad_scheduled_entry_is_reported_where_it_is_wrong(
+        #[case] scheduled: Value,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            problem_keys(&read(json!({"scheduled_pricing": scheduled}))),
+            [expected]
+        );
     }
 }

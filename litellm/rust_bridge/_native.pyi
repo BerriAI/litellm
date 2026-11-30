@@ -2232,6 +2232,10 @@ class NativeBudgets:
     ) -> Execution: ...
 
 def billable_service_tier(requested: str | None, served: str | None) -> str | None: ...
+def scheduled_prices(
+    scheduled: object, at: datetime
+) -> tuple[dict[str, JsonValue], datetime | None, datetime | None]: ...
+def scheduled_switches(scheduled: object) -> list[datetime]: ...
 def budget_check_decision(check: BudgetCheck) -> JsonValue: ...
 
 @final
@@ -2889,6 +2893,8 @@ __all__ = [
     "auth_route_matches_wildcard",
     "billable_route_passthrough_prefixes",
     "billable_service_tier",
+    "scheduled_prices",
+    "scheduled_switches",
     "budget_check_decision",
     "bundled_model_cost_map",
     "classify_billable_route",

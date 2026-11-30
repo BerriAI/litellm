@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.batch_utils import deployment_supported_endpoint
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit, without
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
+from litellm.litellm_core_utils.model_cost_table import priced_now
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     deployment_is_catalog_mapped,
     intersect_supported_reasoning_efforts,
@@ -648,7 +649,7 @@ class HostModelInfo:
                 key: Final = str(step["key"])
                 model_cost: Final = litellm.model_cost if step["process"] else self._host.dynamic().model_cost
                 return (
-                    {"entry": wire.to_wire(_without_unpriced_bedrock_base_model(model_cost[key]))}
+                    {"entry": wire.to_wire(_without_unpriced_bedrock_base_model(priced_now(model_cost[key])))}
                     if key in model_cost
                     else None
                 )
