@@ -69,6 +69,9 @@ pub struct Parking<'a> {
     pub deployment: DeploymentId,
     pub group: ModelGroupId,
     pub stop: &'a InputStop,
+    /// The stream was cut (the client left, the upstream failed) and the run still runs upstream:
+    /// it is handed over to be cancelled and settled from what the provider reports at its end.
+    pub cut: bool,
 }
 
 /// The job row a stopped stream hands its operation over with, and when the wait for the client
@@ -77,6 +80,11 @@ pub struct ParkedRun {
     pub run: StreamedRun,
     pub abandon_at: Timestamp,
     pub observed_usage: Option<Value>,
+    /// A job to ask to stop once the hand-over is committed.
+    pub cancel_after: Option<(
+        litellm_domain::jobs::JobKind,
+        litellm_domain::managed::ManagedId,
+    )>,
 }
 
 pub(super) type UpstreamStream<C> = BoxStream<'static, Result<StreamItem<C>, UpstreamError>>;
@@ -1747,6 +1755,21 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .hand_over(f, target, (ticket, admitted, deployment, fallback), stop)
                 .await;
         }
+        if let (Ending::Partial(_), Some(meta), None) = (&ending, &f.meta, &parts) {
+            let nothing = InputStop {
+                expires_at: None,
+                observed_usage: None,
+            };
+            let parking = Parking {
+                deployment: deployment.id,
+                group: target.group,
+                stop: &nothing,
+                cut: true,
+            };
+            if let Ok(Some(parked)) = E::parked(&self.svc, meta, &parking).await {
+                return self.accept_parked(f, ticket, admitted, parked).await;
+            }
+        }
         let built = match &parts {
             Some(parts) => {
                 self.parts_items(f, target, (admitted, deployment, fallback), parts, &ending)
@@ -1902,6 +1925,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             deployment: deployment.id,
             group: target.group,
             stop,
+            cut: false,
         };
         let parked = match &f.meta {
             Some(meta) => E::parked(&self.svc, meta, &parking).await,
@@ -1920,6 +1944,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
+        self.accept_parked(f, ticket, admitted, parked).await
+    }
+
+    /// Commits the hand-over of `parked` and, when it asks, then asks its job to stop: a failed
+    /// request to stop leaves the job open for the poller, which reaches the run itself.
+    async fn accept_parked(
+        &self,
+        f: &Frozen<E>,
+        ticket: Ticket,
+        admitted: Admitted,
+        parked: ParkedRun,
+    ) -> Result<Billed, AppError> {
         let tokens = f.input.uncached.saturating_add(f.max_output);
         self.svc
             .admission
@@ -1933,6 +1969,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             )
             .await
             .map_err(AppError::Admission)?;
+        if let Some((kind, job)) = parked.cancel_after
+            && let Err(error) = self.svc.jobs.cancel(kind, job.as_str(), &f.principal).await
+        {
+            tracing::warn!(event = "handed_over_run_cancel_failed", %job, %error);
+        }
         Ok(Billed {
             usage: Usage::default(),
             cost: Decimal::ZERO,

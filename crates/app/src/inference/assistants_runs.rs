@@ -23,17 +23,16 @@ use litellm_domain::controls::MockControls;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{ApiKeyId, DeploymentId, ModelGroupId, ResponseId};
+use litellm_domain::jobs::JobKind;
 use litellm_domain::managed::ManagedId;
 use litellm_domain::responses::Owner;
 use litellm_domain::router::commit::EventKind;
 use litellm_ports::billing::SettleEffect;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
-    Call, CallResult, FrozenBody, FrozenRequest, Protocol, ProviderId, ProviderJobRef,
-    ProviderPorts,
+    Call, CallResult, FrozenBody, FrozenRequest, Protocol, ProviderJobRef, ProviderPorts,
 };
 use litellm_protocol::assistants::{CreateRunRequest, Run, RunEvent, RunStage};
-use litellm_protocol::{Extra, Nullable};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -48,17 +47,12 @@ use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::jobs::async_jobs::{JobEndpoint, StreamedRunSpec, sanitize_status};
 use crate::jobs::runs::{AssistantsRunsEndpoint, RunRefs, run_bound, run_refs, shown_run};
-use crate::resources::files::{base_url, view_of};
 use crate::resources::misc::rewritten;
 use crate::resources::{ResourceRefSet, owner_of};
-use crate::router::{DeploymentNeeds, deployment_row};
+use crate::router::DeploymentNeeds;
 
 /// The frame that ends a run's stream, as the upstream ends it.
 pub const DONE_FRAME: &[u8] = b"event: done\ndata: [DONE]\n\n";
-
-/// The marker of a run the gateway synthesized for a stream that was cut; it never leaves the
-/// gateway.
-const CUT_MARKER: &str = "gateway_cut";
 
 /// The request of a streamed run, built by the edge from the route's thread and the client's body.
 /// `model` is the group the assistant is placed in, chosen by the gateway: it is never read from
@@ -192,18 +186,42 @@ impl RunShown {
         Value::Object(shown)
     }
 
+    /// The step details rebuilt from an allowlist: a message creation shows its type and the
+    /// opaque message id, the tool calls show what the client needs to answer them. Output that
+    /// can carry a provider file id (code interpreter images, file search results) is dropped, and
+    /// a kind the gateway does not know keeps its type only.
     fn details(&self, details: &Value) -> Value {
-        let mut shown = details.clone();
-        let creation = shown
-            .get_mut("message_creation")
-            .and_then(Value::as_object_mut);
-        if let Some(creation) = creation
-            && let Some(message) = creation.get("message_id").and_then(Value::as_str)
-        {
-            let opaque = self.opaque(message, "msg");
-            creation.insert("message_id".to_owned(), Value::String(opaque));
+        let kind = details
+            .get("type")
+            .and_then(Value::as_str)
+            .or_else(|| details.get("tool_calls").map(|_| "tool_calls"))
+            .or_else(|| details.get("message_creation").map(|_| "message_creation"));
+        match kind {
+            Some("message_creation") => {
+                let mut shown = json!({ "type": "message_creation" });
+                if let Some(message) = details
+                    .pointer("/message_creation/message_id")
+                    .and_then(Value::as_str)
+                {
+                    shown["message_creation"] =
+                        json!({ "message_id": self.opaque(message, "msg") });
+                }
+                shown
+            }
+            Some("tool_calls") => {
+                let calls = details
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                json!({
+                    "type": "tool_calls",
+                    "tool_calls": calls.iter().map(shown_call).collect::<Vec<_>>(),
+                })
+            }
+            Some(other) => json!({ "type": other }),
+            None => json!({}),
         }
-        shown
     }
 
     fn message(&self, data: &Value) -> Value {
@@ -238,6 +256,42 @@ impl RunShown {
         }
         Value::Object(shown)
     }
+}
+
+/// One tool call of a step as the client sees it. A function call carries its name, arguments and
+/// output; a code interpreter call its input and text logs; any other call (file search included)
+/// only its id and type.
+fn shown_call(call: &Value) -> Value {
+    let mut shown = pick(call, &["id", "type", "index"]);
+    match call.get("type").and_then(Value::as_str) {
+        Some("function") => {
+            if let Some(function) = call.get("function") {
+                shown.insert(
+                    "function".to_owned(),
+                    Value::Object(pick(function, &["name", "arguments", "output"])),
+                );
+            }
+        }
+        Some("code_interpreter") => {
+            let interpreter = call.get("code_interpreter");
+            let mut kept = interpreter
+                .map(|body| pick(body, &["input"]))
+                .unwrap_or_default();
+            let logs: Vec<Value> = interpreter
+                .and_then(|body| body.get("outputs"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter(|output| output.get("type").and_then(Value::as_str) == Some("logs"))
+                .map(|output| Value::Object(pick(output, &["type", "index", "logs"])))
+                .collect();
+            kept.insert("outputs".to_owned(), Value::Array(logs));
+            shown.insert("code_interpreter".to_owned(), Value::Object(kept));
+        }
+        _ => {}
+    }
+    Value::Object(shown)
 }
 
 /// The listed fields of `value` that are present.
@@ -306,47 +360,6 @@ fn delta_text(chunk: &RunEvent) -> Option<&str> {
         .data
         .pointer("/delta/content/0/text/value")
         .and_then(Value::as_str)
-}
-
-/// Asks the provider to stop a run it still runs; the answer matters to nobody, so a failure is
-/// only logged (the job's own deadline and the poller reach the run otherwise).
-async fn cancel_upstream<A: ApiAuthentication + 'static>(
-    svc: &PipelineServices<A>,
-    run: &RunMeta,
-    deployment: DeploymentId,
-    reference: &ProviderJobRef,
-) {
-    let snapshot = svc.snapshot.load();
-    let Some(row) = deployment_row(&snapshot, run.owner.org, deployment).cloned() else {
-        tracing::warn!(
-            event = "streamed_run_cancel_skipped",
-            why = "deployment_gone"
-        );
-        return;
-    };
-    let port = svc
-        .providers
-        .get(&ProviderId(row.provider.clone()))
-        .and_then(|ports| ports.families.assistants.clone());
-    let (Some(port), Ok(base)) = (port, base_url(&row)) else {
-        tracing::warn!(
-            event = "streamed_run_cancel_skipped",
-            why = "no_assistants_port"
-        );
-        return;
-    };
-    let credentials = match svc.credentials.resolve(&row, None).await {
-        Ok(credentials) => credentials,
-        Err(error) => {
-            tracing::warn!(event = "streamed_run_cancel_skipped", %error);
-            return;
-        }
-    };
-    let view = view_of(&row, &base);
-    if let Err(error) = port.cancel_run(&view, &credentials, reference).await {
-        tracing::warn!(event = "streamed_run_cancel_failed", class = ?error.class,
-            status = ?error.status);
-    }
 }
 
 impl CallEndpoint for AssistantsRunCreate {
@@ -599,22 +612,6 @@ impl CallEndpoint for AssistantsRunCreate {
             .filter(|run| !matches!(run.stage(), RunStage::Active | RunStage::Unknown))
     }
 
-    fn partial_response(_: &RunStart, meta: &PreparedMeta, _: Vec<Value>, _: &str) -> Option<Run> {
-        let (thread, run) = meta.run.as_ref()?.shown.provider_ids()?;
-        let mut extra = Extra::new();
-        extra.insert(CUT_MARKER.to_owned(), Value::Bool(true));
-        Some(Run {
-            id: run,
-            status: "cancelled".to_owned(),
-            object: Some("thread.run".to_owned()),
-            thread_id: Some(thread),
-            assistant_id: None,
-            usage: Nullable::Null,
-            required_action: Nullable::Null,
-            extra,
-        })
-    }
-
     fn input_stop(chunk: &RunEvent) -> Option<InputStop> {
         let run = chunk.run()?;
         let awaiting = <AssistantsRunsEndpoint as JobEndpoint>::awaiting_input(&run)?;
@@ -650,13 +647,20 @@ impl CallEndpoint for AssistantsRunCreate {
                         reference: &reference,
                         metadata: run.metadata(),
                     },
-                    "requires_action",
+                    if parking.cut {
+                        "in_progress"
+                    } else {
+                        "requires_action"
+                    },
                 )
                 .await?;
             Ok(Some(ParkedRun {
                 run: streamed,
                 abandon_at: svc.jobs.input_deadline(parking.stop.expires_at),
                 observed_usage: parking.stop.observed_usage.clone(),
+                cancel_after: parking
+                    .cut
+                    .then(|| (JobKind::AssistantsRun, run.job.clone())),
             }))
         })
     }
@@ -681,9 +685,6 @@ impl CallEndpoint for AssistantsRunCreate {
                     "a streamed run does not name its thread",
                 ))?;
             let reference = ProviderJobRef::nested(thread, &terminal.resp.id);
-            if terminal.resp.extra.contains_key(CUT_MARKER) {
-                cancel_upstream(svc, run, deployment, &reference).await;
-            }
             let streamed = svc
                 .jobs
                 .streamed_run(
