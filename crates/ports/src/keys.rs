@@ -69,6 +69,24 @@ pub struct NewKey {
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
     pub kind: KeyKind,
+    pub origin: KeyOrigin,
+}
+
+/// How a key came to exist: through the management API (`Manual`) or minted for the console's
+/// playground and assistant (`Playground`: short-lived, one live key per user and team).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOrigin {
+    Manual,
+    Playground,
+}
+
+impl KeyOrigin {
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyOrigin::Manual => "manual",
+            KeyOrigin::Playground => "playground",
+        }
+    }
 }
 
 /// What a key is for: `SandboxSession` keys are issued with a harness session and are never
@@ -238,6 +256,18 @@ pub trait KeyRepo: Send + Sync {
         s: &IssuedSecret,
         idem: &IdempotencyKey,
     ) -> impl Future<Output = Result<(), KeyError>> + Send;
+
+    /// Issues the playground key `k` (origin `Playground`) after revoking every other live
+    /// playground key of the same owner and team, in one transaction serialized per owner and
+    /// team. `next_write` supplies the audit and event ids of each revocation. Returns the keys
+    /// it revoked.
+    fn replace_playground(
+        &self,
+        w: &KeyWrite,
+        k: &NewKey,
+        s: &IssuedSecret,
+        next_write: &(dyn Fn() -> KeyWrite + Send + Sync),
+    ) -> impl Future<Output = Result<Vec<ApiKeyId>, KeyError>> + Send;
 
     /// Issues `new_id` as the successor of the `active` predecessor, which becomes `rotating`
     /// until `grace_until`; the predecessor's pending claim, if any, is revoked.

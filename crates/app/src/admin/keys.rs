@@ -40,8 +40,8 @@ use litellm_domain::state::api_key::BlockReason;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, principal_id};
 use litellm_ports::keys::{
-    Issued, IssuedSecret, KeyError, KeyIssue, KeyIssuedHook, KeyKind, KeyNetworkUse, KeyOwner,
-    KeyRepo, KeyWrite, NewKey, StoredKey,
+    Issued, IssuedSecret, KeyError, KeyIssue, KeyIssuedHook, KeyKind, KeyNetworkUse, KeyOrigin,
+    KeyOwner, KeyRepo, KeyWrite, NewKey, StoredKey,
 };
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::tenancy::{Actor, LimitTarget, TenancyError, TenancyRepo};
@@ -62,6 +62,10 @@ const SECRET_BYTES: usize = 96;
 const RENDER_ATTEMPTS: usize = 4;
 /// `idempotency_keys.key` length bounds (DDL CHECK).
 const IDEMPOTENCY_KEY_MAX: usize = 255;
+/// How long a playground key lives (§8.11.3): the console re-requests one when it runs out.
+const PLAYGROUND_TTL: Duration = Duration::from_secs(3600);
+/// The name every playground key carries.
+const PLAYGROUND_KEY_NAME: &str = "playground";
 
 /// Who a requested key belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +99,14 @@ pub struct KeyRequest {
     pub allowed_cidrs: Option<Vec<IpNet>>,
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
+}
+
+/// A freshly minted playground key: the one response that carries its plaintext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaygroundKey {
+    pub key: ApiKeyId,
+    pub secret: SecretValue,
+    pub expires_at: Timestamp,
 }
 
 /// The persistence a [`Keys`] works over.
@@ -269,14 +281,85 @@ where
             allowed_cidrs,
             allowed_routes,
             kind: KeyKind::Standard,
+            origin: KeyOrigin::Manual,
         };
         let (secret, s) = self.render()?;
         self.repo
             .create(&self.write(actor, now), &k, &s, &idem)
             .await?;
         tracing::info!(event = "key_issued", key = %id, prefix = %s.prefix);
-        self.notify_issued(target.org, Some(req.team), id, &secret).await;
+        self.notify_issued(target.org, Some(req.team), id, &secret)
+            .await;
         Ok(Issued { key: id, secret })
+    }
+
+    /// Mints the caller's playground key for `team` (§8.11.3): scopes `inference` and `mcp`, one
+    /// hour to live, bound by the owner's own budgets and limits. Only a signed-in console user
+    /// asks, for themselves and for a team they could issue their own key in; every other caller,
+    /// and a team they cannot see, is refused. The caller's earlier playground key for the team
+    /// is revoked in the same transaction, so at most one is ever live.
+    pub async fn issue_playground(
+        &self,
+        actor: &Actor,
+        team: TeamId,
+    ) -> Result<PlaygroundKey, KeyError> {
+        let Caller::Session { user } = actor.subject.caller else {
+            return Err(KeyError::Forbidden);
+        };
+        let now = self.clock.now();
+        let place = self
+            .tenancy
+            .load_target(LimitTarget::Team(team))
+            .await
+            .map_err(|e| hide(actor, e.into()))?;
+        let target = Target {
+            owner_user: Some(user),
+            ..place
+        };
+        permit_key(actor, Action::Write(AdminResource::Keys), &target)?;
+        if target.team != Some(team) {
+            return Err(KeyError::Forbidden);
+        }
+        let expires_at = now
+            .checked_add(PLAYGROUND_TTL)
+            .map_err(|e| KeyError::Validation(e.to_string()))?;
+        let id = ApiKeyId::new(self.ids.ulid());
+        let key = NewKey {
+            id,
+            team,
+            project: None,
+            owner: KeyOwner::User(user),
+            name: PLAYGROUND_KEY_NAME.to_owned(),
+            scopes: BTreeSet::from([KeyScope::Inference, KeyScope::Mcp]),
+            allowed_models: Vec::new(),
+            allowed_prompts: Vec::new(),
+            allowed_search_tools: Vec::new(),
+            policies: Vec::new(),
+            allowed_tags: Vec::new(),
+            default_tags: Vec::new(),
+            limit_policy: None,
+            expires_at: Some(expires_at),
+            rotation_interval: None,
+            allowed_cidrs: None,
+            allowed_routes: None,
+            kind: KeyKind::Standard,
+            origin: KeyOrigin::Playground,
+        };
+        let (secret, s) = self.render()?;
+        let next_write = || self.write(actor, now);
+        let revoked = self
+            .repo
+            .replace_playground(&next_write(), &key, &s, &next_write)
+            .await?;
+        tracing::info!(
+            event = "playground_key_issued", key = %id, prefix = %s.prefix,
+            replaced = revoked.len()
+        );
+        Ok(PlaygroundKey {
+            key: id,
+            secret,
+            expires_at,
+        })
     }
 
     /// Rotates an `active` key (`keys:rotate` at it): the successor keeps its owner and bound

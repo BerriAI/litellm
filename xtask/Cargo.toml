@@ -18,6 +18,7 @@ ulid.workspace = true
 url.workspace = true
 sha2.workspace = true
 hex.workspace = true
+regex.workspace = true
 tokio.workspace = true
 ipnet.workspace = true
 litellm-domain.workspace = true

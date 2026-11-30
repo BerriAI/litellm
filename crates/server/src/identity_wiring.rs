@@ -13,6 +13,7 @@ use litellm_api_http::inference::AuthHeaderNames;
 use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
+use litellm_app::admin::keys::{KeyStores, Keys};
 use litellm_app::auth::bootstrap::Bootstrapper;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::identity::api_auth::{ApiAuthenticator, IdentityAuth, ProviderSecrets};
@@ -43,9 +44,11 @@ use litellm_infra_identity::{
 use litellm_infra_license::{Ed25519Verifier, TrustedKeys};
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::identity::{PgDomainRepo, PgIdentityRepo, PgUserIdentityRepo};
 use litellm_infra_postgres::invitations::PgInvitationRepo;
 use litellm_infra_postgres::kek::PgKekStore;
+use litellm_infra_postgres::keys::PgKeyRepo;
 use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::pools::PgPools;
@@ -378,6 +381,20 @@ pub(crate) async fn build(
         invitation_creation: InvitationCreation::Mounted,
         edge: edge.clone(),
     };
+    let playground = Arc::new(Keys::new(
+        KeyStores {
+            repo: PgKeyRepo::new(parts.pools),
+            idempotency: PgIdempotencyRepo::new(parts.pools),
+            tenancy: PgTenancyRepo::new(parts.pools),
+        },
+        OsSecretRng,
+        SystemClock,
+        UlidGen,
+        cfg.keys.rotation_policy(),
+        gate.clone(),
+    ));
+    let playground_routes =
+        admin::me::playground_router(admin_auth.clone(), playground, edge.clone());
     let public_edge = edge.clone();
     let surfaces = auth_v1::router(AuthV1State {
         sso: Arc::new(sso),
@@ -395,7 +412,8 @@ pub(crate) async fn build(
         throttle,
         edge,
     }))
-    .merge(admin::router(admin));
+    .merge(admin::router(admin))
+    .merge(playground_routes);
     Ok(Identity {
         api,
         gate,

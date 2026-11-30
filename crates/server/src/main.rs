@@ -5,6 +5,7 @@
 
 mod cli;
 mod config;
+mod console_assets;
 mod guardrail_registry_gen;
 mod hot_reload;
 mod identity_wiring;
