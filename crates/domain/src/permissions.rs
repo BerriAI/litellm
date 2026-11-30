@@ -116,7 +116,7 @@ resource_names! {
     ServiceAccounts => "service_accounts",
     AccessGroups => "access_groups",
     Grants => "grants",
-    TenantDefaults => "tenant_defaults",
+    TenantDefaults => "settings",
     ProviderSpecs => "provider_specs",
     Cache => "cache",
     JobRuns => "job_runs",
