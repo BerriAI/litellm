@@ -754,3 +754,56 @@ async fn object_permission_lists_are_validated_and_policies_and_prompts_are_lice
     let detail = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
     assert!(detail.policies.is_empty() && detail.allowed_prompts.is_empty());
 }
+
+#[tokio::test]
+async fn a_project_admin_lists_its_project_and_not_the_teams_other_projects() {
+    let rig = rig("tenancy_admin_project_admin").await;
+    let sibling = rig
+        .tenancy
+        .create_project(
+            &rig.root,
+            NewProject {
+                team: rig.team_a,
+                name: "proj-sibling".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let lead = actor(
+        user(&rig, "pa@example.test").await,
+        Role::ProjectAdmin,
+        RoleScope::Project(rig.project_a),
+    );
+    let listed = rig.admin.list_projects(&lead, None, 50).await.unwrap();
+    assert_eq!(
+        listed.iter().map(|p| p.id).collect::<Vec<_>>(),
+        [rig.project_a]
+    );
+    assert!(listed.iter().all(|p| p.id != sibling));
+    assert_eq!(
+        rig.admin.get_project(&lead, sibling).await,
+        Err(TenancyError::NotFound)
+    );
+    assert!(
+        rig.admin
+            .list_teams(&lead, false, None, 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        rig.admin
+            .update_project(
+                &lead,
+                rig.project_a,
+                1,
+                ProjectPatch {
+                    name: Some("x".into()),
+                    ..ProjectPatch::default()
+                }
+            )
+            .await,
+        Err(TenancyError::Forbidden),
+        "a project admin reads its project but does not edit it"
+    );
+}

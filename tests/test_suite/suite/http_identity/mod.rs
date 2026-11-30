@@ -17,6 +17,7 @@ mod admin_prompts;
 mod admin_sandbox;
 mod admin_search_tools;
 mod admin_scim;
+mod admin_teams;
 mod auth_v1;
 mod extract;
 mod onboarding;

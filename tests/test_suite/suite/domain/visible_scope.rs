@@ -153,3 +153,26 @@ fn own_object_scope_is_limited_to_the_teams_whose_grants_allow_it() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn a_project_admin_sees_its_own_project_for_keys_and_projects_only() {
+    use litellm_domain::ids::ProjectId;
+    let project = ProjectId::new(u(9));
+    let subject = session(vec![grant(Role::ProjectAdmin, RoleScope::Project(project))]);
+    assert_eq!(
+        visible_scope(&subject, AdminResource::Keys),
+        VisibleScope::Projects(BTreeSet::from([project]))
+    );
+    assert_eq!(
+        visible_scope(&subject, AdminResource::Projects),
+        VisibleScope::Projects(BTreeSet::from([project]))
+    );
+    assert_eq!(
+        visible_scope(&subject, AdminResource::Teams),
+        VisibleScope::Nothing
+    );
+    assert_eq!(
+        visible_scope(&subject, AdminResource::Memberships),
+        VisibleScope::Nothing
+    );
+}

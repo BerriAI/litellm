@@ -24,9 +24,10 @@ use litellm_ports::license::LimitContext;
 use litellm_ports::tenancy::{
     Actor, AuditActorKind, AuditEntry, LimitTarget, MemberRow, NewGrant, NewMembership, NewOrg,
     NewProject, NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, OrgRow, ProjectPatch,
-    ProjectRow, TeamDetail, TeamPatch, TeamRow, TenancyAdminRepo, TenancyError, TenancyReadRepo,
-    TenancyRepo,
+    ProjectRow, TeamDetail, TeamJoinRepo, TeamPatch, TeamRow, TenancyAdminRepo, TenancyError,
+    TenancyReadRepo, TenancyRepo,
 };
+pub use litellm_ports::tenancy::TeamRow as ListedTeam;
 
 use crate::license::{Gate, GatedObject, LicenseError};
 
@@ -320,6 +321,10 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         }
     }
 
+    pub(super) fn next_ulid(&self) -> ulid::Ulid {
+        self.ids.ulid()
+    }
+
     pub(super) fn audit(&self, actor: &Actor) -> AuditEntry {
         audit_entry(actor, EventId::new(self.ids.ulid()))
     }
@@ -408,6 +413,16 @@ fn acting_user(actor: &Actor) -> Result<UserId, TenancyError> {
     }
 }
 
+/// The user of a console session; keys, external principals and the master key do not join teams.
+fn session_user(actor: &Actor) -> Result<UserId, TenancyError> {
+    match actor.subject.caller {
+        Caller::Session { user } => Ok(user),
+        Caller::Key { .. } | Caller::External { .. } | Caller::MasterKey => {
+            Err(TenancyError::Forbidden)
+        }
+    }
+}
+
 fn require_name(what: &str, name: &str) -> Result<(), TenancyError> {
     if name.trim().is_empty() {
         Err(TenancyError::Validation(format!("{what} is empty")))
@@ -474,10 +489,37 @@ pub struct TenancyAdmin<R: TenancyRepo, A, G: IdGen, L> {
 impl<R, A, G, L> TenancyAdmin<R, A, G, L>
 where
     R: TenancyRepo,
-    A: TenancyAdminRepo + TenancyReadRepo,
+    A: TenancyAdminRepo + TenancyReadRepo + TeamJoinRepo,
     G: IdGen + 'static,
     L: LicenseRepo + 'static,
 {
+    /// The teams a console user could join: marked joinable, in an organization where the user
+    /// already holds a membership. Only a session lists them, and never another organization's.
+    pub async fn list_joinable_teams(
+        &self,
+        actor: &Actor,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> Result<Vec<TeamRow>, TenancyError> {
+        let user = session_user(actor)?;
+        self.admin.list_joinable_teams(user, after, limit).await
+    }
+
+    /// The caller joins a joinable team of an organization it already belongs to, as a plain
+    /// member. A team that does not exist, is not joinable, or belongs to another organization is
+    /// `Forbidden`, all alike.
+    pub async fn join_team(
+        &self,
+        actor: &Actor,
+        team: TeamId,
+    ) -> Result<MembershipId, TenancyError> {
+        let user = session_user(actor)?;
+        let id = MembershipId::new(self.tenancy.next_ulid());
+        self.admin
+            .join_team(&self.tenancy.audit(actor), team, user, id)
+            .await
+    }
+
     pub fn new(tenancy: Tenancy<R, G>, admin: A, gate: Gate<L, G>) -> Self {
         Self {
             tenancy,
@@ -762,5 +804,60 @@ where
     ) -> Result<Vec<TeamRow>, TenancyError> {
         let scope = litellm_domain::admin::visible_scope(&actor.subject, AdminResource::Teams);
         self.admin.list_teams(&scope, deleted, after, limit).await
+    }
+}
+
+/// What the HTTP layer needs from team listing and joining.
+pub trait TeamFlows: Send + Sync + 'static {
+    fn list_teams(
+        &self,
+        actor: &Actor,
+        deleted: bool,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> impl std::future::Future<Output = Result<Vec<TeamRow>, TenancyError>> + Send;
+
+    fn list_joinable_teams(
+        &self,
+        actor: &Actor,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> impl std::future::Future<Output = Result<Vec<TeamRow>, TenancyError>> + Send;
+
+    fn join_team(
+        &self,
+        actor: &Actor,
+        team: TeamId,
+    ) -> impl std::future::Future<Output = Result<MembershipId, TenancyError>> + Send;
+}
+
+impl<R, A, G, L> TeamFlows for TenancyAdmin<R, A, G, L>
+where
+    R: TenancyRepo + 'static,
+    A: TenancyAdminRepo + TenancyReadRepo + TeamJoinRepo + 'static,
+    G: IdGen + 'static,
+    L: LicenseRepo + 'static,
+{
+    async fn list_teams(
+        &self,
+        actor: &Actor,
+        deleted: bool,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> Result<Vec<TeamRow>, TenancyError> {
+        TenancyAdmin::list_teams(self, actor, deleted, after, limit).await
+    }
+
+    async fn list_joinable_teams(
+        &self,
+        actor: &Actor,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> Result<Vec<TeamRow>, TenancyError> {
+        TenancyAdmin::list_joinable_teams(self, actor, after, limit).await
+    }
+
+    async fn join_team(&self, actor: &Actor, team: TeamId) -> Result<MembershipId, TenancyError> {
+        TenancyAdmin::join_team(self, actor, team).await
     }
 }

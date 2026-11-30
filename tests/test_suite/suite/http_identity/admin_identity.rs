@@ -392,6 +392,19 @@ impl AdminRig {
                 },
             )))
         };
+        let team_routes = litellm_api_http::admin::teams::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::tenancy::TenancyAdmin::new(
+                litellm_app::admin::tenancy::Tenancy::new(
+                    PgTenancyRepo::new(&base.pools),
+                    UlidGen,
+                    base.license.clone(),
+                ),
+                litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo::new(&base.pools),
+                gate(),
+            )),
+            public_edge.clone(),
+        );
         let app = admin_router(state)
             .merge(playground_router(
                 admin_auth,
@@ -406,6 +419,7 @@ impl AdminRig {
             .merge(settings_routes)
             .merge(budget_routes)
             .merge(key_view_routes)
+            .merge(team_routes)
             .merge(ui_config_routes)
             .merge(public);
         AdminRig {
