@@ -30,7 +30,7 @@ from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
-from litellm.types.utils import CallTypes, LLMResponseTypes, Usage
+from litellm.types.utils import RESPONSE_READ_CALL_TYPES, CallTypes, LLMResponseTypes, Usage
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
@@ -67,6 +67,8 @@ def _logged_usage(kwargs: Mapping[str, object], response_obj: object) -> object:
 
 
 def _response_total_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
+    if kwargs.get("call_type") in RESPONSE_READ_CALL_TYPES:
+        return 0
     response_usage: Final = _logged_usage(kwargs, response_obj)
     usage: Final = (
         kwargs.get("combined_usage_object")

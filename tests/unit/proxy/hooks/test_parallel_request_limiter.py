@@ -531,8 +531,22 @@ async def test_a_background_usage_settlement_in_an_uncounted_minute_leaves_the_c
             {"type": "message", "usage": {"input_tokens": 1407, "output_tokens": 10}},
             0,
         ),
+        *(
+            (
+                read_call_type,
+                ResponsesAPIResponse(
+                    id="resp_counted_once",
+                    created_at=0,
+                    output=[],
+                    status="completed",
+                    usage=ResponseAPIUsage(input_tokens=1407, output_tokens=10, total_tokens=1417),
+                ),
+                0,
+            )
+            for read_call_type in (CallTypes.aget_responses.value, CallTypes.acancel_responses.value)
+        ),
     ],
-    ids=["responses", "messages"],
+    ids=["responses", "messages", "retrieve-a-stored-response", "cancel-a-stored-response"],
 )
 @pytest.mark.asyncio
 async def test_a_row_carrying_combined_usage_counts_only_the_tokens_its_response_reports(
