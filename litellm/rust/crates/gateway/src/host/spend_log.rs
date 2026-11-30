@@ -1,10 +1,11 @@
 //! The gateway's answers to the spend log callback's host calls, the counterpart of the proxy's
 //! `SpendLogHost` (`rust_spend_logger.py`) and the counter step's `_CounterHost`.
 //!
-//! A caller the gateway serves is the master key or a key that names no team, owner, project,
-//! organization, budget or access group, since `host/auth` declines any other. So the key's
-//! identity is already whole and its charge debits no budget window, customer, access group or
-//! committed counter. A lifetime counter's stored spend is read from its row (`Rows`), which a
+//! A caller the gateway serves is the master key, a key that names no team, owner, project,
+//! organization, budget or access group, or a JWT whose user, team and membership hold no budget or
+//! access group, since `host/auth` and `admit` send any other to Python. So the caller's identity
+//! is already whole and its charge debits no budget window, customer, access group or committed
+//! counter. A lifetime counter's stored spend is read from its row (`Rows`), which a
 //! spend reader seeds and floors a counter from too. A counter with no row of its own, as a tag's
 //! is, starts from the spend the auth cache holds. The work Python does after a row is written
 //! or charged, its alerts and the logging payload's cost have no counterpart here yet and are
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use futures_util::future::{BoxFuture, join_all};
 use litellm_callbacks::{HostCall, HostFault, HostReply};
 use litellm_callbacks_budgets::RowSpend;
-use litellm_callbacks_spend_logger::host::{
+use litellm_callbacks_spend_log::host::{
     AccountingContext, AfterCharge, AfterWrite, BatchAccounting, EnrichKeyIdentity,
     FailedTrackingAlert, IncrementSearchFreeTier, LoggedCost,
 };
@@ -287,7 +288,7 @@ impl Answers for RustSpendLogHost {
 mod tests {
     use litellm_callbacks::{ErasedCallback, Field, FieldSet, FieldValues, Hook, HookInput};
     use litellm_callbacks_budgets::Budgets;
-    use litellm_callbacks_spend_logger::{SpendLogCallback, SpendLogParts};
+    use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
     use litellm_redaction::TokenRedactor;
     use litellm_redis_store::spend_counters::SpendCounters;
     use litellm_repositories::SpendLogWrite;

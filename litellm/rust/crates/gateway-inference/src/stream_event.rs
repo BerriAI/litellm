@@ -48,6 +48,7 @@ impl Counts {
     pub(crate) fn recounted(self, cost: Option<&Cost>) -> Self {
         let recounted = match cost {
             Some(Cost::Metered(meter)) => meter.settled().and_then(|priced| priced.output_tokens),
+            Some(Cost::Priced(priced)) => priced.output_tokens,
             _ => None,
         };
         Self {

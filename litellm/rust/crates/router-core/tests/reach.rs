@@ -186,6 +186,38 @@ fn a_name_that_is_no_model_group_reaches_nothing(#[case] settings: Value, #[case
 }
 
 #[rstest]
+#[case::no_team(None, vec!["claude", "backup"])]
+#[case::the_selected_team(Some("team-a"), vec!["claude-team-a", "backup-team-a"])]
+#[case::another_team(Some("team-b"), vec!["claude", "backup"])]
+fn reach_checks_the_selected_teams_deployments_and_fallbacks(
+    #[case] team: Option<&str>,
+    #[case] expected: Vec<&str>,
+) {
+    let settings = serde_json::from_value(json!({"fallbacks": [{"claude": ["backup"]}]})).unwrap();
+    let (mut config, dynamic) = RouterConfig::from_settings(&settings).unwrap();
+    config.model_list = serde_json::from_value(json!([
+        {"model_name": "claude", "litellm_params": {"model": "anthropic/claude"}},
+        {"model_name": "backup", "litellm_params": {"model": "anthropic/backup"}},
+        {"model_name": "claude-team-a", "litellm_params": {"model": "anthropic/private"},
+         "model_info": {"team_id": "team-a", "team_public_model_name": "claude"}},
+        {"model_name": "backup-team-a", "litellm_params": {"model": "anthropic/private-backup"},
+         "model_info": {"team_id": "team-a", "team_public_model_name": "backup"}}
+    ]))
+    .unwrap();
+    let router = Router::new(config, dynamic).unwrap();
+
+    let reached = router.reach_for_team("claude", team).unwrap();
+
+    assert_eq!(
+        reached
+            .into_iter()
+            .map(|group| group.group)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[rstest]
 #[case::no_fallbacks(json!({}), "claude", &[])]
 #[case::a_chain_of_fallbacks(
     json!({"fallbacks": [{"claude": ["last"]}, {"last": ["backup"]}]}),

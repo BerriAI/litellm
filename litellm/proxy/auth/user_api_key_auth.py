@@ -177,7 +177,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
     safe_set_request_parsed_body,
 )
-from litellm.proxy.common_utils.model_listing_utils import claude_code_requested_group
+from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     realtime_request_body,
@@ -320,7 +320,7 @@ async def _normalize_claude_model(
     requested: Final = get_model_from_request_context(request_data, route, request, llm_router, valid_token.team_id)
     if not isinstance(requested, str) or requested != request_data.get("model"):
         return
-    if not requested.startswith("claude-router-") and not requested.lower().endswith("[1m]"):
+    if not claude_code_looks_listed(requested):
         return
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
@@ -638,15 +638,33 @@ async def check_user_model_budget(
     Separate from the key check: a user's per-model budget caps every key they
     own, so a caller cannot escape it by minting another key.
     """
-    user_model_max_budget: Final = valid_token.user_model_max_budget
-    if valid_token.user_id is None or not isinstance(user_model_max_budget, Mapping) or not user_model_max_budget:
+    if valid_token.user_id is None:
+        return
+    await enforce_user_model_budget(
+        user_id=valid_token.user_id,
+        user_model_max_budget=valid_token.user_model_max_budget,
+        team_id=valid_token.team_id,
+        model_max_budget_limiter=model_max_budget_limiter,
+        models=models,
+    )
+
+
+async def enforce_user_model_budget(
+    *,
+    user_id: str,
+    user_model_max_budget: Mapping[str, object] | None,
+    team_id: str | None,
+    model_max_budget_limiter: _UserModelBudgetLimiter,
+    models: Sequence[str],
+) -> None:
+    if not isinstance(user_model_max_budget, Mapping) or not user_model_max_budget:
         return
     for model_name in models:
         await model_max_budget_limiter.is_user_within_model_budget(
-            user_id=valid_token.user_id,
+            user_id=user_id,
             user_model_max_budget=user_model_max_budget,
             model=model_name,
-            team_id=valid_token.team_id,
+            team_id=team_id,
         )
 
 

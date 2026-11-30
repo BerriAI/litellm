@@ -3551,6 +3551,7 @@ dependencies = [
  "litellm-auth-types",
  "litellm-error",
  "litellm-http",
+ "litellm-llms-types",
  "litellm-secret-value",
  "litellm-secrets",
  "moka",
@@ -3938,6 +3939,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-callbacks-prometheus"
+version = "0.1.0"
+dependencies = [
+ "indexmap 2.14.0",
+ "litellm-callbacks",
+ "litellm-callbacks-prometheus",
+ "litellm-python-compat",
+ "memmap2",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "strum",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "litellm-callbacks-python"
 version = "0.1.0"
 dependencies = [
@@ -3986,30 +4005,10 @@ dependencies = [
 name = "litellm-callbacks-spend-log"
 version = "0.1.0"
 dependencies = [
- "aws-lc-rs",
- "base64 0.22.1",
- "fancy-regex 0.19.2",
- "hex",
- "litellm-python-compat",
- "litellm-redaction",
- "num-traits",
- "regex",
- "rstest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "veil",
-]
-
-[[package]]
-name = "litellm-callbacks-spend-logger"
-version = "0.1.0"
-dependencies = [
  "chrono",
  "futures-util",
  "litellm-callbacks",
  "litellm-callbacks-budgets",
- "litellm-callbacks-spend-log",
  "litellm-coroutine",
  "litellm-db",
  "litellm-python-compat",
@@ -4019,6 +4018,7 @@ dependencies = [
  "litellm-redis-testing",
  "litellm-repositories",
  "litellm-secret-value",
+ "litellm-spend-log-row",
  "litellm-spend-log-writer",
  "rstest",
  "serde",
@@ -4034,6 +4034,14 @@ name = "litellm-circuit-breaker"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rstest",
+]
+
+[[package]]
+name = "litellm-claude"
+version = "0.1.0"
+dependencies = [
+ "hex",
  "rstest",
 ]
 
@@ -4226,6 +4234,7 @@ dependencies = [
  "http-body-util",
  "hyper-util",
  "jiff",
+ "jsonwebtoken",
  "litellm-at-rest",
  "litellm-auth",
  "litellm-auth-aws",
@@ -4235,9 +4244,11 @@ dependencies = [
  "litellm-callbacks-budgets",
  "litellm-callbacks-model-capacity",
  "litellm-callbacks-parallel-request-limiter",
+ "litellm-callbacks-prometheus",
+ "litellm-callbacks-s3-log",
  "litellm-callbacks-spend-log",
- "litellm-callbacks-spend-logger",
  "litellm-circuit-breaker",
+ "litellm-claude",
  "litellm-config",
  "litellm-config-load",
  "litellm-core-utils",
@@ -4273,12 +4284,16 @@ dependencies = [
  "litellm-router-core",
  "litellm-secret-value",
  "litellm-secrets",
+ "litellm-spend-log-row",
  "litellm-spend-log-writer",
+ "litellm-standard-logging",
  "litellm-token-counter",
  "litellm-tracing",
  "litellm-yaml",
+ "moka",
  "parking_lot",
  "rand 0.8.7",
+ "rcgen",
  "rstest",
  "rustls",
  "serde",
@@ -4289,9 +4304,11 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tracing",
+ "url",
  "uuid",
  "wiremock",
  "zstd",
@@ -4303,11 +4320,14 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "jiff",
+ "jsonwebtoken",
+ "litellm-config",
  "litellm-error",
  "litellm-gateway-auth-core",
  "litellm-secret-value",
  "rstest",
  "serde",
+ "serde_json",
  "strum",
  "thiserror 2.0.21",
  "tokio",
@@ -4407,6 +4427,7 @@ dependencies = [
  "litellm-router-types",
  "litellm-secret-value",
  "litellm-secrets",
+ "litellm-standard-logging",
  "litellm-token-counter",
  "parking_lot",
  "regex",
@@ -4818,9 +4839,9 @@ dependencies = [
  "indexmap 2.14.0",
  "jiff",
  "jsonschema",
- "litellm-auth-aws",
  "litellm-cost",
  "litellm-error",
+ "litellm-llms-types",
  "litellm-python-compat",
  "macro_rules_attribute",
  "rstest",
@@ -4888,8 +4909,8 @@ dependencies = [
  "litellm-callbacks-python",
  "litellm-callbacks-s3-log",
  "litellm-callbacks-spend-log",
- "litellm-callbacks-spend-logger",
  "litellm-circuit-breaker",
+ "litellm-claude",
  "litellm-config",
  "litellm-core-utils",
  "litellm-coroutine",
@@ -4927,6 +4948,7 @@ dependencies = [
  "litellm-secrets-aws",
  "litellm-secrets-types",
  "litellm-spend-clickhouse",
+ "litellm-spend-log-row",
  "litellm-spend-log-writer",
  "litellm-storage-clickhouse",
  "litellm-token-counter",
@@ -4977,8 +4999,11 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "fancy-regex 0.19.2",
+ "proptest",
  "regex",
+ "regex-automata",
  "rstest",
+ "serde_json",
 ]
 
 [[package]]
@@ -5140,6 +5165,8 @@ dependencies = [
  "arc-swap",
  "jiff",
  "litellm-cache",
+ "litellm-core-utils",
+ "litellm-llms-types",
  "litellm-python-compat",
  "litellm-router-types",
  "parking_lot",
@@ -5394,16 +5421,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-spend-log-row"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "fancy-regex 0.19.2",
+ "hex",
+ "litellm-python-compat",
+ "litellm-redaction",
+ "litellm-standard-logging",
+ "num-traits",
+ "regex",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "veil",
+]
+
+[[package]]
 name = "litellm-spend-log-writer"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "litellm-callbacks-spend-log",
  "litellm-db",
  "litellm-error",
  "litellm-python-compat",
  "litellm-repositories",
  "litellm-secret-value",
+ "litellm-spend-log-row",
  "rstest",
  "serde",
  "serde_json",
@@ -5418,9 +5465,13 @@ dependencies = [
 name = "litellm-standard-logging"
 version = "0.1.0"
 dependencies = [
+ "litellm-python-compat",
+ "regex",
  "rstest",
  "serde",
  "serde_json",
+ "strum",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5634,6 +5685,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "micromap"

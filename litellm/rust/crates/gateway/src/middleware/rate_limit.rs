@@ -8,6 +8,7 @@ use axum::{
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::Credential;
+use litellm_gateway_inference::{Refusal, refused_before_body};
 use litellm_python_compat::repr::float_repr;
 
 use crate::{
@@ -28,8 +29,8 @@ fn with_key_headers(
     identity: &Authenticated<NativeRows>,
 ) -> Response {
     let max_budget = match &identity.credential {
-        Credential::Key { key } => key.budget().max,
-        Credential::MasterKey => None,
+        Credential::Key { key, .. } => key.budget().max,
+        Credential::MasterKey | Credential::Jwt { .. } => None,
     };
     let named = [
         (KEY_RPM_LIMIT, caller.limits.rpm.map(HeaderValue::from)),
@@ -47,6 +48,13 @@ fn with_key_headers(
     response
 }
 
+/// What the limit check before the body asks and tells: the limiter, and the gateway whose
+/// hooks hear of a refusal.
+pub(super) struct Limits {
+    pub(super) limiter: Arc<KeyLimiter>,
+    pub(super) gateway: Arc<crate::Gateway>,
+}
+
 /// `raise_if_over_limit_before_body`, which the proxy's authentication runs for a key it has
 /// cached: a caller already over a limit that needs no body, its `rpm_limit` or its
 /// `max_parallel_requests`, is refused before the body is read and before any callback counts the
@@ -58,17 +66,26 @@ fn with_key_headers(
 /// Accepted difference: the proxy skips this for a key it reads for the first time, and the
 /// gateway never does.
 pub(super) async fn before_body(
-    State(limiter): State<Arc<KeyLimiter>>,
+    State(limits): State<Arc<Limits>>,
     identity: Authenticated<NativeRows>,
     path: MatchedPath,
     request: Request,
     next: Next,
 ) -> Response {
     let caller = Caller::of(&identity);
-    let Some(abort) = limiter.before_body(&caller).await else {
+    let Some(abort) = limits.limiter.before_body(&caller).await else {
         return with_key_headers(next.run(request).await, &caller, &identity);
     };
-    match rate_limited(&abort) {
+    let limited = rate_limited(&abort);
+    let refusal = match &limited {
+        Some(limited) => Refusal::from(limited.clone()),
+        None => Refusal::new(
+            StatusCode::from_u16(abort.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+            abort.message.clone(),
+        ),
+    };
+    refused_before_body(&limits.gateway, &identity, path.as_str(), refusal).await;
+    match limited {
         Some(limited) => limited.response(path.as_str()),
         None => {
             let status =
@@ -80,7 +97,7 @@ pub(super) async fn before_body(
 
 #[cfg(test)]
 mod tests {
-    use litellm_gateway_auth_core::{Affiliation, record::Budget, record::EndUserRecord};
+    use litellm_gateway_auth_core::{Affiliation, Via, record::Budget};
     use rstest::rstest;
 
     use super::*;
@@ -90,9 +107,10 @@ mod tests {
         Authenticated::from(litellm_gateway_auth_core::Caller {
             credential: Credential::Key {
                 key: Key::stored("hash", None).with_budget(Budget { max, spend: 3.0 }),
+                via: Via::OwnToken,
             },
             affiliation: Affiliation::nobody(),
-            end_user: EndUserRecord::default(),
+            end_user: None,
         })
     }
 
