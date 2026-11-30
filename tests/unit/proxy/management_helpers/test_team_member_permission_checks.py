@@ -5,6 +5,7 @@ import pytest
 
 from litellm.proxy._types import (
     KeyManagementRoutes,
+    LiteLLMRoutes,
     Member,
     ProxyException,
     UserAPIKeyAuth,
@@ -61,6 +62,27 @@ class TestGetPermissionsForTeamMember:
         assert KeyManagementRoutes.KEY_INFO in result
         assert KeyManagementRoutes.KEY_GENERATE in result
         assert KeyManagementRoutes.KEY_HEALTH in result
+
+    def test_every_offered_permission_resolves(self):
+        """Every permission /team/permissions_list offers can be stored on a team without breaking member requests."""
+        offered = LiteLLMRoutes.key_management_routes.value
+        team = _make_team_table(offered)
+
+        result = TeamMemberPermissionChecks.get_permissions_for_team_member(team_table=team)
+
+        assert {permission.value for permission in result} == {*offered, "/key/info", "/key/health"}
+
+    def test_unknown_stored_permission_is_skipped(self):
+        """A stored value that is not a known route is ignored and the known ones still apply."""
+        team = _make_team_table(["/key/generate", "/not/a/real/route"])
+
+        result = TeamMemberPermissionChecks.get_permissions_for_team_member(team_table=team)
+
+        assert set(result) == {
+            KeyManagementRoutes.KEY_GENERATE,
+            KeyManagementRoutes.KEY_INFO,
+            KeyManagementRoutes.KEY_HEALTH,
+        }
 
 
 class TestGetDefaultTeamParam:
