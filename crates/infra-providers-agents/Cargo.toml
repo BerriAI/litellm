@@ -16,7 +16,6 @@ litellm-domain.workspace = true
 litellm-ports.workspace = true
 litellm-protocol.workspace = true
 litellm-util.workspace = true
-base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true

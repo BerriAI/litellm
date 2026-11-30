@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use http::{HeaderValue, StatusCode, header};
-use litellm_app::agents::{AgentBody, AgentResponse};
+use litellm_app::agents::{AgentBody, AgentChatBody, AgentChatResponse, AgentResponse};
 use serde_json::Value;
 
 use crate::error::ratelimit_headers;
@@ -61,6 +61,21 @@ pub(super) fn render(response: AgentResponse, keepalive: Option<Duration>) -> Re
     let mut out = match response.body {
         AgentBody::Json { status, value } => json(status, &value),
         AgentBody::Sse(events) => event_stream(events, keepalive),
+    };
+    if let Some(limits) = &response.ratelimit {
+        out.headers_mut().extend(ratelimit_headers(limits));
+    }
+    out
+}
+
+/// A chat answer: the completion object, or its frames as one event stream.
+pub(super) fn render_chat(response: AgentChatResponse) -> Response {
+    let mut out = match response.body {
+        AgentChatBody::Complete(value) => json(200, &value),
+        AgentChatBody::Frames(frames) => event_stream(
+            stream::iter(frames.into_iter().map(Ok::<Bytes, io::Error>)).boxed(),
+            None,
+        ),
     };
     if let Some(limits) = &response.ratelimit {
         out.headers_mut().extend(ratelimit_headers(limits));
