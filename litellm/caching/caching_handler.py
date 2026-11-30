@@ -31,6 +31,7 @@ from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.caching.caching import S3Cache, has_per_input_extra_body, kwargs_for_input, response_cache_phase
 from litellm.constants import CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS, RESPONSE_CACHE_EXCLUDED_PROVIDERS
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
@@ -614,11 +615,10 @@ class LLMCachingHandler:
             return CacheRead(kwargs=read_kwargs, checked=True, cached_result=cached_result)
         verbose_logger.debug("Cache Hit!")
         end_time: Final = datetime.datetime.now()
-        provider_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
+        provider_model, custom_llm_provider = resolve_model_and_provider_for_metadata(
             model=model,
             custom_llm_provider=read_kwargs.get("custom_llm_provider", None),
             api_base=read_kwargs.get("api_base", None),
-            api_key=read_kwargs.get("api_key", None),
         )
         self._update_litellm_logging_obj_environment(
             logging_obj=logging_obj,
@@ -722,16 +722,10 @@ class LLMCachingHandler:
                     # LOG SUCCESS
                     cache_hit: Final = True
                     end_time: Final = datetime.datetime.now()
-                    (
-                        model,
-                        custom_llm_provider,
-                        dynamic_api_key,
-                        api_base,
-                    ) = litellm.get_llm_provider(
+                    model, custom_llm_provider = resolve_model_and_provider_for_metadata(
                         model=model or "",
                         custom_llm_provider=kwargs.get("custom_llm_provider", None),
                         api_base=kwargs.get("api_base", None),
-                        api_key=kwargs.get("api_key", None),
                     )
                     self._update_litellm_logging_obj_environment(
                         logging_obj=logging_obj,
@@ -916,16 +910,10 @@ class LLMCachingHandler:
             cache_hit: Final = True
             embedding_all_elements_cache_hit = True
             end_time: Final = datetime.datetime.now()
-            (
-                model,
-                custom_llm_provider,
-                dynamic_api_key,
-                api_base,
-            ) = litellm.get_llm_provider(
+            model, custom_llm_provider = resolve_model_and_provider_for_metadata(
                 model=model,
                 custom_llm_provider=kwargs.get("custom_llm_provider", None),
                 api_base=kwargs.get("api_base", None),
-                api_key=kwargs.get("api_key", None),
             )
 
             self._update_litellm_logging_obj_environment(
