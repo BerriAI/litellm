@@ -3,18 +3,19 @@ use litellm_llms::ErrorDetail;
 use litellm_llms::tencent::messages::transformation::TENCENT_MESSAGES_CONFIG;
 use litellm_llms::{
     anthropic::messages::transformation::ANTHROPIC_MESSAGES_CONFIG,
-    azure_ai::messages::transformation::AZURE_ANTHROPIC_MESSAGES_CONFIG,
+    azure_ai::messages::transformation::AZURE_AI_MESSAGES_CONFIG,
     base_llm::messages::transformation::BaseMessagesConfig,
-    bedrock::messages::invoke_transformations::anthropic_claude_transformation::BEDROCK_ANTHROPIC_MESSAGES_CONFIG,
-    deepseek::messages::transformation::DEEPSEEK_ANTHROPIC_MESSAGES_CONFIG,
+    bedrock::messages::invoke::transformation::BEDROCK_INVOKE_MESSAGES_CONFIG,
+    deepseek::messages::transformation::DEEPSEEK_MESSAGES_CONFIG,
     edenai::messages::transformation::EDENAI_MESSAGES_CONFIG,
     minimax::messages::transformation::MINIMAX_MESSAGES_CONFIG,
-    vertex_ai::messages::transformation::VERTEX_ANTHROPIC_MESSAGES_CONFIG,
+    vertex_ai::messages::transformation::VERTEX_AI_MESSAGES_CONFIG,
 };
 use litellm_llms::{
-    bedrock::claude_platform::messages::transformation::BEDROCK_CLAUDE_PLATFORM_MESSAGES_CONFIG,
-    bedrock::messages::mantle_transformation::AMAZON_MANTLE_MESSAGES_CONFIG,
-    bedrock_mantle::messages::transformation::BEDROCK_MANTLE_MESSAGES_CONFIG,
+    bedrock::messages::claude_platform::transformation::BEDROCK_CLAUDE_PLATFORM_MESSAGES_CONFIG,
+    bedrock_mantle::messages::transformation::{
+        BEDROCK_MANTLE_MESSAGES_CONFIG, BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG,
+    },
 };
 use serde_json::{Map, Value};
 
@@ -35,6 +36,12 @@ impl MessagesProvider {
         self.config
     }
 
+    /// Only Vertex AI refuses a URL holding a control character: every other provider sends it as
+    /// reqwest cleans it, as on main.
+    pub(crate) fn refuses_unsendable_urls(self) -> bool {
+        self.provider == LlmProviders::VertexAi
+    }
+
     /// Python's `MESSAGES_SERVICE_TIER_PROVIDERS`: everyone else has `service_tier` dropped.
     pub(crate) fn accepts_service_tier(self) -> bool {
         matches!(
@@ -44,33 +51,35 @@ impl MessagesProvider {
     }
 }
 
-/// Python's `get_provider_anthropic_messages_config`: Vertex AI serves only its Claude
-/// partner models on this route.
+/// Python's `get_provider_anthropic_messages_config`: Azure AI, Bedrock Mantle and Vertex AI
+/// serve only their Claude models on this route.
 pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<MessagesProvider> {
     use litellm_llms::openrouter::messages::transformation::OPENROUTER_MESSAGES_CONFIG;
 
     let config: &'static dyn BaseMessagesConfig = match provider {
         LlmProviders::Tencent => &TENCENT_MESSAGES_CONFIG,
         LlmProviders::Anthropic => &ANTHROPIC_MESSAGES_CONFIG,
-        LlmProviders::AzureAi => &AZURE_ANTHROPIC_MESSAGES_CONFIG,
+        LlmProviders::AzureAi if model.to_ascii_lowercase().contains("claude") => {
+            &AZURE_AI_MESSAGES_CONFIG
+        }
         LlmProviders::Bedrock if has_route_prefix(model, "claude_platform/") => {
             &BEDROCK_CLAUDE_PLATFORM_MESSAGES_CONFIG
         }
         LlmProviders::Bedrock if has_route_prefix(model, "converse/") => return None,
         LlmProviders::Bedrock if has_route_prefix(model, "mantle/") => {
-            &AMAZON_MANTLE_MESSAGES_CONFIG
+            &BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG
         }
-        LlmProviders::Bedrock if model.contains("claude") => &BEDROCK_ANTHROPIC_MESSAGES_CONFIG,
+        LlmProviders::Bedrock if model.contains("claude") => &BEDROCK_INVOKE_MESSAGES_CONFIG,
         LlmProviders::Bedrock => return None,
         LlmProviders::BedrockMantle if model.to_ascii_lowercase().contains("claude") => {
             &BEDROCK_MANTLE_MESSAGES_CONFIG
         }
         LlmProviders::BedrockMantle => return None,
-        LlmProviders::Deepseek => &DEEPSEEK_ANTHROPIC_MESSAGES_CONFIG,
+        LlmProviders::Deepseek => &DEEPSEEK_MESSAGES_CONFIG,
         LlmProviders::Edenai => &EDENAI_MESSAGES_CONFIG,
         LlmProviders::Minimax => &MINIMAX_MESSAGES_CONFIG,
         LlmProviders::VertexAi if model.to_ascii_lowercase().contains("claude") => {
-            &VERTEX_ANTHROPIC_MESSAGES_CONFIG
+            &VERTEX_AI_MESSAGES_CONFIG
         }
         LlmProviders::Openrouter => &OPENROUTER_MESSAGES_CONFIG,
         _ => return None,
@@ -150,6 +159,7 @@ mod tests {
     #[case::openai(LlmProviders::Openai, "gpt-5")]
     #[case::vertex_gemini(LlmProviders::VertexAi, "gemini-2.5-pro")]
     #[case::bedrock_mantle_non_claude(LlmProviders::BedrockMantle, "openai.gpt-oss-120b")]
+    #[case::azure_ai_non_claude(LlmProviders::AzureAi, "gpt-5.5")]
     fn provider_without_a_messages_config_is_rejected(
         #[case] provider: LlmProviders,
         #[case] model: &str,
@@ -205,8 +215,8 @@ mod tests {
     ) {
         use litellm_llms::{
             base_llm::messages::transformation::BaseMessagesConfig,
-            bedrock::claude_platform::messages::transformation::BEDROCK_CLAUDE_PLATFORM_MESSAGES_CONFIG,
-            bedrock::messages::mantle_transformation::AMAZON_MANTLE_MESSAGES_CONFIG,
+            bedrock::messages::claude_platform::transformation::BEDROCK_CLAUDE_PLATFORM_MESSAGES_CONFIG,
+            bedrock_mantle::messages::transformation::BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG,
         };
         let params = litellm_router_types::LitellmParams::default();
         let region = |key: &str| {
@@ -224,7 +234,7 @@ mod tests {
             .config());
         assert_eq!(
             (
-                routed == url(&AMAZON_MANTLE_MESSAGES_CONFIG),
+                routed == url(&BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG),
                 routed == url(&BEDROCK_CLAUDE_PLATFORM_MESSAGES_CONFIG),
             ),
             (mantle, claude_platform)

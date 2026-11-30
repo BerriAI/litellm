@@ -220,6 +220,8 @@
     "structured-output-2024-03-01": null,
     "per-turn-control-2026-07-01": null,
     "prompt-caching-scope-2026-01-05": null,
+    "server-side-fallback-2026-06-01": "server-side-fallback-2026-06-01",
+    "server-side-fallback-2026-07-01": null,
     "skills-2025-10-02": null,
     "structured-outputs-2025-11-13": null,
     "text_editor_20241022": null,
@@ -231,7 +233,8 @@
     "web-search-2025-03-05": null,
     "mid-conversation-output-config-2026-07-01": "mid-conversation-output-config-2026-07-01",
     "thinking-display-updates-2026-08-18": "thinking-display-updates-2026-08-18",
-    "mid-conversation-tool-changes-2026-07-01": "mid-conversation-tool-changes-2026-07-01"
+    "mid-conversation-tool-changes-2026-07-01": "mid-conversation-tool-changes-2026-07-01",
+    "inline-tools-2026-09-15": "inline-tools-2026-09-15"
   },
   "bedrock_mantle": {
     "advanced-tool-use-2025-11-20": "tool-search-tool-2025-10-19",
@@ -258,6 +261,8 @@
     "output-128k-2025-02-19": "output-128k-2025-02-19",
     "per-turn-control-2026-07-01": "per-turn-control-2026-07-01",
     "prompt-caching-scope-2026-01-05": null,
+    "server-side-fallback-2026-06-01": "server-side-fallback-2026-06-01",
+    "server-side-fallback-2026-07-01": null,
     "skills-2025-10-02": null,
     "structured-output-2024-03-01": null,
     "structured-outputs-2025-11-13": "structured-outputs-2025-11-13",
@@ -396,6 +401,8 @@
     "output-128k-2025-02-19": "output-128k-2025-02-19",
     "per-turn-control-2026-07-01": null,
     "prompt-caching-scope-2026-01-05": null,
+    "server-side-fallback-2026-06-01": "server-side-fallback-2026-06-01",
+    "server-side-fallback-2026-07-01": null,
     "skills-2025-10-02": null,
     "structured-outputs-2025-11-13": "structured-outputs-2025-11-13",
     "text_editor_20241022": null,
