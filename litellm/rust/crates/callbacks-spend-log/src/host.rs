@@ -213,7 +213,7 @@ impl HostCall for IncrementSearchFreeTier {
 /// The success's charged cost written back to the live logging kwargs and
 /// `standard_logging_object`, which only Python holds: `record_freed_cost` for a search free
 /// tier draw, then `apply_callback_customer_cost_margin`, so the callbacks after this one log the
-/// discounted and surcharged `response_cost` and `cost_breakdown`, as they do on main.
+/// discounted and surcharged `response_cost` and `cost_breakdown`, as they do in Python.
 #[derive(Debug, Serialize)]
 pub struct LoggedCost {
     /// The priced cost, before the search free tier.

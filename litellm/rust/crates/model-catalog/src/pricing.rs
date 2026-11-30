@@ -68,7 +68,7 @@ impl PricedRow for LoweredRow {
     }
 }
 
-/// What pricing reads off a row besides its prices, as main's `get_model_info` and the auth checks read it
+/// What pricing reads off a row besides its prices, as Python's `get_model_info` and the auth checks read it
 pub(crate) fn row_facts(fields: &Fields) -> RowFacts {
     let count = |key: &str| {
         fields
