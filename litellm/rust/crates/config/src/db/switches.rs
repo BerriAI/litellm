@@ -55,7 +55,7 @@ pub fn store_model_in_db(
     rows: &SettingsRows,
 ) -> bool {
     file == Some(true)
-        || environment.enabled(STORE_MODEL_IN_DB) == Some(true)
+        || environment.is_enabled(STORE_MODEL_IN_DB) == Some(true)
         || match rows.general_settings.get(STORE_MODEL_IN_DB_KEY) {
             Some(Value::Bool(on)) => *on,
             Some(Value::String(text)) => lower_is_true(text),

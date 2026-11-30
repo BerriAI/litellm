@@ -180,7 +180,7 @@ fn rows(py: Python<'_>, row: Option<&PyRow>) -> Option<Py<PyAny>> {
 }
 
 fn stored(py: Python<'_>, named: Option<&core::Named<PyRow>>) -> Option<Py<PyAny>> {
-    rows(py, named.and_then(core::Named::stored))
+    rows(py, named.and_then(core::Named::as_stored))
 }
 
 /// `facts.TeamFacts`

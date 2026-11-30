@@ -54,13 +54,13 @@ async fn entitlements(
     client: impl Fn() -> Result<Client, litellm_http::Error>,
 ) -> Entitlements {
     let from_env = match env_license {
-        Some(license) => verifier.entitlements(license, &client).await,
+        Some(license) => verifier.verify(license, &client).await,
         None => Entitlements::Community,
     };
     let Some(config_license) = config_license else {
         return from_env;
     };
-    let from_config = verifier.entitlements(config_license, &client).await;
+    let from_config = verifier.verify(config_license, &client).await;
     if from_env.is_enterprise() && !from_config.is_enterprise() {
         from_env
     } else {

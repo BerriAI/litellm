@@ -114,7 +114,8 @@ pub(crate) async fn verify<H: AuthHost>(
 ) -> Result<Verified<H::Rows>, Refused<H::Rows>> {
     let (presented, master_key, found) = match named {
         Named::Presented { token, master_key } => {
-            let found = lookup::presented(host, token, request.end_user_id, settings).await?;
+            let found =
+                lookup::find_presented_key(host, token, request.end_user_id, settings).await?;
             (Some(token), master_key, found)
         }
         Named::Resolved {
@@ -125,7 +126,8 @@ pub(crate) async fn verify<H: AuthHost>(
         } => {
             let requested = request.end_user_id;
             let found =
-                lookup::resolved(host, hash, *key, end_user_id, requested, settings).await?;
+                lookup::find_end_user_for_key(host, hash, *key, end_user_id, requested, settings)
+                    .await?;
             (None, master_key, found)
         }
     };
@@ -137,7 +139,7 @@ pub(crate) async fn verify<H: AuthHost>(
     let shown = presented.map_or(Shown::Stored(&hash), Shown::Presented);
     let key = match key {
         Some(admin) if admin.record.is_proxy_admin => {
-            return match expiry::expired(&admin.record, request.now, shown, settings) {
+            return match expiry::expiry_denial(&admin.record, request.now, shown, settings) {
                 Some(denial) => {
                     host.evict_key(&hash).await?;
                     Err(Refused::new(denial, Some(&admin.row)))

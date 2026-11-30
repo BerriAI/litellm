@@ -509,7 +509,7 @@ async fn the_key_row_alone_is_read_while_the_object_permission_table_does_not_an
     let _stalled = stall_permission_reads(postgres.pool()).await;
 
     let key = key_database(&postgres)
-        .key(&hash(TEAM_KEY), Side::Read)
+        .find_key(&hash(TEAM_KEY), Side::Read)
         .await
         .unwrap()
         .unwrap();

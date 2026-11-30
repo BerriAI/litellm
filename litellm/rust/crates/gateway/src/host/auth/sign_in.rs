@@ -143,6 +143,10 @@ pub(super) fn created(sign_in: &SignIn) -> User<UserRecord> {
 
 /// The sign-in `caller`'s user still owes.
 pub(crate) fn owed(caller: &Authenticated<RustRows>) -> Option<&Owed> {
-    let user = caller.affiliation.holder.user().and_then(Named::stored)?;
+    let user = caller
+        .affiliation
+        .holder
+        .user()
+        .and_then(Named::as_stored)?;
     user.owed()
 }
