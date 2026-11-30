@@ -247,6 +247,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         database_idle_in_transaction_session_timeout: _,
         database_disable_prepared_statements: _,
         proxy_config_reload_interval_seconds: _,
+        proxy_batch_write_at,
         health_check_interval: _,
         health_check_concurrency: _,
         enable_public_model_hub: _,
@@ -272,12 +273,17 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         max_response_size_mb,
         background_health_checks,
         store_model_in_db: _,
+        disable_error_logs,
+        store_prompts_in_spend_logs,
+        maximum_spend_logs_retention_period,
+        maximum_spend_logs_retention_interval,
         forward_client_headers_to_llm_api,
         cancel_on_disconnect,
         infer_model_from_keys,
         dangerously_permit_weak_or_unset_master_key,
         plugins,
         coordination_redis,
+        use_redis_transaction_buffer,
         pass_through_endpoints,
         enable_oauth2_auth,
         enable_oauth2_proxy_auth,
@@ -303,6 +309,12 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             max_parallel_requests,
             global_max_parallel_requests,
             max_response_size_mb,
+            proxy_batch_write_at,
+            disable_error_logs,
+            store_prompts_in_spend_logs,
+            maximum_spend_logs_retention_period,
+            maximum_spend_logs_retention_interval,
+            use_redis_transaction_buffer,
             plugins,
             coordination_redis,
             pass_through_endpoints,
@@ -595,6 +607,30 @@ mod tests {
         "general_settings:\n  required_customer_headers: [X-Tenant-ID]\n",
         "general_settings.required_customer_headers"
     )]
+    #[case::proxy_batch_write_at_is_zero(
+        "general_settings:\n  proxy_batch_write_at: 0\n",
+        "general_settings.proxy_batch_write_at"
+    )]
+    #[case::disable_error_logs_is_false(
+        "general_settings:\n  disable_error_logs: false\n",
+        "general_settings.disable_error_logs"
+    )]
+    #[case::store_prompts_in_spend_logs_is_null(
+        "general_settings:\n  store_prompts_in_spend_logs: null\n",
+        "general_settings.store_prompts_in_spend_logs"
+    )]
+    #[case::use_redis_transaction_buffer_is_false(
+        "general_settings:\n  use_redis_transaction_buffer: false\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::maximum_spend_logs_retention_period_is_zero(
+        "general_settings:\n  maximum_spend_logs_retention_period: 0\n",
+        "general_settings.maximum_spend_logs_retention_period"
+    )]
+    #[case::maximum_spend_logs_retention_interval_is_null(
+        "general_settings:\n  maximum_spend_logs_retention_interval: null\n",
+        "general_settings.maximum_spend_logs_retention_interval"
+    )]
     #[case::a_flag_the_proxy_defaults_off(
         "general_settings:\n  forward_client_headers_to_llm_api: true\n",
         "general_settings.forward_client_headers_to_llm_api"
@@ -670,6 +706,11 @@ mod tests {
     )]
     fn a_setting_the_native_app_does_not_honor_is_named(#[case] yaml: &str, #[case] setting: &str) {
         assert_eq!(written(yaml), [setting]);
+    }
+
+    #[rstest]
+    fn new_general_settings_fields_default_to_honored_absence() {
+        assert_eq!(written("general_settings: {}\n"), Vec::<String>::new());
     }
 
     #[rstest]

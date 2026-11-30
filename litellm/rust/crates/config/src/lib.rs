@@ -36,8 +36,8 @@ pub use priority::{
 pub use redis::{CacheSettings, RedisSettings};
 pub use routes::{AddressList, RouteList};
 pub use settings::{
-    ClickHouseStoreSettings, GeneralSettings, LiteLlmSettings, TracingSettings,
-    TracingStoreSettings, UserHeaderMapping,
+    BoolOrString, ClickHouseStoreSettings, GeneralSettings, LiteLlmSettings, RetentionPeriod,
+    TracingSettings, TracingStoreSettings, UserHeaderMapping,
 };
 pub use value::{AdditionalFields, Object, Value};
 

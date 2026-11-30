@@ -99,6 +99,20 @@ pub struct TracingSettings {
     pub additional_fields: AdditionalFields,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub enum BoolOrString {
+    Bool(bool),
+    Text(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub enum RetentionPeriod {
+    Days(i64),
+    Text(String),
+}
+
 #[serde_as]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -128,10 +142,20 @@ pub struct GeneralSettings {
     pub max_response_size_mb: Option<u64>,
     /// `None` when neither the config nor `PROXY_CONFIG_RELOAD_INTERVAL_SECONDS` sets it.
     pub proxy_config_reload_interval_seconds: Option<i64>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub proxy_batch_write_at: Option<Option<u64>>,
     pub background_health_checks: Option<bool>,
     pub health_check_interval: u64,
     pub health_check_concurrency: Option<u64>,
     pub store_model_in_db: Option<bool>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub disable_error_logs: Option<Option<bool>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub store_prompts_in_spend_logs: Option<Option<bool>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub maximum_spend_logs_retention_period: Option<Option<RetentionPeriod>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub maximum_spend_logs_retention_interval: Option<Option<String>>,
     pub forward_client_headers_to_llm_api: Option<bool>,
     pub cancel_on_disconnect: Option<bool>,
     pub infer_model_from_keys: Option<bool>,
@@ -139,6 +163,8 @@ pub struct GeneralSettings {
     pub dangerously_permit_weak_or_unset_master_key: Option<bool>,
     pub plugins: Option<Box<[Object]>>,
     pub coordination_redis: Option<RedisSettings>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub use_redis_transaction_buffer: Option<Option<BoolOrString>>,
     pub mcp_allowed_hosts: Option<Box<[String]>>,
     pub mcp_allowed_origins: Box<[String]>,
     pub pass_through_endpoints: Option<Box<[PassThroughEndpoint]>>,
@@ -210,10 +236,15 @@ impl Default for GeneralSettings {
             max_request_size_mb: None,
             max_response_size_mb: None,
             proxy_config_reload_interval_seconds: None,
+            proxy_batch_write_at: None,
             background_health_checks: None,
             health_check_interval: 300,
             health_check_concurrency: None,
             store_model_in_db: None,
+            disable_error_logs: None,
+            store_prompts_in_spend_logs: None,
+            maximum_spend_logs_retention_period: None,
+            maximum_spend_logs_retention_interval: None,
             forward_client_headers_to_llm_api: None,
             cancel_on_disconnect: None,
             infer_model_from_keys: None,
@@ -221,6 +252,7 @@ impl Default for GeneralSettings {
             dangerously_permit_weak_or_unset_master_key: None,
             plugins: None,
             coordination_redis: None,
+            use_redis_transaction_buffer: None,
             mcp_allowed_hosts: None,
             mcp_allowed_origins: Box::default(),
             pass_through_endpoints: None,
@@ -318,8 +350,93 @@ mod tests {
 
     use std::{num::NonZeroUsize, time::Duration};
 
-    use super::{GeneralSettings, LiteLlmSettings};
+    use super::{BoolOrString, GeneralSettings, LiteLlmSettings, RetentionPeriod};
     use crate::{JwtAuthSettings, RouteList};
+
+    #[rstest]
+    fn general_settings_keep_written_values_and_nulls() {
+        let settings: GeneralSettings = serde_yaml_ng::from_str(
+            "proxy_batch_write_at: 0\n\
+             disable_error_logs: false\n\
+             store_prompts_in_spend_logs: null\n\
+             use_redis_transaction_buffer: \"false\"\n\
+             maximum_spend_logs_retention_period: 0\n\
+             maximum_spend_logs_retention_interval: \"duration\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(settings.proxy_batch_write_at, Some(Some(0)));
+        assert_eq!(settings.disable_error_logs, Some(Some(false)));
+        assert_eq!(settings.store_prompts_in_spend_logs, Some(None));
+        assert_eq!(
+            settings.use_redis_transaction_buffer,
+            Some(Some(BoolOrString::Text("false".to_owned())))
+        );
+        assert_eq!(
+            settings.maximum_spend_logs_retention_period,
+            Some(Some(RetentionPeriod::Days(0)))
+        );
+        assert_eq!(
+            settings.maximum_spend_logs_retention_interval,
+            Some(Some("duration".to_owned()))
+        );
+    }
+
+    #[rstest]
+    #[case::boolean("false", BoolOrString::Bool(false))]
+    #[case::text("\"false\"", BoolOrString::Text("false".to_owned()))]
+    fn redis_transaction_buffer_keeps_boolean_and_text_shapes(
+        #[case] value: &str,
+        #[case] expected: BoolOrString,
+    ) {
+        let yaml = format!("use_redis_transaction_buffer: {value}\n");
+        let settings: GeneralSettings = serde_yaml_ng::from_str(&yaml).unwrap();
+
+        assert_eq!(settings.use_redis_transaction_buffer, Some(Some(expected)));
+    }
+
+    #[rstest]
+    #[case::text("\"period\"", RetentionPeriod::Text("period".to_owned()))]
+    #[case::days("7", RetentionPeriod::Days(7))]
+    fn retention_period_keeps_string_and_integer_shapes(
+        #[case] value: &str,
+        #[case] expected: RetentionPeriod,
+    ) {
+        let yaml = format!("maximum_spend_logs_retention_period: {value}\n");
+        let settings: GeneralSettings = serde_yaml_ng::from_str(&yaml).unwrap();
+
+        assert_eq!(settings.maximum_spend_logs_retention_period, Some(Some(expected)));
+    }
+
+    #[rstest]
+    fn new_general_settings_fields_default_to_unset() {
+        let default = GeneralSettings::default();
+        let parsed: GeneralSettings = serde_yaml_ng::from_str("{}\n").unwrap();
+        let unset = (None, None, None, None, None, None);
+
+        assert_eq!(
+            (
+                default.proxy_batch_write_at,
+                default.disable_error_logs,
+                default.store_prompts_in_spend_logs,
+                default.use_redis_transaction_buffer,
+                default.maximum_spend_logs_retention_period,
+                default.maximum_spend_logs_retention_interval,
+            ),
+            unset
+        );
+        assert_eq!(
+            (
+                parsed.proxy_batch_write_at,
+                parsed.disable_error_logs,
+                parsed.store_prompts_in_spend_logs,
+                parsed.use_redis_transaction_buffer,
+                parsed.maximum_spend_logs_retention_period,
+                parsed.maximum_spend_logs_retention_interval,
+            ),
+            unset
+        );
+    }
 
     #[test]
     fn jwt_auth_settings_hide_unknown_fields() {
