@@ -189,6 +189,8 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
         s3_upload_attempt_timeout_seconds: _,
         aws_web_identity_token: _,
         litellm_mcp_client_side_auth_header_name: _,
+        litellm_forward_upstream: _,
+        prometheus_multiproc_dir: _,
     } = environment;
     set!(
         "",
@@ -245,6 +247,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         database_idle_in_transaction_session_timeout: _,
         database_disable_prepared_statements: _,
         proxy_config_reload_interval_seconds: _,
+        proxy_batch_write_at,
         health_check_interval: _,
         health_check_concurrency: _,
         enable_public_model_hub: _,
@@ -270,6 +273,10 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         max_response_size_mb,
         background_health_checks,
         store_model_in_db: _,
+        disable_error_logs,
+        store_prompts_in_spend_logs,
+        maximum_spend_logs_retention_period,
+        maximum_spend_logs_retention_interval,
         forward_client_headers_to_llm_api,
         cancel_on_disconnect,
         infer_model_from_keys,
@@ -301,6 +308,11 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             max_parallel_requests,
             global_max_parallel_requests,
             max_response_size_mb,
+            proxy_batch_write_at,
+            disable_error_logs,
+            store_prompts_in_spend_logs,
+            maximum_spend_logs_retention_period,
+            maximum_spend_logs_retention_interval,
             plugins,
             coordination_redis,
             pass_through_endpoints,
@@ -407,9 +419,10 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 }
 
 /// `drop_params` and `reasoning_auto_summary` are honored whichever of the config and its
-/// variable set them, `request_timeout` unless it is [`unkept`], and
-/// `use_chat_completions_url_for_anthropic_messages` is [`messages_only`]. The three callback
-/// lists are left to [`registration::unserved`]. The dynamic rate limiter reads
+/// variable set them, `include_cost_in_streaming_usage` as the config sets it, `request_timeout`
+/// unless it is [`unkept`], and `use_chat_completions_url_for_anthropic_messages` is
+/// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
+/// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
 /// unless [`s3_log::python_hosted`] names them. The others the native app does not read only shape
 /// another route or the UI.
@@ -425,9 +438,11 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         disable_aiohttp_trust_env: _,
         disable_aiohttp_transport: _,
         drop_params: _,
+        include_cost_in_streaming_usage: _,
         reasoning_auto_summary: _,
         json_logs: _,
         set_verbose: _,
+        require_auth_for_metrics_endpoint: _,
         enable_redis_auth_cache: _,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
@@ -436,6 +451,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         autorouter_presets_url: _,
         priority_reservation: _,
         priority_reservation_settings,
+        cost_discount_config: _,
         modify_params,
         enable_anthropic_prompt_caching,
         request_timeout,
@@ -592,6 +608,58 @@ mod tests {
         "general_settings:\n  required_customer_headers: [X-Tenant-ID]\n",
         "general_settings.required_customer_headers"
     )]
+    #[case::proxy_batch_write_at_is_zero(
+        "general_settings:\n  proxy_batch_write_at: 0\n",
+        "general_settings.proxy_batch_write_at"
+    )]
+    #[case::proxy_batch_write_at_is_fractional(
+        "general_settings:\n  proxy_batch_write_at: 60.5\n",
+        "general_settings.proxy_batch_write_at"
+    )]
+    #[case::disable_error_logs_is_false(
+        "general_settings:\n  disable_error_logs: false\n",
+        "general_settings.disable_error_logs"
+    )]
+    #[case::disable_error_logs_is_false_text(
+        "general_settings:\n  disable_error_logs: \"false\"\n",
+        "general_settings.disable_error_logs"
+    )]
+    #[case::disable_error_logs_is_invalid_text(
+        "general_settings:\n  disable_error_logs: \"invalid\"\n",
+        "general_settings.disable_error_logs"
+    )]
+    #[case::store_prompts_in_spend_logs_is_null(
+        "general_settings:\n  store_prompts_in_spend_logs: null\n",
+        "general_settings.store_prompts_in_spend_logs"
+    )]
+    #[case::store_prompts_in_spend_logs_is_true_text(
+        "general_settings:\n  store_prompts_in_spend_logs: \"true\"\n",
+        "general_settings.store_prompts_in_spend_logs"
+    )]
+    #[case::use_redis_transaction_buffer_is_false(
+        "general_settings:\n  use_redis_transaction_buffer: false\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::use_redis_transaction_buffer_is_true_text(
+        "general_settings:\n  use_redis_transaction_buffer: \"yes\"\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::use_redis_transaction_buffer_is_invalid_text(
+        "general_settings:\n  use_redis_transaction_buffer: \"invalid\"\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::use_redis_transaction_buffer_is_null(
+        "general_settings:\n  use_redis_transaction_buffer: null\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::maximum_spend_logs_retention_period_is_zero(
+        "general_settings:\n  maximum_spend_logs_retention_period: 0\n",
+        "general_settings.maximum_spend_logs_retention_period"
+    )]
+    #[case::maximum_spend_logs_retention_interval_is_null(
+        "general_settings:\n  maximum_spend_logs_retention_interval: null\n",
+        "general_settings.maximum_spend_logs_retention_interval"
+    )]
     #[case::a_flag_the_proxy_defaults_off(
         "general_settings:\n  forward_client_headers_to_llm_api: true\n",
         "general_settings.forward_client_headers_to_llm_api"
@@ -630,7 +698,7 @@ mod tests {
     )]
     #[case::a_section_the_config_types_do_not_name("future_section: {}\n", "future_section")]
     #[case::a_callback_beside_the_dynamic_rate_limiter(
-        "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, prometheus]\n",
+        "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, langfuse]\n",
         "litellm_settings.callbacks"
     )]
     #[case::a_callback_beside_s3_v2(
@@ -667,6 +735,11 @@ mod tests {
     )]
     fn a_setting_the_native_app_does_not_honor_is_named(#[case] yaml: &str, #[case] setting: &str) {
         assert_eq!(written(yaml), [setting]);
+    }
+
+    #[rstest]
+    fn new_general_settings_fields_default_to_honored_absence() {
+        assert_eq!(written("general_settings: {}\n"), Vec::<String>::new());
     }
 
     #[rstest]

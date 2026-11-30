@@ -21,6 +21,7 @@ fips = ["rustls/fips", "litellm-http/fips"]
 
 [dependencies]
 litellm-call-scope.workspace = true
+litellm-claude.workspace = true
 litellm-env.workspace = true
 rustls.workspace = true
 litellm-secret-value.workspace = true

@@ -83,6 +83,8 @@ fn without_stores(inference: Inference) -> AppState {
         gateway_requests: None,
         gateway_requests_flush: None,
         flushes: litellm_gateway::FlushSupervisor::default(),
+        metrics: litellm_gateway::Metrics::new(&|_: &str| None::<String>, &Environment::default())
+            .unwrap(),
         mcp_servers: litellm_gateway::McpServers::default(),
     }
 }
@@ -548,6 +550,32 @@ async fn a_call_through_an_alias_reports_the_alias_as_its_model_group() {
             ("x-litellm-model-group", "alias"),
         ]
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_configured_discount_comes_off_a_served_calls_cost() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1000, "output_tokens": 100}
+        })))
+        .mount(&upstream)
+        .await;
+    let config = format!(
+        "model_list:\n  - model_name: priced\n    litellm_params:\n      model: anthropic/claude-opus-5-5\n      api_base: {}\n      api_key: test-key\nlitellm_settings:\n  cost_discount_config:\n    anthropic: 0.25\ngeneral_settings:\n  master_key: gateway-key\n",
+        upstream.uri(),
+    );
+
+    let response = routed(&config, "priced").await;
+
+    let amount =
+        |name: &str| -> f64 { response.headers()[name].to_str().unwrap().parse().unwrap() };
+    let listed = amount("x-litellm-response-cost-original");
+    assert!(listed > 0.0);
+    assert!((amount("x-litellm-response-cost") - listed * 0.75).abs() < 1e-12);
 }
 
 /// The proxy reads a group's usage by the group an alias names, and still reports the alias as the
