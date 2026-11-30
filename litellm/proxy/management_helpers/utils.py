@@ -844,13 +844,17 @@ _CREDENTIAL_FIELDS: Final = frozenset(
 )
 
 
+def _object_sequence(value: object) -> Sequence[object] | None:
+    return value if isinstance(value, (list, tuple)) else None
+
+
 def _without_credential_fields(value: object) -> object:
-    if isinstance(value, BaseModel):
-        return _without_credential_fields(dict(value))
-    if isinstance(value, Mapping):
-        return {k: _without_credential_fields(v) for k, v in value.items() if k not in _CREDENTIAL_FIELDS}
-    if isinstance(value, (list, tuple)):
-        return [_without_credential_fields(item) for item in value]
+    mapping: Final = _object_mapping(dict(value) if isinstance(value, BaseModel) else value)
+    if mapping is not None:
+        return {k: _without_credential_fields(v) for k, v in mapping.items() if k not in _CREDENTIAL_FIELDS}
+    items: Final = _object_sequence(value)
+    if items is not None:
+        return [_without_credential_fields(item) for item in items]
     return value
 
 
@@ -916,9 +920,9 @@ async def _emit_management_endpoint_otel_span(
     if log_payload and exception is None and result is not None:
         try:
             raw: Final = _response_fields(result)
-            _response = {k: v for k, v in raw.items() if k not in _CREDENTIAL_FIELDS}
-            _redact_env_var_values(_response)
-            _response = {k: _without_credential_fields(v) for k, v in _response.items()}
+            top_level: Final = {k: v for k, v in raw.items() if k not in _CREDENTIAL_FIELDS}
+            _redact_env_var_values(top_level)
+            _response = {k: _without_credential_fields(v) for k, v in top_level.items()}
         except Exception:
             _response = None
 
