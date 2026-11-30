@@ -1240,7 +1240,7 @@ async def test_stale_success_during_the_recovery_probe_leaves_the_breaker_to_the
     stale = asyncio.ensure_future(_run_under_circuit_breaker(health, "op", stale_call))
     await stale_admitted.wait()
     for _ in range(_THRESHOLD):
-        health.breaker.failed(False)
+        health.breaker.record_failure(False)
     assert health.breaker.state == "open"
     await asyncio.sleep(0.06)
     probe = asyncio.ensure_future(_run_under_circuit_breaker(health, "op", probe_call))

@@ -167,7 +167,7 @@ def test_shipped_backup_marks_claude_4_6_plus_adaptive_not_4_0():
 )
 def test_integrity_limits_out_of_range_name_the_limit_and_value(limits: dict[str, float], message: str):
     with pytest.raises(ValueError, match=re.escape(message)):
-        ModelCostMap.bundled(**limits)
+        ModelCostMap.from_bundled(**limits)
 
 
 # ---------------------------------------------------------------------------
@@ -678,7 +678,7 @@ def test_without_registrations_the_registered_catalog_is_the_loaded_catalog():
 
 
 def _own_instance(document: Mapping[str, Mapping[str, object]]) -> tuple[ModelCostMap, dict]:
-    instance: Final = ModelCostMap.bundled(0, 0.0)
+    instance: Final = ModelCostMap.from_bundled(0, 0.0)
     installed: Final = instance.install(json.dumps(document).encode())
     assert isinstance(installed, RustInstalled)
     return instance, installed.rows

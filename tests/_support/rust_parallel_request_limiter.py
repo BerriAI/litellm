@@ -91,7 +91,7 @@ def get_request_stash() -> RequestRateLimiterStash | None:
     if live is None or live.native_state is None or not _NATIVES:
         return live
     native: Final = _NATIVES[-1]
-    if not native.owned(live.native_state):
+    if not native.is_owned(live.native_state):
         return live
     exported: Final = _NATIVE_STASH.validate_python(native.view(live.native_state))
     slot: Final = exported["parallel_slot"]
@@ -134,7 +134,7 @@ def rate_limit_descriptors() -> list[RateLimitDescriptor] | None:
     if live is None or live.native_state is None or not _NATIVES:
         return None
     native: Final = _NATIVES[-1]
-    if not native.owned(live.native_state):
+    if not native.is_owned(live.native_state):
         return None
     return _DESCRIPTORS.validate_python(native.descriptors(live.native_state)) or None
 

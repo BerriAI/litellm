@@ -185,7 +185,7 @@ impl ModelCostMap {
     /// `max_shrink_ratio` times the bundled count, is rejected. A limit left out is `IntegrityLimits::DEFAULT`'s
     #[staticmethod]
     #[pyo3(signature = (min_model_count = None, max_shrink_ratio = None))]
-    fn bundled(min_model_count: Option<i64>, max_shrink_ratio: Option<f64>) -> PyResult<Self> {
+    fn from_bundled(min_model_count: Option<i64>, max_shrink_ratio: Option<f64>) -> PyResult<Self> {
         let min_model_count = min_model_count
             .map(|count| {
                 usize::try_from(count).map_err(|_| {
@@ -215,7 +215,7 @@ impl ModelCostMap {
     fn install(&self, py: Python<'_>, body: &[u8], etag: Option<String>) -> PyResult<Py<PyAny>> {
         match crate::logger::capture(py).scope(|| CostMap::read(body, etag, self.limits)) {
             Ok(cost_map) => self.install_document(py, cost_map),
-            Err(error) => rejected(py, &error),
+            Err(error) => to_rejected(py, &error),
         }
     }
 
@@ -248,7 +248,7 @@ impl ModelCostMap {
         let logger = crate::logger::capture(py);
         let refreshed = litellm_host_python::release_gil(py, move || {
             logger.scope(|| {
-                let source = connection.unpooled(policy)?;
+                let source = connection.unpooled_source(policy)?;
                 litellm_host_python::run_isolated(async {
                     tokio::select! {
                         refreshed = refresh(&source, limits) => Some(refreshed),
@@ -274,7 +274,7 @@ impl ModelCostMap {
         policy: PyRef<'_, FetchPolicy>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let url = source.0.url().to_owned();
-        let (source, limits) = (source.0.pooled(policy.0)?, self.limits);
+        let (source, limits) = (source.0.pooled_source(policy.0)?, self.limits);
         crate::execution::run_async_value(py, async move {
             Ok(Outcome {
                 refreshed: refresh(&source, limits).await,
@@ -297,8 +297,8 @@ impl ModelCostMap {
         match crate::logger::capture(py)
             .scope(|| CostMap::read(body, None, IntegrityLimits::UNCHECKED))
         {
-            Ok(cost_map) => Ok(Py::new(py, built(py, &cost_map)?)?.into_any()),
-            Err(error) => rejected(py, &error),
+            Ok(cost_map) => Ok(Py::new(py, to_installed(py, &cost_map)?)?.into_any()),
+            Err(error) => to_rejected(py, &error),
         }
     }
 
@@ -376,7 +376,7 @@ impl ModelCostMap {
     }
 
     /// The installed document as a table, without any registration
-    fn loaded<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn installed_table<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let cost_map = self.read_inputs().cost_map.clone();
         table::build(py, &cost_map)
     }
@@ -500,7 +500,7 @@ impl ModelCostMap {
     }
 
     fn install_document(&self, py: Python<'_>, cost_map: CostMap) -> PyResult<Py<PyAny>> {
-        let installed = built(py, &cost_map)?;
+        let installed = to_installed(py, &cost_map)?;
         self.write_inputs().cost_map = cost_map;
         *self.index.write().unwrap_or_else(PoisonError::into_inner) =
             Some(Arc::new(Store::new(LiveDict::new(installed.rows.bind(py)))));
@@ -520,7 +520,10 @@ impl ModelCostMap {
                     .registrations
                     .get(key)
                     .map(|kept| kept.bind(registration.py()).clone());
-                Ok((key.clone(), host::kept(previous.as_ref(), registration)?))
+                Ok((
+                    key.clone(),
+                    host::merge_kept_registration(previous.as_ref(), registration)?,
+                ))
             })
             .collect()
     }
@@ -581,7 +584,7 @@ impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
         };
         let rows = match self.rows {
             Some(rows) => rows.clone(),
-            None => host::published(registration.py())?,
+            None => host::find_published_table(registration.py())?,
         };
         table::write(&rows, &landing, registration)?;
         self.map.invalidate();
@@ -592,7 +595,7 @@ impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
     }
 }
 
-fn built(py: Python<'_>, cost_map: &CostMap) -> PyResult<RustInstalled> {
+fn to_installed(py: Python<'_>, cost_map: &CostMap) -> PyResult<RustInstalled> {
     let rows = table::build(py, cost_map)?;
     let fallback_generalizations = match cost_map.fallback_generalizations() {
         Some(block) => to_py(py, block)?,
@@ -632,7 +635,7 @@ impl<'py> IntoPyObject<'py> for Outcome {
     }
 }
 
-fn rejected(py: Python<'_>, error: &litellm_model_catalog::Error) -> PyResult<Py<PyAny>> {
+fn to_rejected(py: Python<'_>, error: &litellm_model_catalog::Error) -> PyResult<Py<PyAny>> {
     let rejected = RustRejected {
         reason: litellm_error::Report::new(error).to_string(),
         integrity: error.is_integrity(),
@@ -697,7 +700,7 @@ def write(rows, written):
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let outcome = Python::attach(|py| -> PyResult<(Vec<Option<String>>, f64)> {
-                let cost_map = Py::new(py, ModelCostMap::bundled(Some(0), Some(0.0))?)?;
+                let cost_map = Py::new(py, ModelCostMap::from_bundled(Some(0), Some(0.0))?)?;
                 let module_name = std::ffi::CString::new(host::MODULE).unwrap();
                 let host =
                     PyModule::from_code(py, HOST, c_str!("host_model_cost.py"), &module_name)?;
@@ -783,7 +786,7 @@ def write(key, row):
         let _host = HOST_MODULE.lock().unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         Python::attach(|py| {
-            let cost_map = ModelCostMap::bundled(Some(0), Some(0.0))?;
+            let cost_map = ModelCostMap::from_bundled(Some(0), Some(0.0))?;
             let module_name = std::ffi::CString::new(host::MODULE).unwrap();
             let host =
                 PyModule::from_code(py, PRICING_HOST, c_str!("host_model_cost.py"), &module_name)?;
@@ -878,7 +881,7 @@ def write(key, row):
         let _host = HOST_MODULE.lock().unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         let outcome = Python::attach(|py| -> PyResult<(Option<f64>, Option<f64>)> {
-            let cost_map = Py::new(py, ModelCostMap::bundled(Some(0), Some(0.0))?)?;
+            let cost_map = Py::new(py, ModelCostMap::from_bundled(Some(0), Some(0.0))?)?;
             let module_name = std::ffi::CString::new(host::MODULE).unwrap();
             let host =
                 PyModule::from_code(py, PRICING_HOST, c_str!("host_model_cost.py"), &module_name)?;

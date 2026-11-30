@@ -120,7 +120,7 @@ impl RustPrices {
             .for_prompt(prompt_tokens)
             .quote(&call.0, prompt_tokens);
         let cache_write = |ttl| {
-            billed(
+            unit_price(
                 &quote,
                 &Meter::CacheWrite {
                     kind: TokenKind::Text,
@@ -129,14 +129,14 @@ impl RustPrices {
             )
         };
         RustQuote {
-            input: billed(&quote, &text(Meter::Input, InputUnit::Token)),
-            output: billed(&quote, &text(Meter::Output, OutputUnit::Token)),
-            reasoning: billed(&quote, &Meter::Output(OutputUnit::ReasoningToken)),
-            cache_read: billed(
+            input: unit_price(&quote, &text(Meter::Input, InputUnit::Token)),
+            output: unit_price(&quote, &text(Meter::Output, OutputUnit::Token)),
+            reasoning: unit_price(&quote, &Meter::Output(OutputUnit::ReasoningToken)),
+            cache_read: unit_price(
                 &quote,
                 &cache_read(TokenKind::Text, CacheReadMode::Implicit),
             ),
-            explicit_cache_read: billed(
+            explicit_cache_read: unit_price(
                 &quote,
                 &cache_read(TokenKind::Text, CacheReadMode::Explicit),
             ),
@@ -217,7 +217,7 @@ fn cache_read(kind: TokenKind, mode: CacheReadMode) -> Meter {
     Meter::CacheRead { kind, mode }
 }
 
-fn billed(quote: &Quote<'_>, meter: &Meter) -> f64 {
+fn unit_price(quote: &Quote<'_>, meter: &Meter) -> f64 {
     quote.rate(meter).map_or(0.0, |rate| rate.unit_price.get())
 }
 

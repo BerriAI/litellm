@@ -163,7 +163,7 @@ fn committed_twins(
     match response_cost {
         Some(cost) if cost > 0.0 => tracked
             .iter()
-            .filter_map(|base| Some((base.clone(), base.clone().committed()?)))
+            .filter_map(|base| Some((base.clone(), base.clone().committed_twin()?)))
             .collect(),
         _ => Vec::new(),
     }

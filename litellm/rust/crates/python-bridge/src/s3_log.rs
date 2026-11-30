@@ -147,7 +147,7 @@ impl PyS3Log {
         )?)
     }
 
-    fn stashed(&self) -> usize {
+    fn held_count(&self) -> usize {
         self.sink.held_payloads()
     }
 

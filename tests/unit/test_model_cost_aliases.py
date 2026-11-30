@@ -16,7 +16,7 @@ from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 
 
 def _install(document: dict[str, dict[str, object]]) -> RustInstalled:
-    installed: Final = ModelCostMap.bundled(0, 0.0).install(json.dumps(document).encode())
+    installed: Final = ModelCostMap.from_bundled(0, 0.0).install(json.dumps(document).encode())
     assert isinstance(installed, RustInstalled)
     return installed
 
@@ -234,4 +234,4 @@ class TestAliasIntegration:
 
     def test_an_empty_document_is_rejected(self):
         """An empty document is never installed."""
-        assert isinstance(ModelCostMap.bundled(0, 0.0).install(b"{}"), RustRejected)
+        assert isinstance(ModelCostMap.from_bundled(0, 0.0).install(b"{}"), RustRejected)

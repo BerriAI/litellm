@@ -100,7 +100,7 @@ pub(crate) fn messages(py: Python<'_>, call: RustCall<'_>) -> PyResult<Py<PyAny>
     let served = py
         .import(host::ROUTE_HOST_MODULE)?
         .getattr("sync_respond")?
-        .call1((call.resolved()?,))?;
+        .call1((call.effective_args()?,))?;
     if served.is_none() {
         return Err(pyo3::exceptions::PyValueError::new_err(
             SYNC_NOT_IMPLEMENTED,

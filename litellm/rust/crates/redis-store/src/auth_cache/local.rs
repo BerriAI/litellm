@@ -73,7 +73,7 @@ impl LocalValue {
         Value::Dict(match fields {
             Some(fields) => row
                 .iter()
-                .filter(|(key, _)| fields.iter().any(|field| named(key, field)))
+                .filter(|(key, _)| fields.iter().any(|field| is_named(key, field)))
                 .cloned()
                 .collect::<Vec<_>>(),
             None => {
@@ -85,7 +85,7 @@ impl LocalValue {
                     .filter(|(key, _)| {
                         !["members_with_roles", "members", "admins"]
                             .iter()
-                            .any(|n| named(key, n))
+                            .any(|n| is_named(key, n))
                     })
                     .cloned()
                     .collect::<Vec<_>>();
@@ -105,7 +105,7 @@ impl LocalValue {
         let Value::Dict(fields) = &mut *value else {
             return false;
         };
-        let Some((_, spend)) = fields.iter_mut().find(|(key, _)| named(key, "spend")) else {
+        let Some((_, spend)) = fields.iter_mut().find(|(key, _)| is_named(key, "spend")) else {
             fields.push((Value::Str("spend".into()), Value::Float(delta)));
             return true;
         };
@@ -138,13 +138,13 @@ fn member<'a>(
     }
 }
 
-fn named(key: &Value, name: &str) -> bool {
+fn is_named(key: &Value, name: &str) -> bool {
     matches!(key, Value::Str(key) if key == name)
 }
 
 fn field<'a>(row: &'a [(Value, Value)], name: &str) -> Option<&'a Value> {
     row.iter()
-        .find(|(key, _)| named(key, name))
+        .find(|(key, _)| is_named(key, name))
         .map(|(_, value)| value)
 }
 

@@ -485,7 +485,7 @@ class _OpenBreakerRedis:
         breaker: Final = RedisBreaker(
             RedisBreakerSettings(failure_threshold=1, recovery_timeout=60.0, timeout_min_duration=5.0)
         )
-        breaker.failed(False)
+        breaker.record_failure(False)
         self._health = RedisHealth(breaker, ServiceLogging())
 
     @_redis_circuit_breaker_guard

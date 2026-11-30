@@ -2156,7 +2156,7 @@ async def user_api_key_auth_builder(
                 outcome: Final = await _core_outcome(
                     plan, auth_request, api_key, settings, rust_host, request, pass_through_endpoints
                 )
-        if outcome.denied:
+        if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
             auth_denial.raise_denial(outcome)
         authenticated: Final = await auth_identity.project(outcome, rust_host)

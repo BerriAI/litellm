@@ -162,7 +162,7 @@ impl Deployment {
     }
 
     /// The stand-in an unrouted attempt carries: the requested name as its group and model, no id.
-    pub fn unrouted(name: &str) -> Result<Self, ConfigError> {
+    pub fn unrouted_stand_in(name: &str) -> Result<Self, ConfigError> {
         let mut params = Map::new();
         params.insert("model".to_owned(), Value::String(name.to_owned()));
         let mut info = Map::new();
@@ -179,7 +179,7 @@ impl Deployment {
     /// The provider and model `get_llm_provider` splits `litellm_params.model` into. A declared
     /// `custom_llm_provider` drops only its own prefix, so a model id that holds a `/` (a Bedrock
     /// ARN, a routed id) stays whole. The provider the host resolved wins over both.
-    pub fn served(&self) -> ServedModel<'_> {
+    pub fn served_model(&self) -> ServedModel<'_> {
         let named = get_llm_provider(
             &self.params.model,
             self.params.custom_llm_provider.as_deref(),
@@ -194,7 +194,7 @@ impl Deployment {
     }
 
     pub fn provider(&self) -> &str {
-        self.served().provider.unwrap_or("openai")
+        self.served_model().provider.unwrap_or("openai")
     }
 
     /// A numeric `litellm_params` value, as `simple_shuffle._metric_weight` reads it.
@@ -517,7 +517,7 @@ impl Registry {
         let mut host = HostIndexes::default();
         for (position, deployment) in deployments.iter().enumerate() {
             let record = deployment.record();
-            host.added(
+            host.index_added_deployment(
                 record.as_object().expect("a record is an object"),
                 position,
                 false,
@@ -617,15 +617,15 @@ impl Registry {
         let mut deployments = match &changes.replace {
             Some(specs) => specs
                 .iter()
-                .map(|spec| self.carried(spec.clone()).map(Arc::new))
+                .map(|spec| self.build_deployment(spec.clone()).map(Arc::new))
                 .collect::<Result<Vec<_>, _>>()?,
             None => self.deployments.clone(),
         };
         for spec in &changes.appends {
-            deployments.push(Arc::new(self.carried(spec.clone())?));
+            deployments.push(Arc::new(self.build_deployment(spec.clone())?));
         }
         for spec in &changes.upserts {
-            let deployment = self.carried(spec.clone())?;
+            let deployment = self.build_deployment(spec.clone())?;
             deployments.retain(|existing| existing.id != deployment.id);
             deployments.push(Arc::new(deployment));
         }
@@ -636,7 +636,7 @@ impl Registry {
             && position < deployments.len()
         {
             deployments.remove(position);
-            host.removed(id, position)
+            host.update_deployment_indices_after_removal(id, position)
                 .map_err(|error| ConfigError::Removal(error.to_string()))?;
         }
         if let Some(write) = &changes.host_index {
@@ -673,7 +673,7 @@ impl Registry {
     /// The next registry for a build starting over (`set_model_list`): no deployments, and the
     /// indexes [`HostIndexes::reset`] clears cleared.
     #[must_use]
-    pub fn emptied(&self) -> Self {
+    pub fn to_empty(&self) -> Self {
         let mut host = HostIndexes::clone(&self.host);
         host.reset();
         Self {
@@ -696,7 +696,7 @@ impl Registry {
         install: crate::build::Install,
     ) -> Result<(), ConfigError> {
         if install == crate::build::Install::Upsert {
-            let id = self.carried(spec.clone())?.id;
+            let id = self.build_deployment(spec.clone())?.id;
             if self.by_id.contains_key(&id) {
                 *self = self.apply(
                     &ChangeSet {
@@ -715,10 +715,10 @@ impl Registry {
     /// own this way, so a list of n deployments builds in O(n) rather than reindexing per
     /// deployment.
     pub fn push_built(&mut self, spec: DeploymentSpec, add: bool) -> Result<(), ConfigError> {
-        let deployment = Arc::new(self.carried(spec)?);
+        let deployment = Arc::new(self.build_deployment(spec)?);
         let index = self.deployments.len();
         let record = deployment.record();
-        Arc::make_mut(&mut self.host).added(
+        Arc::make_mut(&mut self.host).index_added_deployment(
             record.as_object().expect("a record is an object"),
             index,
             add,
@@ -770,7 +770,7 @@ impl Registry {
     /// The deployment `spec` describes, keeping the provider the host resolved for the
     /// deployment it replaces (same id, same params) when the spec carries none: a host that
     /// hands back its whole list after a write does not resolve every provider again.
-    fn carried(&self, mut spec: DeploymentSpec) -> Result<Deployment, ConfigError> {
+    fn build_deployment(&self, mut spec: DeploymentSpec) -> Result<Deployment, ConfigError> {
         let deployment = Deployment::from_spec(spec.clone())?;
         if spec.provider.is_none()
             && let Some(previous) = self
@@ -830,7 +830,7 @@ impl Registry {
 
     /// `_core_deployments_named(name)`: the deployments the model-name index holds for `name`
     /// (whatever their own name), or `None` when it does not index the name.
-    pub(crate) fn named(&self, name: &str) -> Option<Vec<Arc<Deployment>>> {
+    pub(crate) fn core_deployments_named(&self, name: &str) -> Option<Vec<Arc<Deployment>>> {
         match self.overrides.as_ref().and_then(|o| o.model_name.as_ref()) {
             Some(index) => index.get(name).map(|indices| self.at(indices)),
             None => self.by_group.get(name).map(|indices| self.at(indices)),
@@ -1006,7 +1006,7 @@ impl Registry {
             .as_ref()
             .is_some_and(|o| o.model_name.is_some())
         {
-            return self.named(name).map(|deployments| {
+            return self.core_deployments_named(name).map(|deployments| {
                 deployments
                     .into_iter()
                     .filter(|d| d.model_name == name)
@@ -1381,7 +1381,7 @@ mod tests {
             ..spec("group", params, json!({"id": "1"}))
         })
         .unwrap();
-        let served = deployment.served();
+        let served = deployment.served_model();
         assert_eq!((served.provider, served.model), expected);
         assert_eq!(deployment.provider(), expected.0.unwrap_or("openai"));
     }

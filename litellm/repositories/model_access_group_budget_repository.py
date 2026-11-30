@@ -23,9 +23,9 @@ class ModelAccessGroupBudgetRepository(PrismaTableRepository["prisma_models.Lite
 
     async def names(self, limit: int) -> tuple[str, ...]:
         """Up to ``limit`` names of the groups that have a budget row, read by the Rust repository."""
-        return tuple(await rust_database.required_repository(RustModelAccessGroupRepository).names(limit))
+        return tuple(await rust_database.required_repository(RustModelAccessGroupRepository).find_names(limit))
 
     async def budgets_for_auth(self, names: Sequence[str]) -> tuple[ModelAccessGroupBudgetForAuth, ...]:
         """The budget rows of ``names`` that exist, read by the Rust repository."""
-        rows: Final = await rust_database.required_repository(RustModelAccessGroupRepository).budgets(list(names))
+        rows: Final = await rust_database.required_repository(RustModelAccessGroupRepository).find_budgets(list(names))
         return tuple(ModelAccessGroupBudgetForAuth(*row) for row in rows)

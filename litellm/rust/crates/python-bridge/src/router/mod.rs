@@ -129,7 +129,7 @@ impl From<&Error> for ErrorKind {
 
 fn config_error_to_pyerr(error: config::Error) -> PyErr {
     let message = Report::new(&error).to_string();
-    if error.declined() {
+    if error.is_declined() {
         RustBridgeDeclined::new_err(message)
     } else {
         PyValueError::new_err(message)
@@ -799,7 +799,7 @@ impl RouterCoreHandle {
         let registry = self.router.registry();
         registry
             .host_indexes()
-            .named(name)
+            .name_entry(name)
             .map(|held| to_py(py, held).map(|value| value.into_bound(py)))
             .transpose()
     }

@@ -55,7 +55,7 @@ pub struct SeedLocks<'a> {
 impl SeedLocks<'_> {
     /// Whether another seed held one of the locks first, so a counter may have been seeded since
     /// the caller last read it.
-    pub fn waited(&self) -> bool {
+    pub fn has_waited(&self) -> bool {
         self.waited
     }
 }
@@ -89,7 +89,7 @@ impl SpendCounters {
     }
 
     /// Locks `counters` against another seed in this process, as `SpendCounterReseed.coalesced`
-    /// does around its DB read. When [`SeedLocks::waited`], the caller reads the counters again, so
+    /// does around its DB read. When [`SeedLocks::has_waited`], the caller reads the counters again, so
     /// a counter another task seeded meanwhile is not read from the DB twice; an uncontended seed
     /// skips that read. Stripes are taken in index order, so two callers locking overlapping sets
     /// never wait on each other.
@@ -303,7 +303,7 @@ impl SpendCounters {
             .any(|(counter, _)| matches!(counter, SpendCounter::Committed(_)));
         let mirror = async move {
             for (counter, total) in declared {
-                match total.settled().await {
+                match total.await_reply().await {
                     Ok(total) => {
                         if let Err(error) =
                             store

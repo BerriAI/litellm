@@ -351,7 +351,7 @@ class RedisHealth:
 
     def failed(self, settles: "RedisBreaker | RustAdmission", exc: BaseException) -> None:
         timeout: Final = is_redis_timeout_failure(exc)
-        settles.failed(timeout)
+        settles.record_failure(timeout)
         self.service_logger.redis_breaker_hook(
             transitions_to=None, failure_class="timeout" if timeout else "connectivity"
         )
@@ -520,7 +520,7 @@ def _exit_circuit_breaker(admission: _BreakerAdmission | None) -> None:
     """
     if admission is None or _swallowed_redis_failures.get() != admission.swallowed_before:
         return
-    admission.admission.succeeded()
+    admission.admission.record_success()
 
 
 async def _run_under_circuit_breaker(
@@ -664,7 +664,7 @@ class RedisCache(BaseCache):
         self._health: Final = (
             None
             if breaker_config is None
-            else RedisHealth(RedisBreaker.shared(store_kwargs, breaker_config), self.service_logger_obj)
+            else RedisHealth(RedisBreaker.for_server(store_kwargs, breaker_config), self.service_logger_obj)
         )
         if self._health is not None:
             self._health.service_logger.redis_breaker_hook(transitions_to=None, failure_class=None)

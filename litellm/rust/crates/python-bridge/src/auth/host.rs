@@ -126,7 +126,7 @@ pub(crate) struct Delegation {
     pub(crate) allowed_team_ids: Option<Vec<String>>,
 }
 
-fn owned(text: Option<&str>) -> Option<String> {
+fn to_owned_text(text: Option<&str>) -> Option<String> {
     text.map(str::to_owned)
 }
 
@@ -409,7 +409,7 @@ impl AuthHost for PythonAuthHost {
         unread: Option<&Token>,
         end_user_id: Option<&str>,
     ) -> Result<(), Error> {
-        let (token, end_user_id) = (unread.cloned(), owned(end_user_id));
+        let (token, end_user_id) = (unread.cloned(), to_owned_text(end_user_id));
         self.call_host(|reply| AuthHostCall::PrefetchIdentity {
             token,
             end_user_id,
@@ -418,7 +418,7 @@ impl AuthHost for PythonAuthHost {
         .await
     }
     async fn find_end_user(&self, end_user_id: Option<&str>) -> Result<PyRow, Error> {
-        let end_user_id = owned(end_user_id);
+        let end_user_id = to_owned_text(end_user_id);
         self.call_host(|reply| AuthHostCall::EndUser { end_user_id, reply })
             .await?
             .map_err(Error::from)
@@ -527,7 +527,7 @@ impl AuthHost for PythonAuthHost {
         user_id: &str,
         team_id: Option<&str>,
     ) -> Result<(), Error> {
-        let (user, user_id, team_id) = (user.clone(), user_id.to_owned(), owned(team_id));
+        let (user, user_id, team_id) = (user.clone(), user_id.to_owned(), to_owned_text(team_id));
         self.call_host(|reply| AuthHostCall::JwtUserModelBudget {
             user,
             user_id,
@@ -685,7 +685,7 @@ impl AuthHost for PythonAuthHost {
         lookup: &UserLookup<'_>,
         team_id: Option<&str>,
     ) -> Result<IdentityRead<PyRows>, Error> {
-        let (lookup, team_id) = (Box::new(Lookup::from(lookup)), owned(team_id));
+        let (lookup, team_id) = (Box::new(Lookup::from(lookup)), to_owned_text(team_id));
         self.call_host(|reply| AuthHostCall::ResolveUserIdentity {
             lookup,
             team_id,
@@ -751,7 +751,7 @@ impl AuthHost for PythonAuthHost {
         let (claim_field, claim_value, issuer) = (
             claim_field.to_owned(),
             claim_value.to_owned(),
-            owned(issuer),
+            to_owned_text(issuer),
         );
         self.call_host(|reply| AuthHostCall::KeyMappingHash {
             claim_field,
@@ -771,7 +771,7 @@ impl AuthHost for PythonAuthHost {
         user_id: &str,
         team_id: Option<&str>,
     ) -> Result<Option<KeyHash>, Error> {
-        let (user_id, team_id) = (user_id.to_owned(), owned(team_id));
+        let (user_id, team_id) = (user_id.to_owned(), to_owned_text(team_id));
         self.call_host(|reply| AuthHostCall::ReusableKeyHash {
             user_id,
             team_id,
@@ -783,13 +783,13 @@ impl AuthHost for PythonAuthHost {
         let row = Box::new(MappingRow {
             claim_field: row.claim_field.to_owned(),
             claim_value: row.claim_value.to_owned(),
-            issuer: owned(row.issuer),
+            issuer: to_owned_text(row.issuer),
             behavior: row.behavior.into(),
             existing_hash: row.existing_hash.cloned(),
-            team_id: owned(row.team_id),
-            user_id: owned(row.user_id),
-            org_id: owned(row.org_id),
-            agent_id: owned(row.agent_id),
+            team_id: to_owned_text(row.team_id),
+            user_id: to_owned_text(row.user_id),
+            org_id: to_owned_text(row.org_id),
+            agent_id: to_owned_text(row.agent_id),
         });
         self.call_host(|reply| AuthHostCall::CreateKeyMapping { row, reply })
             .await
@@ -821,9 +821,9 @@ impl AuthHost for PythonAuthHost {
         delegated: &DelegatedTeam<'_>,
     ) -> Result<Option<String>, Error> {
         let delegation = Box::new(Delegation {
-            user_id: owned(delegated.user_id),
+            user_id: to_owned_text(delegated.user_id),
             agent_id: delegated.agent_id.to_owned(),
-            team_id: owned(delegated.team_id),
+            team_id: to_owned_text(delegated.team_id),
             explicit_team: delegated.explicit_team,
             allowed_team_ids: delegated
                 .allowed_team_ids
