@@ -20,8 +20,8 @@ use litellm_repositories::{Database, GatewayRequestRepository};
 use tokio::runtime::Handle;
 
 use crate::{
-    Error, FlushSupervisor, Gateway, Inference, KeyLimiter, McpServers, RedisClients, Resources,
-    SpendLog,
+    Error, FlushSupervisor, Gateway, Inference, KeyLimiter, McpServers, Metrics, RedisClients,
+    Resources, SpendLog,
     callbacks::parallel_request_limiter,
     db,
     gateway_requests::GatewayRequests,
@@ -67,6 +67,9 @@ pub struct AppState {
     /// The gateway request counts the request volume middleware records. `None` without a
     /// database.
     pub gateway_requests: Option<Arc<GatewayRequests>>,
+    /// The Prometheus logger's metrics, kept for the life of the process so a reload keeps every
+    /// series.
+    pub metrics: Arc<Metrics>,
     /// The job that writes `gateway_requests` every `PROXY_BATCH_WRITE_AT` seconds.
     pub gateway_requests_flush: Option<Arc<PeriodicJob>>,
     /// The last flushes of the callbacks of each config this state's lineage replaced.
@@ -105,6 +108,7 @@ impl AppState {
             ))
         });
         let flushes = FlushSupervisor::default();
+        let metrics = Metrics::new(&*resources.environment, &variables)?;
         let mcp_servers = match &connected {
             Some((_, repositories)) => {
                 Box::pin(McpServers::read(
@@ -128,6 +132,7 @@ impl AppState {
             counters.clone(),
             spend_logs.as_deref(),
             &flushes,
+            Some(&metrics),
         )
         .await?;
         let (database, connected) = connected
@@ -170,6 +175,7 @@ impl AppState {
             gateway_requests_flush,
             flushes,
             mcp_servers,
+            metrics,
         })
     }
 
@@ -198,6 +204,7 @@ impl AppState {
             self.counters.clone(),
             self.spend_logs.as_deref(),
             &self.flushes,
+            Some(&self.metrics),
         )
         .await?;
         if let Some(auth_store) = &self.auth_store {
