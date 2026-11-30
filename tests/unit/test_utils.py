@@ -1061,6 +1061,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "cache_read_input_audio_token_cost": {"type": "number"},
             "cache_read_input_audio_token_cost_batches": {"type": "number"},
             "cache_read_input_image_token_cost_batches": {"type": "number"},
+            "cache_read_input_image_token_cost_priority": {"type": "number"},
             "cache_read_input_audio_token_cost_flex": {"type": "number"},
             "cache_read_input_audio_token_cost_priority": {"type": "number"},
             "cache_read_input_image_token_cost": {"type": "number"},
@@ -1133,6 +1134,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "input_cost_per_token_above_128k_tokens": {"type": "number"},
             "input_cost_per_audio_token_batches": {"type": "number"},
             "input_cost_per_image_token_batches": {"type": "number"},
+            "input_cost_per_image_token_priority": {"type": "number"},
             "input_cost_per_token_batches": {"type": "number"},
             "input_cost_per_video_token_batches": {"type": "number"},
             "input_cost_per_token_cache_hit": {"type": "number"},
@@ -1193,6 +1195,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "output_cost_per_billable_unit": {"type": "number"},
             "output_cost_per_image_token": {"type": "number"},
             "output_cost_per_image_token_batches": {"type": "number"},
+            "output_cost_per_image_token_flex": {"type": "number"},
             "output_cost_per_image_token_priority": {"type": "number"},
             "output_cost_per_video_token": {"type": "number"},
             "output_cost_per_pixel": {"type": "number"},
@@ -1329,6 +1332,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             },
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
+            "supports_all_json_schema_keywords": {"type": "boolean"},
             "tpm": {"type": "number"},
             "supported_endpoints": {
                 "type": "array",
@@ -1527,6 +1531,7 @@ def test_cost_map_schema_accepts_vertex_modality_and_context_tiers() -> None:
         "input_cost_per_audio_token_above_200k_tokens_batches": 8e-6,
         "output_cost_per_image_token_priority": 9e-6,
         "output_cost_per_image_token_batches": 10e-6,
+        "output_cost_per_image_token_flex": 11e-6,
     }
 
     assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"synthetic-vertex-tier-model": row})
