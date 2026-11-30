@@ -23,6 +23,25 @@ pub struct UserHeaderMapping {
     pub litellm_user_role: LitellmRole,
 }
 
+fn cost_discounts<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, f64)>, D::Error> {
+    use litellm_python_compat::Value as Python;
+    let Some(Python::Dict(entries)) = Option::<Python>::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|(key, fraction)| match key {
+            Python::Str(key) => Some((
+                key,
+                lax_float(&fraction).filter(|fraction| fraction.is_finite())?,
+            )),
+            _ => None,
+        })
+        .collect())
+}
+
 fn user_header_mappings<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Box<[UserHeaderMapping]>, D::Error> {
@@ -339,6 +358,11 @@ pub struct LiteLlmSettings {
     #[serde_as(as = "Option<Map<_, _>>")]
     pub priority_reservation: Option<Vec<(String, PriorityReservation)>>,
     pub priority_reservation_settings: Option<PriorityReservationSettings>,
+    /// The fraction each `<provider>` or `<provider>/<model pattern>` key takes off a call's cost,
+    /// in the order written, which breaks a tie between two patterns. A value `float()` does not
+    /// read or reads as NaN or an infinity is no discount, and so is a setting that is no mapping.
+    #[serde(deserialize_with = "cost_discounts")]
+    pub cost_discount_config: Vec<(String, f64)>,
     #[serde(flatten)]
     pub additional_fields: AdditionalFields,
 }
@@ -350,7 +374,38 @@ mod tests {
     use std::{num::NonZeroUsize, time::Duration};
 
     use super::{GeneralSettings, LiteLlmSettings, RetentionPeriod};
-    use crate::{JwtAuthSettings, RouteList};
+    use crate::{Config, JwtAuthSettings, RouteList};
+
+    #[rstest]
+    #[case::fractions_in_the_order_written(
+        r#"{vertex_ai: 0.1, "anthropic/claude-*": 0.2, anthropic: 0.05}"#,
+        &[("vertex_ai", 0.1), ("anthropic/claude-*", 0.2), ("anthropic", 0.05)]
+    )]
+    #[case::a_fraction_written_as_text(r#"{anthropic: "0.25"}"#, &[("anthropic", 0.25)])]
+    #[case::a_value_float_does_not_read("{anthropic: x.xx, openai: 0.1}", &[("openai", 0.1)])]
+    #[case::a_fraction_that_is_not_finite(
+        r#"{anthropic: .nan, vertex_ai: .inf, bedrock: -.inf, azure: "nan", openai: 0.1}"#,
+        &[("openai", 0.1)]
+    )]
+    #[case::no_mapping("[anthropic]", &[])]
+    #[case::null("null", &[])]
+    fn cost_discount_config_keeps_the_fractions_a_call_can_be_discounted_by(
+        #[case] written: &str,
+        #[case] expected: &[(&str, f64)],
+    ) {
+        let config = Config::from_yaml(&format!(
+            "litellm_settings:\n  cost_discount_config: {written}\n"
+        ))
+        .unwrap();
+
+        assert_eq!(
+            config.litellm_settings.cost_discount_config,
+            expected
+                .iter()
+                .map(|(key, fraction)| ((*key).to_owned(), *fraction))
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[rstest]
     fn general_settings_keep_written_values_and_nulls() {

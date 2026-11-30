@@ -46,6 +46,7 @@ litellm-error.workspace = true
 litellm-auth = { workspace = true, features = ["aws", "gcp"] }
 litellm-auth-aws.workspace = true
 litellm-circuit-breaker.workspace = true
+litellm-cost.workspace = true
 litellm-redis-client.workspace = true
 litellm-redis-store.workspace = true
 litellm-callbacks-parallel-request-limiter.workspace = true
