@@ -768,7 +768,6 @@ async def _raised_by_prisma_http(error: Exception) -> Exception:
 
 
 async def _timed_out_waiting_on_prisma_http() -> Exception:
-    """What ``asyncio.wait_for`` raises around a database call that never answers."""
     sent: Final = asyncio.Event()
 
     async def hang(request: httpx.Request) -> httpx.Response:
@@ -864,8 +863,6 @@ async def _timed_out_outside_the_database() -> Exception:
 async def test_otel_unhandled_exception_handler_answers_a_failure_outside_the_database_with_500(
     failure: str, wrapped: bool, tmp_path
 ):
-    """An OSError, a timeout or an httpx transport error that no database call
-    raised is not an outage of the database."""
     if failure == "missing_file":
         raised = _raised_by_the_filesystem(str(tmp_path / "missing-logo.png"))
     elif failure == "permission":
