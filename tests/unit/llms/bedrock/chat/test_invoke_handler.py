@@ -1352,6 +1352,23 @@ def _pixtral_stream_chunk(
     }
 
 
+def _stream_mistral_invoke_events(
+    model: str, events: tuple[Mapping[str, object], ...]
+) -> tuple[ModelResponseStream, ...]:
+    event_stream_body: Final = b"".join(_bedrock_event_stream_frame(event) for event in events)
+    transport: Final = httpx.MockTransport(
+        lambda request: httpx.Response(200, content=event_stream_body, headers=_event_stream_headers())
+    )
+    stream: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Say hi in one word."}],
+        stream=True,
+        stream_options={"include_usage": True},
+        client=HTTPHandler(client=httpx.Client(transport=transport)),
+    )
+    return tuple(stream)
+
+
 @pytest.mark.parametrize(
     ("model", "events", "expected_text", "expected_finish_reason", "expected_usage"),
     [
@@ -1392,6 +1409,47 @@ def _pixtral_stream_chunk(
             (17, 64, 81),
             id="pixtral-large-chat-completion-chunks",
         ),
+        pytest.param(
+            "bedrock/invoke/mistral.mistral-large-2407-v1:0",
+            (
+                {
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "Hi."},
+                            "finish_reason": "length",
+                            "stop_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 17, "total_tokens": 81, "completion_tokens": 64},
+                },
+            ),
+            "Hi.",
+            "length",
+            (17, 64, 81),
+            id="finish-reason-wins-over-stop-reason",
+        ),
+        pytest.param(
+            "bedrock/invoke/mistral.mistral-large-2407-v1:0",
+            (
+                {
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi."}]},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 17, "total_tokens": 19, "completion_tokens": 2},
+                },
+            ),
+            "",
+            "stop",
+            (17, 2, 19),
+            id="list-content-keeps-finish-reason-and-usage",
+        ),
     ],
 )
 def test_mistral_chat_completion_invoke_stream_yields_text_finish_reason_and_usage(
@@ -1402,27 +1460,51 @@ def test_mistral_chat_completion_invoke_stream_yields_text_finish_reason_and_usa
     expected_finish_reason: str,
     expected_usage: tuple[int, int, int],
 ) -> None:
-    event_stream_body: Final = b"".join(_bedrock_event_stream_frame(event) for event in events)
-    transport: Final = httpx.MockTransport(
-        lambda request: httpx.Response(200, content=event_stream_body, headers=_event_stream_headers())
-    )
-    stream: Final = litellm.completion(
-        model=model,
-        messages=[{"role": "user", "content": "Say hi in one word."}],
-        stream=True,
-        stream_options={"include_usage": True},
-        client=HTTPHandler(client=httpx.Client(transport=transport)),
-    )
-    chunks: Final = tuple(stream)
+    chunks: Final = _stream_mistral_invoke_events(model, events)
+    choices: Final = tuple(itertools.chain.from_iterable(chunk.choices for chunk in chunks))
 
-    assert "".join(choice.delta.content or "" for chunk in chunks for choice in chunk.choices) == expected_text
-    assert [choice.finish_reason for chunk in chunks for choice in chunk.choices if choice.finish_reason] == [
-        expected_finish_reason
-    ]
+    assert "".join(choice.delta.content or "" for choice in choices) == expected_text
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == [expected_finish_reason]
     usages: Final = tuple(chunk.usage for chunk in chunks if getattr(chunk, "usage", None) is not None)
     assert [(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) for usage in usages] == [
         expected_usage
     ]
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param(
+            (
+                {
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 17, "completion_tokens": 2},
+                },
+            ),
+            id="usage-without-total-tokens",
+        ),
+        pytest.param(
+            (
+                _pixtral_stream_chunk("Hi.", stop_reason="stop"),
+                {
+                    "object": "chat.completion.chunk",
+                    "choices": [],
+                    "usage": {"prompt_tokens": 17, "total_tokens": 19, "completion_tokens": 2},
+                },
+            ),
+            id="trailing-chunk-with-empty-choices",
+        ),
+    ],
+)
+def test_mistral_chat_completion_invoke_stream_keeps_text_when_usage_or_choices_are_malformed(
+    _aws_test_credentials: None, events: tuple[Mapping[str, object], ...]
+) -> None:
+    chunks: Final = _stream_mistral_invoke_events("bedrock/invoke/mistral.mistral-large-2407-v1:0", events)
+    choices: Final = tuple(itertools.chain.from_iterable(chunk.choices for chunk in chunks))
+
+    assert "".join(choice.delta.content or "" for choice in choices) == "Hi."
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["stop"]
 
 
 def test_converse_streaming_tool_call_arguments_are_valid_json(

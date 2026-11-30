@@ -89,7 +89,7 @@ NOVA_INVOKE_STREAM_EVENT_PAYLOAD: Final = TypeAdapter(dict[str, object])
 class _MistralInvokeChatMessage(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    content: str | None = None
+    content: Annotated[str | object, Field(union_mode="left_to_right")] = None
 
 
 class _MistralInvokeChatChoice(BaseModel):
@@ -112,7 +112,7 @@ class _MistralInvokeChatEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     choices: Annotated[tuple[_MistralInvokeChatChoice, ...], Field(min_length=1)]
-    usage: _MistralInvokeChatUsage | None = None
+    usage: Annotated[_MistralInvokeChatUsage | object, Field(union_mode="left_to_right")] = None
 
 
 _MISTRAL_INVOKE_CHAT_EVENT_OR_OTHER: Final[TypeAdapter[_MistralInvokeChatEvent | Mapping[str, object]]] = TypeAdapter(
@@ -124,7 +124,7 @@ def _mistral_invoke_chat_chunk(event: _MistralInvokeChatEvent) -> GChunk:
     choice: Final = event.choices[0]
     finish_reason: Final = choice.finish_reason or choice.stop_reason
     return GChunk(
-        text=choice.message.content or "",
+        text=choice.message.content if isinstance(choice.message.content, str) else "",
         is_finished=finish_reason is not None,
         finish_reason=finish_reason or "",
         usage=(
@@ -133,7 +133,7 @@ def _mistral_invoke_chat_chunk(event: _MistralInvokeChatEvent) -> GChunk:
                 completion_tokens=event.usage.completion_tokens,
                 total_tokens=event.usage.total_tokens,
             )
-            if event.usage is not None
+            if isinstance(event.usage, _MistralInvokeChatUsage)
             else None
         ),
         index=0,
