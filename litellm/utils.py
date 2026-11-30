@@ -1320,6 +1320,13 @@ def _is_converted_stream_result(result: object) -> bool:
     return isinstance(result, (CustomStreamWrapper, BaseResponsesAPIStreamingIterator))
 
 
+def _bind_stream_deployment_failure_hook(result: object, request_data: Mapping[str, object], call_type: str) -> None:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    if isinstance(result, CustomStreamWrapper):
+        result.bind_deployment_failure_hook(request_data, call_type)
+
+
 async def _run_success_deployment_hook_on_converted_chat_stream(
     result: object, request_data: dict[str, object], call_type: str
 ) -> None:
@@ -2583,6 +2590,11 @@ def client(original_function):
                 raise
             end_time = datetime.datetime.now()
             if _returns_requested_stream(kwargs, call_type, result) or _is_converted_stream_result(result):
+                if call_type == CallTypes.completion.value:
+                    stream_request: Final = cast(Mapping[str, object], kwargs)  # cast-ok: Python keyword arguments
+                    if stream_request.get("acompletion") is not True:
+                        stream_result: Final = cast(object, result)  # cast-ok: untyped decorator result
+                        _bind_stream_deployment_failure_hook(stream_result, stream_request, call_type)
                 if "complete_response" in kwargs and kwargs["complete_response"] is True:
                     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
@@ -2907,6 +2919,12 @@ def client(original_function):
 
             streaming_requested: Final = _returns_requested_stream(kwargs, call_type, result)
             if streaming_requested or _is_converted_stream_result(result):
+                if call_type == CallTypes.acompletion.value:
+                    stream_result: Final = cast(object, result)  # cast-ok: untyped decorator result
+                    stream_request: Final = cast(  # cast-ok: the kwargs passed to the deployment
+                        Mapping[str, object], call_kwargs
+                    )
+                    _bind_stream_deployment_failure_hook(stream_result, stream_request, call_type)
                 logging_obj.stream = True
                 logging_obj.model_call_details["stream"] = True
                 if not streaming_requested:

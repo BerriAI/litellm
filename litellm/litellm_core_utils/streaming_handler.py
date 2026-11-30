@@ -9,6 +9,7 @@ import threading
 import time
 import traceback
 from collections.abc import AsyncIterator, Callable, Container, Iterable, Iterator, Mapping, Sequence, Sized
+from contextvars import copy_context
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
@@ -31,7 +32,7 @@ from litellm.constants import (
     VLLM_FINISH_CHOICE_FIELDS,
 )
 from litellm.integrations.agent_tracing import is_agent_tracing_active
-from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.asyncify import asyncify, run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
     FinishEvidence,
@@ -701,6 +702,39 @@ class CustomStreamWrapper:
         }
 
         self._post_streaming_hooks: list | None = None
+        self._deployment_failure_context: tuple[Mapping[str, object], str] | None = None
+        self._deployment_failure_reported = False
+
+    def bind_deployment_failure_hook(self, request_data: Mapping[str, object], call_type: str) -> None:
+        if self._deployment_failure_context is None:
+            self._deployment_failure_context = (MappingProxyType(dict(request_data)), call_type)
+
+    async def _report_deployment_failure(self, error: Exception) -> None:
+        from litellm.exceptions import MidStreamFallbackError
+        from litellm.utils import async_post_call_failure_deployment_hook
+
+        ctx: Final = self._deployment_failure_context
+        if ctx is None or self._deployment_failure_reported:
+            return
+        self._deployment_failure_reported = True
+        request_data, call_type = ctx
+        cause: Final = error.original_exception if isinstance(error, MidStreamFallbackError) else None
+        try:
+            await async_post_call_failure_deployment_hook(request_data, cause or error, call_type, include_v2=True)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as hook_error:  # noqa: BLE001  # the deployment error must still reach the consumer
+            verbose_logger.debug("Error in streamed deployment failure hook: %s", hook_error)
+
+    def _report_deployment_failure_sync(self, error: Exception) -> None:
+        if self._deployment_failure_context is None or self._deployment_failure_reported:
+            return
+        context: Final = copy_context()
+
+        async def report() -> None:
+            await context.run(asyncio.create_task, self._report_deployment_failure(error))
+
+        run_async_function(report)
 
     def _check_max_streaming_duration(self) -> None:
         """Raise litellm.Timeout if the stream has exceeded LITELLM_MAX_STREAMING_DURATION_SECONDS."""
@@ -2816,7 +2850,11 @@ class CustomStreamWrapper:
             try:
                 self.completion_stream = self.make_call(client=litellm.module_level_client)
             except (BaseLLMException, httpx.HTTPError) as e:
-                self._raise_open_error(e)
+                try:
+                    self._raise_open_error(e)
+                except Exception as mapped:
+                    self._report_deployment_failure_sync(mapped)
+                    raise
             self._stream_iter = self.completion_stream.__iter__()
 
         return self.completion_stream
@@ -2827,7 +2865,11 @@ class CustomStreamWrapper:
             try:
                 self.completion_stream = await self.make_call(client=litellm.module_level_aclient)
             except (BaseLLMException, httpx.HTTPError) as e:
-                self._raise_open_error(e)
+                try:
+                    self._raise_open_error(e)
+                except Exception as mapped:
+                    await self._report_deployment_failure(mapped)
+                    raise
             self._stream_iter = self.completion_stream.__aiter__()
 
         return self.completion_stream
@@ -2921,7 +2963,7 @@ class CustomStreamWrapper:
         except (StopAsyncIteration, StopIteration):
             if self._should_fail_on_clean_eof():
                 await self.aclose()
-                self._log_stream_failure_and_raise(self._stream_eof_error())
+                await self._log_async_stream_failure_and_raise(self._stream_eof_error())
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except httpx.TimeoutException as e:  # if httpx read timeout error occues
             traceback_exception = traceback.format_exc()
@@ -2929,11 +2971,11 @@ class CustomStreamWrapper:
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
             self._dispatch_stream_failure(e, traceback_exception)
             await self.aclose()
-            self._handle_stream_fallback_error(e)
+            await self._raise_async_stream_failure(e)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
             if self.received_finish_reason is None:
                 await self.aclose()
-                self._log_stream_failure_and_raise(e)
+                await self._log_async_stream_failure_and_raise(e)
             verbose_logger.warning(
                 "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
                 self.custom_llm_provider,
@@ -2944,7 +2986,7 @@ class CustomStreamWrapper:
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
             await self.aclose()
-            self._log_stream_failure_and_raise(e)
+            await self._log_async_stream_failure_and_raise(e)
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
         from litellm.responses.streaming_iterator import spawn_logging_task
@@ -3043,6 +3085,16 @@ class CustomStreamWrapper:
         surfaced_error: Final = self._surfaced_error(e)
         self._dispatch_stream_failure(surfaced_error, traceback.format_exc())
         self._handle_stream_fallback_error(surfaced_error)
+
+    async def _log_async_stream_failure_and_raise(self, e: Exception) -> NoReturn:
+        surfaced_error: Final = self._surfaced_error(e)
+        self._dispatch_stream_failure(surfaced_error, traceback.format_exc())
+        await self._raise_async_stream_failure(surfaced_error)
+
+    async def _raise_async_stream_failure(self, e: Exception) -> NoReturn:
+        error: Final = self._stream_fallback_exception(e)
+        await self._report_deployment_failure(error)
+        raise error
 
     def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
         self._record_partial_usage_for_failure()
@@ -3178,6 +3230,11 @@ class CustomStreamWrapper:
         )
 
     def _handle_stream_fallback_error(self, e: Exception) -> "NoReturn":
+        error: Final = self._stream_fallback_exception(e)
+        self._report_deployment_failure_sync(error)
+        raise error
+
+    def _stream_fallback_exception(self, e: Exception) -> Exception:
         """
         Common error handling for both __next__ and __anext__.
 
@@ -3202,8 +3259,8 @@ class CustomStreamWrapper:
         if isinstance(e, MidStreamFallbackError):
             self._restore_consumer_correlation_context()
             if e.original_exception is None:
-                raise e
-            raise MidStreamFallbackError(
+                return e
+            return MidStreamFallbackError(
                 message=str(e.original_exception),
                 model=self.model,
                 llm_provider=self.custom_llm_provider or "anthropic",
@@ -3256,9 +3313,9 @@ class CustomStreamWrapper:
         if not _is_transport_timeout(e) and (
             _skips_stream_fallback(mapped_status_code) or _skips_stream_fallback(original_status_code)
         ):
-            raise mapped_exception
+            return mapped_exception
 
-        raise MidStreamFallbackError(
+        return MidStreamFallbackError(
             message=str(mapped_exception),
             model=self.model,
             llm_provider=self.custom_llm_provider or "anthropic",

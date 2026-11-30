@@ -27,6 +27,16 @@ from litellm import verbose_logger
 from litellm._logging import session_id_var, trace_id_var
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import (
+    Activation,
+    CallContext,
+    CustomLoggerV2,
+    Hook,
+    RequestSelection,
+    Selection,
+    on,
+)
+from litellm.integrations.custom_logger_v2.host import request_scope
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
@@ -1790,6 +1800,84 @@ def _aborted_stream_wrapper(transport: str, client: OpenAI | AsyncOpenAI, loggin
         request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
     )
     return _chat_stream_wrapper(transport, raw_response, client, logging_obj)
+
+
+class _RequestSelectedFailureProbe(CustomLoggerV2):
+    selection = Selection("stream-failure-probe", activation=Activation.opt_in)
+
+    def __init__(self, selected: queue.SimpleQueue[None]) -> None:
+        self.selected: Final = selected
+
+    @on(Hook.post_deployment_failure, may_abort=True)
+    async def record(self, view: object, ctx: CallContext[object]) -> None:
+        self.selected.put(None)
+
+
+@pytest.mark.parametrize("async_stream", [False, True], ids=["sync", "async"])
+async def test_stream_failure_hook_gets_the_attempt_and_mapped_error(
+    async_stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = "gpt-4o"
+    messages: Final = [{"role": "user", "content": "Start the answer"}]
+    recorded: queue.SimpleQueue[tuple[object, ...]] = queue.SimpleQueue()
+    selected: queue.SimpleQueue[None] = queue.SimpleQueue()
+
+    class Probe(CustomLogger):
+        async def async_post_call_failure_deployment_hook(
+            self, request_data, exception, call_type, fallback_depth=None
+        ) -> None:
+            recorded.put(
+                (request_data["messages"], request_data["model_info"], type(exception), call_type, fallback_depth)
+            )
+
+    monkeypatch.setattr(litellm, "callbacks", [Probe(), _RequestSelectedFailureProbe(selected)])
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    frames: Final = (
+        {
+            "id": "chatcmpl-partial",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+        }
+        for delta, reason in (({"role": "assistant", "content": "Partial answer"}, None), ({}, "abort"))
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.post("https://provider.example/v1/chat/completions").respond(
+            200,
+            content="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames),
+            headers={"content-type": "text/event-stream"},
+        )
+        kwargs: Final = {
+            "model": f"openai/{model}",
+            "messages": messages,
+            "api_key": "synthetic-local-only",
+            "api_base": "https://provider.example/v1",
+            "stream": True,
+            "model_info": {"id": "fallback-deployment"},
+            "fallback_depth": 2,
+        }
+        response: Final = await litellm.acompletion(**kwargs) if async_stream else litellm.completion(**kwargs)
+        with (
+            request_scope(RequestSelection(requested=frozenset({"stream-failure-probe"}))),
+            pytest.raises(MidStreamFallbackError) as failed,
+        ):
+            _ = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert failed.value.generated_content == "Partial answer"
+    assert isinstance(failed.value.original_exception, litellm.InternalServerError)
+    assert not recorded.empty(), "The failed deployment did not report its streamed failure"
+    assert recorded.get_nowait() == (
+        messages,
+        {"id": "fallback-deployment"},
+        type(failed.value.original_exception),
+        "acompletion" if async_stream else "completion",
+        2,
+    )
+    assert recorded.empty(), "The failed deployment reported its failure more than once"
+    assert not selected.empty(), "The request-selected deployment callback was skipped"
+    assert selected.get_nowait() is None
+    assert selected.empty(), "The request-selected deployment callback fired more than once"
 
 
 def _transport_provider(transport: str) -> str:
