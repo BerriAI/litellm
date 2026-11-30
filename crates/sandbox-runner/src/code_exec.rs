@@ -5,7 +5,8 @@
 //! the network, runs only when the operator accepted that explicitly.
 
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use litellm_domain::sandbox::harness_wire::{
     session_instance_key,
 };
 use litellm_domain::sandbox::token::instance_key_digest;
+use nix::fcntl::OFlag;
 use nix::unistd::Pid;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -274,17 +276,37 @@ impl LocalCodeSandbox {
                     && files.len() < max_files
                     && total.saturating_add(usize::try_from(meta.len()).unwrap_or(usize::MAX))
                         <= MAX_OUTPUT_BYTES;
-                match std::fs::read(&path) {
-                    Ok(data) if fits => {
+                if !fits {
+                    refused.push(name);
+                    continue;
+                }
+                match read_regular_capped(&path, max_file_bytes) {
+                    Some(data) => {
                         total = total.saturating_add(data.len());
                         files.push((name, data));
                     }
-                    _ => refused.push(name),
+                    None => refused.push(name),
                 }
             }
         }
         (files, refused)
     }
+}
+
+pub fn read_regular_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .ok()?;
+    (u64::try_from(data.len()).ok()? <= max_bytes).then_some(data)
 }
 
 #[async_trait]

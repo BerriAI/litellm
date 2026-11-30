@@ -34,7 +34,7 @@ similar.workspace = true
 url.workspace = true
 hyper-util.workspace = true
 jiff.workspace = true
-nix = { version = "0.32", default-features = false, features = ["signal", "resource"] }
+nix = { version = "0.32", default-features = false, features = ["signal", "resource", "fs"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
