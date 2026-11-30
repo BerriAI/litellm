@@ -211,7 +211,7 @@ async fn redis_ttl(raw: &RedisClient, key: &str) -> Duration {
     remaining
 }
 
-/// The spellings `tests/unit/redis/stores/test_auth_cache.py` checks against `main`'s f-strings.
+/// The spellings `tests/unit/redis/stores/test_auth_cache.py` checks against Python's f-strings.
 #[rstest]
 #[case(AuthObject::Key(KEY_OBJECT.to_owned()), KEY_OBJECT)]
 #[case(AuthObject::User("user-1".to_owned()), "user-1")]
