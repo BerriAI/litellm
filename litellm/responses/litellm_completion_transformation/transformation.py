@@ -367,6 +367,9 @@ def _previous_response_refused(
 
 
 _TOOL_CALL_ITEM_TYPES: Final = frozenset({"function_call", "custom_tool_call"})
+_TOOL_CALL_OUTPUT_ITEM_TYPES: Final = frozenset(
+    {"function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"}
+)
 
 
 def _input_item_role(input_item: Mapping[str, object]) -> str:
@@ -385,8 +388,24 @@ def holds_an_earlier_reply(request_input: str | ResponseInputParam | None) -> bo
     return isinstance(request_input, list) and any(map(_is_earlier_reply, request_input))
 
 
+def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
+    item_type: Final = input_item.get("type")
+    if item_type in _TOOL_CALL_OUTPUT_ITEM_TYPES:
+        return True
+    return item_type in (None, "message") and input_item.get("role") != "assistant"
+
+
+def _is_client_tool_search_output(input_item: Mapping[str, object]) -> bool:
+    return input_item.get("type") == "tool_search_output" and input_item.get("execution") == "client"
+
+
 def _earlier_reply_count(input_items: Sequence[Mapping[str, object]]) -> int:
-    return sum(1 for is_reply, _ in groupby(input_items, key=_is_earlier_reply) if is_reply)
+    turn_items: Final = tuple(
+        item
+        for item in input_items
+        if _is_earlier_reply(item) or _starts_a_turn(item) or _is_client_tool_search_output(item)
+    )
+    return sum(1 for is_reply, _ in groupby(turn_items, key=_is_earlier_reply) if is_reply)
 
 
 def resent_reply_count(request_input: object) -> int | None:

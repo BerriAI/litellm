@@ -1141,6 +1141,63 @@ async def test_previous_response_on_turns_stored_redacted_refuses_input_with_few
     assert not route.called
 
 
+async def test_previous_response_on_turns_stored_redacted_refuses_one_reply_split_by_a_hosted_tool_search(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _two_turns_with_redacted(0, 1)
+    hosted_search: Final = {"call_id": "search_1", "execution": "server", "status": "completed"}
+    one_reply_with_a_hosted_search: Final = [
+        {"role": "user", "content": "Look up my code word."},
+        {"role": "assistant", "content": "Searching."},
+        {"type": "tool_search_call", "id": "tsc_1", **hosted_search},
+        {"type": "tool_search_output", "id": "tso_1", **hosted_search},
+        _CODE_WORD_LOOKUP,
+        _CODE_WORD_RESULT,
+    ]
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input=one_reply_with_a_hosted_search,
+                previous_response_id=_gemini_response_id(_TWO_TURNS[1]),
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
+
+
+async def test_previous_response_on_turns_stored_redacted_answers_two_replies_split_by_a_client_tool_search(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _two_turns_with_redacted(0, 1)
+    client_search: Final = {"call_id": "search_1", "execution": "client", "status": "completed"}
+    two_replies_around_a_client_search: Final = [
+        {"role": "user", "content": "My code word is PLUM-42. Search my notes, then reply with OK only."},
+        {"role": "assistant", "content": "Searching."},
+        {"type": "tool_search_call", "id": "tsc_1", **client_search},
+        {"type": "tool_search_output", "id": "tso_1", **client_search},
+        {"role": "assistant", "content": "OK"},
+        *_CODE_WORD_QUESTION,
+    ]
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=two_replies_around_a_client_search,
+            previous_response_id=_gemini_response_id(_TWO_TURNS[1]),
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
 async def test_previous_response_on_two_turns_stored_redacted_answers_from_both_turns_resent_in_input(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1968,6 +2025,39 @@ def test_cold_storage_turn_replays_a_long_call_under_the_shortened_name_its_prov
     stored_turn: Final = _kept_in_cold_storage(_long_function_call_turn())
 
     assert _replayed_call_names(stored_turn, _cold_storage_object(truncate_tool_name(LONG_FUNCTION))) == [
+        truncate_tool_name(LONG_FUNCTION)
+    ]
+
+
+async def test_cold_storage_resend_over_a_redacted_turn_replays_a_long_call_under_the_shortened_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "s3_v2")
+    developer_message: Final = {"role": "developer", "content": "Answer in French."}
+    resent_conversation: Final = (*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, *_FEW_SHOT_INPUT[:2])
+    stored: Final = _SpendLogTable(
+        (
+            _turn_stored_in_full(_TWO_TURNS[0], [developer_message], "Bonjour."),
+            _turn_stored_redacted(_TWO_TURNS[1], "Plan a Tokyo trip."),
+            _kept_in_cold_storage({**_long_function_call_turn(), "session_id": "redacted-session"}),
+        )
+    )
+
+    with (
+        patch.object(session_handler, "COLD_STORAGE_HANDLER") as cold_storage,
+        patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)),
+    ):
+        cold_storage.get_proxy_server_request_from_cold_storage_with_object_key = AsyncMock(
+            return_value=_cold_storage_object(truncate_tool_name(LONG_FUNCTION), resent_conversation)
+        )
+        session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            "long-function-turn"
+        )
+    replayed: Final = session["messages"][-1]
+
+    assert session["messages"][0] == developer_message
+    assert isinstance(replayed, Message)
+    assert [str(tool_call.function.name) for tool_call in replayed.tool_calls or []] == [
         truncate_tool_name(LONG_FUNCTION)
     ]
 

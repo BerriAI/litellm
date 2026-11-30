@@ -145,8 +145,12 @@ def _stored_responses_api_output(stored_response: object) -> ResponseInputParam 
             return None
 
 
+def _stored_input_key(proxy_server_request: Mapping[str, object]) -> str:
+    return "input" if proxy_server_request.get("input") else "messages"
+
+
 def _stored_input(proxy_server_request: Mapping[str, object]) -> object:
-    return proxy_server_request.get("input") or proxy_server_request.get("messages")
+    return proxy_server_request.get(_stored_input_key(proxy_server_request))
 
 
 def _replies_through(
@@ -214,7 +218,7 @@ def _replayed_request(
     stored_input: Final = as_object_list(_stored_input(proxy_server_request))
     if stored_input is None:
         return proxy_server_request
-    return {**proxy_server_request, "input": [*earlier_instructions, *stored_input]}
+    return {**proxy_server_request, _stored_input_key(proxy_server_request): [*earlier_instructions, *stored_input]}
 
 
 class ResponsesSessionHandler:
