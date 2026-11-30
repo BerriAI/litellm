@@ -56,6 +56,8 @@ pub enum AlertType {
     LicenseLapsed,
     LicenseClockRollback,
     LicenseFeatureBlocked,
+    LicenseFeatureSkipped,
+    LicenseUsageDrift,
     ScimChangeGuardTripped,
     RequestLogWriteFailing,
     BreakGlassUsed,
@@ -102,6 +104,8 @@ persisted_names!(AlertType, name, {
     LicenseLapsed => "license_lapsed",
     LicenseClockRollback => "license_clock_rollback",
     LicenseFeatureBlocked => "license_feature_blocked",
+    LicenseFeatureSkipped => "license_feature_skipped",
+    LicenseUsageDrift => "license_usage_drift",
     ScimChangeGuardTripped => "scim_change_guard_tripped",
     RequestLogWriteFailing => "request_log_write_failing",
     BreakGlassUsed => "break_glass_used",
@@ -112,7 +116,7 @@ persisted_names!(AlertType, name, {
 });
 
 impl AlertType {
-    pub const ALL: [AlertType; 43] = [
+    pub const ALL: [AlertType; 45] = [
         AlertType::LlmExceptions,
         AlertType::LlmTooSlow,
         AlertType::LlmRequestsHanging,
@@ -156,6 +160,8 @@ impl AlertType {
         AlertType::KekRotationBlocked,
         AlertType::UncertainBacklog,
         AlertType::OpsAlertChannelDown,
+        AlertType::LicenseFeatureSkipped,
+        AlertType::LicenseUsageDrift,
     ];
 
     /// The 27 types of the legacy system; the remainder is the `ops` group.
@@ -171,6 +177,8 @@ impl AlertType {
                 | AlertType::LicenseLapsed
                 | AlertType::LicenseClockRollback
                 | AlertType::LicenseFeatureBlocked
+                | AlertType::LicenseFeatureSkipped
+                | AlertType::LicenseUsageDrift
                 | AlertType::ScimChangeGuardTripped
                 | AlertType::RequestLogWriteFailing
                 | AlertType::BreakGlassUsed
@@ -220,6 +228,8 @@ impl AlertType {
             | AlertType::GuardrailUnavailable
             | AlertType::LicenseClockRollback
             | AlertType::LicenseFeatureBlocked
+            | AlertType::LicenseFeatureSkipped
+            | AlertType::LicenseUsageDrift
             | AlertType::ScimChangeGuardTripped
             | AlertType::BreakGlassUsed
             | AlertType::JobFailed
@@ -250,6 +260,8 @@ impl AlertType {
             | AlertType::IntegrationStalled
             | AlertType::LicenseExpiring
             | AlertType::LicenseFeatureBlocked
+            | AlertType::LicenseFeatureSkipped
+            | AlertType::LicenseUsageDrift
             | AlertType::JobFailed
             | AlertType::OpsAlertChannelDown => Level::Medium,
             AlertType::LlmExceptions
