@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use litellm_app::mcp::call::{CallSource, McpCallError, RequestMeta, ToolCallRequest};
 use litellm_app::mcp::catalog::CatalogError;
+use litellm_app::mcp::continuation::ContinuationError;
 use litellm_app::mcp::session::{McpFlowError, McpFlows, ToolReply};
 use litellm_domain::admission::end_user::RequestIdentities;
 use rmcp::ErrorData;
@@ -173,6 +174,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
     ) -> Result<CallToolResponse, ErrorData> {
         self.require(Capability::Tools)?;
         let caller = caller(&context)?;
+        let resume_token = request.request_state.clone();
         let call = ToolCallRequest {
             name: request.name.into_owned(),
             arguments: request.arguments.unwrap_or_default(),
@@ -186,6 +188,16 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
                 safety_identifier: None,
             },
         };
+        if let Some(token) = resume_token {
+            self.flows
+                .check_continuation(&caller.principal, &caller.scope, &call, &token)
+                .map_err(|error| match error {
+                    ContinuationError::KeyUnavailable => {
+                        internal("the continuation is unavailable")
+                    }
+                    _ => invalid_params("the continuation is not valid"),
+                })?;
+        }
         let reply = self
             .flows
             .call_tool(&caller.principal, &caller.scope, call, context.ct.clone())

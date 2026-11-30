@@ -39,7 +39,6 @@ pub struct McpHttp<F> {
     pub config: McpHttpConfig,
     pub stateful: Arc<dyn Backend>,
     pub stateless: Arc<dyn Backend>,
-    pub legacy: super::legacy::LegacySessions,
 }
 
 pub fn routes<F: McpFlows>(state: Arc<McpHttp<F>>) -> Router {
@@ -124,7 +123,8 @@ pub(super) async fn admit<F: McpFlows>(
     let parts = &*parts;
     if let Err(refused) = config
         .host_origin
-        .check(&parts.headers, parts.uri.authority()) {
+        .check(&parts.headers, parts.uri.authority())
+    {
         return Err(Box::new(match refused {
             OriginRefusal::Host => refusal(StatusCode::FORBIDDEN, "host_not_allowed"),
             OriginRefusal::Origin => refusal(StatusCode::FORBIDDEN, "origin_not_allowed"),

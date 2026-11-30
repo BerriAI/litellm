@@ -493,6 +493,7 @@ impl McpSessionStore for FaultSessions {
         terminate(sid: &SessionId) -> ();
         owner_sessions(owner: &litellm_domain::mcp::session::OwnerFp, limit: usize) -> Vec<litellm_domain::mcp::session::OwnedSession>;
         list_by_org(org: litellm_domain::ids::OrgId, cursor: Option<&str>, limit: usize) -> litellm_ports::mcp::Page<litellm_ports::mcp::SessionSummary>;
+        list_identified_by_org(org: litellm_domain::ids::OrgId, cursor: Option<&str>, limit: usize) -> litellm_ports::mcp::Page<litellm_ports::mcp::IdentifiedSession>;
         claim_stream(sid: &SessionId, instance: &InstanceId) -> litellm_ports::mcp::StreamClaim;
         stream_epoch(sid: &SessionId) -> Option<u64>;
         record_upstream(sid: &SessionId, server: litellm_domain::ids::McpServerId, upstream: &litellm_domain::mcp::session::UpstreamRef) -> ();

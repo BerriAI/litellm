@@ -9,8 +9,12 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use http::HeaderMap;
+use jiff::Timestamp;
+use litellm_domain::mcp::continuation::{ContinuationState, Expect};
 use litellm_domain::mcp::session::{RouteScope, SessionMeta, SessionOrigin, owner_fingerprint};
 use litellm_ports::mcp::McpPermissionRepo;
+pub use litellm_ports::mcp::{LegacyRelay, RelayError};
+use litellm_ports::secrets::SubkeySource;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -18,6 +22,7 @@ use super::McpPrincipal;
 use super::authz::{McpAuthorizer, McpDenied, McpRequest};
 use super::call::{CallSource, McpCallError, ToolCallOutcome, ToolCallRequest};
 use super::catalog::{CatalogError, CatalogService, ItemPage, ToolPage};
+use super::continuation::{self, ContinuationError, ContinuationSealer};
 use super::features::{
     CALL_TOOL, PROXY_CALL_TOOL, PROXY_SCHEMA_TOOL, PROXY_SEARCH_TOOL, SEARCH_TOOL, ToolCatalog,
     ToolInvoker, ToolSearch, VirtualCall, proxy_tools,
@@ -185,6 +190,16 @@ pub trait McpFlows: Send + Sync + 'static {
         request: ToolCallRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<ToolReply, McpFlowError>>;
+
+    /// Checks the continuation token a resuming `tools/call` carries: it must be one this gateway
+    /// sealed for this caller, this call and this route, and must not have expired.
+    fn check_continuation(
+        &self,
+        principal: &McpPrincipal,
+        scope: &RouteScope,
+        request: &ToolCallRequest,
+        token: &str,
+    ) -> Result<(), ContinuationError>;
 }
 
 /// The tool search presentation of `tools/list` (design §8.10.11): on or off by default, and the
@@ -197,7 +212,8 @@ pub struct ToolSearchPresentation {
 
 /// The one implementation of [`McpFlows`]: authentication, authorization, the catalog, the call
 /// pipeline and the virtual tools of tool search and proxy mode.
-pub struct McpGateway<A, P, Cat, Inv> {
+pub struct McpGateway<A, P, Cat, Inv, K> {
+    sealer: ContinuationSealer<K>,
     auth: Arc<A>,
     authorizer: Arc<McpAuthorizer<P>>,
     catalog: Arc<Cat>,
@@ -206,10 +222,11 @@ pub struct McpGateway<A, P, Cat, Inv> {
     presentation: ToolSearchPresentation,
 }
 
-impl<A, P, Cat, Inv> McpGateway<A, P, Cat, Inv>
+impl<A, P, Cat, Inv, K> McpGateway<A, P, Cat, Inv, K>
 where
     Cat: ToolCatalog + CatalogLists,
     Inv: ToolInvoker,
+    K: SubkeySource,
 {
     pub fn new(
         auth: Arc<A>,
@@ -218,8 +235,10 @@ where
         invoker: Arc<Inv>,
         search: Arc<ToolSearch<Cat, Inv>>,
         presentation: ToolSearchPresentation,
-    ) -> McpGateway<A, P, Cat, Inv> {
+        sealer: ContinuationSealer<K>,
+    ) -> McpGateway<A, P, Cat, Inv, K> {
         McpGateway {
+            sealer,
             auth,
             authorizer,
             catalog,
@@ -290,6 +309,37 @@ where
         })
     }
 
+    /// An upstream that asks for input gets its `requestState` replaced by a sealed continuation, so
+    /// the upstream's own state never reaches the client. A state that cannot be sealed is an
+    /// internal error rather than a leak.
+    fn guard_input_required(&self, value: Value, issuer: &IssueFor) -> Result<Value, McpCallError> {
+        if value.get("resultType").and_then(Value::as_str) != Some("input_required") {
+            return Ok(value);
+        }
+        let upstream = value
+            .get("requestState")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let state = ContinuationState::first_issue(
+            issuer.principal.clone(),
+            issuer.op,
+            issuer.target,
+            upstream,
+            continuation::fresh_nonce(),
+            Timestamp::now(),
+        )
+        .ok_or(McpCallError::Internal)?;
+        let token = self
+            .sealer
+            .seal(&state)
+            .map_err(|_| McpCallError::Internal)?;
+        let Value::Object(mut map) = value else {
+            return Err(McpCallError::Internal);
+        };
+        map.insert("requestState".to_owned(), Value::String(token));
+        Ok(Value::Object(map))
+    }
+
     async fn call_of(
         &self,
         principal: &McpPrincipal,
@@ -342,9 +392,15 @@ where
                     },
                     ..request
                 };
+                let issuer = IssueFor::of(principal, scope, &request);
                 return Ok(
                     match self.invoker.invoke(principal, scope, request, cancel).await {
-                        Ok(outcome) => ToolReply::Result(outcome_value(&outcome)),
+                        Ok(outcome) => {
+                            match self.guard_input_required(outcome_value(&outcome), &issuer) {
+                                Ok(value) => ToolReply::Result(value),
+                                Err(error) => ToolReply::Failed(error),
+                            }
+                        }
                         Err(error) => ToolReply::Failed(error),
                     },
                 );
@@ -373,12 +429,13 @@ fn outcome_value(outcome: &ToolCallOutcome) -> Value {
     }
 }
 
-impl<A, P, Cat, Inv> McpFlows for McpGateway<A, P, Cat, Inv>
+impl<A, P, Cat, Inv, K> McpFlows for McpGateway<A, P, Cat, Inv, K>
 where
     A: ApiAuthentication + 'static,
     P: McpPermissionRepo + 'static,
     Cat: ToolCatalog + CatalogLists + 'static,
     Inv: ToolInvoker + 'static,
+    K: SubkeySource + 'static,
 {
     fn authenticate<'a>(
         &'a self,
@@ -461,6 +518,24 @@ where
     ) -> BoxFuture<'a, Result<ToolReply, McpFlowError>> {
         Box::pin(self.call_of(principal, scope, request, cancel))
     }
+
+    fn check_continuation(
+        &self,
+        principal: &McpPrincipal,
+        scope: &RouteScope,
+        request: &ToolCallRequest,
+        token: &str,
+    ) -> Result<(), ContinuationError> {
+        let owner = continuation::principal_ref(principal);
+        let expect = Expect {
+            principal: &owner,
+            op_digest: call_digest(request),
+            target_digest: continuation::target_digest(scope, &request.name),
+        };
+        self.sealer
+            .open(token, &expect, Timestamp::now())
+            .map(|_| ())
+    }
 }
 
 /// Who owns the sessions of `principal` on `scope`: the stable id of the key, user or service
@@ -497,4 +572,28 @@ pub fn session_origin(
             client_ip,
         },
     })
+}
+
+/// What a continuation issued for one call is bound to.
+struct IssueFor {
+    principal: String,
+    op: [u8; 32],
+    target: [u8; 32],
+}
+
+impl IssueFor {
+    fn of(principal: &McpPrincipal, scope: &RouteScope, request: &ToolCallRequest) -> IssueFor {
+        IssueFor {
+            principal: continuation::principal_ref(principal),
+            op: call_digest(request),
+            target: continuation::target_digest(scope, &request.name),
+        }
+    }
+}
+
+fn call_digest(request: &ToolCallRequest) -> [u8; 32] {
+    continuation::op_digest(
+        "tools/call",
+        &json!({ "name": request.name, "arguments": request.arguments }),
+    )
 }

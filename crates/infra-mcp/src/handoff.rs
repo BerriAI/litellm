@@ -97,6 +97,17 @@ pub trait ClientResponseSink: Send + Sync {
         rpc_id: String,
         body: Value,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+
+    /// A forwarded message of a legacy SSE session this instance holds. Instances without legacy
+    /// sessions have nothing to deliver it to.
+    fn deliver_legacy(
+        &self,
+        sid: SessionId,
+        body: Value,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let _ = (sid, body);
+        Box::pin(async {})
+    }
 }
 
 /// Subscribes to this instance's channel and applies messages until the process ends. The first
@@ -136,6 +147,7 @@ async fn apply(channel: &InstanceChannel, sink: &dyn ClientResponseSink, message
     match message {
         InstanceMsg::Revoke { sid, epoch } => channel.revoke(&sid, epoch),
         InstanceMsg::ClientResponse { sid, rpc_id, body } => sink.deliver(sid, rpc_id, body).await,
+        InstanceMsg::LegacyMessage { sid, body } => sink.deliver_legacy(sid, body).await,
         InstanceMsg::NewEvents(_) => {}
     }
 }

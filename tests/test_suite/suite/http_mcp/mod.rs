@@ -3,7 +3,6 @@
 //! themselves (catalog, authorization, call pipeline) have their own suites; what is tested here is
 //! the transport: routing, checks, session mode selection, framing and error mapping.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,11 +22,12 @@ use litellm_app::mcp::authz::McpDenied;
 use litellm_app::mcp::call::{McpCallError, ToolCallRequest};
 use litellm_app::mcp::catalog::{CatalogPage, ItemPage};
 use litellm_app::mcp::session::{ListedTools, McpAccessError, McpFlowError, McpFlows, ToolReply};
-use litellm_domain::ids::{McpServerId, OrgId};
+use litellm_domain::ids::{ApiKeyId, McpServerId, OrgId, TeamId};
 use litellm_domain::mcp::permission::TriState;
 use litellm_domain::mcp::session::RouteScope;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use serde_json::{Value, json};
+use sha2::Digest;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tower::layer::util::Identity;
@@ -39,6 +39,7 @@ mod admin;
 mod downstream;
 mod legacy;
 mod rest;
+mod servers;
 mod sessions;
 
 pub(super) const HOST: &str = "gateway.test";
@@ -57,7 +58,6 @@ pub(super) struct Seen {
 /// own, the scope `Server("missing")` is unknown, and the tools `echo`, `scope`, `fail-*` answer
 /// as their names say.
 pub(super) struct StubFlows {
-    orgs: Mutex<HashMap<String, OrgId>>,
     pub seen: Seen,
     /// Releases the calls of the tool `slow`.
     pub release: tokio::sync::Notify,
@@ -66,22 +66,22 @@ pub(super) struct StubFlows {
 impl StubFlows {
     pub fn new() -> Arc<StubFlows> {
         Arc::new(StubFlows {
-            orgs: Mutex::new(HashMap::new()),
             seen: Seen::default(),
             release: tokio::sync::Notify::new(),
         })
     }
 
     fn principal_of(&self, token: &str) -> McpPrincipal {
-        let org = *self
-            .orgs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(token.to_owned())
-            .or_insert_with(|| OrgId::new(Ulid::new()));
+        // The identity depends on the token alone, so every instance agrees on who a token is.
+        let digest = sha2::Sha256::digest(token.as_bytes());
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        let id = Ulid::from_bytes(bytes);
         let base = mcp_principal(TriState::Off);
         let mut principal = (*base.principal).clone();
-        principal.org = org;
+        principal.key = Some(ApiKeyId::new(id));
+        principal.org = OrgId::new(id);
+        principal.team = TeamId::new(id);
         McpPrincipal {
             principal: Arc::new(principal),
             ..base
@@ -196,6 +196,20 @@ impl McpFlows for StubFlows {
         })
     }
 
+    fn check_continuation(
+        &self,
+        _principal: &McpPrincipal,
+        _scope: &RouteScope,
+        _request: &ToolCallRequest,
+        token: &str,
+    ) -> Result<(), litellm_app::mcp::continuation::ContinuationError> {
+        if token == "sealed-by-this-gateway" {
+            Ok(())
+        } else {
+            Err(litellm_app::mcp::continuation::ContinuationError::Invalid)
+        }
+    }
+
     fn call_tool<'a>(
         &'a self,
         _principal: &'a McpPrincipal,
@@ -262,6 +276,8 @@ pub(super) fn config() -> McpHttpConfig {
         sse_retry: None,
         shutdown: CancellationToken::new(),
         session_store: None,
+        legacy: Arc::new(litellm_api_http::mcp::legacy::LegacySessions::default()),
+        relay: None,
     }
 }
 

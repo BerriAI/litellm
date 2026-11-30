@@ -620,7 +620,7 @@ fn insert_error(e: sqlx::Error) -> McpRepoError {
     }
 }
 
-fn scope_of(owner: Option<OrgId>) -> ConfigScope {
+pub(crate) fn scope_of(owner: Option<OrgId>) -> ConfigScope {
     owner.map_or(ConfigScope::Global, ConfigScope::Org)
 }
 
@@ -644,14 +644,40 @@ impl McpRepo {
         def: &McpServerDef,
         created_by: Option<UserId>,
     ) -> Result<(), McpRepoError> {
-        let auth = serde_json::to_value(&def.auth).map_err(|e| McpRepoError::Db(e.to_string()))?;
-        let headers = serde_json::to_value(&def.static_headers)
-            .map_err(|e| McpRepoError::Db(e.to_string()))?;
-        let protocol = match def.protocol {
-            ProtocolPin::Auto => "auto",
-            ProtocolPin::Fixed(version) => version.name(),
-        };
         let mut tx = self.pool.begin().await.map_err(repo_db)?;
+        insert_row(&mut tx, id, def, created_by).await?;
+        revision::bump(&mut tx, &scope_of(def.owner_org)).await?;
+        tx.commit().await.map_err(repo_db)?;
+        Ok(())
+    }
+
+    /// Records the outcome of a health probe. Health is not configuration: no revision bump.
+    pub async fn record_health(
+        &self,
+        server: McpServerId,
+        status: HealthStatus,
+        error_class: Option<HealthErrorClass>,
+        checked_by_instance: &str,
+    ) -> Result<(), McpRepoError> {
+        record_health_row(&self.pool, server, status, error_class, checked_by_instance).await
+    }
+}
+
+/// Inserts one server row inside the caller's transaction.
+pub(crate) async fn insert_row(
+    tx: &mut PgConnection,
+    id: McpServerId,
+    def: &McpServerDef,
+    created_by: Option<UserId>,
+) -> Result<(), McpRepoError> {
+    let auth = serde_json::to_value(&def.auth).map_err(|e| McpRepoError::Db(e.to_string()))?;
+    let headers = serde_json::to_value(&def.static_headers)
+        .map_err(|e| McpRepoError::Db(e.to_string()))?;
+    let protocol = match def.protocol {
+        ProtocolPin::Auto => "auto",
+        ProtocolPin::Fixed(version) => version.name(),
+    };
+    {
         sqlx::query!(
             "INSERT INTO mcp_servers
                 (id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
@@ -679,19 +705,18 @@ impl McpRepo {
         .execute(&mut *tx)
         .await
         .map_err(insert_error)?;
-        revision::bump(&mut tx, &scope_of(def.owner_org)).await?;
-        tx.commit().await.map_err(repo_db)?;
-        Ok(())
     }
+    Ok(())
+}
 
-    /// Records the outcome of a health probe. Health is not configuration: no revision bump.
-    pub async fn record_health(
-        &self,
-        server: McpServerId,
-        status: HealthStatus,
-        error_class: Option<HealthErrorClass>,
-        checked_by_instance: &str,
-    ) -> Result<(), McpRepoError> {
+async fn record_health_row(
+    pool: &PgPool,
+    server: McpServerId,
+    status: HealthStatus,
+    error_class: Option<HealthErrorClass>,
+    checked_by_instance: &str,
+) -> Result<(), McpRepoError> {
+    {
         let written = sqlx::query!(
             "INSERT INTO mcp_server_health (server_id, status, checked_at, error_class, checked_by_instance)
              SELECT id, $2, now(), $3, $4 FROM mcp_servers WHERE id = $1 AND deleted_at IS NULL
@@ -704,14 +729,14 @@ impl McpRepo {
             error_class.map(HealthErrorClass::name),
             checked_by_instance
         )
-        .execute(&self.pool)
+        .execute(pool)
         .await
         .map_err(repo_db)?;
         if written.rows_affected() == 0 {
             return Err(McpRepoError::UnknownServer);
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn catalog_db(e: sqlx::Error) -> CatalogRepoError {
@@ -900,4 +925,52 @@ impl ToolUsageEmitter for McpUsageOutbox {
         .map_err(|e| ToolUsageError::Db(e.to_string()))?;
         Ok(())
     }
+}
+
+/// One live server by id, decoded as the snapshot decodes it.
+pub(crate) async fn fetch_server(
+    conn: &mut PgConnection,
+    id: McpServerId,
+) -> Result<Option<McpServerRow>, SnapshotError> {
+    let row = sqlx::query_as!(
+        ServerRecord,
+        "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
+                stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                allow_caller_credential_override, static_headers, forward_headers,
+                visibility, network_exposure, approval_status, allowed_tools,
+                disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
+                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, version
+           FROM mcp_servers
+          WHERE deleted_at IS NULL AND id = $1",
+        to_uuid(id.ulid())
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(snapshot_db)?;
+    row.map(server_row).transpose()
+}
+
+/// The live servers one owner scope holds (`None` is the global scope), whatever their approval
+/// status. A row that does not decode fails the read: a management view must not hide a server.
+pub(crate) async fn fetch_scope_servers(
+    conn: &mut PgConnection,
+    owner: Option<OrgId>,
+) -> Result<Vec<McpServerRow>, SnapshotError> {
+    let rows = sqlx::query_as!(
+        ServerRecord,
+        "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
+                stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                allow_caller_credential_override, static_headers, forward_headers,
+                visibility, network_exposure, approval_status, allowed_tools,
+                disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
+                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, version
+           FROM mcp_servers
+          WHERE deleted_at IS NULL AND owner_org IS NOT DISTINCT FROM $1
+          ORDER BY name, id",
+        owner.map(|org| to_uuid(org.ulid()))
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(snapshot_db)?;
+    rows.into_iter().map(server_row).collect()
 }

@@ -102,6 +102,13 @@ pub struct SessionSummary {
     pub instance_ids: Vec<InstanceId>,
 }
 
+/// A listed session with its whole id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentifiedSession {
+    pub sid: SessionId,
+    pub summary: SessionSummary,
+}
+
 /// Session records in Redis. Atomicity exists only inside one session (`claim_stream`, `create`,
 /// `lease_in_flight`, `terminate`); the owner and organization indexes are advisory, so
 /// `enforce_cap` is best effort and may be overshot by concurrent `initialize` calls.
@@ -178,6 +185,15 @@ pub trait McpSessionStore: Send + Sync {
         limit: usize,
     ) -> impl Future<Output = Result<Page<SessionSummary>, McpStoreError>> + Send;
 
+    /// The same listing with the whole session id of each entry, for the management plane only:
+    /// a full id is a bearer handle of the session, so it never reaches an ordinary caller.
+    fn list_identified_by_org(
+        &self,
+        org: OrgId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Page<IdentifiedSession>, McpStoreError>> + Send;
+
     /// Atomic within the session's hash tag: bumps the stream epoch, takes ownership and returns
     /// the previous owner. Publishes nothing; the caller sends `InstanceMsg::Revoke`.
     fn claim_stream(
@@ -240,6 +256,12 @@ pub enum InstanceMsg {
         rpc_id: String,
         body: Value,
     },
+    /// A message of a legacy SSE client that landed on an instance other than the one holding its
+    /// stream.
+    LegacyMessage {
+        sid: SessionId,
+        body: Value,
+    },
 }
 
 impl fmt::Debug for InstanceMsg {
@@ -251,6 +273,7 @@ impl fmt::Debug for InstanceMsg {
                 .field("epoch", epoch)
                 .finish_non_exhaustive(),
             InstanceMsg::ClientResponse { .. } => f.write_str("ClientResponse"),
+            InstanceMsg::LegacyMessage { .. } => f.write_str("LegacyMessage"),
         }
     }
 }
@@ -293,6 +316,42 @@ pub trait McpEventBus: Send + Sync {
         &self,
         instance: &InstanceId,
     ) -> impl Future<Output = Result<InstanceStream, McpStoreError>> + Send;
+}
+
+/// Why a legacy SSE message could not be relayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RelayError {
+    /// No live session of that owner has a holder: unknown, ended or someone else's.
+    #[error("no holder for the session")]
+    NotHeld,
+    #[error("the relay is unavailable")]
+    Unavailable,
+}
+
+/// The cross-instance side of the legacy SSE transport (design §8.10.5): the instance that holds a
+/// client's SSE stream records itself as the holder, and a message that lands elsewhere is passed
+/// to it. Only the session id and the message body travel; no credential does.
+pub trait LegacyRelay: Send + Sync + fmt::Debug {
+    /// Records this instance as the holder of a new session.
+    fn register<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        origin: &'a litellm_domain::mcp::session::SessionOrigin,
+    ) -> BoxFuture<'a, Result<(), RelayError>>;
+
+    /// Keeps the record alive while the stream is open; `NotHeld` when it is gone.
+    fn keep_alive<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, Result<(), RelayError>>;
+
+    fn forget<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, ()>;
+
+    /// Passes `body` to the holder of the session of `owner`. A session of another owner is
+    /// `NotHeld`, exactly like an unknown one.
+    fn forward<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        owner: &'a OwnerFp,
+        body: Value,
+    ) -> BoxFuture<'a, Result<(), RelayError>>;
 }
 
 /// Per-request context of an upstream call.
@@ -1248,4 +1307,126 @@ pub trait McpSettingsRepo: Send + Sync {
         value: &Value,
         expected: Option<u64>,
     ) -> impl Future<Output = Result<StoredMcpSettings, McpSettingsRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ServerRepoError {
+    #[error("the server does not exist")]
+    NotFound,
+    #[error("a live server with this name already exists in the same owner scope")]
+    NameTaken,
+    #[error("another live server already uses this short prefix")]
+    PrefixTaken,
+    #[error("the server changed since it was read")]
+    VersionConflict,
+    #[error("the server is not waiting for a decision")]
+    NotReviewable,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Management of server rows (design §8.10.15). Every write bumps the revision of the owner scope
+/// and writes its audit entry in the same transaction.
+pub trait McpServerRepo: Send + Sync {
+    fn get(
+        &self,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<Option<crate::config::McpServerRow>, ServerRepoError>> + Send;
+
+    /// The live servers of one owner scope (`None`: the global scope), every approval status.
+    fn list(
+        &self,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<crate::config::McpServerRow>, ServerRepoError>> + Send;
+
+    /// Inserts a server. A definition that is `pending_review` records `created_by` as submitter.
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+        def: &McpServerDef,
+        created_by: UserId,
+    ) -> impl Future<Output = Result<(), ServerRepoError>> + Send;
+
+    /// Writes the mutable part of the definition (alias, short prefix, url, protocol, auth, static
+    /// and forwarded headers, visibility, network exposure) when the stored version is
+    /// `expected`, and raises the version and the config version.
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+        def: &McpServerDef,
+        expected_version: u64,
+        updated_by: UserId,
+    ) -> impl Future<Output = Result<crate::config::McpServerRow, ServerRepoError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<(), ServerRepoError>> + Send;
+
+    /// Decides a submission: `approve` makes it `active` (from `pending_review` or `rejected`) and
+    /// raises the config version, rejecting needs `pending_review`.
+    fn review(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+        reviewer: UserId,
+        approve: bool,
+        notes: Option<&str>,
+    ) -> impl Future<Output = Result<crate::config::McpServerRow, ServerRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ToolsetRepoError {
+    #[error("the toolset does not exist")]
+    NotFound,
+    #[error("a toolset with this name already exists in the same owner scope")]
+    NameTaken,
+    #[error("the toolset changed since it was read")]
+    VersionConflict,
+    #[error("a listed server does not exist or is not visible to the toolset")]
+    UnknownServer,
+    #[error("the toolset is still granted")]
+    InUse,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Management of toolsets (design §8.10.7). A write bumps the revision of the owner scope and
+/// writes its audit entry in the same transaction.
+pub trait McpToolsetRepo: Send + Sync {
+    fn get(
+        &self,
+        id: litellm_domain::ids::McpToolsetId,
+    ) -> impl Future<Output = Result<Option<crate::config::McpToolsetRow>, ToolsetRepoError>> + Send;
+
+    fn list(
+        &self,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<crate::config::McpToolsetRow>, ToolsetRepoError>> + Send;
+
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::McpToolsetId,
+        owner: Option<OrgId>,
+        name: &str,
+        tools: &litellm_domain::mcp::permission::ToolsetDef,
+    ) -> impl Future<Output = Result<(), ToolsetRepoError>> + Send;
+
+    fn replace_tools(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::McpToolsetId,
+        expected_version: u64,
+        tools: &litellm_domain::mcp::permission::ToolsetDef,
+    ) -> impl Future<Output = Result<crate::config::McpToolsetRow, ToolsetRepoError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::McpToolsetId,
+    ) -> impl Future<Output = Result<(), ToolsetRepoError>> + Send;
 }
