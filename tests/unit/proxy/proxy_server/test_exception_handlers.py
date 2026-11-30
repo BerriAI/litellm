@@ -23,7 +23,6 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 import respx
-from prisma._async_http import HTTP as PrismaHTTP
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
@@ -756,6 +755,8 @@ async def _raised_by_prisma_http(error: Exception) -> Exception:
     def fail(request: httpx.Request) -> httpx.Response:
         raise error
 
+    from prisma._async_http import HTTP as PrismaHTTP
+
     engine_http: Final = PrismaHTTP(transport=httpx.MockTransport(fail))
     try:
         await engine_http.request("POST", "http://query-engine/")
@@ -774,6 +775,8 @@ async def _timed_out_waiting_on_prisma_http() -> Exception:
         sent.set()
         await asyncio.Event().wait()
         return httpx.Response(200)
+
+    from prisma._async_http import HTTP as PrismaHTTP
 
     engine_http: Final = PrismaHTTP(transport=httpx.MockTransport(hang))
     query: Final = asyncio.ensure_future(engine_http.request("POST", "http://query-engine/"))
