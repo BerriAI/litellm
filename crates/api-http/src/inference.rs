@@ -5,6 +5,8 @@
 //! The edge generates the request id, reads the body under its size limit as it arrives, turns
 //! the pipeline's answer into a response, and renders every refusal through [`crate::error`].
 
+pub mod harness;
+
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -30,9 +32,13 @@ use litellm_app::inference::utils::Utils;
 use litellm_app::inference::{
     CallEndpoint, CallPipeline, CallResponse, ChatEndpoint, CompletionsEndpoint,
     EmbeddingsEndpoint, GenerateContentEndpoint, Inbound, MessagesEndpoint, PipelineServices,
-    ResponseBody, ResponseHeaders,
+    ResponseBody, ResponseHeaders, ResponsesEndpoint,
 };
 use litellm_app::ops::edge::{EventLogGate, EventLogVerdict, SharedStatus};
+use litellm_domain::identity::network::{
+    HARNESS_CHAT, HARNESS_COMPLETIONS, HARNESS_COUNT_TOKENS, HARNESS_EMBEDDINGS, HARNESS_MESSAGES,
+    HARNESS_MODEL, HARNESS_MODELS, HARNESS_RESPONSES,
+};
 use litellm_domain::ids::RequestId;
 use litellm_domain::usage::event::TraceRef;
 use litellm_protocol::utils::{CountMethod, TokenCounterResponse};
@@ -188,7 +194,10 @@ pub fn router<A: ApiAuthentication + 'static>(
             "/embeddings",
             call_route::<EmbeddingsEndpoint, A>(ErrorProtocol::OpenAi, "/embeddings"),
         )
-        .route(COUNT_TOKENS_PATH, post(count_tokens::<A>))
+        .route(
+            COUNT_TOKENS_PATH,
+            count_tokens_route::<A>(COUNT_TOKENS_PATH),
+        )
         .route(
             "/openai/deployments/{model}/chat/completions",
             alias_route::<ChatEndpoint, A>(
@@ -242,8 +251,8 @@ pub fn router<A: ApiAuthentication + 'static>(
             "/utils/transform_request",
             post(utils_transform_request::<A>),
         )
-        .route(MODELS_PATH, get(list_models::<A>))
-        .route("/v1/models/{*id}", get(get_model::<A>))
+        .route(MODELS_PATH, list_models_route::<A>(MODELS_PATH))
+        .route("/v1/models/{*id}", get_model_route::<A>(MODEL_PATH))
         .route(EVENT_LOGGING_PATH, post(event_logging::<A>))
         .merge(crate::responses::routes::<A>())
         .merge(crate::files::routes::<A>())
@@ -256,6 +265,7 @@ pub fn router<A: ApiAuthentication + 'static>(
         .merge(crate::realtime::routes::<A>(realtime))
         .merge(inference_health::<A>())
         .merge(crate::session_summary::routes::<A>())
+        .merge(harness_inference::<A>())
         .with_state(Arc::clone(&http))
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&http),
@@ -265,6 +275,41 @@ pub fn router<A: ApiAuthentication + 'static>(
             http,
             crate::passthrough::intercept::<A>,
         ))
+}
+
+/// The inference handlers under `/harness/v1`, the entrypoint of the CLIs a harness session runs.
+/// Only a session key reaches them, and a session key reaches nothing else.
+fn harness_inference<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
+    Router::new()
+        .route(
+            HARNESS_CHAT,
+            call_route::<ChatEndpoint, A>(ErrorProtocol::OpenAi, HARNESS_CHAT),
+        )
+        .route(
+            HARNESS_COMPLETIONS,
+            call_route::<CompletionsEndpoint, A>(ErrorProtocol::OpenAi, HARNESS_COMPLETIONS),
+        )
+        .route(
+            HARNESS_MESSAGES,
+            call_route::<MessagesEndpoint, A>(ErrorProtocol::Anthropic, HARNESS_MESSAGES),
+        )
+        .route(
+            HARNESS_RESPONSES,
+            call_route::<ResponsesEndpoint, A>(ErrorProtocol::OpenAi, HARNESS_RESPONSES),
+        )
+        .route(
+            HARNESS_EMBEDDINGS,
+            call_route::<EmbeddingsEndpoint, A>(ErrorProtocol::OpenAi, HARNESS_EMBEDDINGS),
+        )
+        .route(
+            HARNESS_COUNT_TOKENS,
+            count_tokens_route::<A>(HARNESS_COUNT_TOKENS),
+        )
+        .route(HARNESS_MODELS, list_models_route::<A>(HARNESS_MODELS))
+        .route(
+            "/harness/v1/models/{*id}",
+            get_model_route::<A>(HARNESS_MODEL),
+        )
 }
 
 #[derive(Clone, Copy)]
@@ -809,12 +854,21 @@ enum CountKind {
 }
 
 /// `POST /v1/messages/count_tokens`: counted in the request rate, never billed.
+fn count_tokens_route<A: ApiAuthentication + 'static>(
+    pattern: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    post(move |State(http): State<Arc<Http<A>>>, req: Request| {
+        count_tokens::<A>(http, req, pattern)
+    })
+}
+
 async fn count_tokens<A: ApiAuthentication + 'static>(
-    State(http): State<Arc<Http<A>>>,
+    http: Arc<Http<A>>,
     req: Request,
+    pattern: &'static str,
 ) -> Response {
     let route = Route {
-        pattern: COUNT_TOKENS_PATH,
+        pattern,
         protocol: ErrorProtocol::Anthropic,
         form: StreamForm::Sse,
     };
@@ -1251,13 +1305,20 @@ fn expands_model_info(query: Option<&str>) -> bool {
     })
 }
 
+fn list_models_route<A: ApiAuthentication + 'static>(
+    pattern: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    get(move |State(http): State<Arc<Http<A>>>, req: Request| list_models::<A>(http, req, pattern))
+}
+
 async fn list_models<A: ApiAuthentication + 'static>(
-    State(http): State<Arc<Http<A>>>,
+    http: Arc<Http<A>>,
     req: Request,
+    pattern: &'static str,
 ) -> Response {
     let (parts, _) = req.into_parts();
-    traced(&http, &parts.headers, MODELS_PATH, |_| async {
-        let principal = match http.authenticate(&parts, MODELS_PATH).await {
+    traced(&http, &parts.headers, pattern, |_| async {
+        let principal = match http.authenticate(&parts, pattern).await {
             Ok(principal) => principal,
             Err(error) => return fail(&error, ErrorProtocol::OpenAi),
         };
@@ -1270,14 +1331,25 @@ async fn list_models<A: ApiAuthentication + 'static>(
     .await
 }
 
+fn get_model_route<A: ApiAuthentication + 'static>(
+    pattern: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    get(
+        move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+            get_model::<A>(http, id, req, pattern)
+        },
+    )
+}
+
 async fn get_model<A: ApiAuthentication + 'static>(
-    State(http): State<Arc<Http<A>>>,
-    Path(id): Path<String>,
+    http: Arc<Http<A>>,
+    id: String,
     req: Request,
+    pattern: &'static str,
 ) -> Response {
     let (parts, _) = req.into_parts();
-    traced(&http, &parts.headers, MODEL_PATH, |_| async {
-        let principal = match http.authenticate(&parts, MODEL_PATH).await {
+    traced(&http, &parts.headers, pattern, |_| async {
+        let principal = match http.authenticate(&parts, pattern).await {
             Ok(principal) => principal,
             Err(error) => return fail(&error, ErrorProtocol::OpenAi),
         };

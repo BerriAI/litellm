@@ -4649,6 +4649,7 @@ dependencies = [
  "litellm-infra-providers-native",
  "litellm-infra-providers-openai",
  "litellm-infra-redis",
+ "litellm-infra-sandbox-client",
  "litellm-infra-secrets",
  "litellm-infra-telemetry",
  "litellm-infra-tokenizer",

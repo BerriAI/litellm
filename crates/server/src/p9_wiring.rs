@@ -8,6 +8,7 @@ use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{mcp_settings, policies, prompts, sandbox, search_tools};
 use litellm_api_http::inference::Edge;
+use litellm_api_http::inference::harness::{self, HarnessApi};
 use litellm_api_http::search::{self, SearchApi};
 use litellm_app::agents::{
     AgentCallParts, AgentCaller, SnapshotAgentCredentials, SystemTeamSealer,
@@ -20,13 +21,25 @@ use litellm_app::inference::search::{
     SearchToolService,
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
-use litellm_app::{SystemClock, UlidGen};
+use litellm_app::sandbox::{
+    HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
+};
+use litellm_app::{OsSecretRng, SystemClock, UlidGen};
+use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_http::HttpClients;
 use litellm_infra_postgres::agents::PgAgentRepo;
+use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
+use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
 use litellm_ports::passthrough::PassthroughCredentials;
+use litellm_ports::sandbox::{RunnerError, SpecRef};
+use litellm_ports::secrets::SecretResolver;
+use litellm_util::jws::SigningKey;
+use litellm_util::secret::SecretValue;
+use url::Url;
 
 use futures_util::future::BoxFuture;
 use litellm_app::inference::PromptExpander;
@@ -49,8 +62,11 @@ use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::platform::PromptVersion;
 use litellm_ports::provider::ProviderRegistry;
 
-use crate::config::BootstrapConfig;
+use litellm_domain::secret_ref::SecretField;
+
+use crate::config::{BootstrapConfig, RunnerSettings};
 use crate::identity_wiring::Identity;
+use crate::startup::{Exit, StartupError, fail};
 
 /// The prompts whose text lives in an external source cannot be read until the outbound client
 /// and the credential reader of the sources are wired, so a request that names one is refused.
@@ -285,4 +301,169 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(sandbox_routes)
         .merge(policy_routes)
         .merge(mcp_settings_routes)
+}
+
+/// The harness session service over PostgreSQL, the sandbox runner and the sandbox billing.
+pub(crate) type PgSessionService = SessionService<
+    PgHarnessSessionRepo,
+    PgSandboxProfileRepo,
+    SandboxClient,
+    UlidGen,
+    SystemClock,
+    OsSecretRng,
+    SandboxBilling<PgBillingRepo, SystemClock>,
+>;
+
+const HARNESS_STEP: &str = "harness_runner";
+
+/// The gateway serves no stdio specs to the runner client: the harness needs none.
+struct NoStdioSpecs;
+
+impl SpecResolver for NoStdioSpecs {
+    fn resolve(&self, _spec: SpecRef) -> BoxFuture<'_, Result<WireSpec, RunnerError>> {
+        Box::pin(async { Err(RunnerError::Rejected("no_stdio_specs".to_owned())) })
+    }
+}
+
+/// The address the session CLIs call back: the runner appends `/v1` to it, so the requests land
+/// on the `/harness/v1` routes.
+fn callback_base(public_base_url: &Url) -> Result<Url, StartupError> {
+    let mut base = public_base_url.clone();
+    base.path_segments_mut()
+        .map_err(|()| "the public base url cannot hold a path")
+        .map_err(fail(HARNESS_STEP, Exit::Config, "callback_base_invalid"))?
+        .pop_if_empty()
+        .push("harness");
+    Ok(base)
+}
+
+async fn secret_of(field: &SecretField, resolver: &Resolver) -> Result<SecretValue, StartupError> {
+    match field {
+        SecretField::Inline(value) => Ok(value.clone()),
+        SecretField::Reference(reference) => resolver.resolve(reference).await.map_err(fail(
+            HARNESS_STEP,
+            Exit::Dependency,
+            "secret_resolve_failed",
+        )),
+    }
+}
+
+fn unreadable(error: std::io::Error) -> StartupError {
+    fail(HARNESS_STEP, Exit::Config, "runner_file_unreadable")(error)
+}
+
+async fn runner_client(
+    settings: RunnerSettings<'_>,
+    resolver: &Resolver,
+) -> Result<SandboxClient, StartupError> {
+    let runner_ca_pem = tokio::fs::read(settings.ca_file)
+        .await
+        .map_err(unreadable)?;
+    let identity_cert_pem = tokio::fs::read(settings.cert_file)
+        .await
+        .map_err(unreadable)?;
+    let envelope_public_key_pem = tokio::fs::read_to_string(settings.envelope_public_key_file)
+        .await
+        .map_err(unreadable)?;
+    let signing_pem = secret_of(settings.signing_key, resolver).await?;
+    let signing_key = SigningKey::from_pem(signing_pem.expose())
+        .ok_or("harness.signing_key is not a PEM private key")
+        .map_err(fail(HARNESS_STEP, Exit::Config, "signing_key_invalid"))?;
+    SandboxClient::new(
+        ClientConfig {
+            base_url: settings.url.clone(),
+            runner_ca_pem,
+            identity_cert_pem,
+            identity_key_pem: secret_of(settings.client_key, resolver).await?,
+            signing_key,
+            kid: settings.signing_key_id.map(str::to_owned),
+            envelope_public_key_pem,
+            timeout: settings.request_timeout,
+        },
+        Arc::new(NoStdioSpecs),
+    )
+    .map_err(fail(HARNESS_STEP, Exit::Config, "runner_client_invalid"))
+}
+
+/// What the harness session service is assembled from.
+pub(crate) struct HarnessParts<'a> {
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) pools: &'a PgPools,
+    pub(crate) billing: &'a PgBillingRepo,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) resolver: &'a Resolver,
+}
+
+/// The harness session service, or `None` without a configured runner. The API and the reaper
+/// share it.
+pub(crate) async fn harness_service(
+    parts: HarnessParts<'_>,
+) -> Result<Option<Arc<PgSessionService>>, StartupError> {
+    let HarnessParts {
+        cfg,
+        pools,
+        billing,
+        snapshot,
+        resolver,
+    } = parts;
+    let Some(settings) = cfg.harness.runner() else {
+        return Ok(None);
+    };
+    let public = cfg
+        .server
+        .public_base_url()
+        .ok_or("server.public_base_url is unset")
+        .map_err(fail(HARNESS_STEP, Exit::Config, "public_base_url_missing"))?;
+    let defaults = SessionConfig::new(callback_base(public)?);
+    let session_cfg = SessionConfig {
+        heartbeat_timeout: cfg
+            .harness
+            .heartbeat_timeout()
+            .unwrap_or(defaults.heartbeat_timeout),
+        max_ttl: cfg.harness.session_ttl().unwrap_or(defaults.max_ttl),
+        ..defaults
+    };
+    tracing::info!(
+        event = "harness_runner_configured",
+        callback_base = %session_cfg.callback_base_url,
+    );
+    let runner = runner_client(settings, resolver).await?;
+    let service = SessionService::new(
+        SessionParts {
+            sessions: PgHarnessSessionRepo::new(pools),
+            profiles: PgSandboxProfileRepo::new(pools),
+            runner,
+            ids: UlidGen,
+            clock: SystemClock,
+            rng: OsSecretRng,
+            billing: SandboxBilling::new(
+                billing.clone(),
+                Arc::new(SnapshotPrices::new(snapshot.clone())),
+                Arc::new(snapshot.clone()),
+                SystemClock,
+            ),
+        },
+        session_cfg,
+    );
+    Ok(Some(Arc::new(service)))
+}
+
+/// The harness session API over `service`, behind the inference authentication.
+pub(crate) fn harness_routes<A>(
+    service: Arc<PgSessionService>,
+    services: &PipelineServices<A>,
+    edge: &Edge,
+) -> Router
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    harness::router(HarnessApi {
+        auth: Arc::new(services.auth.clone()),
+        service: Arc::new(HarnessTurns::new(service, services.tasks.clone())),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
+        max_body_bytes: edge.max_body_bytes,
+        tasks: services.tasks.clone(),
+    })
 }

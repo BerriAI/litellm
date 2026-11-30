@@ -236,7 +236,7 @@ pub(super) fn request(method: &str, path: &str, key: Option<&str>, body: Body) -
     builder.body(body).unwrap()
 }
 
-fn post_json(path: &str, key: Option<&str>, body: &Value) -> Request<Body> {
+pub(super) fn post_json(path: &str, key: Option<&str>, body: &Value) -> Request<Body> {
     let mut req = request("POST", path, key, Body::from(body.to_string()));
     req.headers_mut().insert(
         header::CONTENT_TYPE,
