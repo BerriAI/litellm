@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import Final, TypeAlias
 
 import httpx
-from pydantic import ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field, FiniteFloat, ValidationError
 
 from litellm.constants import (
     AWS_COST_EXPLORER_DEFAULT_ENDPOINT,
@@ -43,7 +43,7 @@ class AwsCostExplorerRequestFailed:
 class _CostAmount(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
-    amount: float = Field(alias="Amount")
+    amount: FiniteFloat = Field(alias="Amount")
     unit: str = Field(alias="Unit")
 
 
@@ -53,11 +53,19 @@ class _CostPeriod(LiteLLMBaseModel):
     start: date = Field(alias="Start")
 
 
+class _CostTotal(LiteLLMBaseModel):
+    """A day without the requested metric is an unreadable bill, never a zero one."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    unblended_cost: _CostAmount = Field(alias=_COST_METRIC)
+
+
 class _CostResult(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     period: _CostPeriod = Field(alias="TimePeriod")
-    total: Mapping[str, _CostAmount] = Field(alias="Total")
+    total: _CostTotal = Field(alias="Total")
 
 
 class _CostPage(LiteLLMBaseModel):
@@ -157,13 +165,10 @@ async def fetch_bedrock_daily_costs(
     results: Final = await fetch_from(None)
     if isinstance(results, AwsCostExplorerRequestFailed):
         return results
-    amounts: Final = tuple((result.period.start.isoformat(), result.total.get(_COST_METRIC)) for result in results)
-    foreign: Final = sorted({amount.unit for _, amount in amounts if amount is not None and amount.unit != "USD"})
+    amounts: Final = tuple((result.period.start.isoformat(), result.total.unblended_cost) for result in results)
+    foreign: Final = sorted({amount.unit for _, amount in amounts if amount.unit != "USD"})
     if foreign:
         return AwsCostExplorerRequestFailed(f"the bill is in {', '.join(foreign)}, and only USD is compared")
     return MappingProxyType(
-        {
-            day: sum(amount.amount for other, amount in amounts if other == day and amount is not None)
-            for day in {day for day, _ in amounts}
-        }
+        {day: sum(amount.amount for other, amount in amounts if other == day) for day in {day for day, _ in amounts}}
     )
