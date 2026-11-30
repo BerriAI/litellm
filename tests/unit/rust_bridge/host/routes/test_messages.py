@@ -2171,7 +2171,7 @@ async def test_answer_hands_the_interceptor_the_call_as_the_handler_does() -> No
         "litellm_call_id": "call-1",
     }
 
-    handed: Final = await messages_host.answer(owner, request, stream=False, hooked=False)
+    handed: Final = await messages_host.respond(owner, request, stream=False, hooked=False)
 
     assert isinstance(handed, dict)
     assert handed["messages"] == [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
@@ -2205,7 +2205,7 @@ async def test_answer_hands_a_hooked_call_on_with_the_callers_stream(
         **({"_websearch_interception_converted_stream": True} if converted else {}),
     }
 
-    handed: Final = await messages_host.answer(_Claims("anthropic"), request, stream=stream, hooked=True)
+    handed: Final = await messages_host.respond(_Claims("anthropic"), request, stream=stream, hooked=True)
 
     assert isinstance(handed, dict)
     assert handed["messages"] is hooked_messages
@@ -2335,12 +2335,12 @@ def test_sync_answer_serves_the_gateway_after_a_mock(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(mcp_handler, "anthropic_messages_with_mcp", run)
 
-    served: Final = messages_host.sync_answer(_gateway_request())
-    mocked: Final = messages_host.sync_answer({**_gateway_request(), "mock_response": "hi"})
+    served: Final = messages_host.sync_respond(_gateway_request())
+    mocked: Final = messages_host.sync_respond({**_gateway_request(), "mock_response": "hi"})
 
     assert served is not None and served.value is sentinel
     assert mocked is not None and isinstance(mocked.value, dict)
-    assert messages_host.sync_answer({**_CALL, "model": "anthropic/claude-sonnet-4-5"}) is None
+    assert messages_host.sync_respond({**_CALL, "model": "anthropic/claude-sonnet-4-5"}) is None
 
 
 @pytest.mark.parametrize(

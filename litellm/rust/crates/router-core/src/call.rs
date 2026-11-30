@@ -1774,9 +1774,14 @@ impl<H: RouterHost> Call<'_, H> {
         deployment: &crate::registry::Deployment,
         failure: &AttemptError,
     ) {
-        let counted = if failure.answered_tokens > 0 {
+        let counted = if failure.billed_response_tokens > 0 {
             self.health()
-                .add_usage(deployment, None, f64::from(failure.answered_tokens), 1.0)
+                .add_usage(
+                    deployment,
+                    None,
+                    f64::from(failure.billed_response_tokens),
+                    1.0,
+                )
                 .await
                 .map(|_| ())
         } else if failure.uncounted_request {

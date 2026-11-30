@@ -5421,10 +5421,10 @@ class _Driver:
             "uncounted_request": self._plan.sync
             or is_batch_retrieve_call_type(logged.get("call_type"))
             or _raised_before_provider(error),
-            "answered_tokens": self._billed_answer_tokens(call, error),
+            "billed_response_tokens": self._billed_response_tokens(call, error),
         }
 
-    def _billed_answer_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
+    def _billed_response_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
         billed_answer: Final[object] = getattr(error, "billed_answer", None)
         if call is None or billed_answer is None or not self._tracks_usage(call, billed_answer, False):
             return 0

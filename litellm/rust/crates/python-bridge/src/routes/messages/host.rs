@@ -665,7 +665,7 @@ impl MessagesPythonHost {
         let pending = match &self.interceptor {
             Some(interceptor) => {
                 module
-                    .getattr("answer")?
+                    .getattr("respond")?
                     .call1((interceptor, request, stream, self.hooked))?
             }
             None => module
