@@ -56,6 +56,13 @@ def _as_string_mapping(value: object) -> Mapping[str, object] | None:
     return None
 
 
+def _matched_stop_sequence(choice: "Choices | StreamingChoices") -> str | None:
+    if choice.finish_reason != "stop":
+        return None
+    stop_reason: Final = _optional_attr(choice, "stop_reason")
+    return stop_reason if isinstance(stop_reason, str) and stop_reason else None
+
+
 def _thought_signature(provider_specific_fields: object) -> str | None:
     fields: Final = _as_string_mapping(provider_specific_fields)
     if fields is None:
@@ -1876,11 +1883,18 @@ class LiteLLMAnthropicMessagesAdapter:
             if response.choices and anthropic_stop_reason(response.choices[0].message) == "pause_turn"
             else self._translate_openai_finish_reason_to_anthropic(openai_finish_reason=openai_finish_reason)
         )
+        matched_stop_sequence: Final = (
+            _matched_stop_sequence(response.choices[0])
+            if response.choices and translated_finish_reason == "end_turn"
+            else None
+        )
         anthropic_finish_reason: Final = (
             "compaction"
             if len(anthropic_content) == 1 and anthropic_content[0].get("type") == "compaction"
             else "refusal"
             if refusal_text is not None and translated_finish_reason != "max_tokens"
+            else "stop_sequence"
+            if matched_stop_sequence is not None
             else translated_finish_reason
         )
         # extract usage
@@ -1912,7 +1926,7 @@ class LiteLLMAnthropicMessagesAdapter:
             type="message",
             role="assistant",
             model=response.model or "unknown-model",
-            stop_sequence=None,
+            stop_sequence=matched_stop_sequence if anthropic_finish_reason == "stop_sequence" else None,
             usage=anthropic_usage,
             content=anthropic_content,
             stop_reason=anthropic_finish_reason,
@@ -2049,9 +2063,13 @@ class LiteLLMAnthropicMessagesAdapter:
         applied_edits: list[AppliedEdit] | None = None,
     ) -> ContentBlockDelta | MessageBlockDelta:
         ## base case - final chunk w/ finish reason
-        if response.choices[0].finish_reason is not None:
-            delta: Final = MessageDelta(
-                stop_reason=self._translate_openai_finish_reason_to_anthropic(response.choices[0].finish_reason),
+        choice: Final = response.choices[0]
+        if choice.finish_reason is not None:
+            matched_stop_sequence: Final = _matched_stop_sequence(choice)
+            delta: Final = (
+                MessageDelta(stop_reason="stop_sequence", stop_sequence=matched_stop_sequence)
+                if matched_stop_sequence is not None
+                else MessageDelta(stop_reason=self._translate_openai_finish_reason_to_anthropic(choice.finish_reason))
             )
             if getattr(response, "usage", None) is not None:
                 litellm_usage_chunk: Usage | None = response.usage

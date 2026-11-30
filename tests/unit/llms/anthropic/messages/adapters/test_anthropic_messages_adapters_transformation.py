@@ -6020,6 +6020,87 @@ _MALFORMED_TOOL_RESULT_TEXT_ERROR: Final = (
 )
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize("stream", [True, False], ids=["sse", "json"])
+@pytest.mark.parametrize(
+    ("finish_fields", "expected_reason", "expected_sequence"),
+    [
+        pytest.param({"finish_reason": "stop", "stop_reason": "@@CUT@@"}, "stop_sequence", "@@CUT@@", id="matched"),
+        pytest.param({"finish_reason": "stop", "stop_reason": None}, "end_turn", None, id="eos"),
+        pytest.param({"finish_reason": "stop"}, "end_turn", None, id="no-metadata"),
+        pytest.param({"finish_reason": "stop", "stop_reason": 151645}, "end_turn", None, id="token-id"),
+        pytest.param({"finish_reason": "length", "stop_reason": "@@CUT@@"}, "max_tokens", None, id="length"),
+        pytest.param({"finish_reason": "tool_calls", "stop_reason": "@@CUT@@"}, "tool_use", None, id="tool-call"),
+    ],
+)
+async def test_hosted_vllm_messages_reports_the_matched_stop_sequence(
+    respx_mock: respx.MockRouter,
+    is_async: bool,
+    stream: bool,
+    finish_fields: Mapping[str, object],
+    expected_reason: str,
+    expected_sequence: str | None,
+) -> None:
+    api_base: Final = "https://vllm.example.test/v1"
+    base: Final = {"id": "chatcmpl-stop", "created": 1, "model": "test-model"}
+    usage: Final = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    tool_calls: Final = [
+        {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+    ]
+    tool_use: Final = finish_fields["finish_reason"] == "tool_calls"
+    reply: Final = {"tool_calls": tool_calls} if tool_use else {"content": "Before the marker"}
+    if stream:
+        sse_base: Final = {**base, "object": "chat.completion.chunk"}
+        sse_reply: Final = {"tool_calls": [{"index": 0, **tool_calls[0]}]} if tool_use else reply
+        frames: Final = (
+            {**sse_base, "choices": [{"index": 0, "delta": {"role": "assistant", **sse_reply}, "finish_reason": None}]},
+            {**sse_base, "choices": [{"index": 0, "delta": {}, **finish_fields}]},
+            {**sse_base, "choices": [], "usage": usage},
+        )
+        upstream: Final = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n",
+        )
+    else:
+        upstream = httpx.Response(
+            200,
+            json={
+                **base,
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", **reply}, **finish_fields}],
+                "usage": usage,
+            },
+        )
+    respx_mock.post(f"{api_base}/chat/completions").mock(return_value=upstream)
+    create: Final = litellm.anthropic.messages.acreate if is_async else litellm.anthropic.messages.create
+    pending: Final = create(
+        model="hosted_vllm/test-model",
+        api_base=api_base,
+        api_key="test-key",
+        messages=[{"role": "user", "content": "Hi"}],
+        max_tokens=8,
+        stop_sequences=["@@UNUSED@@", "@@CUT@@"],
+        stream=stream,
+    )
+    result: Final = await pending if is_async else pending
+    if stream:
+        chunks: Final = [chunk async for chunk in result] if is_async else list(result)
+        wire: Final = "".join(chunk.decode() if isinstance(chunk, bytes) else chunk for chunk in chunks)
+        events: Final = [
+            json.loads(line.removeprefix("data: ")) for line in wire.splitlines() if line.startswith("data: ")
+        ]
+        assert [event["type"] for event in events[-2:]] == ["message_delta", "message_stop"]
+        terminal: Final = events[-2]["delta"]
+    else:
+        terminal = result
+
+    assert (terminal["stop_reason"], terminal.get("stop_sequence")) == (expected_reason, expected_sequence)
+
+
 def _tool_result_with_text_blocks(text_block: Mapping[str, object]) -> list[dict[str, object]]:
     blocks: Final = [{"type": "text", "text": "build ok"}, text_block, {"type": "text", "text": "done"}, text_block]
     return [
