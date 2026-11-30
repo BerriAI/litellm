@@ -657,7 +657,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
             item_ttft_latency = item_map.get("time_to_first_token_seconds", [])
             item_rpm = item_map.get(precise_minute, {}).get("rpm", 0)
             item_tpm = item_map.get(precise_minute, {}).get("tpm", 0)
-            shared = shared_usage.get(str(item))
+            shared = shared_usage.get(f"{item}")
 
             ttft_samples = _usable_latency_samples(item_ttft_latency)
             use_ttft = (
@@ -684,7 +684,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
             # End of Debugging Logic
             # -------------- #
 
-            shared_over_limit = shared is not None and (
+            shared_over_limit: bool = shared is not None and (
                 shared[0] + input_tokens > _deployment_tpm or shared[1] + 1 > _deployment_rpm
             )
             if (
