@@ -265,6 +265,8 @@ RUN --mount=type=secret,id=cgr-token \
     apk add --no-cache bash openssl libssl3 openssl-fips-test tzdata nodejs python-3.13 libsndfile libatomic libevent nginx \
     py3.13-cryptography py3.13-grpcio-1.84 libpq-18
 
+ENV PGREQUIREAUTH="!md5"
+
 FROM runtime-os-${FLAVOR} AS runtime-venv
 COPY --from=pgbouncer-builder /usr/local/bin/pgbouncer /usr/local/bin/pgbouncer
 
