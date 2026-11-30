@@ -72,6 +72,15 @@ def _anthropic_error_json_response(exc: ProxyException, request: Request) -> JSO
     return anthropic_handler_error_json_response(exc, request)
 
 
+def suppressed_resend_headers(answered: BaseException) -> Mapping[str, object]:
+    """The suppressed-resend header the router stamped on the error, if any."""
+    from litellm.router_rust.invoke.endpoints import SUPPRESSED_RESEND_HEADER
+
+    headers: Final = getattr(answered, "headers", None)
+    found: Final = headers.get(SUPPRESSED_RESEND_HEADER) if isinstance(headers, Mapping) else None
+    return {SUPPRESSED_RESEND_HEADER: found} if found is not None else {}
+
+
 _TOKEN_COUNT_FIELDS: Final = ("model", "messages", "tools", "tool_choice", "system")
 
 
@@ -279,6 +288,9 @@ async def anthropic_response(
             timeout=getattr(answered, "timeout", None),
             litellm_logging_obj=None,
         )
+
+        # Surface a router-suppressed resend stamped on the error's headers.
+        headers = {**headers, **suppressed_resend_headers(answered)}
 
         if isinstance(answered, HTTPException):
             return _anthropic_error_json_response(proxy_exception_from_http_exception(answered, headers), request)

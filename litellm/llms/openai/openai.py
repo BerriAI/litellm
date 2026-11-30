@@ -510,6 +510,10 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         shared_session: Optional["ClientSession"] = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> OpenAI | AsyncOpenAI | None:
+        # Residual gap (#55036 I11): these SDK-client retries run inside one
+        # attempt, before any failure exists, so they cannot be conditioned on
+        # the delivered signal. Zeroing them preemptively would also kill
+        # not-delivered inner retries.
         workload_identity_config: Final = resolve_openai_workload_identity_config(
             api_key=api_key, api_base=api_base, litellm_params=litellm_params
         )

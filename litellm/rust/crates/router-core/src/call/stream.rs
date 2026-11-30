@@ -438,7 +438,9 @@ impl<H: RouterHost> Call<'_, H> {
             let Some(last) = newest.error.attempt() else {
                 break;
             };
-            if last.ends_retries() {
+            // Never re-open a stream the provider may already have received (#55036):
+            // the host sets `create_may_exist` from the delivered signal.
+            if last.ends_retries() || last.create_may_exist {
                 break;
             }
             let step = level.retry_step(

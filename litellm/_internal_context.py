@@ -169,6 +169,34 @@ def is_resent_failure(error: Exception) -> bool:
     return rejection is not None and rejection(error)
 
 
+_never_resend_delivered: Final[ContextVar[tuple[bool, str] | None]] = ContextVar(
+    "never_resend_delivered", default=None
+)
+
+
+@contextmanager
+def never_resend_delivered_scope(value: object, function_name: str) -> Generator[None]:
+    """Scope the delivered-resend veto to one non-router retry loop. Strict like the
+    router flag: ``True``, or a string ``str_to_bool`` reads as True."""
+    from litellm.secret_managers.main import str_to_bool
+
+    enabled: Final = value is True or (isinstance(value, str) and str_to_bool(value) is True)
+    token: Final = _never_resend_delivered.set((enabled, function_name))
+    try:
+        yield
+    finally:
+        _restore(_never_resend_delivered, token)
+
+
+def is_delivered_suppressed(error: BaseException) -> bool:
+    state: Final = _never_resend_delivered.get()
+    if state is None or not state[0]:
+        return False
+    from litellm.router_utils.fallback_event_handlers import should_suppress_resend
+
+    return should_suppress_resend(True, state[1], error)
+
+
 @contextmanager
 def nested_tool_call_failure() -> Generator[None]:
     token: Final = _nested_tool_call_failure.set(True)

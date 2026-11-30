@@ -212,6 +212,51 @@ def create_may_already_exist(error: BaseException) -> bool:
             return any(isinstance(link, openai.APITimeoutError) for link in chain)
 
 
+def _cause_and_context_chain(
+    error: BaseException | None, links_left: int = _LONGEST_CAUSE_CHAIN
+) -> tuple[BaseException, ...]:
+    """The cause chain nearest-first, following ``__cause__`` then ``__context__``.
+
+    Mapping raises bare, so a mapped error's httpx evidence sits in
+    ``__context__`` (two links deep on provider-then-mapped paths); a
+    ``__cause__``-only walk is blind there. Nearest-first because the router
+    appends the hop's first failure at the chain tail, which would otherwise
+    read stale. Cycle-safe via the visited set.
+    """
+    seen: set[int] = set()
+    chain: list[BaseException] = []
+    current: BaseException | None = error
+    while current is not None and links_left > 0 and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+        links_left -= 1
+    return tuple(chain)
+
+
+def request_may_be_delivered(error: BaseException) -> bool:
+    """True when the provider may already have received the request.
+
+    The nearest wire evidence decides: an httpx status error always carries
+    its real response (a known outcome, resend allowed), as does an
+    unmapped SDK status error; litellm-mapped status errors keep walking,
+    since their status and default response may be synthesized (mapped
+    outcomes with a real response are judged by the provider-origin sidecar
+    instead). A connect/write-phase transport cause means the request never
+    went out (resend allowed); anything else — read-phase loss, timeouts
+    without phase evidence, no wire evidence at all — means the provider
+    may be executing it.
+    """
+    for link in _cause_and_context_chain(error):
+        if isinstance(link, httpx.HTTPStatusError):
+            return False
+        if isinstance(link, openai.APIStatusError) and not type(link).__module__.startswith("litellm"):
+            return False
+        if isinstance(link, httpx.TransportError):
+            return not isinstance(link, _CAUSES_THAT_CANNOT_HAVE_CREATED_ANYTHING)
+    return True
+
+
 def _resend_cannot_duplicate(error: openai.APIError) -> bool:
     if isinstance(error, openai.APIStatusError):
         return _provider_asks_for_a_retry(error.response)

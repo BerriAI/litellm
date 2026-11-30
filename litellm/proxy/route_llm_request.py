@@ -92,6 +92,7 @@ _PER_REQUEST_ROUTER_SETTINGS: Final = (
     "model_group_retry_policy",
     "routing_strategy",
     "enable_tag_filtering",
+    "never_resend_delivered",
 )
 _ROUTER_ONLY_SETTINGS: Final = frozenset(
     ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks", "model_group_retry_policy")

@@ -1424,6 +1424,26 @@ def stamp_error(
         stamp_failed_deployment_id(error, kwargs.get("model_info"))
 
 
+SUPPRESSED_RESEND_HEADER: Final = "x-litellm-suppressed-resend"
+SUPPRESSED_RESEND_REASON: Final = "possibly-delivered"
+
+
+def stamp_suppressed_resend(error: BaseException, kwargs: Mapping[str, object] | None) -> None:
+    """What a delivered-driven suppression stamps: the error, its headers (served on
+    chat error responses by the existing handler), and the request metadata."""
+    error.suppressed_resend = SUPPRESSED_RESEND_REASON  # pyright: ignore[reportAttributeAccessIssue]  # the suppression stamp
+    headers: Final = getattr(error, "headers", None)
+    stamped: Final = dict(headers) if isinstance(headers, Mapping) else {}
+    stamped[SUPPRESSED_RESEND_HEADER] = SUPPRESSED_RESEND_REASON
+    error.headers = stamped  # pyright: ignore[reportAttributeAccessIssue]  # litellm errors carry headers
+    if kwargs is None:
+        return
+    field = "litellm_metadata" if "litellm_metadata" in kwargs else "metadata"
+    metadata = kwargs.get(field)
+    if isinstance(metadata, dict):
+        metadata["suppressed_resend"] = SUPPRESSED_RESEND_REASON
+
+
 # --- silent experiments ---------------------------------------------------------------------
 
 

@@ -37,7 +37,7 @@ from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, SEMANTIC_CACHE_POLICY_KEY
-from litellm.exceptions import UnknownPreviousResponseError
+from litellm.exceptions import MidStreamFallbackError, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -124,6 +124,7 @@ from litellm.router_rust.invoke.endpoints import (
     scoped_fallback_fields,
     selection_endpoint,
     stamp_error,
+    stamp_suppressed_resend,
     unrouted_fields,
 )
 from litellm.router_rust.invoke.shaping import (
@@ -400,6 +401,7 @@ _SERVED_ARGUMENTS: Final = frozenset(
         "fallback_budget_check",
         "fallback_rate_limit_check",
         "enable_mid_stream_fallback_continuation",
+        "never_resend_delivered",
         "redis_url",
         "redis_host",
         "redis_port",
@@ -755,6 +757,7 @@ class Resolved:
     fallback_budget_check: object
     fallback_rate_limit_check: object
     enable_mid_stream_fallback_continuation: bool = False
+    never_resend_delivered: bool = False
     routing_groups: "tuple[RoutingGroup, ...]" = ()
     enable_tag_filtering: bool = False
     tag_filtering_match_any: bool = True
@@ -873,6 +876,7 @@ class Resolved:
             fallback_budget_check=get("fallback_budget_check"),
             fallback_rate_limit_check=get("fallback_rate_limit_check"),
             enable_mid_stream_fallback_continuation=continuation_flag(get("enable_mid_stream_fallback_continuation")),
+            never_resend_delivered=continuation_flag(get("never_resend_delivered")),
             enable_tag_filtering=bool(get("enable_tag_filtering")),
             tag_filtering_match_any=_true_unless_given(get("tag_filtering_match_any")),
             tag_routing_prefix=str(get("tag_routing_prefix") or ""),
@@ -1711,12 +1715,20 @@ class RustCore(
     def enable_mid_stream_fallback_continuation(self) -> bool:
         return self._resolved.enable_mid_stream_fallback_continuation
 
+    @property
+    def never_resend_delivered(self) -> bool:
+        return self._resolved.never_resend_delivered
+
     def _set_continuation(self, enabled: bool) -> None:
         """``_set_mid_stream_fallback_continuation``: an enabled flag registers the process-wide prefill check."""
         self._resolved = dataclasses.replace(self._resolved, enable_mid_stream_fallback_continuation=enabled)
         self._settings = None
         if enabled:
             register_continuation_prefill_check(self._host)
+
+    def _set_never_resend_delivered(self, enabled: bool) -> None:
+        self._resolved = dataclasses.replace(self._resolved, never_resend_delivered=enabled)
+        self._settings = None
 
     def __dir__(self) -> list[str]:  # mutable-ok: dir() returns a list
         return sorted({*super().__dir__(), *endpoint_names()})
@@ -2154,6 +2166,7 @@ class RustCore(
             "context_window_fallbacks": r.read("context_window_fallbacks"),
             "model_group_alias": dict(r.model_group_alias),
             "enable_mid_stream_fallback_continuation": r.enable_mid_stream_fallback_continuation,
+            "never_resend_delivered": r.never_resend_delivered,
             "enable_tag_filtering": r.read("enable_tag_filtering"),
             "tag_routing_prefix": r.read("tag_routing_prefix"),
             "routing_groups": group_settings(r.routing_groups),
@@ -2242,6 +2255,8 @@ class RustCore(
             self._checks.set(update.optional_pre_call_checks)
         if update.continuation is not MISSING:
             self._set_continuation(continuation_flag(update.continuation))
+        if update.never_resend is not MISSING:
+            self._set_never_resend_delivered(continuation_flag(update.never_resend))
         self._apply_settings(changes.assign, update)
         if update.failure is not None:
             raise update.failure
@@ -3292,7 +3307,41 @@ class RustCore(
                 **self._outcome_fields(plan, request),
             }
         )
-        return start(op, routing, _document(origin), attempt_failure(failure))
+        failed: Final = dict(attempt_failure(failure))
+        if self._stream_trigger_suppressed(request, plan, failure):
+            from litellm.router_utils.fallback_event_handlers import log_delivered_not_resent
+
+            failed["create_may_exist"] = True
+            stamp_suppressed_resend(failure, request)
+            inner = failure.original_exception if isinstance(failure, MidStreamFallbackError) else None
+            if isinstance(inner, BaseException):
+                # Either the wrapper or the inner error can surface; stamp both.
+                stamp_suppressed_resend(inner, request)
+            routed_model = _routed_model(request)
+            log_delivered_not_resent(routed_model if isinstance(routed_model, str) else None)
+        return start(op, routing, _document(origin), failed)
+
+    def _stream_trigger_suppressed(
+        self, request: Mapping[str, object], plan: Plan | None, failure: BaseException
+    ) -> bool:
+        """Whether a stream recovery trigger is a delivered failure the flag suppresses.
+
+        Wrapper triggers unwrap to the provider error first; chain-empty triggers
+        take the Q8 default (suppress) on every recovery path, so retry and
+        fallback can never disagree.
+        """
+        from litellm.router_rust.invoke.streaming import _mid_stream_retry_trigger
+        from litellm.router_utils.fallback_event_handlers import should_suppress_resend
+
+        override = request.get("never_resend_delivered", None)
+        flag_on = continuation_flag(override) if override is not None else self.never_resend_delivered
+        if not flag_on:
+            return False
+        inner = failure
+        if isinstance(inner, MidStreamFallbackError):
+            inner = _mid_stream_retry_trigger(inner)
+        handler = python_handler_name(plan) if plan is not None else ""
+        return should_suppress_resend(True, handler, inner)
 
     def stream_policy(
         self, request: Mapping[str, object], origin: Mapping[str, object], trigger: BaseException | None
@@ -5048,7 +5097,7 @@ class _Driver:
                 return
             self._explain_no_fallback_group(own, at)
         raised: Final = self._level_errors.get(at + 1, own) if event.get("last_hop") is True else own
-        if raised is not None and raised is not own and self._is_create_that_may_already_exist(raised):
+        if raised is not None and raised is not own and self._should_suppress_resend(raised):
             self._level_errors[at] = raised
             if at == self._base_level:
                 self._explains_failure = False
@@ -5365,13 +5414,29 @@ class _Driver:
 
         return is_create_that_may_already_exist(python_handler_name(self._plan), error)
 
-    def _create_may_exist(self, error: BaseException, model_group: str) -> bool:
-        from litellm.router_utils.fallback_event_handlers import log_create_not_resent
+    def _never_resend_delivered(self) -> bool:
+        override = self._request.get("never_resend_delivered", None)
+        if override is not None:
+            return continuation_flag(override)
+        return self._core.never_resend_delivered
 
-        if not self._is_create_that_may_already_exist(error):
-            return False
-        log_create_not_resent(model_group)
-        return True
+    def _should_suppress_resend(self, error: BaseException) -> bool:
+        from litellm.router_utils.fallback_event_handlers import should_suppress_resend
+
+        return should_suppress_resend(
+            self._never_resend_delivered(), python_handler_name(self._plan), error
+        )
+
+    def _create_may_exist(self, error: BaseException, model_group: str) -> bool:
+        from litellm.router_utils.fallback_event_handlers import log_create_not_resent, log_delivered_not_resent
+
+        if self._is_create_that_may_already_exist(error):
+            log_create_not_resent(model_group)
+            return True
+        if self._should_suppress_resend(error):
+            log_delivered_not_resent(model_group)
+            return True
+        return False
 
     def _failed(
         self,
@@ -5411,10 +5476,13 @@ class _Driver:
         # (`_handle_clientside_credential`): its failure is never the shared deployment's.
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
         request_scoped: Final = self._core.ran_as_request_deployment(ran_as, model_info.get("id"))
+        may_exist: Final = self._create_may_exist(error, str(step.get("model")))
+        if may_exist and not self._is_create_that_may_already_exist(error):
+            stamp_suppressed_resend(error, call.kwargs if call is not None else None)
         return {
             **attempt_failure(error),
             "detail": detail,
-            "create_may_exist": self._create_may_exist(error, str(step.get("model"))),
+            "create_may_exist": may_exist,
             **exits,
             **({"outside_deployment": True} if request_scoped or _raised_before_provider(error) else {}),
             # `async_deployment_callback_on_failure` does not run for a sync call, and skips a batch retrieve.
@@ -6089,7 +6157,7 @@ class _Driver:
             )
         if (
             self._base_level == 0
-            and (self._explains_failure or (not self._fallback_ran and self._is_create_that_may_already_exist(primary)))
+            and (self._explains_failure or (not self._fallback_ran and self._should_suppress_resend(primary)))
             and self._core._host.dynamic().expose_router_debug_in_errors  # pyright: ignore[reportPrivateUsage]  # see above
             and hasattr(primary, "message")
         ):
@@ -6177,7 +6245,7 @@ class _Driver:
             get_fallback_model_group_for_lookup_groups,
         )
 
-        if self._is_create_that_may_already_exist(primary):
+        if self._should_suppress_resend(primary):
             return format_fallback_outcome_message(model, None, "")
         walked: Final = self._core._walked_fallbacks  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         request: Final = self._request
