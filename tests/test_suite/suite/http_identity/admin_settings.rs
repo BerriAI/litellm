@@ -167,6 +167,7 @@ async fn org_admin_member_and_anonymous_cannot_write_settings() {
 async fn logo_upload_limits_types_and_public_headers() {
     let rig = AdminRig::new("settings_logo").await;
     rig.bootstrap().await;
+    rig.base.grant(&["ui_customization"]).await;
     let admin = rig.admin_browser().await;
     let upload = |bytes: Vec<u8>| {
         admin
@@ -231,6 +232,7 @@ async fn logo_upload_limits_types_and_public_headers() {
 async fn ui_assets_table_is_the_single_source_of_the_logo() {
     let rig = AdminRig::new("settings_ssot").await;
     rig.bootstrap().await;
+    rig.base.grant(&["ui_customization"]).await;
     let admin = rig.admin_browser().await;
     admin
         .write(Method::PUT, "/admin/v1/ui-settings/logo")
@@ -250,4 +252,68 @@ async fn ui_assets_table_is_the_single_source_of_the_logo() {
     .await
     .unwrap();
     assert_eq!(tables, 0, "no second logo storage exists");
+}
+
+#[tokio::test]
+async fn branding_is_gated_by_ui_customization_and_defaults_and_narrowing_pass() {
+    let rig = AdminRig::new("settings_branding_gate").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    let branded = json!({"theme": "dark", "nav_visibility": [], "page_access": [], "banner": "hello", "default_language": "en"});
+    let defaults = json!({"theme": null, "nav_visibility": [], "page_access": [], "banner": null, "default_language": "en"});
+    // Unlicensed: a logo and a branded ui-settings are refused with the feature named, nothing is stored.
+    let logo = admin
+        .write(Method::PUT, "/admin/v1/ui-settings/logo")
+        .raw("image/png", PNG.to_vec())
+        .send(&rig.app)
+        .await;
+    assert_eq!(logo.status(), StatusCode::FORBIDDEN);
+    let body = body_json(logo).await;
+    assert_eq!(code(&body), "license_required");
+    assert_eq!(body["error"]["details"]["feature_id"], "ui_customization");
+    let first = admin
+        .write(Method::PUT, "/admin/v1/ui-settings")
+        .json(&branded)
+        .send(&rig.app)
+        .await;
+    assert_eq!(first.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        Req::get("/ui/v1/logo").send(&rig.app).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // Writing the defaults is not a customization and passes.
+    let restored = admin
+        .write(Method::PUT, "/admin/v1/ui-settings")
+        .json(&defaults)
+        .send(&rig.app)
+        .await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    // Licensed: the branding goes through; once the license lapses a different branding is refused
+    // while restoring the defaults still passes.
+    rig.base.grant(&["ui_customization"]).await;
+    let put = |version: &str, body: &serde_json::Value| {
+        admin
+            .write(Method::PUT, "/admin/v1/ui-settings")
+            .header("if-match", version)
+            .json(body)
+    };
+    assert_eq!(
+        put("\"1\"", &branded).send(&rig.app).await.status(),
+        StatusCode::OK
+    );
+    rig.base
+        .condition(
+            crate::support::license_kit::Condition::Lapsed,
+            &["ui_customization"],
+        )
+        .await;
+    let other = json!({"theme": "light", "nav_visibility": [], "page_access": [], "banner": "other", "default_language": "en"});
+    assert_eq!(
+        put("\"2\"", &other).send(&rig.app).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put("\"2\"", &defaults).send(&rig.app).await.status(),
+        StatusCode::OK
+    );
 }
