@@ -945,6 +945,7 @@ class ProxyExtrasDBManager:
             ):
                 with conn.transaction():
                     conn.execute("SET LOCAL statement_timeout = 0")
+                    conn.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(lock_timeout)))
                     found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
                 if not found:
                     return True
