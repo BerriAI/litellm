@@ -10,13 +10,17 @@ import type { DailyData } from "@/components/UsagePage/types";
 import { all_admin_roles } from "@/utils/roles";
 import { useAggregatedDailyActivity } from "@/app/(dashboard)/usage/_components/hooks/useAggregatedDailyActivity";
 import { ENTITY_API } from "@/app/(dashboard)/usage/_components/components/EntityUsage/entityFetchFns";
-import type { GatewayActivity } from "@/app/(dashboard)/usage/_components/components/gatewayActivity";
+import {
+  fetchedRangeKey,
+  selectGatewayActivity,
+  type FetchedGatewayActivity,
+  type GatewayActivity,
+} from "@/app/(dashboard)/usage/_components/components/gatewayActivity";
 import { EMPTY_DAILY_ACTIVITY_METADATA, type DailyActivityRequest } from "@/components/UsagePage/dailyActivityApi";
 import {
   overviewTotals,
   type OverviewTotals,
 } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
-
 
 export interface HomeUsage {
   rangeLabel: RelativeTimeOption["label"] | null;
@@ -54,22 +58,24 @@ export function useHomeUsage(): HomeUsage {
     deps: [accessToken, isAdmin, userId, range.startTime, range.endTime, attempt],
   });
 
-  const [gateway, setGateway] = useState<GatewayActivity | null>(null);
+  const rangeKey = fetchedRangeKey(range.startTime, range.endTime);
+  const [gatewayResult, setGatewayResult] = useState<FetchedGatewayActivity | null>(null);
+  const gateway = selectGatewayActivity(isAdmin, gatewayResult, rangeKey);
   useEffect(() => {
     if (settingsLoading || !isAdmin || !accessToken) return;
     let cancelled = false;
     gatewayDailyActivityCall(accessToken, range.startTime, range.endTime)
       .then((activity: GatewayActivity) => {
         const recorded = activity.total_successful_requests + activity.total_failed_requests > 0;
-        if (!cancelled) setGateway(recorded ? activity : null);
+        if (!cancelled) setGatewayResult(recorded ? { rangeKey, value: activity } : null);
       })
       .catch(() => {
-        if (!cancelled) setGateway(null);
+        if (!cancelled) setGatewayResult(null);
       });
     return () => {
       cancelled = true;
     };
-  }, [isAdmin, accessToken, range, attempt, settingsLoading]);
+  }, [isAdmin, accessToken, range, rangeKey, attempt, settingsLoading]);
 
   const results = useMemo(() => toDailyData(data), [data]);
   const totals = useMemo(

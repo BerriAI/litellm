@@ -107,9 +107,9 @@ const activity: DailyActivityAggregatedResponse = {
   },
 };
 
-const renderHome = () =>
+const renderHome = (client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) =>
   render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <QueryClientProvider client={client}>
       <HomePage />
     </QueryClientProvider>,
   );
@@ -161,6 +161,25 @@ describe("HomePage", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("drops the previous period's gateway counts while the new gateway request is pending", async () => {
+    const client = new QueryClient();
+    const nextGateway = Promise.withResolvers<{ total_successful_requests: number; total_failed_requests: number }>();
+    network.gateway
+      .mockResolvedValueOnce({ total_successful_requests: 8999, total_failed_requests: 1 })
+      .mockReturnValueOnce(nextGateway.promise);
+    renderHome(client);
+    expect(await screen.findByText("9,000")).toBeInTheDocument();
+
+    network.uiSettings.mockResolvedValue({ values: { usage_default_time_range: "today" } });
+    await client.invalidateQueries({ queryKey: ["uiSettings"] });
+    expect(await screen.findByRole("heading", { name: "Usage · Today" })).toBeInTheDocument();
+    expect(screen.queryByText("9,000")).not.toBeInTheDocument();
+    expect(await screen.findByText("5,118")).toBeInTheDocument();
+
+    nextGateway.resolve({ total_successful_requests: 5999, total_failed_requests: 1 });
+    expect(await screen.findByText("6,000")).toBeInTheDocument();
   });
 
   it("hides Create New Virtual Key from view-only users", () => {
