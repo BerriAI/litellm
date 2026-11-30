@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.litellm_core_utils.core_helpers import get_provider_response_headers_from_hidden_params
 from litellm.litellm_core_utils.llm_cost_calc.utils import deployment_pricing, resolve_image_model_info
+from litellm.litellm_core_utils.model_cost_table import priced_now
 from litellm.llms.openai.cost_calculation import video_clip_cost
 from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
 
@@ -136,7 +137,7 @@ def _entry(key: str) -> Mapping[str, object] | None:
     raw_entry: Final[object] = litellm.model_cost.get(key)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # global catalog is untyped
     if not isinstance(raw_entry, Mapping):
         return None
-    return _OBJECT_MAP.validate_python(raw_entry)
+    return priced_now(_OBJECT_MAP.validate_python(raw_entry))
 
 
 def _resolution_key(resolution: object) -> str | None:

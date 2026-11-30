@@ -673,7 +673,7 @@ def cost_per_token(
     if is_decisions_call_type(call_type):
         decisions_model_info: Final = cached_model_info_for_call(model, custom_llm_provider, api_base, api_key)
         decisions_overrides: Final = decisions_pricing_fields(
-            litellm.model_cost.get(decisions_model_info["key"], {})  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # model cost map is dynamically loaded
+            priced_now(litellm.model_cost.get(decisions_model_info["key"], {}))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # model cost map is dynamically loaded
         )
         request_price: Final = decisions_request_price(decisions_model_info, decisions_overrides)
         if request_price is not None:

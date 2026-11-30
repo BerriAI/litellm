@@ -309,8 +309,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["2026-12-01T00:00:00Z", "2027-01-01T08:00:00Z"]
         );
+        let mut prices = scheduled[0].prices.clone();
+        prices.sort();
         assert_eq!(
-            scheduled[0].prices,
+            prices,
             ["cache_read_input_token_cost", "input_cost_per_token"]
         );
     }

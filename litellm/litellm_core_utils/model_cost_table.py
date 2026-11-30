@@ -158,7 +158,8 @@ def priced_now(row: RowT) -> RowT:
     applied: Final = {
         key: value for key, value in changes.items() if SCHEDULED_PRICING in registered or key not in registered
     }
-    merged: Final = {key: value for key, value in {**row, **applied}.items() if applied.get(key, value) is not None}
+    removed: Final = frozenset(key for key, value in applied.items() if value is None)
+    merged: Final = {key: value for key, value in {**row, **applied}.items() if key not in removed}
     priced: Final = AliasedCostEntry(merged, row.names, registered) if isinstance(row, AliasedCostEntry) else merged
     _PRICED.pop(id(row), None)
     _PRICED[id(row)] = _Priced(row, version, since, until, priced)

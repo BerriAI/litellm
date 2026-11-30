@@ -155,3 +155,17 @@ def test_a_scheduled_row_is_resolved_once_until_its_next_switch() -> None:
     with pinned_billing_time(_SWITCH):
         assert priced_now(row) is not before
         assert priced_now(row)["input_cost_per_token"] == _REGULAR
+
+
+def test_a_null_in_the_schedule_withdraws_only_the_price_it_names() -> None:
+    row: Final = {
+        **_row(_PROMO),
+        "max_tokens": None,
+        "cache_read_input_token_cost": 0.5,
+        "scheduled_pricing": [{"effective_at": "2026-12-01", "cache_read_input_token_cost": None}],
+    }
+
+    with pinned_billing_time(_SWITCH - timedelta(seconds=1)):
+        assert priced_now(row) == row
+    with pinned_billing_time(_SWITCH):
+        assert priced_now(row) == {key: value for key, value in row.items() if key != "cache_read_input_token_cost"}
