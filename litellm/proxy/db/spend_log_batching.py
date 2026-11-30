@@ -104,9 +104,9 @@ def spend_log_queue_within_budget(
         return rows, queued_bytes, 0
     kept: Final[list[SpendLogRow]] = []  # mutable-ok: built in one pass, handed back as a sequence
     newest: Final = len(rows) - 1
-    remaining = queued_bytes
-    dropped = 0
-    index = 0
+    remaining = queued_bytes  # rebind-ok: bytes left, counted down as rows go
+    dropped = 0  # rebind-ok: counted up as rows go
+    index = 0  # rebind-ok: cursor over rows
     while index < newest and remaining > max_bytes:
         row = rows[index]
         index += 1
