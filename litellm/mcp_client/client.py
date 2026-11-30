@@ -549,6 +549,7 @@ class MCPClient:
         protocol_version: MCPUpstreamProtocol = "auto",
         skip_tool_output_validation: bool = False,
         upstream_transport: httpx2.AsyncBaseTransport | None = None,
+        tool_idle_timeout_seconds: float | None = None,
     ):
         self.protocol_version: MCPUpstreamProtocol = TypeAdapter[MCPUpstreamProtocol](
             MCPUpstreamProtocol
@@ -560,6 +561,7 @@ class MCPClient:
         self.transport_type: MCPTransport = transport_type
         self.auth_type: MCPAuthType = auth_type
         self.timeout: float = timeout if timeout is not None else MCP_CLIENT_TIMEOUT
+        self.tool_idle_timeout_seconds: Final = tool_idle_timeout_seconds
         self._mcp_auth_value: str | dict[str, str] | None = None
         # The one place this client decides which header its credential occupies: the operator's
         # configured slot on the v1 path, or the slot the v2 resolver's auth object already owns.
@@ -1233,7 +1235,13 @@ class MCPClient:
         """
         verbose_logger.info("MCP client calling tool '%s'", call_tool_request_params.name)
 
-        async def on_progress(progress: float, total: float | None, message: str | None):
+        async def on_progress(
+            idle_scope: anyio.CancelScope, progress: float, total: float | None, message: str | None
+        ) -> None:
+            if self.tool_idle_timeout_seconds is not None:
+                now: Final = anyio.current_time()
+                if now < idle_scope.deadline:
+                    idle_scope.deadline = now + self.tool_idle_timeout_seconds
             percentage: Final = (progress / total * 100) if total else 0
             verbose_logger.info(
                 f"MCP Tool '{call_tool_request_params.name}' progress: "
@@ -1263,14 +1271,16 @@ class MCPClient:
             async def request(
                 responses: InputResponses | None, state: str | None
             ) -> MCPCallToolResult | InputRequiredResult:
-                return await session.call_tool(
-                    name=call_tool_request_params.name,
-                    arguments=call_tool_request_params.arguments,
-                    input_responses=responses,
-                    request_state=state,
-                    progress_callback=on_progress,
-                    allow_input_required=True,
-                )
+                with anyio.move_on_after(self.tool_idle_timeout_seconds) as idle_scope:
+                    return await session.call_tool(
+                        name=call_tool_request_params.name,
+                        arguments=call_tool_request_params.arguments,
+                        input_responses=responses,
+                        request_state=state,
+                        progress_callback=partial(on_progress, idle_scope),
+                        allow_input_required=True,
+                    )
+                raise TimeoutError(f"MCP tool call received no progress for {self.tool_idle_timeout_seconds:g} seconds")
 
             return await self._request_with_interaction(
                 session,

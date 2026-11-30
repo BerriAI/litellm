@@ -1,12 +1,16 @@
+import asyncio
+import json
 import queue
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Final
 from unittest.mock import MagicMock
 
 import httpx2
 import pytest
+from fastapi import HTTPException
 from mcp.server.context import ServerRequestContext
-from mcp.types import CallToolResult
+from mcp.types import CallToolRequestParams, CallToolResult, JSONRPCMessage, JSONRPCRequest, TextContent
+from pydantic import TypeAdapter, ValidationError
 
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
@@ -14,6 +18,7 @@ from litellm.proxy.mcp_server.outbound_credentials.resolver import UpstreamCrede
 from litellm.proxy.mcp_server.upstream import prepare_upstream_client
 from litellm.types.mcp import MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests._support.clock_loops import AutojumpClockLoop
 from tests._support.mcp_count_tool_upstream import count_tool_upstream, methods_received
 
 _HTTP_URL: Final = "https://upstream.example/mcp"
@@ -190,3 +195,85 @@ async def test_upstream_client_ignores_the_setting_where_the_call_already_lists_
     )
 
     assert client.skip_tool_output_validation is expected
+
+
+@pytest.mark.parametrize("invalid", [0, -1, float("nan"), float("inf"), True, "5"])
+def test_tool_idle_timeout_requires_positive_finite_seconds(invalid: object) -> None:
+    with pytest.raises(ValidationError):
+        MCPServer.model_validate(
+            {"server_id": "count", "name": "count", "mcp_info": {"tool_idle_timeout_seconds": invalid}}
+        )
+
+
+@pytest.mark.parametrize(
+    ("idle", "intervals", "progress_token_matches", "elapsed", "outcome"),
+    [
+        (5, (4, 4, 4), True, 12, "success"),
+        (5, (8,), True, 5, "idle"),
+        (5, (4, 8), True, 9, "idle"),
+        (5, (4, 4), False, 5, "idle"),
+        (5, (4, 4, 4, 4, 4, 4), True, 20, "maximum"),
+        (None, (12,), True, 12, "success"),
+    ],
+    ids=["renewed", "silent", "stalled", "foreign-progress", "total-limit", "unset"],
+)
+def test_tool_call_deadlines(
+    idle: float | None, intervals: tuple[int, ...], progress_token_matches: bool, elapsed: int, outcome: str
+) -> None:
+    ordinary_response: Final = count_tool_upstream({"n": 1}, queue.SimpleQueue())
+    messages: Final = TypeAdapter[JSONRPCMessage](JSONRPCMessage)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        response: Final = ordinary_response(request)
+        if request.method != "POST":
+            return response
+        payload: Final = messages.validate_json(request.content)
+        if not isinstance(payload, JSONRPCRequest) or payload.method != "tools/call":
+            return response
+        params: Final = CallToolRequestParams.model_validate(payload.params)
+        assert params.meta and "progress_token" in params.meta
+        token: Final = params.meta["progress_token"] if progress_token_matches else "unrelated"
+
+        async def events() -> AsyncIterator[bytes]:
+            for progress, delay in enumerate(intervals[:-1], start=1):
+                await asyncio.sleep(delay)
+                notification = {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progressToken": token, "progress": progress},
+                }
+                yield f"event: message\ndata: {json.dumps(notification)}\n\n".encode()
+            await asyncio.sleep(intervals[-1])
+            yield b"event: message\ndata: " + response.content + b"\n\n"
+
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=events())
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    server: Final = MCPServer.model_validate(
+        {
+            "server_id": "count",
+            "name": "count",
+            "url": _HTTP_URL,
+            "transport": "http",
+            "timeout": 20,
+            "mcp_info": {} if idle is None else {"tool_idle_timeout_seconds": idle},
+        }
+    )
+    loop: Final = AutojumpClockLoop()
+    try:
+        if outcome == "maximum":
+            with pytest.raises(HTTPException) as exc:
+                loop.run_until_complete(_call_count_tool(manager, server))
+            assert exc.value.status_code == 504
+        else:
+            result: Final = loop.run_until_complete(_call_count_tool(manager, server))
+            if outcome == "idle":
+                assert result.is_error
+                assert isinstance(result.content[0], TextContent)
+                assert "no progress" in result.content[0].text
+            else:
+                assert not result.is_error
+                assert result.content == [TextContent(type="text", text="ok")]
+        assert loop.time() == elapsed
+    finally:
+        loop.close()
