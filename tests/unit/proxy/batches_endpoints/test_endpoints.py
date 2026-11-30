@@ -49,6 +49,7 @@ from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFil
 import litellm
 import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
+from litellm.constants import SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -1437,7 +1438,11 @@ async def test_create__metadata_sanitized_before_forwarding(harness, openai_env_
             "input_file_id": "file-plain",
             "endpoint": "/v1/chat/completions",
             "completion_window": "24h",
-            "metadata": {"user_key": "user_val", "spend_logs_metadata": {"x": 1}},
+            "metadata": {
+                "user_key": "user_val",
+                "spend_logs_metadata": {"x": 1},
+                SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY: "deployment-A",
+            },
         },
     )
 
