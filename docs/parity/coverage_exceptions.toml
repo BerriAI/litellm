@@ -1,0 +1,5 @@
+# Lines that stay uncovered by design. Every entry names the file (suffix match), the
+# uncovered line numbers and the reason. The first source is the P2 closing ruling E-T25-1
+# (nine lines in app/admission and app/billing). Its line numbers have drifted since that
+# ruling, so they are transcribed from the first real `cargo llvm-cov report` run and are
+# deliberately not guessed here.

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n             count(*) FILTER (WHERE state = 'uncertain') AS \"uncertain!\",\n             count(*) FILTER (\n               WHERE state IN ('reserved','dispatched','async_pending')\n                 AND created_at < clock_timestamp() - interval '10 minutes'\n             ) AS \"old_non_terminal!\"\n           FROM billing_operations",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "uncertain!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "old_non_terminal!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "84460020b24ace3a68cc98741cd86699c524d03955eb029cdf245fc06d599c21"
+}
