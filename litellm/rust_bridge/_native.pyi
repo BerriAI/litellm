@@ -49,7 +49,7 @@ class NativeRedisStoreError(Exception): ...
 
 @final
 class StsFailure:
-    def __init__(self, kind: str, operation: str, code: str, message: str) -> None: ...
+    def __new__(cls, kind: str, operation: str, code: str, message: str) -> StsFailure: ...
     @property
     def kind(self) -> str: ...
     @property
@@ -2793,6 +2793,7 @@ __all__ = [
     "BOUND_DEFAULT_MAX_OUTPUT_TOKENS",
     "JWT_ID_JAG_TYP",
     "ActiveMember",
+    "AdjustedCost",
     "AtomicApplied",
     "AtomicOverLimit",
     "AttemptShape",
@@ -2807,6 +2808,7 @@ __all__ = [
     "GuardedReply",
     "HuggingFaceEncoding",
     "LocalSizes",
+    "NameServing",
     "NativeActiveTeams",
     "NativeAdmission",
     "NativeAuthCache",
@@ -2896,7 +2898,9 @@ __all__ = [
     "RustTeamRepository",
     "RustUpstreamError",
     "RustUserRepository",
+    "SelectorKey",
     "SpendRead",
+    "StsFailure",
     "TokenCounter",
     "Tokenizer",
     "WindowCount",
