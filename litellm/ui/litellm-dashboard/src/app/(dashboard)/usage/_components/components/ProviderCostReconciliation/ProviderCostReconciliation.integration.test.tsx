@@ -4,12 +4,6 @@ import { NuqsTestingAdapter } from "nuqs/adapters/testing";
 import { fireEvent, jsonResponse, render, screen, waitFor, within } from "../../../../../../../tests/test-utils";
 import ProviderCostReconciliation from "./ProviderCostReconciliation";
 
-vi.mock("./ReconciliationChart", () => ({
-  ReconciliationChart: ({ rows, providers }: { rows: { date: string }[]; providers: string[] }) => (
-    <div data-testid="chart">{`${providers.join(",")}|${rows.map((row) => row.date).join(",")}`}</div>
-  ),
-}));
-
 const auth = vi.hoisted(() => ({ userRole: "proxy_admin" }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
   default: () => ({ accessToken: "sk-test", userRole: auth.userRole }),
@@ -96,7 +90,9 @@ describe("ProviderCostReconciliation", () => {
     expect(within(difference).getByText("Billed more than LiteLLM tracked")).toBeVisible();
     expect(within(difference).getByText("+$30.00")).toBeVisible();
     expect(within(difference).getByText("-$5.00")).toBeVisible();
-    expect(screen.getByTestId("chart")).toHaveTextContent("openai,azure|2026-03-01,2026-03-02");
+    expect(await screen.findByText("LiteLLM tracked · OpenAI")).toBeVisible();
+    expect(screen.getByText("LiteLLM tracked · Azure")).toBeVisible();
+    expect(screen.queryByText("LiteLLM tracked · Amazon Bedrock")).not.toBeInTheDocument();
   });
 
   it("shows why a provider is not connected in its row", async () => {

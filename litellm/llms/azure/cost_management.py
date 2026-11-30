@@ -9,7 +9,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
-from itertools import chain
+from itertools import chain, permutations
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -21,7 +21,7 @@ from litellm.constants import (
     AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT,
     PROVIDER_BILLING_TIMEOUT_SECONDS,
 )
-from litellm.llms.custom_httpx.provider_billing import provider_billing_client
+from litellm.llms.custom_httpx.provider_billing import PROVIDER_BILLING_TRANSPORT_ERRORS, provider_billing_client
 from litellm.types.llms.base import LiteLLMBaseModel
 
 AZURE_COST_MANAGEMENT_ENDPOINT_ENV_VAR: Final = "AZURE_COST_MANAGEMENT_ENDPOINT"
@@ -94,6 +94,18 @@ def _daily_costs(page: _QueryProperties) -> tuple[tuple[str, float], ...] | Azur
         return AzureCostManagementRequestFailed(f"unexpected response shape: {exc}")
 
 
+def _covers(outer: str, inner: str) -> bool:
+    """Azure scope paths ignore case; a scope covers itself and every scope below it."""
+    outer_path: Final = outer.strip("/").lower()
+    inner_path: Final = inner.strip("/").lower()
+    return inner_path == outer_path or inner_path.startswith(f"{outer_path}/")
+
+
+def _nested_scopes(scopes: Sequence[str]) -> tuple[str, str] | None:
+    """The first (outer, inner) pair of configured scopes where one covers the other."""
+    return next(((outer, inner) for outer, inner in permutations(scopes, 2) if _covers(outer, inner)), None)
+
+
 async def fetch_azure_daily_costs(
     start_date: date,
     end_date: date,
@@ -105,6 +117,11 @@ async def fetch_azure_daily_costs(
     http_post: BillingHttpPostJson = provider_billing_post_json,
 ) -> Mapping[str, float] | AzureCostManagementRequestFailed:
     """Actual cost in USD per UTC day (ISO date) summed over ``scopes`` for the closed range, following ``nextLink``."""
+    overlap: Final = _nested_scopes(scopes)
+    if overlap is not None:
+        return AzureCostManagementRequestFailed(
+            f"scope {overlap[1]!r} is inside scope {overlap[0]!r}, so its charges would be counted twice"
+        )
     base: Final = (endpoint or AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT).rstrip("/")
     by_service: Final = {
         "filter": {"dimensions": {"name": "ServiceName", "operator": "In", "values": [*service_names]}}
@@ -132,8 +149,10 @@ async def fetch_azure_daily_costs(
             response: Final = await http_post(url, query, headers)
         except httpx.HTTPStatusError as exc:
             return _http_failure(exc.response)
-        except httpx.HTTPError as exc:
+        except PROVIDER_BILLING_TRANSPORT_ERRORS as exc:
             return AzureCostManagementRequestFailed(f"request failed: could not reach {base} ({type(exc).__name__})")
+        if response.status_code == 204:  # Query - Usage answers 204 No Content when the scope has no charges
+            return ()
         if response.status_code != 200:
             return _http_failure(response)
         try:

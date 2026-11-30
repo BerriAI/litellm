@@ -4,6 +4,7 @@ from datetime import date
 import httpx
 import pytest
 
+import litellm
 from litellm.constants import AZURE_COST_MANAGEMENT_API_VERSION
 from litellm.llms.azure.cost_management import AzureCostManagementRequestFailed, fetch_azure_daily_costs
 
@@ -76,6 +77,31 @@ async def test_azure_costs_sum_each_day_across_pages_and_scopes():
 
 
 @pytest.mark.asyncio
+async def test_a_scope_with_no_charges_adds_nothing_to_the_bill():
+    no_content = httpx.Response(204, request=httpx.Request("POST", "https://x"))
+    api = _FakeCostManagement({_url(_SUB_A): no_content, _url(_SUB_B): _page([[3, 20260921, "USD"]])})
+
+    billed = await _fetch(api, scopes=(_SUB_A, _SUB_B))
+
+    assert billed == {"2026-09-21": 3.0}
+
+
+@pytest.mark.parametrize(
+    "inner",
+    ["/subscriptions/aaaa/resourceGroups/llm", "/subscriptions/AAAA/", "/subscriptions/aaaa"],
+)
+@pytest.mark.asyncio
+async def test_overlapping_scopes_are_refused_before_any_charge_is_counted_twice(inner):
+    api = _FakeCostManagement({})
+
+    billed = await _fetch(api, scopes=(inner, _SUB_A, "/subscriptions/aaaab"))
+
+    assert isinstance(billed, AzureCostManagementRequestFailed)
+    assert "counted twice" in billed.detail
+    assert api.calls == []
+
+
+@pytest.mark.asyncio
 async def test_azure_costs_are_limited_to_the_listed_services():
     api = _FakeCostManagement({_url(_SUB_A): _page([])})
 
@@ -107,6 +133,7 @@ _DENIED = httpx.Response(
         (_DENIED, "HTTP 403"),
         (httpx.HTTPStatusError("denied", request=_DENIED.request, response=_DENIED), "AuthorizationFailed"),
         (httpx.ConnectError("refused"), "could not reach"),
+        (litellm.Timeout(message="timed out", model="", llm_provider=""), "could not reach"),
         ({"unexpected": []}, "unexpected response shape"),
         ({"properties": {"columns": [{"name": "PreTaxCost"}], "rows": [[1]]}}, "unexpected response shape"),
         (_page([[5, "not-a-day", "USD"]]), "unexpected response shape"),
