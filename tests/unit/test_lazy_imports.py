@@ -66,7 +66,7 @@ def test_provider_list_lists_every_provider():
     assert litellm.provider_list == list(litellm.LlmProviders)
 
 
-@pytest.mark.parametrize("name", ["proxy", "guardrails", "harness", "_service_logger"])
+@pytest.mark.parametrize("name", ["proxy", "guardrails", "harness", "_service_logger", "fine_tuning"])
 def test_submodule_attribute_is_the_submodule(name: str):
     assert getattr(litellm, name) is importlib.import_module(f"litellm.{name}")
 
@@ -107,6 +107,18 @@ def test_disable_lazy_loading_resolves_every_lazy_attribute_at_import():
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout.splitlines()[-1]) == []
+
+
+def test_fine_tuning_entry_points_load_their_module_on_first_access():
+    result: Final = run_child_interpreter(
+        "import json, sys, litellm\n"
+        "loaded_at_import = 'litellm.fine_tuning.main' in sys.modules\n"
+        "from litellm import create_fine_tuning_job\n"
+        "print(json.dumps([loaded_at_import, create_fine_tuning_job.__module__ in sys.modules]))\n",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == [False, True]
 
 
 @pytest.mark.parametrize(
