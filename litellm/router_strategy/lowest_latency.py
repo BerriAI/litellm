@@ -684,11 +684,10 @@ class LowestLatencyLoggingHandler(CustomLogger):
             # End of Debugging Logic
             # -------------- #
 
-            shared_over_limit: bool = shared is not None and (
-                shared[0] + input_tokens > _deployment_tpm or shared[1] + 1 > _deployment_rpm
-            )
+            if shared is not None and (shared[0] + input_tokens > _deployment_tpm or shared[1] + 1 > _deployment_rpm):
+                continue
             if (
-                item_tpm + input_tokens > _deployment_tpm or item_rpm + 1 > _deployment_rpm or shared_over_limit
+                item_tpm + input_tokens > _deployment_tpm or item_rpm + 1 > _deployment_rpm
             ):  # if user passed in tpm / rpm in the model_list
                 continue
             else:
