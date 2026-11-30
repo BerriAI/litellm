@@ -2478,8 +2478,9 @@ async def test_responses_pinned_chat_completion_with_web_search_options_still_an
     [
         {"drop_params": True},
         {"allowed_openai_params": ["web_search_options"], "additional_drop_params": ["web_search_options"]},
+        {"allowed_openai_params": ["web_search_options"], "additional_drop_params": ("web_search_options",)},
     ],
-    ids=["drop_params", "additional_drop_params"],
+    ids=["drop_params", "additional_drop_params", "additional_drop_params tuple"],
 )
 async def test_responses_pinned_chat_completion_drops_web_search_options_the_deployment_drops_without_searching(
     drop_settings: dict[str, object],
@@ -2585,6 +2586,24 @@ async def test_chat_completion_that_stays_on_chat_keeps_its_web_search_options()
     converted: Final = await WebSearchInterceptionLogger(enabled_providers=["openai"]).async_pre_call_deployment_hook(
         {
             "model": "openai/gpt-5.6",
+            "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
+            "web_search_options": {},
+            "allowed_openai_params": ["web_search_options"],
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is None
+
+
+@pytest.mark.asyncio
+async def test_bedrock_mantle_chat_completion_keeps_its_web_search_options():
+    converted: Final = await WebSearchInterceptionLogger(
+        enabled_providers=["bedrock_mantle"]
+    ).async_pre_call_deployment_hook(
+        {
+            "model": "bedrock_mantle/openai.gpt-5.4",
+            "custom_llm_provider": "bedrock_mantle",
             "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
             "web_search_options": {},
             "allowed_openai_params": ["web_search_options"],

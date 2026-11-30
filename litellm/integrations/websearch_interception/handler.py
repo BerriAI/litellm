@@ -389,7 +389,7 @@ def _web_search_options_pass_the_param_check(
     kwargs: Mapping[str, object], model: str, custom_llm_provider: str, model_info: Mapping[str, object] | None
 ) -> bool:
     additional_drop_params: Final = kwargs.get("additional_drop_params")
-    if isinstance(additional_drop_params, list) and "web_search_options" in additional_drop_params:
+    if isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params:
         return False
     if "web_search_options" in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
         return True
@@ -410,7 +410,11 @@ def _searches_through_web_search_options_on_the_responses_api(
     kwargs: Mapping[str, object], tools: Sequence[Mapping[str, object]], custom_llm_provider: str
 ) -> bool:
     model: Final = _optional_str(kwargs.get("model"))
-    if kwargs.get("web_search_options") is None or model is None:
+    if (
+        kwargs.get("web_search_options") is None
+        or model is None
+        or custom_llm_provider == LlmProviders.BEDROCK_MANTLE.value
+    ):
         return False
     model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
     reasoning_effort: Final = kwargs.get("reasoning_effort")
