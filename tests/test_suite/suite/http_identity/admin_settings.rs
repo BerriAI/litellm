@@ -70,7 +70,18 @@ async fn each_namespace_rejects_unknown_fields_and_bad_bounds() {
             "/admin/v1/settings/release-check",
             json!({"enabled": true, "url": null}),
         ),
-        ("/admin/v1/settings/routing-defaults", json!([1, 2])),
+        (
+            "/admin/v1/settings/routing-defaults",
+            json!({"surprise": 1}),
+        ),
+        (
+            "/admin/v1/settings/request-logging",
+            json!({"body_retention_days": 999}),
+        ),
+        (
+            "/admin/v1/settings/websearch-interception",
+            json!({"enabled": true}),
+        ),
         (
             "/admin/v1/ui-settings",
             json!({"theme": null, "nav_visibility": [], "page_access": [], "banner": null, "default_language": "xx"}),
