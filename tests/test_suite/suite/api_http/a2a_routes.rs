@@ -17,7 +17,9 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use litellm_api_http::a2a::{A2aApi, router};
 use litellm_api_http::client_ip::TrustedProxies;
-use litellm_app::agents::{AgentBody, AgentCalls, AgentRequest, AgentResponse};
+use litellm_app::agents::{
+    AgentBody, AgentCalls, AgentChatRequest, AgentChatResponse, AgentRequest, AgentResponse,
+};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use serde_json::{Value, json};
@@ -81,6 +83,14 @@ impl AgentCalls for Stub {
             Next::NotFound => Err(AppError::NotFound),
             _ => Ok(json!({"name": "planner", "url": gateway_url})),
         }
+    }
+
+    async fn chat(
+        &self,
+        _: &Principal,
+        _: AgentChatRequest,
+    ) -> Result<AgentChatResponse, AppError> {
+        Err(AppError::NotFound)
     }
 
     async fn call(

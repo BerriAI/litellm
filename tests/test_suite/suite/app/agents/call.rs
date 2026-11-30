@@ -6,6 +6,7 @@
 //! stand-in that returns a fixed header. The registry lookup, authorization, header composition,
 //! admission, dispatch, streaming and settlement run for real.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -15,7 +16,8 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::agents::{
-    AgentBody, AgentCallConfig, AgentCallParts, AgentCaller, AgentRequest, AgentResponse,
+    AgentBody, AgentCallConfig, AgentCallParts, AgentCaller, AgentChatBody, AgentChatRequest,
+    AgentChatResponse, AgentRequest, AgentResponse,
 };
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
@@ -1085,6 +1087,161 @@ async fn a_relayed_resubscribe_stream_holds_a_concurrency_permit_until_it_ends()
             "the permit came back when the stream ended: {again:?}"
         );
         assert!(w.settled().is_empty(), "a resubscribe is not billed");
+        w.close().await;
+    })
+    .await;
+}
+
+fn chat_to(w: &World, extra: Value) -> impl Future<Output = Result<AgentChatResponse, AppError>> {
+    let mut body = json!({
+        "model": "a2a/planner",
+        "messages": [{"role": "user", "content": "hello agent"}],
+    });
+    if let (Some(target), Value::Object(extra)) = (body.as_object_mut(), extra) {
+        target.extend(extra);
+    }
+    let chat: litellm_protocol::chat::Request = serde_json::from_value(body).unwrap();
+    w.caller.chat(
+        &w.principal,
+        AgentChatRequest {
+            request: chat,
+            headers: Vec::new(),
+            request_id: RequestId::from_ulid(Ulid::new()),
+            cancel: CancellationToken::new(),
+        },
+    )
+}
+
+fn completion_text(response: AgentChatResponse) -> String {
+    match response.body {
+        AgentChatBody::Complete(value) => value["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        AgentChatBody::Frames(_) => panic!("a completion was expected"),
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn model_a2a_route_enters_the_same_agent_path() {
+    bounded(async {
+        let w = world("a2a_chat_entry").await;
+        let mut planner = w.spec_of("planner");
+        planner.price = Some(flat("0.25"));
+        let id = w.add(planner).await;
+        w.server.queue(Reply::json(200, &answer()));
+
+        let text = completion_text(chat_to(&w, json!({})).await.unwrap());
+        assert_eq!(text, "hello caller");
+        let seen = w.server.requests();
+        assert_eq!(seen.len(), 1);
+        let sent = seen[0].json();
+        assert_eq!(sent["method"], "message/send");
+        assert_eq!(sent["params"]["configuration"], json!({"blocking": true}));
+        assert_eq!(
+            sent["params"]["message"]["parts"],
+            json!([{"kind": "text", "text": "user: hello agent"}])
+        );
+        let items = w.settled();
+        assert_eq!(items.len(), 1, "one admitted and settled operation");
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::ContractEstimated));
+        match &items[0].usage_detail {
+            UsageDetail::Service { family, target, .. } => {
+                assert_eq!(*family, EndpointFamily::A2a);
+                assert_eq!(*target, TargetRef::Agent(id));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        w.server.queue(Reply::json(200, &answer()));
+        match chat_to(&w, json!({"stream": true})).await.unwrap().body {
+            AgentChatBody::Frames(frames) => {
+                let text: Vec<String> = frames
+                    .iter()
+                    .map(|frame| String::from_utf8(frame.to_vec()).unwrap())
+                    .collect();
+                assert_eq!(text.len(), 3);
+                assert!(text[0].contains("hello caller"), "{}", text[0]);
+                assert!(
+                    text[1].contains("\"finish_reason\":\"stop\""),
+                    "{}",
+                    text[1]
+                );
+                assert_eq!(text[2], "data: [DONE]\n\n");
+            }
+            AgentChatBody::Complete(_) => panic!("frames were expected"),
+        }
+
+        let before = w.server.requests().len();
+        let unreachable = chat_to(&w, json!({"model": "a2a/nobody"})).await;
+        assert!(matches!(unreachable, Err(AppError::NotFound)));
+        let not_an_agent = chat_to(&w, json!({"model": "gpt-4o"})).await;
+        assert!(matches!(not_an_agent, Err(AppError::ModelNotFound)));
+        for extra in [
+            json!({"temperature": 0.2}),
+            json!({"n": 2}),
+            json!({"tools": [{"type": "function", "function": {"name": "f"}}]}),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}]}]}),
+            json!({"messages": []}),
+        ] {
+            let refused = chat_to(&w, extra.clone()).await;
+            assert!(
+                matches!(refused, Err(AppError::InvalidRequest { .. })),
+                "{extra}: {refused:?}"
+            );
+        }
+        assert_eq!(
+            w.server.requests().len(),
+            before,
+            "nothing refused was sent"
+        );
+        assert_eq!(w.settled().len(), 2, "a refusal admits nothing");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn settlement_total_equals_the_sum_of_events_for_a_bridged_agent() {
+    bounded(async {
+        let w = world("a2a_chat_settlement").await;
+        let mut planner = w.spec_of("planner");
+        planner.price = Some(flat("0.25"));
+        w.add(planner).await;
+        w.server.queue(Reply::json(200, &answer()));
+        chat_to(&w, json!({})).await.unwrap();
+        let items = w.settled_count(1).await;
+
+        let total: Money = items
+            .iter()
+            .fold(Money::ZERO, |sum, item| sum + item.cost.total);
+        assert_eq!(total, Money::new(dec("0.25")));
+        for item in &items {
+            let lines: Money = item
+                .cost
+                .lines
+                .iter()
+                .fold(Money::ZERO, |sum, line| sum + line.amount);
+            assert_eq!(
+                lines, item.cost.total,
+                "an event's lines add up to its total"
+            );
+        }
+
+        let error_answer = json!({"jsonrpc": "2.0", "id": 1,
+            "error": {"code": -32000, "message": "boom"}});
+        w.server.queue(Reply::json(200, &error_answer));
+        let failed = chat_to(&w, json!({})).await;
+        assert!(matches!(failed, Err(AppError::Upstream(_))), "{failed:?}");
+        let items = w.settled_count(2).await;
+        assert_eq!(
+            items[1].cost.total,
+            Money::ZERO,
+            "an agent error bills nothing"
+        );
         w.close().await;
     })
     .await;

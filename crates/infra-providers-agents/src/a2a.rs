@@ -21,8 +21,6 @@
 
 use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use futures_util::stream::{self, BoxStream};
 use futures_util::{Stream, StreamExt};
 use http::{HeaderMap, HeaderValue};
@@ -43,10 +41,14 @@ use litellm_ports::provider::{
     FrozenRequest, Outcome, ParamMatrix, Protocol, ProtocolSet, Provider, ProviderId,
     ProviderPorts, ResolvedCredentials, StreamItem, UpstreamError,
 };
-use litellm_protocol::chat::{self, Content, ContentPart, MediaUrl};
+use litellm_protocol::a2a::{
+    FAILED_STATES, TERMINAL_STATES, Unrepresentable, chat_request, message_of_chat, result_text,
+    state_of, unsent_params,
+};
+use litellm_protocol::chat;
 use litellm_protocol::{Extra, Nullable};
 use litellm_util::secret::SecretValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use url::Url;
 
 pub const PROVIDER_ID: &str = "a2a";
@@ -56,18 +58,9 @@ pub const PARAM_STREAMING: &str = "streaming";
 pub const TOKENIZER: &str = "cl100k_base";
 /// Largest agent reply read.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-/// Deepest nesting of message parts the text extraction follows.
-pub const MAX_PART_DEPTH: usize = 10;
-const METHOD_SEND: &str = "message/send";
-const METHOD_STREAM: &str = "message/stream";
 const OBJECT_COMPLETION: &str = "chat.completion";
 const OBJECT_CHUNK: &str = "chat.completion.chunk";
 const ASSISTANT: &str = "assistant";
-const DATA_URL_PREFIX: &str = "data:";
-const BASE64_MARK: &str = ";base64";
-const DEFAULT_ROLE: &str = "user";
-const TERMINAL_STATES: [&str; 4] = ["completed", "failed", "canceled", "rejected"];
-const FAILED_STATES: [&str; 3] = ["failed", "rejected", "canceled"];
 /// JSON-RPC codes that say the request, not the agent, was wrong: invalid request, method not
 /// found and invalid params.
 const REQUEST_ERROR_CODES: [i64; 3] = [-32600, -32601, -32602];
@@ -140,11 +133,11 @@ impl A2aAdapter {
     ) -> Result<Outcome<chat::Response, chat::Chunk>, UpstreamError> {
         let d = call.deployment;
         check_params(&call.request, d)?;
-        let conversation = conversation_of(&call.request.messages)?;
+        let message = message_of_chat(&call.request.messages, &self.id_text())
+            .map_err(|Unrepresentable| unexpressible())?;
         let wants_stream = call.request.stream == Some(true);
         let streams = wants_stream && card_streams(d);
-        let method = if streams { METHOD_STREAM } else { METHOD_SEND };
-        let body = request_body(&conversation, method, &self.id_text(), &self.id_text());
+        let body = chat_request(message, streams, &self.id_text());
         let body = serde_json::to_vec(&body).map_err(|_| refused(UpstreamErrorClass::Server))?;
         let model = litellm_ports::provider::upstream_model_of(d.row, d.captured_model);
         let meta = self.meta(&model);
@@ -230,26 +223,8 @@ fn authorize(
 /// The parameters the request carries that this adapter does not send, refused or dropped by the
 /// deployment's policy (`n` is refused under every policy).
 fn check_params(req: &chat::Request, d: &DeploymentView<'_>) -> Result<(), UpstreamError> {
-    let named = [
-        ("temperature", req.temperature.is_some()),
-        ("top_p", req.top_p.is_some()),
-        ("max_tokens", req.max_tokens.is_some()),
-        ("max_completion_tokens", req.max_completion_tokens.is_some()),
-        ("stop", req.stop.is_some()),
-        ("tools", req.tools.is_some()),
-        ("tool_choice", req.tool_choice.is_some()),
-        ("response_format", req.response_format.is_some()),
-        ("seed", req.seed.is_some()),
-        ("reasoning_effort", req.reasoning_effort.is_some()),
-    ];
-    let present: Vec<&str> = named
-        .iter()
-        .filter(|(_, set)| *set)
-        .map(|(name, _)| *name)
-        .chain(req.extra.keys().map(String::as_str))
-        .chain((req.n.is_some_and(|n| n != 1)).then_some("n"))
-        .filter(|name| !GATEWAY_LEVEL.contains(name))
-        .collect();
+    let present = unsent_params(req);
+    let present: Vec<&str> = present.iter().map(String::as_str).collect();
     matrix()
         .check(&present, d.row.params.unsupported_params)
         .map(drop)
@@ -259,197 +234,14 @@ fn check_params(req: &chat::Request, d: &DeploymentView<'_>) -> Result<(), Upstr
         })
 }
 
-/// Parameters the gateway itself consumes; they are never an upstream loss.
-const GATEWAY_LEVEL: [&str; 6] = [
-    "stream",
-    "stream_options",
-    "user",
-    "store",
-    "metadata",
-    "service_tier",
-];
-
 fn matrix() -> ParamMatrix {
     ParamMatrix {
         supported: Default::default(),
     }
 }
 
-/// The conversation as the agent receives it: the lines of text and the inline images.
-struct Conversation {
-    text: String,
-    images: Vec<Image>,
-}
-
-struct Image {
-    mime: String,
-    bytes: String,
-}
-
 fn unexpressible() -> UpstreamError {
     refused(UpstreamErrorClass::BadRequest)
-}
-
-fn conversation_of(messages: &[chat::Message]) -> Result<Conversation, UpstreamError> {
-    if messages.is_empty() {
-        return Err(unexpressible());
-    }
-    let mut lines = Vec::new();
-    let mut images = Vec::new();
-    for message in messages {
-        if message.tool_calls.is_some() || message.tool_call_id.is_some() {
-            return Err(unexpressible());
-        }
-        let text = message_text(message, &mut images)?;
-        if !text.is_empty() {
-            lines.push(format!("{}: {text}", message.role));
-        }
-    }
-    if lines.is_empty() && images.is_empty() {
-        return Err(unexpressible());
-    }
-    Ok(Conversation {
-        text: lines.join("\n"),
-        images,
-    })
-}
-
-fn message_text(message: &chat::Message, images: &mut Vec<Image>) -> Result<String, UpstreamError> {
-    let content = message.parsed_content().map_err(|_| unexpressible())?;
-    match content {
-        None => Ok(String::new()),
-        Some(Content::Text(text)) => Ok(text),
-        Some(Content::Parts(parts)) => {
-            let mut text = String::new();
-            for part in parts {
-                match part {
-                    ContentPart::Text { text: piece, .. } => text.push_str(&piece),
-                    ContentPart::ImageUrl { image_url, .. } => {
-                        images.push(inline_image(&image_url)?)
-                    }
-                    _ => return Err(unexpressible()),
-                }
-            }
-            Ok(text)
-        }
-    }
-}
-
-/// An image carried inline as a `data:<mime>;base64,<payload>` URL. Any other address is refused.
-fn inline_image(url: &MediaUrl) -> Result<Image, UpstreamError> {
-    let text = match url {
-        MediaUrl::Url(url) => url.as_str(),
-        MediaUrl::Params(params) => params.url.as_str(),
-    };
-    let rest = text
-        .strip_prefix(DATA_URL_PREFIX)
-        .ok_or_else(unexpressible)?;
-    let (head, payload) = rest.split_once(',').ok_or_else(unexpressible)?;
-    let mime = head.strip_suffix(BASE64_MARK).ok_or_else(unexpressible)?;
-    if mime.is_empty() || STANDARD.decode(payload).is_err() {
-        return Err(unexpressible());
-    }
-    Ok(Image {
-        mime: mime.to_owned(),
-        bytes: payload.to_owned(),
-    })
-}
-
-/// The JSON-RPC request: one user message holding the conversation text and the inline images.
-fn request_body(
-    conversation: &Conversation,
-    method: &str,
-    request_id: &str,
-    message_id: &str,
-) -> Value {
-    let mut parts = Vec::new();
-    if !conversation.text.is_empty() {
-        parts.push(json!({"kind": "text", "text": conversation.text}));
-    }
-    parts.extend(conversation.images.iter().map(
-        |image| json!({"kind": "file", "file": {"bytes": image.bytes, "mimeType": image.mime}}),
-    ));
-    let message = json!({
-        "kind": "message",
-        "role": DEFAULT_ROLE,
-        "parts": parts,
-        "messageId": message_id,
-    });
-    let params = if method == METHOD_STREAM {
-        json!({"message": message})
-    } else {
-        json!({"message": message, "configuration": {"blocking": true}})
-    };
-    json!({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-}
-
-/// The text of a message-like object: its text parts, and nested parts up to [`MAX_PART_DEPTH`],
-/// joined with a space.
-fn message_parts_text(message: &Value, depth: usize) -> String {
-    if depth >= MAX_PART_DEPTH {
-        return String::new();
-    }
-    let Some(parts) = message.get("parts").and_then(Value::as_array) else {
-        return String::new();
-    };
-    let mut pieces: Vec<String> = Vec::new();
-    for part in parts {
-        if part.get("kind").and_then(Value::as_str) == Some("text") {
-            pieces.push(
-                part.get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-            );
-        } else if part.get("parts").is_some() {
-            let nested = message_parts_text(part, depth + 1);
-            if !nested.is_empty() {
-                pieces.push(nested);
-            }
-        }
-    }
-    pieces.join(" ")
-}
-
-/// The text of a JSON-RPC result, by the shapes the reference reads in this order: a message, a
-/// nested message, a streamed artifact, a task's status message, a task's first artifact.
-fn result_text(result: &Map<String, Value>) -> String {
-    let result_value = Value::Object(result.clone());
-    if result.contains_key("parts") {
-        return message_parts_text(&result_value, 0);
-    }
-    let present = |key: &str| result.get(key).filter(|value| !is_empty(value));
-    if let Some(message) = present("message") {
-        return message_parts_text(message, 0);
-    }
-    if let Some(artifact) = present("artifact").filter(|value| value.is_object()) {
-        return message_parts_text(artifact, 0);
-    }
-    if let Some(status_message) = result
-        .get("status")
-        .filter(|status| status.is_object())
-        .and_then(|status| status.get("message"))
-        .filter(|message| !is_empty(message))
-    {
-        return message_parts_text(status_message, 0);
-    }
-    result
-        .get("artifacts")
-        .and_then(Value::as_array)
-        .and_then(|artifacts| artifacts.first())
-        .map(|first| message_parts_text(first, 0))
-        .unwrap_or_default()
-}
-
-fn is_empty(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::Bool(flag) => !flag,
-        Value::String(text) => text.is_empty(),
-        Value::Array(items) => items.is_empty(),
-        Value::Object(map) => map.is_empty(),
-        Value::Number(_) => false,
-    }
 }
 
 /// An agent's JSON-RPC error: a refusal of the request is the tenant's, anything else the agent's.
@@ -465,11 +257,6 @@ fn rpc_error(error: &Value) -> UpstreamError {
         provider_code: code.map(|code| code.to_string()),
         ..sent_failure(class)
     }
-}
-
-/// The task state of a result, when it is a task.
-fn state_of(result: &Map<String, Value>) -> Option<&str> {
-    result.get("status")?.get("state")?.as_str()
 }
 
 /// The text of a complete reply. A reply that is not a JSON-RPC answer, or has neither a result
