@@ -20,7 +20,9 @@ use tower::ServiceExt;
 use crate::api::{PeerIdentity, RunnerState, router};
 use crate::backend::SandboxBackend;
 use crate::backend::local::LocalBackend;
+use crate::code_exec::CodeExecRuntime;
 use crate::config::{BackendKind, RunnerConfig};
+use crate::harness::session::HarnessSessions;
 use crate::lifecycle::{InstanceManager, LifecycleConfig};
 use crate::registry::InstanceRegistry;
 use crate::tls::{TlsError, peer_allowed, server_config};
@@ -29,6 +31,7 @@ use crate::token::JtiCache;
 const DEFAULT_COMMANDS: [&str; 6] = ["npx", "uvx", "python", "python3", "node", "deno"];
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const REAP_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -56,6 +59,7 @@ pub struct RunnerHandle {
     pub addr: SocketAddr,
     stop: CancellationToken,
     manager: Arc<InstanceManager>,
+    harness: Option<Arc<HarnessSessions>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -64,12 +68,19 @@ impl RunnerHandle {
         &self.manager
     }
 
+    pub fn harness(&self) -> Option<&Arc<HarnessSessions>> {
+        self.harness.as_ref()
+    }
+
     pub async fn shutdown(self) {
         self.stop.cancel();
         for task in self.tasks {
             if let Err(e) = task.await {
                 tracing::warn!(error = %e, "a runner task ended abnormally");
             }
+        }
+        if let Some(harness) = &self.harness {
+            harness.shutdown().await;
         }
         self.manager.shutdown().await;
     }
@@ -138,6 +149,20 @@ pub async fn start(config: RunnerConfig) -> Result<RunnerHandle, StartError> {
     let mut allowed_commands: Vec<String> =
         DEFAULT_COMMANDS.iter().map(|c| (*c).to_owned()).collect();
     allowed_commands.extend(config.allowed_commands.iter().cloned());
+    let harness = match &config.harness {
+        Some(harness) => Some(Arc::new(
+            HarnessSessions::new(harness.clone(), max_resources(&config))
+                .map_err(|e| StartError::Backend(e.to_string()))?,
+        )),
+        None => None,
+    };
+    let code_exec = match &config.code_exec {
+        Some(code_exec) => Some(Arc::new(
+            CodeExecRuntime::new(code_exec.clone(), max_resources(&config))
+                .map_err(|e| StartError::Backend(e.to_string()))?,
+        )),
+        None => None,
+    };
     let state = Arc::new(RunnerState {
         keys,
         jti: JtiCache::new(),
@@ -148,6 +173,8 @@ pub async fn start(config: RunnerConfig) -> Result<RunnerHandle, StartError> {
         allowed_registries: config.allowed_registries.clone(),
         max_resources: max_resources(&config),
         max_frame: config.max_frame_bytes,
+        harness: harness.clone(),
+        code_exec,
     });
     let listener = TcpListener::bind(config.listen)
         .await
@@ -164,12 +191,33 @@ pub async fn start(config: RunnerConfig) -> Result<RunnerHandle, StartError> {
         stop.clone(),
     ));
     let maintenance = tokio::spawn(Arc::clone(&manager).run_maintenance(stop.clone()));
+    let mut tasks = vec![serve, maintenance];
+    if let Some(harness) = &harness {
+        tasks.push(tokio::spawn(harness_reaper(
+            Arc::clone(harness),
+            stop.clone(),
+        )));
+    }
     Ok(RunnerHandle {
         addr,
         stop,
         manager,
-        tasks: vec![serve, maintenance],
+        harness,
+        tasks,
     })
+}
+
+async fn harness_reaper(harness: Arc<HarnessSessions>, stop: CancellationToken) {
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(REAP_EVERY) => {}
+        }
+        let reaped = harness.reap_expired().await;
+        if reaped > 0 {
+            tracing::info!(reaped, "reclaimed expired harness session volumes");
+        }
+    }
 }
 
 async fn accept_loop(

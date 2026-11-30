@@ -25,7 +25,13 @@ axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 der.workspace = true
-hyper.workspace = true
+hyper = { workspace = true, features = ["client"] }
+http-body-util.workspace = true
+futures-util.workspace = true
+rustls-native-certs.workspace = true
+sha2.workspace = true
+similar.workspace = true
+url.workspace = true
 hyper-util.workspace = true
 jiff.workspace = true
 nix = { version = "0.32", default-features = false, features = ["signal", "resource"] }

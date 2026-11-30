@@ -4445,6 +4445,7 @@ dependencies = [
  "litellm-infra-http",
  "litellm-ports",
  "litellm-util",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -4583,6 +4584,8 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "der 0.7.10",
+ "futures-util",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "jiff",
@@ -4591,8 +4594,11 @@ dependencies = [
  "litellm-util",
  "nix",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "similar",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
@@ -4603,6 +4609,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+ "url",
  "uuid",
  "x509-cert",
 ]
@@ -7095,6 +7102,12 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "siphasher"

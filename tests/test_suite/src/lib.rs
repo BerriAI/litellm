@@ -7,8 +7,10 @@ pub mod browser;
 pub mod catalog_fixture;
 pub mod env;
 pub mod fake_destination;
-pub mod fake_ollama;
+pub mod fake_e2b;
 pub mod fake_guardrail_vendor;
+pub mod fake_ollama;
+pub mod fake_opensandbox;
 pub mod faults;
 pub mod http_fixture;
 pub mod keycloak;
@@ -137,10 +139,23 @@ pub fn dist_dir(case: &str) -> Result<PathBuf, SupportError> {
     check_case(case)?;
     let dir = workspace_root().join("dist/test_suite").join(case);
     if dir.exists() {
+        make_directories_writable(&dir)?;
         std::fs::remove_dir_all(&dir)?;
     }
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+fn make_directories_writable(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Ok(());
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    for entry in std::fs::read_dir(dir)? {
+        make_directories_writable(&entry?.path())?;
+    }
+    Ok(())
 }
 
 /// Path of the vendored model price catalog.

@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use litellm_domain::sandbox::quota::Quotas;
+
+use crate::code_exec::CodeExecConfig;
+use crate::harness::HarnessConfig;
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
 
@@ -85,6 +88,10 @@ pub struct RunnerConfig {
     pub backend: BackendKind,
     pub local: Option<LocalConfig>,
     pub max_frame_bytes: usize,
+    #[serde(default)]
+    pub harness: Option<HarnessConfig>,
+    #[serde(default)]
+    pub code_exec: Option<CodeExecConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -93,6 +100,10 @@ pub enum ConfigError {
     Parse(String),
     #[error("the local backend is refused when environment is production")]
     LocalInProduction,
+    #[error(
+        "the local harness and code execution workloads are refused when environment is production"
+    )]
+    LocalWorkloadInProduction,
     #[error("backend local needs a [local] section")]
     MissingLocal,
     #[error("`{0}` must be greater than zero")]
@@ -117,6 +128,11 @@ impl RunnerConfig {
             if self.local.is_none() {
                 return Err(ConfigError::MissingLocal);
             }
+        }
+        let local_workload =
+            self.harness.is_some() || self.code_exec.as_ref().is_some_and(|c| c.local.is_some());
+        if local_workload && self.environment == Environment::Production {
+            return Err(ConfigError::LocalWorkloadInProduction);
         }
         if self.tls.allowed_client_sans.is_empty() {
             return Err(ConfigError::NoClientSans);
