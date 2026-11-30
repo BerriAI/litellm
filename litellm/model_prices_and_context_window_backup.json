@@ -50965,12 +50965,18 @@
     },
     "nvidia_nim/minimaxai/minimax-m3.1-flash": {
         "litellm_provider": "nvidia_nim",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
         "mode": "chat",
         "source": "https://build.nvidia.com/minimaxai/minimax-m3.1-flash.md",
         "supported_endpoints": [
             "/v1/chat/completions"
         ],
-        "supports_function_calling": true
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_video_input": true,
+        "supports_vision": true
     },
     "nvidia_nim/mistralai/codestral-22b-instruct-v0.1": {
         "litellm_provider": "nvidia_nim",
@@ -127790,7 +127796,7 @@
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_priority": 1.875e-07,
         "litellm_provider": "fireworks_ai",
-        "max_input_tokens": 1040000,
+        "max_input_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 5e-07,
         "output_cost_per_token_priority": 6.25e-07,
