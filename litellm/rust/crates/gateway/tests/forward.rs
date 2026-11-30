@@ -102,6 +102,7 @@ async fn gateway(python: SocketAddr, admits: bool, root_path: &str) -> SocketAdd
                 database: None,
                 database_unread: false,
                 auth_store: None,
+                jwt_io: Arc::new(litellm_gateway::JwtIo::new(litellm_http::Client::for_test())),
                 spend_logs: None,
                 entitlements: Arc::new(Entitlements::Community),
                 environment: Arc::new(litellm_env::ProcessEnvironment),
@@ -109,6 +110,13 @@ async fn gateway(python: SocketAddr, admits: bool, root_path: &str) -> SocketAdd
                 variables: Environment::default(),
                 gateway_requests: None,
                 gateway_requests_flush: None,
+                flushes: litellm_gateway::FlushSupervisor::default(),
+                mcp_servers: litellm_gateway::McpServers::default(),
+                metrics: litellm_gateway::Metrics::new(
+                    &|_: &str| None::<String>,
+                    &Environment::default(),
+                )
+                .unwrap(),
             },
             &config,
         ),
@@ -238,7 +246,7 @@ async fn an_admitted_request_gets_the_native_404_when_no_route_takes_it() {
 const MASTER_KEY: &str = "Bearer gateway-key";
 
 /// The native gateway built from `config` the way `main` builds it in front of `python`, with the
-/// real `Admit` and no variable in its environment.
+/// real `Admit` and only `LITELLM_FORWARD_UPSTREAM` in its environment.
 async fn configured_gateway(python: SocketAddr, config: &str) -> SocketAddr {
     holding_keys(python, config, None).await
 }
@@ -247,8 +255,11 @@ async fn configured_gateway(python: SocketAddr, config: &str) -> SocketAddr {
 async fn holding_keys(python: SocketAddr, config: &str, keys: Option<AuthStore>) -> SocketAddr {
     litellm_gateway::install_crypto_provider();
     let config = Config::from_yaml(config).unwrap();
+    let upstream = format!("http://{python}");
+    let in_front_of_python =
+        move |name: &str| (name == "LITELLM_FORWARD_UPSTREAM").then(|| upstream.clone());
     let resources =
-        litellm_gateway::Resources::over(&config, Arc::new(|_: &str| None::<String>)).unwrap();
+        litellm_gateway::Resources::over(&config, Arc::new(in_front_of_python)).unwrap();
     let state = litellm_gateway::AppState::over(&config, &Environment::default(), &resources)
         .await
         .unwrap();
@@ -403,7 +414,7 @@ const NOPE: &str = r#"{"model":"nope","max_tokens":8,"messages":[{"role":"user",
     "python; reason=credential"
 )]
 #[case::a_setting_only_python_honors(
-    "litellm_settings:\n  callbacks: [prometheus]\n",
+    "litellm_settings:\n  callbacks: [langfuse]\n",
     "/v1/messages",
     MASTER_KEY,
     CLAUDE,
@@ -451,6 +462,42 @@ async fn python_answers_what_the_native_app_would_not_answer_the_same(
         (path, body.as_bytes())
     );
     assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn with_the_metrics_logger_a_call_stays_rust_and_python_answers_the_scrape() {
+    let (python, mut received) = python().await;
+    let provider = provider().await;
+    let gateway = configured_gateway(
+        python,
+        &serving(&provider, "litellm_settings:\n  callbacks: [prometheus]\n"),
+    )
+    .await;
+
+    let call = post_as(gateway, "/v1/messages", MASTER_KEY).await;
+    let scrape = tokio::time::timeout(
+        Duration::from_secs(5),
+        Client::builder(TokioExecutor::new()).build_http().request(
+            Request::get(format!("http://{gateway}/metrics/"))
+                .header(header::AUTHORIZATION, MASTER_KEY)
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(
+        (
+            call.status(),
+            call.headers()[ANSWERED_BY_HEADER].to_str().unwrap(),
+            scrape.headers()[ANSWERED_BY_HEADER].to_str().unwrap(),
+        ),
+        (StatusCode::OK, "rust", "python; reason=route")
+    );
+    assert_eq!(received.recv().await.unwrap().path, "/metrics/");
 }
 
 const PROVIDER_STREAM: &str = concat!(

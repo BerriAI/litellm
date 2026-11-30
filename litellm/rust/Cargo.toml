@@ -42,10 +42,12 @@ litellm-callbacks-parallel-request-limiter = { path = "crates/callbacks-parallel
 litellm-callbacks-python = { path = "crates/callbacks-python" }
 litellm-callbacks-budgets = { path = "crates/callbacks-budgets" }
 litellm-callbacks-model-capacity = { path = "crates/callbacks-model-capacity" }
+litellm-callbacks-prometheus = { path = "crates/callbacks-prometheus" }
 litellm-callbacks-s3-log = { path = "crates/callbacks-s3-log" }
 litellm-callbacks-spend-log = { path = "crates/callbacks-spend-log" }
 litellm-callbacks-spend-logger = { path = "crates/callbacks-spend-logger" }
 litellm-framer = { path = "crates/framer" }
+litellm-claude = { path = "crates/claude" }
 litellm-fnmatch = { path = "crates/fnmatch" }
 litellm-starlette = { path = "crates/starlette" }
 litellm-auth = { path = "crates/auth" }
@@ -90,6 +92,7 @@ litellm-token-counter-huggingface = { path = "crates/token-counter-huggingface" 
 litellm-token-counter-tiktoken = { path = "crates/token-counter-tiktoken" }
 litellm-host-python = { path = "crates/host-python" }
 litellm-python-compat = { path = "crates/python-compat" }
+litellm-standard-logging = { path = "crates/standard-logging" }
 litellm-circuit-breaker = { path = "crates/circuit-breaker" }
 litellm-redis-client = { path = "crates/redis-client" }
 litellm-redis-connect = { path = "crates/redis-connect" }
@@ -174,6 +177,7 @@ criterion = "0.8.2"
 fancy-regex = "0.19.2"
 aho-corasick = "1.1.5"
 regex = "1.13.1"
+regex-automata = "0.4.18"
 veil = "0.3.0"
 prost = "0.14.4"
 opentelemetry-proto = "0.33"

@@ -8,6 +8,10 @@
 
 mod attempt;
 mod entries;
+mod failure;
+mod logged_request;
+mod request_facts;
+mod served_message;
 mod trace;
 
 use std::{
@@ -20,19 +24,26 @@ use std::{
 
 use axum::{
     body::{Body, Bytes, HttpBody},
-    extract::Request,
+    extract::{Request, State},
     middleware::Next,
     response::Response,
 };
 use http_body::{Frame, SizeHint};
 use litellm_call_scope::Call;
+use litellm_router_core::Deployment;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::task::futures::TaskLocalFuture;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use self::attempt::test_deployment;
 pub use self::{
     attempt::{AttemptRecord, Recorder, ServedDeployment},
     entries::{CallState, Charged, Ended, ErrorResponse, HeadSent, unix},
+    failure::CallFailure,
+    logged_request::LoggedRequest,
+    request_facts::{RequestFacts, SentCallId},
+    served_message::ServedMessage,
 };
 
 tokio::task_local! {
@@ -86,20 +97,23 @@ pub(crate) fn default_header(
     write(|entries| entries.add_default_header(name.into(), value.into())).unwrap_or(Ok(()))
 }
 
-/// Runs `future` as one attempt of the call, and hands back what it recorded next to its output.
-/// The call's record stays in scope. A failed attempt's record also goes into the call's
-/// `failed_attempts`, with the provider's answer its error carries, since the core hands no
-/// interceptor a failed response.
-pub async fn attempt<T, F>(future: F) -> (Result<T, crate::Error>, AttemptRecord)
+/// Runs `future` as one attempt of the call on `deployment`, and hands back what it recorded next
+/// to its output. The call's record stays in scope. A failed attempt's record also goes into the
+/// call's `failed_attempts`, with the provider's answer its error carries, since the core hands
+/// no interceptor a failed response.
+pub async fn attempt<T, F>(
+    deployment: &Arc<Deployment>,
+    future: F,
+) -> (Result<T, crate::Error>, AttemptRecord)
 where
     F: Future<Output = Result<T, crate::Error>>,
 {
     let record = Arc::new(Mutex::new(AttemptRecord {
         started: Some(Instant::now()),
-        ..AttemptRecord::default()
+        ..AttemptRecord::on(deployment.clone())
     }));
     let output = ATTEMPT.scope(record.clone(), future).await;
-    let mut record = std::mem::take(&mut *record.lock());
+    let mut record = record.lock().clone();
     if let Err(error) = &output {
         record.record_failure(error);
         write(|state| state.failed_attempts.push(record.clone()));
@@ -131,10 +145,16 @@ fn missed(what: &str, error: impl std::fmt::Display) {
 }
 
 /// The layer outermost on the inference routes. It makes the request's record, under the trace
-/// its headers name, and runs the rest of the request with it, the response body included, since
-/// hyper polls the body after the handler returned.
-pub(crate) async fn scoped(request: Request, next: Next) -> Response {
+/// its headers name and with what the request tells of its caller, and runs the rest of the
+/// request with it, the response body included, since hyper polls the body after the handler
+/// returned.
+pub(crate) async fn scoped(
+    State(use_x_forwarded_for): State<bool>,
+    request: Request,
+    next: Next,
+) -> Response {
     let record = CallRecord::traced(trace::of(request.headers()));
+    record.0.lock().request_facts = RequestFacts::of(&request, use_x_forwarded_for);
     let response = scope(record.clone(), next.run(request)).await;
     response.map(|body| {
         Body::new(Scoped {
@@ -211,7 +231,7 @@ mod tests {
                     Body::from_stream(body)
                 }),
             )
-            .layer(axum::middleware::from_fn(scoped))
+            .layer(axum::middleware::from_fn_with_state(false, scoped))
     }
 
     #[rstest]
@@ -239,7 +259,7 @@ mod tests {
                 "/",
                 get(|| async { read(|entries| entries.trace_id.clone()).unwrap() }),
             )
-            .layer(axum::middleware::from_fn(scoped));
+            .layer(axum::middleware::from_fn_with_state(false, scoped));
         let request = Request::get("/")
             .header("x-claude-code-session-id", session)
             .body(Body::empty())
