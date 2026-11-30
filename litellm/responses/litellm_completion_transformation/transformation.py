@@ -2207,7 +2207,15 @@ class LiteLLMCompletionResponsesConfig:
                 else:
                     setattr(msg, "thinking_blocks", replayed)  # noqa: B010  # attribute name is fixed, not dynamic
 
-        _standalone: Final = LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message
+        def _standalone(
+            reasoning_text: str | None,
+            thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None,
+        ) -> ChatCompletionResponseMessage:
+            message: Final = LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
+                reasoning_text, thinking_blocks
+            )
+            message["content"] = ""
+            return message
 
         merged: list[  # mutable-ok: accumulator  # rebind-ok: accumulator
             AllMessageValues

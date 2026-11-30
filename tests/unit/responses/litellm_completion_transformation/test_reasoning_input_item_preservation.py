@@ -118,9 +118,41 @@ class TestReasoningInputItemMerging:
         )
         assert len(messages) == 2
         assert messages[0]["role"] == "assistant"
-        assert messages[0]["content"] is None
+        assert messages[0]["content"] == ""
         assert messages[0]["reasoning_content"] == "secret BLUEBERRY"
         assert messages[1]["role"] == "user"
+
+    @pytest.mark.parametrize(
+        "trailing_items",
+        [
+            pytest.param([{"role": "user", "content": "go on"}], id="followed_by_user"),
+            pytest.param([], id="last_item"),
+            pytest.param(
+                [{"type": "function_call_output", "call_id": "call_1", "output": "sunny"}],
+                id="followed_by_tool_output",
+            ),
+        ],
+    )
+    def test_dangling_reasoning_reaches_the_provider_with_a_content_key(self, trailing_items):
+        """Strict backends (llama.cpp) reject an assistant message with neither content nor tool_calls."""
+        messages = _transform_input(
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "content": [{"type": "output_text", "text": "the user greeted me"}],
+                },
+                *trailing_items,
+            ]
+        )
+        wire_assistants = [
+            {key: value for key, value in dict(message).items() if value is not None}
+            for message in messages
+            if message["role"] == "assistant"
+        ]
+        assert [message["reasoning_content"] for message in wire_assistants] == ["the user greeted me"]
+        assert all("content" in message or message.get("tool_calls") for message in wire_assistants)
 
     def test_reasoning_merged_into_function_call_assistant(self):
         """Reasoning + function_call becomes one assistant tool-call message."""
@@ -310,7 +342,7 @@ class TestInspectionCallersStillSeeReasoningText:
         provider_bound = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=input_items, responses_api_request={}, replay_reasoning=True
         )
-        assert provider_bound[0]["content"] is None
+        assert provider_bound[0]["content"] == ""
         assert provider_bound[0]["reasoning_content"] == "hidden plan"
 
         inspected = _inspect_input(input_items)
