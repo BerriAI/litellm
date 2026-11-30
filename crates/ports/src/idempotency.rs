@@ -97,3 +97,23 @@ pub enum RequiredPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("idempotency persistence failed: {0}")]
 pub struct IdemError(pub String);
+
+/// Record keeping for a request that does its work in several transactions of its own (a bulk
+/// edit), where the claim cannot ride inside one business transaction. The record is claimed and
+/// committed first and completed afterwards; a request that did nothing hands the key back with
+/// `abandon`. A same-key request that finds the record unfinished (`status` 0) is still running.
+pub trait IdempotencyLedger: Send + Sync {
+    fn begin(
+        &self,
+        k: &IdempotencyKey,
+    ) -> impl Future<Output = Result<IdemOutcome, IdemError>> + Send;
+
+    fn complete(
+        &self,
+        k: &IdempotencyKey,
+        status: u16,
+        body: &serde_json::Value,
+    ) -> impl Future<Output = Result<(), IdemError>> + Send;
+
+    fn abandon(&self, k: &IdempotencyKey) -> impl Future<Output = Result<(), IdemError>> + Send;
+}

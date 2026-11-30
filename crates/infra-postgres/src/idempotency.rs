@@ -2,7 +2,8 @@
 //! are written only by the issuing [`crate::keys::PgKeyRepo`] transactions.
 
 use litellm_ports::idempotency::{
-    IdemError, IdemOutcome, IdemState, IdempotencyKey, IdempotencyRepo, RETENTION,
+    IdemError, IdemOutcome, IdemState, IdempotencyKey, IdempotencyLedger, IdempotencyRepo,
+    RETENTION,
 };
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::keys::KeyError;
@@ -157,5 +158,37 @@ pub async fn finish(
         Ok(())
     } else {
         Err(failed("idempotency record to finish is missing"))
+    }
+}
+
+impl IdempotencyLedger for PgIdempotencyRepo {
+    async fn begin(&self, k: &IdempotencyKey) -> Result<IdemOutcome, IdemError> {
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let outcome = claim(&mut tx, k).await?;
+        tx.commit().await.map_err(failed)?;
+        Ok(outcome)
+    }
+
+    async fn complete(
+        &self,
+        k: &IdempotencyKey,
+        status: u16,
+        body: &serde_json::Value,
+    ) -> Result<(), IdemError> {
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        finish(&mut tx, k, None, status, Some(body)).await?;
+        tx.commit().await.map_err(failed)
+    }
+
+    async fn abandon(&self, k: &IdempotencyKey) -> Result<(), IdemError> {
+        sqlx::query!(
+            "DELETE FROM idempotency_keys WHERE principal_id = $1 AND key = $2 AND completed = false",
+            k.principal_id,
+            k.key
+        )
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(failed)
     }
 }

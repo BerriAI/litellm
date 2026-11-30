@@ -329,6 +329,7 @@ impl AdminRig {
         .merge(litellm_api_http::admin::settings::public_router(settings));
         let key_views = Arc::new(litellm_app::admin::key_views::KeyViews::new(
             litellm_infra_postgres::admin_keys::PgKeyAdminRepo::new(&base.pools),
+            PgIdempotencyRepo::new(&base.pools),
             PgKeyRepo::new(&base.pools),
             PgTenancyRepo::new(&base.pools),
             SystemClock,
@@ -352,17 +353,16 @@ impl AdminRig {
                     Box::pin(async move {
                         use litellm_app::identity::sso::SsoFlows;
                         use litellm_ports::settings::{AssetKind, SettingsRepo};
-                        let ui =
-                            settings
-                                .get("ui-settings", None, None)
-                                .await
-                                .map_err(|_| ())?
-                                .and_then(|row| {
-                                    serde_json::from_value::<
+                        let ui = settings
+                            .get("ui-settings", None, None)
+                            .await
+                            .map_err(|_| ())?
+                            .and_then(|row| {
+                                serde_json::from_value::<
                                         litellm_domain::admin::settings::UiSettings,
                                     >(row.value)
                                     .ok()
-                                });
+                            });
                         Ok(litellm_api_http::ui_config::UiConfigView {
                             theme: ui.as_ref().and_then(|u| u.theme.clone()),
                             banner: ui.as_ref().and_then(|u| u.banner.clone()),

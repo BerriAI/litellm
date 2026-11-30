@@ -407,6 +407,7 @@ pub(crate) async fn build(
     ));
     let key_views = Arc::new(KeyViews::new(
         PgKeyAdminRepo::new(parts.pools),
+        PgIdempotencyRepo::new(parts.pools),
         PgKeyRepo::new(parts.pools),
         PgTenancyRepo::new(parts.pools),
         SystemClock,

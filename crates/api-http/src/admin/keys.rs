@@ -246,7 +246,7 @@ async fn unblock<Au: AdminAuthority, K: KeyFlows>(
 
 use axum::extract::RawQuery;
 use axum::routing::get;
-use litellm_app::admin::key_views::{KeyListFilter, KeyPatch, KeyRow, KeyViewFlows};
+use litellm_app::admin::key_views::{BulkStart, KeyListFilter, KeyPatch, KeyRow, KeyViewFlows};
 
 use super::extract::{IfMatch, Page};
 use super::{ok, query_param};
@@ -423,12 +423,18 @@ async fn bulk_update<Au: AdminAuthority, V: KeyViewFlows>(
     idem: IdempotencyKey,
     req: Request,
 ) -> Result<Response, AdminError> {
-    idem.require()?;
+    let idem = idem.require()?;
     let (parts, body) = req.into_parts();
-    let body: BulkBody = json_body(&parts.headers, body).await?;
+    let raw: Value = json_body(&parts.headers, body).await?;
+    let body: BulkBody = serde_json::from_value(raw.clone())
+        .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
     if body.items.is_empty() || body.items.len() > BULK_MAX {
         return Err(AdminError::bad_request("`items` holds 1 to 100 entries"));
     }
+    let record = match st.service.bulk_begin(&caller.actor, &idem, &raw).await? {
+        BulkStart::Replay(original) => return Ok(ok(&original)),
+        BulkStart::Run(record) => record,
+    };
     let mut results = Vec::with_capacity(body.items.len());
     for item in body.items {
         let outcome = match path_id::<ApiKeyId>(&item.id) {
@@ -444,5 +450,10 @@ async fn bulk_update<Au: AdminAuthority, V: KeyViewFlows>(
             Err(error) => json!({"id": item.id, "ok": false, "code": error.code()}),
         });
     }
-    Ok(ok(&json!({"results": results})))
+    let reply = json!({"results": results});
+    if let Err(error) = st.service.bulk_complete(&record, &reply).await {
+        st.service.bulk_abandon(&record).await;
+        return Err(error.into());
+    }
+    Ok(ok(&reply))
 }

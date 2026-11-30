@@ -457,6 +457,11 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
                 "the feature requires a license",
             )
             .with_details(json!({"feature_id": feature})),
+            F::IdempotencyInProgress => AdminError::new(
+                StatusCode::CONFLICT,
+                "idempotency_in_progress",
+                "a request with this idempotency key is still running",
+            ),
             F::UnsupportedMediaType => AdminError::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "unsupported_media_type",

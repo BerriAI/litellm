@@ -46,6 +46,9 @@ pub enum AdminFailure {
     /// 403 `license_required`: the feature the license lacks.
     #[error("the feature {feature} needs a license")]
     LicenseRequired { feature: String },
+    /// 409 `idempotency_in_progress`: a request with this key has not finished.
+    #[error("a request with this idempotency key is still running")]
+    IdempotencyInProgress,
     /// 413.
     #[error("the request body is too large")]
     PayloadTooLarge,
