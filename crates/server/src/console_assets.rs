@@ -1,6 +1,7 @@
-//! The console's assets, read from the directory `xtask console-build` produced (plan P10 Task 35,
-//! D1): `[console] dist_dir`. Embedding the build into the binary is not done: it needs a crate
-//! this workspace does not carry yet.
+//! The console's assets (plan P10 Task 35, D1): the build of `console/dist` embedded in the
+//! binary (`rust-embed`), or, when `[console] dist_dir` is set, the files of that directory.
+//! The embedded folder may be absent at compile time (`allow_missing`): the server then still
+//! builds and `/ui` answers 503 `console_not_built`.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -9,9 +10,29 @@ use std::sync::Arc;
 use axum::Router;
 use litellm_api_http::console::{Asset, AssetSource, ConsoleConfig, router};
 use litellm_api_http::session::CookieConfig;
+use rust_embed::RustEmbed;
 use sha2::{Digest, Sha256};
 
 use crate::config::ConsoleSection;
+
+/// The build output embedded at compile time.
+#[derive(RustEmbed)]
+#[folder = "$CARGO_MANIFEST_DIR/../../console/dist"]
+#[allow_missing = true]
+struct Embedded;
+
+pub(crate) struct EmbeddedAssets;
+
+impl AssetSource for EmbeddedAssets {
+    fn get(&self, path: &str) -> Option<Asset> {
+        let file = Embedded::get(path)?;
+        Some(Asset {
+            bytes: file.data.into_owned(),
+            content_type: content_type(path).to_owned(),
+            etag: format!("\"{}\"", hex::encode(file.metadata.sha256_hash())),
+        })
+    }
+}
 
 /// Serves files below one directory; a path that leaves it, or is not a plain file, is unknown.
 pub(crate) struct DirAssets {
@@ -67,8 +88,12 @@ impl AssetSource for DirAssets {
 
 /// The console routes of this configuration.
 pub(crate) fn routes(console: &ConsoleSection, cookies: &CookieConfig) -> Router {
+    let assets: Arc<dyn AssetSource> = match console.dist_dir.as_deref() {
+        Some(dir) => Arc::new(DirAssets::new(Some(dir))),
+        None => Arc::new(EmbeddedAssets),
+    };
     router(
-        Arc::new(DirAssets::new(console.dist_dir.as_deref())),
+        assets,
         ConsoleConfig {
             enabled: console.enabled,
             root_redirect: console.root_redirect.clone(),
