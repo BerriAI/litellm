@@ -81,15 +81,18 @@ def latest_alias_versioned_model_group(model: str, llm_router: RegistryReader) -
 
 async def select_caller_allowed_model_group(
     model: str, llm_router: RegistryReader, is_allowed: Callable[[str], Awaitable[bool]]
-) -> None:
+) -> str | None:
+    """The group chosen among several serving the versioned model. Auth ran before this choice, so the caller
+    still owes that group's model budgets."""
     groups: Final = latest_alias_versioned_model_groups(model, llm_router)
     _ = _caller_allowed_model_group.set(None)
     if len(groups) <= 1:
-        return
+        return None
     for group in groups:
         if await is_allowed(group):
             _ = _caller_allowed_model_group.set((model, group))
-            return
+            return group
+    return None
 
 
 def expand_latest_alias_model_groups(model: str) -> tuple[str, ...]:

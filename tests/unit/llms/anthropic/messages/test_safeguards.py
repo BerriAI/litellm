@@ -350,6 +350,7 @@ class _Router:
     def registry(self) -> SimpleNamespace:
         return SimpleNamespace(
             names=lambda **kwargs: self.get_model_names(),
+            deployments=lambda *args, **kwargs: [],
             aliases=lambda: self.model_group_alias,
             index=lambda name: self.model_name_to_deployment_indices,
             access_groups=lambda **kwargs: self.get_model_access_groups(**kwargs),

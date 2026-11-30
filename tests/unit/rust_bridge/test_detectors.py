@@ -47,7 +47,7 @@ def call(**kwargs: object) -> NativeCall:
     (
         ("openai/gpt-luna-latest", None, True),
         ("gpt-luna-latest", "openai", True),
-        ("gemini/gemini-pro-latest", None, False),
+        ("gemini/gemini-pro-latest", None, True),
         ("gpt-luna-latest", None, True),
         ("anthropic/claude-opus-latest", None, True),
         ("moonshot/kimi-latest", None, True),

@@ -2047,7 +2047,16 @@ async def admit_on_model_group(
         without_io_token_limits,
     )
 
-    deployment: Final = as_str_mapping(await router.select(model_group, {}))
+    messages: Final = request.get("messages")
+    request_input: Final = request.get("input")
+    deployment: Final = as_str_mapping(
+        await router.select(
+            model_group,
+            {},
+            messages=messages if isinstance(messages, list) else None,  # pyright: ignore[reportUnknownArgumentType]  # the request body is client JSON, the strategy only counts its tokens
+            input=request_input if isinstance(request_input, (str, list)) else None,  # pyright: ignore[reportUnknownArgumentType]  # the request body is client JSON, the strategy only counts its tokens
+        )
+    )
     if deployment is None:
         return None
     info, params = as_str_mapping(deployment.get("model_info")), as_str_mapping(deployment.get("litellm_params"))

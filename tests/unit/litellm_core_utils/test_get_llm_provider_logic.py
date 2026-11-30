@@ -40,14 +40,16 @@ def test_latest_alias_resolves_to_the_cost_map_target(model: str, provider: str 
     assert (resolved, resolved_provider, api_base) == (target, "openai", "https://api.openai.com/v1")
 
 
+@pytest.mark.parametrize("alias", ("gemini-pro-latest", "gemini-flash-latest", "gemini-flash-lite-latest"))
+def test_gemini_latest_alias_resolves_to_the_cost_map_target(alias: str) -> None:
+    target: Final = get_model_latest_aliases()["gemini"][alias]
+    assert target != alias
+    assert get_llm_provider(f"gemini/{alias}")[:2] == (target, "gemini")
+
+
 @pytest.mark.parametrize(
     "model",
-    (
-        "gemini/gemini-pro-latest",
-        "gemini/gemini-flash-latest",
-        "dashscope/qwen-plus-latest",
-        "mistral/mistral-large-latest",
-    ),
+    ("dashscope/qwen-plus-latest", "mistral/mistral-large-latest"),
 )
 def test_provider_native_latest_alias_passes_through(model: str) -> None:
     provider, name = model.split("/", 1)

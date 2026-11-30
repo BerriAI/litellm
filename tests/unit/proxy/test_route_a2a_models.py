@@ -52,6 +52,7 @@ async def test_route_a2a_model_bypasses_router():
     mock_router = route_entry_points_to_stubs(Mock())
     mock_router.model_names = ["gpt-4", "gpt-3.5-turbo"]
     mock_router.deployment_names = []
+    mock_router.get_model_list = Mock(return_value=[])
     mock_router.has_model_id = Mock(return_value=False)
     mock_router.is_recognized_model = Mock(return_value=False)
     mock_router.model_group_alias = None
@@ -110,6 +111,7 @@ async def test_route_non_a2a_model_raises_error_if_not_in_router():
     mock_router = route_entry_points_to_stubs(Mock())
     mock_router.model_names = ["gpt-4", "gpt-3.5-turbo"]
     mock_router.deployment_names = []
+    mock_router.get_model_list = Mock(return_value=[])
     mock_router.has_model_id = Mock(return_value=False)
     mock_router.is_recognized_model = Mock(return_value=False)
     mock_router.model_group_alias = None
@@ -152,6 +154,7 @@ def _router_without_models():
     mock_router = route_entry_points_to_stubs(Mock())
     mock_router.model_names = []
     mock_router.deployment_names = []
+    mock_router.get_model_list = Mock(return_value=[])
     mock_router.has_model_id = Mock(return_value=False)
     mock_router.model_group_alias = None
     mock_router.router_general_settings = Mock(pass_through_all_models=False)

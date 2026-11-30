@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import httpx
@@ -4077,3 +4077,44 @@ async def test_a_latest_alias_request_keeps_its_own_deployment_when_no_caller_ch
     data: Final = {"model": "latest", "metadata": {}}
     await _serve_latest_alias_from_versioned_model_group(data, router)
     assert data == {"model": "latest", "metadata": {}}
+
+
+@pytest.mark.asyncio
+async def test_a_latest_alias_request_larger_than_the_tpm_of_the_latest_deployment_is_refused() -> None:
+    from litellm.proxy.route_llm_request import _serve_latest_alias_from_versioned_model_group
+
+    router, _ = _latest_alias_router_with_limits({"tpm": 50}, routing_strategy="usage-based-routing-v2")
+    small: Final = {"model": "latest", "metadata": {}, "messages": [{"role": "user", "content": "hi"}]}
+    await _serve_latest_alias_from_versioned_model_group(small, router)
+    assert small["model"] == "pinned"
+    large: Final = {"model": "latest", "metadata": {}, "messages": [{"role": "user", "content": "word " * 500}]}
+    with pytest.raises(litellm.RateLimitError):
+        await _serve_latest_alias_from_versioned_model_group(large, router)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("spent", "refused"), [(0.0, False), (5.0, True)])
+async def test_a_caller_over_its_model_budget_on_the_chosen_model_group_is_refused(
+    monkeypatch: pytest.MonkeyPatch, spent: float, refused: bool
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_request_processing import _raise_if_over_model_budget
+    from litellm.proxy.hooks.model_max_budget_limiter import _PROXY_VirtualKeyModelMaxBudgetLimiter
+
+    limiter: Final = _PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    monkeypatch.setattr(proxy_server, "model_max_budget_limiter", limiter)
+    monkeypatch.setattr(limiter, "_get_spend_for_model_budget", AsyncMock(return_value=spent))
+    router: Final = _latest_alias_router_with_two_groups_for_the_versioned_model()
+    caller: Final = UserAPIKeyAuth(
+        api_key="sk-caller",
+        token="hashed-caller",
+        models=["allowed"],
+        model_max_budget={"allowed": {"max_budget": 1.0, "budget_duration": "1d"}},
+    )
+    if refused:
+        with pytest.raises(litellm.BudgetExceededError):
+            await _raise_if_over_model_budget("allowed", caller, router)
+    else:
+        await _raise_if_over_model_budget("allowed", caller, router)
+    await _raise_if_over_model_budget(None, caller, router)

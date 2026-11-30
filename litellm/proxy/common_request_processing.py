@@ -3003,6 +3003,22 @@ async def _may_call_model_group(group: str, user_api_key_dict: UserAPIKeyAuth, l
     return True
 
 
+async def _raise_if_over_model_budget(group: str | None, user_api_key_dict: UserAPIKeyAuth, llm_router: Router) -> None:
+    from litellm.proxy.auth.user_api_key_auth import (
+        _is_within_every_model_budget,  # pyright: ignore[reportPrivateUsage]  # the group is chosen after auth, and owes the auth-time budget contract
+    )
+    from litellm.proxy.proxy_server import model_max_budget_limiter
+
+    if group is None or is_model_cost_zero(model=group, llm_router=llm_router):
+        return
+    if not await _is_within_every_model_budget(
+        valid_token=user_api_key_dict, model_max_budget_limiter=model_max_budget_limiter, model=group
+    ):
+        raise litellm.BudgetExceededError(
+            current_cost=0.0, max_budget=0.0, message=f"Model budget exceeded for model group {group}"
+        )
+
+
 class ProxyBaseLLMRequestProcessing:
     def __init__(self, data: dict, served_model: str | None = None):
         self.data = data
@@ -3494,10 +3510,14 @@ class ProxyBaseLLMRequestProcessing:
         prefetch_model = self.data.get("model")
         if llm_router is not None and isinstance(prefetch_model, str):
             RoutingContext(llm_router).arm_read_prefetch(prefetch_model, self.data)
-            await select_caller_allowed_model_group(
-                prefetch_model,
+            await _raise_if_over_model_budget(
+                await select_caller_allowed_model_group(
+                    prefetch_model,
+                    llm_router,
+                    lambda group: _may_call_model_group(group, user_api_key_dict, llm_router),
+                ),
+                user_api_key_dict,
                 llm_router,
-                lambda group: _may_call_model_group(group, user_api_key_dict, llm_router),
             )
         self.data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
