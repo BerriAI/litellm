@@ -32,6 +32,7 @@ const mockSetIsEditMemberModalVisible = vi.fn();
 const mockSetIsAddMemberModalVisible = vi.fn();
 const mockOnMemberSpendReset = vi.fn();
 const mockOnMemberBudgetReset = vi.fn();
+const mockOnMemberKeysCreated = vi.fn();
 
 const budgetResetIso = "2026-07-15T12:00:00.000Z";
 
@@ -130,6 +131,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -147,6 +149,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -167,6 +170,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -187,6 +191,7 @@ describe("TeamMembersComponent", () => {
       handleMemberDelete: mockHandleMemberDelete,
       onMemberSpendReset: mockOnMemberSpendReset,
       onMemberBudgetReset: mockOnMemberBudgetReset,
+      onMemberKeysCreated: mockOnMemberKeysCreated,
       setSelectedEditMember: mockSetSelectedEditMember,
       setIsEditMemberModalVisible: mockSetIsEditMemberModalVisible,
       setIsAddMemberModalVisible: mockSetIsAddMemberModalVisible,
@@ -212,6 +217,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -240,6 +246,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -268,6 +275,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -285,6 +293,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -308,6 +317,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -327,6 +337,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -350,6 +361,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -371,6 +383,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -412,6 +425,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -450,6 +464,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -473,6 +488,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -491,6 +507,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -512,6 +529,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -548,6 +566,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -624,6 +643,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -656,6 +676,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -677,6 +698,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -695,6 +717,7 @@ describe("TeamMembersComponent", () => {
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -714,6 +737,7 @@ describe("TeamMembersComponent", () => {
           handleMemberDelete={mockHandleMemberDelete}
           onMemberSpendReset={mockOnMemberSpendReset}
           onMemberBudgetReset={mockOnMemberBudgetReset}
+          onMemberKeysCreated={mockOnMemberKeysCreated}
           setSelectedEditMember={mockSetSelectedEditMember}
           setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
           setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -854,6 +878,7 @@ describe("TeamMembersComponent", () => {
           handleMemberDelete={mockHandleMemberDelete}
           onMemberSpendReset={mockOnMemberSpendReset}
           onMemberBudgetReset={mockOnMemberBudgetReset}
+          onMemberKeysCreated={mockOnMemberKeysCreated}
           setSelectedEditMember={mockSetSelectedEditMember}
           setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
           setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -979,5 +1004,36 @@ describe("TeamMembersComponent", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
       expect(POST).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("TeamMemberTab bulk key creation", () => {
+  const renderTab = (canEditTeam: boolean) =>
+    renderWithProviders(
+      <TeamMembersComponent
+        teamData={createMockTeamData()}
+        canEditTeam={canEditTeam}
+        handleMemberDelete={mockHandleMemberDelete}
+        onMemberSpendReset={mockOnMemberSpendReset}
+        onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        setSelectedEditMember={mockSetSelectedEditMember}
+        setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
+        setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
+      />,
+    );
+
+  it("offers bulk key creation to someone who can edit the team and opens the form for this team", async () => {
+    renderTab(true);
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "Create keys for members" }));
+
+    expect(await screen.findByRole("heading", { name: "Create a key for every member" })).toBeInTheDocument();
+  });
+
+  it("hides bulk key creation from someone who cannot edit the team", () => {
+    renderTab(false);
+
+    expect(screen.queryByRole("button", { name: "Create keys for members" })).not.toBeInTheDocument();
   });
 });

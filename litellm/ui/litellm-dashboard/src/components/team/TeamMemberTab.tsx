@@ -19,6 +19,7 @@ import type { ParseKeys, TFunction } from "i18next";
 import { CircleHelp } from "lucide-react";
 import { useMemo, useState, type ComponentProps } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { BulkGenerateKeysButton } from "./BulkGenerateKeysDialog";
 import { TeamData, TeamMemberBudgetSource, TeamMembership } from "./TeamInfo";
 
 const BUDGET_SOURCE_LABEL_KEYS: Record<Exclude<TeamMemberBudgetSource, "none">, ParseKeys> = {
@@ -61,6 +62,7 @@ interface TeamMemberTabProps {
   setIsAddMemberModalVisible: (visible: boolean) => void;
   onMemberSpendReset: () => void;
   onMemberBudgetReset: () => void;
+  onMemberKeysCreated: () => void;
 }
 
 export default function TeamMemberTab({
@@ -71,6 +73,7 @@ export default function TeamMemberTab({
   setIsEditMemberModalVisible,
   setIsAddMemberModalVisible,
   onMemberSpendReset,
+  onMemberKeysCreated,
   onMemberBudgetReset,
 }: TeamMemberTabProps) {
   const { t } = useTranslation();
@@ -347,6 +350,7 @@ export default function TeamMemberTab({
 
   return (
     <>
+      <BulkGenerateKeysButton teamId={teamData.team_id} canEdit={canEditTeam} onKeysCreated={onMemberKeysCreated} />
       <MemberTable
         key={teamData.team_id}
         members={teamData.team_info.members_with_roles}

@@ -1,0 +1,97 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildBulkGenerateKeysRequest,
+  buildCreatedKeysCsv,
+  EMPTY_BULK_GENERATE_KEYS_FORM,
+  validateBulkGenerateKeysForm,
+} from "./bulkGenerateTeamKeys";
+
+describe("buildBulkGenerateKeysRequest", () => {
+  it("targets every member without a key and sends no key settings for an untouched form", () => {
+    expect(buildBulkGenerateKeysRequest("team-1", EMPTY_BULK_GENERATE_KEYS_FORM)).toEqual({
+      team_id: "team-1",
+      all_members_without_key: true,
+      send_invite_email: false,
+      key_fields: {},
+    });
+  });
+
+  it("sends each filled field under the API's name, with numbers as numbers and text trimmed", () => {
+    expect(
+      buildBulkGenerateKeysRequest("team-1", {
+        keyAliasTemplate: " {user_id}-key ",
+        duration: " 30d ",
+        maxBudget: "12.5",
+        tpmLimit: "1000",
+        rpmLimit: "0",
+        sendInviteEmail: true,
+      }),
+    ).toEqual({
+      team_id: "team-1",
+      all_members_without_key: true,
+      send_invite_email: true,
+      key_alias_template: "{user_id}-key",
+      key_fields: { duration: "30d", max_budget: 12.5, tpm_limit: 1000, rpm_limit: 0 },
+    });
+  });
+});
+
+describe("validateBulkGenerateKeysForm", () => {
+  it("accepts an untouched form", () => {
+    expect(validateBulkGenerateKeysForm(EMPTY_BULK_GENERATE_KEYS_FORM)).toEqual([]);
+  });
+
+  it("rejects an alias pattern that would give every member the same alias", () => {
+    expect(validateBulkGenerateKeysForm({ ...EMPTY_BULK_GENERATE_KEYS_FORM, keyAliasTemplate: "team-key" })).toEqual([
+      "aliasNeedsUserId",
+    ]);
+  });
+
+  it("rejects negative, fractional and non-numeric limits", () => {
+    expect(
+      validateBulkGenerateKeysForm({
+        ...EMPTY_BULK_GENERATE_KEYS_FORM,
+        maxBudget: "-1",
+        tpmLimit: "1.5",
+        rpmLimit: "abc",
+      }),
+    ).toEqual(["invalidBudget", "invalidTpm", "invalidRpm"]);
+  });
+
+  it("accepts a fractional budget and zero limits", () => {
+    expect(
+      validateBulkGenerateKeysForm({
+        ...EMPTY_BULK_GENERATE_KEYS_FORM,
+        maxBudget: "0.5",
+        tpmLimit: "0",
+        rpmLimit: "0",
+      }),
+    ).toEqual([]);
+  });
+});
+
+describe("buildCreatedKeysCsv", () => {
+  it("writes one row per created key with the key and why its email was not sent", () => {
+    const csv = buildCreatedKeysCsv([
+      { user_id: "alice", key: "sk-alice", key_alias: "alice-key", expires: null, email_status: "sent" },
+      {
+        user_id: "bob",
+        key: "sk-bob",
+        email_status: "not_sent",
+        email_not_sent_reason: "Email is not configured on this proxy",
+      },
+    ]);
+
+    expect(csv.split("\r\n")).toEqual([
+      "user_id,key_alias,key,expires,email_status,email_not_sent_reason",
+      "alice,alice-key,sk-alice,,sent,",
+      "bob,,sk-bob,,not_sent,Email is not configured on this proxy",
+    ]);
+  });
+
+  it("neutralises a user id that a spreadsheet would run as a formula", () => {
+    const csv = buildCreatedKeysCsv([{ user_id: "=HYPERLINK(1)", key: "sk-x", email_status: "not_requested" }]);
+
+    expect(csv.split("\r\n")[1]).toMatch(/^"'=HYPERLINK\(1\)",/);
+  });
+});

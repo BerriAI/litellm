@@ -17617,6 +17617,62 @@
         "allTeamModels": "所有团队模型"
       }
     },
+    "bulkGenerateKeys": {
+      "open": "为成员创建密钥",
+      "title": "为每位成员创建密钥",
+      "description": "此团队中尚无有效密钥的每位成员都会获得一个自己的密钥。已有密钥的成员会被跳过，因此可以放心地重复运行。",
+      "cancel": "取消",
+      "create": "创建密钥",
+      "creating": "正在创建密钥...",
+      "fields": {
+        "alias": {
+          "label": "密钥别名模式",
+          "description": "可选。{user_id} 会替换为每位成员的用户 ID，{team_id} 会替换为此团队的 ID。",
+          "needsUserId": "模式必须包含 {user_id}，这样每个密钥的别名才不相同"
+        },
+        "duration": {
+          "label": "过期时间",
+          "description": "可选，例如 30d 或 12h。留空则密钥永不过期。"
+        },
+        "maxBudget": {
+          "label": "最高预算（美元）",
+          "invalid": "请输入不小于 0 的数字"
+        },
+        "tpmLimit": {
+          "label": "TPM 限制"
+        },
+        "rpmLimit": {
+          "label": "RPM 限制"
+        },
+        "wholeNumber": "请输入不小于 0 的整数",
+        "sendEmail": {
+          "label": "通过邮件将密钥发送给每位成员"
+        }
+      },
+      "results": {
+        "summary": "已创建 {{created}} 个，{{skipped}} 个因已有密钥而跳过，{{failed}} 个失败",
+        "saveNow": {
+          "title": "请立即保存这些密钥",
+          "description": "密钥只在此处显示一次。请在关闭此窗口前下载或逐个复制。"
+        },
+        "columns": {
+          "member": "成员",
+          "key": "密钥",
+          "email": "邮件"
+        },
+        "emailStatus": {
+          "sent": "已发送",
+          "notSent": "未发送",
+          "notRequested": "未请求"
+        },
+        "copyKey": "复制 {{member}} 的密钥",
+        "keyCopied": "密钥已复制到剪贴板",
+        "failedTitle": "未能为以下成员创建密钥",
+        "remaining_other": "还有 {{count}} 位成员没有密钥。请再次运行以创建。",
+        "downloadCsv": "下载 CSV",
+        "done": "完成"
+      }
+    },
     "resetMemberBudgets": {
       "title": "重置成员预算？",
       "description_one": "{{count}} 位成员设置了自定义预算，因此新的团队默认预算 ${{budget}} 不会应用于该成员。要重置为默认值，还是保留自定义预算？",

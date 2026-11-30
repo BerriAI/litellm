@@ -17617,6 +17617,63 @@
         "allTeamModels": "All Team Models"
       }
     },
+    "bulkGenerateKeys": {
+      "open": "Create keys for members",
+      "title": "Create a key for every member",
+      "description": "Each member of this team who has no active key in it gets one key of their own. Members who already have a key are skipped, so this is safe to run again.",
+      "cancel": "Cancel",
+      "create": "Create keys",
+      "creating": "Creating keys...",
+      "fields": {
+        "alias": {
+          "label": "Key alias pattern",
+          "description": "Optional. {user_id} is replaced with each member's user ID, and {team_id} with this team's ID.",
+          "needsUserId": "The pattern must contain {user_id} so every key gets a different alias"
+        },
+        "duration": {
+          "label": "Expires after",
+          "description": "Optional, for example 30d or 12h. Leave empty for keys that do not expire."
+        },
+        "maxBudget": {
+          "label": "Max budget (USD)",
+          "invalid": "Enter a number of 0 or more"
+        },
+        "tpmLimit": {
+          "label": "TPM limit"
+        },
+        "rpmLimit": {
+          "label": "RPM limit"
+        },
+        "wholeNumber": "Enter a whole number of 0 or more",
+        "sendEmail": {
+          "label": "Email each member their key"
+        }
+      },
+      "results": {
+        "summary": "{{created}} created, {{skipped}} skipped because they already have a key, {{failed}} failed",
+        "saveNow": {
+          "title": "Save these keys now",
+          "description": "This is the only time the keys are shown. Download them or copy each one before you close this window."
+        },
+        "columns": {
+          "member": "Member",
+          "key": "Key",
+          "email": "Email"
+        },
+        "emailStatus": {
+          "sent": "Sent",
+          "notSent": "Not sent",
+          "notRequested": "Not requested"
+        },
+        "copyKey": "Copy key for {{member}}",
+        "keyCopied": "Key copied to clipboard",
+        "failedTitle": "No key was created for these members",
+        "remaining_one": "{{count}} more member still has no key. Run this again to create it.",
+        "remaining_other": "{{count}} more members still have no key. Run this again to create them.",
+        "downloadCsv": "Download CSV",
+        "done": "Done"
+      }
+    },
     "resetMemberBudgets": {
       "title": "Reset member budgets?",
       "description_one": "{{count}} member has a custom budget, so the new team default of ${{budget}} will not apply to that member. Reset it to the default, or keep the custom budget?",
