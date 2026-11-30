@@ -8,31 +8,34 @@ import {
 
 describe("buildBulkGenerateKeysRequest", () => {
   it("targets every member without a key and sends no key settings for an untouched form", () => {
-    expect(buildBulkGenerateKeysRequest("team-1", EMPTY_BULK_GENERATE_KEYS_FORM)).toEqual({
+    const expected = {
       team_id: "team-1",
       all_members_without_key: true,
       send_invite_email: false,
       key_fields: {},
-    });
+    };
+
+    expect(buildBulkGenerateKeysRequest("team-1", EMPTY_BULK_GENERATE_KEYS_FORM)).toEqual(expected);
   });
 
   it("sends each filled field under the API's name, with numbers as numbers and text trimmed", () => {
-    expect(
-      buildBulkGenerateKeysRequest("team-1", {
-        keyAliasTemplate: " {user_id}-key ",
-        duration: " 30d ",
-        maxBudget: "12.5",
-        tpmLimit: "1000",
-        rpmLimit: "0",
-        sendInviteEmail: true,
-      }),
-    ).toEqual({
+    const filled = {
+      keyAliasTemplate: " {user_id}-key ",
+      duration: " 30d ",
+      maxBudget: "12.5",
+      tpmLimit: "1000",
+      rpmLimit: "0",
+      sendInviteEmail: true,
+    };
+    const expected = {
       team_id: "team-1",
       all_members_without_key: true,
       send_invite_email: true,
       key_alias_template: "{user_id}-key",
       key_fields: { duration: "30d", max_budget: 12.5, tpm_limit: 1000, rpm_limit: 0 },
-    });
+    };
+
+    expect(buildBulkGenerateKeysRequest("team-1", filled)).toEqual(expected);
   });
 });
 
@@ -48,25 +51,15 @@ describe("validateBulkGenerateKeysForm", () => {
   });
 
   it("rejects negative, fractional and non-numeric limits", () => {
-    expect(
-      validateBulkGenerateKeysForm({
-        ...EMPTY_BULK_GENERATE_KEYS_FORM,
-        maxBudget: "-1",
-        tpmLimit: "1.5",
-        rpmLimit: "abc",
-      }),
-    ).toEqual(["invalidBudget", "invalidTpm", "invalidRpm"]);
+    const invalid = { ...EMPTY_BULK_GENERATE_KEYS_FORM, maxBudget: "-1", tpmLimit: "1.5", rpmLimit: "abc" };
+
+    expect(validateBulkGenerateKeysForm(invalid)).toEqual(["invalidBudget", "invalidTpm", "invalidRpm"]);
   });
 
   it("accepts a fractional budget and zero limits", () => {
-    expect(
-      validateBulkGenerateKeysForm({
-        ...EMPTY_BULK_GENERATE_KEYS_FORM,
-        maxBudget: "0.5",
-        tpmLimit: "0",
-        rpmLimit: "0",
-      }),
-    ).toEqual([]);
+    const valid = { ...EMPTY_BULK_GENERATE_KEYS_FORM, maxBudget: "0.5", tpmLimit: "0", rpmLimit: "0" };
+
+    expect(validateBulkGenerateKeysForm(valid)).toEqual([]);
   });
 });
 
