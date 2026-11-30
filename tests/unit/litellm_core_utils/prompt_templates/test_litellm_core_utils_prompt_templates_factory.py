@@ -2143,6 +2143,53 @@ def test_vertex_tool_result_file_settings_are_a_bad_request_since_vertex_ignores
     assert (excinfo.value.llm_provider, excinfo.value.model) == ("vertex_ai", "gemini-3.8-flash")
 
 
+_MOVE_TO_USER_MESSAGE: Final = "Move the media to a user message, use a gemini/ model"
+
+
+@pytest.mark.parametrize(
+    ("media", "fixes"),
+    [
+        pytest.param(
+            {
+                "type": "file",
+                "file": {"file_data": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+            },
+            _MOVE_TO_USER_MESSAGE,
+            id="video-offsets",
+        ),
+        pytest.param(
+            {
+                "type": "file",
+                "file": {
+                    "file_data": "data:video/mp4;base64,AAAAGGZ0eXA=",
+                    "video_metadata": {"start_offset": "5s", "content_layers": ["AUDIO"]},
+                },
+            },
+            "Use a gemini/ model",
+            id="video-content-layers",
+        ),
+        pytest.param(
+            {
+                "type": "file",
+                "file": {
+                    "file_data": "data:audio/mpeg;base64,c291bmQ=",
+                    "audio_metadata": {"start_offset": "60s", "end_offset": "90s"},
+                },
+            },
+            "Use a gemini/ model",
+            id="audio-slice",
+        ),
+    ],
+)
+def test_vertex_tool_result_refusal_suggests_a_user_message_only_when_vertex_honors_the_settings_there(
+    media: Mapping[str, object], fixes: str
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match=re.escape(f"inside a tool result. {fixes}, remove them")):
+        convert_to_gemini_tool_call_result(
+            _find_clip_result_with(media), _FIND_CLIP_CALL, custom_llm_provider="vertex_ai", model="gemini-3.8-flash"
+        )
+
+
 @_VERTEX_IGNORED_TOOL_FILE_SETTINGS
 def test_drop_params_sends_vertex_tool_result_files_without_their_settings(
     media: Mapping[str, object], ignored: str, kept: Mapping[str, object]

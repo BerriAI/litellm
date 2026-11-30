@@ -177,17 +177,21 @@ def refuse_vertex_ignored_media_fields(
 ) -> None:
     if custom_llm_provider not in _VERTEX_AI_PROVIDERS or drop_params:
         return
-    video_fields: Final = _vertex_ignored_video_fields(
-        as_str_mapping(fields.get("video_metadata")) or {}, in_tool_result=in_tool_result
-    )
+    video_metadata: Final = as_str_mapping(fields.get("video_metadata")) or {}
+    video_fields: Final = _vertex_ignored_video_fields(video_metadata, in_tool_result=in_tool_result)
     ignored: Final = (*video_fields, *(name for name in _VERTEX_IGNORED_FILE_INSPECTION_FIELDS if fields.get(name)))
     if not ignored:
         return
     location: Final = " inside a tool result" if in_tool_result else ""
+    honored_in_user_message: Final = (
+        in_tool_result and not video_metadata.get("content_layers") and ignored == ("video_metadata",)
+    )
+    fixes: Final = (
+        "Move the media to a user message, use a gemini/ model" if honored_in_user_message else "Use a gemini/ model"
+    )
     raise litellm.BadRequestError(
         message=(
-            f"Vertex ignores {', '.join(ignored)} on media{location}. "
-            "Use a gemini/ model, remove them, or set drop_params=True."
+            f"Vertex ignores {', '.join(ignored)} on media{location}. {fixes}, remove them, or set drop_params=True."
         ),
         model=model or "",
         llm_provider=custom_llm_provider,

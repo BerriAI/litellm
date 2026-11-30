@@ -3880,3 +3880,26 @@ def test_image_model_deployment_registered_as_chat_still_gets_its_image_signatur
 )
 def test_empty_text_reply_without_images_keeps_its_thought_signature(assistant_message: Mapping[str, object]) -> None:
     assert _model_turn_signatures(assistant_message, model="gemini-3.8-flash")[-1] == ("", "sig-text")
+
+
+@respx.mock
+def test_sync_https_download_keeps_the_audio_slice_of_an_image_url_part() -> None:
+    media_url: Final = "https://8.8.8.8/interview-recording"
+    respx.get(media_url).mock(return_value=httpx.Response(200, content=b"media", headers={"content-type": "audio/mpeg"}))
+    messages: Final = cast(
+        list[AllMessageValues],
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": media_url, "format": "audio/mpeg", "audio_metadata": _AUDIO_SLICE},
+                    }
+                ],
+            }
+        ],
+    )
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-4-argon")
+    inline: Final = {"inline_data": {"data": base64.b64encode(b"media").decode(), "mime_type": "audio/mpeg"}}
+    assert result == [{"role": "user", "parts": [{**inline, "audio_metadata": _GEMINI_AUDIO_SLICE}, {"text": " "}]}]
