@@ -58,6 +58,7 @@ import {
   storedEndUserBudgetId,
 } from "../key_team_helpers/endUserBudgetPayload";
 import { ModelMaxBudgetField } from "../key_team_helpers/ModelMaxBudgetEditor";
+import { PromptCachingLabel } from "../key_team_helpers/PromptCachingLabel";
 import { useModelMaxBudgetField } from "../key_team_helpers/useModelMaxBudgetField";
 import { BudgetWindowEntry, BudgetWindowsEditor } from "../key_team_helpers/BudgetWindowsEditor";
 import {
@@ -569,10 +570,7 @@ function KeyEditSession({
           <FormField
             control={form.control}
             name="enable_prompt_caching"
-            label={labelWithHint(
-              t("keyDetail.keyEditView.fields.enablePromptCaching"),
-              t("keyDetail.keyEditView.fields.enablePromptCachingHint"),
-            )}
+            label={<PromptCachingLabel />}
           >
             {({ value, onChange, ref: _ref, ...field }) => (
               <Switch {...field} checked={Boolean(value)} onCheckedChange={onChange} />

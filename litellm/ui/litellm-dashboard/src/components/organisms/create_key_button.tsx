@@ -70,6 +70,7 @@ import { BudgetFallbacksEditor } from "../key_team_helpers/BudgetFallbacksEditor
 import { END_USER_BUDGET_HINT, EndUserBudgetSelect } from "../key_team_helpers/EndUserBudgetSelect";
 import { BudgetWindowEntry, BudgetWindowsEditor } from "../key_team_helpers/BudgetWindowsEditor";
 import { ModelMaxBudget, ModelMaxBudgetEditor } from "../key_team_helpers/ModelMaxBudgetEditor";
+import { PromptCachingLabel } from "../key_team_helpers/PromptCachingLabel";
 import { TagRateLimitEditor, TagRateLimitEntry } from "../key_team_helpers/TagRateLimitEditor";
 import {
   excludeProxyWideSentinel,
@@ -1416,14 +1417,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                       </MountedFormField>
                       <MountedFormField
                         className="mt-4"
-                        label={
-                          <span>
-                            {t("createKey.promptCaching.label")}{" "}
-                            <SimpleTooltip content={t("createKey.promptCaching.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        }
+                        label={<PromptCachingLabel />}
                         name="enable_prompt_caching"
                       >
                         {(control) => (

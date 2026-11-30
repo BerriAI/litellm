@@ -2562,8 +2562,6 @@
         "defaultCustomerBudget": "默认客户预算",
         "throttleOnBudgetExceeded": "超出预算后降速",
         "throttleOnBudgetExceededHint": "此密钥超出预算上限时，将 TPM/RPM 降至全局配置的比例，而不是完全阻止访问。需要在 litellm_settings 中设置 budget_exceeded_throttle_percentage，并为密钥设置 TPM/RPM 限额。",
-        "enablePromptCaching": "启用提示词缓存",
-        "enablePromptCachingHint": "自动为此密钥的请求添加提示词缓存断点（cache_control 标记），降低重复提示词的输入成本。适用于 Anthropic 和 Bedrock Claude 模型，不会修改已自行设置 cache_control 标记的请求。",
         "maxParallelRequests": "最大并发请求数",
         "modelTpmLimit": "模型 TPM 限额",
         "modelRpmLimit": "模型 RPM 限额",
@@ -3194,10 +3192,6 @@
     "throttle": {
       "label": "超出预算后降速",
       "tooltip": "此密钥超出预算上限时，将 TPM/RPM 降至全局配置的比例，而不是完全阻止访问。需要在 litellm_settings 中设置 budget_exceeded_throttle_percentage，并为密钥设置 TPM/RPM 限额。"
-    },
-    "promptCaching": {
-      "label": "启用提示词缓存",
-      "tooltip": "自动为此密钥的请求添加提示词缓存断点（cache_control 标记），降低重复提示词的输入成本。适用于 Anthropic 和 Bedrock Claude 模型，不会修改已自行设置 cache_control 标记的请求。"
     },
     "guardrails": {
       "label": "护栏",
@@ -9338,6 +9332,12 @@
     }
   },
   "shared": {
+    "keyPromptCaching": {
+      "label": "启用提示词缓存",
+      "tooltip": "缓存 Claude 提示词中重复的部分。",
+      "docs": "文档",
+      "docsLabel": "提示词缓存文档"
+    },
     "fieldInformation": "{{label}}信息",
     "resourceActivity": {
       "title": "活动",

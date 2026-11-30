@@ -1701,7 +1701,13 @@ describe("CreateKey", () => {
       await openModal();
       await nameTheKey();
       await openSection(/Optional Settings/i);
-      await userEvent.click(await screen.findByRole("switch", { name: /Enable Prompt Caching/ }));
+      const switchControl = await screen.findByRole("switch", { name: /Enable Prompt Caching/ });
+      expect(switchControl).not.toBeChecked();
+      expect(screen.getByRole("link", { name: "Docs for prompt caching" })).toHaveAttribute(
+        "href",
+        "https://docs.litellm.ai/docs/tutorials/prompt_caching#automatic-checkpoints-for-claude-models",
+      );
+      await userEvent.click(switchControl);
       await submit();
 
       expect((await createdPayload()).enable_prompt_caching).toBe(true);

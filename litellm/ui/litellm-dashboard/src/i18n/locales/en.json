@@ -2562,8 +2562,6 @@
         "defaultCustomerBudget": "Default Customer Budget",
         "throttleOnBudgetExceeded": "Throttle on budget exceeded",
         "throttleOnBudgetExceededHint": "When this key exceeds its max budget, throttle its TPM/RPM to the globally configured percentage instead of blocking access entirely. Requires budget_exceeded_throttle_percentage in litellm_settings and a TPM/RPM limit on the key.",
-        "enablePromptCaching": "Enable Prompt Caching",
-        "enablePromptCachingHint": "Automatically add prompt caching breakpoints (cache_control markers) to requests made with this key, cutting input cost on repeated prompts. Applies to Anthropic and Bedrock Claude models; requests that already set their own cache_control markers are left untouched.",
         "maxParallelRequests": "Max Parallel Requests",
         "modelTpmLimit": "Model TPM Limit",
         "modelRpmLimit": "Model RPM Limit",
@@ -3194,10 +3192,6 @@
     "throttle": {
       "label": "Throttle on budget exceeded",
       "tooltip": "When this key exceeds its max budget, throttle its TPM/RPM to the globally configured percentage instead of blocking access entirely. Requires budget_exceeded_throttle_percentage in litellm_settings and a TPM/RPM limit on the key."
-    },
-    "promptCaching": {
-      "label": "Enable Prompt Caching",
-      "tooltip": "Automatically add prompt caching breakpoints (cache_control markers) to requests made with this key, cutting input cost on repeated prompts. Applies to Anthropic and Bedrock Claude models; requests that already set their own cache_control markers are left untouched."
     },
     "guardrails": {
       "label": "Guardrails",
@@ -9338,6 +9332,12 @@
     }
   },
   "shared": {
+    "keyPromptCaching": {
+      "label": "Enable Prompt Caching",
+      "tooltip": "Cache repeated parts of Claude prompts.",
+      "docs": "Docs",
+      "docsLabel": "Docs for prompt caching"
+    },
     "semanticCaching": {
       "title": "Response cache",
       "mode": "Cache mode",
