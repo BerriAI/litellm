@@ -235,6 +235,7 @@ from litellm.repositories.budget_limits_repository import (
     rebase_budget_limits_update,
 )
 from litellm.repositories.budget_repository import BudgetRepository
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.model_repository import ModelRepository
@@ -5087,7 +5088,7 @@ async def bulk_generate_team_keys(
     Example:
     ```bash
     curl --location 'http://0.0.0.0:4000/team/key/bulk_generate' \
-    --header 'Authorization: Bearer sk-1234' \
+    --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
     --header 'Content-Type: application/json' \
     --data '{
         "team_id": "my-team",
@@ -5151,10 +5152,12 @@ async def bulk_generate_team_keys(
     non_members: Final = frozenset(requested_ids) - frozenset(member_ids)
 
     now: Final = datetime.now(timezone.utc)
-    active_keys: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
+    active_keys: Final = await find_many_in(
+        _prisma_table(VerificationTokenRepository(prisma_client)),
+        "user_id",
+        (user_id for user_id in requested_ids if user_id not in non_members),
         where={
             "team_id": data.team_id,
-            "user_id": {"in": [user_id for user_id in requested_ids if user_id not in non_members]},
             "AND": [
                 {"OR": [{"blocked": False}, {"blocked": None}]},
                 {"OR": [{"expires": None}, {"expires": {"gt": now}}]},

@@ -18864,7 +18864,7 @@ export interface paths {
          *
          *     Example:
          *     ```bash
-         *     curl --location 'http://0.0.0.0:4000/team/key/bulk_generate'     --header 'Authorization: Bearer sk-1234'     --header 'Content-Type: application/json'     --data '{
+         *     curl --location 'http://0.0.0.0:4000/team/key/bulk_generate'     --header "Authorization: Bearer $LITELLM_MASTER_KEY"     --header 'Content-Type: application/json'     --data '{
          *         "team_id": "my-team",
          *         "all_members_without_key": true,
          *         "key_fields": {"duration": "90d", "rpm_limit": 100},
