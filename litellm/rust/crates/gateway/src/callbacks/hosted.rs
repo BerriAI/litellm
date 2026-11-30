@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
     CallbackError, ErasedCallback, HookInput, HookOutput, HostReply, HostRequest, RequestState,
-    hosted,
+    hosted_coroutine,
 };
 use litellm_coroutine::CoroutineState;
 use serde_json::Value;
@@ -24,10 +24,9 @@ pub(crate) async fn turn(
     state: Option<RequestState>,
     handler: &dyn HostCallHandler,
 ) -> HookOutput {
-    let mut body =
-        hosted(
-            move |host| async move { callback.handle_hosted(&input, state.as_ref(), host).await },
-        );
+    let mut body = hosted_coroutine(move |host| async move {
+        callback.handle_hosted(&input, state.as_ref(), host).await
+    });
     loop {
         match body.resume().await {
             Ok(CoroutineState::Yielded(HostRequest {
@@ -134,7 +133,7 @@ mod tests {
 
     fn spend_summing() -> Arc<dyn ErasedCallback> {
         Arc::new(SpendSumming(Manifest {
-            selection: Selection::named("spend_summing"),
+            selection: Selection::with_name("spend_summing"),
             subscriptions: vec![Subscription::on(Hook::AttemptEnded)],
             has_request_state: false,
         }))

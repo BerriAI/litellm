@@ -13,7 +13,7 @@ use std::{
 
 use litellm_callbacks::{
     BudgetReservation, Callback, Field, FieldSet, FieldValues, Hook, HookInput, HostRequest,
-    PatchOp, ReservationEntry, Verdict, hosted,
+    PatchOp, ReservationEntry, Verdict, hosted_coroutine,
 };
 use litellm_callbacks_budgets::{Budgets, CounterStep, charge_counters};
 use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
@@ -215,7 +215,9 @@ async fn run_on(
     let callback = Arc::clone(&harness.callback);
     let batch = redis.clone();
     let mut body =
-        hosted(|host| async move { callback.handle_with(&input, host, batch.as_ref()).await });
+        hosted_coroutine(
+            |host| async move { callback.handle_with(&input, host, batch.as_ref()).await },
+        );
     let mut calls = Vec::new();
     loop {
         match body.resume().await.unwrap() {
@@ -295,7 +297,7 @@ async fn charge_as_the_proxy(
     for step in steps {
         let store = Arc::clone(counters);
         let batch = redis.cloned();
-        let mut body = hosted(|host| async move {
+        let mut body = hosted_coroutine(|host| async move {
             charge_counters(&store, &host, batch.as_ref(), &step, None)
                 .await
                 .error

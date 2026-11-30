@@ -326,12 +326,12 @@ fn settle(admission: Option<Admission>, error: Option<&Error>) {
         return;
     };
     match error {
-        None => admission.succeeded(),
+        None => admission.record_success(),
         Some(Error::Transport(error)) if error.is_timeout() => {
-            admission.failed(Failure::Timeout, Instant::now())
+            admission.record_failure(Failure::Timeout, Instant::now())
         }
-        Some(Error::Transport(_)) => admission.failed(Failure::Hard, Instant::now()),
-        Some(Error::Server(error)) if proves_redis_responds(error) => admission.succeeded(),
+        Some(Error::Transport(_)) => admission.record_failure(Failure::Hard, Instant::now()),
+        Some(Error::Server(error)) if proves_redis_responds(error) => admission.record_success(),
         Some(Error::Server(_) | Error::Decode(_) | Error::BreakerOpen) => drop(admission),
     }
 }

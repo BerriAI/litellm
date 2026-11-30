@@ -26,7 +26,7 @@ enum Served<'a> {
 fn served(cost_map: &CostMap) -> impl Iterator<Item = (&str, Served<'_>)> {
     let catalog = cost_map.catalog();
     let documented = catalog
-        .written()
+        .entries_as_written()
         .filter(|(key, _)| *key != FALLBACK_GENERALIZATIONS)
         .filter_map(|(key, written)| {
             let served = match written {

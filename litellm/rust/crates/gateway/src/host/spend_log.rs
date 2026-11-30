@@ -175,7 +175,7 @@ impl Rows {
 }
 
 impl RowSpend for Rows {
-    fn stored<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
+    fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
         Box::pin(self.spend(counter))
     }
 }
@@ -530,7 +530,7 @@ mod tests {
         assert_eq!(
             (
                 host.reply(STORED_SPEND, request).await.unwrap(),
-                rows.stored(&member).await,
+                rows.find_spend(&member).await,
             ),
             (
                 json!([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, null, null, null, null]),

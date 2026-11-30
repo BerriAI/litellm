@@ -12,7 +12,7 @@ use litellm_cost::bound::{
     BoundModel, BoundPolicy, BoundQuery, CostShape, FlatSource, GroupRates, RequestCaps,
 };
 use litellm_cost::candidates::{
-    PricingRows, PricingTable, TokenCall, priced, priced_ref, pricing_rows,
+    PricingRows, PricingTable, TokenCall, price_token_call, priced_ref, pricing_rows,
 };
 use litellm_cost::price::{InputUnit, Meter, OutputUnit, TokenKind};
 use litellm_cost::rates::{Pricing, RatesQuery};
@@ -128,7 +128,7 @@ pub(crate) fn price<V: CatalogView + ?Sized>(
     let row = row.map(row_fields).transpose()?;
     let per_call =
         row.map(|fields| move |provider: &str| LoweredRow::lower(Arc::new(fields), provider));
-    priced(lookup, call, per_call)
+    price_token_call(lookup, call, per_call)
         .map(|receipt| RustReceipt::new(py, &receipt))
         .transpose()
 }
@@ -204,7 +204,7 @@ pub(crate) fn bound<V: CatalogView + ?Sized>(
         request: document.request,
         policy: BoundPolicy::Legacy,
     };
-    let held = litellm_cost::bound(&source, &query);
+    let held = litellm_cost::estimate_cost_bound(&source, &query);
     Ok((held.max, held.input_floor))
 }
 

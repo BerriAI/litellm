@@ -255,7 +255,7 @@ fn verdict(decision: Decision) -> Option<HookOutput> {
 
 fn manifest() -> Manifest {
     Manifest {
-        selection: Selection::named(NAME),
+        selection: Selection::with_name(NAME),
         subscriptions: vec![Subscription {
             reads: FieldSet::of(&[Field::Model]),
             may_abort: true,
@@ -357,7 +357,7 @@ mod tests {
     struct NoRow;
 
     impl RowSpend for NoRow {
-        fn stored<'a>(&'a self, _: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
+        fn find_spend<'a>(&'a self, _: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
             Box::pin(async { None })
         }
     }

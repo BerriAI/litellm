@@ -250,7 +250,7 @@ fn failed_provider<H: Host>(gateway: &Gateway<H>, raised_on: Option<&str>) -> Op
     let cost_map = gateway.cost_map();
     let is_provider = |name: &str| {
         name.parse::<LlmProviders>().is_ok()
-            || cost_map.catalog().served().any(|(_, fields)| {
+            || cost_map.catalog().served_entries().any(|(_, fields)| {
                 fields.get("litellm_provider").and_then(Value::as_str) == Some(name)
             })
     };

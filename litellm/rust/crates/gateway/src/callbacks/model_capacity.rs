@@ -142,7 +142,7 @@ fn manifest() -> Manifest {
     Manifest {
         selection: Selection {
             activation: Activation::Required,
-            ..Selection::named(NAME)
+            ..Selection::with_name(NAME)
         },
         subscriptions: vec![
             Subscription {
@@ -333,7 +333,7 @@ impl ModelCapacity {
                 Some(&counted.stash),
                 &settlement,
                 counted.priority.as_deref(),
-                Charge::Reported(UsageTokens::settled(
+                Charge::Reported(UsageTokens::tokens_for_limit_type(
                     Some(&used),
                     self.settings.rate_limit_type,
                 )),

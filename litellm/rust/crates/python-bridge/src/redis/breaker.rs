@@ -84,7 +84,7 @@ impl RedisBreaker {
     }
 
     fn failed(&self, timeout: bool) {
-        self.0.failed(failure(timeout), Instant::now());
+        self.0.record_failure(failure(timeout), Instant::now());
     }
 
     #[getter]
@@ -107,13 +107,13 @@ impl RustAdmission {
 impl RustAdmission {
     fn succeeded(&self) {
         if let Some(admission) = self.take() {
-            admission.succeeded();
+            admission.record_success();
         }
     }
 
     fn failed(&self, timeout: bool) {
         if let Some(admission) = self.take() {
-            admission.failed(failure(timeout), Instant::now());
+            admission.record_failure(failure(timeout), Instant::now());
         }
     }
 }

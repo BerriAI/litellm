@@ -446,7 +446,7 @@ mod tests {
     ) -> Arc<Scripted> {
         Arc::new(Scripted {
             manifest: Manifest {
-                selection: Selection::named(name),
+                selection: Selection::with_name(name),
                 subscriptions: hooks.to_vec(),
                 has_request_state: true,
             },
@@ -729,7 +729,7 @@ mod tests {
     fn rendering(name: &str, log: &Log) -> Arc<Rendering> {
         Arc::new(Rendering {
             manifest: Manifest {
-                selection: Selection::named(name),
+                selection: Selection::with_name(name),
                 subscriptions: vec![Subscription {
                     reads: FROM_THE_PAYLOAD,
                     ..Subscription::on(Hook::AttemptEnded)
@@ -822,7 +822,7 @@ mod tests {
         let log = Log::default();
         let reading = Arc::new(Rendering {
             manifest: Manifest {
-                selection: Selection::named("early"),
+                selection: Selection::with_name("early"),
                 subscriptions: vec![Subscription {
                     reads: FieldSet::of(&[Field::StandardLoggingPayloadRef, Field::LogId]),
                     ..Subscription::on(Hook::PreCall)

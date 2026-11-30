@@ -300,8 +300,8 @@ impl LegacyLogging {
                 let order: Vec<String> = Logging::MessagesInputOrder
                     .call(py, (body, self.call.kwargs().bind(py)))?
                     .extract()?;
-                let content = messages_input::serialized(&order, sent, as_called)?;
-                return messages_input::logged(py, &content);
+                let content = messages_input::serialize_input(&order, sent, as_called)?;
+                return messages_input::to_logged_messages(py, &content);
             }
             LoggingOperation::Ocr => "OCR document processing",
         };
@@ -923,7 +923,7 @@ impl LegacyLogging {
         result.map(|_| HookStep::Ready(()))
     }
 
-    pub(crate) fn succeeded(
+    pub(crate) fn success_handler(
         &mut self,
         py: Python<'_>,
         timing: Timing,
@@ -940,7 +940,7 @@ impl LegacyLogging {
         Ok(HookStep::Ready(()))
     }
 
-    pub(crate) fn failed(
+    pub(crate) fn failure_handler(
         &mut self,
         py: Python<'_>,
         timing: Timing,

@@ -988,7 +988,7 @@ impl PyParallelRequestLimiter {
         let in_memory = !limiter.engine().has_redis();
         limiter_admission(py, in_memory, async move {
             let scoped = limiter
-                .scoped(inputs, state.as_deref(), request.as_ref())
+                .run_scoped(inputs, state.as_deref(), request.as_ref())
                 .await
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
             Ok(Pythonized(match scoped {

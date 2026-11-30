@@ -201,7 +201,7 @@ impl ModelCostMap {
             })?;
         Ok(Self {
             inputs: RwLock::new(Inputs {
-                cost_map: CostMap::bundled(),
+                cost_map: CostMap::from_bundled(),
                 registrations: Registrations::default(),
             }),
             limits,
@@ -304,7 +304,7 @@ impl ModelCostMap {
 
     /// The live table built from the bundled document, which is never size checked
     fn install_bundled(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.install_document(py, CostMap::bundled())
+        self.install_document(py, CostMap::from_bundled())
     }
 
     /// Writes each entry into `rows`, or into the published table when `rows` is `None`
@@ -327,7 +327,7 @@ impl ModelCostMap {
         };
         let pass = self.write_pass(rows, &entries, custom_llm_provider)?;
         if persist {
-            self.keep(kept, pass.landed());
+            self.keep(kept, pass.landed_registrations());
         }
         into_py(py, pass)
     }
@@ -342,7 +342,9 @@ impl ModelCostMap {
             .map(|(key, kept)| (key.to_owned(), kept.bind(py).clone().into_any()))
             .collect();
         let pass = self.write_pass(Some(rows), &entries, None)?;
-        self.write_inputs().registrations.record(pass.landed());
+        self.write_inputs()
+            .registrations
+            .record(pass.landed_registrations());
         into_py(py, pass)
     }
 

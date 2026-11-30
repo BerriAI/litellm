@@ -196,7 +196,7 @@ mod tests {
         fn holding(queued: usize, failing: usize) -> Arc<Self> {
             Arc::new(Self {
                 manifest: Manifest {
-                    selection: Selection::named("sink"),
+                    selection: Selection::with_name("sink"),
                     subscriptions: Vec::new(),
                     has_request_state: false,
                 },

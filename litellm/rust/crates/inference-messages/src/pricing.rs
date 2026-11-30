@@ -9,7 +9,9 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream::BoxStream};
 use litellm_cost::adjust::Margin;
-use litellm_cost::candidates::{AdjustFacts, CallIdentity, Named, PricingTable, TokenCall, priced};
+use litellm_cost::candidates::{
+    AdjustFacts, CallIdentity, Named, PricingTable, TokenCall, price_token_call,
+};
 use litellm_cost::query::TokenUsage;
 use litellm_cost::receipt::Receipt;
 use litellm_framer::sse::{SseCodec, SseEvent};
@@ -106,7 +108,7 @@ pub fn price_call<T: PricingTable + ?Sized>(
     call: &PricedCall,
     at: jiff::Timestamp,
 ) -> Option<Receipt> {
-    priced(table, call.token_call(at), None::<fn(&str) -> T::Row>)
+    price_token_call(table, call.token_call(at), None::<fn(&str) -> T::Row>)
 }
 
 /// The quantities a call is priced on. A `free` call costs nothing at all, the operator's fixed margin included
@@ -1091,7 +1093,7 @@ mod tests {
 
     fn opus(inject_stream_cost: bool) -> Arc<CallPricing> {
         Arc::new(CallPricing::new(
-            Arc::new(Bundled(litellm_model_catalog::CostMap::bundled())),
+            Arc::new(Bundled(litellm_model_catalog::CostMap::from_bundled())),
             PricingIdentity::default(),
             "anthropic".into(),
             MODEL.into(),

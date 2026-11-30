@@ -410,7 +410,7 @@ fn attempt_exception(
         .class_names()
         .first()
         .map_or(ExceptionClass::Exception, |name| {
-            ExceptionClass::named(name)
+            ExceptionClass::from_name(name)
         });
     let code = match failure.status_absent {
         true => String::new(),
