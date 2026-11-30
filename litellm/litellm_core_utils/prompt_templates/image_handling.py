@@ -48,21 +48,30 @@ def _download_limit(max_bytes: int | None) -> int:
     return size_cap if max_bytes is None else min(max_bytes, size_cap)
 
 
+def _ensure_downloads_enabled(url: str) -> None:
+    if MAX_IMAGE_URL_DOWNLOAD_SIZE_MB == 0:
+        raise litellm.ImageFetchError(
+            f"Error: Image URL download is disabled (MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0). url={url}"
+        )
+
+
+def _within_size_limit(response: Response, url: str, download_budget: int | None) -> Response:
+    if download_budget is not None and len(response.content) > download_budget:
+        raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {download_budget} bytes")
+    if len(response.content) > _download_limit(None):
+        raise litellm.ImageFetchError(
+            f"Error: Image size exceeds maximum allowed size ({MAX_IMAGE_URL_DOWNLOAD_SIZE_MB}MB). url={url}"
+        )
+    return response
+
+
 def _process_image_response(response: Response, url: str, download_budget: int | None = None) -> str:
     if response.status_code != 200:
         raise litellm.ImageFetchError(
             f"Error: Unable to fetch image from URL. Status code: {response.status_code}, url={url}"
         )
 
-    image_bytes: Final = response.content
-    if download_budget is not None and len(image_bytes) > download_budget:
-        raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {download_budget} bytes")
-
-    if len(image_bytes) > _download_limit(None):
-        raise litellm.ImageFetchError(
-            f"Error: Image size exceeds maximum allowed size ({MAX_IMAGE_URL_DOWNLOAD_SIZE_MB}MB). url={url}"
-        )
-
+    image_bytes: Final = _within_size_limit(response, url, download_budget).content
     base64_image: Final = base64.b64encode(image_bytes).decode("utf-8")
 
     try:
@@ -112,11 +121,7 @@ async def async_convert_url_to_base64(
     if url.startswith("data:") and ";base64," in url:
         return url
 
-    # If MAX_IMAGE_URL_DOWNLOAD_SIZE_MB is 0, block all image downloads
-    if MAX_IMAGE_URL_DOWNLOAD_SIZE_MB == 0:
-        raise litellm.ImageFetchError(
-            f"Error: Image URL download is disabled (MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0). url={url}"
-        )
+    _ensure_downloads_enabled(url)
 
     cached_result: Final = _cached_image(url, max_bytes)
     if cached_result:
@@ -126,7 +131,7 @@ async def async_convert_url_to_base64(
     for attempt_timeout in _attempt_timeouts(timeout):
         try:
             response = await async_safe_get(
-                _AsyncImageBodyReader(client.client, _download_limit(max_bytes) + 1), url, timeout=attempt_timeout
+                _AsyncImageBodyReader(client.client, url, max_bytes), url, timeout=attempt_timeout
             )
             return _process_image_response(response, url, max_bytes)
         except litellm.ImageFetchError:
@@ -144,11 +149,7 @@ def convert_url_to_base64(
     if url.startswith("data:") and ";base64," in url:
         return url
 
-    # If MAX_IMAGE_URL_DOWNLOAD_SIZE_MB is 0, block all image downloads
-    if MAX_IMAGE_URL_DOWNLOAD_SIZE_MB == 0:
-        raise litellm.ImageFetchError(
-            f"Error: Image URL download is disabled (MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0). url={url}"
-        )
+    _ensure_downloads_enabled(url)
 
     cached_result: Final = _cached_image(url, max_bytes)
     if cached_result:
@@ -157,9 +158,7 @@ def convert_url_to_base64(
     client: Final = litellm.module_level_client
     for attempt_timeout in _attempt_timeouts(timeout):
         try:
-            response = safe_get(
-                _ImageBodyReader(client.client, _download_limit(max_bytes) + 1), url, timeout=attempt_timeout
-            )
+            response = safe_get(_ImageBodyReader(client.client, url, max_bytes), url, timeout=attempt_timeout)
             return _process_image_response(response, url, max_bytes)
         except litellm.ImageFetchError:
             raise
@@ -170,6 +169,18 @@ def convert_url_to_base64(
     raise litellm.ImageFetchError(
         f"Error: Unable to fetch image from URL after 3 attempts. url={url}",
     )
+
+
+def fetch_remote_image(client: httpx.Client, url: str) -> Response:
+    _ensure_downloads_enabled(url)
+    response: Final = safe_get(_ImageBodyReader(client, url), url)
+    return _within_size_limit(response, url, None)
+
+
+async def async_fetch_remote_image(client: httpx.AsyncClient, url: str) -> Response:
+    _ensure_downloads_enabled(url)
+    response: Final = await async_safe_get(_AsyncImageBodyReader(client, url), url)
+    return _within_size_limit(response, url, None)
 
 
 _REMOTE_URL_PREFIXES: Final = ("http://", "https://")
@@ -237,6 +248,9 @@ _ASYNC_PDF_PROBE_FAILURES: Final = (*_PDF_PROBE_FAILURES, asyncio.TimeoutError)
 _PDF_PROBE_VERDICT_TTL: Final = 600
 _PDF_PROBE_FAILURE_TTL: Final = 60
 _DECODED_BODY_HEADERS: Final = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+_DECOMPRESSED_CODINGS: Final = frozenset({"gzip", "deflate", "br", "zstd"})
+_BOUNDED_DECOMPRESSIONS: Final = frozenset({(), ("gzip",), ("deflate",)})
+_UNCOMPRESSED: Final = frozenset({()})
 
 
 def _bare_media_type(media_type: str) -> str:
@@ -286,14 +300,25 @@ def _with_body_prefix(response: Response, prefix: bytes) -> Response:
     )
 
 
-def _sends_image_body(response: Response) -> bool:
-    if response.status_code != 200:
+def _decompressed_codings(response: Response) -> tuple[str, ...]:
+    codings: Final = (
+        coding.strip().lower() for coding in response.headers.get_list("Content-Encoding", split_commas=True)
+    )
+    return tuple(coding for coding in codings if coding in _DECOMPRESSED_CODINGS)
+
+
+def _readable_codings(budget: int | None) -> frozenset[tuple[str, ...]]:
+    return _BOUNDED_DECOMPRESSIONS if budget is None else _UNCOMPRESSED
+
+
+def _sends_image_body(response: Response, source_url: str, budget: int | None) -> bool:
+    if not response.is_success:
         return False
-    encoding: Final = (_header_value(response, "Content-Encoding") or "identity").lower()
-    if encoding != "identity":
+    codings: Final = _decompressed_codings(response)
+    if codings not in _readable_codings(budget):
         raise litellm.ImageFetchError(
-            f"Error: Image server sent a {encoding}-encoded response although an uncompressed image was requested. "
-            f"url={response.request.url}"
+            f"Error: Image server compressed the image with {', '.join(codings)}, which the proxy cannot "
+            f"decompress within the image size limit. url={source_url}"
         )
     return True
 
@@ -326,7 +351,8 @@ class _BodyPrefixReader:
 @dataclass(frozen=True, slots=True)
 class _ImageBodyReader:
     client: httpx.Client
-    max_bytes: int
+    source_url: str
+    budget: int | None = None
 
     def get(
         self,
@@ -344,14 +370,16 @@ class _ImageBodyReader:
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
-            body: Final = next(response.iter_bytes(self.max_bytes), b"") if _sends_image_body(response) else b""
+            sends_body: Final = _sends_image_body(response, self.source_url, self.budget)
+            body: Final = next(response.iter_bytes(_download_limit(self.budget) + 1), b"") if sends_body else b""
             return _with_body_prefix(response, body)
 
 
 @dataclass(frozen=True, slots=True)
 class _AsyncImageBodyReader:
     client: httpx.AsyncClient
-    max_bytes: int
+    source_url: str
+    budget: int | None = None
 
     async def get(
         self,
@@ -369,7 +397,10 @@ class _AsyncImageBodyReader:
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
-            body: Final = await anext(response.aiter_bytes(self.max_bytes), b"") if _sends_image_body(response) else b""
+            sends_body: Final = _sends_image_body(response, self.source_url, self.budget)
+            body: Final = (
+                await anext(response.aiter_bytes(_download_limit(self.budget) + 1), b"") if sends_body else b""
+            )
             return _with_body_prefix(response, body)
 
 

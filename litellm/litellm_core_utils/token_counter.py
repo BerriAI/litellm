@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 import anyio
 import anyio.lowlevel
-import httpx
 import tiktoken
 from pydantic import BaseModel, TypeAdapter
 from tiktoken.model import MODEL_TO_ENCODING
@@ -64,8 +63,8 @@ from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEnc
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding, HuggingFace
 from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models
-from litellm.litellm_core_utils.url_utils import safe_get
-from litellm.llms.custom_httpx.http_handler import get_httpx_client, header_value
+from litellm.litellm_core_utils.prompt_templates.image_handling import fetch_remote_image
+from litellm.llms.custom_httpx.http_handler import get_httpx_client
 from litellm.rust_bridge.tokenizer import get_encoding
 from litellm.types.llms.anthropic import (
     AnthropicContentParamSource,
@@ -274,16 +273,7 @@ def get_image_dimensions(
     img_data = None
     if data.startswith(("http://", "https://")):
         try:
-            client: Final = get_httpx_client()
-            response: Final[httpx.Response] = safe_get(client, data)
-            max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
-            content_length: Final[str | None] = header_value(response.headers, "Content-Length")
-            if content_length is not None and int(content_length) > max_bytes:
-                pass  # skip download; img_data stays None
-            else:
-                body: Final = response.read()
-                if len(body) <= max_bytes:
-                    img_data = body
+            img_data = fetch_remote_image(get_httpx_client().client, data).content
         except Exception:
             pass
     if img_data is None:

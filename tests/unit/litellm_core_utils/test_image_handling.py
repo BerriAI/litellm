@@ -1,37 +1,42 @@
 import asyncio
 import base64
 import copy
-import gzip
 import threading
 import time
 import uuid
-from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Final, Literal
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
-from httpx import Request, Response
+from httpx import HTTPStatusError, Request, Response
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.litellm_core_utils import url_utils
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     MAX_CONCURRENT_REMOTE_MEDIA_FETCHES,
     RemoteMedia,
     async_convert_url_to_base64,
+    async_fetch_remote_image,
     async_format_pdf_links,
     async_inline_remote_media,
     async_serves_pdf,
     convert_url_to_base64,
+    fetch_remote_image,
     format_pdf_links,
     inline_remote_media,
     is_unformatted_pdf_link_image,
     serves_pdf,
 )
 from litellm.litellm_core_utils.url_utils import SSRFError
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from tests.unit.litellm_core_utils.image_probe_server import (
+    LARGE_IMAGE_REPEATS,
+    MEBIBYTE,
+    PDF_BODY,
+    PNG_BODY,
+    Served,
+    large_chunked_image,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -427,113 +432,6 @@ async def test_async_inline_remote_media_raises_image_fetch_error_when_the_fetch
         await async_inline_remote_media([{"role": "user", "content": [{"type": "image_url", "image_url": url}]}])
 
 
-PDF_BODY: Final = b"%PDF-1.7\n" + b"0" * 4096
-PNG_BODY: Final = b"\x89PNG\r\n\x1a\n" + b"0" * 64
-
-
-@dataclass(frozen=True, slots=True)
-class _Served:
-    status: int = 200
-    content_type: str | None = "application/octet-stream"
-    body: bytes = PDF_BODY
-    honors_range: bool = True
-    barrier: threading.Barrier | None = None
-    declared_length: int | None = None
-    hold_open_until: threading.Event | None = None
-    respond_after: threading.Event | None = None
-    drip_every: float | None = None
-    repeats: int = 1
-    chunked: bool = False
-    gzip: Literal["never", "when_accepted", "always"] = "never"
-    finished: threading.Event | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _ProbeServer:
-    base_url: str
-    routes: dict[str, _Served]
-    seen: list[tuple[str, str | None]]
-    sent: dict[str, int]
-
-    def serve(self, path: str, served: _Served) -> str:
-        self.routes[path] = served
-        return f"{self.base_url}{path}"
-
-
-@pytest.fixture
-def probe_server(monkeypatch):
-    monkeypatch.setattr(litellm, "user_url_validation", False)
-    monkeypatch.setattr(image_handling, "safe_get", url_utils.safe_get)
-    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler())
-    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler())
-    routes: Final[dict[str, _Served]] = {}
-    seen: Final[list[tuple[str, str | None]]] = []
-    sent: Final[dict[str, int]] = {}
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            served = routes[self.path]
-            requested_range = self.headers.get("Range")
-            seen.append((self.path, requested_range))
-            if served.barrier is not None:
-                served.barrier.wait()
-            if served.respond_after is not None:
-                served.respond_after.wait(timeout=30)
-            ranged = served.honors_range and requested_range == "bytes=0-1023"
-            plain = served.body[:1024] if ranged else served.body
-            gzipped = served.gzip == "always" or (
-                served.gzip == "when_accepted" and "gzip" in self.headers.get("Accept-Encoding", "")
-            )
-            body = gzip.compress(plain) if gzipped else plain
-            if served.chunked:
-                self.protocol_version = "HTTP/1.1"
-            self.send_response(206 if ranged and served.status == 200 else served.status)
-            if served.content_type is not None:
-                self.send_header("Content-Type", served.content_type)
-            if gzipped:
-                self.send_header("Content-Encoding", "gzip")
-            if served.chunked:
-                self.send_header("Transfer-Encoding", "chunked")
-                self.send_header("Connection", "close")
-            else:
-                self.send_header("Content-Length", str(served.declared_length or len(body) * served.repeats))
-            self.end_headers()
-            try:
-                sent[self.path] = self._write_body(served, body)
-            finally:
-                if served.finished is not None:
-                    served.finished.set()
-            if served.hold_open_until is not None:
-                served.hold_open_until.wait(timeout=30)
-
-        def _write_body(self, served, body):
-            if served.drip_every is not None:
-                for byte in body:
-                    self.wfile.write(bytes([byte]))
-                    self.wfile.flush()
-                    time.sleep(served.drip_every)
-                return len(body)
-            frame = f"{len(body):x}\r\n".encode() + body + b"\r\n" if served.chunked else body
-            for written in range(served.repeats):
-                try:
-                    self.wfile.write(frame)
-                except (BrokenPipeError, ConnectionResetError):
-                    return written * len(body)
-            if served.chunked:
-                self.wfile.write(b"0\r\n\r\n")
-            return served.repeats * len(body)
-
-        def log_message(self, *args):
-            pass
-
-    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread: Final = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield _ProbeServer(f"http://127.0.0.1:{server.server_port}", routes, seen, sent)
-    server.shutdown()
-    server.server_close()
-
-
 async def _serves_pdf(mode: str, url: str, **kwargs) -> bool:
     return serves_pdf(url, **kwargs) if mode == "sync" else await async_serves_pdf(url, **kwargs)
 
@@ -546,7 +444,7 @@ async def _format_pdf_links(mode, messages):
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_serves_pdf_asks_for_only_the_leading_kilobyte(probe_server, mode):
-    url = probe_server.serve("/files/report.pdf", _Served())
+    url = probe_server.serve("/files/report.pdf", Served())
 
     assert await _serves_pdf(mode, url) is True
     assert probe_server.seen == [("/files/report.pdf", "bytes=0-1023")]
@@ -556,17 +454,17 @@ async def test_serves_pdf_asks_for_only_the_leading_kilobyte(probe_server, mode)
 @pytest.mark.parametrize(
     ("served", "expected"),
     (
-        (_Served(content_type="application/pdf", body=PNG_BODY), True),
-        (_Served(content_type="Application/X-PDF; charset=binary", body=b""), True),
-        (_Served(content_type="binary/octet-stream", body=PDF_BODY), True),
-        (_Served(content_type=None, body=PDF_BODY), True),
-        (_Served(content_type="application/octet-stream", body=b"\n" * 1000 + PDF_BODY), True),
-        (_Served(content_type="application/octet-stream", body=b"\n" * 1024 + PDF_BODY), False),
-        (_Served(content_type="binary/octet-stream", body=PNG_BODY), False),
-        (_Served(content_type="image/png", body=PDF_BODY), False),
-        (_Served(content_type="text/html", body=b"<html>%PDF-</html>"), False),
-        (_Served(status=404, content_type="application/pdf"), False),
-        (_Served(honors_range=False), True),
+        (Served(content_type="application/pdf", body=PNG_BODY), True),
+        (Served(content_type="Application/X-PDF; charset=binary", body=b""), True),
+        (Served(content_type="binary/octet-stream", body=PDF_BODY), True),
+        (Served(content_type=None, body=PDF_BODY), True),
+        (Served(content_type="application/octet-stream", body=b"\n" * 1000 + PDF_BODY), True),
+        (Served(content_type="application/octet-stream", body=b"\n" * 1024 + PDF_BODY), False),
+        (Served(content_type="binary/octet-stream", body=PNG_BODY), False),
+        (Served(content_type="image/png", body=PDF_BODY), False),
+        (Served(content_type="text/html", body=b"<html>%PDF-</html>"), False),
+        (Served(status=404, content_type="application/pdf"), False),
+        (Served(honors_range=False), True),
     ),
     ids=(
         "served-pdf",
@@ -591,7 +489,7 @@ async def test_serves_pdf_trusts_a_specific_served_type_and_sniffs_a_generic_one
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_serves_pdf_makes_no_request_when_url_downloads_are_disabled(probe_server, monkeypatch, mode):
     monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 0)
-    url = probe_server.serve("/report.pdf", _Served(content_type="application/pdf"))
+    url = probe_server.serve("/report.pdf", Served(content_type="application/pdf"))
 
     assert await _serves_pdf(mode, url) is False
     assert probe_server.seen == []
@@ -605,7 +503,7 @@ async def test_serves_pdf_is_false_when_the_host_refuses_the_connection(probe_se
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_serves_pdf_is_false_without_a_request_when_the_ssrf_check_blocks_the_link(probe_server, monkeypatch, mode):
     monkeypatch.setattr(litellm, "user_url_validation", True)
-    url = probe_server.serve("/report.pdf", _Served(content_type="application/pdf"))
+    url = probe_server.serve("/report.pdf", Served(content_type="application/pdf"))
 
     assert await _serves_pdf(mode, url) is False
     assert probe_server.seen == []
@@ -615,7 +513,7 @@ async def test_serves_pdf_is_false_without_a_request_when_the_ssrf_check_blocks_
 async def test_serves_pdf_stops_reading_after_the_leading_kilobyte_when_the_host_ignores_range(probe_server, mode):
     rest_of_body_sent = threading.Event()
     url = probe_server.serve(
-        "/report.pdf", _Served(honors_range=False, declared_length=1024**3, hold_open_until=rest_of_body_sent)
+        "/report.pdf", Served(honors_range=False, declared_length=1024**3, hold_open_until=rest_of_body_sent)
     )
 
     try:
@@ -626,7 +524,7 @@ async def test_serves_pdf_stops_reading_after_the_leading_kilobyte_when_the_host
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_serves_pdf_gives_up_within_its_timeout_when_the_host_sends_one_byte_at_a_time(probe_server, mode):
-    url = probe_server.serve("/report.pdf", _Served(body=b"0" * 1024, honors_range=False, drip_every=0.02))
+    url = probe_server.serve("/report.pdf", Served(body=b"0" * 1024, honors_range=False, drip_every=0.02))
     started = time.monotonic()
 
     assert await _serves_pdf(mode, url, timeout=0.5) is False
@@ -635,8 +533,8 @@ async def test_serves_pdf_gives_up_within_its_timeout_when_the_host_sends_one_by
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_serves_pdf_reuses_a_link_verdict_instead_of_probing_the_link_again(probe_server, mode):
-    pdf_link = probe_server.serve("/a/report.pdf", _Served())
-    png_link = probe_server.serve("/a/page.pdf", _Served(content_type="image/png", body=PNG_BODY))
+    pdf_link = probe_server.serve("/a/report.pdf", Served())
+    png_link = probe_server.serve("/a/page.pdf", Served(content_type="image/png", body=PNG_BODY))
 
     verdicts = [await _serves_pdf(mode, url) for url in (pdf_link, png_link, pdf_link, png_link)]
 
@@ -647,7 +545,7 @@ async def test_serves_pdf_reuses_a_link_verdict_instead_of_probing_the_link_agai
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_serves_pdf_remembers_a_timed_out_probe_so_the_next_turn_does_not_wait_again(probe_server, mode):
     host_answers = threading.Event()
-    url = probe_server.serve("/report.pdf", _Served(respond_after=host_answers))
+    url = probe_server.serve("/report.pdf", Served(respond_after=host_answers))
 
     try:
         first = await _serves_pdf(mode, url, timeout=0.3)
@@ -669,10 +567,10 @@ async def test_serves_pdf_probes_a_link_again_a_minute_after_its_host_answered_a
 ):
     clock: Final = MagicMock(return_value=1_000.0)
     monkeypatch.setattr(image_handling, "pdf_probe_verdicts", InMemoryCache(clock=clock))
-    url = probe_server.serve("/report.pdf", _Served(status=status))
+    url = probe_server.serve("/report.pdf", Served(status=status))
 
     while_down = await _serves_pdf(mode, url)
-    probe_server.serve("/report.pdf", _Served())
+    probe_server.serve("/report.pdf", Served())
     clock.return_value = 1_030.0
     within_the_minute = await _serves_pdf(mode, url)
     clock.return_value = 1_061.0
@@ -684,9 +582,9 @@ async def test_serves_pdf_probes_a_link_again_a_minute_after_its_host_answered_a
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_format_pdf_links_marks_only_links_that_serve_a_pdf(probe_server, mode):
-    pdf_link = probe_server.serve("/a/report.pdf", _Served())
-    query_link = probe_server.serve("/a/download?file=summary.pdf", _Served(content_type="application/pdf"))
-    png_at_pdf_link = probe_server.serve("/a/page.pdf?fm=png", _Served(content_type="image/png", body=PNG_BODY))
+    pdf_link = probe_server.serve("/a/report.pdf", Served())
+    query_link = probe_server.serve("/a/download?file=summary.pdf", Served(content_type="application/pdf"))
+    png_at_pdf_link = probe_server.serve("/a/page.pdf?fm=png", Served(content_type="image/png", body=PNG_BODY))
     png_link = f"{probe_server.base_url}/a/photo.png"
     messages = [
         {"role": "system", "content": "read the files"},
@@ -733,7 +631,7 @@ async def test_format_pdf_links_marks_only_links_that_serve_a_pdf(probe_server, 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_format_pdf_links_probes_every_link_at_once(probe_server, mode):
     both_in_flight = threading.Barrier(2, timeout=5)
-    links = [probe_server.serve(f"/{name}.pdf", _Served(barrier=both_in_flight)) for name in ("first", "second")]
+    links = [probe_server.serve(f"/{name}.pdf", Served(barrier=both_in_flight)) for name in ("first", "second")]
     messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": link}} for link in links]}]
 
     formatted = await _format_pdf_links(mode, messages)
@@ -762,14 +660,14 @@ def _image_path() -> str:
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_convert_url_to_base64_raises_on_an_error_status(probe_server, mode):
-    url = probe_server.serve(_image_path(), _Served(status=404, content_type="text/plain", body=b"missing"))
+    url = probe_server.serve(_image_path(), Served(status=404, content_type="text/plain", body=b"missing"))
 
     with pytest.raises(litellm.ImageFetchError, match="Status code: 404"):
         await _convert_url_to_base64(mode, url)
 
 
 def test_completion_with_invalid_image_url(probe_server):
-    url = probe_server.serve(_image_path(), _Served(status=404, content_type="text/plain", body=b"missing"))
+    url = probe_server.serve(_image_path(), Served(status=404, content_type="text/plain", body=b"missing"))
     messages = [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": url}}]}]
 
     with pytest.raises(litellm.ImageFetchError) as excinfo:
@@ -779,18 +677,14 @@ def test_completion_with_invalid_image_url(probe_server):
     assert "Unable to fetch image" in str(excinfo.value)
 
 
-_MEBIBYTE: Final = 1024 * 1024
-_LARGE_IMAGE_REPEATS: Final = 256
-
-
 @pytest.mark.parametrize("mode", ("sync", "async"))
 @pytest.mark.parametrize("chunked", (True, False), ids=("chunked", "declared_length"))
 async def test_convert_url_to_base64_stops_reading_an_image_at_the_size_limit(probe_server, monkeypatch, mode, chunked):
     monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1)
     path = _image_path()
     finished = threading.Event()
-    served = _Served(
-        content_type="image/png", body=b"0" * _MEBIBYTE, repeats=_LARGE_IMAGE_REPEATS, chunked=chunked, finished=finished
+    served = Served(
+        content_type="image/png", body=b"0" * MEBIBYTE, repeats=LARGE_IMAGE_REPEATS, chunked=chunked, finished=finished
     )
     url = probe_server.serve(path, served)
 
@@ -798,7 +692,7 @@ async def test_convert_url_to_base64_stops_reading_an_image_at_the_size_limit(pr
         await _convert_url_to_base64(mode, url)
 
     assert await asyncio.to_thread(finished.wait, 30)
-    assert probe_server.sent[path] < _LARGE_IMAGE_REPEATS * _MEBIBYTE // 4
+    assert probe_server.sent[path] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
@@ -808,7 +702,7 @@ async def test_convert_url_to_base64_accepts_an_image_of_exactly_the_size_limit(
 ):
     monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1 / 1024)
     body = PNG_BODY.ljust(size, b"0")
-    url = probe_server.serve(_image_path(), _Served(content_type="image/png", body=body, chunked=True))
+    url = probe_server.serve(_image_path(), Served(content_type="image/png", body=body, chunked=True))
 
     if fits:
         assert await _convert_url_to_base64(mode, url) == f"data:image/png;base64,{base64.b64encode(body).decode()}"
@@ -819,17 +713,104 @@ async def test_convert_url_to_base64_accepts_an_image_of_exactly_the_size_limit(
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_convert_url_to_base64_asks_for_an_uncompressed_image(probe_server, mode):
-    url = probe_server.serve(_image_path(), _Served(content_type="image/png", body=PNG_BODY, gzip="when_accepted"))
+    url = probe_server.serve(_image_path(), Served(content_type="image/png", body=PNG_BODY, gzip="when_accepted"))
 
     assert await _convert_url_to_base64(mode, url) == f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
-async def test_convert_url_to_base64_rejects_an_image_compressed_against_the_request(probe_server, mode):
-    url = probe_server.serve(_image_path(), _Served(content_type="image/png", body=PNG_BODY, gzip="always"))
+async def test_convert_url_to_base64_decodes_an_image_gzipped_against_the_request(probe_server, mode):
+    url = probe_server.serve(_image_path(), Served(content_type="image/png", body=PNG_BODY, gzip="always"))
 
-    with pytest.raises(litellm.ImageFetchError, match="gzip-encoded"):
+    assert await _convert_url_to_base64(mode, url) == f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("content_encoding", ("br", "zstd", "gzip, gzip", "gzip, br"))
+async def test_convert_url_to_base64_refuses_a_compression_with_no_size_bound(probe_server, mode, content_encoding):
+    url = probe_server.serve(
+        _image_path(), Served(content_type="image/png", body=PNG_BODY, content_encoding=content_encoding)
+    )
+
+    with pytest.raises(litellm.ImageFetchError, match=f"compressed the image with {content_encoding}"):
         await _convert_url_to_base64(mode, url)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("content_encoding", ("identity", "none", "x-unknown"))
+async def test_convert_url_to_base64_reads_an_image_whose_encoding_is_not_a_compression(
+    probe_server, mode, content_encoding
+):
+    url = probe_server.serve(
+        _image_path(), Served(content_type="image/png", body=PNG_BODY, content_encoding=content_encoding)
+    )
+
+    assert await _convert_url_to_base64(mode, url) == f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_convert_url_to_base64_sends_the_query_string_unchanged(probe_server, mode):
+    path = f"{_image_path()}?size=1&size=2&raw&sig=a%2Fb"
+    url = probe_server.serve(path, Served(content_type="image/png", body=PNG_BODY))
+
+    assert await _convert_url_to_base64(mode, url) == f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    assert probe_server.seen == [(path, None)]
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_convert_url_to_base64_names_the_requested_url_when_a_redirect_target_is_refused(probe_server, mode):
+    target = probe_server.serve(_image_path(), Served(content_type="image/png", body=PNG_BODY, content_encoding="br"))
+    url = probe_server.serve(_image_path(), Served(status=302, body=b"", location=target))
+
+    with pytest.raises(litellm.ImageFetchError) as excinfo:
+        await _convert_url_to_base64(mode, url)
+
+    assert str(excinfo.value).endswith(f"url={url}")
+
+
+async def _fetch_remote_image(mode: str, url: str) -> Response:
+    if mode == "sync":
+        return fetch_remote_image(litellm.module_level_client.client, url)
+    return await async_fetch_remote_image(litellm.module_level_aclient.client, url)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_fetch_remote_image_stops_reading_at_the_size_limit(probe_server, monkeypatch, mode):
+    monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1)
+    path = _image_path()
+    finished = threading.Event()
+    url = probe_server.serve(path, large_chunked_image(finished))
+
+    with pytest.raises(litellm.ImageFetchError, match=r"exceeds maximum allowed size \(1MB\)"):
+        await _fetch_remote_image(mode, url)
+
+    assert await asyncio.to_thread(finished.wait, 30)
+    assert probe_server.sent[path] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_fetch_remote_image_returns_the_status_and_body_the_host_sent(probe_server, mode):
+    image = probe_server.serve(_image_path(), Served(content_type="image/png", body=PNG_BODY, gzip="always"))
+    missing = probe_server.serve(_image_path(), Served(status=404, content_type="text/plain", body=b"missing"))
+
+    fetched = await _fetch_remote_image(mode, image)
+    not_found = await _fetch_remote_image(mode, missing)
+
+    assert (fetched.status_code, fetched.content, fetched.headers["content-type"]) == (200, PNG_BODY, "image/png")
+    assert not_found.status_code == 404
+    with pytest.raises(HTTPStatusError, match="404"):
+        not_found.raise_for_status()
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_fetch_remote_image_makes_no_request_when_url_downloads_are_disabled(probe_server, monkeypatch, mode):
+    monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 0)
+    url = probe_server.serve(_image_path(), Served(content_type="image/png", body=PNG_BODY))
+
+    with pytest.raises(litellm.ImageFetchError, match="MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0"):
+        await _fetch_remote_image(mode, url)
+
+    assert probe_server.seen == []
 
 
 @pytest.mark.parametrize(
@@ -845,14 +826,14 @@ async def test_convert_url_to_base64_rejects_an_image_compressed_against_the_req
 def test_convert_url_to_base64_takes_the_type_from_the_bare_content_type_or_the_content(
     probe_server, path, content_type, body, expected_prefix
 ):
-    url = probe_server.serve(f"/{uuid.uuid4()}{path}", _Served(content_type=content_type, body=body))
+    url = probe_server.serve(f"/{uuid.uuid4()}{path}", Served(content_type=content_type, body=body))
 
     assert convert_url_to_base64(url) == expected_prefix + base64.b64encode(body).decode()
 
 
 def test_convert_url_to_base64_raises_when_no_content_type_is_determinable(probe_server):
     url = probe_server.serve(
-        f"/{uuid.uuid4()}", _Served(content_type="application/octet-stream", body=b"\x00\x01\x02\x03not-an-image")
+        f"/{uuid.uuid4()}", Served(content_type="application/octet-stream", body=b"\x00\x01\x02\x03not-an-image")
     )
 
     with pytest.raises(litellm.ImageFetchError) as excinfo:
@@ -864,7 +845,7 @@ def test_convert_url_to_base64_raises_when_no_content_type_is_determinable(probe
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_convert_url_to_base64_makes_no_request_when_url_downloads_are_disabled(probe_server, monkeypatch, mode):
     monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 0)
-    url = probe_server.serve(_image_path(), _Served(content_type="image/png", body=PNG_BODY))
+    url = probe_server.serve(_image_path(), Served(content_type="image/png", body=PNG_BODY))
 
     with pytest.raises(litellm.ImageFetchError, match="MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0"):
         await _convert_url_to_base64(mode, url)

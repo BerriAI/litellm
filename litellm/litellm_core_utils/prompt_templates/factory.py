@@ -43,7 +43,6 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     string_field,
 )
 from litellm.litellm_core_utils.tool_fields import tools_without_hosted_mcp
-from litellm.litellm_core_utils.url_utils import async_safe_get, safe_get
 from litellm.llms.custom_httpx.http_handler import HTTPHandler, get_async_httpx_client, header_value
 from litellm.types.files import get_file_extension_from_mime_type, get_file_mime_type_from_extension
 from litellm.types.llms.anthropic import *
@@ -89,7 +88,7 @@ from .common_utils import (
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
 )
-from .image_handling import convert_url_to_base64, is_pdf_media_type
+from .image_handling import async_fetch_remote_image, convert_url_to_base64, fetch_remote_image, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
 
 
@@ -4376,7 +4375,7 @@ def _load_image_from_url(image_url: str):
     try:
         # Send a GET request to the image URL
         client: Final = HTTPHandler(concurrent_limit=1)
-        response: Final[httpx.Response] = safe_get(client, image_url)
+        response: Final = fetch_remote_image(client.client, image_url)
         response.raise_for_status()  # Raise an exception for HTTP errors
 
         # Check the response's content type to ensure it is an image
@@ -4602,7 +4601,7 @@ class BedrockImageProcessor:
                 params={"concurrent_limit": 1},
             )
             # Send a GET request to the image URL
-            response: Final[httpx.Response] = await async_safe_get(client, image_url)
+            response: Final = await async_fetch_remote_image(client.client, image_url)
             response.raise_for_status()  # Raise an exception for HTTP errors
 
             return BedrockImageProcessor._post_call_image_processing(response, image_url)
@@ -4615,7 +4614,7 @@ class BedrockImageProcessor:
         try:
             client: Final = HTTPHandler(concurrent_limit=1)
             # Send a GET request to the image URL
-            response: Final[httpx.Response] = safe_get(client, image_url)
+            response: Final = fetch_remote_image(client.client, image_url)
             response.raise_for_status()  # Raise an exception for HTTP errors
 
             return BedrockImageProcessor._post_call_image_processing(response, image_url)

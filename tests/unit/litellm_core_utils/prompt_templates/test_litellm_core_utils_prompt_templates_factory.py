@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 import types
@@ -37,6 +38,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_tools_pt,
     _convert_to_bedrock_tool_call_invoke,
     _convert_to_bedrock_tool_call_result,
+    _load_image_from_url,
     _rename_duplicate_bedrock_document_names,
     anthropic_messages_pt,
     anthropic_pt,
@@ -63,6 +65,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     sanitize_anthropic_tool_use_id,
     sanitize_messages_for_tool_calling,
 )
+from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import MAX_SALVAGED_TOOL_ARGUMENT_OBJECTS
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
@@ -94,6 +97,13 @@ from litellm.utils import (
 )
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.unit.litellm_core_utils.image_probe_server import (
+    LARGE_IMAGE_REPEATS,
+    MEBIBYTE,
+    PNG_BODY,
+    Served,
+    large_chunked_image,
+)
 
 READ_FILE: Final[list[object]] = [{"name": "read_file", "description": "Read the contents of a file."}]
 USER_TURN: Final[dict[str, object]] = {"role": "user", "content": "Read the file."}
@@ -4090,6 +4100,46 @@ def test_bedrock_sends_an_mp4_link_served_as_octet_stream_as_a_video_block() -> 
         block: Final = BedrockImageProcessor.process_image_sync(video_url)
 
     assert block == {"video": {"source": {"bytes": base64.b64encode(_MP4_BYTES).decode()}, "format": "mp4"}}
+
+
+async def _bedrock_image_details(mode: str, url: str) -> tuple[str, str]:
+    if mode == "sync":
+        return BedrockImageProcessor.get_image_details(url)
+    return await BedrockImageProcessor.get_image_details_async(url)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_bedrock_image_details_stop_reading_a_remote_image_at_the_size_limit(probe_server, monkeypatch, mode):
+    monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1)
+    path: Final = f"/{uuid.uuid4()}.png"
+    finished: Final = threading.Event()
+    url: Final = probe_server.serve(path, large_chunked_image(finished))
+
+    with pytest.raises(litellm.ImageFetchError, match=r"exceeds maximum allowed size \(1MB\)"):
+        await _bedrock_image_details(mode, url)
+
+    assert await asyncio.to_thread(finished.wait, 30)
+    assert probe_server.sent[path] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_bedrock_image_details_read_a_remote_image_under_the_size_limit(probe_server, mode):
+    url: Final = probe_server.serve(f"/{uuid.uuid4()}.png", Served(content_type="image/png", body=PNG_BODY))
+
+    assert await _bedrock_image_details(mode, url) == (base64.b64encode(PNG_BODY).decode(), "image/png")
+
+
+def test_load_image_from_url_stops_reading_a_remote_image_at_the_size_limit(probe_server, monkeypatch):
+    monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1)
+    path: Final = f"/{uuid.uuid4()}.png"
+    finished: Final = threading.Event()
+    url: Final = probe_server.serve(path, large_chunked_image(finished))
+
+    with pytest.raises(litellm.ImageFetchError, match=r"exceeds maximum allowed size \(1MB\)"):
+        _load_image_from_url(url)
+
+    assert finished.wait(30)
+    assert probe_server.sent[path] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4
 
 
 def test_bedrock_image_processor_content_type_with_query_params():
