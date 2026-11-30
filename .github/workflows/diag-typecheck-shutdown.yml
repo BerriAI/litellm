@@ -1,0 +1,54 @@
+name: diag typecheck shutdown
+
+on:
+  push:
+    branches:
+      - litellm_diag_typecheck_runner_shutdown
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  typecheck:
+    name: diag typecheck ${{ matrix.replica }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.10.9"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cache/uv
+            .venv
+          key: ${{ runner.os }}-uv-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-
+      - uses: ./.github/actions/cache-prisma-binaries
+      - name: Check basedpyright with live memory and kernel log
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          nproc; free -m; swapon --show; df -h / /mnt | cat
+          cat /sys/fs/cgroup/memory.max 2>/dev/null || true
+          sudo dmesg -w 2>&1 | sed -u 's/^/KERNEL: /' &
+          sudo journalctl -f -n 0 2>&1 | grep --line-buffered -i -E 'oom|memory|shutdown|kill|terminat|provisioner|hosted|waagent|deallocat|preempt' | sed -u 's/^/JOURNAL: /' &
+          ( while true; do
+              echo "MEM $(date -u +%T) $(free -m | awk '/Mem:/{printf "used=%s free=%s avail=%s", $3,$4,$7} /Swap:/{printf " swapused=%s", $3}') load=$(cut -d' ' -f1 /proc/loadavg) psi=$(awk '/full/{print $2}' /proc/pressure/memory)"
+              ps -eo rss,comm --sort=-rss | head -4 | awk '{printf "  TOP %d MB %s\n", $1/1024, $2}'
+              sleep 3
+            done ) &
+          python litellm/scripts/type_check_gate.py --base HEAD~2
