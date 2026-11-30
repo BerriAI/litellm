@@ -18,8 +18,11 @@ from litellm.caching.caching import Cache, LiteLLMCacheType
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.hooks.batch_redis_get import PROXY_BatchRedisRequests
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.sensitive_route_pins import SensitiveRoutePinStore
 
 
 async def _drain_cache_writes() -> None:
@@ -411,6 +414,23 @@ def test_redis_increment_pipeline(redis_response_cache: Cache) -> None:
 
     assert redis_backend.increment_cache(key, value=1) == 1
     assert redis_backend.increment_cache(key, value=2) == 3
+
+
+@pytest.mark.asyncio
+async def test_native_stores_write_under_the_cache_namespace() -> None:
+    cache: Final = Cache(
+        type=LiteLLMCacheType.REDIS,
+        host=os.environ["REDIS_HOST"],
+        port=os.environ["REDIS_PORT"],
+        namespace=f"ns-{uuid.uuid4().hex}",
+    )
+    assert isinstance(cache.cache, RedisCache)
+    session: Final = uuid.uuid4().hex
+    pins: Final = SensitiveRoutePinStore(connect(cache.cache).sensitive_route_pins())
+
+    await pins.set("tenant", session, "gpt-4o-mini", 60.0)
+
+    assert await cache.cache.async_get_cache(f"{{sensitive_route:tenant:{session}}}:model") == "gpt-4o-mini"
 
 
 @pytest.mark.asyncio
