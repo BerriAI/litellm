@@ -196,3 +196,142 @@ async fn rotate_claim_revoke_block_unblock_flow() {
         .await;
     assert_eq!(theirs.status(), StatusCode::FORBIDDEN);
 }
+
+async fn get_json(rig: &AdminRig, who: &Browser, uri: &str) -> (StatusCode, Value) {
+    let resp = who.get(uri).send(&rig.app).await;
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+#[tokio::test]
+async fn member_lists_and_gets_only_own_keys() {
+    let rig = AdminRig::new("keys_list_idor").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let bob = member(&rig, "bob@example.test").await;
+    let (_, mine) = create(&rig, &alice, "a-1", &create_body(rig.base.team)).await;
+    let (_, theirs) = create(&rig, &bob, "b-1", &create_body(rig.base.team)).await;
+    let (status, listed) = get_json(&rig, &alice.browser, "/admin/v1/keys").await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [mine["key_id"].as_str().unwrap()], "{listed}");
+    assert!(!listed.to_string().contains("secret") && !listed.to_string().contains("key_hash"));
+    let bobs = theirs["key_id"].as_str().unwrap();
+    let (status, hidden) = get_json(&rig, &alice.browser, &format!("/admin/v1/keys/{bobs}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code(&hidden), "not_found");
+    let own = mine["key_id"].as_str().unwrap();
+    let (status, got) = get_json(&rig, &alice.browser, &format!("/admin/v1/keys/{own}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["name"], "ci");
+    // Filters: a name prefix, the owner, and the deleted view.
+    let (_, none) = get_json(&rig, &alice.browser, "/admin/v1/keys?q=zzz").await;
+    assert!(none["items"].as_array().unwrap().is_empty());
+    let (_, own_only) = get_json(&rig, &alice.browser, "/admin/v1/keys?owner=me&q=ci").await;
+    assert_eq!(own_only["items"].as_array().unwrap().len(), 1);
+    let (_, deleted) = get_json(&rig, &alice.browser, "/admin/v1/keys?state=deleted").await;
+    assert!(deleted["items"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn update_needs_if_match_checks_the_version_and_refuses_other_members_keys() {
+    let rig = AdminRig::new("keys_update").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let bob = member(&rig, "bob@example.test").await;
+    let (_, made) = create(&rig, &alice, "a-1", &create_body(rig.base.team)).await;
+    let id = made["key_id"].as_str().unwrap().to_owned();
+    let patch = |who: &Browser, version: Option<&str>, body: Value| {
+        let mut req = who
+            .write(Method::PATCH, &format!("/admin/v1/keys/{id}"))
+            .json(&body);
+        if let Some(version) = version {
+            req = req.header("if-match", version);
+        }
+        req
+    };
+    let no_header = patch(&alice.browser, None, json!({"name": "renamed"}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(no_header.status(), StatusCode::PRECONDITION_REQUIRED);
+    let ok = patch(&alice.browser, Some("\"1\""), json!({"name": "renamed"}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(body_json(ok).await["version"], 2);
+    let stale = patch(&alice.browser, Some("\"1\""), json!({"name": "again"}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let foreign = patch(&bob.browser, Some("\"2\""), json!({"name": "stolen"}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    let unknown_field = patch(
+        &alice.browser,
+        Some("\"2\""),
+        json!({"scopes": ["admin:write"]}),
+    )
+    .send(&rig.app)
+    .await;
+    assert!(
+        unknown_field.status().is_client_error(),
+        "a patch cannot widen scopes"
+    );
+    let name = sqlx::query_scalar!(
+        r#"SELECT name AS "n!" FROM api_keys WHERE id = $1"#,
+        to_uuid(id.parse::<litellm_domain::ids::ApiKeyId>().unwrap().ulid())
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(name, "renamed");
+    // Putting a policy on a key is the licensed scoped_policies feature.
+    let gated = patch(&alice.browser, Some("\"2\""), json!({"policies": ["p1"]}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(gated.status(), StatusCode::FORBIDDEN);
+    assert_eq!(code(&body_json(gated).await), "license_required");
+}
+
+#[tokio::test]
+async fn bulk_update_applies_each_item_alone_and_a_retry_cannot_apply_twice() {
+    let rig = AdminRig::new("keys_bulk").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let (_, one) = create(&rig, &alice, "a-1", &create_body(rig.base.team)).await;
+    let (_, two) = create(&rig, &alice, "a-2", &create_body(rig.base.team)).await;
+    let body = json!({"items": [
+        {"id": one["key_id"], "version": 1, "name": "bulk-one"},
+        {"id": two["key_id"], "version": 7, "name": "bulk-two"},
+        {"id": "not-a-key", "version": 1, "name": "x"},
+    ]});
+    let send = |idem: Option<&str>| {
+        let mut req = alice
+            .browser
+            .write(Method::POST, "/admin/v1/keys/bulk-update")
+            .json(&body);
+        if let Some(idem) = idem {
+            req = req.header("idempotency-key", idem);
+        }
+        req
+    };
+    assert_eq!(
+        send(None).send(&rig.app).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let first = body_json(send(Some("bulk-1")).send(&rig.app).await).await;
+    assert_eq!(first["results"][0]["ok"], true);
+    assert_eq!(
+        first["results"][1]["ok"], false,
+        "a stale version fails alone"
+    );
+    assert_eq!(first["results"][2]["ok"], false);
+    let retry = body_json(send(Some("bulk-1")).send(&rig.app).await).await;
+    assert_eq!(
+        retry["results"][0]["ok"], false,
+        "the applied item is at a newer version now"
+    );
+}

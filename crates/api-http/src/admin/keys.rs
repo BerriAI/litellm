@@ -243,3 +243,206 @@ async fn unblock<Au: AdminAuthority, K: KeyFlows>(
     st.service.unblock(&caller.actor, path_id(&id)?).await?;
     Ok(no_content())
 }
+
+use axum::extract::RawQuery;
+use axum::routing::get;
+use litellm_app::admin::key_views::{KeyListFilter, KeyPatch, KeyRow, KeyViewFlows};
+
+use super::extract::{IfMatch, Page};
+use super::{ok, query_param};
+
+/// Reads and in-place edits of keys.
+pub fn views_router<Au, V>(auth: Au, service: Arc<V>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    V: KeyViewFlows,
+{
+    Router::new()
+        .route("/admin/v1/keys", get(list::<Au, V>))
+        .route(
+            "/admin/v1/keys/{id}",
+            get(read::<Au, V>).patch(update::<Au, V>),
+        )
+        .route("/admin/v1/keys/bulk-update", post(bulk_update::<Au, V>))
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+fn key_json(key: &KeyRow) -> Value {
+    json!({
+        "id": key.id,
+        "team_id": key.team,
+        "project_id": key.project,
+        "owner_user_id": key.owner,
+        "owner_service_account_id": key.owner_service_account,
+        "name": key.name,
+        "state": key.state,
+        "prefix": key.prefix,
+        "scopes": key.scopes,
+        "allowed_models": key.allowed_models,
+        "allowed_tags": key.allowed_tags,
+        "default_tags": key.default_tags,
+        "expires_at": key.expires_at.map(|at| at.to_string()),
+        "origin": key.origin,
+        "version": key.version,
+        "deleted": key.deleted,
+    })
+}
+
+async fn list<Au: AdminAuthority, V: KeyViewFlows>(
+    State(st): State<Group<Au, V>>,
+    caller: AdminCaller,
+    page: Page,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let state: Option<String> = query_param(&query, "state")?;
+    let owner: Option<String> = query_param(&query, "owner")?;
+    let filter = KeyListFilter {
+        q: query_param(&query, "q")?,
+        deleted: match state.as_deref() {
+            None | Some("active") => false,
+            Some("deleted") => true,
+            Some(_) => return Err(AdminError::bad_request("`state` is `deleted` or absent")),
+        },
+        project: query_param::<ProjectId>(&query, "project_id")?,
+        owner: match owner.as_deref() {
+            None => None,
+            Some("me") => Some(caller_user(&caller)?),
+            Some(_) => return Err(AdminError::bad_request("`owner` is `me` or absent")),
+        },
+    };
+    let after: Option<ApiKeyId> = page
+        .cursor
+        .as_deref()
+        .map(|c| parsed::<ApiKeyId>(c, "cursor"))
+        .transpose()?;
+    let limit = u32::try_from(page.limit + 1).unwrap_or(u32::MAX);
+    let mut rows = st
+        .service
+        .list(&caller.actor, &filter, after, limit)
+        .await?;
+    let more = rows.len() > page.limit;
+    rows.truncate(page.limit);
+    let next_cursor = if more {
+        rows.last().map(|k| k.id.to_string())
+    } else {
+        None
+    };
+    Ok(ok(&json!({
+        "items": rows.iter().map(key_json).collect::<Vec<_>>(),
+        "next_cursor": next_cursor,
+    })))
+}
+
+async fn read<Au: AdminAuthority, V: KeyViewFlows>(
+    State(st): State<Group<Au, V>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let key = st.service.get(&caller.actor, path_id(&id)?).await?;
+    let mut resp = ok(&key_json(&key));
+    if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{}\"", key.version)) {
+        resp.headers_mut().insert(http::header::ETAG, etag);
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PatchBody {
+    name: Option<String>,
+    allowed_models: Option<Vec<String>>,
+    allowed_tags: Option<Vec<String>>,
+    default_tags: Option<Vec<String>>,
+    policies: Option<Vec<String>>,
+    allowed_prompts: Option<Vec<String>>,
+    allowed_search_tools: Option<Vec<String>>,
+}
+
+impl From<PatchBody> for KeyPatch {
+    fn from(body: PatchBody) -> KeyPatch {
+        KeyPatch {
+            name: body.name,
+            allowed_models: body.allowed_models,
+            allowed_tags: body.allowed_tags,
+            default_tags: body.default_tags,
+            policies: body.policies,
+            allowed_prompts: body.allowed_prompts,
+            allowed_search_tools: body.allowed_search_tools,
+        }
+    }
+}
+
+async fn update<Au: AdminAuthority, V: KeyViewFlows>(
+    State(st): State<Group<Au, V>>,
+    caller: AdminCaller,
+    if_match: IfMatch,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let version = if_match.require()?;
+    let (parts, body) = req.into_parts();
+    let patch: PatchBody = json_body(&parts.headers, body).await?;
+    let new_version = st
+        .service
+        .update(&caller.actor, path_id(&id)?, version, patch.into())
+        .await?;
+    let mut resp = ok(&json!({"version": new_version}));
+    if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{new_version}\"")) {
+        resp.headers_mut().insert(http::header::ETAG, etag);
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkItem {
+    id: String,
+    version: u64,
+    #[serde(flatten)]
+    patch: PatchBody,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkBody {
+    items: Vec<BulkItem>,
+}
+
+const BULK_MAX: usize = 100;
+
+/// Edits up to 100 keys, each in its own transaction at the version the caller read: one that
+/// fails does not stop the rest, and a retry of the same request finds every applied item at a
+/// newer version and refuses it, so it cannot apply twice. The reply lists each item's result.
+async fn bulk_update<Au: AdminAuthority, V: KeyViewFlows>(
+    State(st): State<Group<Au, V>>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    req: Request,
+) -> Result<Response, AdminError> {
+    idem.require()?;
+    let (parts, body) = req.into_parts();
+    let body: BulkBody = json_body(&parts.headers, body).await?;
+    if body.items.is_empty() || body.items.len() > BULK_MAX {
+        return Err(AdminError::bad_request("`items` holds 1 to 100 entries"));
+    }
+    let mut results = Vec::with_capacity(body.items.len());
+    for item in body.items {
+        let outcome = match path_id::<ApiKeyId>(&item.id) {
+            Err(error) => Err(error),
+            Ok(id) => st
+                .service
+                .update(&caller.actor, id, item.version, item.patch.into())
+                .await
+                .map_err(AdminError::from),
+        };
+        results.push(match outcome {
+            Ok(version) => json!({"id": item.id, "ok": true, "version": version}),
+            Err(error) => json!({"id": item.id, "ok": false, "code": error.code()}),
+        });
+    }
+    Ok(ok(&json!({"results": results})))
+}

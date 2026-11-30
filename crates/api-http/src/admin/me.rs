@@ -116,6 +116,7 @@ impl From<KeyError> for AdminError {
                 AdminError::secret_already_issued(json!({"key_id": key}))
             }
             KeyError::IdempotencyMismatch => AdminError::idempotency_mismatch(),
+            KeyError::VersionConflict => AdminError::version_conflict(),
             KeyError::ClaimExpired => AdminError::new(
                 StatusCode::CONFLICT,
                 "claim_expired",

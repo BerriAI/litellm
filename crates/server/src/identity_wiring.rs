@@ -14,6 +14,7 @@ use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
 use litellm_app::admin::budgets::BudgetAdmin;
+use litellm_app::admin::key_views::KeyViews;
 use litellm_app::admin::keys::{KeyStores, Keys};
 use litellm_app::admin::settings::SettingsAdmin;
 use litellm_app::auth::bootstrap::Bootstrapper;
@@ -44,6 +45,7 @@ use litellm_infra_identity::{
     JwtSettings, JwtVerifier, OidcSettings, OpenIdClient,
 };
 use litellm_infra_license::{Ed25519Verifier, TrustedKeys};
+use litellm_infra_postgres::admin_keys::PgKeyAdminRepo;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::budgets::PgBudgetReadRepo;
@@ -398,6 +400,15 @@ pub(crate) async fn build(
         cfg.keys.rotation_policy(),
         gate.clone(),
     ));
+    let key_views = Arc::new(KeyViews::new(
+        PgKeyAdminRepo::new(parts.pools),
+        PgKeyRepo::new(parts.pools),
+        PgTenancyRepo::new(parts.pools),
+        SystemClock,
+        UlidGen,
+        gate.clone(),
+    ));
+    let key_view_routes = admin::keys::views_router(admin_auth.clone(), key_views, edge.clone());
     let playground_routes =
         admin::me::playground_router(admin_auth.clone(), Arc::clone(&playground), edge.clone())
             .merge(admin::keys::router(
@@ -440,7 +451,8 @@ pub(crate) async fn build(
     .merge(admin::router(admin))
     .merge(playground_routes)
     .merge(settings_routes)
-    .merge(budget_routes);
+    .merge(budget_routes)
+    .merge(key_view_routes);
     Ok(Identity {
         api,
         gate,
