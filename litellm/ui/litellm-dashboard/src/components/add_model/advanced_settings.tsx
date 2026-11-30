@@ -37,6 +37,7 @@ import {
 } from "../../utils/ptuValidation";
 import { usePtuCostAttributionEnabled } from "@/app/(dashboard)/hooks/uiSettings/usePtuCostAttributionEnabled";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
+import { isPositiveUsdRate, PRICING_CURRENCIES, type PricingCurrency } from "@/utils/pricingCurrency";
 
 interface AdvancedSettingsProps {
   showAdvancedSettings: boolean;
@@ -62,6 +63,12 @@ const PRICING_MODEL_ITEMS = [
   { value: "per_token", labelKey: "addModel.advancedSettings.pricingModels.perToken" },
   { value: "per_second", labelKey: "addModel.advancedSettings.pricingModels.perSecond" },
 ] as const;
+
+const CURRENCY_ITEMS = PRICING_CURRENCIES.map((currency) => ({ value: currency, label: currency }));
+
+const usdRateRules = {
+  validate: (value: unknown) => isPositiveUsdRate(value) || i18n.t("addModel.advancedSettings.usdRatePositive"),
+};
 
 const validateNumber = (_: unknown, value: unknown) => {
   if (!value) {
@@ -105,6 +112,16 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
   const [jsonRules] = React.useState(() => ({ litellm: createJsonRules(), modelInfo: createJsonRules() }));
   const [customPricing, setCustomPricing] = React.useState(false);
   const [pricingModel, setPricingModel] = React.useState<"per_token" | "per_second">("per_token");
+  const [pricingCurrency, setPricingCurrency] = React.useState<PricingCurrency>("USD");
+  const choosePricingCurrency = (set: (currency: PricingCurrency) => void) => (currency: PricingCurrency | null) => {
+    if (currency === null) return;
+    set(currency);
+    setPricingCurrency(currency);
+  };
+  const priceLabel = (label: string) =>
+    pricingCurrency === "USD"
+      ? label
+      : t("addModel.advancedSettings.priceInCurrency", { label, currency: pricingCurrency });
   const [showCacheControl, setShowCacheControl] = React.useState(false);
   const ptuCostAttributionEnabled = usePtuCostAttributionEnabled();
 
@@ -355,11 +372,58 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                   )}
                 </MountedFormField>
 
+                <MountedFormField
+                  name="pricing_currency"
+                  label={t("addModel.advancedSettings.pricingCurrency")}
+                  help={t("addModel.advancedSettings.pricingCurrencyHelp")}
+                  className="mb-4"
+                >
+                  {(control) => (
+                    <Select
+                      items={CURRENCY_ITEMS}
+                      value={(control.value as PricingCurrency | undefined) ?? "USD"}
+                      onValueChange={choosePricingCurrency(control.onChange)}
+                    >
+                      <SelectTrigger id={control.id} onBlur={control.onBlur} className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {CURRENCY_ITEMS.map((item) => (
+                          <SelectItem key={item.value} value={item.value}>
+                            {item.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                </MountedFormField>
+
+                {pricingCurrency !== "USD" && (
+                  <MountedFormField
+                    name="usd_per_currency_unit"
+                    label={t("addModel.advancedSettings.usdPerCurrencyUnit", { currency: pricingCurrency })}
+                    rules={usdRateRules}
+                    required
+                    className="mb-4"
+                  >
+                    {(control) => (
+                      <Input
+                        id={control.id}
+                        value={(control.value as string | undefined) ?? ""}
+                        onChange={control.onChange}
+                        onBlur={control.onBlur}
+                        inputMode="decimal"
+                        placeholder={t("addModel.advancedSettings.usdPerCurrencyUnitPlaceholder")}
+                      />
+                    )}
+                  </MountedFormField>
+                )}
+
                 {pricingModel === "per_token" ? (
                   <>
                     <MountedFormField
                       name="input_cost_per_token"
-                      label={t("addModel.advancedSettings.inputCost")}
+                      label={priceLabel(t("addModel.advancedSettings.inputCost"))}
                       rules={usageCostRules}
                       className="mb-4"
                     >
@@ -374,7 +438,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                     </MountedFormField>
                     <MountedFormField
                       name="output_cost_per_token"
-                      label={t("addModel.advancedSettings.outputCost")}
+                      label={priceLabel(t("addModel.advancedSettings.outputCost"))}
                       rules={usageCostRules}
                       className="mb-4"
                     >
@@ -390,7 +454,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                     <MountedFormField
                       name="cache_read_input_token_cost"
                       label={labelWithHint(
-                        t("addModel.advancedSettings.cacheReadCost"),
+                        priceLabel(t("addModel.advancedSettings.cacheReadCost")),
                         t("addModel.advancedSettings.cacheReadCostHint"),
                       )}
                       rules={usageCostRules}
@@ -409,7 +473,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                     <MountedFormField
                       name="cache_creation_input_token_cost"
                       label={labelWithHint(
-                        t("addModel.advancedSettings.cacheWriteCost"),
+                        priceLabel(t("addModel.advancedSettings.cacheWriteCost")),
                         t("addModel.advancedSettings.cacheWriteCostHint"),
                       )}
                       rules={usageCostRules}
@@ -428,7 +492,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                     <MountedFormField
                       name="cache_creation_input_token_cost_above_1hr"
                       label={labelWithHint(
-                        t("addModel.advancedSettings.cacheWriteCost1h"),
+                        priceLabel(t("addModel.advancedSettings.cacheWriteCost1h")),
                         t("addModel.advancedSettings.cacheWriteCost1hHint"),
                       )}
                       rules={usageCostRules}
@@ -448,7 +512,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                 ) : (
                   <MountedFormField
                     name="input_cost_per_second"
-                    label={t("addModel.advancedSettings.costPerSecond")}
+                    label={priceLabel(t("addModel.advancedSettings.costPerSecond"))}
                     rules={usageCostRules}
                     className="mb-4"
                   >

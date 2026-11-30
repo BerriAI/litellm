@@ -50,7 +50,8 @@ import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { ModelPricingSummary } from "@/components/molecules/models/ModelPricingSummary";
 import UpdateModelCredentialsModal from "./update_model_credentials_modal";
 import ModelInfoEditForm from "./ModelInfoEditForm";
-import type { ModelEditSubmitValues, TouchedPricingField } from "./model-edit/schema";
+import type { ModelEditSubmitValues, TouchedField } from "./model-edit/schema";
+import { modelEditPayload } from "./model-edit/currencyEdit";
 import { Tag } from "./tag_management/types";
 import { getDisplayModelName } from "./view_model/model_name_display";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -259,10 +260,7 @@ export default function ModelInfoView({
     toast.success(t("modelInfoView.toasts.credentialStored"));
   };
 
-  const handleModelUpdate = async (
-    values: ModelEditSubmitValues,
-    isFieldTouched: (field: TouchedPricingField) => boolean,
-  ) => {
+  const handleModelUpdate = async (values: ModelEditSubmitValues, isFieldTouched: (field: TouchedField) => boolean) => {
     try {
       if (!accessToken) return;
       setIsSaving(true);
@@ -365,11 +363,14 @@ export default function ModelInfoView({
       const paramsToRemove = Object.keys(editableModelExtraParams(localModelData?.litellm_params ?? {})).filter(
         (key) => !Object.prototype.hasOwnProperty.call(parsedExtraParams, key),
       );
+      const edited = { values, isFieldTouched, updatedLitellmParams, updatedModelInfo };
+      const edit = modelEditPayload({ ...edited, localModelData, modelData });
+      if (edit.kind === "refused") return toast.fromError(t(edit.messageKey, { fields: edit.fields }));
       // Final guard: never PATCH a redacted secret. The /model/info snapshot that
       // seeds this form masks secrets;
       // without this strip a masked value would be re-encrypted over the real secret.
       // Credential rotation has its own dedicated path (UpdateModelCredentialsModal).
-      const safeLitellmParams = stripMaskedSecrets(updatedLitellmParams);
+      const safeLitellmParams = stripMaskedSecrets(edit.litellmParams);
       const localLitellmParams = Object.fromEntries(
         Object.entries({ ...localModelData?.litellm_params, ...safeLitellmParams }).filter(
           ([key]) => key !== "litellm_credential_name" && !paramsToRemove.includes(key),
@@ -380,11 +381,12 @@ export default function ModelInfoView({
         model_name: values.model_name,
         litellm_params: safeLitellmParams,
         ...(paramsToRemove.length > 0 && { litellm_params_to_remove: paramsToRemove }),
-        model_info: updatedModelInfo,
+        model_info: edit.modelInfo,
       };
 
       await modelPatchUpdateCall(accessToken, updateData, modelId);
 
+      if (edit.refetchesAfterSave) await queryClient.invalidateQueries({ queryKey: modelKeys.lists() });
       const updatedModelData = {
         ...localModelData,
         model_name: values.model_name,
@@ -396,10 +398,11 @@ export default function ModelInfoView({
         model_info: updatedModelInfo,
       };
 
-      setLocalModelData(updatedModelData);
+      const shownModelData = edit.refetchesAfterSave ? null : updatedModelData;
+      setLocalModelData(shownModelData);
 
       if (onModelUpdate) {
-        onModelUpdate(updatedModelData);
+        onModelUpdate(shownModelData);
       }
 
       toast.success(t("modelInfoView.toasts.updateSuccess"));

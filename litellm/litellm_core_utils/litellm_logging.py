@@ -1069,6 +1069,10 @@ def _router_model_infos(litellm_params: object) -> Iterator[Mapping[str, object]
         yield as_str_mapping((as_str_mapping(params.get(key)) or {}).get("model_info")) or {}
 
 
+def _declares_prices(prices: Mapping[str, object]) -> bool:
+    return any(value is not None and ("cost" in key or "pricing" in key) for key, value in prices.items())
+
+
 def _priced_router_model_id(litellm_params: object) -> str | None:
     info: Final = next((info for info in _router_model_infos(litellm_params) if info.get("id") is not None), None)
     if info is None:
@@ -1644,6 +1648,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def get_router_deployment_model_info(self) -> ModelInfo | None:
         """See deployment_pricing_model_info; None means fall back to the global cost map."""
+        held: Final = self.deployment_price_entry()
+        if held is not None:
+            return held
         return deployment_pricing_model_info(
             model_id=self.get_router_model_id(),
             deployment_model=self.get_deployment_model_for_cost(),
@@ -2860,7 +2867,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 "custom_pricing": custom_pricing,
                 "custom_cost_per_token": self.custom_cost_per_token if custom_pricing else None,
                 "custom_cost_per_second": self.custom_cost_per_second if custom_pricing else None,
-                "requested_model_info_override": self.custom_model_info if custom_pricing else None,
+                "requested_model_info_override": self.deployment_price_entry() if custom_pricing else None,
+                "override_priced_by_call_type": bool(custom_pricing) and self.holds_deployment_prices(),
                 "prompt": prompt,
                 "standard_built_in_tools_params": self.standard_built_in_tools_params,
                 "router_model_id": router_model_id,
@@ -3091,8 +3099,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if usage is None or self.model_call_details.get("response_cost_failure_debug_information") is not None:
             return False
         custom_pricing: Final = self.custom_pricing_for(result)
-        if custom_pricing and self.custom_model_info is not None:
-            return is_explicitly_free_usage(usage, self.custom_model_info)
+        price_entry: Final = self.deployment_price_entry() if custom_pricing else None
+        if price_entry is not None:
+            return is_explicitly_free_usage(usage, price_entry)
         if custom_pricing and self.custom_cost_per_token is not None:
             return is_explicitly_free_usage(usage, self.custom_cost_per_token)
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
@@ -3130,6 +3139,31 @@ class Logging(LiteLLMLoggingBaseClass):
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``."""
         self.custom_model_info = custom_model_info
+
+    def holds_deployment_prices(self) -> bool:
+        """Whether the router held the routed deployment's prices for this attempt."""
+        from litellm.litellm_core_utils.per_call_pricing import held_price_entry
+
+        params: Final = _LITELLM_PARAMS.validate_python(getattr(self, "litellm_params", None) or {})
+        return held_price_entry(params) is not None
+
+    def deployment_price_entry(self) -> ModelInfo | None:
+        """The call's own full price entry: the one its custom pricing set, else the USD prices the router held for
+        the deployment it routed this attempt to. None prices the call from ``litellm.model_cost``."""
+        from litellm.litellm_core_utils.decisions_pricing import is_decisions_call_type
+        from litellm.litellm_core_utils.per_call_pricing import held_price_model_info
+
+        if self.custom_model_info is not None:
+            return self.custom_model_info
+        return held_price_model_info(
+            str(self.model or ""),
+            str(getattr(self, "custom_llm_provider", None) or ""),
+            _LITELLM_PARAMS.validate_python(getattr(self, "litellm_params", None) or {}),
+            "chat",
+            decisions_call=is_decisions_call_type(
+                self.call_type.value if isinstance(self.call_type, CallTypes) else str(self.call_type)
+            ),
+        )
 
     def custom_pricing_for(self, result: object) -> bool:
         if self.spilled_over_ptu_for(result):
@@ -3313,11 +3347,13 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         if passthrough.get("cost_per_request") is not None:
             return True
+        if self.holds_deployment_prices():
+            return _declares_prices(self.deployment_price_entry() or {})
         model_info: Final = payload["model_map_information"]["model_map_value"]
         if model_info is None:
             return False
         prices: Final = declared_cost_map_pricing(model_info["key"], model_info["key"], payload["custom_llm_provider"])
-        return any(value is not None and ("cost" in key or "pricing" in key) for key, value in prices.items())
+        return _declares_prices(prices)
 
     def prepare_response_cost(self, response: object, now: datetime.datetime) -> PreparedCost | None:
         if self.prepared_cost is not None:
@@ -9402,7 +9438,7 @@ def get_standard_logging_object_payload(
             api_base=litellm_params.get("api_base"),
             router_model_id=logging_obj.get_router_model_id(),
             api_key=logging_obj.model_info_api_key,
-            custom_model_info=logging_obj.custom_model_info if custom_pricing else None,
+            custom_model_info=logging_obj.deployment_price_entry() if custom_pricing else None,
         )
 
         error_information, error_str = StandardLoggingPayloadSetup.get_error_information_for_logging_payload(

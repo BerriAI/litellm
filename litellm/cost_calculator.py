@@ -199,6 +199,22 @@ _SEARCH_CALL_TYPES: Final = frozenset(
     }
 )
 
+# Call types cost_per_token prices in a branch of their own (per character, per query, batch rates), which reads a
+# call's full price entry as its model info instead of the generic token pricing.
+_CALL_TYPES_PRICED_BY_THEIR_OWN_BRANCH: Final = frozenset(
+    {
+        "speech",
+        "aspeech",
+        *_RERANK_CALL_TYPES,
+        "vector_store_search",
+        "avector_store_search",
+        "ocr",
+        "aocr",
+        "retrieve_batch",
+        "aretrieve_batch",
+    }
+)
+
 _AREALTIME_CALL_TYPE: Final = CallTypes.arealtime.value
 _RUST_PRICED_CALL_TYPES: Final = frozenset(
     {
@@ -495,6 +511,8 @@ def cost_per_token(
     bedrock_model_info: ModelInfo | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    *,
+    override_priced_by_call_type: bool = False,
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -586,7 +604,11 @@ def cost_per_token(
     if response_cost is not None:
         return response_cost[0], response_cost[1]
 
-    if requested_model_info_override is not None:
+    priced_by_call_type: Final = override_priced_by_call_type and (
+        call_type in _CALL_TYPES_PRICED_BY_THEIR_OWN_BRANCH or is_decisions_call_type(call_type)
+    )
+    branch_model_info: Final = requested_model_info_override if priced_by_call_type else None
+    if requested_model_info_override is not None and not priced_by_call_type:
         per_second: Final = _per_second_pricing_cost_from_info(
             requested_model_info_override, response_time_ms, audio_transcription_file_duration
         )
@@ -598,6 +620,10 @@ def cost_per_token(
             return anthropic_cost_per_token(
                 model=model, usage=usage_block, service_tier=service_tier, model_info=requested_model_info_override
             )
+        if custom_llm_provider == "perplexity" and override_priced_by_call_type:
+            from litellm.llms.perplexity.cost_calculator import cost_per_token as perplexity_cost_per_token
+
+            return perplexity_cost_per_token(model=model, usage=usage_block, model_info=requested_model_info_override)
         return generic_cost_per_token(
             model=model,
             usage=usage_block,
@@ -669,6 +695,23 @@ def cost_per_token(
     ):  # Option 3. if user passed model="bedrock/anthropic.claude-3", use model="anthropic.claude-3"
         model = model_without_prefix
 
+    if is_decisions_call_type(call_type) and branch_model_info is not None:
+        held_query_price: Final = branch_model_info.get("input_cost_per_query")
+        held_request_price: Final = (
+            None
+            if held_query_price is None
+            else decisions_request_price(branch_model_info, {"input_cost_per_query": held_query_price})
+        )
+        if held_request_price is not None:
+            return held_request_price, 0.0
+        return generic_cost_per_token(
+            model=model,
+            usage=usage_block,
+            custom_llm_provider=custom_llm_provider,
+            service_tier=service_tier,
+            data_residency=data_residency,
+            model_info=branch_model_info,
+        )
     if is_decisions_call_type(call_type):
         decisions_model_info: Final = cached_model_info_for_call(model, custom_llm_provider, api_base, api_key)
         decisions_overrides: Final = decisions_pricing_fields(
@@ -695,7 +738,7 @@ def cost_per_token(
             lyria_generation_cost: Final = get_vertex_ai_lyria_generation_cost(model=model_without_prefix)
             if lyria_generation_cost is not None:
                 return 0.0, lyria_generation_cost
-        speech_model_info: Final = cached_get_model_info_helper(
+        speech_model_info: Final = branch_model_info or cached_get_model_info_helper(
             model=model_without_prefix,
             custom_llm_provider=custom_llm_provider,
             preserve_unset_costs=True,
@@ -713,7 +756,7 @@ def cost_per_token(
                 custom_llm_provider=custom_llm_provider,
                 prompt_characters=prompt_characters,
                 completion_characters=0,
-                custom_prompt_cost=None,
+                custom_prompt_cost=speech_model_info.get("input_cost_per_character") if branch_model_info else None,
                 custom_completion_cost=0,
             )
             if _prompt_cost is None or _completion_cost is None:
@@ -729,6 +772,7 @@ def cost_per_token(
                 custom_llm_provider=custom_llm_provider,
                 service_tier=service_tier,
                 data_residency=data_residency,
+                model_info=branch_model_info,
             )
 
         return prompt_cost, completion_cost
@@ -737,12 +781,14 @@ def cost_per_token(
             model=model,
             custom_llm_provider=custom_llm_provider,
             billed_units=rerank_billed_units,
+            model_info=branch_model_info,
         )
     elif call_type == "avector_store_search" or call_type == "vector_store_search":
         return vector_store_search_cost(
             model=model,
             custom_llm_provider=custom_llm_provider,
             response=cast(VectorStoreSearchResponse, response),
+            held_model_info=branch_model_info,
         )
     elif call_type == "ocr" or call_type == "aocr":
         return ocr_cost(
@@ -761,6 +807,7 @@ def cost_per_token(
             usage=usage_block,
             model=model,
             custom_llm_provider=custom_llm_provider,
+            model_info=branch_model_info,
             data_residency=data_residency,
             vertex_location=vertex_location,
         )
@@ -2160,6 +2207,8 @@ def completion_cost(
     data_residency: str | None = None,  # for OpenAI regional-processing uplift (e.g. "eu", "us")
     ### VERTEX LOCATION ###
     vertex_location: str | None = None,  # for Vertex AI regional-endpoint uplift (e.g. "us-east5", "global")
+    *,
+    override_priced_by_call_type: bool = False,
 ) -> float:
     """
     Return the USD cost of a LiteLLM call.
@@ -2204,6 +2253,7 @@ def completion_cost(
                         n=n,
                         custom_cost_per_token=custom_cost_per_token,
                         requested_model_info_override=requested_model_info_override,
+                        override_priced_by_call_type=override_priced_by_call_type,
                         custom_cost_per_second=custom_cost_per_second,
                         optional_params=optional_params,
                         custom_pricing=custom_pricing,
@@ -2704,6 +2754,7 @@ def completion_cost(
                     custom_cost_per_second=custom_cost_per_second,
                     custom_cost_per_token=custom_cost_per_token,
                     requested_model_info_override=requested_model_info_override,
+                    override_priced_by_call_type=override_priced_by_call_type,
                     prompt_characters=prompt_characters,
                     completion_characters=completion_characters,
                     cache_creation_input_tokens=cache_creation_input_tokens,
@@ -2888,6 +2939,8 @@ def response_cost_calculator(
     custom_cost_per_token: CostPerToken | None = None,
     custom_cost_per_second: float | None = None,
     requested_model_info_override: ModelInfo | None = None,
+    *,
+    override_priced_by_call_type: bool = False,
 ) -> float:
     """
     Returns
@@ -2945,6 +2998,7 @@ def response_cost_calculator(
                 base_model=base_model,
                 custom_cost_per_token=custom_cost_per_token,
                 requested_model_info_override=requested_model_info_override,
+                override_priced_by_call_type=override_priced_by_call_type,
                 custom_cost_per_second=custom_cost_per_second,
                 prompt=prompt,
                 standard_built_in_tools_params=standard_built_in_tools_params,
@@ -3033,6 +3087,14 @@ def _request_api_key(litellm_logging_obj: LitellmLoggingObject | None) -> str | 
     return api_key if isinstance(api_key, str) and _logged_api_base(litellm_logging_obj) else None
 
 
+def _held_price_entry(litellm_logging_obj: "LitellmLoggingObject | None") -> ModelInfo | None:
+    """The price entry the router held for this call's deployment, read through the logging object."""
+    if litellm_logging_obj is None or not hasattr(litellm_logging_obj, "deployment_price_entry"):
+        return None
+    entry: Final = litellm_logging_obj.deployment_price_entry()
+    return entry if isinstance(entry, dict) else None
+
+
 def _deployment_model_info(
     litellm_logging_obj: LitellmLoggingObject | None,
     custom_pricing: bool | None,
@@ -3040,6 +3102,9 @@ def _deployment_model_info(
 ) -> ModelInfo | None:
     if not custom_pricing:
         return None
+    held: Final = _held_price_entry(litellm_logging_obj)
+    if held is not None:
+        return held
     registered_deployment_info: Final = _raw_cost_map_entry(router_model_id) if router_model_id is not None else None
     if registered_deployment_info is not None:
         return cast(ModelInfo, registered_deployment_info)  # cast-ok: router registers deployment prices under its id
@@ -3373,6 +3438,7 @@ def vector_store_search_cost(
     model: str | None,
     custom_llm_provider: str,
     response: VectorStoreSearchResponse,
+    held_model_info: ModelInfo | None = None,
 ) -> tuple[float, float]:
     """
     Returns
@@ -3389,7 +3455,7 @@ def vector_store_search_cost(
 
     config: Final = ProviderConfigManager.get_provider_vector_stores_config(
         provider=LlmProviders(custom_llm_provider),
-        api_type=api_type,
+        api_type=_held_vector_store_api_type(held_model_info, custom_llm_provider) or api_type,
     )
 
     if config is None:
@@ -3398,7 +3464,18 @@ def vector_store_search_cost(
 
     return config.calculate_vector_store_cost(
         response=response,
+        held_model_info=held_model_info,
     )
+
+
+def _held_vector_store_api_type(held_model_info: ModelInfo | None, custom_llm_provider: str) -> str | None:
+    """The vector store API of the backend the router selected, read from the catalog key it held: a call priced from
+    held prices may name its deployment rather than its backend, as ``vertex_ai/<deployment id>``."""
+    backend: Final = None if held_model_info is None else held_model_info.get("key")
+    if not isinstance(backend, str):
+        return None
+    provider, _, api_type = backend.partition("/")
+    return api_type if provider == custom_llm_provider and api_type else None
 
 
 def _has_registered_rerank_price(call_type: str | None, model: str | None, custom_llm_provider: str | None) -> bool:
@@ -3414,6 +3491,7 @@ def rerank_cost(
     model: str,
     custom_llm_provider: str | None,
     billed_units: RerankBilledUnits | None = None,
+    model_info: ModelInfo | None = None,
 ) -> tuple[float, float]:
     """
     Returns
@@ -3429,19 +3507,21 @@ def rerank_cost(
             provider=LlmProviders(custom_llm_provider),
         )
 
-        try:
-            model_info: ModelInfo | None = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
-        except Exception:
-            model_info = None
-
         return config.calculate_rerank_cost(
             model=model,
             custom_llm_provider=custom_llm_provider,
             billed_units=billed_units,
-            model_info=model_info,
+            model_info=model_info if model_info is not None else _rerank_model_info(model, custom_llm_provider),
         )
     except Exception as e:
         raise e
+
+
+def _rerank_model_info(model: str, custom_llm_provider: str) -> ModelInfo | None:
+    try:
+        return litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
+        return None
 
 
 def transcription_cost(model: str, custom_llm_provider: str | None, duration: float) -> tuple[float, float]:

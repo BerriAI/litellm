@@ -52,7 +52,7 @@ from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast  # noqa: TID251  # entries as a caller wrote them
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm import exceptions as litellm_exceptions
 from litellm import get_secret_str
@@ -72,13 +72,22 @@ from litellm.litellm_core_utils.core_helpers import (
     without,
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.decisions_pricing import DECISIONS_PRICING_SUFFIX, decisions_pricing_fields
+from litellm.litellm_core_utils.deployment_pricing_currency import (
+    PRICING_SOURCE_KEY,
+    PricingCurrencyError,
+    detached_price_entry,
+    is_price_key,
+    normalize_deployment_pricing,
+    pricing_source,
+)
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     declared_provider,
     is_registered_custom_provider,
     resolve_model_and_provider_for_metadata,
 )
-from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES, parse_above_token_threshold
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -132,11 +141,13 @@ from litellm.types.router import (
     validate_litellm_params_strictly,
 )
 from litellm.types.utils import (
+    ABOVE_THRESHOLD_COST_KEY_PATTERN,
     DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
     LlmProviders,
     LlmProvidersSet,
+    OffPeakPricing,
     shared_backend_model_info,
 )
 from litellm.utils import (
@@ -613,10 +624,269 @@ def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> N
     register_deployment_in_model_cost(
         host,
         model_id=deployment.model_info.id,
-        model_info=deployment_model_cost_payload(host, deployment),
+        model_info=without(deployment_model_cost_payload(host, deployment), PRICING_SOURCE_KEY),
         model=deployment.litellm_params.model,
         custom_llm_provider=deployment.litellm_params.custom_llm_provider,
         pricing_provider=deployment.model_info.pricing_provider,
+    )
+
+
+_NO_REQUEST_PRICES: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def selected_price_entry(
+    host: "PythonHost", deployment: Mapping[str, object], request: Mapping[str, object] = _NO_REQUEST_PRICES
+) -> Mapping[str, object] | None:
+    """The full USD price entry of a deployment whose prices carry a currency record: its backend model's catalog
+    entry under the prices registering it would write now, detached so later edits and reloads cannot change it.
+    None for any other deployment, which keeps being priced from ``litellm.model_cost``. Of ``request``, only its
+    pricing fields are read: any other key, however it is spelled, is left to the call and prices nothing."""
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    if pricing_source(model_info) is None:
+        return None
+    built: Final = Deployment(**deployment)  # pyright: ignore[reportArgumentType]  # a stored deployment entry
+    if classify_strategy_router_model(built.litellm_params.model) is not None:
+        return None
+    backend_model: Final = cost_map_backend_model(built)
+    provider: Final = built.model_info.pricing_provider or built.litellm_params.custom_llm_provider
+    catalog: Final = _selected_catalog_entry(host, backend_model, provider)
+    deployment_sections: Final = (
+        _MODEL_INFO_ADAPTER.validate_python(built.litellm_params.model_dump(exclude_none=True)),
+        _MODEL_INFO_ADAPTER.validate_python(built.model_info.model_dump(exclude_none=True)),
+    )
+    request_prices: Final = {
+        key: value for key, value in request.items() if key in CustomPricingLiteLLMParams.model_fields
+    }
+    held: Final = {
+        **_with_rates_in_tables(
+            catalog,
+            deployment_sections,
+            declared_tables=_declared_tables(deployment_sections[0]) | _set_keys(deployment_sections[1]),
+            tier_thresholds=True,
+        ),
+        **deployment_model_cost_payload(host, built),
+        **_maintained_decisions_rates(host, catalog, built),
+        **_requested_decisions_query(request_prices),
+    }
+    return detached_price_entry(
+        _with_rates_in_tables(
+            held, (request_prices,), declared_tables=_declared_tables(request_prices), tier_thresholds=True
+        )
+    )
+
+
+_OFF_PEAK_SCHEDULE: Final = frozenset({"hours_utc", "windows", "weekday_timezone"})
+_CONDITIONAL_RATES: Final = tuple(field for field in OffPeakPricing.__annotations__ if field not in _OFF_PEAK_SCHEDULE)
+_TIERS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _with_rates_in_tables(
+    entry: Mapping[str, object],
+    sections: tuple[Mapping[str, object], ...],
+    *,
+    declared_tables: frozenset[str],
+    tier_thresholds: bool = False,
+) -> Mapping[str, object]:
+    """``entry`` with the rates ``sections`` set (the deployment's own over the catalog, then the call's effective
+    request over the held prices) written into its tier table and off-peak block, which the cost calculator applies
+    over flat rates, so a set rate also holds there while every rate left unset keeps the table's schedule. A
+    threshold rate is dropped for a rate the sections set. With ``tier_thresholds`` (both passes) every threshold
+    count the entry prices also follows the threshold and service-tier rates the sections set, plain and at each
+    tier (``_threshold_schedule_rates``). A table ``declared_tables`` names, one the sections set as a pricing field
+    of their own, replaces the entry's whole later (the deployment's cost-map payload, the call's own per-call
+    prices), so it is left alone here."""
+    configures: Final = frozenset[str]().union(*(_set_keys(section) for section in sections))
+    configured: Final = {
+        field: next(section[field] for section in sections if section.get(field) is not None)
+        for field in _CONDITIONAL_RATES
+        if field in configures
+    }
+    thresholds: Final = tuple(
+        key for key in entry if ABOVE_THRESHOLD_COST_KEY_PATTERN.sub("", key) in configures and key not in configures
+    )
+    tier_rates: Final = dict(_threshold_schedule_rates(entry, sections, configures)) if tier_thresholds else {}
+    tiers: Final = None if "tiered_pricing" in declared_tables else _tier_table(entry.get("tiered_pricing"))
+    off_peak: Final = None if "off_peak_pricing" in declared_tables else as_str_mapping(entry.get("off_peak_pricing"))
+    if not configured and not thresholds and not tier_rates:
+        return entry
+    return {
+        **without(entry, *thresholds),
+        **tier_rates,
+        **({} if tiers is None or not configured else {"tiered_pricing": [{**tier, **configured} for tier in tiers]}),
+        **({} if off_peak is None or not configured else {"off_peak_pricing": {**off_peak, **configured}}),
+    }
+
+
+def _threshold_schedule_rates(
+    entry: Mapping[str, object], sections: tuple[Mapping[str, object], ...], configures: frozenset[str]
+) -> Iterator[tuple[str, object]]:
+    """The threshold rates that keep what the sections set, at each threshold count the entry carries, plain and at
+    every service tier. Above a threshold the cost calculator reads the tier's threshold rate, else the plain one, at
+    the largest count the prompt passes, so an inherited count would cut short a threshold the sections set at a
+    lower count, and an inherited tier rate would hide a tier or plain rate they set. Each count is priced at the
+    sections' own threshold rate at the largest of their counts not above it (their tier rate over their plain one
+    at the same count), else, at a service tier, at their tier rate. A threshold rate the sections set stays theirs,
+    and counts below their first threshold keep the entry's rates."""
+    for key, rate in entry.items():
+        parsed = None if rate is None else _parsed_threshold(key)
+        if parsed is None:
+            continue
+        base, above = parsed
+        for suffix in ("", *SERVICE_TIER_COST_KEY_SUFFIXES):
+            target = f"{base}{above}{suffix}"
+            if target in configures:
+                continue
+            governing = _governing_threshold(base, suffix, parse_above_token_threshold(target), configures)
+            source = governing or (f"{base}{suffix}" if suffix else None)
+            if source is not None and source in configures:
+                yield target, next(section[source] for section in sections if section.get(source) is not None)
+
+
+def _parsed_threshold(key: str) -> tuple[str, str] | None:
+    """``("input_cost_per_token", "_above_272k_tokens")`` for ``input_cost_per_token_above_272k_tokens`` and for its
+    service-tier forms such as ``..._above_272k_tokens_priority``; None for any other key, batch rates included."""
+    tier: Final = next((suffix for suffix in SERVICE_TIER_COST_KEY_SUFFIXES if key.endswith(suffix)), "")
+    untiered: Final = key.removesuffix(tier)
+    threshold: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN.search(untiered)
+    if threshold is None or threshold.group(0).endswith("_batches"):
+        return None
+    return untiered[: threshold.start()], threshold.group(0)
+
+
+def _governing_threshold(base: str, suffix: str, count: float, configures: frozenset[str]) -> str | None:
+    """The threshold rate key the sections set for ``base`` at ``suffix``'s tier (or plain) that governs a prompt
+    just above ``count``: the one at the largest set count not above it, their tier key winning a tie."""
+    own: Final = tuple(
+        (parse_above_token_threshold(key), key.endswith(suffix) and bool(suffix), key)
+        for key in configures
+        if _owns_threshold(key, base, suffix)
+    )
+    governing: Final = max((candidate for candidate in own if candidate[0] <= count), default=None)
+    return None if governing is None else governing[2]
+
+
+def _owns_threshold(key: str, base: str, suffix: str) -> bool:
+    parsed: Final = _parsed_threshold(key)
+    if parsed is None or parsed[0] != base:
+        return False
+    return key[len(parsed[0]) + len(parsed[1]) :] in ("", suffix)
+
+
+def _declared_tables(params: Mapping[str, object]) -> frozenset[str]:
+    """The pricing tables a litellm_params-shaped section sets as pricing fields of its own, so an unsupported key
+    such as an ``off_peak_pricing`` there, which the deployment's cost-map payload ignores, masks no table."""
+    return frozenset(key for key in _set_keys(params) if key in CustomPricingLiteLLMParams.model_fields)
+
+
+def _set_keys(section: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(key for key, value in section.items() if value is not None)
+
+
+def _tier_table(value: object) -> tuple[Mapping[str, object], ...] | None:
+    if value is None:
+        return None
+    try:
+        return _TIERS.validate_python(value) or None
+    except ValidationError:
+        return None
+
+
+def _requested_decisions_query(request: Mapping[str, object]) -> Mapping[str, object]:
+    """The query price a request's own prices decide for a Decisions call, read before the deployment's params are
+    merged into the call, so a request price equal to an inherited one still counts as the request's. Its token
+    prices bill tokens, also beside its own query price, and otherwise its query price outranks every held one."""
+    if any(request.get(field) is not None for field in _TOKEN_RATES):
+        return {_DECISIONS_QUERY_RATE: None}
+    query: Final = request.get(_QUERY_RATE)
+    return {} if query is None else {_DECISIONS_QUERY_RATE: query}
+
+
+_QUERY_RATE: Final = "input_cost_per_query"
+_DECISIONS_QUERY_RATE: Final = f"{_QUERY_RATE}{DECISIONS_PRICING_SUFFIX}"
+_TOKEN_RATES: Final = ("input_cost_per_token", "output_cost_per_token")
+
+
+def _maintained_decisions_rates(
+    host: "PythonHost", catalog: Mapping[str, object], deployment: Deployment
+) -> Mapping[str, object]:
+    """The backend row's ``_decisions`` rates, under their own names, for every field the deployment does not price
+    itself. A Decisions call folds them over the held entry, so a plain rate the registration inherited from the
+    catalog never hides the maintained Decisions rate.
+
+    The Decisions query rate also records which query price outranks token prices: the deployment's own query price
+    while none of its own token rates is above zero, else none (None) when the deployment prices tokens itself, free
+    ones included, else the catalog's Decisions one."""
+    row: Final = as_str_mapping(host.dynamic().model_cost.get(str(catalog.get("key") or ""))) or {}
+    params: Final = deployment.litellm_params.model_dump(exclude_none=True)
+    info: Final = _MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
+    priced_by_deployment: Final = frozenset(
+        {
+            *(field for field in CustomPricingLiteLLMParams.model_fields if field in params),
+            *(field for field in info if is_price_key(field)),
+        }
+    )
+    rates: Final = {
+        f"{field}{DECISIONS_PRICING_SUFFIX}": rate
+        for field, rate in decisions_pricing_fields(row).items()
+        if field not in priced_by_deployment
+    }
+    litellm_params: Final = deployment.litellm_params
+    deployment_query: Final = _configured_rate(litellm_params.input_cost_per_query, info, _QUERY_RATE)
+    configured_tokens: Final = (
+        _configured_rate(litellm_params.input_cost_per_token, info, "input_cost_per_token"),
+        _configured_rate(litellm_params.output_cost_per_token, info, "output_cost_per_token"),
+    )
+    if deployment_query is not None and not any(configured_tokens):
+        return {**rates, _DECISIONS_QUERY_RATE: deployment_query}
+    names_a_query: Final = deployment_query is not None or _QUERY_RATE in row or _DECISIONS_QUERY_RATE in row
+    if names_a_query and any(field in priced_by_deployment for field in _TOKEN_RATES):
+        return {**rates, _DECISIONS_QUERY_RATE: None}
+    return rates
+
+
+def _configured_rate(params_rate: float | None, model_info: Mapping[str, object], field: str) -> object:
+    """A rate the deployment configures, from litellm_params over model_info as its cost-map payload overlays them."""
+    return model_info.get(field) if params_rate is None else params_rate
+
+
+def _selected_catalog_entry(
+    host: "PythonHost", backend_model: str, custom_llm_provider: str | None
+) -> Mapping[str, object]:
+    """Every catalog field of the backend model, the unset ones included, so a catalog update while a call runs can
+    neither add nor change a rate under the call's held prices."""
+    try:
+        return _backend_model_info(host, backend_model, custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
+        return MappingProxyType(
+            {"key": backend_model, **({} if custom_llm_provider is None else {"litellm_provider": custom_llm_provider})}
+        )
+
+
+def _currency_normalized(
+    model_name: str, litellm_params: Mapping[str, object], model_info: Mapping[str, object]
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    """A deployment's sections with any declared currency converted to USD (the same objects when none is), raising
+    the way the other per-deployment config checks raise."""
+    normalized: Final = normalize_deployment_pricing(litellm_params, model_info)
+    if not isinstance(normalized, PricingCurrencyError):
+        return normalized.litellm_params, normalized.model_info
+    raise ValueError(f"Invalid pricing for model '{model_name}': {normalized.message}")
+
+
+def currency_normalized_deployment(deployment: Deployment) -> Deployment:
+    """``deployment`` with any declared currency converted to USD, the same object when there is nothing to convert,
+    so a deployment rebuilt from a stored USD row still compares equal to the one being served."""
+    params: Final = deployment.litellm_params.model_dump(exclude_none=True)
+    info: Final = deployment.model_info.model_dump(exclude_none=True)
+    normalized_params, normalized_info = _currency_normalized(deployment.model_name, params, info)
+    if normalized_params is params and normalized_info is info:
+        return deployment
+    return Deployment(
+        **(deployment.model_extra or {}),
+        model_name=deployment.model_name,
+        litellm_params=LiteLLM_Params.model_validate(dict(normalized_params)),
+        model_info=dict(normalized_info),
+        blocked=deployment.blocked,
     )
 
 
@@ -1254,9 +1524,14 @@ class HostRegistry(HostModelInfo):
         model: Final = build.raw[index]
         model_name: Final = model.pop("model_name")
         raw_params: Final = model.pop("litellm_params")
-        litellm_params: Final[UntypedEntry] = raw_params if isinstance(raw_params, dict) else {}  # pyright: ignore[reportAssignmentType]  # configured params
+        configured_params: Final[UntypedEntry] = raw_params if isinstance(raw_params, dict) else {}  # pyright: ignore[reportAssignmentType]  # configured params
         model_info: Final = model.pop("model_info", {})
-        info_dict: Final[UntypedEntry] = model_info if isinstance(model_info, dict) else {}  # pyright: ignore[reportAssignmentType]  # a configured model_info
+        configured_info: Final[UntypedEntry] = model_info if isinstance(model_info, dict) else {}  # pyright: ignore[reportAssignmentType]  # a configured model_info
+        priced_params, priced_info = _currency_normalized(str(model_name), configured_params, configured_info)
+        litellm_params: Final[UntypedEntry] = (
+            configured_params if priced_params is configured_params else dict(priced_params)
+        )
+        info_dict: Final[UntypedEntry] = configured_info if priced_info is configured_info else dict(priced_info)
         entry: Final = _BuildEntry(
             extras=model,
             model_name=str(model_name),
@@ -1580,7 +1855,7 @@ class HostRegistry(HostModelInfo):
 
     def add_deployment(self, deployment: Deployment) -> Deployment | None:
         """Add one deployment unless its id exists (``add_deployment``), built by router-core."""
-        return self._install_deployment(deployment, replace_existing=False)
+        return self._install_deployment(currency_normalized_deployment(deployment), replace_existing=False)
 
     def _install_deployment(self, deployment: Deployment, *, replace_existing: bool) -> Deployment | None:
         build: Final = _Build(path="add", deployment=deployment, replace_existing=replace_existing)
@@ -1596,17 +1871,18 @@ class HostRegistry(HostModelInfo):
         """Add or replace one deployment (``_upsert_deployment``)."""
         model_id: Final = deployment.model_info.id or ""
         on_router: Final = self._core_get_deployment(model_id=model_id)
-        served: Final = without_model_capability_flags(deployment)
         try:
+            priced: Final = currency_normalized_deployment(deployment)
+            served: Final = without_model_capability_flags(priced)
             if (
                 on_router is not None
                 and deployment.model_name == on_router.model_name
                 and served.litellm_params == on_router.litellm_params
-                and deployment.model_info == on_router.model_info
+                and priced.model_info == on_router.model_info
             ):
                 return None
             discovered: Final = self._live_discovered_model_info(model_id)
-            self._install_deployment(deployment, replace_existing=True)
+            self._install_deployment(priced, replace_existing=True)
             if discovered is not None and on_router is not None and _same_backend(on_router, served):
                 self._discovered_model_info_cache.delete_cache(model_id)
                 self._discovered_model_info_cache.set_cache(
@@ -1616,13 +1892,13 @@ class HostRegistry(HostModelInfo):
                 withdraw_shared_capabilities(
                     self._host,
                     on_router.to_json(exclude_none=True),
-                    deployment.to_json(exclude_none=True),
+                    priced.to_json(exclude_none=True),
                     self._served_by_live_routers(),
                 )
                 if self.strategies is not None:
                     self.strategies.release(on_router, replaced=True)
             if self.strategies is not None:
-                self.strategies.upserted(deployment, on_router)
+                self.strategies.upserted(priced, on_router)
         except Exception as e:
             if not self.ignore_invalid_deployments:
                 raise
@@ -1634,7 +1910,7 @@ class HostRegistry(HostModelInfo):
             )
             return None
         else:
-            return deployment
+            return priced
 
     def _live_handle(self) -> "RouterCoreHandle | None":
         return None if self.handle_lookup is None else self.handle_lookup()

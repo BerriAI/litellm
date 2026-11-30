@@ -16,6 +16,7 @@ export interface ModelInfo {
   team_public_model_name?: string;
   key?: string;
   pricing_overrides?: string[];
+  pricing_source?: unknown;
 }
 
 export interface LiteLLMParams {

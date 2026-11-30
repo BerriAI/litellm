@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
     deployment_pricing_models,
     str_keyed,
 )
+from litellm.litellm_core_utils.deployment_pricing_currency import pricing_source
 from litellm.litellm_core_utils.token_counter import embedding_aware_token_count
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 
@@ -31,6 +32,33 @@ def _deployment_cost_map_rates(deployment: object) -> tuple[float | None, float 
     if row is None:
         return None, None
     return _as_rate(row.get("input_cost_per_token")), _as_rate(row.get("output_cost_per_token"))
+
+
+def _deployment_rates(deployment: object) -> tuple[float | None, float | None, tuple[float, float] | None]:
+    """The deployment's cost-map rates, and its USD prices when they carry a currency record."""
+    map_rates: Final = _deployment_cost_map_rates(deployment)
+    return map_rates[0], map_rates[1], _currency_priced_rates(deployment, map_rates)
+
+
+def _currency_priced_rates(
+    deployment: object, map_rates: tuple[float | None, float | None]
+) -> tuple[float, float] | None:
+    """Input and output USD prices of a deployment whose prices carry a currency record: litellm_params, then
+    model_info, then the cost map, with 0 a price like any other. None for any other deployment, which keeps the
+    ranking it always had."""
+    view: Final = str_keyed(deployment)
+    info: Final = str_keyed(view.get("model_info"))
+    if pricing_source(info) is None:
+        return None
+    params: Final = str_keyed(view.get("litellm_params"))
+    rates: Final = tuple(
+        next(
+            (rate for rate in (_as_rate(params.get(field)), _as_rate(info.get(field)), map_rate) if rate is not None),
+            5.0,
+        )
+        for field, map_rate in zip(("input_cost_per_token", "output_cost_per_token"), map_rates, strict=True)
+    )
+    return rates[0], rates[1]
 
 
 def _cost_map() -> Mapping[str, object]:
@@ -285,15 +313,15 @@ class LowestCostLoggingHandler(CustomLogger):
                 or float("inf")
             )
             deployment_view: object = _deployment
-            map_input_cost, map_output_cost = _deployment_cost_map_rates(deployment_view)
+            map_input_cost, map_output_cost, currency_priced = _deployment_rates(deployment_view)
 
             # check if user provided input_cost_per_token and output_cost_per_token in litellm_params
-            item_input_cost = None
-            item_output_cost = None
-            if _deployment.get("litellm_params", {}).get("input_cost_per_token", None):
+            item_input_cost = None if currency_priced is None else currency_priced[0]
+            item_output_cost = None if currency_priced is None else currency_priced[1]
+            if currency_priced is None and _deployment.get("litellm_params", {}).get("input_cost_per_token", None):
                 item_input_cost = _deployment.get("litellm_params", {}).get("input_cost_per_token")
 
-            if _deployment.get("litellm_params", {}).get("output_cost_per_token", None):
+            if currency_priced is None and _deployment.get("litellm_params", {}).get("output_cost_per_token", None):
                 item_output_cost = _deployment.get("litellm_params", {}).get("output_cost_per_token")
 
             if item_input_cost is None:

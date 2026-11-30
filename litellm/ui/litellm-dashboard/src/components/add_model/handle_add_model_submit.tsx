@@ -4,6 +4,14 @@ import { Model, modelCreateCall } from "../networking";
 import { resolveLitellmProviderSlug } from "../provider_info_helpers";
 import { ptuPickerToUtcIso } from "../../utils/ptuDatetime";
 
+const UI_ONLY_FIELDS = new Set([
+  "custom_pricing",
+  "pricing_model",
+  "cache_control",
+  "pricing_currency",
+  "usd_per_currency_unit",
+]);
+
 export const prepareModelAddRequest = async (formValues: Record<string, any>, accessToken: string, form: any) => {
   try {
     // Get model mappings and safely remove from formValues
@@ -84,6 +92,14 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
     }
     // Keep input_cost_per_second as is, no conversion needed
 
+    const currencyMarker =
+      formValues.custom_pricing === true && formValues.pricing_currency && formValues.pricing_currency !== "USD"
+        ? {
+            pricing_currency: formValues.pricing_currency,
+            usd_per_currency_unit: String(formValues.usd_per_currency_unit).trim(),
+          }
+        : {};
+
     // Create a deployment for each mapping
     const deployments = [];
     for (const mapping of modelMappings) {
@@ -104,7 +120,7 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
           continue;
         }
         // Skip the custom_pricing and pricing_model fields as they're only used for UI control
-        if (key === "custom_pricing" || key === "pricing_model" || key === "cache_control") {
+        if (UI_ONLY_FIELDS.has(key)) {
           continue;
         }
         if (key == "model_name") {
@@ -203,7 +219,7 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
         }
       }
 
-      deployments.push({ litellmParamsObj, modelInfoObj, modelName });
+      deployments.push({ litellmParamsObj: { ...litellmParamsObj, ...currencyMarker }, modelInfoObj, modelName });
     }
 
     return deployments;

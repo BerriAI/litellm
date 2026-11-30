@@ -38,7 +38,8 @@ vi.mock("./networking", () => ({
 const mockUseModelsInfo = vi.fn();
 const mockUseModelHub = vi.fn();
 
-vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
+vi.mock("@/app/(dashboard)/hooks/models/useModels", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/app/(dashboard)/hooks/models/useModels")>()),
   useModelsInfo: (...args: any[]) => mockUseModelsInfo(...args),
   useModelHub: (...args: any[]) => mockUseModelHub(...args),
 }));
@@ -1914,6 +1915,168 @@ describe("ModelInfoView", () => {
         cache_creation_input_token_cost_above_1hr: 0.000015,
       };
       expect(payload.litellm_params).toMatchObject(expectedPricing);
+    });
+
+    describe("deployment priced in EUR", () => {
+      const eurPriced = {
+        ...defaultModelData,
+        litellm_params: {
+          ...defaultModelData.litellm_params,
+          input_cost_per_token: 0.0000018,
+          output_cost_per_token: 0.000009,
+          input_cost_per_second: 0.012,
+        },
+        model_info: {
+          ...defaultModelData.model_info,
+          input_cost_per_token: 0.0000018,
+          output_cost_per_token: 0.000009,
+          pricing_source: {
+            currency: "EUR",
+            usd_per_currency_unit: "1.2",
+            litellm_params: {
+              input_cost_per_token: 0.0000015,
+              output_cost_per_token: 0.0000075,
+              input_cost_per_second: 0.01,
+            },
+            model_info: {},
+            revision: "r1",
+          },
+        },
+      };
+
+      beforeEach(() => {
+        mockUseModelsInfo.mockReturnValue({ data: { data: [eurPriced] }, isLoading: false, error: null });
+      });
+
+      it("sends only the edited price, in EUR with its rate, and none of the USD prices read back", async () => {
+        const user = userEvent.setup();
+        await enterEditMode(user);
+
+        fireEvent.change(screen.getByPlaceholderText("Enter output cost"), { target: { value: "8" } });
+        const payload = await save(user);
+
+        expect(payload.litellm_params).toMatchObject({
+          pricing_currency: "EUR",
+          usd_per_currency_unit: "1.2",
+          output_cost_per_token: 0.000008,
+        });
+        expect(payload.litellm_params).not.toHaveProperty("input_cost_per_token");
+        expect(payload.litellm_params).not.toHaveProperty("input_cost_per_second");
+        expect(payload.model_info).not.toHaveProperty("pricing_source");
+      });
+
+      it("sends only the new rate for a rate-only edit", async () => {
+        const user = userEvent.setup();
+        await enterEditMode(user);
+
+        fireEvent.change(screen.getByPlaceholderText("e.g. 1.08"), { target: { value: "1.5" } });
+        const payload = await save(user);
+
+        expect(payload.litellm_params.usd_per_currency_unit).toBe("1.5");
+        expect(payload.litellm_params).not.toHaveProperty("pricing_currency");
+        expect(payload.litellm_params).not.toHaveProperty("input_cost_per_token");
+        expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token");
+      });
+
+      it("shows the prices the server saved, including a concurrent edit, instead of recomputing them", async () => {
+        const saved = {
+          ...eurPriced,
+          litellm_params: { ...eurPriced.litellm_params, output_cost_per_token: 0.0000096 },
+          model_info: {
+            ...eurPriced.model_info,
+            output_cost_per_token: 0.0000096,
+            pricing_source: {
+              ...eurPriced.model_info.pricing_source,
+              litellm_params: {
+                ...eurPriced.model_info.pricing_source.litellm_params,
+                input_cost_per_token: 0.000002,
+                output_cost_per_token: 0.000008,
+              },
+              revision: "r2",
+            },
+          },
+        };
+        mockModelPatchUpdateCall.mockImplementationOnce(async () => {
+          mockUseModelsInfo.mockReturnValue({ data: { data: [saved] }, isLoading: false, error: null });
+          return {};
+        });
+        const user = userEvent.setup();
+        await enterEditMode(user);
+
+        fireEvent.change(screen.getByPlaceholderText("Enter output cost"), { target: { value: "8" } });
+        await save(user);
+
+        expect(await screen.findByText(/2\.00 \/ 1M input, 8\.00 \/ 1M output/)).toBeInTheDocument();
+      });
+
+      it("shows a LiteLLM Params price in EUR and sends an edit of it as an entered EUR price", async () => {
+        const user = userEvent.setup();
+        await enterEditMode(user);
+        const editor = screen.getByLabelText("LiteLLM Params") as HTMLTextAreaElement;
+        const shown = JSON.parse(editor.value);
+        expect(shown.input_cost_per_second).toBe(0.01);
+
+        fireEvent.change(editor, { target: { value: JSON.stringify({ ...shown, input_cost_per_second: 0.02 }) } });
+        const payload = await save(user);
+
+        expect(payload.litellm_params).toMatchObject({
+          input_cost_per_second: 0.02,
+          pricing_currency: "EUR",
+          usd_per_currency_unit: "1.2",
+        });
+        expect(payload.litellm_params).not.toHaveProperty("input_cost_per_token");
+      });
+
+      it("sends no currency for an edit that leaves prices, currency and rate alone", async () => {
+        const user = userEvent.setup();
+        await enterEditMode(user);
+
+        fireEvent.change(screen.getByPlaceholderText("Enter TPM"), { target: { value: "111" } });
+        const payload = await save(user);
+
+        expect(payload.litellm_params.tpm).toBe("111");
+        expect(payload.litellm_params).not.toHaveProperty("pricing_currency");
+        expect(payload.litellm_params).not.toHaveProperty("usd_per_currency_unit");
+        expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token");
+      });
+
+      it("refuses a currency change that would drop an entered Model Info price and never calls the API", async () => {
+        const enteredOffPeak = { hours_utc: "00:00-06:00", input_cost_per_token: 0.000001 };
+        mockUseModelsInfo.mockReturnValue({
+          data: {
+            data: [
+              {
+                ...eurPriced,
+                model_info: {
+                  ...eurPriced.model_info,
+                  off_peak_pricing: { hours_utc: "00:00-06:00", input_cost_per_token: 0.0000012 },
+                  pricing_source: {
+                    ...eurPriced.model_info.pricing_source,
+                    model_info: { off_peak_pricing: enteredOffPeak },
+                  },
+                },
+              },
+            ],
+          },
+          isLoading: false,
+          error: null,
+        });
+        const user = userEvent.setup();
+        await enterEditMode(user);
+        const modelInfoEditor = screen.getByPlaceholderText('{"gpt-4": 100, "claude-v1": 200}') as HTMLTextAreaElement;
+        const { off_peak_pricing: _dropped, ...withoutOffPeak } = JSON.parse(modelInfoEditor.value);
+
+        fireEvent.change(modelInfoEditor, { target: { value: JSON.stringify(withoutOffPeak) } });
+        await user.click(screen.getByRole("combobox", { name: /^Price Currency/ }));
+        await user.click(await screen.findByRole("option", { name: "HUF" }));
+        fireEvent.change(await screen.findByLabelText("USD per 1 HUF"), { target: { value: "0.003" } });
+        await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+        await waitFor(() =>
+          expect(mockToast.fromError).toHaveBeenCalledWith(expect.stringContaining("off_peak_pricing")),
+        );
+        expect(mockModelPatchUpdateCall).not.toHaveBeenCalled();
+      });
     });
 
     describe("1 hour cache write tier", () => {

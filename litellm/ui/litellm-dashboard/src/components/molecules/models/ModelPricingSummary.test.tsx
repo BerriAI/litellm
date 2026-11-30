@@ -74,6 +74,55 @@ describe("ModelPricingSummary", () => {
     expect(screen.queryByText("Custom pricing")).not.toBeInTheDocument();
   });
 
+  it("shows the prices and rate the admin entered next to the USD prices", () => {
+    render(
+      <ModelPricingSummary
+        model={{
+          input_cost: "2.16",
+          output_cost: "10.80",
+          model_info: {
+            pricing_source: {
+              currency: "EUR",
+              usd_per_currency_unit: "1.2",
+              litellm_params: { input_cost_per_token: 0.0000018, output_cost_per_token: 0.000009 },
+              model_info: {},
+              revision: "r1",
+            },
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("Input: $2.16/1M tokens")).toBeInTheDocument();
+    expect(
+      screen.getByText("Entered as EUR 1.80 / 1M input, 9.00 / 1M output, at 1.2 USD per EUR"),
+    ).toBeInTheDocument();
+  });
+
+  it("names the entered currency and rate when no token price was entered in it", () => {
+    render(
+      <ModelPricingSummary
+        model={{
+          ...tokenPriced,
+          model_info: {
+            pricing_source: {
+              currency: "HUF",
+              usd_per_currency_unit: "0.0027",
+              litellm_params: { input_cost_per_second: 1 },
+              model_info: {},
+              revision: "r1",
+            },
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("Entered in HUF, at 0.0027 USD per HUF")).toBeInTheDocument();
+  });
+
+  it("shows no entered currency for a deployment priced only in USD", () => {
+    render(<ModelPricingSummary model={{ ...tokenPriced, model_info: { pricing_overrides: [] } }} />);
+    expect(screen.queryByText(/Entered/)).not.toBeInTheDocument();
+  });
+
   it("says nothing about the source when the proxy did not report it", () => {
     render(<ModelPricingSummary model={{ ...tokenPriced, model_info: {} }} />);
     expect(screen.queryByText(/cost map/)).not.toBeInTheDocument();

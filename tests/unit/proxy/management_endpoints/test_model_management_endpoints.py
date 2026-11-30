@@ -3,7 +3,7 @@ import contextlib
 import inspect
 import json
 import socket
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, time, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Dict, Final, Literal, Optional
@@ -58,8 +58,22 @@ from litellm.types.router import (
 )
 
 
-async def _passthrough_row(update_data):
-    return update_data
+def _with_row_lock(prisma: MagicMock) -> None:
+    """Give a mocked client the transaction and row lock every model edit now writes through."""
+
+    @contextlib.asynccontextmanager
+    async def tx(timeout: object = None) -> AsyncIterator[object]:
+        yield prisma.db
+
+    prisma.db.tx = tx
+    prisma.db.query_raw = AsyncMock(return_value=[])
+
+
+def _writes_onto(stored):
+    async def write_row(build):
+        return build(stored)
+
+    return write_row
 
 
 def _kubernetes_pod_router(
@@ -329,7 +343,7 @@ async def test_model_creation_fails_closed_when_authoritative_policy_is_unavaila
 
 
 async def _write_empty_row(**kwargs):
-    return await kwargs["write_row"]({})
+    return await kwargs["write_row"](lambda current: {})
 
 
 class MockPrismaClient:
@@ -952,6 +966,7 @@ class TestModelManagementAuthChecks:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock()
+        _with_row_lock(mock_prisma)
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.llm_router", None),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
@@ -2033,6 +2048,7 @@ class TestUpdateModel:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
 
         mock_router = MagicMock()
         mock_router.registry.return_value.names.return_value = [model_id]
@@ -2085,6 +2101,7 @@ class TestUpdateModel:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
         mock_router = MagicMock()
         mock_router.registry.return_value.names.return_value = [model_id]
         team_admin = UserAPIKeyAuth(user_id="team-admin", user_role=LitellmUserRoles.INTERNAL_USER)
@@ -2433,7 +2450,7 @@ class TestTeamModelUpdate:
                 patch_data=patch_data,
                 user_api_key_dict=user_api_key_dict,
                 prisma_client=prisma_client,  # type: ignore,
-                write_row=_passthrough_row,
+                write_row=_writes_onto(db_model),
             )
 
             assert result.get("model_name", "").startswith("model_name_test_team_123_")
@@ -2567,12 +2584,13 @@ class TestTeamModelUpdate:
         def patch_data() -> updateDeployment:
             return updateDeployment(model_name="team-public", model_info=ModelInfo(team_id="team_123"))
 
-        async def refuse_row(update_data):
+        async def refuse_row(build):
             events.append("row")
             raise HTTPException(status_code=403, detail="slot held")
 
-        async def accept_row(update_data):
+        async def accept_row(build):
             events.append("row")
+            update_data = build(db_model)
             written.update(update_data)
             return update_data
 
@@ -2695,7 +2713,7 @@ class TestTeamModelUpdate:
                     patch_data=patch_data,
                     user_api_key_dict=user_api_key_dict,
                     prisma_client=prisma_client,  # type: ignore,
-                    write_row=_passthrough_row,
+                    write_row=_writes_onto(db_model),
                 )
             assert "403" in str(exc_info.value)
 
@@ -2956,7 +2974,7 @@ class TestTeamModelUpdate:
                 patch_data=patch_data,
                 user_api_key_dict=user_api_key_dict,
                 prisma_client=prisma_client,  # type: ignore,
-                write_row=_passthrough_row,
+                write_row=_writes_onto(db_model),
             )
 
         # team ACL must not be touched on a no-op edit
@@ -5163,7 +5181,7 @@ class TestModelInfoCostMapEchoFilter:
                 patch_data=updateDeployment(model_name="team-openai/gpt-5.6", model_info=ModelInfo(**echo)),
                 user_api_key_dict=UserAPIKeyAuth(user_id="test_user", user_role=LitellmUserRoles.PROXY_ADMIN),
                 prisma_client=MockPrismaClient(team_exists=True),
-                write_row=_passthrough_row,
+                write_row=_writes_onto(db_model),
                 llm_router=router,
             )
 
@@ -6020,6 +6038,7 @@ class TestPatchModelBlockedAuthGate:
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(
             return_value=updated_row
         )
+        _with_row_lock(mock_prisma)
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
@@ -6073,6 +6092,7 @@ class TestPatchModelRowDeletedBeforeWrite:
             return_value=existing_row
         )
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=None)
+        _with_row_lock(mock_prisma)
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: proxy_server module global is the endpoint's only injection point
@@ -7002,6 +7022,7 @@ class TestStrategyRouterWriteValidation:
                 create=AsyncMock(),
                 update=AsyncMock(),
                 find_many=AsyncMock(side_effect=self._find_many),
+                find_unique=AsyncMock(return_value=None),
             )
 
         async def _find_many(self, where: object = None) -> tuple[LiteLLM_ProxyModelTable, ...]:
@@ -7773,6 +7794,7 @@ class TestStrategyRouterWriteValidation:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock()
+        _with_row_lock(mock_prisma)
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
@@ -8801,6 +8823,7 @@ class TestBlockModelResponseSerialization:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
 
         admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
         app.dependency_overrides[ps.user_api_key_auth] = lambda: admin
@@ -8877,7 +8900,9 @@ class TestAccessGroupModelSync:
                 return [{"deployment_count": deployment_count}]
             if 'UPDATE "LiteLLM_AccessGroupTable"' in sql:
                 return [{"access_group_id": "ag-1"}]
-            if sql.startswith(("SELECT 1 AS locked FROM", 'SELECT team_id FROM "LiteLLM_TeamTable"')):
+            if sql.startswith(("SELECT 1 AS locked FROM", 'SELECT team_id FROM "LiteLLM_TeamTable"')) or sql.endswith(
+                "FOR UPDATE"
+            ):
                 return []
             assert sql.startswith("WITH ")
             return TestAccessGroupModelSync._ALLOWLIST_ROWS
@@ -8989,7 +9014,11 @@ class TestAccessGroupModelSync:
                 model_id="m-same", patch_data=updateDeployment(blocked=True), user_api_key_dict=self._admin()
             )
 
-        mock_prisma.db.query_raw.assert_not_awaited()
+        statements = [call.args for call in mock_prisma.db.query_raw.await_args_list]
+        assert len(statements) == 1
+        assert statements[0][0].endswith("FOR UPDATE") and statements[0][1:] == ("m-same",)
+        assert self._access_group_updates(mock_prisma) == []
+        assert self._allowlist_updates(mock_prisma) == []
         invalidate.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -10098,6 +10127,7 @@ class TestModelManagementActorEdges:
         prisma: Final = MagicMock()
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(prisma)
         router: Final = MagicMock()
         router.registry.return_value.names.return_value = [model_id]
         actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -10147,6 +10177,7 @@ class TestModelManagementActorEdges:
         prisma: Final = MagicMock()
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(prisma)
         router: Final = MagicMock()
         router.registry.return_value.names.return_value = [model_id]
         actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -10186,6 +10217,7 @@ class TestModelManagementActorEdges:
         prisma: Final = MagicMock()
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=None)
         prisma.db.litellm_proxymodeltable.update = AsyncMock()
+        _with_row_lock(prisma)
         router: Final = MagicMock()
         router.registry.return_value.deployment.return_value = Deployment(
             model_name="config-model",
@@ -10269,6 +10301,7 @@ class TestModelManagementActorEdges:
         prisma: Final = MagicMock()
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(prisma)
         router: Final = MagicMock()
         router.registry.return_value.names.return_value = [model_id]
         actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -10310,6 +10343,7 @@ class TestModelManagementActorEdges:
         prisma: Final = MagicMock()
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=None)
         prisma.db.litellm_proxymodeltable.update = AsyncMock()
+        _with_row_lock(prisma)
         router: Final = MagicMock()
         router.registry.return_value.deployment.return_value = Deployment(
             model_name="config-route-model",
@@ -10778,6 +10812,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
 
         with (
             patch(  # test-quality-ok: the proxy wiring under test is what this patches
@@ -10902,6 +10937,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         mock_prisma: Final = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=existing_row)
+        _with_row_lock(mock_prisma)
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(
             return_value=LiteLLM_TeamTable(
                 team_id=team_id,
@@ -11126,6 +11162,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
         admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 
         with (
@@ -11411,6 +11448,7 @@ class TestWifBoundaryReadsTheResultingDeployment:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=plain_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
+        _with_row_lock(mock_prisma)
         monkeypatch.setattr(
             "litellm.credential_list",
             [
@@ -11551,6 +11589,7 @@ class TestFederationGateScopesToWhatTheWriteTouches:
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=existing_row)
+        _with_row_lock(mock_prisma)
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_row)
         return mock_prisma
 
@@ -12062,3 +12101,540 @@ async def test_rename_rewrites_only_in_a_transaction_holding_every_locked_teams_
     assert len(rewrites) == 1
     advisory = [params[0] for sql, params in rewrites[0] if "pg_advisory_xact_lock" in sql]
     assert advisory == ["team-1", "team-2"]
+
+
+_EUR_ROW_ID: Final = "eur-row"
+
+
+def _stored_as_db_row(deployment: Deployment) -> Deployment:
+    dumped: Final = json.loads(json.dumps(deployment.model_dump(exclude_none=True, mode="json")))
+    return Deployment(
+        model_name=dumped["model_name"],
+        litellm_params=LiteLLM_Params(**dumped["litellm_params"]),
+        model_info=dumped["model_info"],
+    )
+
+
+def _eur_row() -> Deployment:
+    from litellm.proxy.management_endpoints.model_management_endpoints import currency_priced_deployment
+
+    return _stored_as_db_row(
+        currency_priced_deployment(
+            Deployment(
+                model_name="on-prem",
+                litellm_params=LiteLLM_Params(
+                    model="openai/on-prem-model",
+                    input_cost_per_token=2e-06,
+                    output_cost_per_token=4e-06,
+                    pricing_currency="EUR",
+                    usd_per_currency_unit="1.2",
+                ),
+                model_info=ModelInfo(id=_EUR_ROW_ID),
+            )
+        )
+    )
+
+
+def _patched_row(stored: Deployment, **patch: object) -> tuple[dict[str, object], dict[str, object]]:
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+    written: Final = update_db_model(db_model=stored, updated_patch=updateDeployment.model_validate(patch))
+    return json.loads(written["litellm_params"]), json.loads(written["model_info"])
+
+
+def test_a_new_currency_deployment_is_stored_in_usd_with_what_was_entered():
+    stored: Final = _eur_row()
+
+    assert (stored.litellm_params.input_cost_per_token, stored.litellm_params.output_cost_per_token) == (
+        2.4e-06,
+        4.8e-06,
+    )
+    assert stored.litellm_params.model_dump().get("pricing_currency") is None
+    source: Final = stored.model_info.model_dump()["pricing_source"]
+    assert (source["currency"], source["usd_per_currency_unit"]) == ("EUR", "1.2")
+    assert source["litellm_params"] == {"input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+
+
+def test_a_new_currency_deployment_with_an_unusable_rate_is_refused_with_a_400():
+    from litellm.proxy.management_endpoints.model_management_endpoints import currency_priced_deployment
+
+    with pytest.raises(ProxyException) as error:
+        currency_priced_deployment(
+            Deployment(
+                model_name="on-prem",
+                litellm_params=LiteLLM_Params(
+                    model="openai/on-prem-model",
+                    input_cost_per_token=2e-06,
+                    pricing_currency="EUR",
+                    usd_per_currency_unit="-1",
+                ),
+                model_info=ModelInfo(id=_EUR_ROW_ID),
+            )
+        )
+
+    assert str(error.value.code) == "400"
+    assert "usd_per_currency_unit" in error.value.message
+
+
+def test_an_edit_that_leaves_prices_alone_keeps_the_usd_prices_and_what_was_entered():
+    stored: Final = _eur_row()
+
+    params, info = _patched_row(stored, litellm_params={"tpm": 5})
+
+    assert (params["input_cost_per_token"], params["output_cost_per_token"], params["tpm"]) == (2.4e-06, 4.8e-06, 5)
+    assert info["pricing_source"] == stored.model_info.model_dump()["pricing_source"]
+
+
+def test_an_edit_with_the_currency_reads_prices_in_that_currency_even_when_they_equal_the_old_usd_price():
+    params, info = _patched_row(
+        _eur_row(),
+        litellm_params={"pricing_currency": "EUR", "usd_per_currency_unit": "1.2", "input_cost_per_token": 2.4e-06},
+    )
+
+    assert (params["input_cost_per_token"], params["output_cost_per_token"]) == (2.88e-06, 4.8e-06)
+    assert {"pricing_currency", "usd_per_currency_unit"}.isdisjoint(params)
+    assert info["pricing_source"]["litellm_params"]["input_cost_per_token"] == 2.4e-06
+
+
+def test_a_rate_only_edit_reconverts_every_entered_price():
+    params, info = _patched_row(_eur_row(), litellm_params={"usd_per_currency_unit": "1.5"})
+
+    assert (params["input_cost_per_token"], params["output_cost_per_token"]) == (3e-06, 6e-06)
+    assert (info["pricing_source"]["currency"], info["pricing_source"]["usd_per_currency_unit"]) == ("EUR", "1.5")
+
+
+def test_a_rate_only_edit_keeps_an_ignored_litellm_params_off_peak_block_as_sent():
+    from litellm.litellm_core_utils.deployment_pricing_currency import (
+        PricingCurrencyError,
+        normalize_deployment_pricing,
+    )
+    from litellm.proxy.management_endpoints.model_management_endpoints import currency_priced_deployment
+
+    ignored_block: Final = {"hours_utc": "00:00-00:00", "input_cost_per_token": 1e-08}
+    stored: Final = _stored_as_db_row(
+        currency_priced_deployment(
+            Deployment(
+                model_name="on-prem",
+                litellm_params=LiteLLM_Params(
+                    model="openai/on-prem-model",
+                    input_cost_per_token=2e-06,
+                    off_peak_pricing=ignored_block,
+                    pricing_currency="EUR",
+                    usd_per_currency_unit="1.2",
+                ),
+                model_info=ModelInfo.model_validate(
+                    {
+                        "id": _EUR_ROW_ID,
+                        "off_peak_pricing": {"hours_utc": "00:00-06:00", "input_cost_per_token": 1e-06},
+                    }
+                ),
+            )
+        )
+    )
+
+    params, info = _patched_row(stored, litellm_params={"usd_per_currency_unit": "1.5"})
+
+    assert params["off_peak_pricing"] == ignored_block
+    assert info["off_peak_pricing"] == {"hours_utc": "00:00-06:00", "input_cost_per_token": 1.5e-06}
+    assert info["pricing_source"]["usd_per_currency_unit"] == "1.5"
+    assert not isinstance(normalize_deployment_pricing(params, info), PricingCurrencyError)
+
+
+def test_a_changed_price_without_the_currency_is_refused_with_a_400():
+    with pytest.raises(ProxyException) as error:
+        _patched_row(_eur_row(), litellm_params={"input_cost_per_token": 9e-06})
+
+    assert str(error.value.code) == "400"
+    assert "pricing_currency" in error.value.message
+
+
+def test_sending_back_the_read_response_with_a_forged_record_changes_no_price(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LITELLM_SALT_KEY", "forged-record-test-salt")
+    stored: Final = _eur_row()
+    read_back: Final = stored.model_dump(exclude_none=True, mode="json")
+    forged_info: Final = {
+        **read_back["model_info"],
+        "pricing_source": {**read_back["model_info"]["pricing_source"], "usd_per_currency_unit": "0.001"},
+    }
+
+    params, info = _patched_row(stored, litellm_params=read_back["litellm_params"], model_info=forged_info)
+
+    assert (params["input_cost_per_token"], params["output_cost_per_token"]) == (2.4e-06, 4.8e-06)
+    assert info["pricing_source"] == read_back["model_info"]["pricing_source"]
+
+
+def test_editing_the_price_of_a_usd_deployment_is_unchanged():
+    usd_row: Final = Deployment(
+        model_name="usd",
+        litellm_params=LiteLLM_Params(model="openai/usd-model", input_cost_per_token=2e-06),
+        model_info=ModelInfo(id="usd-row"),
+    )
+
+    params, info = _patched_row(usd_row, litellm_params={"input_cost_per_token": 3e-06})
+
+    assert params["input_cost_per_token"] == 3e-06
+    assert "pricing_source" not in info
+
+
+class _RowLockedModelDb:
+    """One model row behind a real lock: ``FOR UPDATE`` holds it until the transaction ends. Reads outside a
+    transaction wait until ``readers`` requests have all read, so every edit starts from the same stored row and
+    only re-reading it under the lock can keep the other edit."""
+
+    def __init__(self, row: LiteLLM_ProxyModelTable, readers: int) -> None:
+        self.row = row
+        self.db = self
+        self.litellm_proxymodeltable = self
+        self._lock = asyncio.Lock()
+        self._readers = readers
+        self._unlocked_reads = 0
+        self._all_read = asyncio.Event()
+
+    async def find_unique(self, *, where: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        read: Final = self.row
+        self._unlocked_reads += 1
+        if self._unlocked_reads >= self._readers:
+            self._all_read.set()
+        await self._all_read.wait()
+        return read
+
+    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        self.row = self.row.model_copy(
+            update={k: json.loads(v) if k in ("litellm_params", "model_info") else v for k, v in data.items()}
+        )
+        return self.row
+
+    @contextlib.asynccontextmanager
+    async def tx(self, timeout: object = None) -> AsyncIterator["_RowLockedTransaction"]:
+        transaction: Final = _RowLockedTransaction(self)
+        try:
+            yield transaction
+        finally:
+            transaction.release()
+
+
+class _RowLockedTransaction:
+    def __init__(self, db: _RowLockedModelDb) -> None:
+        self._db = db
+        self._holds = False
+        self.litellm_proxymodeltable = self
+
+    async def query_raw(self, query: str, *args: object) -> tuple[()]:
+        if "FOR UPDATE" in query and not self._holds:
+            await self._db._lock.acquire()
+            self._holds = True
+        return ()
+
+    async def find_unique(self, *, where: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        return self._db.row
+
+    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        return await self._db.update(where=where, data=data)
+
+    def release(self) -> None:
+        if self._holds:
+            self._db._lock.release()
+            self._holds = False
+
+
+def _stored_row(deployment: Deployment) -> LiteLLM_ProxyModelTable:
+    dumped: Final = json.loads(json.dumps(deployment.model_dump(exclude_none=True, mode="json")))
+    return LiteLLM_ProxyModelTable(
+        model_id=dumped["model_info"]["id"],
+        model_name=dumped["model_name"],
+        litellm_params=dumped["litellm_params"],
+        model_info=dumped["model_info"],
+    )
+
+
+async def _race(
+    deployment: Deployment, edits: tuple[Callable[[], Awaitable[object]], ...], db: _RowLockedModelDb
+) -> LiteLLM_ProxyModelTable:
+    router: Final = Router(model_list=[deployment.model_dump(exclude_none=True, mode="json")])
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", db),  # test-quality-ok: endpoint reads proxy globals with no injection seam
+        patch("litellm.proxy.proxy_server.llm_router", router),  # test-quality-ok: endpoint reads proxy globals with no injection seam
+        patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy globals with no injection seam
+        patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy globals with no injection seam
+        patch(  # test-quality-ok: [TQ008] the route reloads the proxy-global router with no seam to inject
+            "litellm.proxy.management_endpoints.model_management_endpoints.clear_cache",
+            new=AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None)),
+        ),
+    ):
+        await asyncio.wait_for(asyncio.gather(*(edit() for edit in edits)), timeout=30)
+    return db.row
+
+
+_ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+
+def _posting(litellm_params: Mapping[str, object], model_id: str = _EUR_ROW_ID) -> Callable[[], Awaitable[object]]:
+    return lambda: update_model(
+        model_params=updateDeployment(
+            litellm_params=updateLiteLLMParams(**litellm_params), model_info=ModelInfo(id=model_id)
+        ),
+        user_api_key_dict=_ADMIN,
+    )
+
+
+def _patching(model_id: str, litellm_params: Mapping[str, object]) -> Callable[[], Awaitable[object]]:
+    return lambda: patch_model(
+        model_id=model_id,
+        patch_data=updateDeployment(litellm_params=updateLiteLLMParams(**litellm_params)),
+        user_api_key_dict=_ADMIN,
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_posts_of_a_rate_and_an_unrelated_field_both_survive():
+    stored: Final = _eur_row()
+
+    row: Final = await _race(
+        stored,
+        (_posting({"tpm": 5}), _posting({"usd_per_currency_unit": "1.5"})),
+        _RowLockedModelDb(_stored_row(stored), readers=2),
+    )
+
+    assert row.litellm_params["tpm"] == 5
+    assert (row.litellm_params["input_cost_per_token"], row.litellm_params["output_cost_per_token"]) == (3e-06, 6e-06)
+    assert row.model_info["pricing_source"]["usd_per_currency_unit"] == "1.5"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_posts_of_different_entered_prices_both_survive():
+    stored: Final = _eur_row()
+
+    row: Final = await _race(
+        stored,
+        (
+            _posting({"pricing_currency": "EUR", "input_cost_per_token": 3e-06}),
+            _posting({"pricing_currency": "EUR", "output_cost_per_token": 5e-06}),
+        ),
+        _RowLockedModelDb(_stored_row(stored), readers=2),
+    )
+
+    assert row.model_info["pricing_source"]["litellm_params"] == {
+        "input_cost_per_token": 3e-06,
+        "output_cost_per_token": 5e-06,
+    }
+    assert (row.litellm_params["input_cost_per_token"], row.litellm_params["output_cost_per_token"]) == (
+        3.6e-06,
+        6e-06,
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unrelated_patch_racing_a_first_currency_keeps_the_currency_and_its_record():
+    legacy: Final = Deployment(
+        model_name="on-prem",
+        litellm_params=LiteLLM_Params(model="openai/on-prem-model", input_cost_per_token=2e-06),
+        model_info=ModelInfo(id="usd-row"),
+    )
+
+    row: Final = await _race(
+        legacy,
+        (
+            _patching("usd-row", {"tpm": 5}),
+            _patching(
+                "usd-row", {"pricing_currency": "EUR", "usd_per_currency_unit": "1.2", "input_cost_per_token": 1e-06}
+            ),
+        ),
+        _RowLockedModelDb(_stored_row(legacy), readers=2),
+    )
+
+    assert row.litellm_params["tpm"] == 5
+    assert row.litellm_params["input_cost_per_token"] == 1.2e-06
+    assert row.model_info["pricing_source"]["litellm_params"] == {"input_cost_per_token": 1e-06}
+
+
+@pytest.mark.asyncio
+async def test_a_rate_patch_racing_a_price_patch_converts_the_new_price_at_the_new_rate():
+    stored: Final = _eur_row()
+
+    row: Final = await _race(
+        stored,
+        (
+            _patching(_EUR_ROW_ID, {"usd_per_currency_unit": "1.5"}),
+            _patching(_EUR_ROW_ID, {"pricing_currency": "EUR", "input_cost_per_token": 3e-06}),
+        ),
+        _RowLockedModelDb(_stored_row(stored), readers=2),
+    )
+
+    assert (row.litellm_params["input_cost_per_token"], row.litellm_params["output_cost_per_token"]) == (
+        4.5e-06,
+        6e-06,
+    )
+    assert row.model_info["pricing_source"]["usd_per_currency_unit"] == "1.5"
+
+
+class _RowDeletedBeforeLockDb(_RowLockedModelDb):
+    """The row is there when the request first reads it and gone by the time the request holds its lock."""
+
+    @contextlib.asynccontextmanager
+    async def tx(self, timeout: object = None) -> AsyncIterator["_RowLockedTransaction"]:
+        transaction: Final = _DeletedRowTransaction(self)
+        try:
+            yield transaction
+        finally:
+            transaction.release()
+
+
+class _DeletedRowTransaction(_RowLockedTransaction):
+    async def find_unique(self, *, where: Mapping[str, object]) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_post_whose_row_is_deleted_before_its_locked_write_reports_model_not_found_and_writes_nothing():
+    stored: Final = _eur_row()
+    db: Final = _RowDeletedBeforeLockDb(_stored_row(stored), readers=1)
+    before: Final = db.row
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _race(stored, (_posting({"tpm": 5}),), db)
+
+    assert (exc_info.value.code, exc_info.value.type, exc_info.value.message) == (
+        "400",
+        "invalid_request_error",
+        "model not found",
+    )
+    assert db.row is before
+
+
+_PTU_EUR_ROW_ID: Final = "ptu-eur-row"
+
+
+def _ptu_eur_row() -> Deployment:
+    from litellm.proxy.management_endpoints.model_management_endpoints import currency_priced_deployment
+
+    return _stored_as_db_row(
+        currency_priced_deployment(
+            Deployment(
+                model_name="on-prem-ptu",
+                litellm_params=LiteLLM_Params(model="openai/on-prem-ptu"),
+                model_info=ModelInfo.model_validate(
+                    {
+                        "id": _PTU_EUR_ROW_ID,
+                        "ptu_count": 1,
+                        "ptu_shares": {"team-a": 1},
+                        "cost_per_ptu_per_hour": 600_000,
+                        "ptu_effective_from": datetime(2026, 1, 1, tzinfo=timezone.utc),
+                        "pricing_currency": "EUR",
+                        "usd_per_currency_unit": "1",
+                    }
+                ),
+            )
+        )
+    )
+
+
+def _posting_rate(rate: str) -> Callable[[], Awaitable[object]]:
+    return _posting({"usd_per_currency_unit": rate}, model_id=_PTU_EUR_ROW_ID)
+
+
+def _patching_rate(rate: str) -> Callable[[], Awaitable[object]]:
+    return _patching(_PTU_EUR_ROW_ID, {"usd_per_currency_unit": rate})
+
+
+_RATE_EDITS: Final = (pytest.param(_posting_rate, id="post"), pytest.param(_patching_rate, id="patch"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate_edit", _RATE_EDITS)
+async def test_a_rate_edit_that_converts_a_ptu_rate_past_its_cap_is_refused_before_anything_is_written(
+    rate_edit: Callable[[str], Callable[[], Awaitable[object]]],
+):
+    stored: Final = _ptu_eur_row()
+    db: Final = _RowLockedModelDb(_stored_row(stored), readers=1)
+    before: Final = db.row
+
+    with pytest.raises(ProxyException) as error:
+        await _race(stored, (rate_edit("2"),), db)
+
+    assert str(error.value.code) == "400"
+    assert "cost_per_ptu_per_hour" in str(error.value.message)
+    assert db.row is before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate_edit", _RATE_EDITS)
+async def test_a_rate_edit_that_keeps_a_ptu_rate_within_its_cap_converts_it_and_keeps_what_was_entered(
+    rate_edit: Callable[[str], Callable[[], Awaitable[object]]],
+):
+    stored: Final = _ptu_eur_row()
+
+    row: Final = await _race(stored, (rate_edit("1.5"),), _RowLockedModelDb(_stored_row(stored), readers=1))
+
+    assert row.model_info["cost_per_ptu_per_hour"] == 900_000
+    assert (row.model_info["ptu_count"], row.model_info["ptu_shares"]) == (1, {"team-a": 1})
+    source: Final = row.model_info["pricing_source"]
+    assert (source["currency"], source["usd_per_currency_unit"]) == ("EUR", "1.5")
+    assert source["model_info"]["cost_per_ptu_per_hour"] == 600_000
+
+
+_PTU_FIELDS_CLEARED: Final = {
+    "ptu_count": None,
+    "cost_per_ptu_per_hour": None,
+    "ptu_shares": None,
+    "ptu_effective_from": None,
+}
+
+
+def _clearing_ptu(litellm_params: Mapping[str, object]) -> Callable[[], Awaitable[object]]:
+    return lambda: patch_model(
+        model_id=_PTU_EUR_ROW_ID,
+        patch_data=updateDeployment(
+            litellm_params=updateLiteLLMParams(**litellm_params),
+            model_info=ModelInfo.model_validate({"id": _PTU_EUR_ROW_ID, **_PTU_FIELDS_CLEARED}),
+        ),
+        user_api_key_dict=_ADMIN,
+    )
+
+
+def _served_after_reload(row: LiteLLM_ProxyModelTable) -> Deployment | None:
+    router: Final = Router(
+        model_list=[{"model_name": row.model_name, "litellm_params": row.litellm_params, "model_info": row.model_info}]
+    )
+    return router.registry().deployment(_PTU_EUR_ROW_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "litellm_params",
+    [{}, {"pricing_currency": "EUR", "usd_per_currency_unit": "1.5"}],
+    ids=["without-currency", "with-currency"],
+)
+async def test_taking_a_currency_priced_deployment_off_ptu_drops_its_hourly_rate_from_the_record_and_it_reloads(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: Mapping[str, object]
+):
+    from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
+
+    monkeypatch.setenv(PTU_COST_ATTRIBUTION_ENV_VAR, "true")
+    stored: Final = _ptu_eur_row()
+    db: Final = _RowLockedModelDb(_stored_row(stored), readers=1)
+
+    cleared: Final = await _race(stored, (_clearing_ptu(litellm_params),), db)
+
+    assert set(_PTU_FIELDS_CLEARED).isdisjoint(cleared.model_info)
+    assert "pricing_source" not in cleared.model_info
+    assert _served_after_reload(cleared) is not None
+    followed_up: Final = await _race(stored, (_patching(_PTU_EUR_ROW_ID, {"tpm": 5}),), db)
+    assert followed_up.litellm_params["tpm"] == 5
+    assert _served_after_reload(followed_up) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_ptu_clear_while_ptu_cost_attribution_is_off_leaves_the_rate_and_its_record_alone(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
+
+    monkeypatch.delenv(PTU_COST_ATTRIBUTION_ENV_VAR, raising=False)
+    stored: Final = _ptu_eur_row()
+    db: Final = _RowLockedModelDb(_stored_row(stored), readers=1)
+
+    row: Final = await _race(stored, (_clearing_ptu({}),), db)
+
+    assert (row.model_info["ptu_count"], row.model_info["cost_per_ptu_per_hour"]) == (1, 600_000)
+    assert row.model_info["pricing_source"] == stored.model_info.model_dump(mode="json")["pricing_source"]
+    assert _served_after_reload(row) is not None

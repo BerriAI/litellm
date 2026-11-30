@@ -21,7 +21,18 @@ from fnmatch import fnmatchcase
 from functools import partial
 from json import JSONDecodeError
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Final,
+    Literal,
+    NoReturn,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    cast,
+    runtime_checkable,
+)
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
@@ -32,6 +43,16 @@ from litellm._uuid import uuid
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME, TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object, require_attributes
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.deployment_pricing_currency import (
+    MARKER_KEYS,
+    PRICING_CURRENCY_KEY,
+    PRICING_SOURCE_KEY,
+    PricingCurrencyError,
+    PricingEdit,
+    edited_pricing,
+    is_price_key,
+    normalize_deployment_pricing,
+)
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.ptu_pricing import (
     CUSTOM_PRICING_FIELDS,
@@ -193,6 +214,7 @@ from litellm.types.router import (
 )
 from litellm.types.utils import (
     COST_MAP_LOOKUP_KEY,
+    DEPLOYMENT_SCOPED_PRICING_FIELDS,
     OIDC_SECRET_REFERENCE_PREFIX,
     echoed_cost_map_fields,
     echoed_cost_map_pricing_fields,
@@ -1497,6 +1519,8 @@ _LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS: Final = frozenset(
         "direct_access",
         "access_via_team_ids",
         COST_MAP_LOOKUP_KEY,
+        PRICING_SOURCE_KEY,
+        *MARKER_KEYS,
         *PTU_MODEL_INFO_FIELDS,
     }
 )
@@ -1582,8 +1606,156 @@ async def _locked_legacy_update_model_info_json(
     ).decode()
 
 
+def _posted_litellm_params(
+    stored: Mapping[str, object], posted: Mapping[str, object], encrypted: Mapping[str, object]
+) -> Mapping[str, object]:
+    """``POST /model/update``'s litellm_params: each posted field, with a null posted field keeping its stored value."""
+    return MappingProxyType(
+        {
+            key: stored[key] if value is None else encrypted[key]
+            for key, value in posted.items()
+            if value is not None or stored.get(key) is not None
+        }
+    )
+
+
+async def _locked_posted_update(
+    table: _ProxyModelTable,
+    model_id: str,
+    *,
+    posted: Mapping[str, object],
+    encrypted: Mapping[str, object],
+    model_info_json: str | None,
+    priced_params: Mapping[str, object],
+    priced_info: Mapping[str, object],
+    opts_out: bool,
+) -> PrismaCompatibleUpdateDBModel | None:
+    """``POST /model/update``'s columns merged onto the row as read under its lock, so an edit that lands between
+    this request's first read and its write is kept rather than written over with what was read first. ``POST``
+    sends unset fields as null meaning "keep", so it clears nothing. None when the row is gone by then."""
+    row: Final = await table.find_unique(where={"model_id": model_id})
+    if row is None:
+        return None
+    current: Final = _dump_model_row(row, exclude_none=True)
+    raw_params: Final[object] = current.fields.get("litellm_params")
+    stored_params: Final = (
+        _STR_OBJECT_DICT.validate_json(raw_params)
+        if isinstance(raw_params, str)
+        else _STR_OBJECT_DICT.validate_python(raw_params or {})
+    )
+    merged_params: Final = _posted_litellm_params(stored_params, posted, encrypted)
+    edit: Final = _currency_pricing_edit(
+        current.deployment, priced_params, priced_info, cleared=frozenset(), opts_out=opts_out
+    )
+    stored_info: Final = (
+        _STR_OBJECT_DICT.validate_json(model_info_json)
+        if model_info_json is not None
+        else _STR_OBJECT_DICT.validate_python(current.deployment.model_info.model_dump(exclude_none=True))
+    )
+    written_params, written_info = _priced_sections(merged_params, stored_info, edit)
+    params_json: Final = json.dumps(dict(written_params))
+    if edit is None and model_info_json is None:
+        return {"litellm_params": params_json}
+    return {"litellm_params": params_json, "model_info": _STR_OBJECT_DICT.dump_json(dict(written_info)).decode()}
+
+
 def _param_keys_to_remove(patch: updateDeployment) -> tuple[str, ...]:
     return patch.litellm_params_to_remove if isinstance(patch, PatchModelRequest) else ()
+
+
+def _raise_pricing_error(error: PricingCurrencyError) -> NoReturn:
+    raise ProxyException(
+        message=error.message,
+        type=ProxyErrorTypes.bad_request_error,
+        param=PRICING_CURRENCY_KEY,
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+def _without_pricing_controls(section: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: merged into a row
+    """A request section without the currency marker, which is converted rather than stored, and without a client
+    copy of ``pricing_source``, which only the server writes."""
+    return {key: value for key, value in section.items() if key not in MARKER_KEYS and key != PRICING_SOURCE_KEY}
+
+
+def _explicit_nulls(section: Mapping[str, object], clearable: frozenset[str]) -> frozenset[str]:
+    return frozenset(key for key, value in section.items() if value is None and key in clearable)
+
+
+def _opts_out_of_currency(*sections: Mapping[str, object]) -> bool:
+    return any(PRICING_CURRENCY_KEY in section and section[PRICING_CURRENCY_KEY] is None for section in sections)
+
+
+def _currency_pricing_edit(
+    stored: Deployment,
+    patch_params: Mapping[str, object],
+    patch_info: Mapping[str, object],
+    *,
+    cleared: frozenset[str],
+    opts_out: bool,
+) -> PricingEdit | None:
+    """How an edit changes the prices of a deployment with a currency record, or of one it opts in; None leaves
+    the edit to the USD merge every deployment gets."""
+    edit: Final = edited_pricing(
+        stored.litellm_params.model_dump(exclude_none=True),
+        stored.model_info.model_dump(exclude_none=True),
+        patch_params,
+        {key: value for key, value in patch_info.items() if key != PRICING_SOURCE_KEY},
+        cleared=frozenset(key for key in cleared if is_price_key(key)),
+        opts_out=opts_out,
+    )
+    if isinstance(edit, PricingCurrencyError):
+        _raise_pricing_error(edit)
+    return edit
+
+
+def _priced_sections(
+    litellm_params: Mapping[str, object], model_info: Mapping[str, object], edit: PricingEdit | None
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    """The row's sections once ``edit`` replaces their prices and currency record. A deployment-scoped field such as
+    ``off_peak_pricing`` is priced from model_info only, so one in litellm_params is an ignored extra kept as sent."""
+    if edit is None:
+        return litellm_params, model_info
+    source: Final = {} if edit.source is None else {PRICING_SOURCE_KEY: edit.source.model_dump(mode="json")}
+    replaced_params: Final = edit.replaced - DEPLOYMENT_SCOPED_PRICING_FIELDS
+    kept_params: Final = {k: v for k, v in litellm_params.items() if k not in replaced_params and k not in MARKER_KEYS}
+    kept_info: Final = {k: v for k, v in model_info.items() if k not in edit.replaced and k != PRICING_SOURCE_KEY}
+    priced_info: Final = {**kept_info, **edit.model_info, **source}
+    _raise_if_priced_model_info_invalid(priced_info)
+    return {**kept_params, **edit.litellm_params}, priced_info
+
+
+def _raise_if_priced_model_info_invalid(model_info: Mapping[str, object]) -> None:
+    """A converted price can leave the bounds ModelInfo holds every stored row to, which the router would then
+    refuse to load, so the edit is refused before anything is written."""
+    try:
+        ModelInfo.model_validate(dict(model_info))
+    except ValidationError as error:
+        raise ProxyException(
+            message="; ".join(str(detail["msg"]) for detail in error.errors()),
+            type=ProxyErrorTypes.bad_request_error,
+            param="model_info",
+            code=status.HTTP_400_BAD_REQUEST,
+        ) from error
+
+
+def currency_priced_deployment(deployment: Deployment) -> Deployment:
+    """A new deployment with any declared currency converted to USD and its entries recorded, so the stored row
+    holds USD prices and its currency record. model_info prices ``/model/info`` filled in for display count only
+    beside a model_info marker."""
+    params: Final = deployment.litellm_params.model_dump(exclude_none=True)
+    info: Final = deployment.model_info.model_dump(exclude_none=True)
+    normalized: Final = normalize_deployment_pricing(params, info, derived_are_echoes=True)
+    if isinstance(normalized, PricingCurrencyError):
+        _raise_pricing_error(normalized)
+    if normalized.litellm_params is params and normalized.model_info is info:
+        return deployment
+    return deployment.model_copy(
+        update={
+            "litellm_params": LiteLLM_Params.model_validate(dict(normalized.litellm_params)),
+            "model_info": ModelInfo.model_validate(dict(normalized.model_info)),
+        }
+    )
 
 
 def update_db_model(
@@ -1604,12 +1776,30 @@ def update_db_model(
     merged_model_info: Final[dict[str, object]] = {
         k: v for k, v in stored_model_info.items() if k not in echoed_pricing
     }
+    patched_params: Final = (
+        updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else {}
+    )
+    patched_info: Final = updated_patch.model_info.model_dump(exclude_unset=True) if updated_patch.model_info else {}
+    pricing_edit: Final = _currency_pricing_edit(
+        db_model,
+        patched_params,
+        patched_info,
+        cleared=frozenset(
+            {
+                *_param_keys_to_remove(updated_patch),
+                *_explicit_nulls(patched_params, NULL_CLEARABLE_LITELLM_PARAMS),
+                *_explicit_nulls(patched_info, frozenset(SPECIAL_MODEL_INFO_PARAMS)),
+                *_explicitly_cleared_ptu_fields(updated_patch.model_info),
+            }
+        ),
+        opts_out=_opts_out_of_currency(patched_params, patched_info),
+    )
 
     # update litellm params
     if updated_patch.litellm_params:
         # Encrypt any sensitive values
         encrypted_params: Final = _encrypted_litellm_params(
-            updated_patch.litellm_params.model_dump(exclude_none=True, exclude_unset=True),
+            _without_pricing_controls(updated_patch.litellm_params.model_dump(exclude_none=True, exclude_unset=True)),
             updated_patch.litellm_params,
             db_model.litellm_params,
         )
@@ -1618,7 +1808,7 @@ def update_db_model(
 
     # update model info
     if updated_patch.model_info:
-        incoming_model_info: Final = updated_patch.model_info.model_dump(exclude_none=True)
+        incoming_model_info: Final = _without_pricing_controls(updated_patch.model_info.model_dump(exclude_none=True))
         listed_row: Final = _ListedRow(listed_name or updated_patch.model_name, llm_router, caller_aliases)
         echoed_fields: Final = echoed_cost_map_fields(
             incoming_model_info,
@@ -1671,6 +1861,13 @@ def update_db_model(
         merged_litellm_params.pop(field, None)
         if is_server_derived_pricing_key(field):
             merged_model_info.pop(field, None)
+
+    priced_params, priced_info = _priced_sections(merged_litellm_params, merged_model_info, pricing_edit)
+    if pricing_edit is not None:
+        merged_litellm_params.clear()
+        merged_litellm_params.update(priced_params)
+        merged_model_info.clear()
+        merged_model_info.update(priced_info)
 
     _validate_ptu_model_info(merged_model_info)
     ptu_pricing, ptu_released = _ptu_pricing_delta(
@@ -1957,17 +2154,24 @@ async def patch_model(
         requested_model_name: Final = patch_data.model_name
         stored_model_name: str | None = None
 
-        async def write_row(update_data: PrismaCompatibleUpdateDBModel) -> _ProxyModelRow | None:
+        async def write_row(
+            build: Callable[[Deployment], PrismaCompatibleUpdateDBModel],
+        ) -> _ProxyModelRow | None:
             nonlocal stored_model_name
-            stored_model_name = update_data.get("model_name")
-            update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
-            update_data["updated_at"] = cast(str, get_utc_datetime())
             async with _auto_router_capability_slot(
                 prisma_client,
                 effective_params=effective_params,
                 model_id=model_id,
                 member_write=member_write,
+                lock_model_row=True,
             ) as table:
+                locked_row: Final = await table.find_unique(where={"model_id": model_id})
+                update_data: Final = build(
+                    db_model if locked_row is None else _dump_model_row(locked_row, exclude_none=True).deployment
+                )
+                stored_model_name = update_data.get("model_name")
+                update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
+                update_data["updated_at"] = cast(str, get_utc_datetime())
                 return await table.update(where={"model_id": model_id}, data=update_data)
 
         # Handle team model updates with proper alias management
@@ -2333,7 +2537,7 @@ async def _update_team_model_in_db(
     patch_data: updateDeployment,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
-    write_row: Callable[[PrismaCompatibleUpdateDBModel], Awaitable[_RowT]],
+    write_row: Callable[[Callable[[Deployment], PrismaCompatibleUpdateDBModel]], Awaitable[_RowT]],
     llm_router: Router | None = None,
     caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY,
 ) -> _RowT:
@@ -2347,6 +2551,8 @@ async def _update_team_model_in_db(
 
     The row is written through ``write_row`` before the team's model list is touched, so a
     refused or failed write leaves the team as it was (the create path orders itself the same way).
+    ``write_row`` builds the update from the row it writes onto, which is the row as read under its
+    lock when the edit merges a currency record.
     """
     # Validate team_id if present in patch_data
     from litellm.proxy.proxy_server import premium_user
@@ -2381,8 +2587,8 @@ async def _update_team_model_in_db(
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
         return await write_row(
-            update_db_model(
-                db_model=db_model, updated_patch=patch_data, llm_router=llm_router, caller_aliases=caller_aliases
+            lambda current: update_db_model(
+                db_model=current, updated_patch=patch_data, llm_router=llm_router, caller_aliases=caller_aliases
             )
         )
 
@@ -2406,8 +2612,8 @@ async def _update_team_model_in_db(
         }
     )
     row: Final = await write_row(
-        update_db_model(
-            db_model=db_model,
+        lambda current: update_db_model(
+            db_model=current,
             updated_patch=team_patch,
             llm_router=llm_router,
             caller_aliases=caller_aliases,
@@ -3362,8 +3568,12 @@ async def add_new_model(
             written_params=_written_routing_params(model_params.litellm_params, None),
         )
 
+        currency_priced: Final = currency_priced_deployment(model_params)
+        model_params.litellm_params = (  # rebind-ok: downstream team-model handling mutates this same object
+            currency_priced.litellm_params
+        )
         clean_model_info: Final = ModelInfo.model_validate(
-            dict(without_server_derived_pricing(model_params.model_info.model_dump(exclude_none=True)))
+            dict(without_server_derived_pricing(currency_priced.model_info.model_dump(exclude_none=True)))
         )
         model_params.model_info = (  # rebind-ok: downstream team-model handling mutates this same object
             clean_model_info.model_copy(update=MappingProxyType({"member_auto_router": True}))
@@ -3593,7 +3803,9 @@ async def update_model(
             if model_params.litellm_params is None:
                 raise Exception("litellm_params not provided")
 
-            _new_litellm_params_dict: Final = model_params.litellm_params.dict(exclude_none=True)
+            _new_litellm_params_dict: Final = _without_pricing_controls(
+                model_params.litellm_params.dict(exclude_none=True)
+            )
 
             ### ENCRYPT PARAMS ###
             encrypted_params: Final = MappingProxyType(
@@ -3603,15 +3815,11 @@ async def update_model(
             )
 
             ### MERGE WITH EXISTING DATA ###
-            _mp: Final[dict[str, object]] = model_params.litellm_params.dict()
-            merged_dictionary: Final = {
-                key: _existing_litellm_params_dict[key] if value is None else encrypted_params[key]
-                for key, value in _mp.items()
-                if value is not None or _existing_litellm_params_dict.get(key) is not None
-            }
+            _mp: Final[dict[str, object]] = _without_pricing_controls(model_params.litellm_params.dict())
+            merged_dictionary: Final = _posted_litellm_params(_existing_litellm_params_dict, _mp, encrypted_params)
 
             base_update: Final[PrismaCompatibleUpdateDBModel] = {
-                "litellm_params": json.dumps(merged_dictionary),
+                "litellm_params": json.dumps(dict(merged_dictionary)),
                 "updated_by": user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             }
             renamed_update: Final[PrismaCompatibleUpdateDBModel] = (
@@ -3624,12 +3832,14 @@ async def update_model(
                 deployment, _model_info, member_marker, listed_row
             )
             _raise_if_access_groups_malformed(requested_model_info)
+            posted_params: Final = model_params.litellm_params.model_dump(exclude_unset=True)
+            posted_info: Final = _model_info.model_dump(exclude_unset=True)
             async with _auto_router_capability_slot(
                 prisma_client,
                 effective_params=effective_params,
                 model_id=_model_id,
                 member_write=member_write,
-                lock_model_row=bool(requested_model_info),
+                lock_model_row=True,
             ) as table:
                 model_info_json: Final = (
                     await _locked_legacy_update_model_info_json(
@@ -3638,9 +3848,22 @@ async def update_model(
                     if requested_model_info
                     else None
                 )
-                _data: Final[PrismaCompatibleUpdateDBModel] = (
+                priced_update: Final = await _locked_posted_update(
+                    table,
+                    _model_id,
+                    posted=_mp,
+                    encrypted=encrypted_params,
+                    model_info_json=model_info_json,
+                    priced_params={k: v for k, v in posted_params.items() if v is not None},
+                    priced_info={k: v for k, v in posted_info.items() if v is not None},
+                    opts_out=_opts_out_of_currency(posted_params, posted_info),
+                )
+                if priced_update is None:
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="model not found")
+                unpriced_data: Final[PrismaCompatibleUpdateDBModel] = (
                     {**renamed_update, "model_info": model_info_json} if model_info_json is not None else renamed_update
                 )
+                _data: Final[PrismaCompatibleUpdateDBModel] = {**unpriced_data, **priced_update}
                 model_response: Final = await table.update(
                     where={"model_id": _model_id},
                     data=_data,

@@ -13690,3 +13690,297 @@ def test_completion_cost_leaves_to_python_a_claude_call_main_prices_another_way(
     reported_cost_applies: bool,
 ) -> None:
     assert _rust_priced(response, tools_params, reported_cost_applies) is None
+
+
+@pytest.mark.parametrize(
+    ("held", "expected"),
+    [(True, (pytest.approx(0.01), 0.0)), (False, (0.0, 0.0))],
+    ids=["held-deployment-prices", "plain-override"],
+)
+def test_speech_reads_per_character_prices_from_held_deployment_prices_only(held, expected):
+    prompt_cost, completion_cost = cost_per_token(
+        model="tts-1",
+        custom_llm_provider="openai",
+        call_type="speech",
+        prompt_characters=100,
+        requested_model_info_override={"input_cost_per_character": 1e-04},
+        override_priced_by_call_type=held,
+    )
+
+    assert (prompt_cost, completion_cost) == expected
+
+
+@pytest.mark.parametrize(
+    ("held", "expected"),
+    [(True, (1.0, 0.0)), (False, (0.0, 0.0))],
+    ids=["held-deployment-prices", "plain-override"],
+)
+def test_rerank_reads_per_query_prices_from_held_deployment_prices_only(held, expected):
+    prompt_cost, completion_cost = cost_per_token(
+        model="rerank-v3.5",
+        custom_llm_provider="cohere",
+        call_type="rerank",
+        rerank_billed_units={"search_units": 2},
+        requested_model_info_override={"input_cost_per_query": 0.5},
+        override_priced_by_call_type=held,
+    )
+
+    assert (prompt_cost, completion_cost) == expected
+
+
+def test_rerank_cost_called_with_positional_arguments_binds_them_as_before():
+    positional = cost_per_token(
+        "rerank-v3.5",
+        0,
+        0,
+        None,
+        "cohere",
+        None,
+        None,
+        None,
+        0,
+        0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        {"search_units": 2},
+        "rerank",
+    )
+    by_keyword = cost_per_token(
+        model="rerank-v3.5",
+        custom_llm_provider="cohere",
+        rerank_billed_units={"search_units": 2},
+        call_type="rerank",
+    )
+
+    assert positional == by_keyword
+    assert by_keyword[0] > 0
+
+
+def test_completion_cost_keeps_its_positional_parameter_order():
+    import inspect
+
+    released_order = (
+        "completion_response",
+        "model",
+        "prompt",
+        "messages",
+        "completion",
+        "total_time",
+        "call_type",
+        "custom_llm_provider",
+        "region_name",
+        "size",
+        "quality",
+        "n",
+        "custom_cost_per_token",
+        "custom_cost_per_second",
+        "requested_model_info_override",
+        "optional_params",
+        "custom_pricing",
+        "base_model",
+        "standard_built_in_tools_params",
+        "litellm_model_name",
+        "router_model_id",
+        "litellm_logging_obj",
+        "pricing_provider",
+        "service_tier",
+        "data_residency",
+        "vertex_location",
+    )
+
+    bound = inspect.signature(completion_cost).bind(*released_order)
+
+    assert tuple(bound.arguments) == released_order
+    assert all(name == value for name, value in bound.arguments.items())
+
+
+_HELD_DECISIONS_ENTRY: Final = {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 3e-06,
+    "output_cost_per_token": 5e-06,
+}
+
+
+def test_a_held_decisions_call_is_billed_at_its_held_rates_not_the_live_catalog(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "held-decisions-backend",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-05,
+            "output_cost_per_token": 2e-05,
+            "output_cost_per_token_decisions": 7e-05,
+        },
+    )
+
+    costs: Final = cost_per_token(
+        model="held-decisions-backend",
+        custom_llm_provider="openai",
+        call_type="adecisions",
+        prompt_tokens=1000,
+        completion_tokens=500,
+        requested_model_info_override=_HELD_DECISIONS_ENTRY,
+        override_priced_by_call_type=True,
+    )
+
+    assert costs == (pytest.approx(1000 * 3e-06), pytest.approx(500 * 5e-06))
+
+
+def test_a_held_decisions_call_for_a_backend_the_catalog_does_not_know_is_still_priced():
+    costs: Final = cost_per_token(
+        model="deployment-only-decider",
+        custom_llm_provider="openai",
+        call_type="asystemone",
+        prompt_tokens=1000,
+        completion_tokens=500,
+        requested_model_info_override=_HELD_DECISIONS_ENTRY,
+        override_priced_by_call_type=True,
+    )
+
+    assert costs == (pytest.approx(1000 * 3e-06), pytest.approx(500 * 5e-06))
+
+
+def test_a_held_query_priced_decisions_call_is_billed_its_held_query_price():
+    costs: Final = cost_per_token(
+        model="parallel_ai/decision",
+        custom_llm_provider="parallel_ai",
+        call_type="adecisions",
+        prompt_tokens=1000,
+        completion_tokens=500,
+        requested_model_info_override={
+            "litellm_provider": "parallel_ai",
+            "mode": "evaluation",
+            "input_cost_per_query": 0.02,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        },
+        override_priced_by_call_type=True,
+    )
+
+    assert costs == (0.02, 0.0)
+
+
+def test_a_decisions_call_with_a_plain_price_override_keeps_the_generic_token_pricing():
+    costs: Final = cost_per_token(
+        model="deployment-only-decider",
+        custom_llm_provider="openai",
+        call_type="adecisions",
+        prompt_tokens=1000,
+        completion_tokens=500,
+        requested_model_info_override=_HELD_DECISIONS_ENTRY,
+        override_priced_by_call_type=False,
+    )
+
+    assert costs == (pytest.approx(1000 * 3e-06), pytest.approx(500 * 5e-06))
+
+
+_SEARCH_RESPONSE: Final = {"object": "vector_store.search_results.page", "search_query": "q", "data": []}
+
+
+def _vector_search_cost(
+    model: str, provider: str, held: Mapping[str, object] | None, override_priced_by_call_type: bool
+) -> tuple[float, float]:
+    return cost_per_token(
+        model=model,
+        custom_llm_provider=provider,
+        call_type="vector_store_search",
+        response=_SEARCH_RESPONSE,
+        requested_model_info_override=held,
+        override_priced_by_call_type=override_priced_by_call_type,
+    )
+
+
+def _seed_catalog_search_price(monkeypatch: pytest.MonkeyPatch, price: float) -> None:
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "vertex_ai/search_api",
+        {"input_cost_per_query": price, "litellm_provider": "vertex_ai", "mode": "vector_store"},
+    )
+    changed_in_place()
+
+
+@pytest.mark.parametrize("held_query_price", [0.02, 0.0], ids=["priced", "free"])
+@pytest.mark.parametrize(
+    "model", ["vertex_ai/search_api", "vertex_ai/vertex-search-deployment"], ids=["backend-name", "deployment-id"]
+)
+def test_a_held_vertex_search_is_billed_its_held_query_price_after_the_catalog_price_changes(
+    monkeypatch: pytest.MonkeyPatch, model: str, held_query_price: float
+):
+    held: Final = {"key": "vertex_ai/search_api", "input_cost_per_query": held_query_price}
+    _seed_catalog_search_price(monkeypatch, 0.5)
+    before_edit: Final = _vector_search_cost(model, "vertex_ai", held, True)
+
+    _seed_catalog_search_price(monkeypatch, 0.9)
+
+    assert before_edit == _vector_search_cost(model, "vertex_ai", held, True) == (held_query_price, 0.0)
+
+
+def test_a_vertex_search_without_held_prices_keeps_the_catalog_query_price(monkeypatch: pytest.MonkeyPatch):
+    _seed_catalog_search_price(monkeypatch, 0.5)
+
+    assert _vector_search_cost("vertex_ai/search_api", "vertex_ai", None, False) == (0.5, 0.0)
+
+
+def test_a_held_search_on_a_provider_that_does_not_bill_searches_stays_free():
+    held: Final = {"key": "openai/vs_on_prem", "input_cost_per_query": 0.02}
+
+    assert _vector_search_cost("openai/vs_on_prem", "openai", held, True) == (0.0, 0.0)
+
+
+def test_a_held_rerank_deployment_in_its_catalog_mode_is_billed_its_held_query_price():
+    from litellm.litellm_core_utils.per_call_pricing import held_price_model_info
+
+    held_prices: Final = held_price_model_info(
+        "rerank-v3.5",
+        "cohere",
+        {
+            "metadata": {
+                "model_info": {"id": "eur-rerank"},
+                "deployment_price_entry": {"litellm_provider": "cohere", "mode": "rerank", "input_cost_per_query": 0.5},
+            }
+        },
+        "chat",
+    )
+
+    costs: Final = cost_per_token(
+        model="rerank-v3.5",
+        custom_llm_provider="cohere",
+        call_type="rerank",
+        rerank_billed_units={"search_units": 2},
+        requested_model_info_override=held_prices,
+        override_priced_by_call_type=True,
+    )
+
+    assert costs == (1.0, 0.0)
+
+
+def _citation_usage() -> Usage:
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+    setattr(usage, "citation_tokens", 2000)
+    return usage
+
+
+@pytest.mark.parametrize(("held", "billed"), [(True, 0.016), (False, 0.006)], ids=["held-prices", "plain-override"])
+def test_perplexity_citation_tokens_are_billed_from_held_deployment_prices_only(held: bool, billed: float):
+    costs: Final = cost_per_token(
+        model="sonar-deployment-only",
+        custom_llm_provider="perplexity",
+        usage_object=_citation_usage(),
+        requested_model_info_override={
+            "litellm_provider": "perplexity",
+            "mode": "chat",
+            "input_cost_per_token": 3e-06,
+            "output_cost_per_token": 6e-06,
+            "citation_cost_per_token": 5e-06,
+        },
+        override_priced_by_call_type=held,
+    )
+
+    assert sum(costs) == pytest.approx(billed)

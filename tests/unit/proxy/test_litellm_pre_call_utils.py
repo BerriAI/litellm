@@ -9926,6 +9926,33 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_despite
     assert "request_retry_count" not in updated["metadata"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allows_pricing_override", [False, True], ids=["override-off", "override-on"])
+async def test_a_client_cannot_supply_the_deployment_prices_the_router_holds_for_a_call(
+    allows_pricing_override: bool,
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    forged_entry = {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
+    data = {
+        "model": "gpt-3.5-turbo",
+        "messages": [{"role": "user", "content": "hi"}],
+        "metadata": {"deployment_price_entry": forged_entry, "client_key": "client_value"},
+    }
+
+    updated = await add_litellm_data_to_request(
+        data=data,
+        request=_reserved_stamp_request("/v1/chat/completions"),
+        user_api_key_dict=_reserved_stamp_key({"allow_client_pricing_override": allows_pricing_override}),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert "deployment_price_entry" not in updated["metadata"]
+    assert updated["metadata"]["client_key"] == "client_value"
+
+
 def _eur_rates() -> ReferenceRateLookup:
     def now() -> datetime:
         return datetime(2026, 11, 13, 16, tzinfo=timezone.utc)

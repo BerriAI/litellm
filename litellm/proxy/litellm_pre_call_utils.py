@@ -72,6 +72,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.deployment_pricing_currency import DEPLOYMENT_PRICE_ENTRY_METADATA
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     TRUSTED_CALLBACK_VARS_FIELD,
     _request_blocked_callback_params,
@@ -726,6 +727,7 @@ ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
         "rate_limit_fallback",
         "request_retry_count",
         CLIENT_OUTPUT_CEILING_METADATA_KEY,
+        DEPLOYMENT_PRICE_ENTRY_METADATA,
         ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
         USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     }

@@ -54,8 +54,11 @@ from litellm.types.router import (
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 
-async def _passthrough_row(update_data):
-    return update_data
+def _writes_onto(stored):
+    async def write_row(build):
+        return build(stored)
+
+    return write_row
 
 
 def test_model_info_accepts_valid_ptu_fields():
@@ -413,7 +416,7 @@ class TestTeamModelUpdateValidatesBeforeWriting:
             patch_data=patch_data,
             user_api_key_dict=MagicMock(),
             prisma_client=MagicMock(),
-            write_row=_passthrough_row,
+            write_row=_writes_onto(db_model),
         )
         return result, touched
 
@@ -943,7 +946,7 @@ class TestPtuDeploymentsAreNotBilledPerToken:
                     patch_data=patch,
                     user_api_key_dict=UserAPIKeyAuth(user_id="a", user_role=LitellmUserRoles.PROXY_ADMIN),
                     prisma_client=MagicMock(),
-                    write_row=_passthrough_row,
+                    write_row=_writes_onto(db_model),
                 )
 
         assert exc.value.status_code == 400

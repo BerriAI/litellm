@@ -520,6 +520,12 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
             "extraction",
             "ocr",
             "realtime",
+            "rerank",
+            "vector_store",
+            "video_generation",
+            "image_edit",
+            "search",
+            "moderation",
         ]
     ]
     supported_endpoints: list[str] | None
