@@ -1,5 +1,5 @@
 from asyncio import Future
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Container, Mapping, Sequence
 from datetime import datetime
 from typing import (
     ClassVar,
@@ -42,6 +42,7 @@ _T_co = TypeVar("_T_co", covariant=True)
 
 class RustBridgeDeclined(Exception): ...
 class RustUpstreamError(Exception): ...
+class RustDocumentFetchError(ValueError): ...
 class ForkedAfterNativeRuntimeStarted(RuntimeError): ...
 class ProcessReservedForForking(RuntimeError): ...
 class NativeRedisStoreError(Exception): ...
@@ -450,6 +451,7 @@ class NativeRouterCooldowns:
     def delete_local(self, model_id: str) -> None: ...
     def flush_local_counters(self) -> None: ...
     def snapshot(self) -> dict[str, _NativeCooldown]: ...
+    def flush_local(self) -> None: ...
 
 @final
 class NativeDeploymentHealth:
@@ -461,6 +463,7 @@ class NativeDeploymentHealth:
     def get_sync(self) -> dict[str, _NativeHealthState] | None: ...
     def get_shared_sync(self) -> dict[str, _NativeHealthState] | None: ...
     def set_sync(self, states: Mapping[str, object], ttl_seconds: float) -> None: ...
+    def flush_local(self) -> None: ...
 
 @final
 @final
@@ -481,12 +484,14 @@ class NativeActiveTeams:
         self, model: str, member: str, priority_class: str, window_seconds: int
     ) -> Future[list[ActiveMember]]: ...
     def touch_local(self, model: str, member: str, priority_class: str, window_seconds: int) -> list[ActiveMember]: ...
+    def flush_local(self) -> None: ...
 
 @final
 class NativeSensitiveRoutePins:
     def __new__(cls, client: NativeRedisClient | None) -> NativeSensitiveRoutePins: ...
     def get(self, tenant: str, session_id: str, default_ttl_seconds: float) -> Future[str | None]: ...
     def set(self, tenant: str, session_id: str, model: str, ttl_seconds: float) -> Future[None]: ...
+    def flush_local(self) -> None: ...
 
 class _UsageCounter(Protocol):
     @property
@@ -545,6 +550,7 @@ class NativeRouterSessionPins:
         eligible_values: Sequence[object] | None,
         preserve_legacy_model_ids: bool,
     ) -> object: ...
+    def flush_local(self) -> None: ...
 
 @final
 class NativeRouterUsage:
@@ -584,6 +590,7 @@ class NativeRouterUsage:
     def current_sync(self, counter: _UsageCounter, limit: float) -> float | None: ...
     def shared_or_local(self, counter: _UsageCounter) -> Future[float | None]: ...
     def flush_local_counters(self) -> None: ...
+    def flush_local(self) -> None: ...
     def snapshot(self) -> dict[str, float]: ...
 
 class _RateLimitScope(Protocol):
@@ -739,6 +746,7 @@ class NativeRateLimits:
     def increment_many_post_call(
         self, request: NativeRequestRedis, increments: Sequence[_RateLimitIncrement]
     ) -> None: ...
+    def flush_local(self) -> None: ...
 
 @final
 class LocalSizes:
@@ -806,6 +814,8 @@ class _KeyFacts(Protocol):
     def team_id(self) -> str | None: ...
     @property
     def team_object_permission_id(self) -> str | None: ...
+    @property
+    def org_id(self) -> str | None: ...
     @property
     def project_id(self) -> str | None: ...
     @property
@@ -1046,11 +1056,42 @@ class RustIdentity:
         def context(self) -> RustKeyContext: ...
 
     @final
-    class FinishedJwt(RustIdentity):
-        __match_args__: tuple[Literal["token"]] = ("token",)
-        def __new__(cls, token: UserAPIKeyAuth) -> RustIdentity.FinishedJwt: ...
+    class AutoRegisteredJwt(RustIdentity):
+        """`org_id` is the JWT's and is set only for a key created for it."""
+
+        __match_args__: tuple[
+            Literal["claims"],
+            Literal["end_user_id"],
+            Literal["user_email"],
+            Literal["org_id"],
+            Literal["user"],
+            Literal["key"],
+            Literal["project"],
+        ] = ("claims", "end_user_id", "user_email", "org_id", "user", "key", "project")
+        def __new__(
+            cls,
+            claims: dict[str, object],
+            end_user_id: str | None,
+            user_email: str | None,
+            org_id: str | None,
+            user: LiteLLM_UserTable | None,
+            key: UserAPIKeyAuth,
+            project: LiteLLM_ProjectTableCachedObj | None,
+        ) -> RustIdentity.AutoRegisteredJwt: ...
         @property
-        def token(self) -> UserAPIKeyAuth: ...
+        def claims(self) -> dict[str, object]: ...
+        @property
+        def end_user_id(self) -> str | None: ...
+        @property
+        def user_email(self) -> str | None: ...
+        @property
+        def org_id(self) -> str | None: ...
+        @property
+        def user(self) -> LiteLLM_UserTable | None: ...
+        @property
+        def key(self) -> UserAPIKeyAuth: ...
+        @property
+        def project(self) -> LiteLLM_ProjectTableCachedObj | None: ...
 
     @final
     class Jwt(RustIdentity):
@@ -1139,7 +1180,7 @@ _AuthenticatedIdentity = (
     | RustIdentity.VirtualKey
     | RustIdentity.MappedJwtKey
     | RustIdentity.AutoRegisteredJwtKey
-    | RustIdentity.FinishedJwt
+    | RustIdentity.AutoRegisteredJwt
     | RustIdentity.Jwt
 )
 
@@ -1320,6 +1361,8 @@ class RustAuthOutcome:
     @property
     def mapped_key(self) -> UserAPIKeyAuth | None: ...
     @property
+    def failed_authentication(self) -> bool: ...
+    @property
     def denied_key(self) -> UserAPIKeyAuth | None: ...
 
 @disjoint_base
@@ -1458,6 +1501,19 @@ class RustAuthStep:
         def owner(self) -> LiteLLM_UserTable | None: ...
         @property
         def runs_inference_checks(self) -> bool: ...
+
+    @final
+    class JwtUserModelBudget(RustAuthStep):
+        __match_args__: tuple[Literal["user"], Literal["user_id"], Literal["team_id"]] = ("user", "user_id", "team_id")
+        def __new__(
+            cls, user: LiteLLM_UserTable, user_id: str, team_id: str | None
+        ) -> RustAuthStep.JwtUserModelBudget: ...
+        @property
+        def user(self) -> LiteLLM_UserTable: ...
+        @property
+        def user_id(self) -> str: ...
+        @property
+        def team_id(self) -> str | None: ...
 
     @final
     class KeyTeam(RustAuthStep):
@@ -1742,45 +1798,6 @@ class RustAuthStep:
         def end_user_id(self) -> str: ...
 
     @final
-    class FinishJwt(RustAuthStep):
-        __match_args__: tuple[Literal["identity"]] = ("identity",)
-        def __new__(cls, identity: RustIdentity.Jwt) -> RustAuthStep.FinishJwt: ...
-        @property
-        def identity(self) -> RustIdentity.Jwt: ...
-
-    @final
-    class FinishAutoRegisteredJwt(RustAuthStep):
-        __match_args__: tuple[
-            Literal["claims"],
-            Literal["end_user_id"],
-            Literal["user_email"],
-            Literal["org_id"],
-            Literal["user"],
-            Literal["key"],
-        ] = ("claims", "end_user_id", "user_email", "org_id", "user", "key")
-        def __new__(
-            cls,
-            claims: dict[str, object],
-            end_user_id: str | None,
-            user_email: str | None,
-            org_id: str | None,
-            user: LiteLLM_UserTable | None,
-            key: UserAPIKeyAuth,
-        ) -> RustAuthStep.FinishAutoRegisteredJwt: ...
-        @property
-        def claims(self) -> dict[str, object]: ...
-        @property
-        def end_user_id(self) -> str | None: ...
-        @property
-        def user_email(self) -> str | None: ...
-        @property
-        def org_id(self) -> str | None: ...
-        @property
-        def user(self) -> LiteLLM_UserTable | None: ...
-        @property
-        def key(self) -> UserAPIKeyAuth: ...
-
-    @final
     class KeyMappingHash(RustAuthStep):
         __match_args__: tuple[Literal["claim_field"], Literal["claim_value"], Literal["issuer"]] = (
             "claim_field",
@@ -2006,6 +2023,10 @@ def auth_managed_agent_route_allowed(route: str, method: str | None = None) -> b
 def auth_route_matches_prefix(route: str, allowed_route: str) -> bool: ...
 def classify_billable_route(path: str, method: str) -> tuple[Literal["llm", "mcp", "a2a"], str] | None: ...
 def billable_route_passthrough_prefixes() -> list[str]: ...
+def claude_code_listed_id(name: str, max_input_tokens: float | None, routes: Container[str]) -> str: ...
+def claude_code_read_back(id: str, routes: Container[str]) -> str | None: ...
+def claude_code_looks_listed(id: str) -> bool: ...
+def claude_code_picker_accepts(name: str) -> bool: ...
 def auth_route_matches_denied(route: str, denied_route: str) -> bool: ...
 def auth_first_denied_route(forwarded_routes: Sequence[str], denied_sources: Sequence[object]) -> str | None: ...
 def auth_jwt_team_routes_grant(route: str, team_allowed_routes: object) -> bool: ...
@@ -2278,10 +2299,16 @@ class RustSpendLogWriter:
     ) -> RustSpendLogWriter: ...
     def enqueue(self, rows: Sequence[str], at_head: bool, max_bytes: int) -> int: ...
     def flush(
-        self, limit: int, retention: tuple[Sequence[str] | None, Sequence[str] | None] | None = None
+        self,
+        limit: int,
+        retention: tuple[Sequence[str] | None, Sequence[str] | None] | None = None,
+        *,
+        disable_spend_logs: bool = False,
+        disable_error_logs: bool = False,
     ) -> Future[list[dict[str, object]]]: ...
     def wait_idle(self) -> Future[None]: ...
     def dequeue(self, limit: int) -> list[str]: ...
+    def dequeue_failed_pass(self, pass_id: int, /) -> list[str]: ...
     def __len__(self) -> int: ...
 
 @final
@@ -2731,6 +2758,7 @@ class HuggingFaceEncoding:
     def n_sequences(self) -> int: ...
 
 def gil_stats() -> dict[str, int]: ...
+def rust_log_lines_delivered() -> Future[None]: ...
 def process_state_started() -> bool: ...
 def reserve_process_for_forking() -> None: ...
 
@@ -2742,6 +2770,9 @@ __all__ = [
     "AtomicOverLimit",
     "AttemptShape",
     "AuthObject",
+    "CostMapKept",
+    "CostMapRefreshStop",
+    "CostMapRefreshed",
     "DatabaseEndpoint",
     "ForkedAfterNativeRuntimeStarted",
     "GaugeOverLimit",
@@ -2814,6 +2845,7 @@ __all__ = [
     "RustBudgetRepository",
     "RustClaimIdentity",
     "RustDenial",
+    "RustDocumentFetchError",
     "RustEndUserRepository",
     "RustIdentity",
     "RustJwtKeyMappingRepository",
@@ -2860,6 +2892,10 @@ __all__ = [
     "budget_check_decision",
     "bundled_model_cost_map",
     "classify_billable_route",
+    "claude_code_listed_id",
+    "claude_code_looks_listed",
+    "claude_code_picker_accepts",
+    "claude_code_read_back",
     "completion",
     "drain_post_call_redis_batches",
     "embedding",
@@ -2878,6 +2914,7 @@ __all__ = [
     "process_state_started",
     "reserve_process_for_forking",
     "responses",
+    "rust_log_lines_delivered",
     "trace_encode_error",
     "transcription",
     "unsupported_tls_settings",
@@ -3095,10 +3132,8 @@ class _ModelInfoStep(_Step):
         "cost_entry",
         "provider",
         "pattern_models",
-        "bedrock_base",
         "discovered",
         "user_model_info",
-        "log",
         "group_params",
         "group_deployment",
         "group_capabilities",
@@ -3113,8 +3148,6 @@ class _ModelInfoStep(_Step):
     name: NotRequired[str]
     model_id: NotRequired[str]
     id: NotRequired[JsonValue]
-    level: NotRequired[Literal["debug", "error"]]
-    message: NotRequired[str]
     index: NotRequired[int]
     model_info: NotRequired[JsonValue]
     litellm_model: NotRequired[JsonValue]

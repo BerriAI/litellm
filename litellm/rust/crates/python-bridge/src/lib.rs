@@ -5,6 +5,7 @@ mod budgets;
 mod cache;
 mod callable;
 mod callbacks_model_capacity;
+mod claude_code;
 mod coercion;
 mod cost;
 mod credentials;
@@ -69,6 +70,11 @@ mod _native {
     #[pymodule_export]
     use crate::callbacks_model_capacity::{NativeModelCapacity, NativeModelCapacityState};
     #[pymodule_export]
+    use crate::claude_code::{
+        claude_code_listed_id, claude_code_looks_listed, claude_code_picker_accepts,
+        claude_code_read_back,
+    };
+    #[pymodule_export]
     use crate::cost::billable_service_tier;
     #[pymodule_export]
     use crate::cost::{
@@ -90,9 +96,11 @@ mod _native {
     #[pymodule_export]
     use crate::diagnostics::_panic_for_test;
     #[pymodule_export]
-    use crate::diagnostics::{gil_stats, process_state_started, reserve_process_for_forking};
+    use crate::diagnostics::{
+        gil_stats, process_state_started, reserve_process_for_forking, rust_log_lines_delivered,
+    };
     #[pymodule_export]
-    use crate::errors::{RustBridgeDeclined, RustUpstreamError};
+    use crate::errors::{RustBridgeDeclined, RustDocumentFetchError, RustUpstreamError};
     #[pymodule_export]
     use crate::http::unsupported_tls_settings;
     #[pymodule_export]
@@ -222,6 +230,7 @@ mod tests {
             let mut expected = vec![
                 "RustBridgeDeclined",
                 "RustUpstreamError",
+                "RustDocumentFetchError",
                 "ForkedAfterNativeRuntimeStarted",
                 "ProcessReservedForForking",
                 "ocr",
@@ -328,6 +337,7 @@ mod tests {
                 "RouterCall",
                 "AttemptShape",
                 "gil_stats",
+                "rust_log_lines_delivered",
                 "process_state_started",
                 "reserve_process_for_forking",
                 "unsupported_tls_settings",
@@ -335,6 +345,10 @@ mod tests {
                 "billable_route_passthrough_prefixes",
                 "billable_service_tier",
                 "classify_billable_route",
+                "claude_code_listed_id",
+                "claude_code_looks_listed",
+                "claude_code_picker_accepts",
+                "claude_code_read_back",
                 "budget_check_decision",
                 "NativeModelCapacity",
                 "NativeModelCapacityState",

@@ -3,16 +3,17 @@ use std::{fmt, sync::Arc, time::Duration};
 use litellm_config::LitellmRole;
 use litellm_coroutine::{Co, Reply};
 use litellm_gateway_auth_core::{
-    AgentIdentityFailure, AuthHost, BudgetExceeded, Error, KeyHash, OperatorHooks, Rows, Token,
+    AgentIdentityFailure, AuthHost, BudgetExceeded, Error, KeyHash, OperatorHooks, Refreshed, Rows,
+    Token,
     authn::{
-        jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedJwt, MappedKey},
-        key::{CachedTeam, Keyed},
+        jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
+        key::Keyed,
     },
     body::Params,
     identity::{
         jwt::{
-            AliasRead, DelegatedTeam, FinishedJwt, IdentityRead, JwtIdentity, ManagedAgent,
-            ModelAccess, Org, RegisteredAgent, Team, TeamRead, UserLookup, UserRead,
+            AliasRead, DelegatedTeam, IdentityRead, ManagedAgent, ModelAccess, Org,
+            RegisteredAgent, Team, TeamRead, UserLookup, UserRead,
         },
         key::Owner,
     },
@@ -125,12 +126,6 @@ pub(crate) struct Delegation {
     pub(crate) allowed_team_ids: Option<Vec<String>>,
 }
 
-/// `FinishedJwt`, owned.
-pub(crate) enum Finished {
-    Identity(Box<JwtIdentity<PyRows>>),
-    AutoRegisteredKey(Box<MappedJwt<PyRow>>, PyRow),
-}
-
 fn owned(text: Option<&str>) -> Option<String> {
     text.map(str::to_owned)
 }
@@ -165,7 +160,7 @@ pub(crate) enum Ask {
     },
     CachedTeam {
         team_id: String,
-        reply: Reply<Option<CachedTeam<PyRow>>>,
+        reply: Reply<Option<Refreshed<PyRow>>>,
     },
     WithTeam {
         key: PyRow,
@@ -207,6 +202,12 @@ pub(crate) enum Ask {
         key: PyRow,
         owner: Option<PyRow>,
         runs_inference_checks: bool,
+        reply: Reply<Result<(), BudgetExceeded>>,
+    },
+    JwtUserModelBudget {
+        user: PyRow,
+        user_id: String,
+        team_id: Option<String>,
         reply: Reply<Result<(), BudgetExceeded>>,
     },
     KeyTeam {
@@ -327,10 +328,6 @@ pub(crate) enum Ask {
         end_user_id: String,
         reply: Reply<PyRow>,
     },
-    FinishJwt {
-        finished: Finished,
-        reply: Reply<Result<PyRow, BudgetExceeded>>,
-    },
 
     KeyMappingHash {
         claim_field: String,
@@ -393,6 +390,7 @@ impl OperatorHooks for PythonAuthHost {
 }
 
 impl AuthHost for PythonAuthHost {
+    const READ_KEY_AFFILIATIONS: bool = false;
     type Rows = PyRows;
 
     async fn validated_end_user_id(&self, end_user_id: &str) -> Result<Option<String>, Error> {
@@ -431,7 +429,7 @@ impl AuthHost for PythonAuthHost {
         let hash = hash.clone();
         self.ask(|reply| Ask::EvictKey { hash, reply }).await
     }
-    async fn cached_team(&self, team_id: &str) -> Result<Option<CachedTeam<PyRow>>, Error> {
+    async fn cached_team(&self, team_id: &str) -> Result<Option<Refreshed<PyRow>>, Error> {
         let team_id = team_id.to_owned();
         self.ask(|reply| Ask::CachedTeam { team_id, reply }).await
     }
@@ -505,9 +503,34 @@ impl AuthHost for PythonAuthHost {
         .await?
         .map_err(Error::from)
     }
-    async fn key_team(&self, team_id: &str) -> Result<Option<PyRow>, Error> {
+    async fn jwt_user_model_budget(
+        &self,
+        user: &PyRow,
+        user_id: &str,
+        team_id: Option<&str>,
+    ) -> Result<(), Error> {
+        let (user, user_id, team_id) = (user.clone(), user_id.to_owned(), owned(team_id));
+        self.ask(|reply| Ask::JwtUserModelBudget {
+            user,
+            user_id,
+            team_id,
+            reply,
+        })
+        .await?
+        .map_err(Error::from)
+    }
+    async fn key_team(
+        &self,
+        team_id: &str,
+    ) -> Result<Option<litellm_gateway_auth_core::identity::key::KeyTeam<PyRow>>, Error> {
         let team_id = team_id.to_owned();
-        self.ask(|reply| Ask::KeyTeam { team_id, reply }).await
+        let row = self.ask(|reply| Ask::KeyTeam { team_id, reply }).await?;
+        Ok(
+            row.map(|row| litellm_gateway_auth_core::identity::key::KeyTeam {
+                row,
+                organization_id: None,
+            }),
+        )
     }
     async fn object_permission(&self, id: &str) -> Result<Option<PyRow>, Error> {
         let id = id.to_owned();
@@ -614,6 +637,7 @@ impl AuthHost for PythonAuthHost {
         &self,
         user_id: &str,
         team_id: &str,
+        _: litellm_gateway_auth_core::AffiliationRead,
     ) -> Result<Option<PyRow>, Error> {
         let (user_id, team_id) = (user_id.to_owned(), team_id.to_owned());
         self.ask(|reply| Ask::LoadTeamMembership {
@@ -670,7 +694,11 @@ impl AuthHost for PythonAuthHost {
         })
         .await
     }
-    async fn org(&self, org_id: &str) -> Result<Option<Org<PyRow>>, Error> {
+    async fn org(
+        &self,
+        org_id: &str,
+        _: litellm_gateway_auth_core::AffiliationRead,
+    ) -> Result<Option<Org<PyRow>>, Error> {
         let org_id = org_id.to_owned();
         self.ask(|reply| Ask::Org { org_id, reply }).await
     }
@@ -682,17 +710,6 @@ impl AuthHost for PythonAuthHost {
         let end_user_id = end_user_id.to_owned();
         self.ask(|reply| Ask::JwtEndUser { end_user_id, reply })
             .await
-    }
-    async fn finish_jwt(&self, finished: FinishedJwt<'_, PyRows>) -> Result<PyRow, Error> {
-        let finished = match finished {
-            FinishedJwt::Identity(identity) => Finished::Identity(Box::new(identity.clone())),
-            FinishedJwt::AutoRegisteredKey(jwt, key) => {
-                Finished::AutoRegisteredKey(Box::new(jwt.clone()), key.clone())
-            }
-        };
-        self.ask(|reply| Ask::FinishJwt { finished, reply })
-            .await?
-            .map_err(Error::from)
     }
 
     async fn key_mapping_hash(

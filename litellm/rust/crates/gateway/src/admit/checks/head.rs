@@ -8,9 +8,15 @@ use axum::http::{
 use litellm_config::LiteLlmSettings;
 
 use super::{Admit, Reason, Refused, config::messages_only};
+use crate::callbacks::{
+    prometheus,
+    registration::{self, HostFact},
+};
 
 const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
+/// The one proxy header the auth core reads, so the caller check decides on it.
+pub(super) const TEAM_HEADER: &str = "x-litellm-team-id";
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 
@@ -23,14 +29,51 @@ pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
     messages_only(&admit.config).map(|over| Reason::new(Refused::Settings, over))
 }
 
-/// Under `allowed_ips`, the address Python checks is the one its server resolved, which reads
-/// `x-forwarded-for` from a peer the operator trusts. Only `use_x_forwarded_for` makes the proxy
-/// read the header itself, so with it off a request that sends one is left to Python.
+/// With `use_x_forwarded_for` off, the client's address is the one Python's server resolved, which
+/// reads `x-forwarded-for` from a peer the operator trusts, and the native app does not know that
+/// trust. So a request that sends the header is left to Python when its address decides
+/// anything: the address `allowed_ips` checks, or the one a callback that reads
+/// `HostFact::TrustedClientAddress` logs.
 pub(super) fn forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
-    (admit.allowlists.client_addresses.reads_address()
-        && !admit.config.general_settings.use_x_forwarded_for
-        && request.headers.contains_key(FORWARDED_FOR))
-    .then(|| Reason::new(Refused::Headers, "general_settings.allowed_ips"))
+    if !is_forwarded_untrusted(admit, request) {
+        return None;
+    }
+    if admit.allowlists.client_addresses.reads_address() {
+        return Some(addressed());
+    }
+    registration::reads(&admit.config, HostFact::TrustedClientAddress)
+        .then(|| Reason::new(Refused::Headers, "litellm_settings.callbacks"))
+}
+
+/// Whether `request` sends `x-forwarded-for` while `use_x_forwarded_for` is off, so the address
+/// Python reads is one its server resolved from a peer the gateway does not know it trusts.
+fn is_forwarded_untrusted(admit: &Admit, request: &Parts) -> bool {
+    !admit.config.general_settings.use_x_forwarded_for
+        && request.headers.contains_key(FORWARDED_FOR)
+}
+
+fn addressed() -> Reason {
+    Reason::new(Refused::Headers, "general_settings.allowed_ips")
+}
+
+/// In front of Python a scrape of `/metrics` goes to Python, which merges what every process,
+/// this one included, wrote to `PROMETHEUS_MULTIPROC_DIR`.
+pub(super) fn scrape(admit: &Admit, _request: &Parts) -> Option<Reason> {
+    admit
+        .environment
+        .is_in_front_of_python()
+        .then(|| Reason::new(Refused::Route, "/metrics"))
+}
+
+/// `PrometheusAuthMiddleware` checks a scrape it authenticates against `allowed_ips` first, so one
+/// whose address Python would resolve from `x-forwarded-for` is left to Python while that
+/// allowlist reads the address, as [`forwarded_for`] leaves a call. A scrape the config opens to
+/// everyone is checked against no allowlist.
+pub(super) fn scrape_forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
+    (!prometheus::is_open(&admit.config)
+        && is_forwarded_untrusted(admit, request)
+        && admit.allowlists.client_addresses.reads_address())
+    .then(addressed)
 }
 
 pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
@@ -39,10 +82,15 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
     [
         (
             "proxy_header",
+            headers.keys().map(|name| name.as_str()).any(|name| {
+                name.starts_with("x-litellm-") && name != CALL_ID && name != TEAM_HEADER
+            }),
+        ),
+        (
+            TEAM_HEADER,
             headers
-                .keys()
-                .map(|name| name.as_str())
-                .any(|name| name.starts_with("x-litellm-") && name != CALL_ID),
+                .get(TEAM_HEADER)
+                .is_some_and(|team| team.to_str().is_err()),
         ),
         ("content_encoding", headers.contains_key(CONTENT_ENCODING)),
         (
@@ -128,6 +176,14 @@ mod tests {
         head(yaml, Method::POST, uri, sent)
     }
 
+    #[test]
+    fn a_team_header_that_is_not_ascii_stays_with_python() {
+        assert_eq!(
+            messages(DROP_PARAMS, MESSAGES, &[(TEAM_HEADER, "équipe")]).as_deref(),
+            Some(TEAM_HEADER)
+        );
+    }
+
     #[rstest]
     #[case::a_longer_path(Method::POST, "/v1/messages/count_tokens")]
     #[case::another_method(Method::GET, "/v1/messages")]
@@ -190,5 +246,41 @@ mod tests {
         let agent = [("user-agent", "claude-cli/2.1.0")];
 
         assert_eq!(messages(yaml, "/v1/messages", &agent).is_some(), named);
+    }
+
+    #[rstest]
+    #[case::allowed_ips(
+        "general_settings:\n  allowed_ips: [10.0.0.1]\n",
+        true,
+        Some("general_settings.allowed_ips")
+    )]
+    #[case::s3_v2_logging_the_requester(
+        "litellm_settings:\n  callbacks: [s3_v2]\n",
+        true,
+        Some("litellm_settings.callbacks")
+    )]
+    #[case::s3_v2_without_the_header("litellm_settings:\n  callbacks: [s3_v2]\n", false, None)]
+    #[case::s3_v2_reading_the_header_itself(
+        "general_settings:\n  use_x_forwarded_for: true\nlitellm_settings:\n  callbacks: [s3_v2]\n",
+        true,
+        None
+    )]
+    #[case::nothing_reads_the_address(DROP_PARAMS, true, None)]
+    fn a_forwarded_address_only_python_resolves_is_left_to_python_where_it_decides_anything(
+        #[case] yaml: &str,
+        #[case] forwarded: bool,
+        #[case] expected: Option<&str>,
+    ) {
+        let admit = Admit::over(&Config::from_yaml(yaml).unwrap(), vec![]);
+        let request = Request::post(MESSAGES);
+        let request = match forwarded {
+            true => request.header(FORWARDED_FOR, "203.0.113.9"),
+            false => request,
+        };
+        let request = request.body(()).unwrap().into_parts().0;
+        assert_eq!(
+            forwarded_for(&admit, &request).map(|reason| reason.over),
+            expected.map(Box::from)
+        );
     }
 }

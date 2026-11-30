@@ -58,7 +58,10 @@ impl NativeDiagnosticProcessor {
     }
 
     fn redact_text(&self, text: &str) -> PyResult<String> {
-        self.inner.redact_text(text).map_err(processing_error)
+        self.inner
+            .redact_text(text)
+            .map(|redacted| redacted.into_owned())
+            .map_err(processing_error)
     }
 
     fn redact_structured_text(&self, key: Option<&str>, text: &str) -> PyResult<String> {
