@@ -163,10 +163,10 @@ def batch_completion_models(*args, **kwargs):
         nested_kwargs: Final = kwargs.pop("kwargs", {})
         futures = {}
         with ThreadPoolExecutor(max_workers=len(deployments)) as executor:
-            for deployment in deployments:
-                futures[deployment["model"]] = executor.submit(
-                    litellm.completion, **{**kwargs, **deployment, **nested_kwargs}
-                )
+            for index, deployment in enumerate(
+                deployments  # pyright: ignore[reportUnknownArgumentType]  # deployments come from untyped **kwargs
+            ):
+                futures[index] = executor.submit(litellm.completion, **{**kwargs, **deployment, **nested_kwargs})
 
             while futures:
                 # wait for the first returned future

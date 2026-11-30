@@ -167,6 +167,49 @@ def test_completion_with_model_list_returns_the_first_deployment_that_succeeds(
     assert healthy.calls[0].request.headers["authorization"] == "Bearer healthy-key"
 
 
+def test_deployments_of_the_same_model_each_count_toward_the_answer(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    region_a: Final = respx_mock.post("https://region-a.deployment.test/v1/chat/completions").mock(
+        return_value=_chat_reply("from region a")
+    )
+    region_b: Final = respx_mock.post("https://region-b.deployment.test/v1/chat/completions").mock(
+        return_value=httpx.Response(503, json={"error": {"message": "overloaded"}})
+    )
+    model_list: Final = [
+        {
+            "model_name": "chat",
+            "litellm_params": {
+                "model": "openai/shared-model",
+                "api_base": "https://region-a.deployment.test/v1",
+                "api_key": "region-a-key",
+            },
+        },
+        {
+            "model_name": "chat",
+            "litellm_params": {
+                "model": "openai/shared-model",
+                "api_base": "https://region-b.deployment.test/v1",
+                "api_key": "region-b-key",
+            },
+        },
+    ]
+
+    response: Final = cast(
+        ModelResponse,
+        litellm.completion(
+            model="chat",
+            messages=[{"role": "user", "content": "Hey, how's it going?"}],
+            model_list=model_list,
+            max_retries=0,
+        ),
+    )
+
+    assert response.choices[0].message.content == "from region a"
+    assert (region_a.call_count, region_b.call_count) == (1, 1)
+
 def test_a_reused_model_list_sends_each_call_its_own_request(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
