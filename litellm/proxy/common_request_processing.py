@@ -163,10 +163,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     get_tags_from_request_body,
     resolve_inference_model,
 )
-from litellm.proxy.common_utils.latest_alias_model_group import (
-    is_latest_alias_reroutable,
-    select_caller_allowed_model_group,
-)
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     OverloadedProxyException,
@@ -3151,30 +3147,6 @@ def _metadata_logged_on(logged_on: LiteLLMLoggingObj) -> Mapping[str, object]:
     )
 
 
-async def _may_call_model_group(group: str, user_api_key_dict: UserAPIKeyAuth, llm_router: Router) -> bool:
-    try:
-        await can_key_call_resolved_model(group, None, user_api_key_dict, llm_router)
-    except (ProxyException, HTTPException):
-        return False
-    return True
-
-
-async def _raise_if_over_model_budget(group: str | None, user_api_key_dict: UserAPIKeyAuth, llm_router: Router) -> None:
-    from litellm.proxy.auth.user_api_key_auth import (
-        _is_within_every_model_budget,  # pyright: ignore[reportPrivateUsage]  # the group is chosen after auth, and owes the auth-time budget contract
-    )
-    from litellm.proxy.proxy_server import model_max_budget_limiter
-
-    if group is None or is_model_cost_zero(model=group, llm_router=llm_router):
-        return
-    if not await _is_within_every_model_budget(
-        valid_token=user_api_key_dict, model_max_budget_limiter=model_max_budget_limiter, model=group
-    ):
-        raise litellm.BudgetExceededError(
-            current_cost=0.0, max_budget=0.0, message=f"Model budget exceeded for model group {group}"
-        )
-
-
 class ProxyBaseLLMRequestProcessing:
     def __init__(self, data: dict, served_model: str | None = None):
         self.data = data
@@ -3666,16 +3638,6 @@ class ProxyBaseLLMRequestProcessing:
         prefetch_model = self.data.get("model")
         if llm_router is not None and isinstance(prefetch_model, str):
             RoutingContext(llm_router).arm_read_prefetch(prefetch_model, self.data)
-            await _raise_if_over_model_budget(
-                await select_caller_allowed_model_group(
-                    prefetch_model,
-                    llm_router,
-                    lambda group: _may_call_model_group(group, user_api_key_dict, llm_router),
-                    reroutable=is_latest_alias_reroutable(self.data, route_type),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
-                ),
-                user_api_key_dict,
-                llm_router,
-            )
         self.data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=self.data,

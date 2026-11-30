@@ -410,8 +410,6 @@ async def test_cancel_batch_with_unified_id_routes_with_decoded_model_and_batch_
     mock_response._hidden_params = {}
     mock_router = MagicMock()
     mock_router.acancel_batch = AsyncMock(return_value=mock_response)
-    mock_router.registry.return_value.deployments.return_value = []
-    mock_router.registry.return_value.resolve.return_value = None
     mock_request = _make_mock_request(headers={})
     mock_request.url.path = f"/v1/batches/{unified_batch_id}/cancel"
     mock_fastapi_response = MagicMock()

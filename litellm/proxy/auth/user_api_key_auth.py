@@ -70,6 +70,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     cache_key_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     can_customer_access_model,
     can_key_call_model,
+    can_key_call_resolved_model,
     can_object_call_model,
     can_project_access_model,
     can_team_access_model,
@@ -177,6 +178,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
     safe_set_request_parsed_body,
 )
+from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -473,6 +475,68 @@ def _resolve_codex_native_chatgpt_model(
     rewrite_request_model(request_data, request, target)
 
 
+def _sets_something_on(valid_token: UserAPIKeyAuth, model: str) -> bool:
+    metadata: Final = valid_token.metadata
+    return any(
+        model in (holder or ())
+        for holder in (
+            valid_token.models,
+            valid_token.team_models,
+            valid_token.model_max_budget,
+            metadata.get("model_rpm_limit"),
+            metadata.get("model_tpm_limit"),
+        )
+    )
+
+
+async def _resolve_latest_alias_model(
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
+    valid_token: UserAPIKeyAuth,
+    request: Request | None,
+    route: str,
+) -> None:
+    """Rewrite a requested latest alias to its versioned model before the allowlist, rate limit and budget
+    checks, so the request is authorized, counted, priced and reported as the versioned model. Among several
+    config models that point at the versioned model, the first one the caller may call serves the request.
+    """
+    from litellm.proxy.proxy_server import llm_router
+
+    if request is None or llm_router is None or not RouteChecks.is_llm_api_route(route=route):
+        return
+    requested: Final = request_data.get("model")
+    if request_dispatched_to_pass_through_endpoint(request) or request_dispatched_to_provider_pass_through(request):
+        return
+    if not isinstance(requested, str) or request_data.get("user_config") is not None:
+        return
+    candidates: Final = latest_alias_versioned_models(requested, llm_router, valid_token.team_id)
+    if not candidates or await read_raw_json_body(request=request) is None:
+        return
+    target: Final = await _first_callable_model(candidates, valid_token, llm_router)
+    if _sets_something_on(valid_token, requested):
+        verbose_proxy_logger.warning(
+            "Latest alias: key_alias=%s team_id=%s sets model access, a rate limit or a budget on %s, which no longer "
+            "applies. Requests for it are authorized and counted as %s.",
+            *(
+                str(value).replace("\r", "").replace("\n", "")
+                for value in (valid_token.key_alias, valid_token.team_id, requested, target)
+            ),
+        )
+    request.scope.setdefault(CLIENT_REQUESTED_MODEL_SCOPE_KEY, requested)
+    rewrite_request_model(request_data, request, target)
+
+
+async def _first_callable_model(
+    candidates: Sequence[str], valid_token: UserAPIKeyAuth, llm_router: litellm.Router
+) -> str:
+    for candidate in candidates[:-1]:
+        try:
+            await can_key_call_resolved_model(candidate, None, valid_token, llm_router)
+        except (ProxyException, HTTPException):
+            continue
+        return candidate
+    return candidates[-1]
+
+
 def get_model_names_for_budget_checks(
     model: str | list[str] | None,
 ) -> list[str]:
@@ -492,6 +556,7 @@ async def normalize_model_for_auth(
     await _normalize_claude_model(request_data, valid_token, request, route)
     await _resolve_router_settings_model_group_alias(request_data, valid_token, request, route)
     _resolve_codex_native_chatgpt_model(request_data, valid_token, request, route)
+    await _resolve_latest_alias_model(request_data, valid_token, request, route)
 
 
 def _budget_fallback_target_model(target: object) -> str | None:

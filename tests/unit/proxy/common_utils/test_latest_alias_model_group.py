@@ -1,0 +1,166 @@
+import logging
+
+import orjson
+import pytest
+from starlette.requests import Request
+
+import litellm
+from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import normalize_model_for_auth
+from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
+from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
+
+ALIAS = "gemini/gemini-flash-latest"
+VERSIONED = expand_model_latest_alias(ALIAS)[1]
+
+
+def _router(*entries: tuple[str, str] | tuple[str, str, dict[str, object]]) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": entry[0], "litellm_params": {"model": entry[1], "api_key": "k", **(entry[2] if len(entry) > 2 else {})}}
+            for entry in entries
+        ]
+    )
+
+
+def _chat_request(model: str) -> tuple[Request, dict[str, object]]:
+    body = {"model": model, "messages": [{"role": "user", "content": "hi"}]}
+    raw = orjson.dumps(body)
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [(b"content-type", b"application/json")],
+        "query_string": b"",
+        "parsed_body": (tuple(body), body),
+    }
+    return Request(scope, receive), body
+
+
+async def _model_auth_sees(
+    monkeypatch: pytest.MonkeyPatch, router: litellm.Router, requested: str, key: UserAPIKeyAuth
+) -> object:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    request, body = _chat_request(requested)
+    await normalize_model_for_auth(body, key, request, "/v1/chat/completions")
+    return body["model"]
+
+
+@pytest.mark.parametrize(
+    ("entries", "requested", "expected"),
+    [
+        pytest.param((("flash-latest", ALIAS), ("flash-pinned", VERSIONED)), "flash-latest", ("flash-pinned",), id="config model on the alias"),
+        pytest.param((("flash-latest", ALIAS),), "flash-latest", (), id="no config model on the versioned model"),
+        pytest.param((("flash-latest", ALIAS), ("flash-pinned", VERSIONED)), "flash-pinned", (), id="versioned config model"),
+        pytest.param((("gemini/*", "gemini/*"),), ALIAS, (VERSIONED,), id="provider name through a wildcard"),
+        pytest.param(
+            (("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED)), "flash-latest", ("a", "b"), id="config order"
+        ),
+        pytest.param(
+            (("flash-latest", ALIAS), ("mixed", VERSIONED), ("mixed", "gemini/gemini-other")),
+            "flash-latest",
+            (),
+            id="a config model that also serves another model is not a target",
+        ),
+        pytest.param(
+            (("flash-latest", ALIAS), ("flash-latest", "openai/gpt-x"), ("flash-pinned", VERSIONED)),
+            "flash-latest",
+            (),
+            id="a config model only partly on the alias stays itself",
+        ),
+    ],
+)
+def test_latest_alias_request_is_served_as_the_versioned_models(
+    entries: tuple[tuple[str, str], ...], requested: str, expected: tuple[str, ...]
+) -> None:
+    assert latest_alias_versioned_models(requested, _router(*entries)) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowed", "expected"),
+    [
+        pytest.param(["b"], "b", id="the config model the key may call"),
+        pytest.param(["a", "b"], "a", id="first allowed in config order"),
+        pytest.param(["flash-latest"], "b", id="a grant on the alias selects nothing, auth refuses the versioned model"),
+    ],
+)
+async def test_auth_checks_the_versioned_config_model_for_a_latest_alias_request(
+    monkeypatch: pytest.MonkeyPatch, allowed: list[str], expected: str
+) -> None:
+    router = _router(("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED))
+    seen = await _model_auth_sees(monkeypatch, router, "flash-latest", UserAPIKeyAuth(token="t", models=allowed))
+    assert seen == expected
+
+
+@pytest.mark.asyncio
+async def test_a_latest_alias_with_no_versioned_config_model_is_authorized_as_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = _router(("flash-latest", ALIAS))
+    seen = await _model_auth_sees(monkeypatch, router, "flash-latest", UserAPIKeyAuth(token="t", models=["flash-latest"]))
+    assert seen == "flash-latest"
+
+
+@pytest.mark.asyncio
+async def test_a_key_that_sets_access_on_the_alias_is_warned_about(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    router = _router(("flash-latest", ALIAS), ("flash-pinned", VERSIONED))
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await _model_auth_sees(
+            monkeypatch, router, "flash-latest", UserAPIKeyAuth(token="t", key_alias="ops", models=["flash-latest"])
+        )
+        await _model_auth_sees(
+            monkeypatch, router, "flash-latest", UserAPIKeyAuth(token="t", key_alias="fine", models=["flash-pinned"])
+        )
+    warned = [record.getMessage() for record in caplog.records if "Latest alias" in record.getMessage()]
+    assert len(warned) == 1 and "key_alias=ops" in warned[0] and "flash-pinned" in warned[0], warned
+
+
+class _Row:
+    def __init__(self, **fields: object) -> None:
+        self.__dict__.update(fields)
+
+
+class _Table:
+    def __init__(self, *rows: _Row) -> None:
+        self._rows = rows
+
+    async def find_many(self, *, where: dict[str, dict[str, list[str]]], take: int) -> list[_Row]:
+        wanted = set(where["models"]["hasSome"])
+        return [row for row in self._rows if wanted & set(row.models)][:take]
+
+
+class _Db:
+    litellm_verificationtoken = _Table(_Row(key_alias="ops", models=["flash-latest"]), _Row(key_alias="fine", models=["flash-pinned"]))
+    litellm_teamtable = _Table(_Row(team_id="team-1", models=["other", "flash-latest"]))
+
+
+@pytest.mark.asyncio
+async def test_startup_names_each_config_entry_key_and_team_that_sets_something_on_a_latest_alias(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    router = _router(("flash-latest", ALIAS, {"rpm": 2}), ("flash-pinned", VERSIONED, {"rpm": 5}))
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await warn_of_settings_on_latest_aliases(router, _Db())
+    warned = [record.getMessage() for record in caplog.records]
+    assert [(("model_list entry flash-latest sets rpm" in w), ("Key ops" in w), ("Team team-1" in w)) for w in warned] == [
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ], warned
+
+
+@pytest.mark.asyncio
+async def test_startup_is_silent_when_no_latest_alias_is_served_as_another_config_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await warn_of_settings_on_latest_aliases(_router(("flash-latest", ALIAS, {"rpm": 2})), _Db())
+    assert [record.getMessage() for record in caplog.records] == []
