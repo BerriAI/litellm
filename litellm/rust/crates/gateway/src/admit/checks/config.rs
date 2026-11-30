@@ -3,23 +3,38 @@
 //! key the config types do not name is always named.
 
 use axum::http::request::Parts;
-use litellm_callbacks_model_capacity::NAME as MODEL_CAPACITY;
 use litellm_config::{
     Config, Environment, GeneralSettings, LiteLlmSettings, PriorityReservationSettings,
-    RouterSettings, Value,
+    RouterSettings,
+    db::switches::{DbObject, SupportedDbObjects},
 };
 
 use super::{
     Admit, Reason, Refused,
     fields::{IsSet, other, unknown},
 };
+use crate::{
+    StoredConfig,
+    callbacks::{
+        registration::{self, HostFact},
+        s3_log,
+    },
+    stored::holds,
+};
+
+const STORE_MODEL_IN_DB: &str = "store_model_in_db";
+/// The `LiteLLM_UISettings` row, named when it could not be read.
+const UI_SETTINGS: &str = "ui_settings";
+/// The `general_settings` keys the config types do not name that the native app honors.
+const HONORED_GENERAL_SETTINGS: [&str; 2] = ["supported_db_objects", "encryption_algorithm"];
 
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
-const LAYERED: [&str; 12] = [
+/// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
+/// is here.
+const LAYERED: [&str; 11] = [
     "litellm_settings.drop_params",
     "litellm_settings.modify_params",
     "litellm_settings.enable_anthropic_prompt_caching",
-    "litellm_settings.reasoning_auto_summary",
     "litellm_settings.use_chat_completions_url_for_anthropic_messages",
     "litellm_settings.route_all_chat_openai_to_responses",
     "litellm_settings.gemini_live_defer_setup",
@@ -31,13 +46,53 @@ const LAYERED: [&str; 12] = [
 ];
 
 pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
-    admit
-        .stored_models
-        .iter()
-        .cloned()
-        .chain(unhonored(&admit.config, &admit.environment))
+    match admit.stored {
+        StoredConfig::Unread => {
+            return Some(Reason::new(Refused::DbConfigNotLoaded, STORE_MODEL_IN_DB));
+        }
+        StoredConfig::UiSettingsUnread => {
+            return Some(Reason::new(Refused::DbConfigNotLoaded, UI_SETTINGS));
+        }
+        StoredConfig::Unused | StoredConfig::Loaded(_) => {}
+    }
+    unhonored(&admit.config, &admit.environment)
+        .chain(stored_objects(admit))
+        .chain(forwarded_mcp_headers(admit))
         .next()
         .map(|over| Reason::new(Refused::Settings, over))
+}
+
+/// Each kind of stored object the database holds that the proxy loads beside the stored config and
+/// the native app does not read, unless `general_settings.supported_db_objects` leaves it out.
+fn stored_objects(admit: &Admit) -> impl Iterator<Item = Box<str>> + '_ {
+    let supported = SupportedDbObjects::of(&admit.config.general_settings);
+    let held = match admit.stored {
+        StoredConfig::Loaded(objects) => Some(objects),
+        StoredConfig::Unused | StoredConfig::Unread | StoredConfig::UiSettingsUnread => None,
+    };
+    <DbObject as strum::VariantArray>::VARIANTS
+        .iter()
+        .filter(move |object| {
+            held.is_some_and(|objects| holds(objects, **object)) && supported.loads(**object)
+        })
+        .map(|object| {
+            format!(
+                "general_settings.supported_db_objects.{}",
+                <&str>::from(*object)
+            )
+            .into()
+        })
+}
+
+/// A callback that reads `HostFact::McpHeaderNames` while a stored MCP server forwards a caller's
+/// header upstream, or may in a database the gateway cannot read. Python drops such a header from
+/// the headers the callback logs and the native app does not know to, unless
+/// `general_settings.supported_db_objects` leaves the stored servers out.
+fn forwarded_mcp_headers(admit: &Admit) -> Option<Box<str>> {
+    (registration::reads(&admit.config, HostFact::McpHeaderNames)
+        && admit.mcp_servers.forward_headers()
+        && SupportedDbObjects::of(&admit.config.general_settings).loads(DbObject::Mcp))
+    .then(|| "LiteLLM_MCPServerTable.extra_headers".into())
 }
 
 /// The setting Python reads only where it sends a Messages request on.
@@ -63,6 +118,8 @@ fn unhonored<'a>(
         .chain(general(config))
         .chain(router(&config.router_settings))
         .chain(litellm(config))
+        .chain(registration::unserved(config))
+        .chain(s3_log::python_hosted(config, environment))
         .chain(sections(config))
 }
 
@@ -81,8 +138,9 @@ fn spelled(config: &Config, key: Box<str>) -> Box<str> {
     config.origins.variable(&key).map_or(key, Box::from)
 }
 
-/// The variables the proxy reads that no config key sets. A variable config.yaml can also set is
-/// judged once, as the key it fills.
+/// Names the environment variables the gateway cannot serve, among those the proxy reads that no config
+/// key sets. A field bound as `field: _` is honored by the gateway, every other set field is unhandled. A
+/// variable config.yaml can also set is judged once, as the key it fills.
 fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<> {
     let Environment {
         litellm_cors_origins: _,
@@ -94,7 +152,14 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
         max_decompressed_request_bodies_in_flight_mb: _,
         non_llm_connection_timeout: _,
         litellm_rate_limit_window_size: _,
+        max_base64_length_for_logging: _,
         litellm_tpm_token_reservation_enabled: _,
+        proxy_batch_write_at: _,
+        spend_log_queue_max_bytes: _,
+        spend_log_write_batch_max_bytes: _,
+        spend_log_write_batch_max_rows: _,
+        anthropic_messages_detached_stream_drain_timeout_seconds: _,
+        anthropic_messages_max_detached_stream_drains: _,
         legacy_multi_instance_rate_limiting,
         use_aws_kms,
         litellm_ssl_ciphers,
@@ -110,6 +175,22 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
         default_cooldown_time_seconds,
         default_cooldown_redis_read_interval_seconds: _,
         default_max_redis_batch_cache_size: _,
+        litellm_local_model_cost_map: _,
+        litellm_offline_mode: _,
+        model_cost_map_min_model_count: _,
+        model_cost_map_max_shrink_ratio: _,
+        aws_region_name: _,
+        default_batch_size: _,
+        default_flush_interval_seconds: _,
+        default_s3_batch_size: _,
+        default_s3_flush_interval_seconds: _,
+        default_s3_max_concurrent_uploads: _,
+        default_s3_max_adaptive_concurrency: _,
+        s3_upload_attempt_timeout_seconds: _,
+        aws_web_identity_token: _,
+        litellm_mcp_client_side_auth_header_name: _,
+        litellm_forward_upstream: _,
+        prometheus_multiproc_dir: _,
     } = environment;
     set!(
         "",
@@ -132,9 +213,23 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
     .map(|field| field.to_uppercase().into())
 }
 
+/// Python fetches the cost map at import from `LITELLM_MODEL_COST_MAP_URL`, as the native app
+/// does at boot, and reads `litellm_settings.model_cost_map_url` from config.yaml only on a reload.
+fn set_by_its_variable(config: &Config) -> bool {
+    config
+        .origins
+        .variable("litellm_settings.model_cost_map_url")
+        .is_some()
+}
+
 /// The database settings are read as the proxy reads them, and what the proxy holds in its
-/// database beyond keys is not checked. `STORE_MODEL_IN_DB` is `Admit::stored_models`. The JWT settings shape only a caller whose token is a JWT, and the public routes
-/// only one who sends no key.
+/// database beyond keys is not checked here. `store_model_in_db` and `supported_db_objects` are
+/// honored, since boot layers the stored config in, and [`settings`] checks what it could not
+/// load. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
+/// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
+/// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
+/// `middleware::request_allowlist`, and `head::forwarded_for` names the address the native app
+/// cannot resolve as Python does.
 fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
@@ -152,6 +247,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         database_idle_in_transaction_session_timeout: _,
         database_disable_prepared_statements: _,
         proxy_config_reload_interval_seconds: _,
+        proxy_batch_write_at,
         health_check_interval: _,
         health_check_concurrency: _,
         enable_public_model_hub: _,
@@ -162,6 +258,12 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         litellm_jwtauth: _,
         allow_user_auth: _,
         token_rate_limit_type: _,
+        user_api_key_cache_ttl: _,
+        user_api_key_cache_max_size: _,
+        allowed_routes: _,
+        use_x_forwarded_for: _,
+        allowed_ips: _,
+        disable_budget_reservation: _,
         completion_model,
         max_in_flight_requests_per_worker,
         max_queued_requests_per_worker,
@@ -170,7 +272,11 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         global_max_parallel_requests,
         max_response_size_mb,
         background_health_checks,
-        store_model_in_db,
+        store_model_in_db: _,
+        disable_error_logs,
+        store_prompts_in_spend_logs,
+        maximum_spend_logs_retention_period,
+        maximum_spend_logs_retention_interval,
         forward_client_headers_to_llm_api,
         cancel_on_disconnect,
         infer_model_from_keys,
@@ -182,8 +288,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         enable_oauth2_proxy_auth,
         allow_requests_on_db_unavailable,
         allow_client_side_credentials,
-        allowed_ips,
-        allowed_routes,
         custom_auth,
         litellm_key_header_name,
         required_customer_headers,
@@ -204,6 +308,11 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             max_parallel_requests,
             global_max_parallel_requests,
             max_response_size_mb,
+            proxy_batch_write_at,
+            disable_error_logs,
+            store_prompts_in_spend_logs,
+            maximum_spend_logs_retention_period,
+            maximum_spend_logs_retention_interval,
             plugins,
             coordination_redis,
             pass_through_endpoints,
@@ -211,8 +320,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             enable_oauth2_proxy_auth,
             allow_requests_on_db_unavailable,
             allow_client_side_credentials,
-            allowed_ips,
-            allowed_routes,
             custom_auth,
             litellm_key_header_name,
             required_customer_headers,
@@ -223,20 +330,24 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         ],
         on: [
             background_health_checks,
-            store_model_in_db,
             forward_client_headers_to_llm_api,
             cancel_on_disconnect,
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
         ]
     )
-    .chain(unknown("general_settings.", additional_fields))
+    .chain(other(
+        "general_settings.",
+        additional_fields.keys(),
+        &HONORED_GENERAL_SETTINGS,
+    ))
     .map(|key| spelled(config, key))
 }
 
 /// The settings router-core never reads. It reads every other one as Python's router does, and
 /// `model` names the ones it serves through a host step the native host does not answer, for the
 /// groups a request reaches.
+/// `optional_pre_call_checks` is honored when it names only the checks it runs itself.
 fn router(settings: &RouterSettings) -> impl Iterator<Item = Box<str>> + '_ {
     let RouterSettings {
         routing_strategy: _,
@@ -279,19 +390,21 @@ fn router(settings: &RouterSettings) -> impl Iterator<Item = Box<str>> + '_ {
             max_retries,
             weights,
             tag_routing_prefix,
-            optional_pre_call_checks,
         ],
-        on: [enable_tag_filtering]
+        on: [enable_tag_filtering],
+        by: [optional_pre_call_checks => super::router::checked_by_the_host]
     )
     .chain(other("router_settings.", additional_fields.keys(), &[]))
 }
 
-/// A callback other than `dynamic_rate_limiter_v3`, the one the native app runs.
-fn other_callbacks(callbacks: &Option<Vec<Value>>) -> bool {
-    callbacks
-        .iter()
-        .flatten()
-        .any(|callback| callback.as_str() != Some(MODEL_CAPACITY))
+/// A `request_timeout` the native call reads otherwise than Python. Python fails every call on
+/// text `float()` refuses and keeps zero as a timeout, where the native call keeps neither. And
+/// the native router takes `router_settings.request_timeout` as a timeout of its own, where the
+/// Python router derives that value from this setting instead.
+fn unkept(config: &Config) -> bool {
+    config.litellm_settings.request_timeout.is_some()
+        && (crate::boot::request_timeout(&config.litellm_settings).is_none()
+            || config.router_settings.request_timeout.is_some())
 }
 
 /// A per-model limit that borrows a model's idle capacity, which the dynamic rate limiter holds
@@ -305,10 +418,14 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
     })
 }
 
-/// `drop_params` is honored whichever of the config and its variable set it, and
-/// `use_chat_completions_url_for_anthropic_messages` is [`messages_only`]. `callbacks` is honored
-/// when it names only the dynamic rate limiter, which reads `priority_reservation` and its
-/// settings. The others the native app does not read only shape another route or the UI.
+/// `drop_params` and `reasoning_auto_summary` are honored whichever of the config and its
+/// variable set them, `include_cost_in_streaming_usage` as the config sets it, `request_timeout`
+/// unless it is [`unkept`], and `use_chat_completions_url_for_anthropic_messages` is
+/// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
+/// dynamic rate limiter reads
+/// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
+/// unless [`s3_log::python_hosted`] names them. The others the native app does not read only shape
+/// another route or the UI.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
         ssl_verify: _,
@@ -321,8 +438,11 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         disable_aiohttp_trust_env: _,
         disable_aiohttp_transport: _,
         drop_params: _,
+        include_cost_in_streaming_usage: _,
+        reasoning_auto_summary: _,
         json_logs: _,
         set_verbose: _,
+        require_auth_for_metrics_endpoint: _,
         enable_redis_auth_cache: _,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
@@ -331,16 +451,16 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         autorouter_presets_url: _,
         priority_reservation: _,
         priority_reservation_settings,
+        cost_discount_config: _,
         modify_params,
         enable_anthropic_prompt_caching,
-        reasoning_auto_summary,
         request_timeout,
         num_retries,
         cache,
         cache_params,
-        callbacks,
-        success_callback,
-        failure_callback,
+        callbacks: _,
+        success_callback: _,
+        failure_callback: _,
         anthropic_prompt_caching_ttl,
         model_cost_map_url,
         anthropic_beta_headers_url,
@@ -349,24 +469,23 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     set!(
         "litellm_settings.",
         [
-            request_timeout,
             num_retries,
             cache_params,
-            success_callback,
-            failure_callback,
             anthropic_prompt_caching_ttl,
-            model_cost_map_url,
             anthropic_beta_headers_url,
         ],
-        on: [
-            cache,
-            modify_params,
-            enable_anthropic_prompt_caching,
-            reasoning_auto_summary,
-        ],
-        by: [callbacks => other_callbacks, priority_reservation_settings => borrows]
+        on: [cache, modify_params, enable_anthropic_prompt_caching],
+        by: [
+            priority_reservation_settings => borrows,
+            request_timeout => |_| unkept(config),
+            model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config)
+        ]
     )
-    .chain(unknown("litellm_settings.", additional_fields))
+    .chain(other(
+        "litellm_settings.",
+        additional_fields.keys(),
+        &[s3_log::PARAMS],
+    ))
     .map(|key| spelled(config, key))
 }
 
@@ -383,7 +502,7 @@ fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         assistant_settings,
         default_vertex_config,
         mcp_servers,
-        credential_list,
+        credential_list: _,
         guardrails,
         prompts,
         sandbox_tools,
@@ -406,7 +525,6 @@ fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             assistant_settings,
             default_vertex_config,
             mcp_servers,
-            credential_list,
             guardrails,
             prompts,
             sandbox_tools,
@@ -430,6 +548,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::McpServers;
 
     fn found(config: &Config) -> Vec<String> {
         unhonored(config, &Environment::default())
@@ -442,6 +561,45 @@ mod tests {
     }
 
     #[rstest]
+    #[case::s3_v2_beside_a_forwarding_server(
+        "litellm_settings:\n  callbacks: [s3_v2]\n",
+        McpServers::found(true),
+        Some("LiteLLM_MCPServerTable.extra_headers")
+    )]
+    #[case::s3_v2_beside_servers_forwarding_nothing(
+        "litellm_settings:\n  callbacks: [s3_v2]\n",
+        McpServers::found(false),
+        None
+    )]
+    #[case::s3_v2_over_a_database_the_gateway_cannot_read(
+        "litellm_settings:\n  callbacks: [s3_v2]\n",
+        McpServers::unread(),
+        Some("LiteLLM_MCPServerTable.extra_headers")
+    )]
+    #[case::s3_v2_with_no_database(
+        "litellm_settings:\n  callbacks: [s3_v2]\n",
+        McpServers::default(),
+        None
+    )]
+    #[case::no_s3_v2("model_list: []\n", McpServers::found(true), None)]
+    #[case::stored_servers_left_out(
+        "litellm_settings:\n  callbacks: [s3_v2]\ngeneral_settings:\n  supported_db_objects: [models]\n",
+        McpServers::found(true),
+        None
+    )]
+    fn a_stored_mcp_server_forwarding_headers_sends_s3_v2_to_python(
+        #[case] yaml: &str,
+        #[case] mcp_servers: McpServers,
+        #[case] over: Option<&str>,
+    ) {
+        let admit = Admit {
+            mcp_servers,
+            ..Admit::over(&Config::from_yaml(yaml).unwrap(), vec![])
+        };
+        assert_eq!(forwarded_mcp_headers(&admit).as_deref(), over);
+    }
+
+    #[rstest]
     #[case::a_typed_setting(
         "general_settings:\n  custom_auth: my.auth\n",
         "general_settings.custom_auth"
@@ -449,6 +607,58 @@ mod tests {
     #[case::required_customer_headers(
         "general_settings:\n  required_customer_headers: [X-Tenant-ID]\n",
         "general_settings.required_customer_headers"
+    )]
+    #[case::proxy_batch_write_at_is_zero(
+        "general_settings:\n  proxy_batch_write_at: 0\n",
+        "general_settings.proxy_batch_write_at"
+    )]
+    #[case::proxy_batch_write_at_is_fractional(
+        "general_settings:\n  proxy_batch_write_at: 60.5\n",
+        "general_settings.proxy_batch_write_at"
+    )]
+    #[case::disable_error_logs_is_false(
+        "general_settings:\n  disable_error_logs: false\n",
+        "general_settings.disable_error_logs"
+    )]
+    #[case::disable_error_logs_is_false_text(
+        "general_settings:\n  disable_error_logs: \"false\"\n",
+        "general_settings.disable_error_logs"
+    )]
+    #[case::disable_error_logs_is_invalid_text(
+        "general_settings:\n  disable_error_logs: \"invalid\"\n",
+        "general_settings.disable_error_logs"
+    )]
+    #[case::store_prompts_in_spend_logs_is_null(
+        "general_settings:\n  store_prompts_in_spend_logs: null\n",
+        "general_settings.store_prompts_in_spend_logs"
+    )]
+    #[case::store_prompts_in_spend_logs_is_true_text(
+        "general_settings:\n  store_prompts_in_spend_logs: \"true\"\n",
+        "general_settings.store_prompts_in_spend_logs"
+    )]
+    #[case::use_redis_transaction_buffer_is_false(
+        "general_settings:\n  use_redis_transaction_buffer: false\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::use_redis_transaction_buffer_is_true_text(
+        "general_settings:\n  use_redis_transaction_buffer: \"yes\"\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::use_redis_transaction_buffer_is_invalid_text(
+        "general_settings:\n  use_redis_transaction_buffer: \"invalid\"\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::use_redis_transaction_buffer_is_null(
+        "general_settings:\n  use_redis_transaction_buffer: null\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::maximum_spend_logs_retention_period_is_zero(
+        "general_settings:\n  maximum_spend_logs_retention_period: 0\n",
+        "general_settings.maximum_spend_logs_retention_period"
+    )]
+    #[case::maximum_spend_logs_retention_interval_is_null(
+        "general_settings:\n  maximum_spend_logs_retention_interval: null\n",
+        "general_settings.maximum_spend_logs_retention_interval"
     )]
     #[case::a_flag_the_proxy_defaults_off(
         "general_settings:\n  forward_client_headers_to_llm_api: true\n",
@@ -462,13 +672,95 @@ mod tests {
         "router_settings:\n  provider_budget_config: {}\n",
         "router_settings.provider_budget_config"
     )]
+    #[case::an_unknown_general_setting_beside_the_encryption_algorithm(
+        "general_settings:\n  encryption_algorithm: aes-256-gcm\n  future_setting: true\n",
+        "general_settings.future_setting"
+    )]
+    #[case::a_safeguards_classifier_the_proxy_runs(
+        "general_settings:\n  safeguards_classifier_model: gpt-classifier\n",
+        "general_settings.safeguards_classifier_model"
+    )]
+    #[case::a_pre_call_check_the_host_runs(
+        "router_settings:\n  optional_pre_call_checks: [enforce_model_rate_limits, prompt_caching]\n",
+        "router_settings.optional_pre_call_checks"
+    )]
+    #[case::a_default_end_user_budget(
+        "litellm_settings:\n  max_end_user_budget_id: b-1\n",
+        "litellm_settings.max_end_user_budget_id"
+    )]
+    #[case::end_users_checked_against_the_database(
+        "litellm_settings:\n  validate_end_user_id_in_db: true\n",
+        "litellm_settings.validate_end_user_id_in_db"
+    )]
+    #[case::end_user_cost_tracking_turned_off(
+        "litellm_settings:\n  disable_end_user_cost_tracking: true\n",
+        "litellm_settings.disable_end_user_cost_tracking"
+    )]
     #[case::a_section_the_config_types_do_not_name("future_section: {}\n", "future_section")]
     #[case::a_callback_beside_the_dynamic_rate_limiter(
-        "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, prometheus]\n",
+        "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, langfuse]\n",
         "litellm_settings.callbacks"
+    )]
+    #[case::a_callback_beside_s3_v2(
+        "litellm_settings:\n  callbacks: [s3_v2, langfuse]\n",
+        "litellm_settings.callbacks"
+    )]
+    #[case::s3_v2_stripping_base64_files(
+        "litellm_settings:\n  callbacks: [s3_v2]\n  s3_callback_params:\n    s3_bucket_name: logs\n    s3_strip_base64_files: true\n",
+        "litellm_settings.s3_callback_params.s3_strip_base64_files"
+    )]
+    #[case::s3_v2_with_a_web_identity_token(
+        "litellm_settings:\n  callbacks: [s3_v2]\n  s3_callback_params:\n    s3_aws_web_identity_token: oidc/google/aud\n",
+        "litellm_settings.s3_callback_params.s3_aws_web_identity_token"
+    )]
+    #[case::s3_v2_verifying_tls_its_own_way(
+        "litellm_settings:\n  callbacks: [s3_v2]\n  s3_callback_params:\n    s3_verify: /etc/ca.pem\n",
+        "litellm_settings.s3_callback_params.s3_verify"
+    )]
+    #[case::s3_v2_with_params_that_are_no_mapping(
+        "litellm_settings:\n  callbacks: [s3_v2]\n  s3_callback_params: logs\n",
+        "litellm_settings.s3_callback_params"
+    )]
+    #[case::a_request_timeout_float_refuses(
+        "litellm_settings:\n  request_timeout: soon\n",
+        "litellm_settings.request_timeout"
+    )]
+    #[case::no_request_timeout_at_all(
+        "litellm_settings:\n  request_timeout: 0\n",
+        "litellm_settings.request_timeout"
+    )]
+    #[case::a_request_timeout_beside_the_routers_request_timeout(
+        "litellm_settings:\n  request_timeout: 30\nrouter_settings:\n  request_timeout: 10\n",
+        "litellm_settings.request_timeout"
     )]
     fn a_setting_the_native_app_does_not_honor_is_named(#[case] yaml: &str, #[case] setting: &str) {
         assert_eq!(written(yaml), [setting]);
+    }
+
+    #[rstest]
+    fn new_general_settings_fields_default_to_honored_absence() {
+        assert_eq!(written("general_settings: {}\n"), Vec::<String>::new());
+    }
+
+    #[rstest]
+    #[case::reasoning_auto_summary_as_text(
+        "litellm_settings:\n  reasoning_auto_summary: \"false\"\n"
+    )]
+    #[case::a_request_timeout("litellm_settings:\n  request_timeout: 30\n")]
+    #[case::a_request_timeout_as_text("litellm_settings:\n  request_timeout: \"2.5\"\n")]
+    #[case::the_routers_timeout_alone("router_settings:\n  timeout: 10\n")]
+    #[case::a_request_timeout_beside_the_routers_timeout(
+        "litellm_settings:\n  request_timeout: 30\nrouter_settings:\n  timeout: 10\n"
+    )]
+    #[case::s3_v2_alone("litellm_settings:\n  callbacks: [s3_v2]\n")]
+    #[case::s3_v2_beside_the_dynamic_rate_limiter(
+        "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, s3_v2]\n"
+    )]
+    #[case::s3_v2_with_the_params_its_sink_reads(
+        "litellm_settings:\n  callbacks: [s3_v2]\n  s3_callback_params:\n    s3_bucket_name: logs\n    s3_region_name: us-east-1\n    s3_path: team\n    s3_use_key_prefix: true\n    s3_log_prompts_only: true\n    s3_partition_granularity: hour\n"
+    )]
+    fn a_messages_setting_the_native_call_reads_as_python_does_is_not_named(#[case] yaml: &str) {
+        assert_eq!(written(yaml), Vec::<String>::new());
     }
 
     #[rstest]
@@ -481,6 +773,18 @@ mod tests {
                 messages_only(&Config::from_yaml(yaml).unwrap())
             ),
             (vec![], None)
+        );
+    }
+
+    #[rstest]
+    #[case::aes_256_gcm("aes-256-gcm")]
+    #[case::xsalsa20_poly1305("xsalsa20-poly1305")]
+    fn the_encryption_algorithm_python_writes_with_is_honored(#[case] algorithm: &str) {
+        assert_eq!(
+            written(&format!(
+                "general_settings:\n  encryption_algorithm: {algorithm}\n"
+            )),
+            Vec::<String>::new()
         );
     }
 
@@ -502,7 +806,9 @@ mod tests {
 
     fn set_by(variable: &'static str, value: &'static str) -> Config {
         let lookup = move |name: &str| (name == variable).then(|| value.to_owned());
-        Config::default().with_environment(&lookup)
+        Config::default()
+            .with_environment(&lookup)
+            .with_process_environment(&lookup)
     }
 
     #[rstest]
@@ -522,10 +828,63 @@ mod tests {
     }
 
     #[rstest]
+    #[case::reasoning_auto_summary("LITELLM_REASONING_AUTO_SUMMARY", "yes", None)]
+    #[case::a_request_timeout("REQUEST_TIMEOUT", "30", None)]
+    #[case::a_request_timeout_float_refuses("REQUEST_TIMEOUT", "soon", None)]
+    #[case::no_request_timeout_at_all("REQUEST_TIMEOUT", "0", Some("REQUEST_TIMEOUT"))]
+    fn a_messages_setting_its_variable_set_is_named_by_it_only_where_the_native_call_differs(
+        #[case] variable: &'static str,
+        #[case] value: &'static str,
+        #[case] named: Option<&str>,
+    ) {
+        assert_eq!(
+            found(&set_by(variable, value)),
+            named.into_iter().collect::<Vec<_>>()
+        );
+    }
+
+    #[rstest]
+    #[case::by_its_variable(
+        set_by("LITELLM_MODEL_COST_MAP_URL", "https://cost-map.test/map.json"),
+        &[]
+    )]
+    #[case::in_the_config(
+        Config::from_yaml("litellm_settings:\n  model_cost_map_url: https://cost-map.test/map.json\n")
+            .unwrap(),
+        &["litellm_settings.model_cost_map_url"]
+    )]
+    fn the_cost_map_url_is_honored_only_where_the_proxy_fetches_at_boot_from(
+        #[case] config: Config,
+        #[case] named: &[&str],
+    ) {
+        assert_eq!(found(&config), named);
+    }
+
+    #[rstest]
     fn a_variable_holding_a_word_that_is_no_flag_is_named() {
         assert_eq!(
             found(&set_by("LITELLM_DROP_PARAMS", "maybe")),
             ["LITELLM_DROP_PARAMS"]
+        );
+    }
+
+    #[rstest]
+    #[case::for_s3_v2("litellm_settings:\n  callbacks: [s3_v2]\n", vec!["AWS_WEB_IDENTITY_TOKEN"])]
+    #[case::without_s3_v2("model_list: []\n", vec![])]
+    fn a_web_identity_token_in_the_environment_sends_only_s3_v2_to_python(
+        #[case] yaml: &str,
+        #[case] named: Vec<&str>,
+    ) {
+        let environment = Environment {
+            aws_web_identity_token: Some("oidc/google/aud".into()),
+            ..Environment::default()
+        };
+
+        assert_eq!(
+            unhonored(&Config::from_yaml(yaml).unwrap(), &environment)
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            named
         );
     }
 

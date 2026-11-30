@@ -7,14 +7,13 @@ use axum::{
     middleware::from_extractor_with_state,
     routing::get,
 };
+use litellm_config::LitellmRole;
 use litellm_gateway_auth::{
     Auth, AuthFuture, Authenticated, Authenticator, Credential, CredentialExtractor, Error,
     RequireMasterKey, authenticate,
 };
 use litellm_gateway_auth_core::{
-    Caller, KeyHash, Rows,
-    authn::key::KeyRecord,
-    identity::key::{KeyContext, TeamGrant},
+    self as auth_core, Affiliation, Caller, KeyHash, Model, Rows, authn::key::KeyRecord,
 };
 use litellm_secret_value::SecretValue;
 use rstest::rstest;
@@ -22,6 +21,7 @@ use tower::ServiceExt;
 
 const MASTER_TOKEN: &str = "master-token";
 const KEY_TOKEN: &str = "key-token";
+const ADMIN_JWT: &str = "admin-jwt";
 
 #[derive(Clone, Debug, PartialEq)]
 struct Held;
@@ -39,29 +39,59 @@ impl Rows for Held {
 }
 
 fn stored_key() -> Caller<Held> {
-    Caller::Key(Box::new(KeyContext {
-        key: KeyRecord {
-            token: Some(KeyHash::new("stored")),
-            ..KeyRecord::default()
+    Caller {
+        credential: auth_core::Credential::Key {
+            key: KeyRecord {
+                token: Some(KeyHash::new("stored")),
+                ..KeyRecord::default()
+            },
+            via: auth_core::Via::OwnToken,
         },
-        end_user: (),
-        owner: None,
-        team: TeamGrant::NoTeam,
-        project: None,
-    }))
+        affiliation: Affiliation::nobody(),
+        end_user: None,
+    }
 }
 
-/// Knows [`MASTER_TOKEN`] and [`KEY_TOKEN`], and answers a request that presents no token the way
+fn master_key() -> Caller<Held> {
+    Caller {
+        credential: auth_core::Credential::MasterKey,
+        affiliation: Affiliation::nobody(),
+        end_user: None,
+    }
+}
+
+fn admin_jwt() -> Caller<Held> {
+    Caller {
+        credential: auth_core::Credential::Jwt {
+            jwt: auth_core::JwtStamp {
+                claims: serde_json::Map::new(),
+                user_email: None,
+            },
+            actor: auth_core::JwtActor::User {
+                role: LitellmRole::ProxyAdmin,
+            },
+        },
+        affiliation: Affiliation::nobody(),
+        end_user: None,
+    }
+}
+
+/// Knows [`MASTER_TOKEN`], [`KEY_TOKEN`] and [`ADMIN_JWT`], and answers a request that presents no token the way
 /// a server with no master key does.
 struct Verifier {
     failure: Option<u16>,
 }
 
 impl Authenticator<Held> for Verifier {
+    fn reads_model(&self, _: &Credential, _: &Parts) -> bool {
+        false
+    }
+
     fn authenticate<'a>(
         &'a self,
         credential: &'a Credential,
         _: &'a Parts,
+        _: Model<'a>,
     ) -> AuthFuture<'a, Caller<Held>> {
         Box::pin(async move {
             match (self.failure, credential) {
@@ -71,8 +101,9 @@ impl Authenticator<Held> for Verifier {
                 ))),
                 (None, Credential::Transport) => Err(Error::Unconfigured),
                 (None, Credential::Token(token)) => match token.expose() {
-                    MASTER_TOKEN => Ok(Caller::MasterKey),
+                    MASTER_TOKEN => Ok(master_key()),
                     KEY_TOKEN => Ok(stored_key()),
+                    ADMIN_JWT => Ok(admin_jwt()),
                     _ => Err(Error::InvalidToken),
                 },
             }
@@ -147,7 +178,7 @@ async fn bearer_extraction_rejects_duplicates_and_does_not_trust_a_preexisting_c
         .unwrap();
     assert_eq!(app.clone().oneshot(duplicate).await.unwrap().status(), 401);
     let forged = Request::get("/protected")
-        .extension(Authenticated::<Held>::from(Caller::MasterKey))
+        .extension(Authenticated::<Held>::from(master_key()))
         .body(Body::empty())
         .unwrap();
     assert_eq!(app.clone().oneshot(forged).await.unwrap().status(), 401);
@@ -196,6 +227,7 @@ async fn route_profile_uses_only_its_selected_credentials(
 #[rstest]
 #[case::the_master_key(Some("Bearer master-token"), 204)]
 #[case::a_key(Some("Bearer key-token"), 401)]
+#[case::an_admin_jwt(Some("Bearer admin-jwt"), 401)]
 #[case::an_unknown_token(Some("Bearer other-token"), 401)]
 #[case::no_token_is_still_put_to_the_authenticator(None, 500)]
 #[case::a_malformed_header_is_no_token(Some("Basic master-token"), 500)]

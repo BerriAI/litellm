@@ -23,6 +23,7 @@ mod conformance;
 mod gateway;
 mod host;
 mod pre_request;
+mod pricing;
 mod request;
 mod response;
 mod retry;
@@ -165,7 +166,7 @@ async fn run_message(call: MessagesCall) -> MessagesResponse {
             MessagesBody::Message(message) => *message,
             MessagesBody::Unchecked(_) => panic!("a call returned no message"),
         },
-        MessagesOutput::StreamEnded | MessagesOutput::Detached => {
+        MessagesOutput::StreamEnded | MessagesOutput::Detached | MessagesOutput::HandedOver => {
             panic!("a non-streaming call returned a stream")
         }
     }
