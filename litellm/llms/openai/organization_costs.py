@@ -15,7 +15,7 @@ from litellm.constants import (
     OPENAI_ORGANIZATION_COSTS_PAGE_LIMIT,
     PROVIDER_BILLING_TIMEOUT_SECONDS,
 )
-from litellm.llms.custom_httpx.provider_billing import provider_billing_client
+from litellm.llms.custom_httpx.provider_billing import PROVIDER_BILLING_TRANSPORT_ERRORS, provider_billing_client
 from litellm.types.llms.base import LiteLLMBaseModel
 
 OPENAI_ADMIN_KEY_ENV_VAR: Final = "OPENAI_ADMIN_KEY"
@@ -115,7 +115,7 @@ async def fetch_openai_daily_costs(
         )
         try:
             response: Final = await http_get(costs_url, params, headers)
-        except httpx.HTTPError as exc:
+        except PROVIDER_BILLING_TRANSPORT_ERRORS as exc:
             return OpenAICostsRequestFailed(f"request failed: could not reach {costs_url} ({type(exc).__name__})")
         if response.status_code != 200:
             return OpenAICostsRequestFailed(f"HTTP {response.status_code}: {response.text[:300]}")
