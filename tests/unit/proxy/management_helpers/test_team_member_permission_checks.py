@@ -1,3 +1,4 @@
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
@@ -65,18 +66,18 @@ class TestGetPermissionsForTeamMember:
 
     def test_every_offered_permission_resolves(self):
         """Every permission /team/permissions_list offers can be stored on a team without breaking member requests."""
-        offered = LiteLLMRoutes.key_management_routes.value
-        team = _make_team_table(offered)
+        offered: Final = LiteLLMRoutes.key_management_routes.value
+        team: Final = _make_team_table(offered)
 
-        result = TeamMemberPermissionChecks.get_permissions_for_team_member(team_table=team)
+        result: Final = TeamMemberPermissionChecks.get_permissions_for_team_member(team_table=team)
 
         assert {permission.value for permission in result} == {*offered, "/key/info", "/key/health"}
 
     def test_unknown_stored_permission_is_skipped(self):
         """A stored value that is not a known route is ignored and the known ones still apply."""
-        team = _make_team_table(["/key/generate", "/not/a/real/route"])
+        team: Final = _make_team_table(["/key/generate", "/not/a/real/route"])
 
-        result = TeamMemberPermissionChecks.get_permissions_for_team_member(team_table=team)
+        result: Final = TeamMemberPermissionChecks.get_permissions_for_team_member(team_table=team)
 
         assert set(result) == {
             KeyManagementRoutes.KEY_GENERATE,
