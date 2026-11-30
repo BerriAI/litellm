@@ -3801,6 +3801,8 @@ dependencies = [
  "litellm-protocol",
  "litellm-util",
  "multer",
+ "rand 0.8.8",
+ "rmcp",
  "rust_decimal",
  "serde",
  "serde_json",

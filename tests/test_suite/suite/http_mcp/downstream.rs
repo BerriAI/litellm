@@ -1,0 +1,546 @@
+//! Streamable HTTP downstream (plan P7 Task 21): routes, checks, session modes.
+
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use litellm_api_http::mcp::{Capability, ProtocolPolicy};
+use serde_json::{Value, json};
+use tower::{Layer, Service};
+
+use super::{
+    ALLOWED_ORIGIN, config, initialize_body, open_session, request, rig, rig_with, rpc_body, send,
+};
+
+fn list_body(id: i64) -> Value {
+    rpc_body(id, "tools/list", json!({}))
+}
+
+fn tool_names(result: &Value) -> Vec<String> {
+    result["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn initialize_list_call_roundtrip_stateful_and_stateless() {
+    let rig = rig();
+    let sid = open_session(&rig, "/mcp", "good-a").await;
+    let headers = [
+        ("mcp-session-id", sid.as_str()),
+        ("mcp-protocol-version", "2025-06-18"),
+    ];
+    let listed = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &headers,
+            Some(&list_body(2)),
+        ),
+    )
+    .await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(tool_names(listed.result()), ["echo", "scope", "fail-setup"]);
+    let called = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &headers,
+            Some(&rpc_body(
+                3,
+                "tools/call",
+                json!({"name": "echo", "arguments": {"text": "hi"}}),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(called.result()["content"][0]["text"], "hi");
+    assert_eq!(called.result()["isError"], false);
+
+    // The same calls without a session take the stateless path.
+    let listed = send(
+        &rig,
+        request("POST", "/mcp", Some("good-a"), &[], Some(&list_body(4))),
+    )
+    .await;
+    assert_eq!(listed.status, StatusCode::OK, "{:?}", listed.messages);
+    assert_eq!(tool_names(listed.result()), ["echo", "scope", "fail-setup"]);
+    let called = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[],
+            Some(&rpc_body(
+                5,
+                "tools/call",
+                json!({"name": "echo", "arguments": {"text": "again"}}),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(called.result()["content"][0]["text"], "again");
+}
+
+#[tokio::test]
+async fn list_cursor_reaches_the_use_case() {
+    let rig = rig();
+    let reply = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[],
+            Some(&rpc_body(2, "tools/list", json!({"cursor": "page-2"}))),
+        ),
+    )
+    .await;
+    assert_eq!(tool_names(reply.result()), ["second"]);
+}
+
+#[tokio::test]
+async fn all_downstream_routes_answer() {
+    let rig = rig();
+    for path in [
+        "/mcp",
+        "/mcp/",
+        "/mcp/alpha",
+        "/mcp/alpha/mcp",
+        "/alpha/mcp",
+        "/toolset/kit/mcp",
+        "/mcp/proxy",
+    ] {
+        let reply = send(
+            &rig,
+            request("POST", path, Some("good-a"), &[], Some(&list_body(1))),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "POST {path}");
+        assert!(
+            !reply.result().is_null(),
+            "POST {path}: {:?}",
+            reply.messages
+        );
+        let get = send(&rig, request("GET", path, Some("good-a"), &[], None)).await;
+        assert_ne!(get.status, StatusCode::NOT_FOUND, "GET {path}");
+        let delete = send(&rig, request("DELETE", path, Some("good-a"), &[], None)).await;
+        assert_ne!(delete.status, StatusCode::NOT_FOUND, "DELETE {path}");
+    }
+    let enabled = send(
+        &rig,
+        request("GET", "/mcp/enabled", Some("good-a"), &[], None),
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert_eq!(enabled.messages[0], json!({"enabled": true}));
+}
+
+#[tokio::test]
+async fn toolset_route_wins_over_server_route() {
+    let rig = rig();
+    let call = rpc_body(1, "tools/call", json!({"name": "scope", "arguments": {}}));
+    let toolset = send(
+        &rig,
+        request("POST", "/toolset/kit/mcp", Some("good-a"), &[], Some(&call)),
+    )
+    .await;
+    assert_eq!(toolset.result()["content"][0]["text"], "toolset:kit");
+    let server = send(
+        &rig,
+        request("POST", "/kit/mcp", Some("good-a"), &[], Some(&call)),
+    )
+    .await;
+    assert_eq!(server.result()["content"][0]["text"], "server:kit");
+    let nested = send(
+        &rig,
+        request("POST", "/mcp/kit/mcp", Some("good-a"), &[], Some(&call)),
+    )
+    .await;
+    assert_eq!(nested.result()["content"][0]["text"], "server:kit");
+    let proxy = send(
+        &rig,
+        request("POST", "/mcp/proxy", Some("good-a"), &[], Some(&call)),
+    )
+    .await;
+    assert_eq!(proxy.result()["content"][0]["text"], "proxy");
+}
+
+#[tokio::test]
+async fn unknown_scope_is_404_without_saying_why() {
+    let rig = rig();
+    let reply = send(
+        &rig,
+        request(
+            "POST",
+            "/missing/mcp",
+            Some("good-a"),
+            &[],
+            Some(&list_body(1)),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn forged_toolset_header_never_reaches_authorization_or_the_service() {
+    let rig = rig();
+    let reply = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[
+                ("x-mcp-toolset-id", "stolen"),
+                ("x-mcp-toolset", "stolen"),
+                ("x-mcp-servers", "alpha"),
+            ],
+            Some(&list_body(1)),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let seen = rig.flows.seen.headers.lock().unwrap();
+    let headers = seen.last().unwrap();
+    assert!(headers.get("x-mcp-toolset-id").is_none());
+    assert!(headers.get("x-mcp-toolset").is_none());
+    assert!(headers.get("x-mcp-servers").is_some(), "narrowing is kept");
+}
+
+#[tokio::test]
+async fn host_and_origin_are_validated() {
+    let rig = rig();
+    let body = list_body(1);
+    let mut rebinding = request("POST", "/mcp", Some("good-a"), &[], Some(&body));
+    rebinding
+        .headers_mut()
+        .insert("host", "evil.example".parse().unwrap());
+    assert_eq!(send(&rig, rebinding).await.status, StatusCode::FORBIDDEN);
+    let cross_site = request(
+        "POST",
+        "/mcp",
+        Some("good-a"),
+        &[("origin", "https://evil.example")],
+        Some(&body),
+    );
+    assert_eq!(send(&rig, cross_site).await.status, StatusCode::FORBIDDEN);
+    let allowed = request(
+        "POST",
+        "/mcp",
+        Some("good-a"),
+        &[("origin", ALLOWED_ORIGIN)],
+        Some(&body),
+    );
+    assert_eq!(send(&rig, allowed).await.status, StatusCode::OK);
+    let no_origin = request("POST", "/mcp", Some("good-a"), &[], Some(&body));
+    assert_eq!(send(&rig, no_origin).await.status, StatusCode::OK);
+    let mut empty = config();
+    empty.host_origin.allowed_hosts.clear();
+    let closed = rig_with(empty, tower::layer::util::Identity::new());
+    let refused = send(
+        &closed,
+        request("POST", "/mcp", Some("good-a"), &[], Some(&body)),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::FORBIDDEN,
+        "an empty allowlist admits nothing"
+    );
+}
+
+#[tokio::test]
+async fn unsupported_protocol_version_is_400() {
+    let rig = rig();
+    let reply = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[("mcp-protocol-version", "1999-01-01")],
+            Some(&list_body(1)),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    let mut narrow = config();
+    narrow.protocol = ProtocolPolicy {
+        versions: BTreeSet::from(["2025-11-25".to_owned()]),
+        ..ProtocolPolicy::default()
+    };
+    let narrow = rig_with(narrow, tower::layer::util::Identity::new());
+    let reply = send(
+        &narrow,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[("mcp-protocol-version", "2024-11-05")],
+            Some(&list_body(1)),
+        ),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::BAD_REQUEST,
+        "a known version that is switched off"
+    );
+}
+
+#[tokio::test]
+async fn disabled_capability_is_32601_and_absent_from_initialize() {
+    let mut cfg = config();
+    cfg.protocol.disabled_capabilities = BTreeSet::from([Capability::Prompts]);
+    let rig = rig_with(cfg, tower::layer::util::Identity::new());
+    let init = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[],
+            Some(&initialize_body("2025-06-18")),
+        ),
+    )
+    .await;
+    let capabilities = &init.result()["capabilities"];
+    assert!(capabilities.get("prompts").is_none(), "{capabilities}");
+    assert!(capabilities.get("tools").is_some());
+    let sid = init
+        .headers
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[
+                ("mcp-session-id", &sid),
+                ("mcp-protocol-version", "2025-06-18"),
+            ],
+            Some(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+        ),
+    )
+    .await;
+    let prompts = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[
+                ("mcp-session-id", &sid),
+                ("mcp-protocol-version", "2025-06-18"),
+            ],
+            Some(&rpc_body(2, "prompts/list", json!({}))),
+        ),
+    )
+    .await;
+    assert_eq!(prompts.error_code(), Some(-32601));
+}
+
+#[tokio::test]
+async fn client_supplied_session_id_is_ignored() {
+    let rig = rig();
+    let reply = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[("mcp-session-id", "attacker-chosen")],
+            Some(&initialize_body("2025-06-18")),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.messages);
+    let sid = reply
+        .headers
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_ne!(sid, "attacker-chosen");
+}
+
+#[tokio::test]
+async fn oversized_message_is_rejected_with_413() {
+    let rig = rig();
+    let big = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"text": "x".repeat(32 * 1024)}},
+    });
+    let reply = send(
+        &rig,
+        request("POST", "/mcp", Some("good-a"), &[], Some(&big)),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn unauthenticated_request_gets_401_with_resource_metadata_challenge() {
+    let rig = rig();
+    let none = send(
+        &rig,
+        request("POST", "/mcp", None, &[], Some(&list_body(1))),
+    )
+    .await;
+    assert_eq!(none.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        none.headers["www-authenticate"],
+        "Bearer resource_metadata=\"https://gateway.test/.well-known/oauth-protected-resource/mcp\""
+    );
+    let bad = send(
+        &rig,
+        request("POST", "/kit/mcp", Some("bad"), &[], Some(&list_body(1))),
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        bad.headers["www-authenticate"],
+        "Bearer resource_metadata=\"https://gateway.test/.well-known/oauth-protected-resource/kit/mcp\""
+    );
+    assert_eq!(
+        rig.flows
+            .seen
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn session_mode_selection_matches_legacy_rules() {
+    let rig = rig();
+    // No session and not an initialize: served without a session.
+    let stateless = send(
+        &rig,
+        request("POST", "/mcp", Some("good-a"), &[], Some(&list_body(1))),
+    )
+    .await;
+    assert_eq!(stateless.status, StatusCode::OK);
+    assert!(stateless.headers.get("mcp-session-id").is_none());
+    // A session id selects the stateful path, where an unknown id is 404.
+    let unknown = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[("mcp-session-id", "no-such-session")],
+            Some(&list_body(2)),
+        ),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    // An initialize opens a session.
+    let init = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[],
+            Some(&initialize_body("2025-06-18")),
+        ),
+    )
+    .await;
+    assert!(init.headers.get("mcp-session-id").is_some());
+    // A 2026-07-28 request is served without a session.
+    let modern = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[("mcp-protocol-version", "2026-07-28")],
+            Some(&list_body(3)),
+        ),
+    )
+    .await;
+    assert!(
+        modern.headers.get("mcp-session-id").is_none(),
+        "{:?}",
+        modern.messages
+    );
+}
+
+/// A layer standing for a session store that is down: every stateful request is answered 503.
+#[derive(Clone)]
+struct StoreDown;
+
+#[derive(Clone)]
+struct StoreDownService;
+
+impl<S> Layer<S> for StoreDown {
+    type Service = StoreDownService;
+
+    fn layer(&self, _inner: S) -> StoreDownService {
+        StoreDownService
+    }
+}
+
+impl Service<Request<Full<Bytes>>> for StoreDownService {
+    type Response = Response<BoxBody<Bytes, Infallible>>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Infallible>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _request: Request<Full<Bytes>>) -> Self::Future {
+        Box::pin(async {
+            let mut response = Response::new(Full::new(Bytes::from_static(b"down")).boxed());
+            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            Ok(response)
+        })
+    }
+}
+
+#[tokio::test]
+async fn stateless_calls_survive_a_session_store_outage() {
+    let rig = rig_with(config(), StoreDown);
+    let init = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[],
+            Some(&initialize_body("2025-06-18")),
+        ),
+    )
+    .await;
+    assert_eq!(init.status, StatusCode::SERVICE_UNAVAILABLE);
+    let listed = send(
+        &rig,
+        request("POST", "/mcp", Some("good-a"), &[], Some(&list_body(2))),
+    )
+    .await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(tool_names(listed.result()), ["echo", "scope", "fail-setup"]);
+}

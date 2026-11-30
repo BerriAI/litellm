@@ -28,6 +28,7 @@ mod client;
 mod infra_postgres;
 
 mod api_http;
+mod http_mcp;
 mod app;
 mod http_identity;
 mod infra_guardrails;
