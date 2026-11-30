@@ -166,6 +166,7 @@ use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
+use crate::mcp_wiring;
 use crate::p9_wiring;
 use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
@@ -491,6 +492,8 @@ async fn start(
     let redis_config = cfg.redis.redis_config(secrets.redis.clone());
     let keys = KeySpace::new(&redis_config.key_prefix);
     let redis = RedisClient::connect_lazy(redis_config);
+    let mcp_redis = redis.clone();
+    let mcp_keys = keys.clone();
     life.completed(REDIS);
     let metrics = metrics_registry(cfg)?;
     if let Some(exports) = &life.exports {
@@ -742,7 +745,17 @@ async fn start(
             readiness.handle.clone(),
             serving,
             search_routes,
-            identity.surfaces().merge(p8.surfaces()).merge(admin_routes),
+            identity
+                .surfaces()
+                .merge(p8.surfaces())
+                .merge(admin_routes)
+                .merge(mcp_wiring::admin_routes(mcp_wiring::McpAdminParts {
+                    cfg: &cfg.mcp,
+                    identity: &identity,
+                    pools: &pools,
+                    redis: &mcp_redis,
+                    keys: &mcp_keys,
+                })),
         )
         .await?,
     );

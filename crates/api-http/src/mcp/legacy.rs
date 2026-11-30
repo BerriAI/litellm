@@ -22,14 +22,15 @@ use futures_util::StreamExt;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderValue, Request, StatusCode};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
-use litellm_app::mcp::session::{McpFlows, session_origin};
-use litellm_domain::mcp::session::{DEFAULT_PER_OWNER_SESSIONS, OwnerFp, RouteScope};
+use litellm_app::mcp::session::{McpFlows, RelayError, session_origin};
+use litellm_domain::mcp::session::{DEFAULT_PER_OWNER_SESSIONS, OwnerFp, RouteScope, SessionId};
 use rand::RngCore;
 use rmcp::model::{ClientJsonRpcMessage, GetExtensions, ServerJsonRpcMessage};
 use rmcp::service::{RoleServer, serve_server_with_ct};
 use rmcp::transport::Transport;
 use tokio::sync::mpsc;
 
+use super::Authenticated;
 use super::handler::GatewayHandler;
 use super::routes::{McpHttp, admit, refusal};
 use crate::session::{form_pairs, only};
@@ -39,10 +40,15 @@ const STREAM_BUFFER: usize = 64;
 const SESSION_BUFFER: usize = 64;
 const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const REMOVED_VERSION: &str = "2026-07-28";
+const KEEP_ALIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct LegacySession {
     owner: OwnerFp,
     to_service: mpsc::Sender<ClientJsonRpcMessage>,
+    /// Who opened the stream: the identity a message forwarded from another instance runs as.
+    /// The instance that received that message has authenticated and authorized it first, and no
+    /// credential crosses instances.
+    authenticated: Authenticated,
 }
 
 /// The SSE sessions this instance holds.
@@ -51,7 +57,49 @@ pub struct LegacySessions {
     sessions: Mutex<HashMap<String, LegacySession>>,
 }
 
+impl std::fmt::Debug for LegacySessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LegacySessions(..)")
+    }
+}
+
+fn attach_parts(message: &mut ClientJsonRpcMessage, parts: http::request::Parts) {
+    match message {
+        ClientJsonRpcMessage::Request(request) => {
+            request.request.extensions_mut().insert(parts);
+        }
+        ClientJsonRpcMessage::Notification(notification) => {
+            notification.notification.extensions_mut().insert(parts);
+        }
+        _ => {}
+    }
+}
+
 impl LegacySessions {
+    /// Delivers a message another instance forwarded to the session this instance holds.
+    pub async fn deliver_forwarded(&self, sid: &str, body: serde_json::Value) {
+        let target = {
+            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions
+                .get(sid)
+                .map(|session| (session.to_service.clone(), session.authenticated.clone()))
+        };
+        let Some((sender, authenticated)) = target else {
+            tracing::debug!("mcp_legacy_forward_without_session");
+            return;
+        };
+        let Ok(mut message) = serde_json::from_value::<ClientJsonRpcMessage>(body) else {
+            tracing::warn!("mcp_legacy_forward_malformed");
+            return;
+        };
+        let (mut parts, ()) = Request::new(()).into_parts();
+        parts.extensions.insert(authenticated);
+        attach_parts(&mut message, parts);
+        if sender.send(message).await.is_err() {
+            tracing::debug!("mcp_legacy_forward_session_ended");
+        }
+    }
+
     fn insert(&self, id: String, session: LegacySession) -> bool {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let held = sessions
@@ -168,11 +216,19 @@ async fn open<F: McpFlows>(State(st): State<Arc<McpHttp<F>>>, request: Request<B
     let (out, outbound) = mpsc::channel(STREAM_BUFFER);
     let cancel = st.config.shutdown.child_token();
     let session = LegacySession {
-        owner: origin.owner_fp,
+        owner: origin.owner_fp.clone(),
         to_service,
+        authenticated,
     };
-    if !st.legacy.insert(id.clone(), session) {
+    if !st.config.legacy.insert(id.clone(), session) {
         return refusal(StatusCode::TOO_MANY_REQUESTS, "session_cap");
+    }
+    let held_sid = SessionId::new(id.clone());
+    if let (Some(relay), Some(held)) = (&st.config.relay, &held_sid)
+        && relay.register(held, &origin).await.is_err()
+    {
+        st.config.legacy.remove(&id);
+        return refusal(StatusCode::SERVICE_UNAVAILABLE, "session_store_unavailable");
     }
     let handler = GatewayHandler::new(st.flows.clone(), st.config.protocol.clone());
     let sessions = st.clone();
@@ -188,8 +244,29 @@ async fn open<F: McpFlows>(State(st): State<Arc<McpHttp<F>>>, request: Request<B
             }
             Err(error) => tracing::debug!(%error, "mcp_legacy_session_not_initialized"),
         }
-        sessions.legacy.remove(&sid);
+        sessions.config.legacy.remove(&sid);
+        if let (Some(relay), Some(held)) = (&sessions.config.relay, SessionId::new(sid)) {
+            relay.forget(&held).await;
+        }
     });
+    if let (Some(relay), Some(held)) = (st.config.relay.clone(), held_sid) {
+        let alive = cancel.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(KEEP_ALIVE_EVERY);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = alive.cancelled() => return,
+                    _ = tick.tick() => {
+                        if relay.keep_alive(&held).await == Err(RelayError::NotHeld) {
+                            alive.cancel();
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
     let guard = cancel.drop_guard();
     let endpoint = format!("{ENDPOINT_PATH}?session_id={id}");
     let stream = futures_util::stream::once(async move { frame("endpoint", &endpoint) })
@@ -236,11 +313,10 @@ async fn message<F: McpFlows>(
         return refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal");
     };
     let pairs = form_pairs(query.as_deref().unwrap_or("").as_bytes());
-    let Some(sender) =
-        only(&pairs, "session_id").and_then(|id| st.legacy.sender_of(id, &origin.owner_fp))
-    else {
+    let Some(wanted) = only(&pairs, "session_id") else {
         return refusal(StatusCode::NOT_FOUND, "session_not_found");
     };
+    let local = st.config.legacy.sender_of(wanted, &origin.owner_fp);
     let bytes = match Limited::new(body, st.config.limits.max_message_bytes)
         .collect()
         .await
@@ -251,23 +327,34 @@ async fn message<F: McpFlows>(
         }
         Err(_) => return refusal(StatusCode::BAD_REQUEST, "unreadable_body"),
     };
-    let Ok(mut message) = serde_json::from_slice::<ClientJsonRpcMessage>(&bytes) else {
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return refusal(StatusCode::BAD_REQUEST, "invalid_message");
+    };
+    let Ok(mut message) = serde_json::from_value::<ClientJsonRpcMessage>(body.clone()) else {
+        return refusal(StatusCode::BAD_REQUEST, "invalid_message");
+    };
+    let Some(sender) = local else {
+        let (Some(relay), Some(held)) = (&st.config.relay, SessionId::new(wanted)) else {
+            return refusal(StatusCode::NOT_FOUND, "session_not_found");
+        };
+        return match relay.forward(&held, &origin.owner_fp, body).await {
+            Ok(()) => accepted(),
+            Err(RelayError::NotHeld) => refusal(StatusCode::NOT_FOUND, "session_not_found"),
+            Err(RelayError::Unavailable) => {
+                refusal(StatusCode::SERVICE_UNAVAILABLE, "session_store_unavailable")
+            }
+        };
     };
     parts.extensions.insert(origin);
     parts.extensions.insert(authenticated);
-    match &mut message {
-        ClientJsonRpcMessage::Request(request) => {
-            request.request.extensions_mut().insert(parts);
-        }
-        ClientJsonRpcMessage::Notification(notification) => {
-            notification.notification.extensions_mut().insert(parts);
-        }
-        _ => {}
-    }
+    attach_parts(&mut message, parts);
     if sender.send(message).await.is_err() {
         return refusal(StatusCode::NOT_FOUND, "session_not_found");
     }
+    accepted()
+}
+
+fn accepted() -> Response {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::ACCEPTED;
     response

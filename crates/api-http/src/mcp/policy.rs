@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 
 use http::HeaderMap;
-use http::uri::Authority;
 use http::header::{HOST, ORIGIN};
+use http::uri::Authority;
 use url::Url;
 
 /// The protocol versions the gateway knows how to serve.
@@ -50,7 +50,10 @@ impl HostOriginPolicy {
         };
         let declared = [header, authority.map(Authority::as_str)];
         if declared.iter().all(Option::is_none)
-            || declared.iter().flatten().any(|host| !self.host_allowed(host))
+            || declared
+                .iter()
+                .flatten()
+                .any(|host| !self.host_allowed(host))
         {
             return Err(OriginRefusal::Host);
         }

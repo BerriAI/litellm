@@ -33,7 +33,7 @@ use litellm_domain::mcp::session::{
 };
 use litellm_domain::state::mcp_session::McpSessionState;
 use litellm_ports::mcp::{
-    CapOutcome, InstanceMsg, InstanceStream, Lease, McpEventBus, McpSessionStore, McpStoreError,
+    CapOutcome, IdentifiedSession, InstanceMsg, InstanceStream, Lease, McpEventBus, McpSessionStore, McpStoreError,
     Page, ReplayError, ReplayStream, SessionSummary, StreamClaim,
 };
 use redis::Value;
@@ -904,6 +904,19 @@ impl McpSessionStore for RedisMcpSessions {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<Page<SessionSummary>, McpStoreError> {
+        let page = self.list_identified_by_org(org, cursor, limit).await?;
+        Ok(Page {
+            items: page.items.into_iter().map(|found| found.summary).collect(),
+            next: page.next,
+        })
+    }
+
+    async fn list_identified_by_org(
+        &self,
+        org: OrgId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<IdentifiedSession>, McpStoreError> {
         let limit = limit.min(MAX_PAGE);
         let key = self.keys.org_index(&org.to_string());
         let mut after = cursor.map(IndexCursor::decode).transpose()?;
@@ -918,7 +931,10 @@ impl McpSessionStore for RedisMcpSessions {
                 let sid = sid_of(&entry.member)?;
                 match self.load_full(&sid).await? {
                     Some(loaded) if loaded.rec.meta.org == Some(org) => {
-                        items.push(summary_of(&sid, &loaded));
+                        items.push(IdentifiedSession {
+                            summary: summary_of(&sid, &loaded),
+                            sid,
+                        });
                     }
                     _ => self.index_remove(key.clone(), &sid).await,
                 }
@@ -1072,6 +1088,9 @@ fn encode_msg(msg: &InstanceMsg) -> Vec<u8> {
         InstanceMsg::ClientResponse { sid, rpc_id, body } => {
             json!({"t": "client_response", "sid": sid.as_str(), "rpc_id": rpc_id, "body": body})
         }
+        InstanceMsg::LegacyMessage { sid, body } => {
+            json!({"t": "legacy_message", "sid": sid.as_str(), "body": body})
+        }
     }
     .to_string()
     .into_bytes()
@@ -1089,6 +1108,10 @@ fn decode_msg(raw: &[u8]) -> Option<InstanceMsg> {
         "client_response" => Some(InstanceMsg::ClientResponse {
             sid,
             rpc_id: value.get("rpc_id")?.as_str()?.to_owned(),
+            body: value.get("body")?.clone(),
+        }),
+        "legacy_message" => Some(InstanceMsg::LegacyMessage {
+            sid,
             body: value.get("body")?.clone(),
         }),
         _ => None,

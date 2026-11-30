@@ -241,3 +241,152 @@ async fn legacy_sessions_are_capped_per_owner() {
     drop(other);
     drop(held);
 }
+
+mod across_instances {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use litellm_api_http::mcp::legacy::LegacySessions;
+    use litellm_domain::ids::InstanceId;
+    use litellm_domain::mcp::session::SessionId;
+    use litellm_infra_mcp::{
+        ClientResponseSink, InstanceChannel, RedisLegacyRelay, spawn_listener,
+    };
+    use litellm_infra_redis::{KeySpace, RedisMcpEvents, RedisMcpSessions};
+    use litellm_test_suite::redis::TestRedis;
+    use serde_json::Value;
+    use tower::layer::util::Identity;
+
+    use super::super::{Rig, config, rig_with};
+    use super::*;
+    use crate::infra_redis::limiter::connect;
+    use crate::infra_redis::mcp::{TAG_KEY, cfg};
+
+    struct Sink(Arc<LegacySessions>);
+
+    impl ClientResponseSink for Sink {
+        fn deliver(
+            &self,
+            _sid: SessionId,
+            _rpc_id: String,
+            _body: Value,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
+
+        fn deliver_legacy(
+            &self,
+            sid: SessionId,
+            body: Value,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move { self.0.deliver_forwarded(sid.as_str(), body).await })
+        }
+    }
+
+    async fn two_nodes(case: &str) -> (Rig, Rig, TestRedis) {
+        let redis = TestRedis::new(case).unwrap();
+        let client = connect(&redis).await;
+        let keys = KeySpace::new(redis.prefix());
+        let sessions = Arc::new(RedisMcpSessions::new(client.clone(), keys.clone(), cfg()));
+        let events = Arc::new(RedisMcpEvents::new(client, keys, cfg(), TAG_KEY));
+        let mut nodes = Vec::new();
+        for _ in 0..2 {
+            let instance = InstanceId::new(ulid::Ulid::new());
+            let legacy = Arc::new(LegacySessions::default());
+            let relay = Arc::new(RedisLegacyRelay::new(
+                sessions.clone(),
+                events.clone(),
+                instance,
+                Duration::from_secs(60),
+            ));
+            let listener = spawn_listener(
+                InstanceChannel::new(instance),
+                events.clone(),
+                Arc::new(Sink(legacy.clone())),
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+            std::mem::forget(listener);
+            let mut config = config();
+            config.legacy = legacy;
+            config.relay = Some(relay);
+            nodes.push(rig_with(config, Identity::new()));
+        }
+        let b = nodes.pop().unwrap();
+        let a = nodes.pop().unwrap();
+        (a, b, redis)
+    }
+
+    #[tokio::test]
+    async fn messages_on_other_instance_are_handed_to_the_holder() {
+        let (a, b, _redis) = two_nodes("http_mcp_legacy_handoff").await;
+        let (mut stream, mut buffer, endpoint) = open(&a, "good-a").await;
+        // The message lands on the other instance; the answer arrives on the holder's stream.
+        assert_eq!(
+            post(&b, &endpoint, "good-a", &initialize_body("2024-11-05")).await,
+            StatusCode::ACCEPTED
+        );
+        let (event, data) = next_frame(&mut stream, &mut buffer).await;
+        assert_eq!(event, "message");
+        let init: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+        post(
+            &b,
+            &endpoint,
+            "good-a",
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        assert_eq!(
+            post(
+                &b,
+                &endpoint,
+                "good-a",
+                &rpc_body(2, "tools/list", json!({}))
+            )
+            .await,
+            StatusCode::ACCEPTED
+        );
+        let (_, data) = next_frame(&mut stream, &mut buffer).await;
+        let listed: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(listed["result"]["tools"][0]["name"], "echo");
+    }
+
+    #[tokio::test]
+    async fn handed_off_message_of_another_owner_is_404_and_reaches_nothing() {
+        let (a, b, _redis) = two_nodes("http_mcp_legacy_handoff_foreign").await;
+        let (_stream, _buffer, endpoint) = open(&a, "good-a").await;
+        assert_eq!(
+            post(&b, &endpoint, "good-b", &initialize_body("2024-11-05")).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(
+                &b,
+                "/mcp/sse/messages?session_id=ffffffffffffffffffffffffffffffff",
+                "good-a",
+                &initialize_body("2024-11-05")
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn handed_off_messages_are_404_once_the_holder_is_gone() {
+        let (a, b, _redis) = two_nodes("http_mcp_legacy_holder_gone").await;
+        let (stream, _buffer, endpoint) = open(&a, "good-a").await;
+        drop(stream);
+        let mut status = StatusCode::ACCEPTED;
+        for _ in 0..50 {
+            status = post(&b, &endpoint, "good-a", &initialize_body("2024-11-05")).await;
+            if status == StatusCode::NOT_FOUND {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}

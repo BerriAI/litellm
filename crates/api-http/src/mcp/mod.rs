@@ -64,6 +64,12 @@ pub struct McpHttpConfig {
     /// Where the `initialize` parameters of a session are kept so that any instance can restore
     /// the session; the stateful service only.
     pub session_store: Option<Arc<dyn SessionStore>>,
+    /// The legacy SSE sessions this instance holds; the server keeps the same handle to deliver
+    /// messages other instances forward.
+    pub legacy: Arc<legacy::LegacySessions>,
+    /// The cross-instance relay of legacy SSE; without one a message that lands on another
+    /// instance is 404.
+    pub relay: Option<Arc<dyn litellm_app::mcp::session::LegacyRelay>>,
 }
 
 fn service_config(config: &McpHttpConfig, legacy_session_mode: bool) -> StreamableHttpServerConfig {
@@ -125,6 +131,5 @@ where
         config,
         stateful,
         stateless,
-        legacy: legacy::LegacySessions::default(),
     }))
 }

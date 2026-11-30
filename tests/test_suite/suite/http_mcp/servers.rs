@@ -1,0 +1,666 @@
+//! `/admin/v1/mcp-servers` and `/admin/v1/mcp-server-submissions` over real PostgreSQL (plan P7
+//! Task 30): the real use case and repository behind the real routes, with an authority that maps
+//! a header to the roles of the caller.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use litellm_api_http::admin::mcp_servers::router;
+use litellm_api_http::client_ip::TrustedProxies;
+use litellm_api_http::session::{CookieConfig, PublicEdge};
+use litellm_app::UlidGen;
+use litellm_app::mcp::servers::ServerService;
+use litellm_domain::ids::{OrgId, UserId};
+use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
+use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_util::secret::SecretValue;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use ulid::Ulid;
+
+use super::admin::MasterOnly;
+
+struct World {
+    app: Router,
+    toolsets: Router,
+    pool: PgPool,
+    pools: PgPools,
+    _db: TestDb,
+    org_a: OrgId,
+    org_b: OrgId,
+    admin: UserId,
+}
+
+async fn world(case: &str) -> World {
+    let db = TestDb::fresh(case).unwrap();
+    let pool = db.pool().await.unwrap();
+    let pools = PgPools::connect(&PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-mcp-servers".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+    let mut orgs = Vec::new();
+    for name in ["alpha", "beta"] {
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO organizations (id, name) VALUES ($1, $2)",
+            litellm_infra_postgres::ids::to_uuid(id),
+            name
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        orgs.push(OrgId::new(id));
+    }
+    let admin = UserId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO users (id, email) VALUES ($1, 'admin@example.test')",
+        litellm_infra_postgres::ids::to_uuid(admin.ulid())
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let proxies = TrustedProxies {
+        cidrs: Vec::new(),
+        xff_hops: 1,
+    };
+    let edge = PublicEdge {
+        trusted_proxies: proxies.clone(),
+        cookies: CookieConfig {
+            secure: false,
+            domain: None,
+        },
+    };
+    let app = router(
+        MasterOnly(proxies.clone()),
+        Arc::new(ServerService::new(PgMcpServerRepo::new(&pools), UlidGen)),
+        edge.clone(),
+    );
+    let toolsets = litellm_api_http::admin::mcp_toolsets::router(
+        MasterOnly(proxies),
+        Arc::new(litellm_app::mcp::toolsets::ToolsetService::new(
+            litellm_infra_postgres::mcp_toolsets::PgMcpToolsetRepo::new(&pools),
+            UlidGen,
+        )),
+        edge,
+    );
+    World {
+        app,
+        toolsets,
+        pool,
+        pools,
+        _db: db,
+        org_a: orgs[0],
+        org_b: orgs[1],
+        admin,
+    }
+}
+
+impl World {
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        actor: &str,
+        extra: &[(&str, String)],
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "gateway.test")
+            .header("x-actor", actor)
+            .header("x-user", self.admin.to_string());
+        for (name, value) in extra {
+            builder = builder.header(*name, value);
+        }
+        let body = match body {
+            Some(body) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let mut request = builder.body(body).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 50_000))));
+        let target = if path.starts_with("/admin/v1/mcp-toolsets") {
+            &self.toolsets
+        } else {
+            &self.app
+        };
+        let response = target.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn org_admin(&self, org: OrgId) -> String {
+        format!("org:{org}")
+    }
+
+    async fn close(self) {
+        self.pool.close().await;
+        self.pools.close().await.unwrap();
+    }
+}
+
+fn server(name: &str, org: Option<OrgId>, url: &str) -> Value {
+    json!({
+        "owner_org": org.map(|org| org.to_string()),
+        "name": name,
+        "transport": "http",
+        "url": url,
+        "auth": {"kind": "none"},
+        "static_headers": {"x-team": "canary-header-value-7f3a"},
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_crud_rbac_global_vs_org_private() {
+    let w = world("http_mcp_servers_crud").await;
+    // A global server is the platform administrator's; an organization administrator cannot.
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &w.org_admin(w.org_a),
+            &[],
+            Some(server("global_one", None, "https://mcp.example.com/mcp")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            "platform",
+            &[],
+            Some(server("global_one", None, "https://mcp.example.com/mcp")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(
+        !created.to_string().contains("canary-header-value-7f3a"),
+        "header values are not shown: {created}"
+    );
+    assert_eq!(created["static_header_names"], json!(["x-team"]));
+    let global_id = created["id"].as_str().unwrap().to_owned();
+
+    // An organization administrator creates an organization server and reads only their own.
+    let (status, mine) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &w.org_admin(w.org_a),
+            &[],
+            Some(server(
+                "org_one",
+                Some(w.org_a),
+                "https://mcp.example.org/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{mine}");
+    let mine_id = mine["id"].as_str().unwrap().to_owned();
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &w.org_admin(w.org_a),
+            &[],
+            Some(server(
+                "org_two",
+                Some(w.org_b),
+                "https://mcp.example.org/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "another organization's scope"
+    );
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers/{mine_id}"),
+            &w.org_admin(w.org_b),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "an unreadable server is as absent as a missing one"
+    );
+    let (status, listed) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers?org_id={}", w.org_a),
+            &w.org_admin(w.org_a),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers?org_id={}", w.org_b),
+            &w.org_admin(w.org_a),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Names are unique in their scope.
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            "platform",
+            &[],
+            Some(server("global_one", None, "https://other.example.com/mcp")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Update needs the version last read.
+    let path = format!("/admin/v1/mcp-servers/{global_id}");
+    let body = server("global_one", None, "https://mcp2.example.com/mcp");
+    let (status, _) = w
+        .call("PUT", &path, "platform", &[], Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let version = created["version"].as_u64().unwrap().to_string();
+    let (status, updated) = w
+        .call(
+            "PUT",
+            &path,
+            "platform",
+            &[("if-match", version.clone())],
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["url"], "https://mcp2.example.com/mcp");
+    let (status, _) = w
+        .call(
+            "PUT",
+            &path,
+            "platform",
+            &[("if-match", version)],
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "a stale version");
+
+    // Delete, then the server is gone, and the audit trail has the writes.
+    let (status, _) = w.call("DELETE", &path, "platform", &[], None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = w.call("GET", &path, "platform", &[], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let actions: Vec<String> = sqlx::query_scalar!(
+        "SELECT action FROM audit_log WHERE target_kind = 'mcp_server' ORDER BY id"
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert!(
+        actions.iter().any(|a| a == "mcp_server.create"),
+        "{actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| a == "mcp_server.update"),
+        "{actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| a == "mcp_server.delete"),
+        "{actions:?}"
+    );
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn org_private_server_with_internal_url_is_rejected_global_allows_explicit_platform_admin_override()
+ {
+    let w = world("http_mcp_servers_internal").await;
+    let (status, body) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &w.org_admin(w.org_a),
+            &[],
+            Some(server(
+                "org_internal",
+                Some(w.org_a),
+                "http://127.0.0.1:9000/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            "platform",
+            &[],
+            Some(server("global_internal", None, "http://127.0.0.1:9000/mcp")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_variant_and_credential_kind_mismatch_is_422() {
+    let w = world("http_mcp_servers_auth").await;
+    // A static credential needs a stored credential; without one the write is refused rather than
+    // stored half configured.
+    let mut body = server("needs_credential", None, "https://mcp.example.com/mcp");
+    body["auth"] = json!({"kind": "static", "scheme": "bearer", "header_name": null});
+    let (status, reply) = w
+        .call("POST", "/admin/v1/mcp-servers", "platform", &[], Some(body))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    // A secret-named key anywhere in the auth document is refused.
+    let mut smuggled = server("smuggled", None, "https://mcp.example.com/mcp");
+    smuggled["auth"] = json!({"kind": "none", "client_secret": "s3cret"});
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            "platform",
+            &[],
+            Some(smuggled),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(!reply.to_string().contains("s3cret"));
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn submission_goes_pending_review_invisible_and_member_cannot_review() {
+    let w = world("http_mcp_servers_submission").await;
+    let member = format!("member:{}", w.org_a);
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-submissions",
+            &member,
+            &[],
+            Some(server(
+                "proposed",
+                Some(w.org_a),
+                "https://mcp.example.org/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["approval_status"], "pending_review");
+    let id = reply["id"].as_str().unwrap().to_owned();
+    // A submission carries no stdio, and goes to the submitter's own organization only.
+    let mut stdio = server("proposed_stdio", Some(w.org_a), "https://x.example.org/mcp");
+    stdio["transport"] = json!("stdio");
+    stdio["url"] = Value::Null;
+    stdio["stdio_spec_id"] = json!(Ulid::new().to_string());
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-submissions",
+            &member,
+            &[],
+            Some(stdio),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-submissions",
+            &member,
+            &[],
+            Some(server(
+                "elsewhere",
+                Some(w.org_b),
+                "https://mcp.example.org/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The stored status is pending and the snapshot's active filter does not see it.
+    let status: String =
+        sqlx::query_scalar!("SELECT approval_status FROM mcp_servers WHERE name = 'proposed'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "pending_review");
+    // A member cannot decide.
+    let approve = format!("/admin/v1/mcp-server-submissions/{id}/approve");
+    let (code, _) = w
+        .call("POST", &approve, &member, &[], Some(json!({})))
+        .await;
+    assert!(
+        matches!(code, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN),
+        "a member cannot decide: {code}"
+    );
+    // The organization administrator rejects, then approves the same submission.
+    let reject = format!("/admin/v1/mcp-server-submissions/{id}/reject");
+    let admin = w.org_admin(w.org_a);
+    let (code, body) = w
+        .call(
+            "POST",
+            &reject,
+            &admin,
+            &[],
+            Some(json!({"notes": "not now"})),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["approval_status"], "rejected");
+    let (code, _) = w.call("POST", &reject, &admin, &[], Some(json!({}))).await;
+    assert_eq!(
+        code,
+        StatusCode::CONFLICT,
+        "a rejected submission is not rejected twice"
+    );
+    let (code, body) = w.call("POST", &approve, &admin, &[], Some(json!({}))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["approval_status"], "active");
+    let (code, _) = w.call("POST", &approve, &admin, &[], Some(json!({}))).await;
+    assert_eq!(
+        code,
+        StatusCode::CONFLICT,
+        "an active server is not approved again"
+    );
+    w.close().await;
+}
+
+impl World {
+    async fn add_server(&self, actor: &str, name: &str, org: Option<OrgId>) -> String {
+        let (status, body) = self
+            .call(
+                "POST",
+                "/admin/v1/mcp-servers",
+                actor,
+                &[],
+                Some(server(name, org, "https://mcp.example.com/mcp")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["id"].as_str().unwrap().to_owned()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn toolset_org_private_cannot_include_invisible_server() {
+    let w = world("http_mcp_toolsets_visibility").await;
+    let global = w.add_server("platform", "shared", None).await;
+    let own = w
+        .add_server(&w.org_admin(w.org_a), "own", Some(w.org_a))
+        .await;
+    let foreign = w
+        .add_server(&w.org_admin(w.org_b), "foreign", Some(w.org_b))
+        .await;
+    let admin_a = w.org_admin(w.org_a);
+    let toolset = |name: &str, org: Option<OrgId>, server: &str| {
+        json!({
+            "owner_org": org.map(|org| org.to_string()),
+            "name": name,
+            "tools": {server: ["echo"]},
+        })
+    };
+    // An organization toolset may list global servers and its own, not another organization's.
+    for (name, server) in [("ok_global", &global), ("ok_own", &own)] {
+        let (status, body) = w
+            .call(
+                "POST",
+                "/admin/v1/mcp-toolsets",
+                &admin_a,
+                &[],
+                Some(toolset(name, Some(w.org_a), server)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-toolsets",
+            &admin_a,
+            &[],
+            Some(toolset("bad_foreign", Some(w.org_a), &foreign)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // A global toolset lists global servers only.
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-toolsets",
+            "platform",
+            &[],
+            Some(toolset("global_with_org_server", None, &own)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // An organization administrator cannot write a global toolset.
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-toolsets",
+            &admin_a,
+            &[],
+            Some(toolset("global_by_org_admin", None, &global)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn toolset_replace_needs_the_version_and_every_write_is_audited() {
+    let w = world("http_mcp_toolsets_crud").await;
+    let global = w.add_server("platform", "shared", None).await;
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-toolsets",
+            "platform",
+            &[],
+            Some(json!({"name": "kit", "tools": {global.clone(): ["a"]}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let path = format!("/admin/v1/mcp-toolsets/{id}");
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-toolsets",
+            "platform",
+            &[],
+            Some(json!({"name": "kit", "tools": {}})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "names are unique in their scope"
+    );
+    let body = json!({"tools": {global.clone(): ["a", "b"]}});
+    let (status, _) = w
+        .call("PUT", &path, "platform", &[], Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let version = created["version"].as_u64().unwrap().to_string();
+    let (status, updated) = w
+        .call(
+            "PUT",
+            &path,
+            "platform",
+            &[("if-match", version.clone())],
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["tools"][&global], json!(["a", "b"]));
+    let (status, _) = w
+        .call(
+            "PUT",
+            &path,
+            "platform",
+            &[("if-match", version)],
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "a stale version");
+    let (status, _) = w.call("GET", &path, &w.org_admin(w.org_a), &[], None).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a global toolset is not an org admin's to read by id"
+    );
+    let (status, _) = w.call("DELETE", &path, "platform", &[], None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let actions: Vec<String> =
+        sqlx::query_scalar!("SELECT action FROM audit_log WHERE target_kind = 'mcp_toolset'")
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    for expected in [
+        "mcp_toolset.create",
+        "mcp_toolset.update",
+        "mcp_toolset.delete",
+    ] {
+        assert!(
+            actions.iter().any(|a| a == expected),
+            "{expected}: {actions:?}"
+        );
+    }
+    w.close().await;
+}

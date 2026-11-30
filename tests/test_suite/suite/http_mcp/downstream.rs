@@ -544,3 +544,47 @@ async fn stateless_calls_survive_a_session_store_outage() {
     assert_eq!(listed.status, StatusCode::OK);
     assert_eq!(tool_names(listed.result()), ["echo", "scope", "fail-setup"]);
 }
+
+#[tokio::test]
+async fn resume_with_an_invalid_continuation_is_32602_and_never_reaches_the_pipeline() {
+    let rig = rig();
+    let call = |state: &str| {
+        let mut body = rpc_body(
+            1,
+            "tools/call",
+            json!({"name": "echo", "arguments": {"text": "x"}}),
+        );
+        body["params"]["requestState"] = json!(state);
+        body
+    };
+    let bad = send(
+        &rig,
+        request("POST", "/mcp", Some("good-a"), &[], Some(&call("forged"))),
+    )
+    .await;
+    assert_eq!(bad.error_code(), Some(-32602), "{:?}", bad.messages);
+    assert_eq!(
+        rig.flows
+            .seen
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let good = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &[],
+            Some(&call("sealed-by-this-gateway")),
+        ),
+    )
+    .await;
+    assert_eq!(
+        good.result()["content"][0]["text"],
+        "x",
+        "{:?}",
+        good.messages
+    );
+}
