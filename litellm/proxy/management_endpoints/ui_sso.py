@@ -2498,7 +2498,8 @@ async def saml_callback(request: Request):
 
     post_data: Final = await SAMLAuthHandler.read_acs_post_data(request)
     cli_relay_state: Final = post_data.get("RelayState")
-    if cli_relay_state == SAML_DEBUG_RELAY_STATE:
+    is_debug: Final = cli_relay_state == SAML_DEBUG_RELAY_STATE
+    if is_debug:
         _raise_if_sso_debug_disabled()
     is_cli_login: Final = isinstance(cli_relay_state, str) and cli_relay_state.startswith(
         f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:"
@@ -2506,9 +2507,9 @@ async def saml_callback(request: Request):
     if is_admin_ui_disabled() and not is_cli_login:
         return admin_ui_disabled()
 
-    if prisma_client is None:
+    if not is_debug and prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
-    if master_key is None:
+    if not is_debug and master_key is None:
         raise ProxyException(
             message="Master Key not set for Proxy. Set `LITELLM_MASTER_KEY` in .env or general_settings:master_key in config.yaml.",
             type=ProxyErrorTypes.auth_error,
@@ -2524,7 +2525,9 @@ async def saml_callback(request: Request):
     )
 
     if isinstance(identity, SAMLDebugIdentity):
-        return _render_sso_debug(identity.user, identity.attributes, None, saml=True)
+        return _render_sso_debug(
+            identity.user.model_dump(mode="json", exclude_none=True), identity.attributes, None, saml=True
+        )
 
     user, retained = identity
     if is_cli_login and isinstance(cli_relay_state, str):
@@ -5317,17 +5320,6 @@ async def debug_sso_callback(request: Request):
             status_code=400,
         )
 
-    await warn_if_id_jag_capture_gap()
-    return _render_sso_debug(result, received_response, access_token_payload)
-
-
-def _render_sso_debug(
-    result: OpenID | dict[str, object],
-    received_response: Mapping[str, object] | None,
-    access_token_payload: Mapping[str, object] | None,
-    *,
-    saml: bool = False,
-) -> HTMLResponse:
     # Convert the OpenID object to a dictionary
     if hasattr(result, "__dict__"):
         result_dict = result.__dict__
@@ -5347,6 +5339,17 @@ def _render_sso_debug(
                 except Exception as e:
                     filtered_result[key] = f"Complex value (not displayable): {e}"
 
+    await warn_if_id_jag_capture_gap()
+    return _render_sso_debug(filtered_result, received_response, access_token_payload)
+
+
+def _render_sso_debug(
+    filtered_result: Mapping[str, object],
+    received_response: Mapping[str, object] | None,
+    access_token_payload: Mapping[str, object] | None,
+    *,
+    saml: bool = False,
+) -> HTMLResponse:
     # Defense-in-depth: ensure no bearer tokens leak into the rendered HTML even if
     # a non-conforming IdP places them in its userinfo response.
     safe_raw_claims: Final = {k: v for k, v in (received_response or {}).items() if k not in _OAUTH_TOKEN_FIELDS}

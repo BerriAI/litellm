@@ -9,6 +9,7 @@ makes a test fail.
 
 import base64
 import datetime
+import json
 import logging
 import re
 import time
@@ -235,13 +236,16 @@ def saml_env_idp_initiated(saml_env: tuple[str, str], monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
-async def test_saml_debug_callback_is_disabled_after_opt_in_is_removed(
-    saml_env: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("enabled_at_callback", (True, False))
+async def test_saml_debug_callback_requires_opt_in_and_works_without_a_database(
+    saml_env: tuple[str, str], monkeypatch: pytest.MonkeyPatch, enabled_at_callback: bool
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.management_endpoints.ui_sso import router
 
     key, cert = saml_env
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "master_key", None)
     monkeypatch.setattr(proxy_server, "saml_sso_cache", _shared_cache())
     monkeypatch.setenv("ENABLE_SSO_DEBUG", "true")
     for name in ("GOOGLE_CLIENT_ID", "MICROSOFT_CLIENT_ID", "GENERIC_CLIENT_ID", "DISABLE_ADMIN_UI"):
@@ -252,12 +256,21 @@ async def test_saml_debug_callback_is_disabled_after_opt_in_is_removed(
         login: Final = await browser.get("/sso/debug/login")
         ticket: Final = login.cookies[_SAML_AUTHN_STATE_COOKIE]
         relay: Final = parse_qs(urlparse(login.headers["location"]).query)["RelayState"][0]
-        signed: Final = _build_signed_response(key, cert, in_response_to=ticket)
-        monkeypatch.delenv("ENABLE_SSO_DEBUG")
+        signed: Final = _build_signed_response(
+            key, cert, in_response_to=ticket, attributes={"sn": ["Smith"], "groups": ["west", "north"]}
+        )
+        if not enabled_at_callback:
+            monkeypatch.delenv("ENABLE_SSO_DEBUG")
         callback: Final = await browser.post(
             "/sso/saml/callback", data={"SAMLResponse": _b64(signed), "RelayState": relay}
         )
-    assert callback.status_code == 404
+    if enabled_at_callback:
+        assert callback.status_code == 200
+        payload: Final = json.loads(callback.text.split("const ssoData = ", 1)[1].split(";\n", 1)[0])
+        assert payload["parsed_by_proxy"]["team_ids"] == ["west", "north"]
+        assert payload["parsed_by_proxy"]["last_name"] == "Smith"
+    else:
+        assert callback.status_code == 404
 
 
 @pytest.mark.asyncio

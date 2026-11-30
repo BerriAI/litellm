@@ -257,10 +257,12 @@ def saml(saml_idp: SamlIdp, gateway_module: Gateway, tmp_path_factory: pytest.Te
         yield owned
 
 
-def _saml_sign_in(proxy: Gateway, idp: SamlIdp, name_id: str, email: str | None) -> httpx.Response:
+def _saml_sign_in(
+    proxy: Gateway, idp: SamlIdp, name_id: str, email: str | None, entry: str = "/sso/saml/login"
+) -> httpx.Response:
     acs: Final = f"{_proxy_url(proxy)}/sso/saml/callback"
     with _browser() as browser:
-        login: Final = browser.get(f"{_proxy_url(proxy)}/sso/saml/login")
+        login: Final = browser.get(f"{_proxy_url(proxy)}{entry}")
         assert login.is_redirect, f"{login.status_code} {login.text}"
         request_id: Final = login.cookies[SAML_STATE_COOKIE]
         return browser.post(acs, data={"SAMLResponse": idp.response(acs, request_id, name_id, email)})
@@ -908,6 +910,12 @@ def test_saml_debug_displays_raw_attributes_and_mapped_identity(
     assert parsed.get("last_name") == ("Rivera" if surname_field == "surname" else None)
     assert assertion not in callback.text
     assert not saml.gateway.rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_email = %s', (email,))
+
+
+def test_saml_debug_sign_in_is_refused_if_the_provider_omits_relay_state(saml: OwnedProxy, saml_idp: SamlIdp) -> None:
+    email: Final = f"saml-debug-{uuid.uuid4().hex}@example.com"
+    callback: Final = _saml_sign_in(saml.gateway, saml_idp, email, email, entry="/sso/debug/login")
+    assert callback.status_code == 401 and _session(callback) is None
 
 
 def test_saml_cli_sign_in_completes_and_the_poll_returns_the_session(

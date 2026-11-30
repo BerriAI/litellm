@@ -27,7 +27,7 @@ import hashlib
 import os
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, cast
 from urllib.parse import parse_qsl
@@ -119,7 +119,7 @@ def _saml_unavailable_error() -> HTTPException:
 @dataclass(frozen=True, slots=True)
 class SAMLDebugIdentity:
     user: CustomOpenID
-    attributes: Mapping[str, list[str]]
+    attributes: Mapping[str, Sequence[str]]
 
 
 def _authn_request_key(request_id: str, *, debug: bool) -> str:
@@ -496,7 +496,7 @@ class SAMLAuthHandler:
             )
 
     @staticmethod
-    def _map_attributes(attributes: dict[str, list[str]], name_id: str | None) -> CustomOpenID:
+    def _map_attributes(attributes: Mapping[str, Sequence[str]], name_id: str | None) -> CustomOpenID:
         email = SAMLAuthHandler._attribute_value(attributes, "SAML_ATTRIBUTE_EMAIL", _EMAIL_ATTRIBUTE_CANDIDATES)
         if email is None and name_id is not None and "@" in name_id:
             email = name_id
@@ -556,7 +556,7 @@ class SAMLAuthHandler:
 
     @staticmethod
     def _attribute_value(
-        attributes: dict[str, list[str]],
+        attributes: Mapping[str, Sequence[str]],
         env_override: str,
         candidates: tuple[str, ...],
     ) -> str | None:
@@ -565,7 +565,7 @@ class SAMLAuthHandler:
 
     @staticmethod
     def _attribute_values(
-        attributes: dict[str, list[str]],
+        attributes: Mapping[str, Sequence[str]],
         env_override: str,
         candidates: tuple[str, ...],
     ) -> list[str]:
