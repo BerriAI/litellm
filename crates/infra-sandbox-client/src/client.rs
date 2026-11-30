@@ -9,14 +9,20 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::future::BoxFuture;
 use litellm_domain::ids::{InstanceId, OrgId};
+use litellm_domain::sandbox::harness_wire::{
+    CALLBACK_TOKEN_ENTRY, CODE_EXEC_PATH, CodeExecBody, CodeExecReply, HarnessApprovalBody,
+    HarnessCreateBody, HarnessEventWire, HarnessSessionReply, HarnessTurnBody, PURPOSE_CODE_EXEC,
+    PURPOSE_HARNESS, SESSION_PATH_PREFIX, session_instance_key,
+};
 use litellm_domain::sandbox::instance::InstanceState;
 use litellm_domain::sandbox::spec::InstanceKey;
 use litellm_domain::sandbox::token::{MAX_LIFETIME_SECS, RequestClaims, instance_key_digest};
 use litellm_domain::sandbox::wire::{EnsureBody, EnsureReply, InstanceReply, WireKey, WireSpec};
-use litellm_infra_http::runner::{MtlsClient, MtlsMethod};
+use litellm_infra_http::runner::{MtlsClient, MtlsMethod, MtlsStream};
 use litellm_infra_http::{ClientIdentity, HttpError};
 use litellm_ports::sandbox::{
-    BridgeEndpoint, BridgeResponse, BridgeTransport, EnsureRequest, EnsureResponse, EnvelopeSealer,
+    BridgeEndpoint, BridgeResponse, BridgeTransport, CodeExecRunner, EnsureRequest, EnsureResponse,
+    EnvelopeSealer, HarnessCreate, HarnessEventStream, HarnessRunner, HarnessTurnRequest,
     InstanceInfo, RunnerError, SandboxRunner, SealedEnvelope, SpecRef,
 };
 use litellm_util::envelope::seal;
@@ -66,6 +72,7 @@ pub struct SandboxClient {
     envelope_public_key_pem: String,
     resolver: Arc<dyn SpecResolver>,
     known: Mutex<HashMap<InstanceId, Known>>,
+    request_timeout: Duration,
 }
 
 fn unavailable(e: &HttpError) -> RunnerError {
@@ -91,6 +98,7 @@ impl SandboxClient {
             envelope_public_key_pem: config.envelope_public_key_pem,
             resolver,
             known: Mutex::new(HashMap::new()),
+            request_timeout: config.timeout,
         })
     }
 
@@ -348,5 +356,318 @@ impl EnvelopeSealer for SandboxClient {
         entries: &[(String, SecretValue)],
     ) -> Result<SealedEnvelope, RunnerError> {
         SandboxClient::seal(self, key, entries)
+    }
+}
+
+const TURN_MARGIN_SECS: u64 = 60;
+const DEFAULT_TURN_SECS: u64 = 3600;
+const MAX_EVENT_LINE: usize = 8 * 1024 * 1024;
+const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
+
+fn failure_of(status: u16, retry_after_secs: Option<u64>, body: &[u8]) -> RunnerError {
+    if status == 429 {
+        return RunnerError::QuotaExceeded {
+            retry_after: retry_after_secs.map_or(Duration::from_secs(1), Duration::from_secs),
+        };
+    }
+    if status >= 500 {
+        return RunnerError::Unavailable;
+    }
+    let code = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| status.to_string());
+    RunnerError::Rejected(code)
+}
+
+struct EventLines {
+    stream: Option<MtlsStream>,
+    buf: Vec<u8>,
+    done: bool,
+    reported: bool,
+}
+
+impl EventLines {
+    fn take_line(&mut self) -> Option<Vec<u8>> {
+        let pos = self.buf.iter().position(|b| *b == b'\n')?;
+        let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+        line.pop();
+        Some(line)
+    }
+
+    fn broken(&mut self) -> Option<Result<HarnessEventWire, RunnerError>> {
+        self.stream = None;
+        self.buf.clear();
+        self.reported = true;
+        Some(Err(RunnerError::Unavailable))
+    }
+
+    async fn next(&mut self) -> Option<Result<HarnessEventWire, RunnerError>> {
+        loop {
+            while let Some(line) = self.take_line() {
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                return match serde_json::from_slice::<HarnessEventWire>(&line) {
+                    Ok(event) => {
+                        self.done |= matches!(event, HarnessEventWire::Done { .. });
+                        Some(Ok(event))
+                    }
+                    Err(_) => self.broken(),
+                };
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                if self.done || self.reported {
+                    return None;
+                }
+                return self.broken();
+            };
+            if self.buf.len() > MAX_EVENT_LINE {
+                return self.broken();
+            }
+            match stream.chunk().await {
+                Ok(Some(chunk)) => self.buf.extend_from_slice(&chunk),
+                Ok(None) => {
+                    self.stream = None;
+                    if !self.buf.is_empty() {
+                        self.buf.push(b'\n');
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "sandbox runner turn stream failed");
+                    return self.broken();
+                }
+            }
+        }
+    }
+}
+
+impl SandboxClient {
+    fn session_token(
+        &self,
+        org: OrgId,
+        session: Ulid,
+        purpose: &str,
+    ) -> Result<SecretValue, RunnerError> {
+        self.token(&self.claims(org, &session_instance_key(session), purpose))
+    }
+
+    fn session_url(&self, session: Ulid, suffix: &str) -> Result<Url, RunnerError> {
+        self.url(&format!("{SESSION_PATH_PREFIX}/{session}{suffix}"))
+    }
+
+    async fn call(
+        &self,
+        method: MtlsMethod,
+        url: &Url,
+        token: &SecretValue,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, RunnerError> {
+        let stream = self
+            .http
+            .open_stream(method, url, token, body, timeout)
+            .await
+            .map_err(|e| unavailable(&e))?;
+        let (status, retry_after) = (stream.status, stream.retry_after_secs);
+        let bytes = stream
+            .into_body(MAX_REPLY_BYTES)
+            .await
+            .map_err(|e| unavailable(&e))?;
+        if (200..300).contains(&status) {
+            Ok(bytes.to_vec())
+        } else {
+            Err(failure_of(status, retry_after, &bytes))
+        }
+    }
+
+    async fn session_call(
+        &self,
+        method: MtlsMethod,
+        org: OrgId,
+        session: Ulid,
+        suffix: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, RunnerError> {
+        let token = self.session_token(org, session, PURPOSE_HARNESS)?;
+        self.send(
+            method,
+            &format!("{SESSION_PATH_PREFIX}/{session}{suffix}"),
+            &token,
+            body,
+        )
+        .await
+    }
+}
+
+fn reply_of<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, RunnerError> {
+    serde_json::from_slice(bytes).map_err(|_| RunnerError::Unavailable)
+}
+
+impl HarnessRunner for SandboxClient {
+    async fn create_session(
+        &self,
+        request: &HarnessCreate,
+    ) -> Result<HarnessSessionReply, RunnerError> {
+        let key = session_instance_key(request.session_id);
+        let sealed = seal(
+            &self.envelope_public_key_pem,
+            instance_key_digest(&key).as_bytes(),
+            &[(
+                CALLBACK_TOKEN_ENTRY.to_owned(),
+                request.callback_token.clone(),
+            )],
+        )
+        .map_err(|e| RunnerError::Rejected(e.to_string()))?;
+        let body = HarnessCreateBody {
+            session_id: request.session_id.to_string(),
+            org: request.org,
+            harness: request.harness.as_str().to_owned(),
+            model: request.model.clone(),
+            permissions: request.permissions.as_str().to_owned(),
+            instructions: request.instructions.clone(),
+            disable_tools: request.disable_tools.clone(),
+            max_turns: request.max_turns,
+            max_turn_seconds: request.max_turn_seconds,
+            resources: request.resources,
+            egress: request.egress.clone(),
+            callback_base_url: request.callback_base_url.as_str().to_owned(),
+            resume: request.resume,
+            secrets: STANDARD.encode(sealed),
+        };
+        let payload = serde_json::to_vec(&body)
+            .map_err(|_| RunnerError::Rejected("body_invalid".to_owned()))?;
+        let token = self.session_token(request.org, request.session_id, PURPOSE_HARNESS)?;
+        let reply = self
+            .send(MtlsMethod::Post, SESSION_PATH_PREFIX, &token, Some(payload))
+            .await?;
+        reply_of(&reply)
+    }
+
+    async fn get_session(
+        &self,
+        org: OrgId,
+        session: Ulid,
+    ) -> Result<HarnessSessionReply, RunnerError> {
+        let reply = self
+            .session_call(MtlsMethod::Get, org, session, "", None)
+            .await?;
+        reply_of(&reply)
+    }
+
+    async fn run_turn(
+        &self,
+        request: &HarnessTurnRequest,
+    ) -> Result<HarnessEventStream, RunnerError> {
+        let body = serde_json::to_vec(&HarnessTurnBody {
+            prompt: request.prompt.clone(),
+            max_turns: request.max_turns,
+            timeout_secs: request.timeout_secs,
+        })
+        .map_err(|_| RunnerError::Rejected("body_invalid".to_owned()))?;
+        let token = self.session_token(request.org, request.session_id, PURPOSE_HARNESS)?;
+        let timeout = Duration::from_secs(
+            request.timeout_secs.map_or(DEFAULT_TURN_SECS, u64::from) + TURN_MARGIN_SECS,
+        );
+        let stream = self
+            .http
+            .open_stream(
+                MtlsMethod::Post,
+                &self.session_url(request.session_id, "/turns")?,
+                &token,
+                Some(body),
+                timeout,
+            )
+            .await
+            .map_err(|e| unavailable(&e))?;
+        if !(200..300).contains(&stream.status) {
+            let (status, retry_after) = (stream.status, stream.retry_after_secs);
+            let bytes = stream
+                .into_body(MAX_REPLY_BYTES)
+                .await
+                .map_err(|e| unavailable(&e))?;
+            return Err(failure_of(status, retry_after, &bytes));
+        }
+        let lines = EventLines {
+            stream: Some(stream),
+            buf: Vec::new(),
+            done: false,
+            reported: false,
+        };
+        Ok(Box::pin(futures_util::stream::unfold(
+            lines,
+            |mut lines| async move { lines.next().await.map(|item| (item, lines)) },
+        )))
+    }
+
+    async fn answer_approval(
+        &self,
+        org: OrgId,
+        session: Ulid,
+        approval_id: &str,
+        allow: bool,
+        reason: Option<String>,
+    ) -> Result<(), RunnerError> {
+        let body = serde_json::to_vec(&HarnessApprovalBody { allow, reason })
+            .map_err(|_| RunnerError::Rejected("body_invalid".to_owned()))?;
+        self.session_call(
+            MtlsMethod::Post,
+            org,
+            session,
+            &format!("/approvals/{approval_id}"),
+            Some(body),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn interrupt(&self, org: OrgId, session: Ulid) -> Result<(), RunnerError> {
+        self.session_call(MtlsMethod::Post, org, session, "/interrupt", None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn delete_session(&self, org: OrgId, session: Ulid) -> Result<(), RunnerError> {
+        self.session_call(MtlsMethod::Delete, org, session, "", None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn read_file(
+        &self,
+        org: OrgId,
+        session: Ulid,
+        path: &str,
+    ) -> Result<Vec<u8>, RunnerError> {
+        let mut url = self.session_url(session, "/files")?;
+        url.path_segments_mut()
+            .map_err(|()| RunnerError::Rejected("bad runner path".to_owned()))?
+            .extend(path.split('/'));
+        let token = self.session_token(org, session, PURPOSE_HARNESS)?;
+        self.call(MtlsMethod::Get, &url, &token, None, self.request_timeout)
+            .await
+    }
+}
+
+impl CodeExecRunner for SandboxClient {
+    async fn execute(&self, request: &CodeExecBody) -> Result<CodeExecReply, RunnerError> {
+        let id: Ulid = request
+            .execution_id
+            .parse()
+            .map_err(|_| RunnerError::Rejected("execution_id".to_owned()))?;
+        let token = self.session_token(request.org, id, PURPOSE_CODE_EXEC)?;
+        let payload = serde_json::to_vec(request)
+            .map_err(|_| RunnerError::Rejected("body_invalid".to_owned()))?;
+        let timeout = Duration::from_secs(u64::from(request.timeout_secs) + TURN_MARGIN_SECS);
+        let reply = self
+            .call(
+                MtlsMethod::Post,
+                &self.url(CODE_EXEC_PATH)?,
+                &token,
+                Some(payload),
+                timeout,
+            )
+            .await?;
+        reply_of(&reply)
     }
 }

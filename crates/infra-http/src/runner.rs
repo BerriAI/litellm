@@ -110,3 +110,67 @@ impl MtlsClient {
         })
     }
 }
+
+/// A runner answer whose body is read chunk by chunk, so a long turn streams instead of
+/// buffering. Dropping it closes the connection.
+pub struct MtlsStream {
+    pub status: u16,
+    pub retry_after_secs: Option<u64>,
+    response: reqwest::Response,
+}
+
+impl MtlsStream {
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
+        self.response.chunk().await.map_err(from_reqwest)
+    }
+
+    pub async fn into_body(mut self, max: usize) -> Result<Bytes, HttpError> {
+        let mut out: Vec<u8> = Vec::new();
+        while let Some(chunk) = self.chunk().await? {
+            out.extend_from_slice(&chunk);
+            if out.len() > max {
+                break;
+            }
+        }
+        Ok(Bytes::from(out))
+    }
+}
+
+impl MtlsClient {
+    /// Sends a request whose answer is read as a stream, under its own overall deadline.
+    pub async fn open_stream(
+        &self,
+        method: MtlsMethod,
+        url: &Url,
+        bearer: &SecretValue,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<MtlsStream, HttpError> {
+        let method = match method {
+            MtlsMethod::Get => Method::GET,
+            MtlsMethod::Post => Method::POST,
+            MtlsMethod::Delete => Method::DELETE,
+        };
+        let mut request = self
+            .inner
+            .request(method, url.as_str())
+            .bearer_auth(bearer.expose())
+            .timeout(timeout);
+        if let Some(body) = body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
+        }
+        let response = request.send().await.map_err(from_reqwest)?;
+        let retry_after_secs = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        Ok(MtlsStream {
+            status: response.status().as_u16(),
+            retry_after_secs,
+            response,
+        })
+    }
+}

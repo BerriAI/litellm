@@ -2,10 +2,14 @@
 //! backend runs a restricted child process, docker and kubernetes only generate hardened
 //! manifests here and are started by their deployment-specific clients.
 
+pub mod code_sandbox;
 pub mod docker;
+pub mod e2b;
+pub mod hosted_http;
 pub mod kubernetes;
 pub mod limits_helper;
 pub mod local;
+pub mod opensandbox;
 
 use std::collections::HashSet;
 use std::time::Duration;

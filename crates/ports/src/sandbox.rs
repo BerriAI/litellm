@@ -2,13 +2,21 @@
 //! may reference only this module of `ports`.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
+use futures_util::Stream;
 use jiff::Timestamp;
 use litellm_domain::ids::{InstanceId, McpServerId, McpStdioSpecId, OrgId, UserId};
+use litellm_domain::sandbox::harness::{Harness, Permission};
+use litellm_domain::sandbox::harness_wire::{
+    CodeExecBody, CodeExecReply, HarnessEventWire, HarnessSessionReply,
+};
 use litellm_domain::sandbox::instance::InstanceState;
 use litellm_domain::sandbox::spec::InstanceKey;
+use litellm_domain::sandbox::wire::{WireEgress, WireResources};
 use litellm_util::secret::SecretValue;
+use ulid::Ulid;
 use url::Url;
 
 /// A stdio spec at one immutable version.
@@ -192,32 +200,88 @@ pub trait EnvelopeSealer: Send + Sync {
     ) -> Result<SealedEnvelope, RunnerError>;
 }
 
-/// What a harness session asks the runner for. `session_key` is the callback key of this session
-/// alone: the client seals it to the runner, and it is never logged or stored by the gateway.
+/// Opens a harness session on the runner. The callback token is sealed to the runner for this
+/// session alone and is never part of a response.
 #[derive(Debug, Clone)]
-pub struct HarnessEnsure {
-    pub session: litellm_domain::ids::HarnessSessionId,
+pub struct HarnessCreate {
+    pub session_id: Ulid,
     pub org: OrgId,
-    pub profile: litellm_domain::ids::SandboxProfileId,
-    pub harness: litellm_domain::sandbox::harness::Harness,
-    pub session_key: SecretValue,
-    pub max_session_seconds: u32,
+    pub harness: Harness,
+    pub model: String,
+    pub permissions: Permission,
+    pub instructions: Option<String>,
+    pub disable_tools: Vec<String>,
+    pub max_turns: Option<u32>,
+    pub max_turn_seconds: u32,
+    pub resources: WireResources,
+    pub egress: Vec<WireEgress>,
+    pub callback_base_url: Url,
+    pub callback_token: SecretValue,
+    pub resume: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HarnessEnsured {
-    pub runner_id: String,
+pub struct HarnessTurnRequest {
+    pub session_id: Ulid,
+    pub org: OrgId,
+    pub prompt: String,
+    pub max_turns: Option<u32>,
+    pub timeout_secs: Option<u32>,
 }
 
-/// The runner's harness workload: one runner-side session per gateway session.
+/// The events of one turn in order; the last one is `Done`. Dropping the stream interrupts the turn.
+pub type HarnessEventStream =
+    Pin<Box<dyn Stream<Item = Result<HarnessEventWire, RunnerError>> + Send>>;
+
 pub trait HarnessRunner: Send + Sync {
     fn create_session(
         &self,
-        request: &HarnessEnsure,
-    ) -> impl Future<Output = Result<HarnessEnsured, RunnerError>> + Send;
+        request: &HarnessCreate,
+    ) -> impl Future<Output = Result<HarnessSessionReply, RunnerError>> + Send;
+
+    fn get_session(
+        &self,
+        org: OrgId,
+        session: Ulid,
+    ) -> impl Future<Output = Result<HarnessSessionReply, RunnerError>> + Send;
+
+    fn run_turn(
+        &self,
+        request: &HarnessTurnRequest,
+    ) -> impl Future<Output = Result<HarnessEventStream, RunnerError>> + Send;
+
+    fn answer_approval(
+        &self,
+        org: OrgId,
+        session: Ulid,
+        approval_id: &str,
+        allow: bool,
+        reason: Option<String>,
+    ) -> impl Future<Output = Result<(), RunnerError>> + Send;
+
+    fn interrupt(
+        &self,
+        org: OrgId,
+        session: Ulid,
+    ) -> impl Future<Output = Result<(), RunnerError>> + Send;
 
     fn delete_session(
         &self,
-        session: litellm_domain::ids::HarnessSessionId,
+        org: OrgId,
+        session: Ulid,
     ) -> impl Future<Output = Result<(), RunnerError>> + Send;
+
+    fn read_file(
+        &self,
+        org: OrgId,
+        session: Ulid,
+        path: &str,
+    ) -> impl Future<Output = Result<Vec<u8>, RunnerError>> + Send;
+}
+
+pub trait CodeExecRunner: Send + Sync {
+    fn execute(
+        &self,
+        request: &CodeExecBody,
+    ) -> impl Future<Output = Result<CodeExecReply, RunnerError>> + Send;
 }

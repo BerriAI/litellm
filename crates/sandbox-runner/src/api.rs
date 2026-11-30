@@ -28,11 +28,13 @@ use serde::Serialize;
 use crate::backend::docker::check_image;
 use crate::backend::{BackendError, ResolvedSpec};
 use crate::bridge::{BridgeError, BridgeReply};
+use crate::code_exec::CodeExecRuntime;
+use crate::harness::session::HarnessSessions;
 use crate::lifecycle::{EnsureError, InstanceManager};
 use crate::token::{JtiCache, RequestToken, TokenError};
 
 const ENSURE_BODY_LIMIT: usize = 1024 * 1024;
-const ENVELOPE_REPLAY_SECS: i64 = 3600;
+pub(crate) const ENVELOPE_REPLAY_SECS: i64 = 3600;
 const SESSION_HEADER: &str = "mcp-session-id";
 
 #[derive(Debug, Clone)]
@@ -48,6 +50,8 @@ pub struct RunnerState {
     pub allowed_registries: Vec<String>,
     pub max_resources: litellm_domain::mcp::stdio::Resources,
     pub max_frame: usize,
+    pub harness: Option<Arc<HarnessSessions>>,
+    pub code_exec: Option<Arc<CodeExecRuntime>>,
 }
 
 #[derive(Debug)]
@@ -60,6 +64,7 @@ pub enum ApiError {
     Unavailable(&'static str),
     Gateway(&'static str),
     Conflict(&'static str),
+    Unprocessable(&'static str),
     TooLarge,
     Timeout,
 }
@@ -84,6 +89,7 @@ impl IntoResponse for ApiError {
             ApiError::Unavailable(code) => (StatusCode::SERVICE_UNAVAILABLE, code, None),
             ApiError::Gateway(code) => (StatusCode::BAD_GATEWAY, code, None),
             ApiError::Conflict(code) => (StatusCode::CONFLICT, code, None),
+            ApiError::Unprocessable(code) => (StatusCode::UNPROCESSABLE_ENTITY, code, None),
             ApiError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "frame_too_large", None),
             ApiError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", None),
         };
@@ -97,12 +103,12 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
 impl RunnerState {
-    fn authorize(&self, headers: &HeaderMap) -> Result<RequestClaims, ApiError> {
+    pub(crate) fn authorize(&self, headers: &HeaderMap) -> Result<RequestClaims, ApiError> {
         let token = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -267,7 +273,7 @@ async fn ensure(
     ))
 }
 
-fn hex_of(bytes: &[u8]) -> String {
+pub(crate) fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -394,11 +400,13 @@ pub fn router(state: Arc<RunnerState>) -> Router {
             "/v1/instances/{id}/mcp",
             post(bridge_post).delete(bridge_delete),
         )
+        .merge(crate::harness::api::routes())
+        .merge(crate::code_exec::routes())
         .layer(DefaultBodyLimit::max(limit))
         .with_state(state)
 }
 
-fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
+pub(crate) fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
     let body = serde_json::to_vec(value).unwrap_or_default();
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
