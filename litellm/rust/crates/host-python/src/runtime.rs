@@ -17,7 +17,7 @@ use tokio::time::{self, MissedTickBehavior};
 
 pyo3::create_exception!(
     _native,
-    ForkedAfterNativeRuntimeStarted,
+    ForkedAfterRustRuntimeStarted,
     PyRuntimeError,
     "This process was forked after the Rust runtime started. Runtime threads do not survive fork(), so Rust routes cannot run here."
 );
@@ -52,7 +52,7 @@ impl From<Refused> for PyErr {
         let message = Report::new(&refused).to_string();
         match refused {
             Refused::ReservedForForking => ProcessReservedForForking::new_err(message),
-            Refused::ForkedAfterStart => ForkedAfterNativeRuntimeStarted::new_err(message),
+            Refused::ForkedAfterStart => ForkedAfterRustRuntimeStarted::new_err(message),
         }
     }
 }

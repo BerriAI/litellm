@@ -50,12 +50,12 @@ from litellm.rust_bridge._native import (
     CostMapKept,
     CostMapRefreshed,
     CostMapRefreshStop,
-    NativeCostMapSource,
-    NativeFetchFailed,
-    NativeFetchPolicy,
-    NativeInstalled,
-    NativeModelCostMap,
-    NativeRejected,
+    CostMapSource,
+    FetchPolicy,
+    ModelCostMap,
+    RustFetchFailed,
+    RustInstalled,
+    RustRejected,
 )
 
 _CLI_ENTRYPOINT_NAMES: Final = frozenset({"lite", "litellm-proxy"})
@@ -66,7 +66,7 @@ RESERVED_TOP_LEVEL_KEYS: Final = frozenset({"sample_spec", FALLBACK_GENERALIZATI
 RETRYABLE_FETCH_STATUS_CODES: Final = frozenset({429, 500, 502, 503, 504})
 _litellm_import_complete = threading.Event()
 
-model_cost_inputs: Final = NativeModelCostMap.bundled(
+model_cost_inputs: Final = ModelCostMap.bundled(
     min_model_count=get_env_int_or_none("MODEL_COST_MAP_MIN_MODEL_COUNT"),
     max_shrink_ratio=get_env_float_or_none("MODEL_COST_MAP_MAX_SHRINK_RATIO"),
 )
@@ -80,10 +80,10 @@ def _is_uwsgi_process() -> bool:
     return "uwsgi" in sys.modules
 
 
-def _remote(url: str, use_http_settings: bool) -> NativeCostMapSource | None:
+def _remote(url: str, use_http_settings: bool) -> CostMapSource | None:
     """The remote cost map, or ``None`` when this process serves the bundled one only."""
     # Can't use get_secret_bool here: this runs during litellm.__init__ before litellm._key_management_settings is set
-    return NativeCostMapSource.remote(
+    return CostMapSource.remote(
         url,
         local_only=os.getenv("LITELLM_LOCAL_MODEL_COST_MAP", "").lower() == "true",
         offline=is_offline_mode(),
@@ -287,13 +287,13 @@ def get_model_cost_map_loaded_at() -> "datetime | None":
     return _LastLoad.current.loaded_at
 
 
-def cost_map_source(url: str, use_http_settings: bool) -> NativeCostMapSource:
-    return NativeCostMapSource(url, use_http_settings=use_http_settings)
+def cost_map_source(url: str, use_http_settings: bool) -> CostMapSource:
+    return CostMapSource(url, use_http_settings=use_http_settings)
 
 
-def fetch_policy(timeout: float | None, max_attempts: int | None) -> NativeFetchPolicy:
+def fetch_policy(timeout: float | None, max_attempts: int | None) -> FetchPolicy:
     """The core's retry policy, with the two numbers a caller of the public functions may set."""
-    return NativeFetchPolicy(max_attempts=max_attempts, timeout_seconds=timeout)
+    return FetchPolicy(max_attempts=max_attempts, timeout_seconds=timeout)
 
 
 def _set_fallback_rules(block: JsonValue) -> None:
@@ -301,7 +301,7 @@ def _set_fallback_rules(block: JsonValue) -> None:
     set_fallback_generalizations(rules if isinstance(rules, list) else None)
 
 
-def _rows_with_rules_set(installed: NativeInstalled) -> dict[str, dict[str, object]]:  # mutable-ok: live model_cost
+def _rows_with_rules_set(installed: RustInstalled) -> dict[str, dict[str, object]]:  # mutable-ok: live model_cost
     """The installed document's rows, after making its ``fallback_generalizations`` rules the active ones."""
     _set_fallback_rules(installed.fallback_generalizations)
     return installed.rows
@@ -318,7 +318,7 @@ def adopt_model_cost_map(new_model_cost_map: dict) -> int:  # mutable-ok: main's
     return len(new_model_cost_map)
 
 
-def _install(installed: NativeInstalled) -> int:
+def _install(installed: RustInstalled) -> int:
     _Installs.count += 1
     adopt_model_cost_map(_rows_with_rules_set(installed))
     return installed.model_count
@@ -327,7 +327,7 @@ def _install(installed: NativeInstalled) -> int:
 def install_model_cost_map(body: bytes, etag: str | None = None) -> ModelCostMapReloadResult:
     """Installs a cost map document as ``litellm.model_cost``, every kept ``register_model`` call written on top."""
     installed: Final = model_cost_inputs.install(body, etag)
-    if isinstance(installed, NativeRejected):
+    if isinstance(installed, RustRejected):
         return ModelCostMapReloadUnavailable(reason=installed.reason)
     return ModelCostMapReloaded(model_count=_install(installed))
 
@@ -389,7 +389,7 @@ class _BootRefresh:
     """A background refresh. ``installs`` is the install count when it started, ``ended`` lets a forked child tell
     whether it finished, and ``stop`` ends its download when the interpreter exits."""
 
-    source: NativeCostMapSource
+    source: CostMapSource
     timeout: float | None
     max_attempts: int | None
     started: datetime
@@ -448,9 +448,7 @@ def _refresh_in_background(boot: _BootRefresh) -> None:
         boot.ended.set()
 
 
-def _start_refresh(
-    source: NativeCostMapSource, timeout: float | None, max_attempts: int | None, started: datetime
-) -> None:
+def _start_refresh(source: CostMapSource, timeout: float | None, max_attempts: int | None, started: datetime) -> None:
     boot: Final = _BootRefresh(source, timeout, max_attempts, started, _Installs.count)
     _RunningRefreshes.current = (*_running_refreshes(), boot)
     threading.Thread(
@@ -549,7 +547,7 @@ def fetch_registration_document(url: str) -> dict[str, dict[str, object]] | None
         verbose_logger.warning("LiteLLM: register_model did not fetch %s because LITELLM_OFFLINE_MODE is set", url)
         return None
     fetched: Final = cost_map_source(url, use_http_settings=False).fetch_blocking(fetch_policy(5, 1))
-    if isinstance(fetched, NativeFetchFailed):
+    if isinstance(fetched, RustFetchFailed):
         verbose_logger.warning("LiteLLM: register_model could not fetch %s: %s", url, fetched.reason)
         return None
     try:
@@ -563,8 +561,8 @@ def _finalize_model_cost_map(  # pyright: ignore[reportUnusedFunction]  # main's
     model_cost: dict[str, object],  # mutable-ok: main's signature, pops the rules block
 ) -> dict[str, dict[str, object]]:
     """Compat for main's callers. Use ``model_cost_inputs.install``."""
-    match NativeModelCostMap.finalize(json.dumps(model_cost).encode()):
-        case NativeRejected(reason=reason):
+    match ModelCostMap.finalize(json.dumps(model_cost).encode()):
+        case RustRejected(reason=reason):
             raise ValueError(reason)
         case installed:
             model_cost.pop(FALLBACK_GENERALIZATIONS_KEY, None)

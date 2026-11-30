@@ -2035,7 +2035,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let locals = PyDict::new(py);
-            locals.set_item("native", crate::native_module(py)).unwrap();
+            locals.set_item("rust", crate::native_module(py)).unwrap();
             locals.set_item("config", CONFIG).unwrap();
             locals.set_item("pair", PAIR).unwrap();
             py.run(
@@ -2090,7 +2090,7 @@ def drive(call, outcome):
         step = call.next(answer_cache(step))
     return step
 
-handle = native.RouterCoreHandle(config, {"num_retries": 1})
+handle = rust.RouterCoreHandle(config, {"num_retries": 1})
 picked = drive(handle.select("primary", {}), None)
 assert (picked["kind"], picked["deployment_id"], picked["model_group"]) == ("done", "a1", "primary"), picked
 assert [step["op"] for step in asked] == ["cooldowns"]
@@ -2105,7 +2105,7 @@ steps.append(drive(call, None))
 steps.append(drive(call, {"ok": True, "total_tokens": 5}))
 kinds = [step["kind"] for step in steps]
 
-cooled = native.RouterCoreHandle(pair, {"num_retries": 0})
+cooled = rust.RouterCoreHandle(pair, {"num_retries": 0})
 call = cooled.start("acompletion", {"model": "primary"})
 attempt = drive(call, None)
 tried = attempt["deployment_id"]

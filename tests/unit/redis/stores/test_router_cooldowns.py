@@ -19,7 +19,7 @@ from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.router_cooldowns import CooldownCacheValue, RouterCooldownStore
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
-from litellm.rust_bridge._native import NativeRedisClient, NativeRouterCooldowns
+from litellm.rust_bridge._native import RedisClient, RustRouterCooldowns
 from litellm.rust_bridge.host import settings
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from tests.unit.caching.redis_batch_double import (
@@ -85,7 +85,7 @@ class FakeCooldowns:
     smallest: float | None = None
     declared: list[tuple[str, ...]] = field(default_factory=list)
 
-    def attach(self, client: NativeRedisClient, /) -> bool:
+    def attach(self, client: RedisClient, /) -> bool:
         attached: Final = not self.has_redis
         self.has_redis = True
         return attached
@@ -235,8 +235,8 @@ def test_the_native_client_reads_redis_secrets_through_the_secret_manager(monkey
 
 def test_the_native_breaker_counts_in_the_redis_breaker_state_gauge() -> None:
     open_before: Final = redis_breaker_state_counts().get("open", 0)
-    store: Final = NativeRouterCooldowns(
-        NativeRedisClient.connect(
+    store: Final = RustRouterCooldowns(
+        RedisClient.connect(
             RedisStoreSettings(
                 redis_kwargs={"host": f"breaker-gauge-{uuid.uuid4()}.invalid", "port": 1},
                 namespace=None,

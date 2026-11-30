@@ -12,7 +12,7 @@ use litellm_spend_log_row::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::redaction::NativeTokenRedactor;
+use crate::redaction::PyTokenRedactor;
 
 fn row_error(error: RowError) -> PyErr {
     PyValueError::new_err(error.to_string())
@@ -30,7 +30,7 @@ impl RustSpendLogRowBuilder {
     #[new]
     #[pyo3(signature = (*, token_redactor, config))]
     fn new(
-        token_redactor: PyRef<'_, NativeTokenRedactor>,
+        token_redactor: PyRef<'_, PyTokenRedactor>,
         #[pyo3(from_py_with = from_py_argument)] config: RowConfig,
     ) -> Self {
         Self(SpendLogRowBuilder::new(config, token_redactor.shared()))

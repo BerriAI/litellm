@@ -60,7 +60,7 @@ from litellm.types.agents import AgentCaller
 from litellm.proxy.auth import auth_checks
 from litellm.repositories import rust_database
 from litellm.rust_bridge._native import (
-    NativeDatabaseFailure,
+    RustDatabaseFailure,
     RustObjectPermissionRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -2210,7 +2210,7 @@ async def test_a_team_read_that_loses_its_connection_twice_raises_the_retry_fail
     )
     _install_store(monkeypatch, RustTeamRepository, reads)
 
-    with pytest.raises(NativeDatabaseFailure) as raised:
+    with pytest.raises(RustDatabaseFailure) as raised:
         await _get_team_db_check(team_id="team-a", prisma_client=MagicMock())
 
     assert (raised.value is retry_failure, reads.await_count) == (True, 2)
@@ -2225,7 +2225,7 @@ async def test_a_team_read_that_fails_with_its_connection_intact_is_not_retried(
     reads: Final = AsyncMock(side_effect=[failure, _team_json(team_id="team-a")])
     _install_store(monkeypatch, RustTeamRepository, reads)
 
-    with pytest.raises(NativeDatabaseFailure) as raised:
+    with pytest.raises(RustDatabaseFailure) as raised:
         await _get_team_db_check(team_id="team-a", prisma_client=MagicMock())
 
     assert (raised.value is failure, reads.await_count) == (True, 1)

@@ -46,7 +46,7 @@ from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spe
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_request_model_access_groups
 from litellm.redis.stores._route import post_call_request
 from litellm.responses.streaming_iterator import spawn_logging_task
-from litellm.rust_bridge._native import NativeSpendCounters, RustSpendLog, RustSpendLogWriter
+from litellm.rust_bridge._native import RustSpendLog, RustSpendLogWriter, SpendCounters
 from litellm.rust_bridge.execution import Execution
 from litellm.types.proxy.auth.customer_hierarchy import (
     customer_budget_scopes_from_request,
@@ -412,7 +412,7 @@ class _OnRequestBatch:
         )
 
 
-def spend_logger(writer: RustSpendLogWriter, spend_counters: NativeSpendCounters) -> RustLogger:
+def spend_logger(writer: RustSpendLogWriter, spend_counters: SpendCounters) -> RustLogger:
     spend_log: Final = RustSpendLog(writer, spend_counters, _token_redactor())
     return rust_logger(
         _OnRequestBatch(spend_log, spend_log.callback()),
@@ -427,7 +427,7 @@ def rust_spend_loggers(prisma_client: object) -> RustLogger | None:
 
     writer: Final = rust_spend_log_writer(prisma_client)
     handle: Final = spend_counter_store.handle
-    if writer is None or not isinstance(handle, NativeSpendCounters):
+    if writer is None or not isinstance(handle, SpendCounters):
         verbose_proxy_logger.debug("Spend tracking - no Rust spend log writer, keeping the Python cost callback")
         return None
     return spend_logger(writer, handle)

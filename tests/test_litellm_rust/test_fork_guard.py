@@ -43,7 +43,7 @@ _NATIVE_CONTRACT = textwrap.dedent(
         native_route_error()
         grandchild = os.fork()
         if grandchild == 0:
-            os._exit(0 if native_route_error().startswith("ForkedAfterNativeRuntimeStarted: ") else 1)
+            os._exit(0 if native_route_error().startswith("ForkedAfterRustRuntimeStarted: ") else 1)
         os._exit(os.waitpid(grandchild, 0)[1])
     assert os.waitpid(pid, 0)[1] == 0
     """
@@ -65,7 +65,7 @@ _SDK_CONTRACT = textwrap.dedent(
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     import litellm
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
     from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 
     class Handler(BaseHTTPRequestHandler):
@@ -99,7 +99,7 @@ _SDK_CONTRACT = textwrap.dedent(
     def outcome(asynchronous):
         try:
             response = asyncio.run(litellm.aocr(**arguments)) if asynchronous else litellm.ocr(**arguments)
-        except ForkedAfterNativeRuntimeStarted:
+        except ForkedAfterRustRuntimeStarted:
             return REFUSED
         except Exception:
             return OTHER
@@ -202,7 +202,7 @@ if pid == 0:
         ):
             try:
                 call()
-            except _native.ForkedAfterNativeRuntimeStarted:
+            except _native.ForkedAfterRustRuntimeStarted:
                 pass
             else:
                 os._exit(1)

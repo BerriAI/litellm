@@ -35,7 +35,7 @@ from litellm.rust_bridge import _native
 from litellm.types.integrations.s3_v2 import S3LoggerSettings
 from litellm.types.integrations.custom_logger_v2 import Outcome
 
-pytestmark = pytest.mark.skipif(not hasattr(_native, "NativeS3Log"), reason="the built _native has no NativeS3Log")
+pytestmark = pytest.mark.skipif(not hasattr(_native, "S3Log"), reason="the built _native has no S3Log")
 
 START: Final = datetime(2025, 9, 14, 9, 5, 7, 42)
 _ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE"

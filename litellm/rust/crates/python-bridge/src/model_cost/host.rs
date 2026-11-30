@@ -107,7 +107,7 @@ pub(crate) struct GenerationRead<'py> {
 }
 
 /// The cost map behind `litellm.model_cost`
-pub(crate) fn inputs(py: Python<'_>) -> PyResult<Bound<'_, super::NativeModelCostMap>> {
+pub(crate) fn inputs(py: Python<'_>) -> PyResult<Bound<'_, super::ModelCostMap>> {
     Ok(call(py, "inputs", ())?.cast_into()?)
 }
 

@@ -36,12 +36,12 @@ impl BreakerSettings {
     }
 }
 
-/// The one health signal for a Redis, shared by its `RedisCache` and its native client, so a Redis the
+/// The one health signal for a Redis, shared by its `RedisCache` and its Rust client, so a Redis the
 /// cache found wedged is fast-failed by every store too.
-#[pyclass(frozen, name = "NativeRedisBreaker")]
-pub(crate) struct NativeRedisBreaker(pub(crate) Breaker);
+#[pyclass(frozen, name = "RedisBreaker")]
+pub(crate) struct RedisBreaker(pub(crate) Breaker);
 
-impl NativeRedisBreaker {
+impl RedisBreaker {
     fn build(
         py: Python<'_>,
         settings: &BreakerSettings,
@@ -58,7 +58,7 @@ impl NativeRedisBreaker {
 }
 
 #[pymethods]
-impl NativeRedisBreaker {
+impl RedisBreaker {
     #[new]
     fn new(py: Python<'_>, settings: BreakerSettings) -> PyResult<Self> {
         Self::build(py, &settings, None)
@@ -76,11 +76,11 @@ impl NativeRedisBreaker {
         Self::build(py, &settings, endpoint)
     }
 
-    fn admit(&self) -> Option<NativeAdmission> {
+    fn admit(&self) -> Option<RustAdmission> {
         self.0
             .admit(Instant::now())
             .ok()
-            .map(|admission| NativeAdmission(Mutex::new(Some(admission))))
+            .map(|admission| RustAdmission(Mutex::new(Some(admission))))
     }
 
     fn failed(&self, timeout: bool) {
@@ -94,17 +94,17 @@ impl NativeRedisBreaker {
 }
 
 /// One admitted call. Settling it twice records nothing more, and dropping an unsettled probe reopens the breaker.
-#[pyclass(frozen, name = "NativeAdmission")]
-pub(crate) struct NativeAdmission(Mutex<Option<Admission>>);
+#[pyclass(frozen, name = "RustAdmission")]
+pub(crate) struct RustAdmission(Mutex<Option<Admission>>);
 
-impl NativeAdmission {
+impl RustAdmission {
     fn take(&self) -> Option<Admission> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
 
 #[pymethods]
-impl NativeAdmission {
+impl RustAdmission {
     fn succeeded(&self) {
         if let Some(admission) = self.take() {
             admission.succeeded();
@@ -126,7 +126,7 @@ fn failure(timeout: bool) -> Failure {
 }
 
 #[pyfunction]
-pub(crate) fn native_redis_breaker_states(py: Python<'_>) -> Vec<&'static str> {
+pub(crate) fn redis_breaker_states(py: Python<'_>) -> Vec<&'static str> {
     py.detach(|| hosts().breakers())
         .iter()
         .map(|breaker| state_label(&breaker.state()))

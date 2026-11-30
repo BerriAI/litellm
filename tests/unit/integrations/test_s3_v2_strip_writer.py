@@ -22,7 +22,7 @@ from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.utils import ModelResponse
 from tests.unit.integrations.s3_v2_rust_support import ScriptedBucket, scripted_bucket
 
-pytestmark = pytest.mark.skipif(not hasattr(_native, "NativeS3Log"), reason="the built _native has no NativeS3Log")
+pytestmark = pytest.mark.skipif(not hasattr(_native, "S3Log"), reason="the built _native has no S3Log")
 
 START: Final = datetime.datetime(2025, 9, 14, 9, 5, 7, 42)
 
