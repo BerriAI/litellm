@@ -2248,6 +2248,51 @@ class TestAnthropicThinkingSignatureSelfHeal:
 
         assert should_retry is expected
 
+    @pytest.mark.parametrize(
+        ("edit", "replays_thinking", "expected"),
+        (
+            ({"type": "clear_thinking_20251015", "keep": "all"}, True, True),
+            ({"type": "clear_thinking_20251015", "keep": "all"}, False, False),
+            ({"type": "clear_tool_uses_20250919"}, False, True),
+        ),
+        ids=("clear_thinking_edit_with_blocks_to_strip", "clear_thinking_edit_with_nothing_to_strip", "other_edit"),
+    )
+    def test_anthropic_messages_retry_fires_only_when_it_changes_the_request(
+        self, edit: Mapping[str, object], replays_thinking: bool, expected: bool
+    ) -> None:
+        from litellm.llms.anthropic.pass_through.messages.transformation import (
+            AnthropicMessagesConfig,
+        )
+
+        req: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+        resp: Final = httpx.Response(
+            400,
+            request=req,
+            text=json.dumps(
+                {"type": "error", "error": {"type": "invalid_request_error", "message": _NULL_SIGNATURE_ERROR}}
+            ),
+        )
+        err: Final = httpx.HTTPStatusError("bad", request=req, response=resp)
+        thinking_blocks: Final = (
+            [{"type": "thinking", "thinking": "2+2 is 4.", "signature": "sig"}] if replays_thinking else []
+        )
+        body: Final = {
+            "model": "claude-sonnet-4-6",
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "context_management": {"edits": [edit]},
+            "messages": [
+                {"role": "user", "content": "What is 2+2?"},
+                {"role": "assistant", "content": [*thinking_blocks, {"type": "text", "text": "4"}]},
+                {"role": "user", "content": "And 3+3?"},
+            ],
+        }
+
+        should_retry: Final = AnthropicMessagesConfig().should_retry_anthropic_messages_on_http_error(
+            err, {}, request_body=body
+        )
+
+        assert should_retry is expected
+
 
 class TestClaudeOpus48AdaptiveThinking:
     """Opus 4.8 requires adaptive thinking (``thinking.type='adaptive'`` +
