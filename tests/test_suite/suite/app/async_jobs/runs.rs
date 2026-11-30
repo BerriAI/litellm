@@ -9,10 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use litellm_app::UlidGen;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
+use litellm_app::inference::{AssistantsRunCreate, CallResponse, ResponseBody, RunShown};
 use litellm_app::jobs::async_jobs::{JobDrivers, JobsConfig, decode_body};
 use litellm_app::jobs::poll::{AsyncJobPoller, PollerParts};
 use litellm_app::jobs::runs::{
@@ -23,13 +25,14 @@ use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::ids::{InstanceId, OperationId, RequestId};
 use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::managed::ManagedId;
-use litellm_domain::router::Timeouts;
-use litellm_domain::router::policy::DeploymentParams;
+use litellm_domain::router::policy::{DeploymentParams, Hedge, RoutingPolicy};
+use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::state::async_job::AsyncJobState;
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
 use litellm_domain::usage::Usage;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::async_jobs::{AsyncJobRepo, AsyncJobRow, JobMetrics};
+use litellm_ports::provider::{StreamItem, UpstreamError};
 use litellm_ports::resources::{Finish, NewBinding, NewResource, ResourceRepo};
 use litellm_protocol::{assistants, evals, interactions};
 use litellm_test_suite::tenant::GroupPolicy;
@@ -73,13 +76,25 @@ fn rid() -> RequestId {
 
 struct Runs {
     w: World,
+    /// The deployments of the group besides `w.deployment`; every resource is bound to them too.
+    extra: Vec<litellm_domain::ids::DeploymentId>,
     stub: Arc<StubRuns>,
     evals: EvalRunsService,
-    assistants: AssistantsRunsService,
+    assistants: Arc<AssistantsRunsService>,
     interactions: InteractionsService,
 }
 
 async fn runs_world(case: &str, budget: Budget, agent_max_cost: Option<Decimal>) -> Runs {
+    runs_world_with(case, budget, agent_max_cost, GroupPolicy::default(), 0).await
+}
+
+async fn runs_world_with(
+    case: &str,
+    budget: Budget,
+    agent_max_cost: Option<Decimal>,
+    group_policy: GroupPolicy,
+    extra_deployments: usize,
+) -> Runs {
     let mut rig = Rig::open_full(
         case,
         Setup {
@@ -90,9 +105,7 @@ async fn runs_world(case: &str, budget: Budget, agent_max_cost: Option<Decimal>)
         Vec::new(),
     )
     .await;
-    let group = rig
-        .group(MODEL, ModelGroupKind::Exact, GroupPolicy::default())
-        .await;
+    let group = rig.group(MODEL, ModelGroupKind::Exact, group_policy).await;
     let params = DeploymentParams {
         agent_max_cost,
         ..DeploymentParams::default()
@@ -100,6 +113,13 @@ async fn runs_world(case: &str, budget: Budget, agent_max_cost: Option<Decimal>)
     let deployment = rig
         .deployment_with(group, STUB_RUNS, closed_base(), UPSTREAM, &params)
         .await;
+    let mut extra = Vec::new();
+    for _ in 0..extra_deployments {
+        extra.push(
+            rig.deployment_with(group, STUB_RUNS, closed_base(), UPSTREAM, &params)
+                .await,
+        );
+    }
     rig.publish().await;
     let stub = Arc::clone(&rig.stub_runs);
     let registry = Arc::clone(&rig.svc.providers);
@@ -126,13 +146,13 @@ async fn runs_world(case: &str, budget: Budget, agent_max_cost: Option<Decimal>)
         rig.svc.snapshot.clone(),
         Arc::clone(&rig.svc.clock),
     );
-    let assistants = AssistantsRunsService::new(
+    let assistants = Arc::new(AssistantsRunsService::new(
         Arc::clone(&rig.svc.jobs),
         Arc::clone(&run_endpoint),
         Arc::clone(&rig.svc.resources),
         rig.svc.snapshot.clone(),
         Arc::clone(&rig.svc.clock),
-    );
+    ));
     let interactions = InteractionsService::new(
         Arc::clone(&rig.svc.jobs),
         Arc::clone(&interaction_endpoint),
@@ -162,6 +182,7 @@ async fn runs_world(case: &str, budget: Budget, agent_max_cost: Option<Decimal>)
         JobsConfig::default(),
     );
     Runs {
+        extra,
         w: World {
             rig,
             group,
@@ -234,26 +255,28 @@ impl Runs {
         })
         .await
         .unwrap();
-        let sealed = self
-            .w
-            .rig
-            .bindings_sealer
-            .seal(
-                p.team,
-                format!("{id}:{}", self.w.deployment).as_bytes(),
-                provider.as_bytes(),
-            )
+        for deployment in std::iter::once(self.w.deployment).chain(self.extra.iter().copied()) {
+            let sealed = self
+                .w
+                .rig
+                .bindings_sealer
+                .seal(
+                    p.team,
+                    format!("{id}:{deployment}").as_bytes(),
+                    provider.as_bytes(),
+                )
+                .await
+                .unwrap();
+            repo.put_binding(NewBinding {
+                resource: id.clone(),
+                deployment,
+                provider_ref: litellm_ports::responses::SealedBytes::new(sealed),
+                state: BindingState::Active,
+                last_error: None,
+            })
             .await
             .unwrap();
-        repo.put_binding(NewBinding {
-            resource: id.clone(),
-            deployment: self.w.deployment,
-            provider_ref: litellm_ports::responses::SealedBytes::new(sealed),
-            state: BindingState::Active,
-            last_error: None,
-        })
-        .await
-        .unwrap();
+        }
         let row = repo.get(&id).await.unwrap().unwrap();
         let moved = repo
             .transition_finished(
@@ -1853,4 +1876,387 @@ async fn a_continued_run_that_ends_without_usage_is_not_charged_the_stale_stop_b
         r.w.close().await;
     })
     .await;
+}
+
+// ---- streamed runs: a call of the pipeline, billed as one operation (design §8.18.6.8 item 6) ----
+
+fn stream_body(assistant: &ManagedId, cap: u64) -> assistants::CreateRunRequest {
+    let mut body = run_body(assistant, Some(cap));
+    body.stream = Some(true);
+    body
+}
+
+fn provider_run(status: &str, usage: Option<(u64, u64)>) -> Value {
+    let usage = usage.map_or(Value::Null, |(prompt, completion)| {
+        json!({ "prompt_tokens": prompt, "completion_tokens": completion,
+                "total_tokens": prompt + completion })
+    });
+    let action = if status == "requires_action" {
+        json!({ "type": "submit_tool_outputs", "submit_tool_outputs": { "tool_calls": [
+            { "id": "call_1", "type": "function", "function": { "name": "f", "arguments": "{}" } }
+        ] } })
+    } else {
+        Value::Null
+    };
+    json!({
+        "id": "run_PROV", "object": "thread.run", "thread_id": "thread_PROV",
+        "assistant_id": "asst_PROV", "status": status, "created_at": 1, "usage": usage,
+        "required_action": action,
+    })
+}
+
+fn event(name: &str, data: Value) -> Result<StreamItem<assistants::RunEvent>, UpstreamError> {
+    Ok(StreamItem::Event(assistants::RunEvent {
+        event: name.to_owned(),
+        data,
+    }))
+}
+
+fn delta(text: &str) -> Result<StreamItem<assistants::RunEvent>, UpstreamError> {
+    event(
+        "thread.message.delta",
+        json!({ "id": "msg_PROV", "object": "thread.message.delta", "delta": { "content": [
+            { "index": 0, "type": "text", "text": { "value": text, "annotations": [
+                { "type": "file_citation", "file_citation": { "file_id": "file_PROV" } }
+            ] } }
+        ] } }),
+    )
+}
+
+/// The events of a run that goes `status` at its end, and the usage that ends its stream.
+fn script(status: &str, usage: Option<(u64, u64)>) -> super::stub_runs::RunScript {
+    let ended = Usage {
+        input_uncached: usage.map_or(0, |(prompt, _)| prompt),
+        output_text: usage.map_or(0, |(_, completion)| completion),
+        requests: 1,
+        ..Usage::default()
+    };
+    vec![
+        event("thread.run.created", provider_run("queued", None)),
+        delta("hello"),
+        event(&format!("thread.run.{status}"), provider_run(status, usage)),
+        Ok(StreamItem::Usage(ended)),
+    ]
+}
+
+async fn streamed(
+    r: &Runs,
+    owner: &Principal,
+    (thread, assistant): (&ManagedId, &ManagedId),
+) -> Result<CallResponse<AssistantsRunCreate>, AppError> {
+    let start = r
+        .assistants
+        .stream_start(owner, thread.as_str(), stream_body(assistant, 100))
+        .await?;
+    r.w.rig
+        .pipeline::<AssistantsRunCreate>()
+        .run_staged(r.w.rig.inbound(json!({}), &[]), start)
+        .await
+}
+
+async fn text_of(body: litellm_app::inference::ClientStream) -> String {
+    let frames: Vec<bytes::Bytes> = body.collect().await;
+    frames
+        .iter()
+        .map(|frame| String::from_utf8_lossy(frame).into_owned())
+        .collect()
+}
+
+/// The id a stream shows its run under.
+fn run_id_in(text: &str) -> String {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|data| data["object"] == "thread.run")
+        .and_then(|data| data["id"].as_str().map(str::to_owned))
+        .expect("the stream shows its run")
+}
+
+fn stream_of(response: CallResponse<AssistantsRunCreate>) -> litellm_app::inference::ClientStream {
+    match response.body {
+        ResponseBody::Stream(body) => body,
+        ResponseBody::Complete(_) => panic!("a stream was expected"),
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn streamed_run_settles_once_on_the_terminal_usage_and_is_recorded_as_a_finished_job() {
+    bounded(async {
+        let r = runs_world("run_stream_done", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        locked(&r.stub.run_streams).push_back(script("completed", Some((10, 5))));
+        let response = streamed(&r, &owner, (&thread, &assistant)).await.unwrap();
+        let text = text_of(stream_of(response)).await;
+        assert!(
+            !text.contains("PROV"),
+            "no provider id reaches the client: {text}"
+        );
+        assert!(text.contains("event: thread.run.completed"), "{text}");
+        assert!(text.ends_with("event: done\ndata: [DONE]\n\n"), "{text}");
+        assert!(
+            text.contains("hello") && !text.contains("file_citation"),
+            "{text}"
+        );
+        let id = run_id_in(&text);
+        let row = r.row(&id).await;
+        assert_eq!(row.state, AsyncJobState::Finished);
+        assert_eq!(row.provider_status.as_deref(), Some("completed"));
+        assert_eq!(r.spend_events(row.operation).await, 1);
+        assert!(r.w.settled_amount(row.operation).await.is_some());
+        assert_eq!(
+            r.basis_of(row.operation).await.as_deref(),
+            Some("authoritative"),
+            "the terminal usage is the cumulative figure"
+        );
+        assert_eq!(locked(&r.stub.stream_runs).len(), 1);
+        assert_eq!(
+            locked(&r.stub.stream_runs)[0].0,
+            "prov-thread",
+            "the provider hears its own thread id, never the client's"
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn streamed_run_that_stops_for_tool_outputs_is_handed_over_not_settled_at_zero() {
+    bounded(async {
+        let r = runs_world("run_stream_stop", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        locked(&r.stub.run_streams).push_back(script("requires_action", None));
+        let response = streamed(&r, &owner, (&thread, &assistant)).await.unwrap();
+        let text = text_of(stream_of(response)).await;
+        assert!(!text.contains("PROV"), "{text}");
+        assert!(text.contains("event: thread.run.requires_action"), "{text}");
+        let id = run_id_in(&text);
+        let row = r.row(&id).await;
+        assert_eq!(row.state, AsyncJobState::AwaitingInput);
+        assert_eq!(
+            r.spend_events(row.operation).await,
+            0,
+            "nothing is settled at a stop"
+        );
+        assert_eq!(r.w.op_state(row.operation).await, "async_pending");
+        assert!(
+            r.reserved(&id).await > Decimal::ZERO,
+            "the reservation is kept"
+        );
+        assert!(row.metadata.get("stop_bound").is_some());
+        assert_eq!(r.w.settled_amount(row.operation).await, None);
+
+        let outputs = outputs();
+        let body = assistants::SubmitToolOutputsRequest {
+            stream: Some(true),
+            ..outputs
+        };
+        let before = r.reserved(&id).await;
+        locked(&r.stub.tool_streams).push_back(script("completed", Some((30, 9))));
+        let continued = r
+            .assistants
+            .submit_tool_outputs_stream(&owner, thread.as_str(), &id, body)
+            .await
+            .unwrap();
+        let frames = r.assistants.serve_continued(
+            &r.w.rig.svc.tasks,
+            Arc::clone(&owner),
+            (thread.to_string(), id.clone()),
+            continued,
+        );
+        let text = text_of(frames).await;
+        assert!(!text.contains("PROV"), "{text}");
+        assert!(
+            text.contains(&id) && text.ends_with("event: done\ndata: [DONE]\n\n"),
+            "{text}"
+        );
+        assert!(
+            r.reserved(&id).await > before,
+            "the next phase is reserved on the same operation before the provider is asked"
+        );
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Running);
+        assert_eq!(locked(&r.stub.stream_outputs).len(), 1);
+        assert_eq!(locked(&r.stub.stream_outputs)[0].2.stream, Some(true));
+        assert_eq!(
+            r.spend_events(row.operation).await,
+            0,
+            "the poller settles the run"
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn streamed_run_is_never_tried_twice() {
+    bounded(async {
+        let r = runs_world("run_stream_once", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        let failing = UpstreamError {
+            class: UpstreamErrorClass::Server,
+            status: Some(500),
+            provider_code: None,
+            retry_after: None,
+            sent: true,
+        };
+        locked(&r.stub.run_streams).push_back(vec![Err(failing)]);
+        locked(&r.stub.run_streams).push_back(script("completed", Some((10, 5))));
+        let error = streamed(&r, &owner, (&thread, &assistant))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::Upstream(_)), "{error:?}");
+        assert_eq!(
+            locked(&r.stub.stream_runs).len(),
+            1,
+            "a second try would start a second paid run"
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn streamed_run_is_never_hedged() {
+    bounded(async {
+        let mut routing = RoutingPolicy::default();
+        routing.retry.base_ms = 1;
+        routing.retry.max_ms = 1;
+        routing.fastest_response = Some(Hedge {
+            max_parallel: 2,
+            hedge_delay_ms: 20,
+        });
+        let policy = GroupPolicy {
+            routing,
+            ..GroupPolicy::default()
+        };
+        let r = runs_world_with("run_stream_hedge", hard("100"), None, policy, 1).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        *locked(&r.stub.stream_delay) = Duration::from_millis(400);
+        locked(&r.stub.run_streams).push_back(script("completed", Some((10, 5))));
+        locked(&r.stub.run_streams).push_back(script("completed", Some((10, 5))));
+        let response = streamed(&r, &owner, (&thread, &assistant)).await.unwrap();
+        text_of(stream_of(response)).await;
+        assert_eq!(
+            locked(&r.stub.stream_runs).len(),
+            1,
+            "a hedge would start a second paid run"
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn streamed_run_whose_client_leaves_is_cancelled_upstream_and_settled_once_as_partial_evidence()
+ {
+    bounded(async {
+        let r = runs_world("run_stream_cut", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        r.stub.stream_hangs.store(true, Ordering::SeqCst);
+        let mut script = script("completed", Some((10, 5)));
+        script.truncate(2);
+        locked(&r.stub.run_streams).push_back(script);
+        let response = streamed(&r, &owner, (&thread, &assistant)).await.unwrap();
+        let mut body = stream_of(response);
+        let mut seen = String::new();
+        while !seen.contains("hello") {
+            let frame = body.next().await.expect("the stream goes on");
+            seen.push_str(&String::from_utf8_lossy(&frame));
+        }
+        let id = run_id_in(&seen);
+        drop(body);
+        let mut waited = 0;
+        while r.stub.cancels.load(Ordering::SeqCst) == 0 && waited < 100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += 1;
+        }
+        assert_eq!(
+            r.stub.cancels.load(Ordering::SeqCst),
+            1,
+            "the run is cancelled upstream"
+        );
+        let mut row = r.row(&id).await;
+        for _ in 0..100 {
+            if row.state == AsyncJobState::Finished {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            row = r.row(&id).await;
+        }
+        assert_eq!(row.state, AsyncJobState::Finished);
+        assert_eq!(row.provider_status.as_deref(), Some("cancelled"));
+        assert_eq!(r.spend_events(row.operation).await, 1);
+        assert_eq!(
+            r.basis_of(row.operation).await.as_deref(),
+            Some("partial_evidence")
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn streamed_run_events_show_only_gateway_ids_and_allowlisted_fields() {
+    let job = ManagedId::generate("run", Ulid::new()).unwrap();
+    let shown = RunShown::new(&job, "thread-lgw_X", "asst-lgw_Y");
+    let mut created = assistants::RunEvent {
+        event: "thread.run.created".to_owned(),
+        data: provider_run("queued", None),
+    };
+    shown.restamp(&mut created);
+    assert_eq!(created.data["id"], job.to_string());
+    assert_eq!(created.data["thread_id"], "thread-lgw_X");
+    assert_eq!(created.data["assistant_id"], "asst-lgw_Y");
+    assert_eq!(
+        shown.provider_ids(),
+        Some(("thread_PROV".to_owned(), "run_PROV".to_owned()))
+    );
+    let mut step = assistants::RunEvent {
+        event: "thread.run.step.created".to_owned(),
+        data: json!({
+            "id": "step_PROV", "object": "thread.run.step", "run_id": "run_PROV",
+            "thread_id": "thread_PROV", "assistant_id": "asst_PROV", "type": "message_creation",
+            "status": "in_progress", "secret": "x",
+            "step_details": { "type": "message_creation",
+                              "message_creation": { "message_id": "msg_PROV" } },
+        }),
+    };
+    shown.restamp(&mut step);
+    let text = step.data.to_string();
+    assert!(!text.contains("PROV") && !text.contains("secret"), "{text}");
+    assert_eq!(step.data["run_id"], job.to_string());
+    let mut message = assistants::RunEvent {
+        event: "thread.message.completed".to_owned(),
+        data: json!({
+            "id": "msg_PROV", "object": "thread.message", "run_id": "run_PROV",
+            "thread_id": "thread_PROV", "assistant_id": "asst_PROV", "role": "assistant",
+            "content": [
+                { "type": "text", "text": { "value": "hi", "annotations": [{ "file_id": "file_PROV" }] } },
+                { "type": "image_file", "image_file": { "file_id": "file_PROV" } }
+            ],
+            "attachments": [{ "file_id": "file_PROV" }],
+        }),
+    };
+    shown.restamp(&mut message);
+    let text = message.data.to_string();
+    assert!(
+        !text.contains("PROV") && !text.contains("attachments"),
+        "{text}"
+    );
+    assert_eq!(message.data["content"].as_array().map(Vec::len), Some(1));
+    let mut unknown = assistants::RunEvent {
+        event: "thread.surprise".to_owned(),
+        data: json!({ "id": "x_PROV" }),
+    };
+    shown.restamp(&mut unknown);
+    assert_eq!(unknown.data, json!({ "object": "thread.surprise" }));
 }
