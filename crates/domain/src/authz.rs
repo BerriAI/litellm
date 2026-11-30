@@ -554,7 +554,7 @@ fn key_gate(
     .then_some(Decision::Allow)
 }
 
-fn grant_allows(grant: &RoleGrant, me: Option<UserId>, action: &Action, target: &Target) -> bool {
+pub(crate) fn grant_allows(grant: &RoleGrant, me: Option<UserId>, action: &Action, target: &Target) -> bool {
     grant_reaches(grant, target) && role_allows(grant.role, me, action, target)
 }
 

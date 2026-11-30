@@ -27,6 +27,7 @@ macro_rules! persisted_names {
 }
 
 pub mod admission;
+pub mod admin;
 pub mod alerting;
 pub mod authz;
 pub mod billing;
