@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
-from prisma.errors import ForeignKeyViolationError
+from prisma.errors import ForeignKeyViolationError, UniqueViolationError
 
 from .conftest import VOLATILE_KEYS, normalize
 
@@ -75,8 +75,21 @@ def _foreign_key_violation(constraint: str) -> ForeignKeyViolationError:
     )
 
 
+def _unique_violation(field: str) -> UniqueViolationError:
+    return UniqueViolationError(
+        {
+            "user_facing_error": {
+                "error_code": "P2002",
+                "message": f"Unique constraint failed on the fields: (`{field}`)",
+                "meta": {"target": [field]},
+            }
+        }
+    )
+
+
 def _transactional_invitation_database(
     starting_users: Mapping[str, Mapping[str, object]],
+    users_a_concurrent_request_inserts: frozenset[str] = frozenset(),
 ) -> tuple[MagicMock, Mapping[str, Mapping[str, object]]]:
     committed: Final[dict[str, dict[str, object]]] = {user_id: dict(row) for user_id, row in starting_users.items()}
 
@@ -86,6 +99,9 @@ def _transactional_invitation_database(
 
         async def upsert(where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> SimpleNamespace:
             user_id: Final = where["user_id"]
+            if user_id in users_a_concurrent_request_inserts and user_id not in committed:
+                committed[user_id] = dict(data["create"])
+                raise _unique_violation("user_id")
             staged[user_id] = {**staged[user_id], **data["update"]} if user_id in staged else dict(data["create"])
             return SimpleNamespace(**staged[user_id])
 
@@ -158,6 +174,30 @@ def test_invitation_new_with_master_key_invites_an_existing_user(
         },
     )
     assert users == {"user-target": {"user_id": "user-target"}, "default_user_id": admin_row_after}
+
+
+def test_invitation_new_with_master_key_survives_a_concurrent_first_invite(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    prisma, users = _transactional_invitation_database(
+        {"user-target": {"user_id": "user-target"}},
+        users_a_concurrent_request_inserts=frozenset({"default_user_id"}),
+    )
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN, user_id="default_user_id"):
+        response: Final = client.post("/invitation/new", json={"user_id": "user-target"})
+
+    assert (response.status_code, response.json()["created_by"], users) == (
+        200,
+        "default_user_id",
+        {"user-target": {"user_id": "user-target"}, "default_user_id": {"user_id": "default_user_id"}},
+    )
 
 
 @pytest.mark.parametrize(
