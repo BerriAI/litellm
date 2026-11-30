@@ -10,7 +10,11 @@ import respx
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.types.utils import ModelResponse
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.types.llms.openai import AllMessageValues
+from litellm.types.prompts.init_prompts import PromptSpec
+from litellm.types.utils import ModelResponse, StandardCallbackDynamicParams
 
 msg1 = [{"role": "user", "content": "hi 1"}]
 msg2 = [{"role": "user", "content": "hi 2"}]
@@ -406,6 +410,65 @@ async def test_async_model_list_calls_and_logs_only_the_first_deployment_that_an
     assert response.choices[0].message.content == "from first.deployment.test"
     assert [event.is_set() for event in reached.values()] == [True, False]
     assert logged_model == "first-model"
+
+
+class _OneWordSystemPrompt(CustomPromptManagement):
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict,
+        prompt_id: str | None,
+        prompt_variables: dict | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict]:
+        return model, [{"role": "system", "content": "Answer in one word."}, *messages], non_default_params
+
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict,
+        prompt_id: str | None,
+        prompt_variables: dict | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: LiteLLMLogging,
+        prompt_spec: PromptSpec | None = None,
+        tools: list[dict] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict]:
+        return model, [{"role": "system", "content": "Answer in one word."}, *messages], non_default_params
+
+
+async def test_async_model_list_sends_a_prompt_hook_deployment_what_a_plain_call_sends(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_OneWordSystemPrompt()])
+    route: Final = respx_mock.post("https://healthy.deployment.test/v1/chat/completions").mock(
+        return_value=_chat_reply("pong")
+    )
+    deployment: Final = {
+        "model": "openai/shared-model",
+        "api_base": "https://healthy.deployment.test/v1",
+        "api_key": "healthy-key",
+    }
+    request: Final = {"messages": [{"role": "user", "content": "Say pong"}], "prompt_id": "one-word", "max_retries": 0}
+
+    await litellm.acompletion(**request, **deployment)
+    await litellm.acompletion(**request, model="chat", model_list=[{"model_name": "chat", "litellm_params": deployment}])
+
+    plain, from_model_list = (json.loads(call.request.content)["messages"] for call in route.calls)
+    assert from_model_list == plain
 
 
 async def _complete(acompletion: bool, request: Mapping[str, object]) -> object:
