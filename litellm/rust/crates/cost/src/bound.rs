@@ -294,9 +294,7 @@ impl<'a> Shape<'a> {
                 ),
             };
         }
-        let sized = counted
-            .then(|| u64::try_from(prompt_tokens).ok())
-            .flatten();
+        let sized = counted.then(|| u64::try_from(prompt_tokens).ok()).flatten();
         let input_meters: &[Meter] = if request.inline_audio {
             &[Meter::TEXT_INPUT, AUDIO_INPUT]
         } else {

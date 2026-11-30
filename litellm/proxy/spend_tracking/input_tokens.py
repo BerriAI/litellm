@@ -104,6 +104,8 @@ _INPUT_SIZE_FIELDS: Final = (
     "tools",
     "tool_choice",
     "contents",
+    "system",
+    "instructions",
     "systemInstruction",
     "system_instruction",
     "toolConfig",
@@ -222,17 +224,45 @@ async def count_input_token_bounds(
     served_models: Sequence[str] = (),
 ) -> Mapping[str, int]:
     """Input tokens per model at one token per UTF-8 byte of text, the most any byte-level tokenizer splits the text
-    into, with images at their default count."""
-    count: Final = partial(
-        _count_input_tokens_for_models,
-        request_body=dict(request_body),
-        models=models,
-        served_models=served_models,
-        counting=_UTF8_BYTE_BOUND,
+    into, with images at their default count and the fields `count_unread_input_tokens` reads included."""
+    if not models:
+        return MappingProxyType({})
+    count: Final = partial(_count_input_token_bounds, request_body=request_body, models=models)
+    if _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
+        return count(served_models=served_models)
+    return await asyncio.to_thread(count, served_models=served_models)
+
+
+def _count_input_token_bounds(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str]
+) -> Mapping[str, int]:
+    bounds: Final = _count_input_tokens_for_models(
+        request_body=dict(request_body), models=models, served_models=served_models, counting=_UTF8_BYTE_BOUND
     )
-    if not models or _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
+    unread: Final = _count_input_tokens_for_models(
+        request_body={"prompt": _unread_input(request_body)}, models=models[:1], counting=_UTF8_BYTE_BOUND
+    )
+    return MappingProxyType({model: tokens + sum(unread.values()) for model, tokens in bounds.items()})
+
+
+async def count_unread_input_tokens(request_body: Mapping[str, object], models: Sequence[str]) -> Mapping[str, int]:
+    """Input tokens per model in the billed fields `count_input_tokens_for_model` skips: an Anthropic Messages `system`
+    and a Responses `instructions` and `tools`."""
+    unread: Final = _unread_input(request_body)
+    if not unread:
+        return MappingProxyType({})
+    count: Final = partial(_count_input_tokens_for_models, request_body={"prompt": unread}, models=models)
+    if _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
         return count()
     return await asyncio.to_thread(count)
+
+
+_UNREAD_INPUT_FIELDS: Final = MappingProxyType({"messages": ("system",), "input": ("instructions", "tools")})
+
+
+def _unread_input(request_body: Mapping[str, object]) -> tuple[object, ...]:
+    read: Final = next((field for field in ("messages", "prompt", "input") if field in request_body), "")
+    return tuple(request_body[field] for field in _UNREAD_INPUT_FIELDS.get(read, ()) if field in request_body)
 
 
 def models_counted_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
@@ -254,8 +284,9 @@ def models_held_for(model: str, llm_router: Router | None, team_id: str | None) 
     """The names to bound a request for `model` from `team_id` at one token per UTF-8 byte with, one per deployment
     whose name in `models_counted_for` counts with a tokenizer that only stands in for the serving model's own, so a
     long prompt can bill several times that count. That is any deployment serving a model tiktoken does not encode,
-    bar the Cohere, DeepSeek and Llama tokenizers. A deployment counted under an OpenAI name is bounded under the name
-    of the model it serves, since `token_counter` keeps an OpenAI name's own encoding."""
+    bar the Cohere, DeepSeek and Llama tokenizers and an Azure OpenAI deployment of a model the cost map does not name.
+    A deployment counted under an OpenAI name is bounded under the name of the model it serves, since `token_counter`
+    keeps an OpenAI name's own encoding."""
     deployments: Final = _routed_deployments(model, llm_router, team_id) if llm_router else ()
     names: Final = tuple(map(partial(_held_name, model), deployments)) if deployments else (_unrouted_held_name(model),)
     return tuple(dict.fromkeys(filter(None, names)))
@@ -265,7 +296,7 @@ def _held_name(model: str, deployment: object) -> str | None:
     served: Final = next(iter(deployment_pricing_models(deployment)), None)
     counted: Final = _counted_name(model, deployment)
     if served is None:
-        return _unrouted_held_name(counted)
+        return None if _served_provider(deployment) in _OPENAI_TOKENIZED_PROVIDERS else _unrouted_held_name(counted)
     if _encoded_by_tiktoken(served) or not _counted_with_stand_in(counted):
         return None
     return served if is_openai_model(counted) else counted
@@ -347,18 +378,25 @@ def _counted_name(model: str, deployment: object) -> str:
 
 
 def _served_by_openai(deployment: object) -> bool:
+    return _served_provider(deployment) == "openai"
+
+
+_OPENAI_TOKENIZED_PROVIDERS: Final = frozenset({"azure", "azure_text"})
+
+
+def _served_provider(deployment: object) -> str | None:
     params: Final = str_keyed(str_keyed(deployment).get("litellm_params"))
     model: Final = params.get("model")
     provider: Final = params.get("custom_llm_provider")
     if not isinstance(model, str):
-        return False
+        return None
     try:
         _, served_provider, _, _ = litellm.get_llm_provider(
             model=model, custom_llm_provider=provider if isinstance(provider, str) else None
         )
     except litellm.exceptions.BadRequestError:
-        return False
-    return served_provider == "openai"
+        return None
+    return served_provider
 
 
 def count_input_tokens_for_model(
@@ -474,7 +512,7 @@ def _count_text_tokens(model: str, text: object, custom_tokenizer: SelectTokeniz
         item = stack.pop()
         if item is None:
             continue
-        if isinstance(item, list):
+        if isinstance(item, (list, tuple)):
             stack.extend(item)
             continue
         if isinstance(item, dict):

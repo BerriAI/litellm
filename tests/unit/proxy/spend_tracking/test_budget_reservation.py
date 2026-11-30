@@ -2219,11 +2219,16 @@ def _single_deployment_router(group: str, backend_model: str) -> Router:
 
 
 async def _reserve_long_prompt(
-    router: Router, group: str, max_budget: float, fail_closed: bool
+    router: Router,
+    group: str,
+    max_budget: float,
+    fail_closed: bool,
+    request_body: dict[str, object] | None = None,
+    route: str = "/v1/chat/completions",
 ) -> dict[str, object] | None:
     return await reserve_budget_for_request(
-        request_body=_long_prompt_body(group),
-        route="/v1/chat/completions",
+        request_body=request_body or _long_prompt_body(group),
+        route=route,
         llm_router=router,
         valid_token=UserAPIKeyAuth(token=f"long-prompt-{group}-{max_budget}", max_budget=max_budget, spend=0.0),
         team_object=None,
@@ -2272,12 +2277,75 @@ async def test_a_long_prompt_holds_a_token_per_byte_while_its_cancel_floor_keeps
         request_body=_long_prompt_body(group), route="/v1/chat/completions", llm_router=router, team_id=None
     )
 
-    reservation: Final = await _reserve_long_prompt(router, group, max_budget=1000.0, fail_closed=False)
+    reservation: Final = await _reserve_long_prompt(router, group, max_budget=1000.0, fail_closed=True)
 
     assert reservation is not None
     assert reservation["reserved_cost"] >= len(_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE
     assert reservation["input_cost"] == pytest.approx(counted[group] * _LONG_PROMPT_INPUT_RATE)
     await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
+@_STAND_IN_COUNTED
+async def test_a_key_without_fail_closed_enforcement_holds_a_long_prompt_at_its_count(
+    spend_counter_store: SpendCounterStore, group: str, backend_model: str
+) -> None:
+    router: Final = _single_deployment_router(group, backend_model)
+    counted: Final = await count_request_input_tokens(
+        request_body=_long_prompt_body(group), route="/v1/chat/completions", llm_router=router, team_id=None
+    )
+
+    reservation: Final = await _reserve_long_prompt(router, group, max_budget=1000.0, fail_closed=False)
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(
+        estimate_request_max_cost(
+            request_body=_long_prompt_body(group),
+            route="/v1/chat/completions",
+            llm_router=router,
+            input_token_counts=counted,
+        )
+    )
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+_MESSAGES_QUESTION: Final = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}
+_RESPONSES_QUESTION: Final = {"input": "hi", "max_output_tokens": 16}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "fields"),
+    [
+        ("/v1/messages", _MESSAGES_QUESTION | {"system": _LONG_PROMPT}),
+        ("/v1/messages", _MESSAGES_QUESTION | {"system": [{"type": "text", "text": _LONG_PROMPT}]}),
+        ("/v1/responses", _RESPONSES_QUESTION | {"instructions": _LONG_PROMPT}),
+        (
+            "/v1/responses",
+            _RESPONSES_QUESTION
+            | {"tools": [{"type": "function", "name": "lookup", "description": _LONG_PROMPT, "parameters": {}}]},
+        ),
+    ],
+    ids=["messages-system", "messages-system-blocks", "responses-instructions", "responses-tools"],
+)
+@pytest.mark.parametrize(
+    ("group", "backend_model"),
+    [("claude-haiku-5-5", "anthropic/claude-haiku-5-5"), ("gpt-5.5", "openai/gpt-5.5")],
+)
+async def test_a_strict_key_refuses_a_long_prompt_sent_in_a_field_the_count_skips(
+    spend_counter_store: SpendCounterStore, group: str, backend_model: str, route: str, fields: dict[str, object]
+) -> None:
+    billed_at_least: Final = litellm.token_counter(model=backend_model, text=_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE
+
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router(group, backend_model),
+            group,
+            max_budget=billed_at_least / 2,
+            fail_closed=True,
+            request_body={"model": group} | fields,
+            route=route,
+        )
 
 
 @pytest.mark.asyncio
@@ -2289,6 +2357,7 @@ async def test_a_long_prompt_holds_a_token_per_byte_while_its_cancel_floor_keeps
         ("deepseek-chat", "deepseek/deepseek-chat"),
         ("gpt-3.5-turbo-instruct", "text-completion-openai/gpt-3.5-turbo-instruct"),
         ("priced-model", "text-completion-openai/davinci-002"),
+        ("priced-model", "azure/litellm-qa-custom-deployment"),
     ],
 )
 async def test_a_long_prompt_counted_with_the_serving_models_own_tokenizer_holds_at_the_count(
