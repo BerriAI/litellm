@@ -221,6 +221,16 @@ def _indexed_finish_reason(choice: object) -> tuple[int, str] | None:
     return index, reason
 
 
+def _choice_index(choice: object) -> int | None:
+    index: Final[object] = getattr(choice, "index", None)
+    return index if isinstance(index, int) else None
+
+
+def _streamed_choice_indices(upstream_chunk: object) -> frozenset[int]:
+    choices: Final[object] = getattr(upstream_chunk, "choices", None)
+    return frozenset(index for index in map(_choice_index, object_items(choices)) if index is not None)
+
+
 _PROVIDER_FINISH_REASONS: Final = TypeAdapter(tuple[tuple[int, str], ...])
 
 
@@ -629,6 +639,7 @@ class CustomStreamWrapper:
         self.received_finish_reason: str | None = None
         self.received_finish_choice_fields: Mapping[int, Mapping[str, object]] = _NO_CHOICE_FIELDS_BY_INDEX
         self.received_finish_reasons: Mapping[int, str] = _NO_FINISH_REASONS_BY_INDEX
+        self.streamed_choice_indices: frozenset[int] = frozenset()
         self.carried_chunk_choice_fields: Mapping[int, Mapping[str, object]] = _NO_CHOICE_FIELDS_BY_INDEX
         self.intermittent_finish_reason: str | None = None  # finish reasons that show up mid-stream
         self.received_any_finish_reason = False  # a later chunk can reset intermittent_finish_reason
@@ -1892,7 +1903,7 @@ class CustomStreamWrapper:
             response_obj = self.handle_openai_text_completion_chunk(chunk)
             completion_obj["content"] = response_obj["text"]
             print_verbose(f"completion obj content: {completion_obj['content']}")
-            self._record_finishes(chunk)
+            self._record_streamed_choices(chunk)
             if response_obj["is_finished"] and response_obj["sibling_finish_reason"] is None:
                 self.received_finish_reason = response_obj["finish_reason"]
             if response_obj["usage"] is not None:
@@ -1967,7 +1978,7 @@ class CustomStreamWrapper:
                 self.response_id = cached_chunk.id
             if hasattr(cached_chunk, "system_fingerprint"):
                 self.system_fingerprint = cached_chunk.system_fingerprint
-            self._record_finishes(cached_chunk)
+            self._record_streamed_choices(cached_chunk)
             if response_obj["is_finished"]:
                 self.received_finish_reason = response_obj["finish_reason"]
         else:  # openai / azure chat model
@@ -2001,7 +2012,7 @@ class CustomStreamWrapper:
                         f"{self.custom_llm_provider} raised a streaming error - finish_reason: error, no content string given. Received Chunk={response_obj}"
                     )
                 self.received_finish_reason = response_obj["finish_reason"]
-            self._record_finishes(chunk)
+            self._record_streamed_choices(chunk)
             if response_obj.get("original_chunk", None) is not None:
                 if hasattr(response_obj["original_chunk"], "id"):
                     model_response = self.set_model_id(response_obj["original_chunk"].id, model_response)
@@ -2371,7 +2382,8 @@ class CustomStreamWrapper:
             unindexed=None if self.received_finish_reasons else self.received_finish_reason,
         )
 
-    def _record_finishes(self, upstream_chunk: object) -> None:
+    def _record_streamed_choices(self, upstream_chunk: object) -> None:
+        self.streamed_choice_indices = self.streamed_choice_indices | _streamed_choice_indices(upstream_chunk)
         received: Final = _finish_reasons_by_index(upstream_chunk)
         if not received:
             return
@@ -2480,6 +2492,29 @@ class CustomStreamWrapper:
         if close_tag is not None:
             model_response.choices[0].delta.content = close_tag
         return model_response
+
+    def _upstream_finished_every_choice(self) -> bool:
+        return self.received_finish_reason is not None or (
+            bool(self.received_finish_reasons) and self.streamed_choice_indices.issubset(self.received_finish_reasons)
+        )
+
+    def _warn_connection_lost_after_finish(self, error: httpx.HTTPError) -> None:
+        verbose_logger.warning(
+            "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
+            self.custom_llm_provider,
+            self.received_finish_reason or self.received_finish_reasons.get(0),
+            type(error).__name__,
+            error,
+        )
+
+    def _next_sync_chunk(self) -> object:
+        try:
+            return next(self.completion_stream)
+        except (httpx.ReadError, httpx.RemoteProtocolError) as e:
+            if not self._upstream_finished_every_choice():
+                raise
+            self._warn_connection_lost_after_finish(e)
+            raise StopIteration from e
 
     def _should_fail_on_clean_eof(self) -> bool:
         return (
@@ -2636,7 +2671,7 @@ class CustomStreamWrapper:
                 ):
                     chunk = self.completion_stream
                 else:
-                    chunk = next(self.completion_stream)
+                    chunk = self._next_sync_chunk()
                 if chunk is not None and chunk != b"":
                     print_verbose(
                         f"PROCESSED CHUNK PRE CHUNK CREATOR: {chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk}; custom_llm_provider: {self.custom_llm_provider}"
@@ -2931,16 +2966,10 @@ class CustomStreamWrapper:
             await self.aclose()
             self._handle_stream_fallback_error(e)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
-            if self.received_finish_reason is None and not self.received_any_finish_reason:
+            if not self._upstream_finished_every_choice():
                 await self.aclose()
                 self._log_stream_failure_and_raise(e)
-            verbose_logger.warning(
-                "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
-                self.custom_llm_provider,
-                self.received_finish_reason or self.received_finish_reasons.get(0) or self.intermittent_finish_reason,
-                type(e).__name__,
-                e,
-            )
+            self._warn_connection_lost_after_finish(e)
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
             await self.aclose()
