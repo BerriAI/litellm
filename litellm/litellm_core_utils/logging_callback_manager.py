@@ -373,7 +373,9 @@ class LoggingCallbackManager:
             parent_list.append(callback)
         else:
             verbose_logger.debug(
-                "Callback function %s already exists in %s, not adding again..", callback.__name__, parent_list
+                "Callback function %s already exists in %s, not adding again..",
+                getattr(callback, "__name__", type(callback).__name__),
+                parent_list,
             )
 
     def _add_custom_logger_to_list(
