@@ -31,7 +31,7 @@ const SKIP_FILE_ALLOWED: [&str; 4] = [
     "xtask/src/release.rs",
 ];
 
-pub const ENV_ALLOWLIST: [(&str, &str); 15] = [
+pub const ENV_ALLOWLIST: [(&str, &str); 18] = [
     (
         "tests/test_suite/src/live.rs",
         "the live gate reads the mode and the required variables",
@@ -88,6 +88,18 @@ pub const ENV_ALLOWLIST: [(&str, &str); 15] = [
     (
         "tests/test_suite/suite/infra_secrets/resolver.rs",
         "child process role, variables set only in the child",
+    ),
+    (
+        "tests/test_suite/bin/fake_harness_cli.rs",
+        "stand-in CLI child process reads the variables its turn script names",
+    ),
+    (
+        "tests/test_suite/suite/client/vscode.rs",
+        "PATH handed to the extension test runner after env_clear",
+    ),
+    (
+        "tests/test_suite/suite/deploy/mod.rs",
+        "PATH inspection for required tools and the network opt-in gate",
     ),
 ];
 

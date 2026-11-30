@@ -702,7 +702,17 @@ impl CompatAdapter {
                 self.resource_outbound(env.d, env.credentials, env.route, service, &target, body)?
             }
             None => {
-                let segments: Vec<&str> = target.segments.iter().map(String::as_str).collect();
+                let by_model = if target.segments.is_empty() {
+                    native.map_or_else(Vec::new, |native| native.model_segments(&model_of(env.d)))
+                } else {
+                    Vec::new()
+                };
+                let segments: Vec<&str> = target
+                    .segments
+                    .iter()
+                    .chain(&by_model)
+                    .map(String::as_str)
+                    .collect();
                 let query: Vec<(&str, &str)> = target
                     .query
                     .iter()

@@ -7566,9 +7566,9 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 
 | provider | 家族 | 原生端点（代码核实） | 鉴权 | 差异摘要与证据（provider 目录路径相对 `litellm/llms/`，`proxy/`、`a2a_protocol/`、`responses/`、`interactions/`、`main.py` 相对 `litellm/`） | Rust crate | 凭证就绪 | 状态 |
 |---|---|---|---|---|---|---|---|
-| `a2a` | 媒体与工具类 | a2a, chat（A2A message 转换） | Bearer / 注册表凭证 | `a2a/chat/transformation.py`、`a2a_protocol/*` | infra-providers-agents | 否 | 未实现（SendMessage versus message/send naming conflict held, P9 boundary, not ruled） |
+| `a2a` | 媒体与工具类 | a2a, chat（A2A message 转换） | Bearer / 注册表凭证 | `a2a/chat/transformation.py`、`a2a_protocol/*` | infra-providers-agents | 否 | 未开始（SendMessage versus message/send naming conflict held, P9 boundary, not ruled） |
 | `abliteration` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `agentcore` | 媒体与工具类 | search, agent（a2a 提供方 bedrock_agentcore） | SigV4 / gateway token | Bedrock AgentCore（`bedrock/search/transformation.py`、`a2a_protocol/providers/bedrock_agentcore`） | infra-providers-aws | 否 | 未实现（SigV4 and an MCP tool call, another protocol family） |
+| `agentcore` | 媒体与工具类 | search, agent（a2a 提供方 bedrock_agentcore） | SigV4 / gateway token | Bedrock AgentCore（`bedrock/search/transformation.py`、`a2a_protocol/providers/bedrock_agentcore`） | infra-providers-aws | 否 | 未开始（SigV4 and an MCP tool call, another protocol family） |
 | `ai21` | OpenAI 兼容·纯配置 | chat | Bearer | 仅参数支持表（`ai21/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `ai21_chat` | OpenAI 兼容·纯配置 | chat | Bearer | ai21 别名（`openai_compatible_providers`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `aiand` | OpenAI 兼容·纯配置 | chat, resp, msg | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -7577,31 +7577,31 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `aiohttp_openai` | 原生协议 | chat | Bearer | 旧系统仅是 openai 的 aiohttp 传输变体（`aiohttp_openai/chat/transformation.py`），新系统折叠为 openai 别名 | infra-providers-openai | 否 | 实现中（本机别名解析已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `amazon_nova` | OpenAI 兼容·有差异 | chat | Bearer | Nova API（非 Bedrock，API key 鉴权），`transform_response` 覆盖与自有成本计算（`amazon_nova/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `anthropic` | 原生协议 | msg, chat（适配器内转换）, ct, batch, files, skills, tc（legacy complete） | x-api-key / OAuth Bearer / WIF（anthropic_federation） | beta 头白名单、thinking signature、cache_control 1h、prompt cache 预测（`anthropic/*`）；官方 Rust `llms/src/anthropic` 可移植 | infra-providers-anthropic | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：msg、chat（适配器内转换）、tc、ct；已验收端点：无） |
-| `anthropic_text` | 原生协议 | tc（`/v1/complete`） | x-api-key | anthropic legacy completion 变体（`anthropic/completion/transformation.py`）；JSON 误标 skills | infra-providers-anthropic | 否 | 未实现（the anthropic adapter serves no text completion route） |
+| `anthropic_text` | 原生协议 | tc（`/v1/complete`） | x-api-key | anthropic legacy completion 变体（`anthropic/completion/transformation.py`）；JSON 误标 skills | infra-providers-anthropic | 否 | 未开始（the anthropic adapter serves no text completion route） |
 | `anyscale` | OpenAI 兼容·纯配置 | chat | Bearer | 仅在 `openai_compatible_providers` 列表；上游服务可用性以凭证实测为准 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `apertis` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `apiserpent` | OpenAI 兼容·纯配置 | search | X-API-Key | `apiserpent/search/transformation.py`，GET，仅 quick 端点 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `assemblyai` | 媒体与工具类 | chat（LLM gateway，纯配置）, pt（STT 透传） | Bearer / Authorization | providers.json + 透传日志（`assembly_passthrough_logging_handler.py`） | infra-providers-media | 否 | 未实现（transcript API is an async job outside the engine and the gateway chat docs show a raw key） |
+| `assemblyai` | 媒体与工具类 | chat（LLM gateway，纯配置）, pt（STT 透传） | Bearer / Authorization | providers.json + 透传日志（`assembly_passthrough_logging_handler.py`） | infra-providers-media | 否 | 未开始（transcript API is an async job outside the engine and the gateway chat docs show a raw key） |
 | `aws_polly` | 媒体与工具类 | tts | SigV4（只用 AWS 身份，组织部署只发官方 `polly[-fips]` 主机） | `aws_polly/text_to_speech/transformation.py`，`POST /v1/speech`，引擎取自模型名，格式只认 mp3、opus、pcm，流式、speed、instructions 未做 | infra-providers-aws | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `aws_textract` | 媒体与工具类 | ocr | SigV4（只用 AWS 身份，组织部署只发官方 `textract[-fips]` 主机） | `DetectDocumentText`（官方文档，Python 无参考），只收内联 `data:` 文档，按一页计价，不收 S3 对象与页选择 | infra-providers-aws | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `azure` | 云鉴权 | chat, resp, tc, emb, img, imgedit, stt, tts（含 AVA `speech/`）, rt, video, batch, files, ft, vs, cont, asst, dec, search（bing_grounding）, pt | api-key / Azure AD（client secret、用户名密码、token provider） | deployment URL + api-version；o 系列与 GPT-5 规则；PTU 容量（`azure/*`） | infra-providers-openai | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat、resp（B2、B4 目标）、tc、emb；已验收端点：无） |
 | `azure_ai` | 云鉴权 | chat, msg（Claude）, ct（Claude）, resp, emb（含 Cohere）, img, imgedit, rerank, ocr, vs, agent, dec, pt, model_router | api-key / Azure AD | Foundry：按模型选 OpenAI 形/Anthropic 形；OCR 在官方 Rust `llms/src/azure_ai/ocr` | infra-providers-azure-ai | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat、msg（Claude）、ct（Claude）、emb（含 Cohere）；已验收端点：无） |
-| `azure_ai/agents` | 云鉴权 | resp（`AzureAIAgentResponsesAPIConfig`）, agent | Azure AD | azure_ai 子路由（`azure_ai/agents/`） | infra-providers-azure-ai | 否 | 未实现（the agent protocol belongs to P9） |
-| `azure_ai/doc-intelligence` | 云鉴权 | ocr | api-key | azure_ai 子路由（官方 Rust `azure_ai/ocr/document_intelligence`） | infra-providers-azure-ai | 否 | 未实现（async analyze job answers 202 with an Operation-Location header, outside the engine job shape） |
+| `azure_ai/agents` | 云鉴权 | resp（`AzureAIAgentResponsesAPIConfig`）, agent | Azure AD | azure_ai 子路由（`azure_ai/agents/`） | infra-providers-azure-ai | 否 | 未开始（the agent protocol belongs to P9） |
+| `azure_ai/doc-intelligence` | 云鉴权 | ocr | api-key | azure_ai 子路由（官方 Rust `azure_ai/ocr/document_intelligence`） | infra-providers-azure-ai | 否 | 未开始（async analyze job answers 202 with an Operation-Location header, outside the engine job shape） |
 | `azure_speech` | OpenAI 兼容·纯配置 | tts（AVA，SSML 请求体，输出格式在 X-Microsoft-OutputFormat 头里；pt 不声明） | Ocp-Apim-Subscription-Key | 透传路由（`proxy/pass_through_endpoints/llm_passthrough_endpoints.py:1836`）与 AVA TTS | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `azure_text` | 云鉴权 | tc, cont | api-key / Azure AD | azure legacy completions 变体 | infra-providers-openai | 否 | 实现中（本机别名解析已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `baseten` | OpenAI 兼容·有差异 | chat, model_info | Bearer（`Api-Key`） | 按 model id 选择 dedicated deployment URL（`baseten/chat.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `bedrock` | 云鉴权 | chat（Converse/Invoke/agentcore/invoke_agent）, msg（Invoke Claude、Claude Platform）, resp, ct, emb, img, imgedit, rerank, rt, stt, batch, files, vs, search（agentcore）, pt, ragi/ragq（KB） | SigV4 / Bedrock API key（`AWS_BEARER_TOKEN_BEDROCK`） | 多协议、多模型族 invoke 转换（`bedrock/chat/invoke_transformations/*`）；官方 Rust `llms/src/bedrock` 可移植 | infra-providers-aws | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat、msg（Invoke Claude）、ct、emb；已验收端点：无） |
 | `bedrock_mantle` | OpenAI 兼容·纯配置 | chat | Bearer（Bedrock API key） | OpenAI 形 mantle 端点，区域主机由 deployment 的基址给出，SigV4、messages、responses 未实现（`bedrock_mantle/*`，E-P5T36-1） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `bespoke` | 媒体与工具类 | dec | Bearer | `bespoke/decisions/transformation.py` | infra-providers-media | 否 | 未开始 |
+| `bespoke` | 媒体与工具类 | dec | Bearer | `bespoke/decisions/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `bigmodel` | OpenAI 兼容·有差异 | chat, msg, resp | Bearer / x-api-key | zai 子类（`bigmodel/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `bing_grounding` | 媒体与工具类 | search | Azure AD | `azure/search/transformation.py` | infra-providers-search | 否 | 未实现（an agent tool, no standalone search endpoint） |
+| `bing_grounding` | 媒体与工具类 | search | Azure AD | `azure/search/transformation.py` | infra-providers-search | 否 | 未开始（an agent tool, no standalone search endpoint） |
 | `black_forest_labs` | OpenAI 兼容·纯配置 | img | x-key | 异步轮询，轮询地址须在 deployment 自己的源内（`black_forest_labs/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `brave` | OpenAI 兼容·纯配置 | search | X-Subscription-Token | `brave/search/transformation.py`，GET 查询串，只读 web.results，摘要与 goggles 不声明 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `bytez` | OpenAI 兼容·纯配置 | chat | 原始密钥（无 scheme） | OpenAI 兼容路由 `/models/v2/openai/v1`，无流式、用量估算（`bytez/chat/transformation.py`，E-P5T34-1） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `cerebras` | OpenAI 兼容·纯配置 | chat | Bearer | 参数支持表（`cerebras/chat.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `charity_engine` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `chatgpt` | OpenAI 兼容·有差异 | resp, chat（经 resp） | OAuth device flow（ChatGPT 订阅） | responses-only 提供方（`responses/bridge_check.py` 的 `RESPONSES_ONLY_PROVIDERS`）；token 刷新（`chatgpt/authenticator.py`） | infra-providers-compat | 否 | 未实现（unofficial undocumented backend, ruled not to implement） |
+| `chatgpt` | OpenAI 兼容·有差异 | resp, chat（经 resp） | OAuth device flow（ChatGPT 订阅） | responses-only 提供方（`responses/bridge_check.py` 的 `RESPONSES_ONLY_PROVIDERS`）；token 刷新（`chatgpt/authenticator.py`） | infra-providers-compat | 否 | 未开始（unofficial undocumented backend, ruled not to implement） |
 | `chutes` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `clarifai` | OpenAI 兼容·纯配置 | chat, model_info | Bearer（PAT） | 模型 URL 转换为 OpenAI 端点（`clarifai/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `clf_ai_gateway` | OpenAI 兼容·纯配置 | chat | Bearer | 参数支持表 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -7620,20 +7620,20 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `darkbloom` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `dashscope` | OpenAI 兼容·有差异 | chat, msg, emb, rerank, img, imgedit, tts, video | Bearer | 国际/国内基址、异步任务头 `X-DashScope-Async`（`dashscope/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `databricks` | OpenAI 兼容·纯配置 | chat | PAT / OAuth M2M（client secret，`databricks_oauth` 凭证只用于其工作区即部署基址） | `databricks/chat/transformation.py`，流式每块带 usage 按最后一块计，response_format、thinking、reasoning_effort、service_tier、AI gateway 路径、messages 与 emb 路由未做 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `databricks_agent` | 媒体与工具类 | chat（agent responses） | PAT / OAuth M2M | databricks agent 变体（`databricks/agent/`） | infra-providers-agents | 否 | 未实现（no usage field documentation and Apps agents are OAuth only） |
+| `databricks_agent` | 媒体与工具类 | chat（agent responses） | PAT / OAuth M2M | databricks agent 变体（`databricks/agent/`） | infra-providers-agents | 否 | 未开始（no usage field documentation and Apps agents are OAuth only） |
 | `dataforseo` | OpenAI 兼容·纯配置 | search | Basic | `dataforseo/search/transformation.py`，depth 上限 10 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `datarobot` | OpenAI 兼容·纯配置 | chat | Bearer | 基址补路径（`datarobot/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `deepgram` | OpenAI 兼容·纯配置 | stt（只发 model 与 language，音频作为整个请求体，按应答 duration 计量） | `Token` | `deepgram/audio_transcription/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `deepinfra` | OpenAI 兼容·有差异 | chat, rerank | Bearer | tool message 内容转换（`deepinfra/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `deepseek` | OpenAI 兼容·有差异 | chat, msg（`/anthropic`）, search | Bearer | thinking 模式 reasoning_content 回填、vision 内容裁剪（`deepseek/chat/transformation.py`）；cache hit/miss 计量 | infra-providers-compat | 否 | 实现中（P3 范围 = 原生端点 ∩ Call 端点：chat、msg；spec 与钩子的请求方向已在 Part A 测试，响应方向待录制；已验收端点：无） |
 | `docker_model_runner` | OpenAI 兼容·有差异 | chat | 无 / Bearer | 引擎路径拼接与消息转换（`docker_model_runner/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `duckduckgo` | 媒体与工具类 | search | 无 | `duckduckgo/search/transformation.py` | infra-providers-search | 否 | 未实现（no official search API） |
+| `duckduckgo` | 媒体与工具类 | search | 无 | `duckduckgo/search/transformation.py` | infra-providers-search | 否 | 未开始（no official search API） |
 | `e2b` | 媒体与工具类 | sandbox | X-API-Key | `e2b/sandbox/transformation.py`；网关不持有其凭证，作为 sandbox-runner 的后端实现（§8.10.13） | sandbox-runner | 否 | 未开始 |
 | `edenai` | OpenAI 兼容·纯配置 | chat, msg, resp, emb, img, stt, tts, video, model_info | Bearer | `x-edenai-cost` 上游报价头（`edenai/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `elevenlabs` | OpenAI 兼容·纯配置 | stt（multipart，只收 language 与 temperature）, tts（声音在路径里，输出格式在查询串里） | xi-api-key | `elevenlabs/*` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `empiriolabs` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `empower` | OpenAI 兼容·纯配置 | chat | Bearer | 9 行，无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `eu_jev` | 媒体与工具类 | dec | Bearer | `eu_jev/decisions/transformation.py` | infra-providers-media | 否 | 未开始 |
+| `eu_jev` | 媒体与工具类 | dec | Bearer | `eu_jev/decisions/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `exa_ai` | OpenAI 兼容·纯配置 | search | x-api-key | `exa_ai/search/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `fal_ai` | OpenAI 兼容·纯配置 | img（flux/dev、flux/schnell、flux-pro/v1.1、flux-pro/v1.1-ultra 四个模型，其余拒绝；imgedit、video、chat 不声明） | Key | queue 主机，状态地址与结果地址须在 deployment 自己的源内（`fal_ai/image_generation/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `fastcrw` | OpenAI 兼容·纯配置 | search | Bearer | `fastcrw/search/transformation.py`（JSON 中 brave/fastcrw/searchapi 未标 search，以代码为准） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -7642,13 +7642,13 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `fireworks_ai` | OpenAI 兼容·有差异 | chat, tc, resp, emb, rerank, dec, model_info | Bearer | tools/消息转换、`#` 模型 id、firerouter 成本键（`fireworks_ai/chat/transformation.py` 876 行）；JSON 所标 img/stt 仅属 OpenAI 形通用转发 | infra-providers-compat | 否 | 实现中（P3 范围 = 原生端点 ∩ Call 端点：chat、tc、emb；spec 与钩子的请求方向已在 Part A 测试，响应方向待录制；已验收端点：无） |
 | `friendliai` | OpenAI 兼容·有差异 | chat | Bearer | 消息转换（`friendliai/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `galadriel` | OpenAI 兼容·纯配置 | chat | Bearer | 9 行，无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `gdc` | 云鉴权 | chat | GDCH 服务账号 → OAuth（audience 令牌） | Google Distributed Cloud 上的 Gemini（OpenAI 形）（`gdc/chat/transformation.py`） | infra-providers-google | 否 | 未实现（prediction paths and JSON were not read） |
+| `gdc` | 云鉴权 | chat | GDCH 服务账号 → OAuth（audience 令牌） | Google Distributed Cloud 上的 Gemini（OpenAI 形）（`gdc/chat/transformation.py`） | infra-providers-google | 否 | 未开始（prediction paths and JSON were not read） |
 | `gemini` | 原生协议 | chat, gc, int, emb, img, imgedit, stt, tts（gemini tts 模型）, rt, video, files, batch（经 files）, vs, ct, agent（`gemini/agents`）, ragi | API key（`x-goog-api-key`/query） | Gemini 原生协议（`vertex_ai/gemini/vertex_and_google_ai_studio_gemini.py` 共享转换）；thoughtSignature；grounding；context caching | infra-providers-google | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat、emb、ct；已验收端点：无） |
 | `gigachat` | 原生协议 | chat（纯文本） | OAuth client credentials（Sber NGW，Basic 加 RqUID 头）→ Bearer | 自有协议，global 部署用 `ca_pem` 参数追加信任根，tools、stop、emb、files 未做（`gigachat/chat/transformation.py`） | infra-providers-native | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `github` | OpenAI 兼容·纯配置 | chat | Bearer | `github/chat/transformation.py` 9 行，无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `github_copilot` | OpenAI 兼容·有差异 | chat, msg（Claude）, resp, emb | OAuth device flow（GitHub）→ Copilot token | X-Initiator/vision 头、Anthropic 原生 usage 归一化（`github_copilot/chat/transformation.py`） | infra-providers-compat | 否 | 未实现（undocumented internal backend, ruled not to implement） |
+| `github_copilot` | OpenAI 兼容·有差异 | chat, msg（Claude）, resp, emb | OAuth device flow（GitHub）→ Copilot token | X-Initiator/vision 头、Anthropic 原生 usage 归一化（`github_copilot/chat/transformation.py`） | infra-providers-compat | 否 | 未开始（undocumented internal backend, ruled not to implement） |
 | `gmi` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `google_pse` | 媒体与工具类 | search | API key（query） | `google_pse/search/transformation.py` | infra-providers-search | 否 | 未实现（closed to new customers and ends 2027-01-01, endpoint unconfirmed） |
+| `google_pse` | 媒体与工具类 | search | API key（query） | `google_pse/search/transformation.py` | infra-providers-search | 否 | 未开始（closed to new customers and ends 2027-01-01, endpoint unconfirmed） |
 | `gradient_ai` | OpenAI 兼容·纯配置 | chat | Bearer | 基址补路径、参数表 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `groq` | OpenAI 兼容·有差异 | chat, stt, tts | Bearer | compound 模型、response_format→tool、service_tier、fake stream（`groq/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（P3 范围 = 原生端点 ∩ Call 端点：chat；spec 与钩子的请求方向已在 Part A 测试，响应方向待录制；已验收端点：无） |
 | `helicone` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -7663,9 +7663,9 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `jina_ai` | OpenAI 兼容·纯配置 | emb, rerank | Bearer | 官方 OpenAPI 文档为准，multi-vector、多模态输入与稀疏形不声明（`jina_ai/*`，E-P5T38-1） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `kyma` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `lambda_ai` | OpenAI 兼容·纯配置 | chat, tc | Bearer | 仅基址 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `langflow` | 媒体与工具类 | chat（fake stream）, a2a | x-api-key | flow id 解析（`langflow/chat/transformation.py`、`a2a_protocol/providers/langflow`） | infra-providers-agents | 否 | 未实现（response and SSE shapes unconfirmed） |
-| `langgraph` | 媒体与工具类 | chat（runs/stream SSE） | Bearer | LangGraph Platform 协议（`langgraph/chat/transformation.py`） | infra-providers-agents | 否 | 未实现（response and SSE shapes unconfirmed） |
-| `laya` | 媒体与工具类 | dec | Bearer | `laya/decisions/transformation.py` | infra-providers-media | 否 | 未开始 |
+| `langflow` | 媒体与工具类 | chat（fake stream）, a2a | x-api-key | flow id 解析（`langflow/chat/transformation.py`、`a2a_protocol/providers/langflow`） | infra-providers-agents | 否 | 未开始（response and SSE shapes unconfirmed） |
+| `langgraph` | 媒体与工具类 | chat（runs/stream SSE） | Bearer | LangGraph Platform 协议（`langgraph/chat/transformation.py`） | infra-providers-agents | 否 | 未开始（response and SSE shapes unconfirmed） |
+| `laya` | 媒体与工具类 | dec | Bearer | `laya/decisions/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `lemonade` | OpenAI 兼容·有差异 | chat, model_info | Bearer（可选） | 模型列表与上下文窗口探测（`lemonade/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `libertai` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `linkup` | OpenAI 兼容·纯配置 | search | Bearer | `linkup/search/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -7673,19 +7673,19 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `llamafile` | OpenAI 兼容·纯配置 | chat, tc | 无 / Bearer | 本地基址 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `llamagate` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `lm_studio` | OpenAI 兼容·纯配置 | chat, emb, dec | 无 / Bearer | 参数映射（`lm_studio/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `manus` | OpenAI 兼容·有差异 | resp, files | Bearer | Manus agent responses（`manus/responses/transformation.py`） | infra-providers-compat | 否 | 未实现（usage is absent in the answer (the reference defaults it to 0, fail-open billing) and there is no price unit for an agent task） |
+| `manus` | OpenAI 兼容·有差异 | resp, files | Bearer | Manus agent responses（`manus/responses/transformation.py`） | infra-providers-compat | 否 | 未开始（usage is absent in the answer (the reference defaults it to 0, fail-open billing) and there is no price unit for an agent task） |
 | `maritalk` | OpenAI 兼容·纯配置 | chat | Bearer | `main.py:3375` 走 openai_like，基址 `chat.maritaca.ai/api` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `meta` | OpenAI 兼容·纯配置 | chat | Bearer | 作为 `meta_llama` spec 的别名（Llama API，裁定取 Llama API；api.meta.ai 的 Model API 与 meta realtime 未做） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `meta_llama` | OpenAI 兼容·纯配置 | chat, tc | Bearer | 参数表（`meta_llama/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `microsoft_365_copilot` | 媒体与工具类 | chat（Graph conversation，fake stream） | Azure AD（Graph） | `microsoft_365_copilot/chat/*` | infra-providers-agents | 否 | 未实现（delegated-only beta Graph API, application credentials cannot call it） |
-| `milvus` | 媒体与工具类 | vs | Bearer | `milvus/vector_stores/transformation.py` | infra-providers-vector | 否 | 未实现（vector port shape unverified, ruled not implemented） |
+| `microsoft_365_copilot` | 媒体与工具类 | chat（Graph conversation，fake stream） | Azure AD（Graph） | `microsoft_365_copilot/chat/*` | infra-providers-agents | 否 | 未开始（delegated-only beta Graph API, application credentials cannot call it） |
+| `milvus` | 媒体与工具类 | vs | Bearer | `milvus/vector_stores/transformation.py` | infra-providers-vector | 否 | 未开始（vector port shape unverified, ruled not implemented） |
 | `minimax` | OpenAI 兼容·有差异 | chat, msg, tts, video | Bearer | 国际/国内基址、cache_control 剥离（`minimax/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `mistral` | OpenAI 兼容·有差异 | chat, emb, stt, tts, ocr, batch, files, mod | Bearer | reasoning 提示注入、tool schema 清理、空内容处理（`mistral/chat/transformation.py` 1056 行）；OCR 在官方 Rust `mistral/ocr` | infra-providers-compat | 否 | 实现中（P3 范围 = 原生端点 ∩ Call 端点：chat、emb；spec 与钩子的请求方向已在 Part A 测试，响应方向待录制；已验收端点：无） |
 | `modelscope` | OpenAI 兼容·有差异 | chat, img | Bearer | 消息转换（`modelscope/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `mongodb` | 媒体与工具类 | vs | Bearer（sidecar） | `mongodb/vector_stores/transformation.py` | infra-providers-vector | 否 | 未实现（no HTTP or JSON route, the Data API is end of life） |
+| `mongodb` | 媒体与工具类 | vs | Bearer（sidecar） | `mongodb/vector_stores/transformation.py` | infra-providers-vector | 否 | 未开始（no HTTP or JSON route, the Data API is end of life） |
 | `moonshot` | OpenAI 兼容·有差异 | chat | Bearer | tool_choice=required 消息注入、reasoning_content 回填（`moonshot/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `morph` | OpenAI 兼容·纯配置 | chat | Bearer | 参数表 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `nace` | 媒体与工具类 | dec | Bearer | `nace/decisions/transformation.py` | infra-providers-media | 否 | 未开始 |
+| `nace` | 媒体与工具类 | dec | Bearer | `nace/decisions/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `nadir` | OpenAI 兼容·有差异 | chat | Bearer | `transform_response` 覆盖（`nadir/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `nano-gpt` | OpenAI 兼容·纯配置 | chat, tc | Bearer | providers.json：max_completion_tokens→max_tokens；`nanogpt` 别名 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `nanogpt` | OpenAI 兼容·纯配置 | chat, tc | Bearer | JSON 登记名，与 providers.json 的 `nano-gpt` 同一上游，新系统合并为一个 spec 并保留别名 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -7696,24 +7696,24 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `novita` | OpenAI 兼容·纯配置 | chat, emb, rerank | Bearer | 归因头 `X-Novita-Source`（静态头） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `nscale` | OpenAI 兼容·纯配置 | chat, img | Bearer | 参数表 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `nvidia_nim` | OpenAI 兼容·纯配置 | chat, emb, rerank（ranking API）, pt, model_info | Bearer | 按模型的参数支持表（`nvidia_nim/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `nvidia_riva` | 媒体与工具类 | stt | Bearer（NVCF function id） | gRPC/HTTP 音频（`nvidia_riva/audio_transcription/*`） | infra-providers-media | 否 | 未实现（no usable official documentation） |
+| `nvidia_riva` | 媒体与工具类 | stt | Bearer（NVCF function id） | gRPC/HTTP 音频（`nvidia_riva/audio_transcription/*`） | infra-providers-media | 否 | 未开始（no usable official documentation） |
 | `oci` | 云鉴权 | chat（generic 与 cohere 两种 schema，纯文本） | OCI API key 请求签名（`oci_api_key` 凭证，RSA-SHA256，只用 OCI 身份，组织部署只发官方 `inference.generativeai.<region>.oci.<realm>` 主机） | `/20231130/actions/chat`（`oci/chat/transformation.py`），流式、工具、图片、n、seed、response_format、emb 未做 | infra-providers-native | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `ollama` | 原生协议 | chat（`/api/chat`）, tc（`/api/generate`）, emb, dec, model_info | 无 / Bearer | 原生 NDJSON 流（`ollama/chat/transformation.py`）；usage 来自 `prompt_eval_count/eval_count` | infra-providers-native | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat、tc、emb（原生协议，D13；用户未安装 Ollama，live 验收欠账见路线图 E-LIVE-1）；已验收端点：无） |
 | `ollama_chat` | 原生协议 | chat | 无 / Bearer | ollama 的 chat 路由变体 | infra-providers-native | 否 | 实现中（本机别名解析已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `oobabooga` | OpenAI 兼容·有差异 | chat | Bearer | `transform_response` 覆盖（`oobabooga/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `openai` | 原生协议 | chat, resp, tc, emb, img, imgedit, imgvar, stt, tts, mod, rt, video, batch, files, ft, vs, vsf, cont, evals, dec | Bearer；WIF（openai_federation） | 参考协议；o 系列/GPT-5 参数规则（`openai/chat/o_series_transformation.py`、`gpt_reasoning_transformation.py`）；未知模型走 `OpenAIUnknownModelConfig`；data residency 基址 | infra-providers-openai | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat、resp（B2、B4 目标）、tc、emb；已验收端点：无） |
 | `openai_like` | OpenAI 兼容·纯配置 | chat, emb, msg, resp, pt | 可配 | 通用 openai_compat 适配器本体（`openai_like/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `opencode_go` | OpenAI 兼容·有差异 | chat, msg, resp | Bearer | 按模型选 OpenAI/Anthropic/Gemini 形端点（`opencode/chat/transformation.py`）、上游报价 | infra-providers-compat | 否 | 未实现（per-model protocol selection needs engine support, awaiting a ruling） |
+| `opencode_go` | OpenAI 兼容·有差异 | chat, msg, resp | Bearer | 按模型选 OpenAI/Anthropic/Gemini 形端点（`opencode/chat/transformation.py`）、上游报价 | infra-providers-compat | 否 | 未开始（per-model protocol selection needs engine support, awaiting a ruling） |
 | `openinfer` | OpenAI 兼容·纯配置 | chat, resp, msg | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `openrouter` | OpenAI 兼容·有差异 | chat, msg（官方 Rust）, resp, emb, img（经 chat）, imgedit, dec, model_info | Bearer | cache_control 移入内容、provider 路由参数（`openrouter/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `opensandbox` | 媒体与工具类 | sandbox | 可配 | `opensandbox/sandbox/transformation.py`；作为 sandbox-runner 的后端实现（§8.10.13） | sandbox-runner | 否 | 未开始 |
-| `opensearch` | 媒体与工具类 | vs | SigV4 / basic | `opensearch/vector_stores/transformation.py` | infra-providers-vector | 否 | 未实现（vendor pages returned navigation only） |
+| `opensearch` | 媒体与工具类 | vs | SigV4 / basic | `opensearch/vector_stores/transformation.py` | infra-providers-vector | 否 | 未开始（vendor pages returned navigation only） |
 | `ovhcloud` | OpenAI 兼容·有差异 | chat, emb, stt | Bearer | 自定义流解析（`ovhcloud/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `parallel_ai` | OpenAI 兼容·纯配置 | search | x-api-key | `parallel_ai/search/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `parasail` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：force_store_false | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `perplexity` | OpenAI 兼容·有差异 | resp（Agent API） | Bearer | `perplexity/responses/transformation.py`，200 且 status failed 按失败，preset/ 模型前缀不改写；chat、emb、search、dec 未声明（Sonar chat 已停） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `petals` | 原生协议 | tc / chat（prompt 渲染） | 无 | 仅 HTTP `api_base` 模式；本地 `petals` Python 库模式不适用（零 Python，`petals/completion/handler.py:90`） | infra-providers-native | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `pg_vector` | 媒体与工具类 | vs | Bearer（sidecar） | `pg_vector/vector_stores/transformation.py` | infra-providers-vector | 否 | 未实现（SQL only） |
+| `pg_vector` | 媒体与工具类 | vs | Bearer（sidecar） | `pg_vector/vector_stores/transformation.py` | infra-providers-vector | 否 | 未开始（SQL only） |
 | `pinstripes` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `poe` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `predibase` | 原生协议 | chat（prompt 渲染）, tc | Bearer | LoRAX/TGI generate 协议（`predibase/chat/transformation.py`） | infra-providers-native | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -7724,27 +7724,27 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `qwencloud` | OpenAI 兼容·有差异 | chat, emb, rerank, img, video | Bearer | dashscope 变体（`dashscope/qwencloud.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `ragflow` | OpenAI 兼容·有差异 | chat, vs | Bearer | `model` 解析出 chat/agent id（`ragflow/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `recraft` | OpenAI 兼容·纯配置 | img | Bearer | `recraft/image_generation/transformation.py`，image edit 与 style 字段不声明 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `reducto` | 媒体与工具类 | ocr | Bearer | 旧 Python 目录为空，实现位于官方 Rust `llms/src/reducto/ocr` | infra-providers-media | 否 | 未实现（needs a native JSON mapper and the evidence is incomplete） |
+| `reducto` | 媒体与工具类 | ocr | Bearer | 旧 Python 目录为空，实现位于官方 Rust `llms/src/reducto/ocr` | infra-providers-media | 否 | 未开始（needs a native JSON mapper and the evidence is incomplete） |
 | `refuseless` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `reka` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `replicate` | 原生协议 | chat（prompt 渲染）, tc | Bearer | 预测轮询：create prediction → poll `urls.get`（`replicate/chat/transformation.py`）；按秒计费 | infra-providers-native | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `runwayml` | OpenAI 兼容·纯配置 | img（gen4_image、gemini_2.5_flash，其余拒绝；tts、video 不声明） | Bearer + `X-Runway-Version` | 异步任务，轮询路径建在 deployment 自己的服务路径之下（`runwayml/image_generation/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `s3_vectors` | 媒体与工具类 | vs | SigV4 | `s3_vectors/vector_stores/transformation.py` | infra-providers-aws | 否 | 未实现（vector port shape unverified, ruled not implemented） |
+| `s3_vectors` | 媒体与工具类 | vs | SigV4 | `s3_vectors/vector_stores/transformation.py` | infra-providers-aws | 否 | 未开始（vector port shape unverified, ruled not implemented） |
 | `sagemaker` | 云鉴权 | chat（TGI `{inputs, parameters}`，prompt 渲染）, tc | SigV4（只用 AWS 身份，组织部署只发官方 `runtime.sagemaker` 主机） | `/endpoints/{endpoint}/invocations`（`sagemaker/completion/transformation.py`），流式、n、零温度、inference component、emb 未做 | infra-providers-native | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `sagemaker_chat` | 云鉴权 | chat | SigV4 | sagemaker 的 messages API 变体 | infra-providers-aws | 否 | 未实现（the sagemaker adapter serves the TGI payload only and this variant is not implemented） |
-| `sagemaker_nova` | 云鉴权 | chat | SigV4 | sagemaker 上的 Nova 变体（`sagemaker/nova/transformation.py`） | infra-providers-aws | 否 | 未实现（the sagemaker adapter serves the TGI payload only and this variant is not implemented） |
+| `sagemaker_chat` | 云鉴权 | chat | SigV4 | sagemaker 的 messages API 变体 | infra-providers-aws | 否 | 未开始（the sagemaker adapter serves the TGI payload only and this variant is not implemented） |
+| `sagemaker_nova` | 云鉴权 | chat | SigV4 | sagemaker 上的 Nova 变体（`sagemaker/nova/transformation.py`） | infra-providers-aws | 否 | 未开始（the sagemaker adapter serves the TGI payload only and this variant is not implemented） |
 | `sail` | OpenAI 兼容·纯配置 | chat, resp, msg | Bearer | extra_body 改写（`sail/chat/transformation.py`）+ providers.json 条目 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `sambanova` | OpenAI 兼容·有差异 | chat, emb | Bearer | 消息转换（`sambanova/chat.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `sap` | 原生协议 | chat | OAuth client credentials（`oauth_client_credentials` 凭证，只用于 provider 为 sap 的部署） | SAP GenAI Hub orchestration `/v2/completion`（`sap/chat/transformation.py`），部署基址即 orchestration 部署地址，不做 `/lm/deployments` 发现；纯文本 chat，工具、response_format、n、流式、fallback 与 masking 等模块未做，emb 未做 | infra-providers-native | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `sarvam` | OpenAI 兼容·纯配置 | chat | api-subscription-key | providers.json：max_completion_tokens→max_tokens；自定义鉴权头 api-subscription-key | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `scaledown` | 原生协议 | chat | x-api-key | 自有压缩网关协议（`scaledown/chat/transformation.py`） | infra-providers-native | 否 | 未实现（vendor documents no chat endpoint, only /compress/raw/, compression belongs to P8） |
+| `scaledown` | 原生协议 | chat | x-api-key | 自有压缩网关协议（`scaledown/chat/transformation.py`） | infra-providers-native | 否 | 未开始（vendor documents no chat endpoint, only /compress/raw/, compression belongs to P8） |
 | `scaleway` | OpenAI 兼容·纯配置 | chat, stt, rerank | Bearer | chat 为 providers.json 纯配置；stt/rerank 见 `scaleway/*`（media port） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `scx-ai` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens；temperature_max=1.99 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `searchapi` | OpenAI 兼容·纯配置 | search | API key | `searchapi/search/transformation.py`，GET，key 走 Authorization 头而不是查询串 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `searxng` | OpenAI 兼容·纯配置 | search | 无 / Bearer | `searxng/search/transformation.py`，GET，自建主机私网 opt-in，max_results 拒绝 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `serper` | OpenAI 兼容·纯配置 | search | X-API-KEY | `serper/search/transformation.py`，num 上限 10 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `snowflake` | OpenAI 兼容·纯配置 | chat | Bearer（PAT/JWT/OAuth，令牌类型头可省） | Cortex OpenAI 形 `/api/v2/cortex/v1/chat/completions`，Anthropic 形与 embeddings 未实现（`snowflake/chat/transformation.py`，E-P5T35-1） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `soniox` | 媒体与工具类 | stt, rt | Bearer | 异步转写与 realtime（`soniox/*`） | infra-providers-media | 否 | 未实现（REST plus websocket, outside the engine） |
+| `soniox` | 媒体与工具类 | stt, rt | Bearer | 异步转写与 realtime（`soniox/*`） | infra-providers-media | 否 | 未开始（REST plus websocket, outside the engine） |
 | `stability` | OpenAI 兼容·纯配置 | img（multipart 文本字段，应答是 JSON 加 base64 图片；imgedit 不声明） | Bearer | `stability/*` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `strands_decider` | 媒体与工具类 | dec | SigV4（AgentCore runtime） | `strands_decider/decisions/transformation.py` | infra-providers-aws | 否 | 未开始 |
 | `streamlake` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_tokens→max_completion_tokens；preserve_cache_control | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -7752,7 +7752,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `tavily` | OpenAI 兼容·纯配置 | search | Bearer | `tavily/search/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `tencent` | OpenAI 兼容·有差异 | chat, msg, img, imgedit | Bearer | thinking 载荷按模型换算（`tencent/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `tensormesh` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `text-completion-codestral` | OpenAI 兼容·有差异 | tc（FIM） | Bearer | codestral FIM 变体 | infra-providers-compat | 否 | 未实现（FIM response shape and the dedicated host are unverified） |
+| `text-completion-codestral` | OpenAI 兼容·有差异 | tc（FIM） | Bearer | codestral FIM 变体 | infra-providers-compat | 否 | 未开始（FIM response shape and the dedicated host are unverified） |
 | `text-completion-inception` | OpenAI 兼容·纯配置 | tc | Bearer | inception completions 变体（`inception/completion/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `text-completion-openai` | 原生协议 | tc（chat 经适配器内 prompt 渲染） | Bearer | openai 的 legacy `/v1/completions` 变体（`openai/completion/transformation.py`） | infra-providers-openai | 否 | 实现中（本机别名解析已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `tinyfish` | OpenAI 兼容·纯配置 | search | X-API-Key | `tinyfish/search/transformation.py`，GET，max_results 拒绝 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
@@ -7760,15 +7760,15 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `topaz` | OpenAI 兼容·纯配置 | imgvar（multipart，应答是图片字节本身，不轮询；model_info 不声明） | X-API-Key | `topaz/image_variations/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `transcribe` | 媒体与工具类 | pt（AWS Transcribe） | SigV4 | 仅透传路由（`llm_passthrough_endpoints.py:2018`） | infra-providers-aws | 否 | 未开始 |
 | `triton` | 原生协议 | tc（generate/infer）, emb | Bearer（可选） | Triton `generate` 与 `infer` 两种协议（`triton/completion/transformation.py`） | infra-providers-native | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `typesafe` | 媒体与工具类 | dec | Bearer + danger-zone 头 | `typesafe/decisions/transformation.py`；同名 guardrail 另属 A.3.2 | infra-providers-media | 否 | 未开始 |
+| `typesafe` | 媒体与工具类 | dec | Bearer + danger-zone 头 | `typesafe/decisions/transformation.py`；同名 guardrail 另属 A.3.2 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `v0` | OpenAI 兼容·纯配置 | chat, tc | Bearer | 参数表 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `valkey` | 媒体与工具类 | vs | Redis 协议凭证 | `valkey/vector_stores/transformation.py` | infra-providers-vector | 否 | 未实现（FT.SEARCH over the Redis protocol） |
+| `valkey` | 媒体与工具类 | vs | Redis 协议凭证 | `valkey/vector_stores/transformation.py` | infra-providers-vector | 否 | 未开始（FT.SEARCH over the Redis protocol） |
 | `venice` | OpenAI 兼容·纯配置 | chat | Bearer | JSON 登记名，与 providers.json 的 `veniceai` 同一上游，合并 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `veniceai` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：无差异；`venice` 别名 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `vercel_ai_gateway` | OpenAI 兼容·有差异 | chat, emb | Bearer / Vercel OIDC | 模型列表（`vercel_ai_gateway/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `vertex_ai` | 云鉴权 | chat（Gemini/Claude/Llama/Mistral/AI21/gpt-oss/Model Garden）, msg（Claude）, ct, gc, int, emb（text/multimodal/gemini）, img, imgedit, stt, tts, rerank, ocr, rt, video, batch, files, ft, vs, ragi/ragq（RAG engine）, agent（agent_engine）, context caching | GCP OAuth（SA、ADC、AWS WIF） | 按 publisher 分派（`vertex_ai/vertex_ai_partner_models/main.py`）；OCR 在官方 Rust `vertex_ai/ocr` | infra-providers-google | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat（Gemini）、msg（Claude）、ct、emb；已验收端点：无） |
-| `vertex_ai/agent_engine` | 云鉴权 | chat（SSE）, agent | GCP OAuth | `vertex_ai/agent_engine/transformation.py` | infra-providers-google | 否 | 未实现（agent protocol belongs to P9 and the response and stream shapes are unconfirmed） |
-| `vertex_ai_beta` | 云鉴权 | chat, gc, int | GCP OAuth | vertex_ai 的 v1beta1 变体（`interactions/utils.py` 引用） | infra-providers-google | 否 | 未实现（the vertex adapter has no v1beta1 route selection） |
+| `vertex_ai/agent_engine` | 云鉴权 | chat（SSE）, agent | GCP OAuth | `vertex_ai/agent_engine/transformation.py` | infra-providers-google | 否 | 未开始（agent protocol belongs to P9 and the response and stream shapes are unconfirmed） |
+| `vertex_ai_beta` | 云鉴权 | chat, gc, int | GCP OAuth | vertex_ai 的 v1beta1 变体（`interactions/utils.py` 引用） | infra-providers-google | 否 | 未开始（the vertex adapter has no v1beta1 route selection） |
 | `vllm` | OpenAI 兼容·有差异 | pt, model_info（HTTP） | Bearer / x-api-key | 进程内 `vllm` Python 库推理（`vllm/completion/handler.py:29`）不适用（零 Python、网关不托管模型），HTTP 部分按 hosted_vllm 实现 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `volcengine` | OpenAI 兼容·有差异 | chat, resp, emb, video | Bearer | thinking 参数映射（`volcengine/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `voyage` | OpenAI 兼容·纯配置 | emb, rerank | Bearer | `voyage/*`，rerank 的 top_n 发为 top_k，contextual 与 multimodal 不声明 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |

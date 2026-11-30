@@ -210,7 +210,24 @@ async fn p9_admin_routes_answer_the_platform_admin_and_refuse_everyone_else() {
     let providers: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         providers["items"],
-        serde_json::json!(["deepseek"]),
+        serde_json::json!([
+            "apiserpent",
+            "brave",
+            "dataforseo",
+            "deepseek",
+            "exa_ai",
+            "fastcrw",
+            "firecrawl",
+            "linkup",
+            "nimble",
+            "parallel_ai",
+            "searchapi",
+            "searxng",
+            "serper",
+            "tavily",
+            "tinyfish",
+            "you_com"
+        ]),
         "{body}"
     );
 
