@@ -32,6 +32,7 @@ use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::mcp::{McpRepo, McpUsageOutbox};
+use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
 use litellm_infra_redis::RedisLimiter;
 use litellm_ports::config::McpServerRow;
 use litellm_ports::limits::LimitKind;
@@ -39,6 +40,7 @@ use litellm_ports::mcp::{
     CallContext, ConnectError, CredentialSource, ItemPage, OutboundHeaders, ResolvedCredential,
     ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
 };
+use litellm_ports::mcp_catalog::{CatalogRepoError, ToolPolicy, ToolPolicySource};
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
 use litellm_test_suite::spans::SpanCapture;
 use litellm_util::secret::SecretValue;
@@ -573,6 +575,7 @@ impl Rig {
             Arc::new(FakeConnector(Arc::clone(up))),
             McpUsageOutbox::new(&stack.fx.h.pools),
             stack.running.handle.clone(),
+            Arc::new(PgMcpCatalogRepo::new(&stack.fx.h.pools)),
             Arc::new(SystemClock),
             Arc::new(UlidGen),
         )
@@ -1320,4 +1323,193 @@ async fn every_tool_call_runs_inside_an_mcp_request_span() {
         rig.close().await;
     })
     .await;
+}
+
+mod tool_policy {
+    use super::*;
+
+    /// A policy source that cannot be read.
+    struct Unreadable;
+
+    impl ToolPolicySource for Unreadable {
+        fn effective<'a>(
+            &'a self,
+            _tool: litellm_domain::ids::McpToolId,
+            _key: Option<litellm_domain::ids::ApiKeyId>,
+            _team: litellm_domain::ids::TeamId,
+        ) -> BoxFuture<'a, Result<Option<ToolPolicy>, CatalogRepoError>> {
+            Box::pin(async { Err(CatalogRepoError::Db("unreadable".to_owned())) })
+        }
+    }
+
+    impl Rig {
+        /// Registers the echo tool in the tool registry (the tool exists once it was called) and
+        /// returns the registry id.
+        async fn registry_id(&self) -> uuid::Uuid {
+            sqlx::query!(
+                "INSERT INTO tools (id, name, kind, mcp_tool_id, org_id)
+                 SELECT gen_random_uuid(), t.tool_name, 'mcp', t.id, NULL
+                   FROM mcp_tools t WHERE t.server_id = $1 AND t.tool_name = 'echo'
+                 ON CONFLICT (mcp_tool_id) DO NOTHING",
+                to_uuid(self.stack.server.ulid())
+            )
+            .execute(&self.stack.fx.h.pool)
+            .await
+            .unwrap();
+            sqlx::query_scalar!(
+                r#"SELECT t.id AS "id!" FROM tools t JOIN mcp_tools m ON m.id = t.mcp_tool_id
+                    WHERE m.server_id = $1 AND m.tool_name = 'echo'"#,
+                to_uuid(self.stack.server.ulid())
+            )
+            .fetch_one(&self.stack.fx.h.pool)
+            .await
+            .unwrap()
+        }
+
+        async fn set_policy(&self, policy: &str) {
+            let tool = self.registry_id().await;
+            sqlx::query!(
+                "INSERT INTO tool_policies (tool_id, policy) VALUES ($1, $2)
+                 ON CONFLICT (tool_id) DO UPDATE SET policy = EXCLUDED.policy",
+                tool,
+                policy
+            )
+            .execute(&self.stack.fx.h.pool)
+            .await
+            .unwrap();
+        }
+
+        async fn set_key_override(&self, policy: &str) {
+            let tool = self.registry_id().await;
+            let key = self
+                .principal
+                .principal
+                .key
+                .expect("the principal has a key");
+            sqlx::query!(
+                "INSERT INTO tool_policy_overrides (id, tool_id, key_id, policy)
+                 VALUES (gen_random_uuid(), $1, $2, $3)",
+                tool,
+                to_uuid(key.ulid()),
+                policy
+            )
+            .execute(&self.stack.fx.h.pool)
+            .await
+            .unwrap();
+        }
+
+        async fn set_team_override(&self, policy: &str) {
+            let tool = self.registry_id().await;
+            sqlx::query!(
+                "INSERT INTO tool_policy_overrides (id, tool_id, team_id, policy)
+                 VALUES (gen_random_uuid(), $1, $2, $3)",
+                tool,
+                to_uuid(self.principal.principal.team.ulid()),
+                policy
+            )
+            .execute(&self.stack.fx.h.pool)
+            .await
+            .unwrap();
+        }
+
+        /// The call is refused with `kind`, and no further upstream call or operation happened.
+        async fn assert_refused(&self, kind: &str, upstream_calls: usize) {
+            let error = self.call(json!({"text": "hi"})).await.unwrap_err();
+            assert_eq!(error.mapping().kind, kind);
+            assert_eq!(self.up.calls().len(), upstream_calls);
+            assert_eq!(self.stack.operations().await, upstream_calls as i64);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_tool_without_a_policy_is_allowed_and_deny_refuses_before_admission_and_upstream() {
+        bounded(async {
+            let rig = Rig::open("mcp_policy_deny", e2e::Setup::default(), priced()).await;
+            rig.call(json!({"text": "hi"})).await.unwrap();
+            rig.set_policy("deny").await;
+            rig.assert_refused("tool_denied", 1).await;
+            assert_eq!(McpCallError::PolicyDenied.mapping().http_status, 403);
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn require_approval_is_refused_because_a_direct_call_has_no_approval_channel() {
+        bounded(async {
+            let rig = Rig::open("mcp_policy_approval", e2e::Setup::default(), priced()).await;
+            rig.call(json!({"text": "hi"})).await.unwrap();
+            rig.set_policy("require_approval").await;
+            rig.assert_refused("approval_required", 1).await;
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_key_override_beats_the_team_override_and_the_tool_policy() {
+        bounded(async {
+            let rig = Rig::open("mcp_policy_key", e2e::Setup::default(), priced()).await;
+            rig.call(json!({"text": "hi"})).await.unwrap();
+            rig.set_policy("deny").await;
+            rig.set_team_override("deny").await;
+            rig.assert_refused("tool_denied", 1).await;
+            rig.set_key_override("allow").await;
+            rig.call(json!({"text": "again"})).await.unwrap();
+            assert_eq!(rig.up.calls().len(), 2);
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_team_override_replaces_the_tool_policy_for_the_team() {
+        bounded(async {
+            let rig = Rig::open("mcp_policy_team", e2e::Setup::default(), priced()).await;
+            rig.call(json!({"text": "hi"})).await.unwrap();
+            rig.set_policy("allow").await;
+            rig.set_team_override("deny").await;
+            rig.assert_refused("tool_denied", 1).await;
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn an_unreadable_policy_refuses_the_call_and_sends_nothing_upstream() {
+        bounded(async {
+            let rig = Rig::open("mcp_policy_unreadable", e2e::Setup::default(), priced()).await;
+            let admission = Arc::new(rig.stack.service_with(rig.stack.cfg));
+            let pipeline = ToolCallPipeline::new(
+                Arc::clone(&rig.catalog),
+                admission,
+                Arc::new(FakeConnector(Arc::clone(&rig.up))),
+                McpUsageOutbox::new(&rig.stack.fx.h.pools),
+                rig.stack.running.handle.clone(),
+                Arc::new(Unreadable),
+                Arc::new(SystemClock),
+                Arc::new(UlidGen),
+            );
+            let error = pipeline
+                .call(
+                    &rig.principal,
+                    &RouteScope::Aggregate,
+                    Rig::request("echo", json!({"text": "hi"})),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error, McpCallError::PolicyUnavailable);
+            assert_eq!(error.mapping().http_status, 503);
+            assert!(rig.up.calls().is_empty());
+            assert_eq!(rig.stack.operations().await, 0);
+            rig.close().await;
+        })
+        .await;
+    }
 }
