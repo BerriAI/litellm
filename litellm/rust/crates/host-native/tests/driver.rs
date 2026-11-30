@@ -281,6 +281,38 @@ async fn advancing_delivers_one_chunk_per_demand() {
     assert_eq!(polls.load(Ordering::SeqCst), 2);
 }
 
+/// A driver that takes streams takes one only when its services answer no host calls, since the
+/// taken stream is read with no driver left to answer them.
+#[rstest]
+#[case::no_services(false)]
+#[case::services_that_answer(true)]
+#[tokio::test]
+async fn a_driver_takes_a_stream_only_when_nothing_is_left_to_answer(#[case] services: bool) {
+    let Streaming { polls, machine, .. } = streaming_call(vec![Ok(0), Ok(1)]);
+    let boundary = if services {
+        Driver::new_taking_streams(machine, Services { reject: false }, ())
+            .advance()
+            .await
+    } else {
+        Driver::new_taking_streams(machine, (), ()).advance().await
+    };
+
+    match boundary {
+        Ok(Boundary::Stream(head, chunks)) => {
+            assert!(!services);
+            assert_eq!(head, "headers");
+            let read: Vec<usize> = chunks.map(|chunk| chunk.unwrap()).collect().await;
+            assert_eq!(read, [0, 1]);
+        }
+        Ok(Boundary::Open(head)) => {
+            assert!(services);
+            assert_eq!(head, "headers");
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+        }
+        _ => panic!("the stream is taken or opened"),
+    }
+}
+
 #[rstest]
 #[tokio::test]
 async fn provider_stream_errors_surface_at_the_failing_chunk() {
