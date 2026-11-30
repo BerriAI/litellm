@@ -591,6 +591,18 @@ class Cache:
                 embedding_timeout=semantic_cache_embedding_timeout,
                 **kwargs,
             )
+        elif type == LiteLLMCacheType.UPSTASH_SEMANTIC:
+            # Imported here, not at module top, so the optional upstash-redis
+            # dependency is only required when this backend is actually selected.
+            from .upstash_semantic_cache import UpstashSemanticCache
+
+            self.cache = UpstashSemanticCache(
+                similarity_threshold=similarity_threshold,
+                embedding_model=redis_semantic_cache_embedding_model,
+                index_name=redis_semantic_cache_index_name,
+                embedding_max_input_tokens=semantic_cache_embedding_max_input_tokens,
+                embedding_timeout=semantic_cache_embedding_timeout,
+            )
         elif type == LiteLLMCacheType.QDRANT_SEMANTIC:
             self.cache = QdrantSemanticCache(
                 qdrant_api_base=qdrant_api_base,
@@ -662,6 +674,7 @@ class Cache:
             self.type == LiteLLMCacheType.REDIS
             or self.type == LiteLLMCacheType.REDIS_SEMANTIC
             or self.type == LiteLLMCacheType.VALKEY_SEMANTIC
+            or self.type == LiteLLMCacheType.UPSTASH_SEMANTIC
         ) and default_in_redis_ttl is not None:
             self.ttl = default_in_redis_ttl
 
@@ -685,6 +698,7 @@ class Cache:
             LiteLLMCacheType.REDIS_SEMANTIC,
             LiteLLMCacheType.QDRANT_SEMANTIC,
             LiteLLMCacheType.VALKEY_SEMANTIC,
+            LiteLLMCacheType.UPSTASH_SEMANTIC,
         )
 
     is_semantic_cache: Final = _is_semantic_cache

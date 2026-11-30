@@ -5097,6 +5097,7 @@ extra-proxy = [
     { name = "psycopg-binary" },
     { name = "redisvl" },
     { name = "resend" },
+    { name = "upstash-redis" },
 ]
 google = [
     { name = "google-cloud-aiplatform" },
@@ -5330,6 +5331,7 @@ proxy-dev = [
     { name = "semver" },
     { name = "sentry-sdk" },
     { name = "sqlalchemy" },
+    { name = "upstash-redis" },
 ]
 
 [package.metadata]
@@ -5461,6 +5463,7 @@ requires-dist = [
     { name = "tomlkit", marker = "extra == 'proxy'", specifier = ">=0.13.3,<1.0" },
     { name = "typing-extensions", specifier = ">=4.13.0,<5.0" },
     { name = "tzdata", marker = "extra == 'proxy'", specifier = ">=2024.1" },
+    { name = "upstash-redis", marker = "extra == 'extra-proxy'", specifier = ">=1.9.0,<2.0" },
     { name = "uvicorn", marker = "extra == 'proxy'", specifier = ">=0.33.0,<1.0" },
     { name = "uvloop", marker = "sys_platform != 'win32' and extra == 'proxy'", specifier = ">=0.22.1,<1.0" },
     { name = "websockets", marker = "extra == 'proxy'", specifier = ">=15.0.1,<16.0" },
@@ -5583,6 +5586,7 @@ proxy-dev = [
     { name = "semver", specifier = ">=3.0.4,<4" },
     { name = "sentry-sdk", specifier = "==2.21.0" },
     { name = "sqlalchemy", specifier = "==2.0.49" },
+    { name = "upstash-redis", specifier = "==1.10.0" },
 ]
 
 [[package]]
@@ -11624,6 +11628,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/8b/2e/c14812d3d4d9cd1773c6be938f89e5735a1f11a9f184ac3639b93cef35d5/tzlocal-5.3.1.tar.gz", hash = "sha256:cceffc7edecefea1f595541dbd6e990cb1ea3d19bf01b2809f362a03dd7921fd", size = 30761, upload-time = "2025-03-05T21:17:41.549Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c2/14/e2a54fabd4f08cd7af1c07030603c3356b74da07f7cc056e600436edfa17/tzlocal-5.3.1-py3-none-any.whl", hash = "sha256:eb1a66c3ef5847adf7a834f1be0800581b683b5608e74f86ecbcef8ab91bb85d", size = 18026, upload-time = "2025-03-05T21:17:39.857Z" },
+]
+
+[[package]]
+name = "upstash-redis"
+version = "1.10.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "httpx" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/58/93/99bef8fc40c3ccb22f55fa7a064e2c62ad73e5ea19829665474fb85c37b9/upstash_redis-1.10.0.tar.gz", hash = "sha256:b3523de773d580ca254c63880af2535c62ee0ab423fe78aedfe0c3c35b04fe7d", size = 55066, upload-time = "2026-11-24T08:43:53.117Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/18/cd/c44a5e426f3fe6f5c65e37c753518b78ecb3510f95c57d9923a81a9568c0/upstash_redis-1.10.0-py3-none-any.whl", hash = "sha256:297df5ee903eed3cb39315344fffee266538ec8fc2867a7a90cff08a08d7aaa2", size = 57349, upload-time = "2026-11-24T08:43:52.25Z" },
 ]
 
 [[package]]

@@ -13,6 +13,7 @@ class LiteLLMCacheType(str, Enum):
     REDIS = "redis"
     REDIS_SEMANTIC = "redis-semantic"
     VALKEY_SEMANTIC = "valkey-semantic"
+    UPSTASH_SEMANTIC = "upstash-semantic"
     S3 = "s3"
     QDRANT_SEMANTIC = "qdrant-semantic"
     AZURE_BLOB = "azure-blob"
