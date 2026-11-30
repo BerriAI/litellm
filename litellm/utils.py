@@ -7826,7 +7826,7 @@ def _look_up_model_info(
                 supports_openai_prompt_cache_breakpoint=None,
                 supports_bedrock_converse_cache_point=None,
                 supports_thinking_cache_preservation=None,
-                supports_explicit_context_caching=None,
+                gemini_implicit_prompt_caching_only=None,
                 supports_computer_use=None,
                 supports_pdf_input=None,
             )
@@ -8168,7 +8168,7 @@ def _look_up_model_info(
                 ),
                 supports_bedrock_converse_cache_point=_model_info.get("supports_bedrock_converse_cache_point", None),
                 supports_thinking_cache_preservation=_model_info.get("supports_thinking_cache_preservation", None),
-                supports_explicit_context_caching=_model_info.get("supports_explicit_context_caching", None),
+                gemini_implicit_prompt_caching_only=_model_info.get("gemini_implicit_prompt_caching_only", None),
                 supports_audio_input=_model_info.get("supports_audio_input", None),
                 supports_video_input=_model_info.get("supports_video_input", None),
                 supports_box_questions=_model_info.get("supports_box_questions", None),

@@ -27,8 +27,8 @@ from litellm.llms.openai.openai import AllMessageValues
 from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.utils import (
     get_prompt_cache_min_tokens,
-    is_explicitly_disabled_factory,
     is_prompt_caching_valid_prompt,
+    supports_factory,
 )
 
 from ..common_utils import (
@@ -158,7 +158,7 @@ def _prompt_cache_min_tokens(models: Sequence[str], custom_llm_provider: str) ->
 
 
 def _is_implicit_caching_only(model: str, custom_llm_provider: str) -> bool:
-    return is_explicitly_disabled_factory(model, custom_llm_provider, "supports_explicit_context_caching")
+    return supports_factory(model, custom_llm_provider, "gemini_implicit_prompt_caching_only")
 
 
 def _conversation_turns_start(
