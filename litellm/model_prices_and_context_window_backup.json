@@ -127473,5 +127473,22 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "fal_ai/bytedance/seed-audio-1.5/video-translation": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of video, derived from the page rate of $0.90 per minute of video"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.015,
+        "source": "https://fal.ai/models/bytedance/seed-audio-1.5/video-translation",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
