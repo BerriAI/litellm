@@ -1,4 +1,5 @@
 import itertools
+from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
 from types import MappingProxyType
@@ -7,6 +8,8 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict
 
 from sdk_watch.changelog import Release
+from sdk_watch.graph import WatchState
+from sdk_watch.implement import Implementation, Outcome
 from sdk_watch.sources import Candidate, Sdk
 from sdk_watch.triage import Finding, NeededChange
 
@@ -52,15 +55,22 @@ def carried_findings(history: RunHistory, sdks: tuple[Sdk, ...]) -> tuple[Findin
     return tuple(_finding(item, by_name[item.sdk]) for item in history.carried if item.sdk in by_name)
 
 
-def next_history(
-    previous: RunHistory, since: date, candidates: tuple[Candidate, ...], deferred: tuple[Finding, ...]
-) -> RunHistory:
+def next_history(previous: RunHistory, since: date, state: WatchState) -> RunHistory:
     still_in_window: Final = (release for release in previous.checked if release.released >= since)
-    checked_now: Final = map(_checked, candidates)
+    checked_now: Final = map(_checked, state.candidates)
     return RunHistory(
         checked=tuple(dict.fromkeys(itertools.chain(still_in_window, checked_now))),
-        carried=tuple(map(_carried, deferred)),
+        carried=tuple(map(_carried, itertools.chain(state.deferred, _unfinished(state.implementations, since)))),
     )
+
+
+def _unfinished(implementations: tuple[Implementation, ...], since: date) -> Iterator[Finding]:
+    attempted: Final = (
+        implementation.finding
+        for implementation in implementations
+        if implementation.report.outcome is not Outcome.NOT_NEEDED
+    )
+    return (finding for finding in attempted if finding.candidate.release.released >= since)
 
 
 def _checked(candidate: Candidate) -> CheckedRelease:

@@ -110,7 +110,7 @@ def watch(args: argparse.Namespace) -> int:
         state: Final = run_watch(deps)
     if args.history:
         since: Final = today - timedelta(days=LOOKBACK_DAYS)
-        save_history(args.history, next_history(history, since, state.candidates, state.deferred))
+        save_history(args.history, next_history(history, since, state))
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "summary.md").write_text(summary(state))
     for implementation in filter(lambda implementation: implementation.ships, state.implementations):

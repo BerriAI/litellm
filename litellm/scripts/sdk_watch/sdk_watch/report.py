@@ -101,7 +101,7 @@ def _outcome(state: WatchState, finding: Finding) -> str:
     if implementation.ships:
         return "changed, PR draft ready"
     if implementation.report.outcome is Outcome.CHANGED:
-        return "changed but left no patch or test, dropped"
+        return "changed but left no patch or test"
     return f"{implementation.report.outcome}: {implementation.report.reason}"
 
 
