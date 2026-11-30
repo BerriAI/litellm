@@ -9,6 +9,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -156,7 +157,7 @@ async def fetch_azure_daily_costs(
     if failed is not None:
         return failed
     rows: Final = tuple(
-        row for costs in per_scope if not isinstance(costs, AzureCostManagementRequestFailed) for row in costs
+        chain.from_iterable(costs for costs in per_scope if not isinstance(costs, AzureCostManagementRequestFailed))
     )
     return MappingProxyType(
         {day: sum(cost for other, cost in rows if other == day) for day in {day for day, _ in rows}}
