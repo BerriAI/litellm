@@ -3012,6 +3012,33 @@ _OPTIONAL_TAGS_ALIGNED: Final = MappingProxyType(
             {"anyOf": [{"type": "array", "prefixItems": None}, {"type": "array", "prefixItems": [{"type": "string"}]}]},
             {"anyOf": [{"type": "array", "prefixItems": None}, {"type": "array", "prefixItems": [{"type": "string"}]}]},
         ),
+        (
+            {"anyOf": [{"type": "string", "format": "date", "title": "Due", "description": "A date"}, {"type": "integer"}]},
+            {
+                "anyOf": [
+                    {"type": "string", "format": "date", "title": "Due", "description": "A date"},
+                    {"type": "integer", "format": "date", "title": "", "description": ""},
+                ]
+            },
+        ),
+        (
+            {"anyOf": [{"type": "string", "readOnly": True, "nullable": True}, {"type": "integer"}]},
+            {
+                "anyOf": [
+                    {"type": "string", "readOnly": True, "nullable": True},
+                    {"type": "integer", "readOnly": False, "nullable": False},
+                ]
+            },
+        ),
+        (
+            {"anyOf": [{"type": "array", "contains": {"type": "string"}, "minContains": 1, "maxContains": 3}, {"type": "null"}]},
+            {
+                "anyOf": [
+                    {"type": "array", "contains": {"type": "string"}, "minContains": 1, "maxContains": 3},
+                    {"type": "null", "minContains": 1, "maxContains": 3},
+                ]
+            },
+        ),
     ],
     ids=[
         "optional_list",
@@ -3023,6 +3050,9 @@ _OPTIONAL_TAGS_ALIGNED: Final = MappingProxyType(
         "already_aligned",
         "null_beside_object",
         "null_beside_schema_list",
+        "annotations_beside_another_type",
+        "read_only_and_nullable",
+        "contains_bounds",
     ],
 )
 def test_a_json_schema_union_gives_each_branch_the_keys_its_siblings_set_that_do_not_apply_to_it(
@@ -3058,11 +3088,13 @@ def test_a_json_schema_optional_object_gives_its_null_branch_the_objects_keys_bu
                     address,
                     {
                         "type": "null",
-                        **address_keys,
+                        "title": "",
+                        "description": "",
                         "properties": {
-                            "city": {"type": "string", "title": "City"},
+                            "city": {"type": "string", "title": ""},
                             "zip": {"type": "string", "pattern": "^[0-9]{5}$"},
                         },
+                        "additionalProperties": False,
                     },
                 ]
             }
@@ -3140,11 +3172,34 @@ def test_a_json_schema_union_that_grows_past_the_inlining_budget_once_aligned_an
 
     lines: Final = {f"line_{index}": {"type": "string", "description": "x" * 100} for index in range(1000)}
     address: Final = {"type": "object", "properties": lines}
-    schema: Final = {"type": "object", "properties": {"address": {"anyOf": [address, *[{"type": "null"}] * 100]}}}
+    schema: Final = {"type": "object", "properties": {"address": {"anyOf": [address, *[{"type": "null"}] * 300]}}}
 
     with pytest.raises(VertexAIError, match=r"line 1 .*json_schema grows by more than") as exc_info:
         _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
     assert exc_info.value.status_code == 400
+
+
+def test_a_small_json_schema_union_that_would_grow_past_the_budget_answers_400_without_building_it(
+    config: VertexAIFilesConfig,
+) -> None:
+    import tracemalloc
+
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    fields: Final = {f"field_{index}": {"type": "string"} for index in range(1500)}
+    branches: Final = [{"type": "object", "properties": fields}, *[{"type": "null", "properties": {}}] * 1500]
+    schema: Final = {"type": "object", "properties": {"value": {"anyOf": branches}}}
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(VertexAIError, match=r"line 1 .*json_schema grows by more than") as exc_info:
+            _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert exc_info.value.status_code == 400
+    assert peak_bytes < 32 * 1024 * 1024
 
 
 def test_a_json_schema_nested_past_the_recursion_cap_answers_400(config: VertexAIFilesConfig) -> None:
