@@ -122,7 +122,7 @@ class CohereV2StreamedContent(BaseModel):
     thinking: str = Field(default="", validation_alias=AliasPath("delta", "message", "content", "thinking"))
 
 
-class CohereV2StreamedTokens(BaseModel):
+class CohereV2Tokens(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     input_tokens: int = 0
@@ -130,8 +130,22 @@ class CohereV2StreamedTokens(BaseModel):
     reasoning_tokens: int | None = None
 
 
+class CohereV2BilledUnits(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+class CohereV2Usage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    billed_units: CohereV2BilledUnits | None = None
+    tokens: CohereV2Tokens | None = None
+
+
 class CohereV2StreamedMessageEnd(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     finish_reason: str | None = Field(default=None, validation_alias=AliasPath("delta", "finish_reason"))
-    tokens: CohereV2StreamedTokens | None = Field(default=None, validation_alias=AliasPath("delta", "usage", "tokens"))
+    usage: CohereV2Usage | None = Field(default=None, validation_alias=AliasPath("delta", "usage"))
