@@ -18,7 +18,7 @@ from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
-from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
+from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse, AnthropicUsage
 from litellm.types.router import GenericLiteLLMParams
 
 from ..authenticator import Authenticator
@@ -212,13 +212,16 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
         response: Final = super().transform_anthropic_messages_response(model, raw_response, logging_obj)
         usage: Final = response.get("usage")
         raw_payload: Final = loads_json_object(raw_response.content)
-        if usage is not None and raw_payload is not None:
-            read, write = copilot_cache_counts(usage, raw_payload.get("copilot_usage"))
-            if read is not None:
-                usage["cache_read_input_tokens"] = read
-            if write is not None:
-                usage["cache_creation_input_tokens"] = write
-        return response
+        if usage is None or raw_payload is None:
+            return response
+        read, write = copilot_cache_counts(usage, raw_payload.get("copilot_usage"))
+        if read is None and write is None:
+            return response
+        with_read: Final[AnthropicUsage] = {**usage, "cache_read_input_tokens": read} if read is not None else usage
+        with_cache: Final[AnthropicUsage] = (
+            {**with_read, "cache_creation_input_tokens": write} if write is not None else with_read
+        )
+        return {**response, "usage": with_cache}
 
     def handles_web_search_natively(self) -> bool:
         """

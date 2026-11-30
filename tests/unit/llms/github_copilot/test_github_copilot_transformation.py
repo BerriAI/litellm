@@ -984,7 +984,7 @@ def test_chat_carries_copilot_cache_counts_without_adding_to_prompt_tokens(
             },
         },
     )
-    model = "github_copilot/claude-sonnet-5.5"
+    model: Final = "github_copilot/claude-sonnet-5.5"
     result = config.transform_response(
         model=model,
         raw_response=raw_response,

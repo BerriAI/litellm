@@ -59,6 +59,11 @@ def _provider(request: Request) -> Reply:
             "usage": _CHAT_USAGE,
             "copilot_usage": _CACHE,
         }
+        if shape == "Usage with choice":
+            return Reply(
+                content_type="text/event-stream",
+                body=f"data: {json.dumps({**usage_chunk, **chunk})}\n\ndata: [DONE]\n\n".encode(),
+            )
         return Reply(
             content_type="text/event-stream",
             body=f"data: {json.dumps(chunk)}\n\ndata: {json.dumps(usage_chunk)}\n\ndata: [DONE]\n\n".encode(),
@@ -116,11 +121,12 @@ def copilot_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gatewa
     [
         ("/v1/chat/completions", "Chat reply", False),
         ("/v1/chat/completions", "Chat reply", True),
+        ("/v1/chat/completions", "Usage with choice", True),
         ("/v1/chat/completions", "Native reply", False),
         ("/v1/messages", "Native reply", False),
         ("/v1/responses", "Chat reply", False),
     ],
-    ids=("chat", "chat-stream", "chat-native-reply", "messages", "responses"),
+    ids=("chat", "chat-stream", "chat-stream-usage-with-choice", "chat-native-reply", "messages", "responses"),
 )
 def test_copilot_cache_token_details_are_included_in_usage(
     copilot_gateway: Gateway, endpoint: str, prompt: str, stream: bool
