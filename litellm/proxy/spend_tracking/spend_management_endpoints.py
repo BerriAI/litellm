@@ -63,6 +63,7 @@ from litellm.proxy.spend_tracking.session_page import (
     read_session_page,
 )
 from litellm.proxy.spend_tracking.spend_capture_rate import (
+    BedrockBillingScope,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     capture_rate_report,
@@ -85,7 +86,11 @@ from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import OrganizationMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
-from litellm.types.proxy.spend_capture_rate import CaptureRateReport, SpendCaptureProvider
+from litellm.types.proxy.spend_capture_rate import (
+    CaptureRateReport,
+    SpendCaptureProvider,
+    SpendCaptureRateCheckSettings,
+)
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1375,7 +1380,12 @@ async def get_spend_capture_rate(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     provider: Annotated[
         SpendCaptureProvider,
-        fastapi.Query(description="Provider whose bill to compare against; needs OPENAI_ADMIN_KEY set on the proxy"),
+        fastapi.Query(
+            description=(
+                "Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads "
+                "AWS Cost Explorer with the proxy's AWS credentials, scoped by general_settings.spend_capture_rate_check"
+            )
+        ),
     ] = "openai",
     threshold: Annotated[
         float, fastapi.Query(gt=0, le=1, description="Ratio under which the report flags below_threshold")
@@ -1398,7 +1408,7 @@ async def get_spend_capture_rate(
     Compare the spend LiteLLM captured for a provider against that provider's own bill, per UTC day.
 
     Admin only. Reads the provider's billing API with the billing credential set on the proxy
-    (OpenAI: `OPENAI_ADMIN_KEY`) and sums `LiteLLM_DailyUserSpend` for the same days.
+    (OpenAI: `OPENAI_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
 
     Example:
     ```
@@ -1406,7 +1416,7 @@ async def get_spend_capture_rate(
       "http://localhost:4000/spend/capture_rate?provider=openai&start_date=2026-09-17&end_date=2026-09-23"
     ```
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import general_settings, prisma_client
 
     if not is_admin_view_safe(user_api_key_dict):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only proxy admins can read the capture rate")
@@ -1421,6 +1431,9 @@ async def get_spend_capture_rate(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Date range too large; maximum is {SPEND_CAPTURE_RATE_MAX_RANGE_DAYS} days",
         )
+    configured: Final = SpendCaptureRateCheckSettings.model_validate(
+        general_settings.get("spend_capture_rate_check") or {}
+    )
     result: Final = await capture_rate_report(
         prisma_client,
         provider=provider,
@@ -1429,6 +1442,9 @@ async def get_spend_capture_rate(
         threshold=threshold,
         upper_threshold=upper_threshold,
         openai_project_ids=tuple(project_ids or ()),
+        bedrock_scope=BedrockBillingScope(
+            configured.bedrock_cost_explorer_services, configured.bedrock_linked_account_ids
+        ),
     )
     match result:
         case ProviderBillingCredentialMissing(env_var=env_var):

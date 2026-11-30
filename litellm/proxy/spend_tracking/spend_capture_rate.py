@@ -2,7 +2,8 @@
 
 LiteLLM's side is ``LiteLLM_DailyUserSpend``, summed over the ``custom_llm_provider`` values that land on the
 provider's bill. The provider's side is its billing API, read with the customer's own billing credential
-(OpenAI: the organization costs endpoint and an admin key in ``OPENAI_ADMIN_KEY``).
+(OpenAI: the organization costs endpoint and an admin key in ``OPENAI_ADMIN_KEY``; Bedrock: AWS Cost Explorer
+and the proxy's AWS credentials).
 """
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -17,9 +18,19 @@ from typing_extensions import assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
+    BEDROCK_COST_EXPLORER_DEFAULT_SERVICES,
     SPEND_CAPTURE_RATE_CHECK_JOB_ID,
     SPEND_CAPTURE_RATE_CHECK_LOCK_TTL_SECONDS,
     SPEND_CAPTURE_RATE_DOCS_URL,
+)
+from litellm.llms.bedrock.cost_explorer import (
+    AWS_COST_EXPLORER_ENDPOINT_ENV_VAR,
+    AwsCostExplorerRequestFailed,
+    AwsRequestSigner,
+    BillingHttpPost,
+    fetch_bedrock_daily_costs,
+    provider_billing_post,
+    sign_cost_explorer_request,
 )
 from litellm.llms.openai.organization_costs import (
     OPENAI_ADMIN_API_BASE_ENV_VAR,
@@ -45,6 +56,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 OPENAI_BILLED_LITELLM_PROVIDERS: Final = ("openai", "text-completion-openai")
+BEDROCK_BILLED_LITELLM_PROVIDERS: Final = ("bedrock", "bedrock_mantle")
 
 CaptureRatePublisher: TypeAlias = Callable[[SpendCaptureProvider, float | None], None]
 
@@ -147,6 +159,66 @@ def compute_capture_rate(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class BedrockBillingScope:
+    services: Sequence[str] = BEDROCK_COST_EXPLORER_DEFAULT_SERVICES
+    linked_account_ids: Sequence[str] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class AwsBillingTransport:
+    sign: AwsRequestSigner = sign_cost_explorer_request
+    http_post: BillingHttpPost = provider_billing_post
+
+
+async def _provider_bill(
+    provider: SpendCaptureProvider,
+    start_date: date,
+    end_date: date,
+    *,
+    openai_project_ids: Sequence[str],
+    bedrock_scope: BedrockBillingScope,
+    http_get: BillingHttpGet,
+    aws_transport: AwsBillingTransport,
+) -> Mapping[str, float] | ProviderBillingFailure:
+    match provider:
+        case "openai":
+            admin_key: Final = get_secret_str(OPENAI_ADMIN_KEY_ENV_VAR)
+            if admin_key is None:
+                return ProviderBillingCredentialMissing(provider, OPENAI_ADMIN_KEY_ENV_VAR)
+            openai_bill: Final = await fetch_openai_daily_costs(
+                start_date,
+                end_date,
+                admin_key=admin_key,
+                admin_api_base=get_secret_str(OPENAI_ADMIN_API_BASE_ENV_VAR),
+                project_ids=openai_project_ids,
+                http_get=http_get,
+            )
+            if isinstance(openai_bill, OpenAICostsRequestFailed):
+                return ProviderBillingRequestFailed(provider, openai_bill.detail)
+            return openai_bill
+        case "bedrock":
+            bedrock_bill: Final = await fetch_bedrock_daily_costs(
+                start_date,
+                end_date,
+                services=bedrock_scope.services,
+                linked_account_ids=bedrock_scope.linked_account_ids,
+                endpoint=get_secret_str(AWS_COST_EXPLORER_ENDPOINT_ENV_VAR),
+                sign=aws_transport.sign,
+                http_post=aws_transport.http_post,
+            )
+            if isinstance(bedrock_bill, AwsCostExplorerRequestFailed):
+                return ProviderBillingRequestFailed(provider, bedrock_bill.detail)
+            return bedrock_bill
+        case _:
+            assert_never(provider)
+
+
+_BILLED_LITELLM_PROVIDERS: Final[Mapping[SpendCaptureProvider, Sequence[str]]] = MappingProxyType(
+    {"openai": OPENAI_BILLED_LITELLM_PROVIDERS, "bedrock": BEDROCK_BILLED_LITELLM_PROVIDERS}
+)
+
+
 async def capture_rate_report(
     prisma_client: "PrismaClient",
     *,
@@ -156,40 +228,36 @@ async def capture_rate_report(
     threshold: float,
     upper_threshold: float | None = None,
     openai_project_ids: Sequence[str] = (),
+    bedrock_scope: BedrockBillingScope = BedrockBillingScope(),
     http_get: BillingHttpGet = provider_billing_get,
+    aws_transport: AwsBillingTransport = AwsBillingTransport(),
 ) -> CheckResult:
-    match provider:
-        case "openai":
-            admin_key: Final = get_secret_str(OPENAI_ADMIN_KEY_ENV_VAR)
-            if admin_key is None:
-                return ProviderBillingCredentialMissing(provider, OPENAI_ADMIN_KEY_ENV_VAR)
-            billed: Final = await fetch_openai_daily_costs(
-                start_date,
-                end_date,
-                admin_key=admin_key,
-                admin_api_base=get_secret_str(OPENAI_ADMIN_API_BASE_ENV_VAR),
-                project_ids=openai_project_ids,
-                http_get=http_get,
-            )
-            if isinstance(billed, OpenAICostsRequestFailed):
-                return ProviderBillingRequestFailed(provider, billed.detail)
-            captured: Final = await captured_spend_by_day(
-                prisma_client,
-                litellm_providers=OPENAI_BILLED_LITELLM_PROVIDERS,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            return compute_capture_rate(
-                provider=provider,
-                start_date=start_date,
-                end_date=end_date,
-                captured_by_day=captured,
-                billed_by_day=billed,
-                threshold=threshold,
-                upper_threshold=upper_threshold,
-            )
-        case _:
-            assert_never(provider)
+    billed: Final = await _provider_bill(
+        provider,
+        start_date,
+        end_date,
+        openai_project_ids=openai_project_ids,
+        bedrock_scope=bedrock_scope,
+        http_get=http_get,
+        aws_transport=aws_transport,
+    )
+    if isinstance(billed, (ProviderBillingCredentialMissing, ProviderBillingRequestFailed)):
+        return billed
+    captured: Final = await captured_spend_by_day(
+        prisma_client,
+        litellm_providers=_BILLED_LITELLM_PROVIDERS[provider],
+        start_date=start_date,
+        end_date=end_date,
+    )
+    return compute_capture_rate(
+        provider=provider,
+        start_date=start_date,
+        end_date=end_date,
+        captured_by_day=captured,
+        billed_by_day=billed,
+        threshold=threshold,
+        upper_threshold=upper_threshold,
+    )
 
 
 def alert_message(result: CheckResult) -> str | None:
@@ -239,6 +307,7 @@ async def _check_every_provider(
     publish: CaptureRatePublisher,
     today: date | None,
     http_get: BillingHttpGet,
+    aws_transport: AwsBillingTransport,
 ) -> tuple[CheckResult, ...]:
     """Check every configured provider over the settled days before ``today`` and publish each outcome."""
     end_date: Final = (today or datetime.now(timezone.utc).date()) - timedelta(days=settings.settle_days)
@@ -253,7 +322,11 @@ async def _check_every_provider(
                 threshold=settings.threshold,
                 upper_threshold=settings.upper_threshold,
                 openai_project_ids=settings.openai_project_ids,
+                bedrock_scope=BedrockBillingScope(
+                    settings.bedrock_cost_explorer_services, settings.bedrock_linked_account_ids
+                ),
                 http_get=http_get,
+                aws_transport=aws_transport,
             )
             for provider in settings.providers
         ]
@@ -276,10 +349,11 @@ async def run_spend_capture_rate_check(
     publish: CaptureRatePublisher,
     today: date | None = None,
     http_get: BillingHttpGet = provider_billing_get,
+    aws_transport: AwsBillingTransport = AwsBillingTransport(),
 ) -> tuple[CheckResult, ...]:
     """Check every configured provider, publish each rate, and alert on every outcome that warrants one."""
     results: Final = await _check_every_provider(
-        prisma_client, settings, publish=publish, today=today, http_get=http_get
+        prisma_client, settings, publish=publish, today=today, http_get=http_get, aws_transport=aws_transport
     )
     for message in _alert_messages(results):
         await alert(message)
@@ -295,10 +369,11 @@ async def run_scheduled_spend_capture_rate_check(
     publish: CaptureRatePublisher,
     today: date | None = None,
     http_get: BillingHttpGet = provider_billing_get,
+    aws_transport: AwsBillingTransport = AwsBillingTransport(),
 ) -> tuple[CheckResult, ...]:
     """Every worker publishes its own gauge; the first replica whose finished check has an alert claims the window."""
     results: Final = await _check_every_provider(
-        prisma_client, settings, publish=publish, today=today, http_get=http_get
+        prisma_client, settings, publish=publish, today=today, http_get=http_get, aws_transport=aws_transport
     )
     messages: Final = _alert_messages(results)
     if not messages:
