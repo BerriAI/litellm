@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     match_routing_generalization,
     set_fallback_generalizations,
 )
+from litellm.router_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
 
 
 @pytest.fixture
@@ -608,7 +609,8 @@ def test_shipped_rules_let_unmapped_claude_5_and_later_accept_xhigh_effort(
 def test_shipped_claude_rows_that_declare_xhigh_agree_with_the_xhigh_rule(shipped_cost_map: None) -> None:
     rule: Final = next(rule for rule in get_fallback_generalization_rules() if rule["name"] == "claude-xhigh-effort")
     pattern: Final = re.compile(rule["pattern"], re.IGNORECASE)
-    ((flag, granted),) = rule["model_info"].items()
+    flag: Final = "supports_xhigh_reasoning_effort"
+    granted: Final = rule["model_info"][flag]
     declared: Final = {
         key: row[flag]
         for key, row in litellm.model_cost.items()
@@ -616,6 +618,29 @@ def test_shipped_claude_rows_that_declare_xhigh_agree_with_the_xhigh_rule(shippe
     }
     assert declared
     assert {key: value for key, value in declared.items() if value != granted} == {}
+
+
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    [
+        ("claude-newfamily-7", "anthropic"),
+        ("us.anthropic.claude-newfamily-7-v1:0", "bedrock"),
+    ],
+)
+def test_shipped_rules_leave_none_out_of_the_effort_levels_of_unmapped_claude_5_and_later(
+    shipped_cost_map: None, model: str, provider: str
+) -> None:
+    """Opus and Sonnet 5.5 refuse thinking.type.disabled, the request ``none`` maps to, and an unmapped id
+    cannot show whether its model can turn thinking off, so /model_group/info must not list ``none`` for it."""
+    assert model not in litellm.model_cost
+    info: Final = litellm.get_model_info(model, custom_llm_provider=provider)
+    assert resolve_supported_reasoning_efforts(info, deployment_is_mapped=False) == (
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    )
 
 
 @pytest.mark.parametrize(
