@@ -78,15 +78,29 @@ def test_non_text_routing_params_refuse_to_route_instead_of_falling_back(callbac
     [
         ("arize", {"arize_api_key": [1]}),
         ("arize", {"arize_space_key": {"a": 1}}),
-        ("langfuse_otel", {"langfuse_public_key": {"a": 1}, "langfuse_secret_key": "sk"}),
         ("newrelic", {"newrelic_api_key": [1]}),
         ("signoz", {"signoz_ingestion_key": [1]}),
-        ("weave_otel", {"wandb_api_key": [1]}),
+        ("weave_otel", {"wandb_api_key": "w", "weave_project_id": [1]}),
     ],
 )
 def test_list_or_dict_dynamic_credentials_build_no_tenant_tracer(callback, params):
     with pytest.raises(TypeError):
         _cache(callback).route_for(NoOpTracer(), params)
+
+
+@pytest.mark.parametrize(
+    ("callback", "params", "expected_auth_text"),
+    [
+        ("langfuse_otel", {"langfuse_public_key": {"a": 1}, "langfuse_secret_key": "sk"}, b"{'a': 1}:sk"),
+        ("langfuse_otel", {"langfuse_public_key": "pk", "langfuse_secret_key": [1]}, b"pk:[1]"),
+        ("weave_otel", {"wandb_api_key": [1]}, b"api:[1]"),
+    ],
+)
+def test_langfuse_and_weave_send_list_or_dict_keys_as_their_text(callback, params, expected_auth_text):
+    headers = dynamic_otlp_headers(callback, params)
+    assert headers is not None
+    assert headers["Authorization"] == "Basic " + base64.b64encode(expected_auth_text).decode()
+    _cache(callback).route_for(NoOpTracer(), params)
 
 
 def test_langfuse_dynamic_headers_need_both_keys():
