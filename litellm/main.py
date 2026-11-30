@@ -216,7 +216,7 @@ from litellm.utils import (
 )
 
 from ._logging import verbose_logger
-from .batch_completion.main import async_batch_completion_models, deployments_for
+from .batch_completion.main import acompletion_from_deployments, deployments_for
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -703,7 +703,7 @@ async def acompletion(
     if model_list is not None and fallbacks is None:
         batch_request: Final = cast("Mapping[str, object]", completion_kwargs)  # cast-ok: messages is an untyped list
         batch_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: kwargs values are request-scoped objects
-        return await async_batch_completion_models(
+        return await acompletion_from_deployments(
             deployments=deployments_for(model_list, model),  # pyright: ignore[reportUnknownArgumentType]  # 1.108's acompletion() takes a bare list model_list
             request={key: value for key, value in batch_request.items() if key not in ("model_list", "acompletion")},
             nested_kwargs={key: value for key, value in batch_kwargs.items() if key != "acompletion"},
