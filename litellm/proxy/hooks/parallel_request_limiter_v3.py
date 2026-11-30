@@ -34,7 +34,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm import DualCache
-from litellm._internal_context import with_service_target
+from litellm._internal_context import reporting_nested_tool_call_failure, with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_batch import Batch
 from litellm.caching.redis_cache import log_redis_failure
@@ -490,6 +490,8 @@ _AUDIO_BYTES_PER_TOKEN: Final = 1600
 # on the same project+model simultaneously without colliding on cache keys.
 PROJECT_ITPM_DESCRIPTOR_KEY: Final = "model_per_project_itpm"
 PROJECT_OTPM_DESCRIPTOR_KEY: Final = "model_per_project_otpm"
+ITPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_ITPM_DESCRIPTOR_KEY, "model_per_key_itpm", "model_per_team_itpm"})
+OTPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_OTPM_DESCRIPTOR_KEY, "model_per_key_otpm", "model_per_team_otpm"})
 # How long an acquired slot counts toward the in-flight total before it is
 # considered leaked (worker crashed without any release callback firing) and
 # pruned. Also the longest request duration the gauge can track: a request
@@ -887,6 +889,12 @@ def claim_request_stash_for_data(data: Mapping[str, object]) -> RequestRateLimit
     if isinstance(owner_call_id, str):
         stash.owner_litellm_call_id = owner_call_id
     return stash
+
+
+def mark_parallel_slot_reused_by_tool_calls() -> None:
+    stash: Final = get_request_stash()
+    if stash is not None:
+        stash.parallel_slot_reused_at = datetime.now()  # noqa: DTZ005  # naive like the logged end_time it is compared with
 
 
 def _ended_before_slot_reuse(ended_at: datetime | None, reused_at: datetime | None) -> bool:
@@ -1541,6 +1549,8 @@ class ParallelRequestLimiterHook(CustomLogger):
         partial usage settles the reservation at that usage instead of refunding it.
         """
         try:
+            if reporting_nested_tool_call_failure():
+                return
             native_state: Final = _native_state(self, get_request_stash())
             if native_state is None:
                 return
@@ -2536,10 +2546,10 @@ def _project_io_refund_operations(
     reserved: Final = MappingProxyType(
         {
             RateLimitScope(descriptor["key"], descriptor["value"]).counter("tokens"): (
-                input_tokens if descriptor["key"] == PROJECT_ITPM_DESCRIPTOR_KEY else output_tokens
+                input_tokens if descriptor["key"] in ITPM_DESCRIPTOR_KEYS else output_tokens
             )
             for descriptor in descriptors
-            if descriptor["key"] in (PROJECT_ITPM_DESCRIPTOR_KEY, PROJECT_OTPM_DESCRIPTOR_KEY)
+            if descriptor["key"] in ITPM_DESCRIPTOR_KEYS | OTPM_DESCRIPTOR_KEYS
         }
     )
     return tuple(
