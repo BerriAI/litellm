@@ -8,6 +8,7 @@ Tests:
 4. strip_advisor_blocks_from_messages with replace_with_text=True
 """
 
+import logging
 from typing import Dict, Final
 from unittest.mock import AsyncMock, patch
 
@@ -369,7 +370,10 @@ async def test_prior_advisor_blocks_replaced_in_history():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drop_params", [False, True], ids=["kept-for-the-provider", "dropped-under-drop-params"])
-async def test_prior_advisor_result_with_a_list_id_is_dropped_only_under_drop_params(drop_params: bool) -> None:
+async def test_prior_advisor_result_with_a_list_id_is_dropped_only_under_drop_params(
+    caplog: pytest.LogCaptureFixture, drop_params: bool
+) -> None:
+    from litellm.llms.anthropic.common_utils import DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING
     from litellm.llms.anthropic.pass_through.messages.interceptors.advisor import (
         AdvisorOrchestrationHandler,
     )
@@ -392,9 +396,12 @@ async def test_prior_advisor_result_with_a_list_id_is_dropped_only_under_drop_pa
         forwarded.append(messages)
         return _make_text_response("Here is the efficient version.")
 
-    with patch(
-        "litellm.llms.anthropic.pass_through.messages.interceptors.advisor._call_messages_handler",
-        side_effect=executor_call,
+    with (
+        patch(
+            "litellm.llms.anthropic.pass_through.messages.interceptors.advisor._call_messages_handler",
+            side_effect=executor_call,
+        ),
+        caplog.at_level(logging.WARNING, logger="LiteLLM"),
     ):
         await AdvisorOrchestrationHandler().handle(
             model="openai/gpt-4o-mini",
@@ -407,8 +414,11 @@ async def test_prior_advisor_result_with_a_list_id_is_dropped_only_under_drop_pa
         )
 
     assistant: Final = next(message for message in forwarded[0] if message.get("role") == "assistant")
-    assert [block["type"] for block in assistant["content"]] == (
-        ["text"] if drop_params else ["advisor_tool_result", "text"]
+    warnings: Final = [record.getMessage() for record in caplog.records if "advisor block" in record.getMessage()]
+    assert ([block["type"] for block in assistant["content"]], warnings) == (
+        (["text"], [DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING % (1, "gpt-4o-mini")])
+        if drop_params
+        else (["advisor_tool_result", "text"], [])
     )
 
 

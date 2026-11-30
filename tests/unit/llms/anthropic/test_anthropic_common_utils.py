@@ -4822,22 +4822,43 @@ def test_strip_advisor_blocks_drops_an_unmatched_advisor_block_replayed_as_an_ob
 
 
 @pytest.mark.parametrize(
-    ("content", "drop_params"),
+    ("content", "drop_params", "replace_with_text"),
     [
         pytest.param(
-            [_advisor_use(["srvtoolu_1"]), _advisor_result(["srvtoolu_1"]), _OK_TEXT], None, id="without-drop-params"
+            [_advisor_use(["srvtoolu_1"]), _advisor_result(["srvtoolu_1"]), _OK_TEXT],
+            None,
+            False,
+            id="without-drop-params",
         ),
         pytest.param(
-            [_advisor_use("srvtoolu_1"), _advisor_result("srvtoolu_1"), _OK_TEXT], True, id="only-paired-blocks"
+            [_advisor_use("srvtoolu_1"), _advisor_result("srvtoolu_1"), _advisor_result("srvtoolu_2"), _OK_TEXT],
+            None,
+            False,
+            id="unmatched-result-beside-a-pair-without-drop-params",
+        ),
+        pytest.param(
+            [_advisor_use("srvtoolu_1"), _advisor_result("srvtoolu_1"), _OK_TEXT],
+            True,
+            False,
+            id="only-paired-blocks",
+        ),
+        pytest.param(
+            [_advisor_use("srvtoolu_1"), _advisor_result("srvtoolu_1"), _OK_TEXT],
+            True,
+            True,
+            id="paired-blocks-replaced-with-text",
         ),
     ],
 )
 def test_strip_advisor_blocks_stays_quiet_when_drop_params_drops_nothing(
-    caplog: pytest.LogCaptureFixture, content: list[dict[str, object]], drop_params: object
+    caplog: pytest.LogCaptureFixture, content: list[dict[str, object]], drop_params: object, replace_with_text: bool
 ) -> None:
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         strip_advisor_blocks_from_messages(
-            [{"role": "assistant", "content": content}], drop_params=drop_params, model=_ADVISOR_MODEL
+            [{"role": "assistant", "content": content}],
+            replace_with_text=replace_with_text,
+            drop_params=drop_params,
+            model=_ADVISOR_MODEL,
         )
 
     assert _advisor_drop_warnings(caplog) == []
