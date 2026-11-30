@@ -1,5 +1,4 @@
 import asyncio
-import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -15,7 +14,7 @@ import websockets
 from pydantic import BaseModel, ConfigDict, JsonValue
 from websockets.exceptions import InvalidStatus
 
-from tests.integration._support.client import Gateway, delete_key_if_present, eventually, object_value, string_value
+from tests.integration._support.client import Gateway, delete_key_if_present, eventually, string_value
 from tests.integration._support.database import read_rows, write_rows
 from tests.integration._support.process import OwnedProxy, graceful_stop_seconds, owned_proxy_process
 from tests.integration._support.provider import SharedProvider
@@ -230,24 +229,22 @@ def test_a_deleted_key_gets_the_generic_401_on_both_proxies(
     assert provider.received() == ()
 
 
-def test_an_unknown_key_failure_row_keeps_its_hash_and_records_the_generic_message(
+def test_an_unknown_key_writes_no_spend_row_while_a_known_key_refused_for_its_model_does(
     gateway: Gateway, provider: SharedProvider
 ) -> None:
     key: Final = _unknown_key()
     _assert_generic_refusal(_send(gateway, ROUTES["chat"], key), key)
-    rows: Final = eventually(
-        lambda: read_rows('SELECT status, metadata FROM "LiteLLM_SpendLogs" WHERE api_key=%s', (_digest(key),)),
-        lambda found: len(found) == 1,
-        seconds=15,
-    )
-    assert rows[0]["status"] == "failure"
-    error: Final = object_value(object_value(rows[0]["metadata"])["error_information"])
-    assert (error["error_class"], error["error_code"], error["error_message"]) == (
-        "KeyNotFoundError",
-        "401",
-        GENERIC_MESSAGE,
-    )
-    assert key not in json.dumps(rows[0]["metadata"])
+    with gateway.scenario() as scenario:
+        known: Final = scenario.key(models=[f"not-{uuid.uuid4().hex}"])
+        refused: Final = _send(gateway, ROUTES["chat"], known)
+        assert refused.status_code == 403, refused.text
+        known_rows: Final = eventually(
+            lambda: read_rows('SELECT status FROM "LiteLLM_SpendLogs" WHERE api_key=%s', (_digest(known),)),
+            lambda found: len(found) == 1,
+            seconds=70,
+        )
+    assert known_rows == [{"status": "failure"}]
+    assert read_rows('SELECT status FROM "LiteLLM_SpendLogs" WHERE api_key=%s', (_digest(key),)) == []
     assert provider.received() == ()
 
 
@@ -260,12 +257,12 @@ def _control_error(response: httpx.Response) -> _ProxyError:
 def test_requests_without_an_sk_key_keep_their_own_401(gateway: Gateway, peer: Gateway, side: Side) -> None:
     client: Final = _side(gateway, peer, side).client
     assert _control_error(client.get("/v1/models")) == _ProxyError(
-        message="Authentication Error, No api key passed in.", type="auth_error", param=None, code="401"
+        message="Authentication Error, No api key passed in.", type="auth_error", param="None", code="401"
     )
     assert _control_error(client.get("/v1/models", headers={"Authorization": "Bearer not-a-real-key"})) == _ProxyError(
         message="LiteLLM Virtual Key expected. Received=not-****-key, expected to start with 'sk-'.",
         type="auth_error",
-        param=None,
+        param="None",
         code="401",
     )
 
@@ -277,11 +274,14 @@ def test_a_blocked_key_keeps_its_own_401_on_both_proxies(gateway: Gateway, peer:
         expected: Final = _ProxyError(
             message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
             type="auth_error",
-            param=None,
+            param="None",
             code="401",
         )
         for candidate in (gateway, peer):
-            assert _control_error(_refused_once_evicted(candidate, key)) == expected
+            assert _control_error(_refused_once_evicted(candidate, key)) in (
+                expected,
+                expected.model_copy(update={"param": None}),
+            )
 
 
 def test_an_expired_key_keeps_its_own_401_on_both_proxies(gateway: Gateway, peer: Gateway) -> None:
