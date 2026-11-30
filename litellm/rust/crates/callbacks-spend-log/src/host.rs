@@ -12,8 +12,8 @@
 
 use litellm_callbacks::HostCall;
 use litellm_callbacks_budgets::{CounterStep, CustomerWindow};
-use litellm_callbacks_spend_log::{AccountingSavings, AccountingWindow, SpendLogRow};
 use litellm_redis_store::spend_counters::SpendCounter;
+use litellm_spend_log_row::{AccountingSavings, AccountingWindow, SpendLogRow};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 /// `_enrich_failure_metadata_with_key_info`: the key's and team's identity from the auth cache
@@ -213,7 +213,7 @@ impl HostCall for IncrementSearchFreeTier {
 /// The success's charged cost written back to the live logging kwargs and
 /// `standard_logging_object`, which only Python holds: `record_freed_cost` for a search free
 /// tier draw, then `apply_callback_customer_cost_margin`, so the callbacks after this one log the
-/// discounted and surcharged `response_cost` and `cost_breakdown`, as they do on main.
+/// discounted and surcharged `response_cost` and `cost_breakdown`, as they do in Python.
 #[derive(Debug, Serialize)]
 pub struct LoggedCost {
     /// The priced cost, before the search free tier.

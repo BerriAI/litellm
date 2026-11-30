@@ -50,7 +50,7 @@ pub struct DeclaredUsage {
 
 /// One router's usage counters: memory per router, Redis shared by every pod. The router core's
 /// `global_router:` counters and the per-deployment ones its strategies and pre-call checks count
-/// share one `DualCache`, as they shared the router's on `main`.
+/// share one `DualCache`, as they shared the router's in Python.
 pub struct RouterUsage {
     usage: DualCache<Number, BatchReads>,
 }
@@ -138,7 +138,7 @@ impl RouterUsage {
     /// `get_many` declared on the batch `send` picks, so a pick's usage read can ride the request's
     /// pre-call pipeline, with the refreshes it reserved. On a request it settles when its batch
     /// answers, whoever awaits it, so a prefetch the pick never takes still backfills memory or gives
-    /// its reservation back, as the settled hook of `main`'s prefetch does.
+    /// its reservation back, as the settled hook of Python's prefetch does.
     pub fn declare_get_many(
         self: &Arc<Self>,
         send: Send<'_>,

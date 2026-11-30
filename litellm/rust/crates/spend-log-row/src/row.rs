@@ -40,7 +40,7 @@ pub enum SpendLogStatus {
     Failure,
 }
 
-/// One `LiteLLM_SpendLogs` row, as `get_logging_payload` returns it on main.
+/// One `LiteLLM_SpendLogs` row, as `get_logging_payload` returns it in Python.
 ///
 /// The JSON columns (`metadata`, `request_tags`, `messages`, `response`, `proxy_server_request`)
 /// hold the JSON text the row stores. Timestamps are the UTC `isoformat()` text Python writes.
