@@ -33,18 +33,19 @@ AddLiteLLMData = Callable[..., Awaitable[dict[str, object]]]
 
 
 class _SSELineStream(httpx.AsyncByteStream):
-    def __init__(self, lines: tuple[str, ...], first_line_delay: float) -> None:
+    def __init__(self, lines: tuple[str, ...], silent_until: asyncio.Event | None) -> None:
         self._lines = lines
-        self._first_line_delay = first_line_delay
+        self._silent_until = silent_until
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        await asyncio.sleep(self._first_line_delay)
+        if self._silent_until is not None:
+            await self._silent_until.wait()
         for line in self._lines:
             yield f"{line}\n".encode()
 
 
-def _sse_upstream_response(*lines: str, first_line_delay: float = 0.0) -> httpx.Response:
-    return httpx.Response(200, stream=_SSELineStream(lines, first_line_delay))
+def _sse_upstream_response(*lines: str, silent_until: asyncio.Event | None = None) -> httpx.Response:
+    return httpx.Response(200, stream=_SSELineStream(lines, silent_until))
 
 
 @dataclass(frozen=True, slots=True)
@@ -2889,9 +2890,11 @@ async def test_forward_jsonrpc_sse_pings_while_the_upstream_agent_is_still_silen
 
     monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
 
+    three_pings_went_out = asyncio.Event()
     slow_upstream = _sse_upstream_response(
-        'data: {"jsonrpc": "2.0", "id": "req-1", "result": {"kind": "task"}}', first_line_delay=0.3
+        'data: {"jsonrpc": "2.0", "id": "req-1", "result": {"kind": "task"}}', silent_until=three_pings_went_out
     )
+    chunks = []
 
     with patch(
         "litellm.llms.custom_httpx.http_handler.get_async_httpx_client",
@@ -2899,7 +2902,14 @@ async def test_forward_jsonrpc_sse_pings_while_the_upstream_agent_is_still_silen
     ):
         response = await _resubscribe_response()
         assert response.headers["x-accel-buffering"] == "no"
-        chunks = [chunk async for chunk in response.body_iterator]
+
+        async def read_body() -> None:
+            async for chunk in response.body_iterator:
+                chunks.append(chunk)
+                if chunks.count(": ping\n\n") == 3:
+                    three_pings_went_out.set()
+
+        await asyncio.wait_for(read_body(), timeout=30)
 
     # A comment, not a frame: an A2A client parsing JSON-RPC events has to be able
     # to discard the filler without understanding it.
@@ -3343,3 +3353,37 @@ def test_a2a_http_refusals_answer_as_jsonrpc_errors_with_a_null_id_for_unparseab
     assert body["error"]["code"] == -32000
     assert body["error"]["message"] == "Agent 'agent-1' is not allowed"
     assert body["error"]["data"]["code"] == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ("message/send", "message/stream", "tasks/resubscribe"))
+async def test_invoke_agent_a2a_rejects_unregistered_agent_guardrail_before_pre_call(method: str) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+    from litellm.proxy.utils import ProxyLogging
+
+    agent = _make_agent_mock()
+    agent.litellm_params = {"guardrails": ["missing-agent-guardrail"]}
+    proxy_logging = MagicMock(spec=ProxyLogging)
+
+    proxy_logging.pre_call_hook = AsyncMock()
+
+    with ExitStack() as stack:
+        for base_patch in _base_patches(agent):
+            stack.enter_context(base_patch)
+        stack.enter_context(patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging))
+        stack.enter_context(
+            patch("litellm.proxy.proxy_server.general_settings", {"reject_unregistered_guardrails": True})
+        )
+        backend_auth = stack.enter_context(patch("litellm.proxy.agent_endpoints.a2a_endpoints._resolve_backend_auth"))
+        with pytest.raises(HTTPException, match=r"Unknown guardrail.*missing-agent-guardrail") as exc:
+            await invoke_agent_a2a(
+                agent_id="test-agent",
+                request=_make_request_mock(method, {}),
+                fastapi_response=MagicMock(),
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            )
+
+    assert exc.value.status_code == 400
+    proxy_logging.pre_call_hook.assert_not_awaited()
+    backend_auth.assert_not_awaited()
