@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import litellm
+
 from litellm.proxy._types import (
     GenerateKeyRequest,
     GenerateKeyResponse,
@@ -863,3 +865,32 @@ async def test_secret_manager_optional_params_come_from_the_team_metadata(
     monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", fake_get_team_object)
 
     assert await KeyManagementEventHooks._get_secret_manager_optional_params("team-a") == expected
+
+
+class _LegacyEmailAlerting:
+    def __init__(self, *, delivered: bool) -> None:
+        self._delivered: Final = delivered
+
+    async def send_key_created_or_user_invited_email(self, webhook_event: object) -> bool:
+        return self._delivered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_awaited_legacy_key_created_email_reports_whether_it_was_delivered(
+    delivered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"alerting": ["email"]})
+    monkeypatch.setattr(
+        proxy_server.proxy_logging_obj, "slack_alerting_instance", _LegacyEmailAlerting(delivered=delivered)
+    )
+    monkeypatch.setattr(litellm.logging_callback_manager, "get_custom_loggers_for_type", lambda callback_type: [])
+    response: Final = GenerateKeyResponse(key="sk-legacy-email", token="hashed", user_id="alice")
+
+    if delivered:
+        assert await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True) is True
+    else:
+        with pytest.raises(ValueError, match="could not deliver"):
+            await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)

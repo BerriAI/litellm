@@ -5004,7 +5004,7 @@ async def _key_created_email_status(
     response: GenerateKeyResponse,
 ) -> tuple[Literal["sent", "not_sent"], str | None]:
     try:
-        handed_off: Final = await KeyManagementEventHooks.send_key_created_email(response)
+        handed_off: Final = await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
     except Exception as e:  # noqa: BLE001  # any sender failure is reported as not_sent, the key already exists
         verbose_proxy_logger.warning("Failed to send key created email to user_id=%s: %s", response.user_id, e)
         return "not_sent", f"Sending the email failed: {e}"
