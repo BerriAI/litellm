@@ -99,11 +99,13 @@ pub struct TracingSettings {
     pub additional_fields: AdditionalFields,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(untagged)]
-pub enum BoolOrString {
-    Bool(bool),
-    Text(String),
+/// Wraps present null and invalid flag values so admission can distinguish them from an omitted key.
+fn lax_bool_with_presence<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<bool>>, D::Error> {
+    let value =
+        serde_with::de::DeserializeAsWrap::<Option<bool>, LaxBool>::deserialize(deserializer)?;
+    Ok(Some(value.into_inner()))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -163,8 +165,8 @@ pub struct GeneralSettings {
     pub dangerously_permit_weak_or_unset_master_key: Option<bool>,
     pub plugins: Option<Box<[Object]>>,
     pub coordination_redis: Option<RedisSettings>,
-    #[serde(default, with = "serde_with::rust::double_option")]
-    pub use_redis_transaction_buffer: Option<Option<BoolOrString>>,
+    #[serde(default, deserialize_with = "lax_bool_with_presence")]
+    pub use_redis_transaction_buffer: Option<Option<bool>>,
     pub mcp_allowed_hosts: Option<Box<[String]>>,
     pub mcp_allowed_origins: Box<[String]>,
     pub pass_through_endpoints: Option<Box<[PassThroughEndpoint]>>,
@@ -350,7 +352,7 @@ mod tests {
 
     use std::{num::NonZeroUsize, time::Duration};
 
-    use super::{BoolOrString, GeneralSettings, LiteLlmSettings, RetentionPeriod};
+    use super::{GeneralSettings, LiteLlmSettings, RetentionPeriod};
     use crate::{JwtAuthSettings, RouteList};
 
     #[rstest]
@@ -368,10 +370,7 @@ mod tests {
         assert_eq!(settings.proxy_batch_write_at, Some(Some(0)));
         assert_eq!(settings.disable_error_logs, Some(Some(false)));
         assert_eq!(settings.store_prompts_in_spend_logs, Some(None));
-        assert_eq!(
-            settings.use_redis_transaction_buffer,
-            Some(Some(BoolOrString::Text("false".to_owned())))
-        );
+        assert_eq!(settings.use_redis_transaction_buffer, Some(Some(false)));
         assert_eq!(
             settings.maximum_spend_logs_retention_period,
             Some(Some(RetentionPeriod::Days(0)))
@@ -383,16 +382,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::boolean("false", BoolOrString::Bool(false))]
-    #[case::text("\"false\"", BoolOrString::Text("false".to_owned()))]
-    fn redis_transaction_buffer_keeps_boolean_and_text_shapes(
+    #[case::boolean_true("true", Some(Some(true)))]
+    #[case::boolean_false("false", Some(Some(false)))]
+    #[case::true_text("\"true\"", Some(Some(true)))]
+    #[case::yes_text("\"yes\"", Some(Some(true)))]
+    #[case::on_text("\"on\"", Some(Some(true)))]
+    #[case::one_text("\"1\"", Some(Some(true)))]
+    #[case::false_text("\"false\"", Some(Some(false)))]
+    #[case::no_text("\"no\"", Some(Some(false)))]
+    #[case::off_text("\"off\"", Some(Some(false)))]
+    #[case::zero_text("\"0\"", Some(Some(false)))]
+    #[case::invalid_text("\"invalid\"", Some(None))]
+    #[case::null("null", Some(None))]
+    fn redis_transaction_buffer_uses_pydantic_lax_bool(
         #[case] value: &str,
-        #[case] expected: BoolOrString,
+        #[case] expected: Option<Option<bool>>,
     ) {
         let yaml = format!("use_redis_transaction_buffer: {value}\n");
         let settings: GeneralSettings = serde_yaml_ng::from_str(&yaml).unwrap();
 
-        assert_eq!(settings.use_redis_transaction_buffer, Some(Some(expected)));
+        assert_eq!(settings.use_redis_transaction_buffer, expected);
     }
 
     #[rstest]
@@ -405,7 +414,10 @@ mod tests {
         let yaml = format!("maximum_spend_logs_retention_period: {value}\n");
         let settings: GeneralSettings = serde_yaml_ng::from_str(&yaml).unwrap();
 
-        assert_eq!(settings.maximum_spend_logs_retention_period, Some(Some(expected)));
+        assert_eq!(
+            settings.maximum_spend_logs_retention_period,
+            Some(Some(expected))
+        );
     }
 
     #[rstest]

@@ -623,6 +623,18 @@ mod tests {
         "general_settings:\n  use_redis_transaction_buffer: false\n",
         "general_settings.use_redis_transaction_buffer"
     )]
+    #[case::use_redis_transaction_buffer_is_true_text(
+        "general_settings:\n  use_redis_transaction_buffer: \"yes\"\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::use_redis_transaction_buffer_is_invalid_text(
+        "general_settings:\n  use_redis_transaction_buffer: \"invalid\"\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::use_redis_transaction_buffer_is_null(
+        "general_settings:\n  use_redis_transaction_buffer: null\n",
+        "general_settings.use_redis_transaction_buffer"
+    )]
     #[case::maximum_spend_logs_retention_period_is_zero(
         "general_settings:\n  maximum_spend_logs_retention_period: 0\n",
         "general_settings.maximum_spend_logs_retention_period"
