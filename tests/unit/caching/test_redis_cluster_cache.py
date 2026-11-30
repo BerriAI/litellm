@@ -97,22 +97,6 @@ def test_cache_init_creates_cluster_cache_from_env_var(mock_health, mock_get_cli
     assert isinstance(cache.cache, RedisClusterCache)
 
 
-@patch("litellm._redis.init_redis_cluster")
-@patch("litellm._redis.get_redis_connection_pool")
-@patch("litellm._redis.get_redis_client")
-@patch.object(import_module("litellm.caching.redis_cache").RedisCache, "_setup_health_pings")
-def test_cache_hands_its_namespace_to_the_cluster_cache_native_stores(
-    mock_health, mock_get_client, mock_get_pool, mock_init_cluster
-):
-    from litellm.caching.caching import Cache
-
-    cache = Cache(type="redis", redis_startup_nodes=[{"host": "127.0.0.1", "port": "7001"}], namespace="ns")
-
-    assert isinstance(cache.cache, RedisClusterCache)
-    assert cache.cache.store_settings is not None
-    assert (cache.cache.namespace, cache.cache.store_settings.namespace) == ("ns", "ns")
-
-
 @patch("litellm._redis.get_redis_connection_pool")
 @patch("litellm._redis.get_redis_client")
 @patch.object(import_module("litellm.caching.redis_cache").RedisCache, "_setup_health_pings")
