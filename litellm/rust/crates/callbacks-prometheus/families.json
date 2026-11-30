@@ -631,6 +631,39 @@
       ]
     },
     {
+      "declared": "litellm_provider_ratelimit_limit",
+      "documentation": "Latest rate limit reported by the upstream provider",
+      "kind": "gauge",
+      "labelnames": [
+        "api_provider",
+        "model",
+        "api_base",
+        "model_id",
+        "quota_type"
+      ],
+      "multiprocess_mode": "livemostrecent"
+    },
+    {
+      "declared": "litellm_provider_ratelimit_utilization",
+      "documentation": "Fraction of the upstream provider rate limit used, per response",
+      "kind": "histogram",
+      "labelnames": [
+        "api_provider",
+        "model",
+        "api_base",
+        "model_id",
+        "quota_type"
+      ],
+      "buckets": [
+        0.5,
+        0.75,
+        0.9,
+        0.95,
+        0.99,
+        1.0
+      ]
+    },
+    {
       "declared": "litellm_overhead_latency_metric",
       "documentation": "Latency overhead (milliseconds) added by LiteLLM processing",
       "kind": "histogram",
@@ -1387,6 +1420,20 @@
       "hashed_api_key",
       "api_key_alias",
       "model_id"
+    ],
+    "litellm_provider_ratelimit_limit": [
+      "api_provider",
+      "model",
+      "api_base",
+      "model_id",
+      "quota_type"
+    ],
+    "litellm_provider_ratelimit_utilization": [
+      "api_provider",
+      "model",
+      "api_base",
+      "model_id",
+      "quota_type"
     ],
     "litellm_proxy_total_requests_metric": [
       "end_user",

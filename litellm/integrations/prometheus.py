@@ -386,6 +386,13 @@ def _gauge_reading_or_none(value: object) -> float | None:
         return None
 
 
+def _provider_quota_reading(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    reading: Final = _gauge_reading_or_none(value)
+    return reading if reading is not None and math.isfinite(reading) else None
+
+
 def _positive_or_ignored(setting: str, value: object, limit: TypeAdapter[_SeriesLimitT]) -> _SeriesLimitT | None:
     if value is None:
         return None
@@ -1023,6 +1030,20 @@ class PrometheusLogger(CustomLogger):
                 "litellm_remaining_tokens_metric",
                 "remaining tokens for model, returned from LLM API Provider",
                 labelnames=self.get_labels_for_metric("litellm_remaining_tokens_metric"),
+            )
+
+            self.litellm_provider_ratelimit_limit = self._gauge_factory(
+                "litellm_provider_ratelimit_limit",
+                "Latest rate limit reported by the upstream provider",
+                labelnames=self.get_labels_for_metric("litellm_provider_ratelimit_limit"),
+                multiprocess_mode="livemostrecent",
+            )
+
+            self.litellm_provider_ratelimit_utilization = self._histogram_factory(
+                "litellm_provider_ratelimit_utilization",
+                "Fraction of the upstream provider rate limit used, per response",
+                labelnames=self.get_labels_for_metric("litellm_provider_ratelimit_utilization"),
+                buckets=(0.5, 0.75, 0.9, 0.95, 0.99, 1.0),
             )
 
             self.litellm_overhead_latency_metric = self._histogram_factory(
@@ -3816,6 +3837,42 @@ class PrometheusLogger(CustomLogger):
         except Exception as e:
             verbose_logger.exception("Prometheus Error: _async_set_router_remaining_metrics. Exception occured - %s", e)
 
+    def _observe_provider_quota(
+        self,
+        quota_type: str,
+        additional_headers: Mapping[object, object],
+        enum_values: UserAPIKeyLabelValues,
+        label_context: PrometheusLabelFactoryContext | None,
+    ) -> None:
+        def quota_labels(metric: DEFINED_PROMETHEUS_METRICS) -> Mapping[str, str | None]:
+            names: Final = self.get_labels_for_metric(metric)
+            labels: Final = prometheus_label_factory(names, enum_values, label_context=label_context)
+            return labels | ({"quota_type": quota_type} if "quota_type" in names else {})
+
+        openai_pair: Final = (
+            f"llm_provider-x-ratelimit-limit-{quota_type}",
+            f"llm_provider-x-ratelimit-remaining-{quota_type}",
+        )
+        anthropic_pair: Final = (
+            f"llm_provider-anthropic-ratelimit-{quota_type}-limit",
+            f"llm_provider-anthropic-ratelimit-{quota_type}-remaining",
+        )
+        limit_header, remaining_header = openai_pair if openai_pair[0] in additional_headers else anthropic_pair
+        limit: Final = _provider_quota_reading(additional_headers.get(limit_header))
+        if limit is None or limit < 0:
+            return
+
+        self.litellm_provider_ratelimit_limit.labels(**quota_labels("litellm_provider_ratelimit_limit")).set(limit)
+        remaining: Final = _provider_quota_reading(additional_headers.get(remaining_header))
+        if remaining is None or limit == 0:
+            return
+
+        utilization: Final = (limit - remaining) / limit
+        if math.isfinite(utilization):
+            self.litellm_provider_ratelimit_utilization.labels(
+                **quota_labels("litellm_provider_ratelimit_utilization")
+            ).observe(utilization)
+
     def set_llm_deployment_success_metrics(
         self,
         request_kwargs: dict,
@@ -3862,6 +3919,10 @@ class PrometheusLogger(CustomLogger):
             additional_headers: Final = _ADDITIONAL_HEADERS.validate_python(
                 standard_logging_payload["hidden_params"]["additional_headers"] or {}
             )
+            if "cache_hit" not in standard_logging_payload or standard_logging_payload["cache_hit"] is not True:
+                for quota_type in ("tokens", "requests"):
+                    self._observe_provider_quota(quota_type, additional_headers, enum_values, label_context)
+
             remaining_requests: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_requests"))
             remaining_tokens: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_tokens"))
 
