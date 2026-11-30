@@ -57,7 +57,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Registered, logged_fields};
 use crate::{
-    host::NativeRows,
+    host::RustRows,
     middleware::{
         gzip::{gzipped, is_gzip_accepted},
         redirect_slashes, request_allowlist,
@@ -506,11 +506,7 @@ impl Callback for Recording {
 /// scrape unless `require_auth_for_metrics_endpoint` is `false`. The app is mounted at
 /// `/metrics/`, so Starlette redirects `/metrics` there. Mounted in both modes when the config
 /// registers the logger, and `admit` decides whether this app answers a scrape.
-pub(crate) fn router(
-    metrics: Arc<Metrics>,
-    auth: Auth<NativeRows>,
-    config: &Config,
-) -> axum::Router {
+pub(crate) fn router(metrics: Arc<Metrics>, auth: Auth<RustRows>, config: &Config) -> axum::Router {
     let router = axum::Router::new()
         .route("/metrics", get(redirect_slashes::with_slash))
         .route("/metrics/", get(scrape))
@@ -541,7 +537,7 @@ pub(crate) fn is_open(config: &Config) -> bool {
 /// caller's credential.
 #[derive(Clone)]
 struct ScrapeAuth {
-    auth: Auth<NativeRows>,
+    auth: Auth<RustRows>,
     allowlists: Arc<Allowlists>,
 }
 

@@ -125,7 +125,7 @@ impl Admission {
 
 /// `AdmissionControlMiddleware`: a request holds its slot until its response body is dropped,
 /// as Python holds it until the response is sent. Of Python's `_EXEMPT_PATHS` only
-/// `/health/readiness` is exempt here, because it is the only one with a native route.
+/// `/health/readiness` is exempt here, because it is the only one with a Rust route.
 pub(super) async fn admit(
     State(admission): State<Arc<Admission>>,
     request: Request,

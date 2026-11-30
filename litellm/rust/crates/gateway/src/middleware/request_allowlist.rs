@@ -34,11 +34,11 @@ impl Settings {
 }
 
 /// `pre_db_read_auth_checks`' address and route checks, which Python's authentication runs, so
-/// `middleware::allowlisted` puts this outside the native routes' `authenticate` and on no other
+/// `middleware::allowlisted` puts this outside the Rust routes' `authenticate` and on no other
 /// route. A preflight never reaches it, since CORS answers one first. The route is the path the
 /// router matched, with `root_path` taken off as Python's `get_request_route` takes it off. Python
 /// matches on the percent-decoded path and axum on the path as sent, so a path that spells a
-/// native route with an escape never reaches this. The body is the OpenAI one the proxy's auth
+/// Rust route with an escape never reaches this. The body is the OpenAI one the proxy's auth
 /// error handler writes, on every route.
 pub(super) async fn refuse_unlisted(
     State(allowlists): State<Arc<Allowlists>>,

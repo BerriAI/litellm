@@ -1,5 +1,5 @@
 # With STORE_MODEL_IN_DB on the proxy serves models and settings from its database on top of the
-# YAML. Boot layers them into this config, models included, so a stored model is served natively
+# YAML. Boot layers them into this config, models included, so a stored model is served in Rust
 # like one in the file. Every other kind of stored object the proxy loads is left out here.
 stored: loaded
 config:

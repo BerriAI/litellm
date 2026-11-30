@@ -329,7 +329,7 @@ impl Decompression {
 /// Python refuses any data after the first. Python refuses a zstd frame whose window is over 8 MB
 /// (RFC 9659), where zstd's own 128 MB default applies here. Python reads the size a body
 /// declares to cap its decoding early, where the decoders here only check it at the end. Python's
-/// `RAW_BODY_ROUTE_PREFIXES` are not ported because those routes have no native route and are
+/// `RAW_BODY_ROUTE_PREFIXES` are not ported because those routes have no Rust route and are
 /// always served by Python.
 pub(super) async fn decompress(
     State(decompression): State<Arc<Decompression>>,

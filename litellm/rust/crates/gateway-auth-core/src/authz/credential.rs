@@ -397,7 +397,7 @@ mod tests {
     #[rstest]
     #[case::enforced_rbac(
         JwtAuthSettings { enforce_rbac: true, ..JwtAuthSettings::default() },
-        Err(Error::HostDeclined)
+        Err(Error::NeedsPython)
     )]
     #[case::enforced_scope_mappings(
         JwtAuthSettings {
@@ -405,7 +405,7 @@ mod tests {
             scope_mappings: Some(scope_mappings()),
             ..JwtAuthSettings::default()
         },
-        Err(Error::HostDeclined)
+        Err(Error::NeedsPython)
     )]
     #[case::neither(JwtAuthSettings::default(), Ok(()))]
     fn a_model_the_host_has_not_read_declines_only_under_a_check_that_reads_it(

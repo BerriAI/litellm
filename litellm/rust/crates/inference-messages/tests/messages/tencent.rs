@@ -207,7 +207,7 @@ async fn billing_is_removed_and_tools_and_cache_hints_are_preserved(
 #[derive(Default)]
 struct StreamSink(Mutex<Vec<u8>>);
 
-impl litellm_host_native::in_process::StreamConsumer<Messages> for StreamSink {
+impl litellm_host_rust::in_process::StreamConsumer<Messages> for StreamSink {
     async fn open_stream(
         &self,
         _: litellm_inference_messages::route::MessagesStreamHead,
@@ -239,9 +239,9 @@ async fn streaming_relays_provider_events_unchanged(tencent_call: MessagesCall) 
         json!({"stream": true}),
     ));
     let sink = StreamSink::default();
-    let outcome = litellm_host_native::in_process::run_hosted(
+    let outcome = litellm_host_rust::in_process::run_hosted(
         machine(Arc::new(RecordingSecrets::empty()))(host.request().unwrap()),
-        litellm_host_native::in_process::Host {
+        litellm_host_rust::in_process::Host {
             services: &(),
             interceptors: &host,
             stream: &sink,

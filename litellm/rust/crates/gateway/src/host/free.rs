@@ -10,7 +10,7 @@
 //! group is paid. An unknown name, or a group whose rates are missing, is paid.
 //!
 //! `_has_explicit_positive_cost` is covered by the widened rates, except for its per-query price,
-//! which only a `parallel_ai` deployment bills and which no native route serves.
+//! which only a `parallel_ai` deployment bills and which no Rust route serves.
 
 use std::{
     collections::{HashMap, HashSet},

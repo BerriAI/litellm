@@ -1210,7 +1210,7 @@ impl MessagesPythonHost {
             .filter(|_| settings.settings.pricing.is_none());
         self.projection(py, arguments, settings)
             .map_err(|error| InvokeError::Python(self.map_failure(py, error)))?
-            .map_err(InvokeError::Native)
+            .map_err(InvokeError::Rust)
     }
 
     fn begin_pre_request(
@@ -1255,7 +1255,7 @@ impl MessagesPythonHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(arguments.clone().unbind());
         match self.decode_call(py, arguments) {
             Ok(call) => reply.send(Ok(call)),
-            Err(InvokeError::Native(error)) => reply.send(Err(error)),
+            Err(InvokeError::Rust(error)) => reply.send(Err(error)),
             Err(error) => return Err(error),
         }
         Ok(())

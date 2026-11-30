@@ -918,12 +918,12 @@ mod tests {
                 ..virtual_key()
             }),
             team_refreshed_at: Some(at(2)),
-            failing: HashMap::from([(declining, Error::HostDeclined)]),
+            failing: HashMap::from([(declining, Error::NeedsPython)]),
             ..ScriptedHost::default()
         };
         assert_eq!(
             run(&host, "sk-1", "/chat/completions", &settings).await,
-            Err(Error::HostDeclined)
+            Err(Error::NeedsPython)
         );
     }
 
