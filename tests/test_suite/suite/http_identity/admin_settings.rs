@@ -328,3 +328,63 @@ async fn branding_is_gated_by_ui_customization_and_defaults_and_narrowing_pass()
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn ui_config_is_public_minimal_no_cache_and_has_a_fixed_key_set() {
+    let rig = AdminRig::new("settings_ui_config").await;
+    // Before bootstrap: public, uninitialized, nothing branded.
+    let before = Req::get("/ui/v1/config").send(&rig.app).await;
+    assert_eq!(before.status(), StatusCode::OK);
+    assert_eq!(
+        header(&before, "cache-control").as_deref(),
+        Some("no-cache")
+    );
+    let body = body_json(before).await;
+    let keys: std::collections::BTreeSet<&str> = body
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        std::collections::BTreeSet::from([
+            "bootstrap",
+            "brand",
+            "data_plane_base_url",
+            "default_language",
+            "features",
+            "login",
+            "public_catalog"
+        ])
+    );
+    assert_eq!(body["bootstrap"]["initialized"], false);
+    assert_eq!(body["brand"]["logo_url"], serde_json::Value::Null);
+    assert_eq!(
+        body["features"],
+        json!({"telemetry": false, "moyai": false})
+    );
+    assert_eq!(body["login"]["local"], true);
+    // After bootstrap, branding with a licensed logo shows up as a URL, never as bytes or secrets.
+    rig.bootstrap().await;
+    rig.base.grant(&["ui_customization"]).await;
+    let admin = rig.admin_browser().await;
+    admin
+        .write(Method::PUT, "/admin/v1/ui-settings/logo")
+        .raw("image/png", PNG.to_vec())
+        .send(&rig.app)
+        .await;
+    let after = body_json(Req::get("/ui/v1/config").send(&rig.app).await).await;
+    assert_eq!(after["bootstrap"]["initialized"], true);
+    assert_eq!(after["brand"]["logo_url"], "/ui/v1/logo");
+    let text = after.to_string();
+    for forbidden in ["secret", "password", "client_secret", "master", "token"] {
+        assert!(
+            !text.contains(forbidden),
+            "{forbidden} in the public config: {text}"
+        );
+    }
+    // Only GET: the route accepts no write.
+    let put = Req::new(Method::PUT, "/ui/v1/config").send(&rig.app).await;
+    assert_eq!(put.status(), StatusCode::METHOD_NOT_ALLOWED);
+}

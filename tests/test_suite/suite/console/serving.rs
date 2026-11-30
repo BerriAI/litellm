@@ -121,7 +121,6 @@ async fn security_headers_are_present_on_every_console_response() {
             "/ui",
             "/ui/assets/app.12345678.js",
             "/ui/missing.js",
-            "/ui/v1/config",
             "/ui/teams",
             "/",
             "/robots.txt",
@@ -219,7 +218,7 @@ async fn disabled_console_has_no_routes() {
         enabled: false,
         ..ConsoleConfig::default()
     });
-    for path in ["/ui", "/ui/v1/config", "/", "/swagger", "/robots.txt"] {
+    for path in ["/ui", "/", "/swagger", "/robots.txt"] {
         assert_eq!(
             get(&app, path).await.status(),
             StatusCode::NOT_FOUND,
@@ -237,7 +236,6 @@ async fn missing_dist_returns_503_console_not_built() {
         let body: Value = serde_json::from_str(&text(resp).await).unwrap();
         assert_eq!(body["error"]["code"], "console_not_built");
     }
-    assert_eq!(get(&app, "/ui/v1/config").await.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -302,21 +300,6 @@ async fn frame_src_lists_only_configured_plugin_origins() {
     let csp = header_of(&resp, "content-security-policy");
     assert!(csp.contains("frame-src https://a.example.test https://b.example.test;"));
     assert!(!csp.contains("frame-src 'none'"));
-}
-
-#[tokio::test]
-async fn config_route_reports_the_data_plane_base() {
-    let cfg = ConsoleConfig {
-        data_plane_url: "https://dp.example.test/".to_owned(),
-        ..ConsoleConfig::default()
-    };
-    let resp = get(&app(cfg), "/ui/v1/config").await;
-    assert_eq!(header_of(&resp, "cache-control"), "no-cache");
-    let body: Value = serde_json::from_str(&text(resp).await).unwrap();
-    assert_eq!(body["data_plane_base_url"], "https://dp.example.test");
-    let same_origin = get(&app(ConsoleConfig::default()), "/ui/v1/config").await;
-    let body: Value = serde_json::from_str(&text(same_origin).await).unwrap();
-    assert_eq!(body["data_plane_base_url"], "");
 }
 
 /// One HTTP/1.1 request on a fresh connection: status, lower-cased headers and body.
@@ -406,7 +389,11 @@ async fn server_serves_the_built_console_from_dist_dir_and_503_without_it() {
     drop(server);
 
     let fx = Fixture::new("console_serving_unbuilt");
-    let server = fx.spawn("console_serving_unbuilt", &with_console(&fx, Some("/nonexistent/console-dist")), &[]);
+    let server = fx.spawn(
+        "console_serving_unbuilt",
+        &with_console(&fx, Some("/nonexistent/console-dist")),
+        &[],
+    );
     server.wait_ready(STARTUP).await.unwrap();
     let (status, _, body) = raw(&server, "GET", "/ui", &[], "").await;
     assert_eq!(status, 503);

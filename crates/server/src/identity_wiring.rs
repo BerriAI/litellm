@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use axum::Router;
+use futures_util::future::BoxFuture;
 use litellm_api_http::admin::extract::AdminAuth;
 use litellm_api_http::admin::{self, AdminState, InvitationCreation};
 use litellm_api_http::auth_v1::{self, AuthV1State};
@@ -13,6 +14,7 @@ use litellm_api_http::inference::AuthHeaderNames;
 use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
+use litellm_api_http::ui_config::{FnUiConfig, LoginProviderView, UiConfigView};
 use litellm_app::admin::budgets::BudgetAdmin;
 use litellm_app::admin::key_views::KeyViews;
 use litellm_app::admin::keys::{KeyStores, Keys};
@@ -38,6 +40,7 @@ use litellm_app::license::{
 };
 use litellm_app::secrets::CredentialService;
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
+use litellm_domain::admin::settings::{HubSettings, UiSettings};
 use litellm_infra_http::{HttpClients, TxtResolver, UrlPolicy};
 use litellm_infra_identity::saml::BergshamraSamlVerifier;
 use litellm_infra_identity::{
@@ -65,9 +68,11 @@ use litellm_infra_redis::{
     KeySpace, RedisClient, RedisFlowStore, RedisLimiter, RedisLoginThrottle, RedisSessionStore,
 };
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys, Resolver};
+use litellm_ports::auth::BootstrapState;
 use litellm_ports::identity::SamlVerifier;
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::secrets::{KekStore, SecretResolver};
+use litellm_ports::settings::{AssetKind, SettingsRepo};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -431,9 +436,64 @@ pub(crate) async fn build(
     let settings_routes =
         admin::settings::router(admin_auth.clone(), Arc::clone(&settings), edge.clone())
             .merge(admin::settings::public_router(settings));
+    let sso = Arc::new(sso);
+    let ui_config = {
+        let sso = Arc::clone(&sso);
+        let auth = Arc::clone(parts.authenticator);
+        let settings = PgSettingsRepo::new(parts.pools);
+        let data_plane_url = cfg.console.data_plane_url.clone();
+        Arc::new(FnUiConfig(move || {
+            let sso = Arc::clone(&sso);
+            let auth = Arc::clone(&auth);
+            let settings = settings.clone();
+            let data_plane_url = data_plane_url.clone();
+            Box::pin(async move {
+                let ui = settings
+                    .get("ui-settings", None, None)
+                    .await
+                    .map_err(|_| ())?
+                    .and_then(|row| serde_json::from_value::<UiSettings>(row.value).ok());
+                let hub = settings
+                    .get("hub", None, None)
+                    .await
+                    .map_err(|_| ())?
+                    .and_then(|row| serde_json::from_value::<HubSettings>(row.value).ok());
+                let initialized =
+                    auth.bootstrap_state().await.map_err(|_| ())? == BootstrapState::Initialized;
+                Ok(UiConfigView {
+                    theme: ui.as_ref().and_then(|u| u.theme.clone()),
+                    banner: ui.as_ref().and_then(|u| u.banner.clone()),
+                    has_logo: settings
+                        .asset(AssetKind::Logo)
+                        .await
+                        .map_err(|_| ())?
+                        .is_some(),
+                    has_favicon: settings
+                        .asset(AssetKind::Favicon)
+                        .await
+                        .map_err(|_| ())?
+                        .is_some(),
+                    default_language: ui.map_or_else(|| "en".to_owned(), |u| u.default_language),
+                    providers: sso
+                        .login_providers()
+                        .into_iter()
+                        .map(|p| LoginProviderView {
+                            id: p.id.to_string(),
+                            name: p.name,
+                            kind: p.kind.name().to_owned(),
+                        })
+                        .collect(),
+                    bootstrap_initialized: initialized,
+                    public_catalog: hub.is_some_and(|h| h.public_catalog),
+                    data_plane_base_url: data_plane_url,
+                })
+            }) as BoxFuture<'static, Result<UiConfigView, ()>>
+        }))
+    };
+    let ui_config_routes = litellm_api_http::ui_config::router(ui_config);
     let public_edge = edge.clone();
     let surfaces = auth_v1::router(AuthV1State {
-        sso: Arc::new(sso),
+        sso,
         local,
         sessions,
         edge: edge.clone(),
@@ -452,7 +512,8 @@ pub(crate) async fn build(
     .merge(playground_routes)
     .merge(settings_routes)
     .merge(budget_routes)
-    .merge(key_view_routes);
+    .merge(key_view_routes)
+    .merge(ui_config_routes);
     Ok(Identity {
         api,
         gate,
