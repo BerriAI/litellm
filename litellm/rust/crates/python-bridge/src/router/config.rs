@@ -13,6 +13,7 @@ use litellm_router_core::{
     mock::MockFailure,
     registry::IndexOverrides,
 };
+use litellm_router_types::RoutingStrategy;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -176,7 +177,7 @@ struct RequestSpec {
     disable_fallbacks: Option<bool>,
     router_weights: Option<Value>,
     pinned_deployment_id: Option<String>,
-    routing_strategy: Option<String>,
+    routing_strategy: Option<RoutingStrategy>,
     filter_tags: Option<bool>,
     /// `listed` or `healthy`: which pass-through pick the request makes.
     pass_through: Option<String>,

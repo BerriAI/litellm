@@ -18,10 +18,10 @@ use litellm_router_core::{Op, parse_model_name};
 use serde_json::{Map, Value};
 
 use crate::{
-    Ended, Error, Gateway, RequestId,
+    CallType, Ended, Error, Gateway, RequestId,
     error::ErrorFormat,
     headers::Routing,
-    hooks::{self, CallType, HeldStream, ServedBy},
+    hooks::{self, HeldStream, ServedBy},
     model_restamp::ReportedModel,
     record::{self, CallFailure, ErrorResponse},
     request,

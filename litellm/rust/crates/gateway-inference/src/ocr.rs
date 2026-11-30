@@ -13,9 +13,8 @@ use litellm_router_core::{Attempt, Op};
 use serde_json::{Map, Value};
 
 use crate::{
-    Checked, Error,
+    CallType, Checked, Error,
     error::ErrorFormat,
-    hooks::CallType,
     model_restamp::ReportedModel,
     record::Recorder,
     request::{InferenceBody, Upload},
