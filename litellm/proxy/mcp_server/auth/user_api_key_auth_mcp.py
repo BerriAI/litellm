@@ -894,6 +894,7 @@ class MCPRequestHandler:
                     path=request_route,
                     mcp_servers=mcp_servers,
                     client_ip=IPAddressUtils.get_mcp_client_ip(request),
+                    authorization_value=oauth2_headers["Authorization"],
                 )
             ):
                 validated_user_api_key_auth = await MCPRequestHandler.admit_forward_authorized_token_bearer(  # rebind-ok: one assignment per admission arm, like its siblings
@@ -902,6 +903,9 @@ class MCPRequestHandler:
                     targets=forward_authorized_targets,
                     request=request,
                     route=request_route,
+                    shared_route=not MCPRequestHandler._resolve_target_server_names(
+                        path=request_route, mcp_servers_header=mcp_servers
+                    ),
                 )
             elif oauth2_headers:
                 # Authorization on a non-delegated server: the bearer must be a real
@@ -1164,24 +1168,99 @@ class MCPRequestHandler:
         return UserAPIKeyAuth().model_copy(update={"mcp_forwards_caller_authorization": True})
 
     @staticmethod
+    def _unverified_jwt_payload(authorization_value: str) -> dict[str, object] | None:
+        import base64
+        import binascii
+        import json
+
+        from litellm.proxy.auth import jwt as proxy_jwt
+        from litellm.proxy.mcp_server.mcp_server_manager import LITELLM_VIRTUAL_KEY_PREFIX
+
+        token: Final = _normalize_caller_admission_credential(authorization_value)
+        if not token or token.startswith(LITELLM_VIRTUAL_KEY_PREFIX) or not proxy_jwt.is_jwt(token):
+            return None
+        parts: Final = token.split(".")
+        if len(parts) != 3:
+            return None
+        try:
+            padded: Final = parts[1] + "=" * (-len(parts[1]) % 4)
+            payload: Final = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+        except (ValueError, TypeError, binascii.Error, UnicodeError, RecursionError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    @staticmethod
+    def _unverified_jwt_audiences(authorization_value: str) -> frozenset[str]:
+        """Extract unverified ``aud`` values from a JWT solely for shared-``/mcp`` candidate selection.
+
+        Never trusted for authentication or authorization; every candidate still goes through
+        fail-closed cryptographic verification in ``admit_forward_authorized_token_bearer``.
+        """
+        payload: Final = MCPRequestHandler._unverified_jwt_payload(authorization_value)
+        if payload is None:
+            return frozenset()
+        raw_aud: Final = payload.get("aud")
+        if isinstance(raw_aud, str) and raw_aud.strip():
+            return frozenset((raw_aud.strip(),))
+        if isinstance(raw_aud, list):
+            return frozenset(item.strip() for item in raw_aud if isinstance(item, str) and item.strip())
+        return frozenset()
+
+    @staticmethod
     def _forward_authorized_token_targets(
-        path: str, mcp_servers: Sequence[str] | None, client_ip: str | None
+        path: str,
+        mcp_servers: Sequence[str] | None,
+        client_ip: str | None,
+        authorization_value: str | None = None,
     ) -> tuple[MCPServer, ...]:
         """Every server the request targets when ALL of them are ``oauth_delegate`` with
-        ``forward_authorized_token=True``, else ``()``."""
+        ``forward_authorized_token=True``, else ``()``.
+
+        On the shared ``/mcp`` route (no named server in path or ``x-mcp-servers``), selects the
+        registered ``forward_authorized_token=True`` servers whose ``accepted_audiences`` matches
+        the caller JWT's ``aud`` claim so full cryptographic verification runs only for those servers.
+        """
+        from litellm.proxy import proxy_server as proxy_server_module
         from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # manager imports this module
             global_mcp_server_manager,
             is_forward_authorized_token_server,
         )
 
-        servers: Final = tuple(
-            global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)
-            for name in MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers)
+        target_names: Final = MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers)
+        if target_names:
+            servers: Final = tuple(
+                global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip) for name in target_names
+            )
+            eligible: Final = tuple(
+                server for server in servers if server is not None and is_forward_authorized_token_server(server)
+            )
+            return eligible if servers and len(eligible) == len(servers) else ()
+
+        if not authorization_value:
+            return ()
+        payload: Final = MCPRequestHandler._unverified_jwt_payload(authorization_value)
+        if payload is None:
+            return ()
+        raw_issuer: Final[object] = payload.get("iss")
+        issuer: Final = raw_issuer if isinstance(raw_issuer, str) else None
+        if (
+            proxy_server_module.user_custom_auth is None
+            and proxy_server_module.litellm_jwtauth.get_virtual_key_claim_field(issuer) is not None
+        ):
+            return ()
+        token_audiences: Final = MCPRequestHandler._unverified_jwt_audiences(authorization_value)
+        if not token_audiences:
+            return ()
+        registry_servers: Final = global_mcp_server_manager.get_registry().values()
+        matched: Final = tuple(
+            server
+            for server in registry_servers
+            if is_forward_authorized_token_server(server)
+            and global_mcp_server_manager.is_server_accessible_from_ip(server, client_ip)
+            and server.accepted_audiences
+            and any(aud.strip() in token_audiences for aud in server.accepted_audiences if aud.strip())
         )
-        eligible: Final = tuple(
-            server for server in servers if server is not None and is_forward_authorized_token_server(server)
-        )
-        return eligible if servers and len(eligible) == len(servers) else ()
+        return matched
 
     _SCOPE_SEQUENCE_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
     _JWT_CLAIMS_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
@@ -1277,6 +1356,38 @@ class MCPRequestHandler:
                 )
 
     @staticmethod
+    def _select_shared_forward_server_ids(
+        targets: Sequence[MCPServer], claims: Mapping[object, object]
+    ) -> tuple[str, ...]:
+        verified_audiences: Final = MCPRequestHandler._extract_verified_jwt_audiences(claims)
+        aud_matched: Final = tuple(
+            server
+            for server in targets
+            if not server.accepted_audiences
+            or any(aud.strip() in verified_audiences for aud in server.accepted_audiences if aud.strip())
+        )
+        authorized_ids: Final[list[str]] = []  # mutable-ok: accumulates per-server scope checks
+        scope_errors: Final[list[HTTPException]] = []  # mutable-ok: preserves first scope denial
+        for server in aud_matched:
+            try:
+                MCPRequestHandler._enforce_required_scopes(server, claims)
+            except HTTPException as exc:
+                scope_errors.append(exc)
+                continue
+            authorized_ids.append(server.server_id)
+        if authorized_ids:
+            return tuple(authorized_ids)
+        if scope_errors:
+            raise scope_errors[0]
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": "invalid_token",
+                "error_description": "Token audience does not match any authorized MCP server.",
+            },
+        )
+
+    @staticmethod
     async def _maybe_run_custom_auth(
         request: Request,
         token: str,
@@ -1326,6 +1437,8 @@ class MCPRequestHandler:
         targets: Sequence[MCPServer],
         request: Request,
         route: str,
+        *,
+        shared_route: bool = False,
     ) -> UserAPIKeyAuth:
         """Fail-closed single-token JWT admission for ``oauth_delegate`` + ``forward_authorized_token=True``.
 
@@ -1432,7 +1545,7 @@ class MCPRequestHandler:
         has_unset_audience_target: Final = any(
             not any(aud.strip() for aud in (server.accepted_audiences or ())) for server in targets
         )
-        if audience_override is not None and has_unset_audience_target:
+        if not shared_route and audience_override is not None and has_unset_audience_target:
             # Mixed-target request (some servers set accepted_audiences, others inherit
             # the proxy's global/per-issuer audience policy): verify the inherited policy
             # too so adding a custom-audience target never weakens audience checks for
@@ -1456,9 +1569,15 @@ class MCPRequestHandler:
                     ),
                 },
             )
-        MCPRequestHandler._enforce_target_audiences(targets, claims)
-        for server in targets:
-            MCPRequestHandler._enforce_required_scopes(server, claims)
+        if not shared_route:
+            MCPRequestHandler._enforce_target_audiences(targets, claims)
+            for server in targets:
+                MCPRequestHandler._enforce_required_scopes(server, claims)
+        forward_ids: Final[tuple[str, ...]] = (
+            MCPRequestHandler._select_shared_forward_server_ids(targets, claims)
+            if shared_route
+            else tuple(s.server_id for s in targets)
+        )
         if custom_auth_result is not None:
             auth = await user_api_key_auth_module.custom_auth_identity(
                 custom_auth_result, request, request_data, route, getattr(request.state, "parent_otel_span", None)
@@ -1483,7 +1602,7 @@ class MCPRequestHandler:
         finalized: Final = final_auth.model_copy(
             update={
                 "mcp_forwards_caller_authorization": True,
-                "mcp_authorized_forward_server_ids": tuple(s.server_id for s in targets),
+                "mcp_authorized_forward_server_ids": forward_ids,
             }
         )
         user_api_key_auth_module.REQUEST_AUTH.set(finalized)
