@@ -8,7 +8,7 @@ use litellm_auth::{InputSource, Sourced};
 use litellm_auth_azure::{AzureAuthInputs, SECRET_NAMES as AZURE_AUTH_SECRET_NAMES};
 use litellm_core_utils::{call_arguments::CallArguments, url_utils::ApiUrl};
 use litellm_llms_types::serde_compat::FiniteF64;
-use litellm_python_compat::pydantic::LaxI64;
+use litellm_python_compat::pydantic::ValidatedI64;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -174,7 +174,7 @@ struct AzureDocumentIntelligenceAnalyzeResult {
 #[derive(Clone, Debug, Deserialize)]
 struct AzureDocumentIntelligencePage {
     #[serde(rename = "pageNumber")]
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pub page_number: Option<i64>,
     #[serde_as(deserialize_as = "Option<FiniteF64>")]
     pub width: Option<f64>,

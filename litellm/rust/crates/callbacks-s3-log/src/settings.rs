@@ -122,11 +122,11 @@ fn is_blank(value: &Value) -> bool {
 }
 
 pub fn lax_bool(value: &Value) -> Option<bool> {
-    pydantic::lax_bool(&python(value))
+    pydantic::validate_bool(&python(value))
 }
 
 pub fn lax_int(value: &Value) -> Option<i128> {
-    pydantic::lax_int(&python(value)).map(|number| {
+    pydantic::validate_int(&python(value)).map(|number| {
         i128::try_from(&number).unwrap_or(if number < BigInt::from(0) {
             i128::MIN
         } else {

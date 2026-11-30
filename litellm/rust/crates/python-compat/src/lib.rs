@@ -15,7 +15,7 @@
 //! | [`safe_json`] | LiteLLM's `safe_json_structure(value)` and `safe_dumps(value)` |
 //! | [`scalar`] | `str(value)` and number comparison of request values whose wide numbers, `NaN` and `Infinity` arrive as raw-JSON marked strings |
 //! | [`pystr`] | `len(text)` and `text[start:end]` over code points |
-//! | [`number`] | `int(text)`, `float(text)`, `int(value)` and `float(value)` of loaded values, `sum(floats)`, `int(seconds)` as a `Duration`, and `str()` of an `int` or `float` |
+//! | [`number`] | `int(text)`, `float(text)`, `int(float(text))`, `int(value)` and `float(value)` of loaded values, `sum(floats)`, `int(seconds)` as a `Duration`, and `str()` of an `int` or `float` |
 //! | [`format`] | `format(value, f".{precision}f")` and `format(value, f".{precision}%")` |
 //! | [`unicode`] | `str.isspace()`, `unicodedata.category()` and `unicodedata.decimal()` for one character, the digits `int()` and `float()` read, whether `str.encode("latin-1")` succeeds, and `bytes.decode("latin-1")` |
 //! | [`pydantic`] | `TypeAdapter(bool)`, `TypeAdapter(int)` and `TypeAdapter(float)` lax validation |
