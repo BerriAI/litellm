@@ -28,7 +28,7 @@ fn build_vsix(case: &str, test: &str) -> Option<std::path::PathBuf> {
     let out = Command::new("sh")
         .arg(SCRIPT)
         .current_dir(repo_path("."))
-        .env("LITELLM_VSIX_OUT", &out_dir)
+        .arg(&out_dir)
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -52,13 +52,18 @@ fn unzip(args: &[&str], vsix: &std::path::Path, entry: Option<&str>) -> String {
         command.arg(entry);
     }
     let out = command.stdin(Stdio::null()).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 #[test]
 fn package_script_builds_a_vsix_whose_manifest_matches_package_json() {
-    let test = "client::vscode_package::package_script_builds_a_vsix_whose_manifest_matches_package_json";
+    let test =
+        "client::vscode_package::package_script_builds_a_vsix_whose_manifest_matches_package_json";
     let Some(vsix) = build_vsix("client_vscode_package_manifest", test) else {
         return;
     };
@@ -66,7 +71,10 @@ fn package_script_builds_a_vsix_whose_manifest_matches_package_json() {
         serde_json::from_str(&unzip(&["-p"], &vsix, Some("extension/package.json"))).unwrap();
     let source = read_json(&format!("{EXTENSION_DIR}/package.json"));
     for field in ["name", "version", "publisher", "license"] {
-        assert_eq!(packaged[field], source[field], "`{field}` differs in the vsix");
+        assert_eq!(
+            packaged[field], source[field],
+            "`{field}` differs in the vsix"
+        );
     }
     assert_eq!(packaged["engines"]["vscode"], source["engines"]["vscode"]);
     assert_eq!(packaged["main"], source["main"]);
@@ -92,7 +100,10 @@ fn vsix_contains_no_source_maps_tests_or_node_modules_secrets() {
         return;
     };
     let listing = unzip(&["-Z1"], &vsix, None);
-    let entries: Vec<&str> = listing.lines().filter(|line| !line.ends_with('/')).collect();
+    let entries: Vec<&str> = listing
+        .lines()
+        .filter(|line| !line.ends_with('/'))
+        .collect();
     assert!(entries.contains(&"extension/package.json"));
     for entry in entries {
         assert!(is_declared_content(entry), "the vsix contains `{entry}`");
@@ -106,4 +117,25 @@ fn script_does_not_publish() {
         assert!(!script.contains(command), "package.sh runs `{command}`");
     }
     assert!(script.contains("npm ci --ignore-scripts"));
+}
+
+#[test]
+fn vsce_is_an_exact_locked_dev_dependency() {
+    let manifest = read_json(&format!("{EXTENSION_DIR}/package.json"));
+    let version = manifest["devDependencies"]["@vscode/vsce"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.'),
+        "@vscode/vsce must be pinned to an exact stable version, found `{version}`"
+    );
+    let lock = read_json(&format!("{EXTENSION_DIR}/package-lock.json"));
+    let entry = &lock["packages"]["node_modules/@vscode/vsce"];
+    assert_eq!(entry["version"].as_str(), Some(version));
+    assert!(
+        entry["integrity"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("sha512-"))
+    );
+    assert_eq!(entry["dev"], serde_json::Value::Bool(true));
 }
