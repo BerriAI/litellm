@@ -17648,7 +17648,7 @@
         "sendEmail": {
           "label": "通过邮件将密钥发送给每位成员",
           "noEmailTitle_other": "{{count}} 位成员在此团队中没有邮箱地址",
-          "noEmailDescription": "在此为他们创建的密钥无法通过邮件发送，需要您自行转交。"
+          "noEmailDescription": "在此为他们创建的密钥无法通过邮件发送。请先取消并在内部用户页面添加他们的邮箱，或继续并自行转交密钥。"
         }
       },
       "results": {

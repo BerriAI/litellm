@@ -17649,7 +17649,7 @@
           "label": "Email each member their key",
           "noEmailTitle_one": "{{count}} member has no email address on this team",
           "noEmailTitle_other": "{{count}} members have no email address on this team",
-          "noEmailDescription": "A key created for them here cannot be emailed. You will need to give it to them yourself."
+          "noEmailDescription": "A key created for them here cannot be emailed. Cancel and add their email on the Internal Users page first, or continue and give them the key yourself."
         }
       },
       "results": {
