@@ -65,11 +65,11 @@ impl RouterHost for SleepingHost {
         Ok(candidates)
     }
 
-    async fn pre_route(&self, ask: &PreRoute<'_>) -> Result<Option<PreRouted>, Error> {
+    async fn pre_route(&self, pre_route: &PreRoute<'_>) -> Result<Option<PreRouted>, Error> {
         Ok(self
             .pre_routes
             .as_ref()
-            .filter(|(name, _)| *name == ask.name)
+            .filter(|(name, _)| *name == pre_route.name)
             .map(|(_, routed)| routed.clone()))
     }
 

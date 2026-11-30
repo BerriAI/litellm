@@ -21,8 +21,8 @@ use std::{
 };
 
 use litellm_router_core::{
-    Attempt, AttemptError, AttemptFailure, Blocked, BuildAsk, BuildPath, Built, CallbackFiltered,
-    Deployment, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
+    Attempt, AttemptError, AttemptFailure, Blocked, BuildPath, Built, CallbackFiltered, Deployment,
+    DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
     Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost, RouterResponse, RoutingContext,
     SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts, UsageWindow,
     build::BuiltDeployment, health::CooldownValue, host::ModelInfoLookup,
@@ -1140,7 +1140,7 @@ impl RegistryHost for PythonRouterHost {
         Ok(values)
     }
 
-    async fn validate(&self, build: &BuildAsk<'_>) -> Result<Built, Error> {
+    async fn validate(&self, build: &DeploymentBuildCall<'_>) -> Result<Built, Error> {
         let HostCallResponse::Validated(built) =
             call_host(build_host_call(StepKind::Validate, build, None)).await
         else {
@@ -1149,7 +1149,7 @@ impl RegistryHost for PythonRouterHost {
         Ok(built)
     }
 
-    async fn provider(&self, build: &BuildAsk<'_>) -> Result<Provided, Error> {
+    async fn provider(&self, build: &DeploymentBuildCall<'_>) -> Result<Provided, Error> {
         let HostCallResponse::Provided(provided) =
             call_host(build_host_call(StepKind::Provider, build, None)).await
         else {
@@ -1158,7 +1158,11 @@ impl RegistryHost for PythonRouterHost {
         Ok(provided)
     }
 
-    async fn added(&self, build: &BuildAsk<'_>, provider: Option<&str>) -> Result<Built, Error> {
+    async fn added(
+        &self,
+        build: &DeploymentBuildCall<'_>,
+        provider: Option<&str>,
+    ) -> Result<Built, Error> {
         let HostCallResponse::Added(built) =
             call_host(build_host_call(StepKind::Added, build, provider)).await
         else {
@@ -1177,7 +1181,11 @@ impl RegistryHost for PythonRouterHost {
     }
 }
 
-fn build_host_call(kind: StepKind, build: &BuildAsk<'_>, provider: Option<&str>) -> HostCall {
+fn build_host_call(
+    kind: StepKind,
+    build: &DeploymentBuildCall<'_>,
+    provider: Option<&str>,
+) -> HostCall {
     HostCall::Build {
         kind,
         path: build.path,

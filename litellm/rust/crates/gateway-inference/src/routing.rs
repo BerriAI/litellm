@@ -14,7 +14,7 @@ use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
     AuthzDenial, Rows, StoredKey,
-    authz::{self, Layer, ModelAsk},
+    authz::{self, Layer, RequestedModel},
     body::Credentials,
     record::Record,
 };
@@ -208,12 +208,12 @@ pub fn reaches<'a>(
     let access_groups: Vec<String> = resolve::model_access_groups(&registry, name, team_id)
         .into_iter()
         .collect();
-    let ask = ModelAsk {
+    let requested = RequestedModel {
         name,
         candidates: &authz::candidates(name, registry.alias_of(name)),
         access_groups: &access_groups,
     };
-    authz::authorize(layers, &ask)
+    authz::authorize(layers, &requested)
 }
 
 fn retry_after(headers: &[(String, String)]) -> Option<Duration> {

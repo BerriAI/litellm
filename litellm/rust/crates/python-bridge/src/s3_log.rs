@@ -18,7 +18,7 @@ struct PythonHost {
 }
 
 impl PythonHost {
-    fn ask<T>(
+    fn call_host<T>(
         &self,
         method: &str,
         argument: Option<&str>,
@@ -53,7 +53,7 @@ impl Host for PythonHost {
     }
 
     fn web_identity_token(&self, reference: &str) -> Result<String, String> {
-        self.ask("web_identity_token", Some(reference), |answer| {
+        self.call_host("web_identity_token", Some(reference), |answer| {
             answer.extract::<String>()
         })
     }

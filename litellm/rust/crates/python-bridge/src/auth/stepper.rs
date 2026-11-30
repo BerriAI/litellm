@@ -51,9 +51,9 @@ impl<Y, C> Stepper<Y, C> {
             )),
             Poll::Ready(Err(error)) => Err(PyRuntimeError::new_err(error.to_string())),
             Poll::Ready(Ok(CoroutineState::Complete(outcome))) => Ok(Err(outcome)),
-            Poll::Ready(Ok(CoroutineState::Yielded(ask))) => {
-                let step = describe(&ask);
-                state.pending = Some(ask);
+            Poll::Ready(Ok(CoroutineState::Yielded(host_call))) => {
+                let step = describe(&host_call);
+                state.pending = Some(host_call);
                 Ok(Ok(step))
             }
         }

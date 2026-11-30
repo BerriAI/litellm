@@ -37,7 +37,7 @@ These are target invariants. Where the code still lags them, the Notion page lis
 - The role is derived here, by `Caller::role`. Admin is a role and never a kind of credential, so a host never reads it off how the caller authenticated or off a permission it holds
 - A key's id is the hash its row is stored under, `Caller::hash`, read from the `KeyRecord` the host's key row keeps through `StoredKey`. The key path refuses a key whose record has none, so a caller that is a key always has one and only the master key has none. It is never the hash of the token the request presented, which a key a JWT maps to does not have
 - For access, the host supplies the layers it read (the key's, the team's and so on) and the core decides. A host that did not read a layer a key has must have declined that key at authentication, so no decision is ever made on a layer that is missing
-  - `authz::authorize` in `authz/models/` is the one model rule, and `authz/AGENTS.md` holds its invariants. It takes each list as a `Layer` named by the row that holds it, with the `ModelAsk` the host resolved the name to, and a request has to be reached by every layer. No layer, as the master key has, reaches every model
+  - `authz::authorize` in `authz/models/` is the one model rule, and `authz/AGENTS.md` holds its invariants. It takes each list as a `Layer` named by the row that holds it, with the `RequestedModel` the host resolved the name to, and a request has to be reached by every layer. No layer, as the master key has, reaches every model
   - A route never names a row type and never compares a list itself
 
 ## No Python semantics
@@ -75,12 +75,12 @@ These are target invariants. Where the code still lags them, the Notion page lis
   - The row rebuilds (`with_team`, `with_temp_budget`, the end-user limits `db_key` stamps) are pure rules the host still runs, because the core cannot write a row. Nothing Python-owned blocks them. Each becomes facts the core returns beside the row, which the host applies once in `host/identity.py`
   - The UI and `lite login` session keys are Python's whole. `ui_key` decodes one and refreshes a `lite login` key's grants from its user's and team's current rows, and a denial there is the proxy's own exception, which passes through like a host failure. They move to Rust as their own credential path, not as part of `key/`
 - When a host-owned step's TODO lands and the core decides it, its trait method goes too, together with everything listed below
-- When the bridge answers a read or write natively, the trait method stays, since every host still has to answer it. Only the Python side goes: its `RustAuthStep`, its bridge `Ask`, and its `answer.py` case and `PythonAuthHost` method, all in `litellm/proxy/auth/host/`
+- When the bridge answers a read or write natively, the trait method stays, since every host still has to answer it. Only the Python side goes: its `RustAuthStep`, its bridge `AuthHostCall`, and its `answer.py` case and `PythonAuthHost` method, all in `litellm/proxy/auth/host/`
 - So the trait shrinks only by decisions, while the Python host shrinks by both. It reaches `custom_validate` alone only once every Prisma query has ported and `user_api_key_cache` has moved to Rust. Until then the reads that are left stay Python answers, and nothing schedules those ports
 
 ## Request body check
 
-- `body::check` decides whether a caller's request body may reach a handler, a port of Python's `is_request_body_safe`. It is pure. The caller hands in everything it decides on, the way `authz::authorize` takes a `ModelAsk`
+- `body::check` decides whether a caller's request body may reach a handler, a port of Python's `is_request_body_safe`. It is pure. The caller hands in everything it decides on, the way `authz::authorize` takes a `RequestedModel`
 - A caller runs it in three steps
   - `body::needs` names what the body can reach: the model names (its model, the route's, every fallback target the body names) and every `litellm_credential_name` it carries. It walks the body as `check` does with every override granted, so it lists everything a check on the real data can read before it stops
   - The caller resolves the model names to a `Reachable`, the deployments of each group they reach through aliases, the router's fallbacks (`Router::fallback_model_names` in router-core) and the groups each deployment found routes under, and reads the credentials with `body::credentials`, which asks `AuthHost::credential`, a store port

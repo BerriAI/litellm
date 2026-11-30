@@ -3,7 +3,7 @@
 
 /// The model a request asks for.
 #[derive(Clone, Copy, Debug)]
-pub struct ModelAsk<'a> {
+pub struct RequestedModel<'a> {
     /// The name as the request spells it, which a denial quotes back.
     pub name: &'a str,
     /// Every name a list may grant the model under, the request's own first, as

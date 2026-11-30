@@ -144,9 +144,9 @@ pub use crate::{
     error::{AttemptError, ConfigError, Error, FailureKind, RaisedAt, RaisedBy, Refused},
     health::{Clock, Health, Outcome, SystemClock},
     host::{
-        Attempt, AttemptFailure, Blocked, BuildAsk, BuildPath, Built, CallError, CallbackFiltered,
-        Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost, RouterRequest,
-        RoutingContext, SecretAt, SecretRef, SelectStage, Served,
+        Attempt, AttemptFailure, Blocked, BuildPath, Built, CallError, CallbackFiltered,
+        DeploymentBuildCall, Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost,
+        RouterRequest, RoutingContext, SecretAt, SecretRef, SelectStage, Served,
     },
     outcome::{OutcomeCallbacks, OutcomeWrite},
     prerouting::{PreRoute, PreRouted},

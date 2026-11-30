@@ -27,13 +27,13 @@ impl<Y> Co<Y> {
         Self { yields }
     }
 
-    /// Yields the value `ask` builds around a fresh [`Reply`] and waits for its answer.
-    pub async fn yield_<A>(&self, ask: impl FnOnce(Reply<A>) -> Y) -> Result<A, Abandoned> {
+    /// Yields the value `call` builds around a fresh [`Reply`] and waits for its answer.
+    pub async fn yield_<A>(&self, call: impl FnOnce(Reply<A>) -> Y) -> Result<A, Abandoned> {
         let (reply, answer) = reply();
         let outstanding = reply.outstanding();
         self.yields
             .send(Request {
-                value: ask(reply),
+                value: call(reply),
                 outstanding,
             })
             .map_err(|_| Abandoned)?;
