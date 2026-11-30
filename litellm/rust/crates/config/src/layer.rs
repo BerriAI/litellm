@@ -13,10 +13,14 @@
 //! once when `litellm` is imported, before the config's `environment_variables` are exported, so a
 //! timeout the config exports times nothing out there.
 //!
-//! The proxy differs in two places, and neither is kept. It reads some of the `LITELLM_<KEY>`
-//! variables only when it starts too, where the variable here is read from whatever `environment`
-//! is given. It reads each flag variable by a rule of its own, one of which takes any word as on,
-//! where a word that is no flag leaves the key unset here.
+//! The proxy's environment handling differs in two places, and neither is kept. It reads some of
+//! the `LITELLM_<KEY>` variables only when it starts too, where the variable here is read from
+//! whatever `environment` is given. It reads each flag variable by a rule of its own, one of which
+//! takes any word as on, where a word that is no flag leaves the key unset here.
+//!
+//! `include_cost_in_streaming_usage` also uses `lax_bool` for config values. The Python proxy's
+//! stream-cost helper tests the value it loaded for truthiness, so a quoted `"false"` enables it
+//! there but is false here.
 
 use std::collections::BTreeMap;
 
@@ -321,6 +325,13 @@ mod tests {
         "litellm_settings:\n  include_cost_in_streaming_usage: true\n",
         Some("false"),
         Some(true),
+        None,
+        None
+    )]
+    #[case::quoted_false_is_off(
+        "litellm_settings:\n  include_cost_in_streaming_usage: \"false\"\n",
+        None,
+        Some(false),
         None,
         None
     )]
