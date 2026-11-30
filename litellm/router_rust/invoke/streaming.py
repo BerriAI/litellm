@@ -1077,7 +1077,11 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                 slot.close()
             committed: Final = bool(
                 not e.is_pre_first_chunk
-                and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
+                and (
+                    e.generated_content
+                    or _stream_chunks_have_generated_content(model_response.chunks)
+                    or e.received_message_start
+                )
             )
             cut_deployment_id: Final = (get_hidden_params(model_response) or {}).get("model_id")
             if committed and not _mid_stream_continuation_eligible(attempt, e, cut_deployment_id):
@@ -1160,7 +1164,11 @@ def wrap_chat_stream_sync(
             )
             if attempt.request.get("disable_fallbacks") is True or (
                 not e.is_pre_first_chunk
-                and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
+                and (
+                    e.generated_content
+                    or _stream_chunks_have_generated_content(model_response.chunks)
+                    or e.received_message_start
+                )
             ):
                 _raise_original_mid_stream_error(e)
             trigger: Final = _fallback_trigger(e, (litellm_exceptions.ContextWindowExceededError,))

@@ -3235,6 +3235,7 @@ class CustomStreamWrapper:
                 generated_content=self.response_uptil_now,
                 is_pre_first_chunk=is_pre_first_chunk,
                 emitted_disqualifying_content=self._emitted_disqualifying_content or e.emitted_disqualifying_content,
+                received_message_start=self.received_message_start,
             )
 
         # Map to OpenAI exception format. Some providers' mappers (e.g.
@@ -3290,6 +3291,7 @@ class CustomStreamWrapper:
             generated_content=self.response_uptil_now,
             is_pre_first_chunk=is_pre_first_chunk,
             emitted_disqualifying_content=self._emitted_disqualifying_content,
+            received_message_start=self.received_message_start,
         )
 
     @staticmethod

@@ -6407,6 +6407,7 @@ async def test_anthropic_message_start_then_error_is_post_first_chunk(sync_mode:
         f"First chunk is not the message_start chunk: {received[0]}"
     )
     assert excinfo.value.is_pre_first_chunk is False
+    assert excinfo.value.received_message_start is True
     assert isinstance(excinfo.value.original_exception, litellm.InternalServerError)
     assert wrapper.received_message_start is True
     assert wrapper.sent_first_chunk is False
@@ -6435,26 +6436,26 @@ async def test_anthropic_content_then_error_is_post_first_chunk(sync_mode: bool)
 
 
 @pytest.mark.asyncio
-async def test_router_anthropic_message_start_then_error_requests_upstream_once():
+async def test_router_anthropic_message_start_then_error_never_falls_back():
     """Regression test for https://github.com/BerriAI/litellm/issues/55033
 
-    At the router level, a start-then-error stream must reach the upstream
-    exactly once: the `message_start` the upstream already sent means the
-    request was accepted, so no retry may re-issue it. The upstream here is
-    a loopback server because litellm builds its httpx client with an
-    explicit transport, which respx does not intercept.
+    At the router level, a start-then-error stream must reach the primary
+    upstream exactly once and never fall back: the `message_start` the
+    primary already sent means the request was accepted, so re-issuing it
+    on another deployment would duplicate an accepted request. Both
+    upstreams are scripted in-process through an injected httpx transport,
+    so the test binds no socket.
     """
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
     from litellm import Router
     from litellm.litellm_core_utils.add_retry_fallback_headers import (
         get_hidden_params_dict,
     )
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
     def _sse(event: str, payload: dict) -> bytes:
         return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
 
-    body = b"".join(
+    primary_body = b"".join(
         [
             _sse(
                 "message_start",
@@ -6480,66 +6481,103 @@ async def test_router_anthropic_message_start_then_error_requests_upstream_once(
             ),
         ]
     )
-
-    class _CountingUpstream(BaseHTTPRequestHandler):
-        requests_seen = 0
-
-        def do_POST(self):
-            type(self).requests_seen += 1
-            length = int(self.headers.get("Content-Length", 0))
-            self.rfile.read(length)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.end_headers()
-            self.wfile.write(body)
-            self.wfile.flush()
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _CountingUpstream)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        router = Router(
-            model_list=[
+    fallback_body = b"".join(
+        [
+            _sse(
+                "message_start",
                 {
-                    "model_name": "claude-sonnet-4-5",
-                    "litellm_params": {
-                        "model": "anthropic/claude-sonnet-4-5",
-                        "api_base": f"http://127.0.0.1:{port}",
-                        "api_key": "test-key",
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_02",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-haiku-4-5-20251001",
+                        "content": [],
+                        "stop_reason": None,
+                        "usage": {"input_tokens": 10, "output_tokens": 1},
                     },
-                }
-            ]
+                },
+            ),
+            _sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            ),
+            _sse(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "fallback hi"},
+                },
+            ),
+            _sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            _sse(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": 2},
+                },
+            ),
+            _sse("message_stop", {"type": "message_stop"}),
+        ]
+    )
+
+    requests_seen: dict[str, int] = {"primary": 0, "fallback": 0}
+
+    def _upstream(request: httpx.Request) -> httpx.Response:
+        upstream = "primary" if "primary" in request.url.host else "fallback"
+        requests_seen[upstream] += 1
+        body = primary_body if upstream == "primary" else fallback_body
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "claude-sonnet-4-5",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-5",
+                    "api_base": "http://primary.test",
+                    "api_key": "test-key",
+                },
+            },
+            {
+                "model_name": "claude-fallback",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-5",
+                    "api_base": "http://fallback.test",
+                    "api_key": "test-key",
+                },
+            },
+        ],
+        fallbacks=[{"claude-sonnet-4-5": ["claude-fallback"]}],
+    )
+
+    received = []
+
+    async def _collect_response() -> None:
+        response = await router.acompletion(
+            model="claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "Hi"}],
+            max_tokens=16,
+            stream=True,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(_upstream)),
         )
+        async for chunk in response:
+            received.append(chunk)
 
-        received = []
+    with pytest.raises(litellm.InternalServerError):
+        await _collect_response()
 
-        async def _collect_response() -> None:
-            response = await router.acompletion(
-                model="claude-sonnet-4-5",
-                messages=[{"role": "user", "content": "Hi"}],
-                max_tokens=16,
-                stream=True,
-            )
-            async for chunk in response:
-                received.append(chunk)
-
-        with pytest.raises(litellm.InternalServerError):
-            await _collect_response()
-
-        assert _CountingUpstream.requests_seen == 1, (
-            f"Upstream was hit {_CountingUpstream.requests_seen} times"
-        )
-        assert len(received) == 1, f"Expected the message_start chunk first, got {received}"
-        assert get_hidden_params_dict(received[0]).get("anthropic_message_start") is True, (
-            f"First chunk is not the message_start chunk: {received[0]}"
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
+    assert requests_seen == {"primary": 1, "fallback": 0}, f"Upstreams were hit {requests_seen}"
+    assert len(received) == 1, f"Expected the message_start chunk first, got {received}"
+    assert get_hidden_params_dict(received[0]).get("anthropic_message_start") is True, (
+        f"First chunk is not the message_start chunk: {received[0]}"
+    )
 
 
 _BRIDGED_MODEL: Final = "gpt-6.1-sol"

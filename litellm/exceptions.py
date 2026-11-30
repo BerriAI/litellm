@@ -1351,6 +1351,7 @@ class MidStreamFallbackError(ServiceUnavailableError):
         generated_content: str = "",
         is_pre_first_chunk: bool = False,
         emitted_disqualifying_content: bool = False,
+        received_message_start: bool = False,
     ):
         original_status: Final[object] = getattr(original_exception, "status_code", None)
         self.status_code = _status_code_int(original_status) if original_status is not None else 503
@@ -1367,6 +1368,7 @@ class MidStreamFallbackError(ServiceUnavailableError):
         self.generated_content = generated_content
         self.is_pre_first_chunk = is_pre_first_chunk
         self.emitted_disqualifying_content = emitted_disqualifying_content
+        self.received_message_start = received_message_start
 
         # Create a response if one wasn't provided
         if response is None:
