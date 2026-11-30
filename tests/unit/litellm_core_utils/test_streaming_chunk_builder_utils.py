@@ -3111,22 +3111,22 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
     from litellm.cost_calculator import completion_cost
     from litellm.types.utils import Choices, Message, ModelResponse
 
-    attempt = {"type": "message", "input_tokens": 1000, "output_tokens": 0}
+    attempt: Final = {"type": "message", "input_tokens": 1000, "output_tokens": 0}
 
-    def _refusal_cost(iterations):
-        usage = Usage(completion_tokens=0, prompt_tokens=1000 * len(iterations), total_tokens=1000 * len(iterations))
+    def _refusal_cost(iterations: list[dict[str, object]]) -> float:
+        usage: Final = Usage(completion_tokens=0, prompt_tokens=1000 * len(iterations), total_tokens=1000 * len(iterations))
         usage.iterations = iterations
-        chunk = ModelResponseStream(
+        chunk: Final = ModelResponseStream(
             id="chatcmpl-1",
             created=1745513206,
             model="claude-opus-4-8",
             choices=[StreamingChoices(finish_reason="content_filter", index=0, delta=Delta(content=None))],
             usage=usage,
         )
-        assembled = ChunkProcessor(chunks=[chunk]).calculate_usage(
+        assembled: Final = ChunkProcessor(chunks=[chunk]).calculate_usage(
             chunks=[chunk], model="claude-opus-4-8", completion_output=""
         )
-        response = ModelResponse(
+        response: Final = ModelResponse(
             model="claude-opus-4-8",
             choices=[
                 Choices(
