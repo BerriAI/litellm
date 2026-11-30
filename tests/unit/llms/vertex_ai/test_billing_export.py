@@ -111,6 +111,11 @@ async def test_a_table_that_is_not_a_plain_name_is_refused_before_any_request(ta
         (_rows(("2026-09-20", "EUR", "3"), ("2026-09-20", "USD", "4")), "the bill is in EUR"),
         ({"jobComplete": False}, "did not finish"),
         ({**_rows(("2026-09-20", "USD", "3")), "pageToken": "next"}, "more rows than one page"),
+        (
+            {"jobComplete": True, "errors": [{"reason": "accessDenied", "message": "no table access"}]},
+            "no table access",
+        ),
+        ({**_rows(("2026-09-20", "USD", "3")), "errors": [{"reason": "resourcesExceeded"}]}, "reported errors"),
         (_rows(("2026-09-20", "USD", "NaN")), "unexpected response shape"),
         (_rows(("not-a-day", "USD", "3")), "unexpected response shape"),
         ({"rows": [{"f": [{"v": "2026-09-20"}]}], "jobComplete": True}, "unexpected response shape"),

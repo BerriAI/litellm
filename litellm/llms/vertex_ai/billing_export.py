@@ -51,10 +51,17 @@ class _Row(LiteLLMBaseModel):
     f: tuple[_Cell, _Cell, _Cell]
 
 
+class _JobError(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    message: str = "no message"
+
+
 class _QueryResponse(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     job_complete: bool = Field(alias="jobComplete")
+    errors: tuple[_JobError, ...] = ()
     rows: tuple[_Row, ...] = ()
     page_token: str | None = Field(None, alias="pageToken")
 
@@ -116,6 +123,10 @@ def _query(
 def _daily_costs(response: _QueryResponse) -> Mapping[str, float] | GcpBillingExportRequestFailed:
     if not response.job_complete:
         return GcpBillingExportRequestFailed(f"the query did not finish within {GCP_BILLING_QUERY_TIMEOUT_MS} ms")
+    if response.errors:
+        return GcpBillingExportRequestFailed(
+            f"the query reported errors: {'; '.join(error.message for error in response.errors)}"
+        )
     if response.page_token:
         return GcpBillingExportRequestFailed("the query returned more rows than one page holds")
     try:
