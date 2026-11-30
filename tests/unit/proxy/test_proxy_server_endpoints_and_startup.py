@@ -16725,6 +16725,7 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
         call(api_provider="openai", capture_rate=None),
         call(api_provider="bedrock", capture_rate=None),
         call(api_provider="azure", capture_rate=None),
+        call(api_provider="vertex_ai", capture_rate=None),
     ]
 
 
