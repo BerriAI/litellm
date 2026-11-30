@@ -146,7 +146,10 @@ class UpstashSemanticCache(RedisSemanticCache):
             self._record_similarity(kwargs.get("metadata"), similarity)
             if match_id is None:
                 return None
-            return self._get_cache_logic(self.sync_client.get(f"{index}:{match_id}"))
+            cached_response: Final = self.sync_client.get(f"{index}:{match_id}")
+            if cached_response is None:
+                self.sync_client.vector.index(index).delete(match_id)
+            return self._get_cache_logic(cached_response)
         except Exception as e:  # noqa: BLE001  # a cache failure must not fail the request
             print_verbose(f"Error in Upstash semantic-cache get_cache: {e}")
             self._record_similarity(kwargs.get("metadata"), 0.0)
@@ -190,7 +193,10 @@ class UpstashSemanticCache(RedisSemanticCache):
             self._record_similarity(kwargs.get("metadata"), similarity)
             if match_id is None:
                 return None
-            return self._get_cache_logic(await self.async_client.get(f"{index}:{match_id}"))
+            cached_response: Final = await self.async_client.get(f"{index}:{match_id}")
+            if cached_response is None:
+                await self.async_client.vector.index(index).delete(match_id)
+            return self._get_cache_logic(cached_response)
         except Exception as e:  # noqa: BLE001  # a cache failure must not fail the request
             print_verbose(f"Error in async Upstash semantic-cache get_cache: {e}")
             self._record_similarity(kwargs.get("metadata"), 0.0)

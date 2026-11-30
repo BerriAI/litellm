@@ -29,6 +29,9 @@ class _FakeUpstash:
         if name not in self.indexes:
             raise RuntimeError(f"ERR Index {name} is not found")
         query = struct.unpack(f"<{len(vector) // 4}f", vector)
+        # Measured against a live Upstash Redis COSINE index on 2026-11-30: orthogonal vectors
+        # score 0.5 and opposite vectors 0.0, i.e. score = (1 + cosine) / 2.
+        # https://upstash.com/docs/redis/commands/vector/vector-query only promises a 0..1 range.
         matches = sorted(
             (
                 VectorQueryResult(id=id, score=(1 + _cosine(query, stored)) / 2)
@@ -50,7 +53,8 @@ class _FakeUpstash:
     def sync_client(self):
         client = MagicMock()
         client.vector.index.side_effect = lambda name: MagicMock(
-            query=lambda vector, top_k: self.query(name, vector, top_k)
+            query=lambda vector, top_k: self.query(name, vector, top_k),
+            delete=lambda id: self.indexes[name].pop(id),
         )
         client.get.side_effect = self.values.get
         client.pipeline.side_effect = self._pipeline
@@ -59,7 +63,8 @@ class _FakeUpstash:
     def async_client(self):
         client = MagicMock()
         client.vector.index.side_effect = lambda name: MagicMock(
-            query=AsyncMock(side_effect=lambda vector, top_k: self.query(name, vector, top_k))
+            query=AsyncMock(side_effect=lambda vector, top_k: self.query(name, vector, top_k)),
+            delete=AsyncMock(side_effect=lambda id: self.indexes[name].pop(id)),
         )
         client.get = AsyncMock(side_effect=self.values.get)
         client.pipeline.side_effect = lambda: self._pipeline(exec_mock=AsyncMock)
@@ -174,6 +179,19 @@ def test_ttl_expires_the_response_and_the_scope_index():
 
     scope_index = cache._scope_index("scope")
     assert fake.ttls == {scope_index: 60, f"{scope_index}:{cache._prompt_id(PROMPT[0]['content'])}": 60}
+
+
+def test_expired_response_is_a_miss_and_lets_a_live_neighbor_match_next_time():
+    fake = _FakeUpstash()
+    cache = _make_cache(fake, EMBEDDINGS)
+    cache.set_cache("scope", {"content": "Paris"}, messages=_messages("What is the capital of France?"))
+    cache.set_cache("scope", {"content": "Paris, France"}, messages=_messages("Tell me the capital city of France"))
+    fake.values.pop(f"{cache._scope_index('scope')}:{cache._prompt_id('What is the capital of France?')}")
+
+    assert cache.get_cache("scope", messages=_messages("What is the capital of France?")) is None
+    assert cache.get_cache("scope", messages=_messages("What is the capital of France?")) == {
+        "content": "Paris, France"
+    }
 
 
 def test_rewriting_the_same_prompt_replaces_its_entry():
