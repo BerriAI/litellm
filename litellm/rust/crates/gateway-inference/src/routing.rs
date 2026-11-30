@@ -233,7 +233,7 @@ fn no_response_error() -> AttemptError {
 /// nothing about it. `no_response_error` is what a call that got no answer says where it happened.
 pub(crate) fn route_failure(
     route: &InferenceError,
-    no_response_error: fn() -> AttemptError,
+    no_response_error: AttemptError,
 ) -> Option<AttemptError> {
     match route.upstream_response() {
         Some((status, body)) => Some(AttemptError::from_provider(
@@ -249,7 +249,7 @@ pub(crate) fn route_failure(
         }
         None if route.declined().is_some() => None,
         None if route.is_request() => Some(AttemptError::new(FailureKind::BadRequest, Some(400))),
-        None => Some(no_response_error()),
+        None => Some(no_response_error),
     }
 }
 
@@ -258,7 +258,7 @@ pub(crate) fn route_failure(
 /// retry budget when the request names none.
 pub fn attempt_failure(attempt: &Attempt, error: Error) -> AttemptFailure<Error> {
     let facts = match &error {
-        Error::Route(route) => route_failure(route, no_response_error),
+        Error::Route(route) => route_failure(route, no_response_error()),
         Error::Ocr(ocr) => ocr
             .upstream_response()
             .map(|response| AttemptError::from_provider(response.status, response.body, None)),
