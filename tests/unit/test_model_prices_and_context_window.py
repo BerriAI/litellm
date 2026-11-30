@@ -853,7 +853,7 @@ GEMINI_LADDERS: Final = MappingProxyType(
 )
 
 
-def _google_gemini_chat_reasoning_rows(prices: Mapping[str, object]) -> Mapping[str, Mapping[str, object]]:
+def _google_gemini_chat_reasoning_rows(prices: CostMap) -> Mapping[str, Mapping[str, object]]:
     return {
         name: {**entry, "key": name}
         for name, entry in prices.items()
@@ -865,7 +865,7 @@ def _google_gemini_chat_reasoning_rows(prices: Mapping[str, object]) -> Mapping[
     }
 
 
-def test_every_google_gemini_chat_reasoning_row_advertises_its_effort_levels(prices: dict):
+def test_every_google_gemini_chat_reasoning_row_advertises_its_effort_levels(prices: CostMap) -> None:
     """A reasoning row with no effort flag resolves to unknown, so /model_group/info reports null
     for its group. The excluded models are the ones Google's thinking pages give no levels or
     budget range for (ai.google.dev/gemini-api/docs/thinking and
@@ -880,7 +880,9 @@ def test_every_google_gemini_chat_reasoning_row_advertises_its_effort_levels(pri
 
 
 @pytest.mark.parametrize(("model", "ladder"), tuple(GEMINI_LADDERS.items()), ids=tuple(GEMINI_LADDERS))
-def test_google_gemini_rows_advertise_the_ladder_google_documents(prices: dict, model: str, ladder: tuple[str, ...]):
+def test_google_gemini_rows_advertise_the_ladder_google_documents(
+    prices: CostMap, model: str, ladder: tuple[str, ...]
+) -> None:
     """Google's thinking pages, read 2026-11-30. Gemini 2.5 takes a thinking budget, and the budget
     litellm sends for every level from minimal to high sits inside each model's range. Only 2.5 Pro
     cannot turn thinking off, so it alone leaves out none. Gemini 3 takes a thinking level: the
