@@ -13,11 +13,13 @@ from litellm.responses.litellm_completion_transformation.transformation import p
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
+from litellm.types.router import RouterRateLimitError
 from litellm.types.utils import Usage
 from tests.unit.test_router.core.construction_precall_helpers import windowed
 from tests.unit.test_router.core.scripted_host import (
     ScriptedHost,
     agentic_followup_failure,
+    auth_error,
     bad_request,
     content_policy,
     context_window,
@@ -1060,6 +1062,29 @@ async def test_router_debug_reports_a_fallback_group_with_no_deployments(
         "LiteLLM: model group 'a' failed with the error above. Fallback to missing also failed: "
         "litellm.BadRequestError: You passed in model=missing. There are no healthy deployments for this model"
     ) in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_router_debug_names_the_fallback_error_when_the_primary_group_is_cooling_down(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core = make_core(
+        model_list=[deployment("a", "a1"), deployment("a", "a2"), deployment("b", "b")],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
+    )
+    show_router_debug(host)
+    assert [core.health().record_failure(i, auth_error(), 401) for i in ("a1", "a2")] == [True, True]
+    host.answer("openai/b", server_error())
+
+    with pytest.raises(RouterRateLimitError) as raised:
+        await complete(core)
+
+    message = str(raised.value)
+    assert message.startswith("No deployments available for selected model")
+    assert message.endswith(
+        "LiteLLM: model group 'a' failed with the error above. Fallback to b also failed: litellm.InternalServerError: boom"
+    )
 
 
 @pytest.mark.asyncio
