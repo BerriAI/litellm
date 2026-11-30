@@ -793,12 +793,32 @@ describe("UsagePage", () => {
     });
     expect(mockGatewayDailyActivityCall).not.toHaveBeenCalled();
     expect(mockRequestErrorActivityCall).not.toHaveBeenCalled();
+    expect(overview().queryByRole("heading", { name: "Run Rate" })).not.toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Errors" })).not.toBeInTheDocument();
     await waitFor(() => {
       expect(totalRequestsCell()).toHaveTextContent("1,500");
     });
     expect(screen.queryByText("424,242")).not.toBeInTheDocument();
     expect(screen.queryByTestId("gateway-requests-by-endpoint")).not.toBeInTheDocument();
+  });
+
+  it("projects the deployment's recent request volume independently of the selected Usage dates", async () => {
+    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    mockGatewayDailyActivityCall.mockImplementation(async (_token, start) =>
+      typeof start === "string"
+        ? {
+            ...mockGatewayActivity,
+            by_date: [{ date: yesterday, successful_requests: 70, failed_requests: 3 }],
+          }
+        : mockGatewayActivity,
+    );
+
+    renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?from=2025-01-01&to=2025-01-15" });
+
+    expect(await overview().findByText("26,645")).toBeInTheDocument();
+    expect(overview().getByText(/Based on 1 of 90 days of history/)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("pick-a-different-range"));
+    expect(overview().getByText("26,645")).toBeInTheDocument();
   });
 
   it("keeps failure analytics off the cost overview and on the Errors tab", async () => {

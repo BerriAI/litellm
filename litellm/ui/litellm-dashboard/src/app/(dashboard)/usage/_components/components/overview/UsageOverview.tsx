@@ -17,6 +17,7 @@ interface UsageOverviewProps {
   requestCountsPending: boolean;
   budget: number | null;
   promptCachingAlert?: ReactNode;
+  runRate?: ReactNode;
   subscriptionCosts: ReactNode;
   topKeys: ReactNode;
   topUsers: ReactNode;
@@ -31,6 +32,7 @@ export default function UsageOverview({
   loading,
   requestCountsPending,
   promptCachingAlert,
+  runRate,
   subscriptionCosts,
   topKeys,
   topUsers,
@@ -52,6 +54,7 @@ export default function UsageOverview({
         spendDetails={<SpendDisplayCurrency usdSpend={totals.spend} loading={loading} />}
       />
 
+      {runRate}
       {subscriptionCosts}
 
       <UsageBreakdownChart results={results} loading={loading} />

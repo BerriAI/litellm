@@ -16082,6 +16082,17 @@
         }
       }
     },
+    "runRate": {
+      "title": "Run Rate",
+      "description": "Annual estimate based on the last 90 complete days (UTC), independent of the page date filter.",
+      "total": "Requests in the last 90 days",
+      "daily": "Average requests per day",
+      "annual": "Projected annual requests",
+      "partial_one": "Based on {{count}} of {{window}} days of history. Days without requests after the first recorded day count as zero.",
+      "partial_other": "Based on {{count}} of {{window}} days of history. Days without requests after the first recorded day count as zero.",
+      "empty": "No gateway requests were recorded in the last 90 complete days.",
+      "unavailable": "Gateway request history is unavailable."
+    },
     "statStrip": {
       "spend": "Spend",
       "budgetHint": "of {{budget}} budget",

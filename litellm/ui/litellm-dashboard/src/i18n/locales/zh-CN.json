@@ -15997,6 +15997,17 @@
         }
       }
     },
+    "runRate": {
+      "title": "请求量预测",
+      "description": "根据最近 90 个完整自然日（UTC）估算年请求量，不受页面日期筛选影响。",
+      "total": "最近 90 天的请求数",
+      "daily": "日均请求数",
+      "annual": "预计年请求数",
+      "partial_one": "根据 {{window}} 天中的 {{count}} 天历史记录估算。首个有记录的日期之后，没有请求的日期按零计。",
+      "partial_other": "根据 {{window}} 天中的 {{count}} 天历史记录估算。首个有记录的日期之后，没有请求的日期按零计。",
+      "empty": "最近 90 个完整自然日没有网关请求记录。",
+      "unavailable": "无法获取网关请求历史记录。"
+    },
     "statStrip": {
       "spend": "费用",
       "budgetHint": "预算共 {{budget}}",

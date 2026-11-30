@@ -110,6 +110,7 @@ import SubscriptionCosts from "./SubscriptionCost/SubscriptionCosts";
 import { useTagSummary } from "@/app/(dashboard)/hooks/tags/useTagSummary";
 import { Panel, Segmented } from "./overview/Primitives";
 import UsageOverview from "./overview/UsageOverview";
+import RunRatePanel from "./overview/RunRatePanel";
 import PromptCachingTab from "./promptCaching/PromptCachingTab";
 import { computePromptCachingAnalytics } from "./promptCaching/promptCachingData";
 
@@ -282,10 +283,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   });
   // Tag data is deployment-wide with no per-user dimension, so Top agents only appears where the
   // rest of the page is deployment-wide too: an admin's global view with no user selected.
-  const showTopAgents = isAdmin && usageView === "global" && effectiveUserId === null;
+  const isDeploymentOverview = isAdmin && usageView === "global" && effectiveUserId === null;
   const globalClientScope = clientUserId === null && clientTeamId === null && !clientScope.error;
   const globalClientSelected = isAdmin && selectedClient !== null && globalClientScope;
-  const needsAgentSummary = showTopAgents || globalClientSelected;
+  const needsAgentSummary = isDeploymentOverview || globalClientSelected;
   const tagDailyRequest = useMemo<DailyActivityRequest | null>(
     () => (accessToken && startTime && endTime ? { accessToken, startTime, endTime, entityIds: null } : null),
     [accessToken, startTime, endTime],
@@ -588,6 +589,11 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       loading={loading}
                       requestCountsPending={requestCountsPending}
                       budget={currentUser?.max_budget ?? null}
+                      runRate={
+                        isDeploymentOverview && accessToken && selectedTab === "cost" ? (
+                          <RunRatePanel accessToken={accessToken} />
+                        ) : null
+                      }
                       promptCachingAlert={
                         !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
                           <Alert
@@ -679,7 +685,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         ) : null
                       }
                       topAgents={
-                        showTopAgents ? (
+                        isDeploymentOverview ? (
                           <TopAgents
                             rows={tagSummary}
                             daily={tagDaily}
