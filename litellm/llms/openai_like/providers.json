@@ -386,6 +386,18 @@
       "supports_reasoning": true
     }
   },
+  "offrec": {
+    "base_url": "https://api.offrec.ai/v1",
+    "api_key_env": "OFFREC_API_KEY",
+    "api_base_env": "OFFREC_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions"
+    ]
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
