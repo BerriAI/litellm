@@ -40,12 +40,11 @@ pub struct ConsoleConfig {
     pub root_redirect: String,
     /// The origins of the UI plugins the console may frame (`frame-src`); empty frames nothing.
     pub frame_origins: Vec<String>,
-    /// The data plane's base URL when it is served from another origin (split deployment); empty
-    /// means the same origin as the console.
+    /// The data plane's origin when it is served from another one (split deployment), for the CSP
+    /// `connect-src`; empty means the same origin as the console.
     pub data_plane_url: String,
     /// `Strict-Transport-Security` is sent only when the gateway is reached over https.
     pub secure: bool,
-    pub default_language: String,
 }
 
 impl Default for ConsoleConfig {
@@ -56,7 +55,6 @@ impl Default for ConsoleConfig {
             frame_origins: Vec::new(),
             data_plane_url: String::new(),
             secure: false,
-            default_language: "en".to_owned(),
         }
     }
 }
@@ -113,7 +111,6 @@ pub fn router(assets: Arc<dyn AssetSource>, cfg: ConsoleConfig) -> Router {
     Router::new()
         .route("/ui", get(index).options(allow))
         .route("/ui/", get(index).options(allow))
-        .route("/ui/v1/config", get(config).options(allow))
         .route("/ui/{*path}", get(asset).options(allow))
         .route("/", get(move || async move { found(&redirect) }))
         .route("/swagger", get(|| async { found(API_REFERENCE) }))
@@ -154,21 +151,6 @@ async fn robots() -> Response {
     (
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
         "User-agent: *\nDisallow: /\n",
-    )
-        .into_response()
-}
-
-async fn config(State(st): State<Arc<Shared>>) -> Response {
-    let body = json!({
-        "data_plane_base_url": st.cfg.data_plane_url.trim_end_matches('/'),
-        "default_language": st.cfg.default_language,
-    });
-    (
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        body.to_string(),
     )
         .into_response()
 }

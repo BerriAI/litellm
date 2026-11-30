@@ -251,7 +251,10 @@ impl AdminRig {
         );
         let state = AdminState {
             auth: admin_auth.clone(),
-            bootstrap: Arc::new(Bootstrapper::new(authenticator, Argon2Hasher::new())),
+            bootstrap: Arc::new(Bootstrapper::new(
+                Arc::clone(&authenticator),
+                Argon2Hasher::new(),
+            )),
             license: Arc::new(LicenseApi::new(
                 Arc::clone(&base.service),
                 Arc::clone(&providers),
@@ -336,6 +339,58 @@ impl AdminRig {
             key_views,
             public_edge.clone(),
         );
+        let ui_config_routes = {
+            let sso = base.sso();
+            let auth = Arc::clone(&authenticator);
+            let settings = litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools);
+            litellm_api_http::ui_config::router(Arc::new(litellm_api_http::ui_config::FnUiConfig(
+                move || {
+                    let sso = Arc::clone(&sso);
+                    let auth = Arc::clone(&auth);
+                    let settings = settings.clone();
+                    Box::pin(async move {
+                        use litellm_app::identity::sso::SsoFlows;
+                        use litellm_ports::settings::{AssetKind, SettingsRepo};
+                        let ui =
+                            settings
+                                .get("ui-settings", None, None)
+                                .await
+                                .map_err(|_| ())?
+                                .and_then(|row| {
+                                    serde_json::from_value::<
+                                        litellm_domain::admin::settings::UiSettings,
+                                    >(row.value)
+                                    .ok()
+                                });
+                        Ok(litellm_api_http::ui_config::UiConfigView {
+                            theme: ui.as_ref().and_then(|u| u.theme.clone()),
+                            banner: ui.as_ref().and_then(|u| u.banner.clone()),
+                            has_logo: settings
+                                .asset(AssetKind::Logo)
+                                .await
+                                .map_err(|_| ())?
+                                .is_some(),
+                            has_favicon: false,
+                            default_language: "en".to_owned(),
+                            providers: sso
+                                .login_providers()
+                                .into_iter()
+                                .map(|p| litellm_api_http::ui_config::LoginProviderView {
+                                    id: p.id.to_string(),
+                                    name: p.name,
+                                    kind: p.kind.name().to_owned(),
+                                })
+                                .collect(),
+                            bootstrap_initialized: auth.bootstrap_state().await.map_err(|_| ())?
+                                == litellm_ports::auth::BootstrapState::Initialized,
+                            public_catalog: false,
+                            data_plane_base_url: String::new(),
+                        })
+                    })
+                        as futures_util::future::BoxFuture<'static, Result<_, ()>>
+                },
+            )))
+        };
         let app = admin_router(state)
             .merge(playground_router(
                 admin_auth,
@@ -350,6 +405,7 @@ impl AdminRig {
             .merge(settings_routes)
             .merge(budget_routes)
             .merge(key_view_routes)
+            .merge(ui_config_routes)
             .merge(public);
         AdminRig {
             base,

@@ -100,7 +100,6 @@ pub(crate) fn routes(console: &ConsoleSection, cookies: &CookieConfig) -> Router
             frame_origins: console.frame_origins.clone(),
             data_plane_url: console.data_plane_url.clone(),
             secure: cookies.secure,
-            default_language: "en".to_owned(),
         },
     )
 }
