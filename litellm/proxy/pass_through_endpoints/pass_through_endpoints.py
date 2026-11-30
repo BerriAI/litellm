@@ -2044,7 +2044,11 @@ async def pass_through_request(
         forwarded_json_body: Final = _forwarded_json_body(upstream_body, request.method, request_sent_body(request))
         await pass_through_endpoint_logging.settle_background_response_before_delete(
             request.method,
-            str(url.copy_merge_params(requested_query_params) if requested_query_params else url),
+            str(
+                url.copy_merge_params(requested_query_params)  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
+                if requested_query_params
+                else url
+            ),
             outbound_headers,
         )
 
