@@ -807,19 +807,6 @@ def test_convert_chat_completion_messages_to_responses_api_tool_result_with_imag
 
 
 def test_convert_chat_completion_messages_to_responses_api_tool_result_with_text():
-    """
-    Test that tool messages with text content are correctly transformed to Responses API format.
-
-    This is a regression test for the issue where tool results were being transformed
-    with type='output_text' instead of type='input_text', which caused OpenAI's Responses API
-    to reject the request with "Invalid value: 'output_text'".
-
-    Chat Completion format:
-        {"role": "tool", "tool_call_id": "call_abc123", "content": "15 degrees"}
-
-    Responses API format should use input_text, not output_text:
-        {"type": "function_call_output", "call_id": "call_abc123", "output": [{"type": "input_text", "text": "15 degrees"}]}
-    """
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         LiteLLMResponsesTransformationHandler,
     )
@@ -855,29 +842,8 @@ def test_convert_chat_completion_messages_to_responses_api_tool_result_with_text
 
     response, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
 
-    # Find the function_call_output item
-    function_call_output = None
-    for item in response:
-        if item.get("type") == "function_call_output":
-            function_call_output = item
-            break
-
-    assert function_call_output is not None, "function_call_output not found in response"
-    assert function_call_output["call_id"] == "call_abc123"
-
-    # Check that the output is correctly transformed to use input_text, not output_text
-    output = function_call_output["output"]
-    assert isinstance(output, list), "output should be a list"
-    assert len(output) == 1, "output should have one item"
-
-    text_item = output[0]
-    # Should be transformed to use input_text for tool results in Responses API format
-    assert text_item["type"] == "input_text", (
-        f"Expected type 'input_text' for tool result, got '{text_item.get('type')}'"
-    )
-    assert text_item["text"] == "15 degrees", f"Expected text '15 degrees', got '{text_item.get('text')}'"
-
-    print("✓ Tool result with text correctly transformed to use input_text for Responses API format")
+    function_call_output = next(item for item in response if item.get("type") == "function_call_output")
+    assert function_call_output == {"type": "function_call_output", "call_id": "call_abc123", "output": "15 degrees"}
 
 
 def test_openai_responses_chunk_parser_reasoning_summary():
@@ -1123,7 +1089,7 @@ def test_shared_converter_leaves_tool_search_items_and_namespace_out_by_default(
     assert input_items == [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "weather in Paris"}]},
         {"type": "function_call", "call_id": "call-ns", "name": "get_weather", "arguments": "{}"},
-        {"type": "function_call_output", "call_id": "call-ns", "output": [{"type": "input_text", "text": "sunny"}]},
+        {"type": "function_call_output", "call_id": "call-ns", "output": "sunny"},
     ]
 
 
@@ -2556,23 +2522,23 @@ def test_developer_message_content_uses_input_text():
     ]
 
 
-def test_tool_message_output_uses_input_text_not_output_text():
-    """
-    Test that tool message content uses input_text type, not output_text.
-
-    This is a regression test for a bug where tool results were transformed to:
-        {"type": "function_call_output", "output": [{"type": "output_text", "text": "..."}]}
-
-    But the Responses API expects input_text for tool results:
-        {"type": "function_call_output", "output": [{"type": "input_text", "text": "..."}]}
-
-    The incorrect format caused OpenAI to reject with:
-        "Invalid value: 'output_text'. Supported values are: 'input_text', 'input_image', and 'input_file'."
-    """
-    from litellm.completion_extras.litellm_responses_transformation.transformation import (
-        LiteLLMResponsesTransformationHandler,
-    )
-
+@pytest.mark.parametrize(
+    ("tool_content", "expected_output"),
+    [
+        pytest.param('{"temperature": 15}', '{"temperature": 15}', id="string"),
+        pytest.param("", "", id="empty-string"),
+        pytest.param(None, "", id="none"),
+        pytest.param(15, "15", id="non-string-scalar"),
+        pytest.param(
+            [{"type": "text", "text": "15 degrees"}],
+            [{"type": "input_text", "text": "15 degrees"}],
+            id="content-parts",
+        ),
+    ],
+)
+def test_tool_message_output_stays_a_string_unless_it_is_content_parts(
+    tool_content: str | int | list[dict[str, str]] | None, expected_output: str | list[dict[str, str]]
+) -> None:
     handler = LiteLLMResponsesTransformationHandler()
 
     messages = [
@@ -2584,40 +2550,17 @@ def test_tool_message_output_uses_input_text_not_output_text():
                 {
                     "id": "call_abc123",
                     "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "arguments": '{"location": "Paris"}',
-                    },
+                    "function": {"name": "get_weather", "arguments": '{"location": "Paris"}'},
                 }
             ],
         },
-        {
-            "role": "tool",
-            "tool_call_id": "call_abc123",
-            "content": '{"temperature": 15, "condition": "sunny"}',
-        },
+        {"role": "tool", "tool_call_id": "call_abc123", "content": tool_content},
     ]
 
     response, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
 
-    # Find the function_call_output item
-    function_call_output = None
-    for item in response:
-        if item.get("type") == "function_call_output":
-            function_call_output = item
-            break
-
-    assert function_call_output is not None, "function_call_output not found"
-    assert function_call_output["call_id"] == "call_abc123"
-
-    # The output should be a list with input_text type
-    output = function_call_output["output"]
-    assert isinstance(output, list), f"output should be a list, got {type(output)}"
-    assert len(output) == 1
-    assert output[0]["type"] == "input_text", f"Expected input_text, got {output[0].get('type')}"
-    assert output[0]["text"] == '{"temperature": 15, "condition": "sunny"}'
-
-    print("✓ Tool message output correctly uses input_text type")
+    function_call_output = next(item for item in response if item.get("type") == "function_call_output")
+    assert function_call_output["output"] == expected_output
 
 
 def test_multiple_tool_calls_in_single_choice():
@@ -5126,7 +5069,7 @@ def test_convert_chat_completion_messages_maps_custom_tool_call_history():
     assert {
         "type": "function_call_output",
         "call_id": "call_f",
-        "output": [{"type": "input_text", "text": "a.py"}],
+        "output": "a.py",
     } in input_items
 
 
@@ -7184,7 +7127,7 @@ def test_claude_code_shaped_history_keeps_a_stable_input_prefix_across_requests(
     assert json.dumps(second_input[: len(first_input)]) == json.dumps(first_input)
     assert second_input[len(first_input) :] == [
         {"type": "function_call", "call_id": "call_1", "name": "Read", "arguments": '{"file_path": "inventory.py"}'},
-        {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "ITEMS = []"}]},
+        {"type": "function_call_output", "call_id": "call_1", "output": "ITEMS = []"},
         _system_input_item(second_reminder),
     ]
 
