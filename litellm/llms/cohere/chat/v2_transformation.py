@@ -26,7 +26,7 @@ from litellm.litellm_core_utils.core_helpers import (
     map_finish_reason,
 )
 from litellm.litellm_core_utils.model_cost_table import VersionCached
-from litellm.litellm_core_utils.prompt_templates.common_utils import defs_unpacked
+from litellm.litellm_core_utils.prompt_templates.common_utils import DefsRefTargetNotASchemaError, defs_unpacked
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -162,7 +162,7 @@ def _with_definitions_inlined(tool: object) -> object:
         return tool
     try:
         inlined: Final = defs_unpacked(parameters, keep_ref_siblings=True)
-    except ValueError:
+    except (ValueError, DefsRefTargetNotASchemaError, RecursionError):
         return tool
     return {**fields, "function": {**function, "parameters": inlined}}
 

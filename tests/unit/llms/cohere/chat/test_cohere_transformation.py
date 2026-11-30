@@ -1411,6 +1411,14 @@ STRICT_TOOL_SCHEMAS_COHERE_REFUSES: Final = [
     pytest.param(_object_schema({"place": {"$ref": "https://example.com/place.json"}}), id="remote-ref"),
     pytest.param(_place_schema({"$ref": "#/$defs/Region"}), id="ref-to-a-missing-definition"),
     pytest.param(
+        {**_object_schema({"place": {"$ref": "#/$defs/Place"}}), "$defs": {"Place": 1}},
+        id="ref-to-a-definition-that-is-not-a-schema",
+    ),
+    pytest.param(
+        {**_nested_schema(300, {"type": "string"}), "$defs": {"Place": CITY_PARAMETERS}},
+        id="nested-too-deep-to-inline",
+    ),
+    pytest.param(
         {
             **_object_schema({"node": {"$ref": "#/$defs/Node"}}),
             "$defs": {"Node": _object_schema({"next": {"$ref": "#/$defs/Node"}})},
