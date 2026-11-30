@@ -81,8 +81,8 @@ _SCHEMA_KEYWORDS_COHERE_REJECTS: Final = frozenset(
 )
 _PATTERN_SYNTAX_COHERE_REJECTS: Final = ("(?=", "(?!", "(?<=", "(?<!")
 _COHERE_PROVIDERS: Final = ("cohere_chat", "cohere")
-_DATED_VERSION_SUFFIX: Final = re.compile(r"-\d{2}-\d{4}")
-_REASONING_FIELDS: Final = frozenset({"reasoning_content", "thinking_blocks"})
+_VERSIONED_NAME: Final = re.compile(r"(.+)-(?:\d{2}-\d{4}|\d+\.\d+)")
+_COHERE_ASSISTANT_FIELDS: Final = frozenset({"role", "content", "tool_calls", "tool_plan", "citations"})
 _COHERE_TOOL_CALL_FIELDS: Final = frozenset({"id", "type", "function"})
 _HISTORY: Final = TypeAdapter(list[object])
 _SCHEMA_DEPTH_CHECKED: Final = 64
@@ -123,7 +123,7 @@ def _cohere_tool_call(tool_call: object) -> object:
 
 def _cohere_assistant_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
     tool_calls: Final = as_object_list(fields.get("tool_calls"))
-    kept: Final = {key: value for key, value in fields.items() if key not in _REASONING_FIELDS}
+    kept: Final = {key: value for key, value in fields.items() if key in _COHERE_ASSISTANT_FIELDS}
     if not tool_calls:
         return kept
     return {**kept, "tool_calls": [_cohere_tool_call(tool_call) for tool_call in tool_calls]}
@@ -170,10 +170,13 @@ def _declared_reasoning(model_id: str, provider: str) -> object:
         return None
 
 
-def _dated_versions(model_names: frozenset[str]) -> tuple[str, ...]:
-    return tuple(
-        name for name in litellm.model_cost if _DATED_VERSION_SUFFIX.fullmatch(name[-8:]) and name[:-8] in model_names
-    )
+def _alias_of(versioned_name: str) -> str | None:
+    versioned: Final = _VERSIONED_NAME.fullmatch(versioned_name)
+    return None if versioned is None else versioned.group(1)
+
+
+def _versioned_names(aliases: frozenset[str]) -> tuple[str, ...]:
+    return tuple(name for name in litellm.model_cost if _alias_of(name) in aliases)
 
 
 def _declares_no_reasoning(model_ids: tuple[str, ...]) -> bool:
@@ -183,11 +186,11 @@ def _declares_no_reasoning(model_ids: tuple[str, ...]) -> bool:
     )
 
 
-def _listed_without_reasoning(model: str, base_model: object) -> bool:
+def _listed_without_reasoning(model: str, base_model: str | None) -> bool:
     if _declares_no_reasoning(_cohere_model_ids(model, None)):
         return True
     model_ids: Final = _cohere_model_ids(model, base_model)
-    known_ids: Final = model_ids + _dated_versions(frozenset(model_id.rpartition("/")[2] for model_id in model_ids))
+    known_ids: Final = model_ids + _versioned_names(frozenset(model_id.rpartition("/")[2] for model_id in model_ids))
     listed: Final = any(
         litellm.utils.get_model_cost_key(model_id.rpartition("/")[2]) is not None for model_id in known_ids
     )
@@ -568,8 +571,10 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
             headers,
         )
         history: Final = _HISTORY.validate_python(data["messages"])
+        base_model: Final = litellm_params.get("base_model")
         resends_thinking: Final = not (
-            any(map(_carries_reasoning, history)) and _listed_without_reasoning(model, litellm_params.get("base_model"))
+            any(map(_carries_reasoning, history))
+            and _listed_without_reasoning(model, base_model if isinstance(base_model, str) else None)
         )
         return {**data, "messages": [_cohere_history_message(message, resends_thinking) for message in history]}
 
