@@ -23,6 +23,7 @@ SLOW_TEST = "import time\n\n\ndef test_shout():\n    time.sleep(60)\n"
 class FakeGitHub:
     existing_branches: frozenset[str] = frozenset()
     opened: list[dict[str, str]] = field(default_factory=list)
+    create_error: Exception | None = None
 
     def first_pr(self, query: str) -> str | None:
         return None
@@ -31,6 +32,8 @@ class FakeGitHub:
         return branch in self.existing_branches
 
     def create_pr(self, title: str, head: str, base: str, body: str) -> str:
+        if self.create_error is not None:
+            raise self.create_error
         self.opened.append({"title": title, "head": head, "base": base, "body": body})
         return "https://github.com/BerriAI/litellm/pull/1"
 
@@ -142,6 +145,31 @@ def test_a_failed_push_keeps_the_token_out_of_the_error(repo: Path, tmp_path: Pa
     rendered = f"{failure.value} {failure.value.cmd}"
     assert token not in rendered
     assert base64.b64encode(f"x-access-token:{token}".encode()).decode() not in rendered
+
+
+def test_a_pr_that_fails_to_open_leaves_no_branch_so_the_next_run_tries_again(repo: Path, tmp_path: Path) -> None:
+    patch = make_patch(repo, tmp_path, {"litellm/shout.py": FIX, "tests/unit/test_shout.py": TEST})
+    gif = tmp_path / "demo.gif"
+    gif.write_bytes(b"GIF89a")
+    refusal = RuntimeError("422 Validation Failed")
+
+    with pytest.raises(RuntimeError) as failure:
+        ship(
+            repo,
+            "BerriAI/litellm",
+            "main",
+            git(repo, "rev-parse", "HEAD").strip(),
+            patch,
+            draft(),
+            DemoVerdict(fails_before=True, passes_after=True),
+            gif,
+            FakeGitHub(create_error=refusal),
+            "token",
+            "https://run",
+        )
+
+    assert failure.value is refusal
+    assert git(repo, "ls-remote", "origin", f"refs/heads/{draft().branch}") == ""
 
 
 @pytest.mark.parametrize(

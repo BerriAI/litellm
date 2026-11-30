@@ -88,9 +88,13 @@ def ship(
     recording_sha: Final = _git(repo, "rev-parse", "HEAD").strip()
     _git(repo, "rm", "--quiet", asset_path(draft))
     _commit(repo, "chore: keep the demo recording out of the merged tree")
-    _push(repo, draft.branch, token)
+    _push(repo, f"HEAD:refs/heads/{draft.branch}", token)
     gif_url: Final = f"https://github.com/{repository}/blob/{recording_sha}/{asset_path(draft)}?raw=true"
-    return Opened(url=github.create_pr(draft.title, draft.branch, base_branch, pr_body(draft, gif_url, run_url)))
+    try:
+        return Opened(url=github.create_pr(draft.title, draft.branch, base_branch, pr_body(draft, gif_url, run_url)))
+    except Exception:
+        _push(repo, f":refs/heads/{draft.branch}", token)
+        raise
 
 
 def ping(webhook_url: str, draft: PrDraft, opened: Opened) -> None:
@@ -102,7 +106,7 @@ def ping(webhook_url: str, draft: PrDraft, opened: Opened) -> None:
     httpx.post(webhook_url, json={"text": text}, timeout=30).raise_for_status()
 
 
-def _push(repo: Path, branch: str, token: str) -> None:
+def _push(repo: Path, refspec: str, token: str) -> None:
     basic: Final = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     auth: Final = {
         "GIT_CONFIG_COUNT": "1",
@@ -110,7 +114,7 @@ def _push(repo: Path, branch: str, token: str) -> None:
         "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
     }
     subprocess.run(
-        ("git", "-C", str(repo), "push", "--quiet", "origin", f"HEAD:refs/heads/{branch}"),
+        ("git", "-C", str(repo), "push", "--quiet", "origin", refspec),
         env={**os.environ, **auth},
         check=True,
     )

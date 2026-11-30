@@ -15,7 +15,7 @@ The workflow then runs three more jobs
 
 1. `watch` runs the graph and uploads a PR draft (patch, title, walkthrough, test files) for each change
 2. `verify` runs with no secrets. It records the draft's tests on main and with the fix under asciinema, and turns the recording into a GIF with agg
-3. `open-pr` never runs the patch. It applies it, refuses any path outside the allowed ones, pushes the branch as github-actions[bot], opens the PR with the walkthrough and the GIF, and posts a Slack message when `SDK_WATCH_SLACK_WEBHOOK_URL` is set
+3. `open-pr` never runs the patch. It applies it, refuses any path outside the allowed ones, pushes the branch as github-actions[bot], opens the PR with the walkthrough and the GIF (deleting the branch again if the PR fails to open), and posts a Slack message when `SDK_WATCH_SLACK_WEBHOOK_URL` is set
 
 The agent writes code and runs tests in the same job as the provider key, so that job starts the proxy from a pinned LiteLLM image in Docker and then removes the runner user's sudo and Docker access. Code the agent writes can call the proxy but cannot read the key from the container. The proxy config caps Anthropic spend at $20 per run (a real run with one change cost $0.48), so a runaway loop or test fails with a 429 instead of spending more. The jobs that run the agent's code never save a cache, so that code cannot reach a later main build. The only cache they write is the scheduled run's history, which lists the releases it checked and the changes it left for the next run. A change the agent failed on, or that opened no PR, is tried again on each scheduled run while its release is inside the 7-day window, until its branch or PR exists or the agent says it is not needed
 
