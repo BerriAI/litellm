@@ -999,3 +999,10 @@ def test_an_anthropic_base_from_the_environment_keeps_the_anthropic_version_2026
     )
 
     assert request.keys().isdisjoint(_SAMPLING_PARAMS)
+
+
+def test_client_beta_order_preserved_item_order() -> None:
+    """#55035 H1: client beta items reach upstream in sent order, not sorted."""
+    headers: Final = _beta_header(AnthropicMessagesConfig(), "b-feature-2027-01-01,a-feature-2027-02-02")
+
+    assert headers["anthropic-beta"] == "b-feature-2027-01-01,a-feature-2027-02-02"

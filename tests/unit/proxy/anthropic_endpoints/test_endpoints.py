@@ -1801,3 +1801,56 @@ async def test_messages_request_not_served_from_cache_sends_no_cache_key(
     assert len(cached_proxy.provider.calls) == 2, "a bypassed cache must reach the provider every time"
     assert first[0].get("x-litellm-cache-key") is None
     assert repeat[0].get("x-litellm-cache-key") is None
+
+
+@pytest_asyncio.fixture
+async def id_forwarding_proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    """#55035 H2: non-stream route with a stamped dispatch; the funnel runs for real."""
+    from litellm.llms.anthropic.messages.native import handler as native_messages
+
+    async def _stamped_dispatch(**kwargs: object) -> object:  # kwargs-ok: stands in for the handler's full keyword call
+        from litellm.litellm_core_utils.core_helpers import process_response_headers
+
+        assert kwargs.get("stream") is not True
+        return {
+            **json.loads(json.dumps(dict(_UPSTREAM_MESSAGE))),
+            "_hidden_params": {
+                "additional_headers": process_response_headers(
+                    httpx.Headers({"request-id": "req_mock_0123", "anthropic-organization-id": "org-mock-0123"})
+                )
+            },
+        }
+
+    monkeypatch.setattr(native_messages, "anthropic_messages_handler", _stamped_dispatch)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "claude-sonnet", "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "sk-test"}}
+            ],
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    try:
+        yield None
+    finally:
+        await GLOBAL_LOGGING_WORKER.flush()
+
+
+@pytest.mark.asyncio
+async def test_non_stream_messages_response_forwards_bare_provider_ids_to_the_client(
+    id_forwarding_proxy: None,
+) -> None:
+    import litellm.proxy.anthropic_endpoints.endpoints as ep
+
+    fastapi_response: Final = Response()
+    response: Final = await ep.anthropic_response(
+        fastapi_response=fastapi_response,
+        request=_messages_request({**_HIT_TEST_BODY, "stream": False}),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+
+    assert fastapi_response.headers["request-id"] == "req_mock_0123"
+    assert fastapi_response.headers["anthropic-organization-id"] == "org-mock-0123"
+    assert isinstance(response, dict) and "_hidden_params" not in response

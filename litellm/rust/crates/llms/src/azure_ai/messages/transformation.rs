@@ -1309,7 +1309,7 @@ mod tests {
     #[case::forwarded_beta_merged_with_structured_output(
         json!({"output_config": {"format": {"type": "json_schema"}}}),
         &[("anthropic-beta", "web-search-2025-03-05")],
-        &[("x-api-key", "k"), ("anthropic-beta", "structured-outputs-2025-11-13,web-search-2025-03-05")]
+        &[("x-api-key", "k"), ("anthropic-beta", "web-search-2025-03-05,structured-outputs-2025-11-13")]
     )]
     #[case::compaction_needs_the_compact_2026_09_04_beta(
         json!({"compaction": {"type": "summarize"}}),
@@ -1326,7 +1326,7 @@ mod tests {
     #[case::unknown_and_unsupported_caller_betas_are_dropped(
         json!({}),
         &[("anthropic-beta", " web-search-2025-03-05 ,bash_20250124,unlisted-2030-01-01,,context-1m-2025-08-07")],
-        &[("x-api-key", "k"), ("anthropic-beta", "context-1m-2025-08-07,web-search-2025-03-05")]
+        &[("x-api-key", "k"), ("anthropic-beta", "web-search-2025-03-05,context-1m-2025-08-07")]
     )]
     #[case::a_header_left_empty_is_removed(
         json!({}),
@@ -1336,7 +1336,7 @@ mod tests {
     #[case::caller_casings_are_joined_into_one_header(
         json!({}),
         &[("Anthropic-Beta", "effort-2025-11-24,text_editor_20250124"), ("anthropic-beta", "context-1m-2025-08-07")],
-        &[("x-api-key", "k"), ("anthropic-beta", "context-1m-2025-08-07,effort-2025-11-24")]
+        &[("x-api-key", "k"), ("anthropic-beta", "effort-2025-11-24,context-1m-2025-08-07")]
     )]
     #[case::the_advisor_beta_is_not_sent(
         json!({"tools": [{"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-8"}]}),

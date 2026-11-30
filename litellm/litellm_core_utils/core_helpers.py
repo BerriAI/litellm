@@ -29,7 +29,10 @@ from litellm._logging import verbose_logger
 from litellm.constants import KUBERNETES_POD_ROUTING_KEY
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute
-from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
+from litellm.litellm_core_utils.llm_response_utils.get_headers import (
+    get_provider_organization_id,
+    get_provider_request_id,
+)
 from litellm.types.litellm_params import MCP_HANDLER_KWARG_NAMES
 from litellm.types.llms.openai import AllMessageValues, OpenAIChatCompletionFinishReason
 from litellm.types.rerank import RerankResponse
@@ -968,7 +971,12 @@ def process_response_headers(
         **additional_headers,
     }
     request_id: Final = get_provider_request_id(response_headers)
-    return {**additional_headers, **({"request-id": request_id} if request_id is not None else {})}
+    organization_id: Final = get_provider_organization_id(response_headers)
+    return {
+        **additional_headers,
+        **({"request-id": request_id} if request_id is not None else {}),
+        **({"anthropic-organization-id": organization_id} if organization_id is not None else {}),
+    }
 
 
 def preserve_upstream_non_openai_attributes(model_response: "ModelResponseStream", original_chunk: object):

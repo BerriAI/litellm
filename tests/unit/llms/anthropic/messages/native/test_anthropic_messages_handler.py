@@ -4254,6 +4254,59 @@ async def test_a_chat_backend_reads_which_tools_a_passthrough_tool_search_loaded
 
 
 @pytest.mark.asyncio
+async def test_non_stream_messages_response_carries_upstream_provider_ids_in_hidden_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#55035 H2: the non-stream branch captures upstream headers like the stream branch does."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.post(url__regex=r"/v1/messages").mock(
+            return_value=httpx.Response(
+                200,
+                headers={"request-id": "req_mock_0123", "anthropic-organization-id": "org-mock-0123"},
+                json=_ANTHROPIC_MESSAGE,
+            )
+        )
+        response = await python_messages.anthropic_messages(
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            model="anthropic/claude-haiku-4-5",
+            api_base="http://anthropic.test",
+            api_key="sk-test",
+        )
+
+    hidden_params = response["_hidden_params"]
+    assert hidden_params["additional_headers"]["request-id"] == "req_mock_0123"
+    assert hidden_params["additional_headers"]["anthropic-organization-id"] == "org-mock-0123"
+
+
+@pytest.mark.asyncio
+async def test_client_beta_item_order_reaches_upstream_unsorted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#55035 H1: end-to-end through the handler, upstream sees betas in client order."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(url__regex=r"/v1/messages").mock(
+            return_value=httpx.Response(200, json=_ANTHROPIC_MESSAGE)
+        )
+        await python_messages.anthropic_messages(
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            model="anthropic/claude-haiku-4-5",
+            api_base="http://anthropic.test",
+            api_key="sk-test",
+            extra_headers={"anthropic-beta": "b-feature-2027-01-01,a-feature-2027-02-02"},
+        )
+
+    assert route.calls.last.request.headers["anthropic-beta"] == "b-feature-2027-01-01,a-feature-2027-02-02"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_info, tools",
     [

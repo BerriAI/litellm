@@ -268,13 +268,13 @@ mod tests {
 }
 
 /// Python's `_merge_messages_header_sources`: later sources win per header name, except
-/// `anthropic-beta` (any casing), whose values from every source are unioned, deduplicated and
-/// sorted into one lowercase `anthropic-beta` entry.
+/// `anthropic-beta` (any casing), whose values from every source are unioned, deduplicated
+/// first-seen-first into one lowercase `anthropic-beta` entry.
 pub fn merge_messages_header_sources(
     sources: impl IntoIterator<Item = Map<String, Value>>,
 ) -> Map<String, Value> {
     let mut merged = Map::new();
-    let mut betas = std::collections::BTreeSet::new();
+    let mut betas: Vec<String> = Vec::new();
     for (name, value) in sources.into_iter().flatten() {
         if !name.eq_ignore_ascii_case("anthropic-beta") {
             merged.insert(name, value);
@@ -285,19 +285,21 @@ pub fn merge_messages_header_sources(
             Value::Array(entries) => entries.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         };
-        betas.extend(
-            values
-                .iter()
-                .flat_map(|value| value.split(','))
-                .map(str::trim)
-                .filter(|beta| !beta.is_empty())
-                .map(str::to_owned),
-        );
+        for beta in values
+            .iter()
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|beta| !beta.is_empty())
+        {
+            if !betas.iter().any(|held| held == beta) {
+                betas.push(beta.to_owned());
+            }
+        }
     }
     if !betas.is_empty() {
         merged.insert(
             "anthropic-beta".to_owned(),
-            Value::String(betas.into_iter().collect::<Vec<_>>().join(",")),
+            Value::String(betas.join(",")),
         );
     }
     merged
@@ -314,7 +316,7 @@ mod merge_tests {
     }
 
     #[test]
-    fn later_sources_win_except_anthropic_beta_which_is_unioned_and_sorted() {
+    fn later_sources_win_except_anthropic_beta_which_is_unioned_in_first_seen_order() {
         let merged = merge_messages_header_sources([
             map(json!({"x-a": "1", "anthropic-beta": "b-2, a-1"})),
             map(json!({"x-a": "2", "Anthropic-Beta": ["c-3", 7, "a-1"]})),
@@ -322,7 +324,7 @@ mod merge_tests {
         ]);
         assert_eq!(
             Value::Object(merged),
-            json!({"x-a": "2", "anthropic-beta": "a-1,b-2,c-3"})
+            json!({"x-a": "2", "anthropic-beta": "b-2,a-1,c-3"})
         );
     }
 

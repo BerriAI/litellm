@@ -267,7 +267,7 @@ mod tests {
         BetaProvider::Anthropic,
         "web-search-2025-03-05",
         "oauth-2025-04-20,web-search-2025-03-05,example-beta-2099-01-01",
-        "oauth-2025-04-20,web-search-2025-03-05"
+        "web-search-2025-03-05,oauth-2025-04-20"
     )]
     #[case::vertex_ai_renames_and_deduplicates(
         BetaProvider::VertexAi,
@@ -275,7 +275,7 @@ mod tests {
         "tool-search-tool-2025-10-19",
         "tool-search-tool-2025-10-19"
     )]
-    fn filter_deduplicates_and_sorts(
+    fn filter_deduplicates_keeping_first_seen_order(
         #[case] provider: BetaProvider,
         #[case] first_beta: &str,
         #[case] second_beta: &str,

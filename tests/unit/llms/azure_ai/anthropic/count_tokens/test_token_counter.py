@@ -300,7 +300,7 @@ async def test_count_uses_the_shared_api_base_chat_would_use(monkeypatch: pytest
     [
         (
             [{"type": "compaction", "content": "Summary of the chat so far.", "signature": "sig-abc"}],
-            "compact-2026-09-04,token-counting-2024-11-01",
+            "token-counting-2024-11-01,compact-2026-09-04",
         ),
         ("Use Recipe and Step tables.", "token-counting-2024-11-01"),
     ],
@@ -344,7 +344,10 @@ async def test_count_sends_the_tool_change_beta_when_the_history_adds_a_tool(mon
         )
     assert result is not None
     assert result.total_tokens == 541
-    assert route.calls.last.request.headers["anthropic-beta"] == "mid-conversation-tool-changes-2026-07-01,token-counting-2024-11-01"
+    assert (
+        route.calls.last.request.headers["anthropic-beta"]
+        == "token-counting-2024-11-01,mid-conversation-tool-changes-2026-07-01"
+    )
 
 
 async def _betas_azure_inference_sends(context_management: Mapping[str, object]) -> frozenset[str]:

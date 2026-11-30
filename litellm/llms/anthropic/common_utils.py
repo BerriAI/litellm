@@ -664,14 +664,13 @@ def _beta_header_values(side: str | Sequence[str] | None) -> tuple[str, ...]:
 
 
 def merge_anthropic_beta_headers(existing: str | Sequence[str] | None, new_beta: str | Sequence[str] | None) -> str:
-    """Merge anthropic-beta header values, deduplicated and sorted.
+    """Merge anthropic-beta header values, first-seen order: existing items first, new items appended.
 
     Either side may arrive as a list rather than a comma-separated string: the Skills surface
     accepted a list-valued header before it shared this helper, and callers still send one.
     """
     joined: Final = ",".join(_beta_header_values(existing) + _beta_header_values(new_beta))
-    betas: Final = frozenset(b.strip() for b in joined.split(",") if b.strip())
-    return ",".join(sorted(betas))
+    return ",".join(dict.fromkeys(b.strip() for b in joined.split(",") if b.strip()))
 
 
 def supports_server_side_fallback(

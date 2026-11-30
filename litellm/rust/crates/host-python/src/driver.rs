@@ -322,6 +322,12 @@ where
                     ExecutionEvent::ProviderResponseReceived { raw: &raw },
                 ))
                 .await?;
+                if let Some(head) = raw.head.as_ref() {
+                    let mut parts = self.parts();
+                    parts
+                        .binding
+                        .note_provider_response_headers(&head.headers);
+                }
                 reply.send(Ok(()));
                 Ok(())
             }

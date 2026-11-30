@@ -1964,7 +1964,7 @@ mod tests {
         &[("x-api-key", OAUTH_TOKEN), ("anthropic-beta", "web-search-2025-03-05")],
         Some(OAUTH_TOKEN),
         &[],
-        &[("anthropic-beta", "oauth-2025-04-20,web-search-2025-03-05"), BROWSER_ACCESS],
+        &[("anthropic-beta", "web-search-2025-03-05,oauth-2025-04-20"), BROWSER_ACCESS],
         Some(("Authorization", OAUTH_TOKEN)),
     )]
     #[case::forwarded_x_api_key_is_kept_over_the_deployment_key(
@@ -2013,7 +2013,7 @@ mod tests {
         &[("anthropic-beta", "web-search-2025-03-05")],
         None,
         &[("ANTHROPIC_API_KEY", "sk-ant-oat01-env")],
-        &[("anthropic-beta", "oauth-2025-04-20,web-search-2025-03-05")],
+        &[("anthropic-beta", "web-search-2025-03-05,oauth-2025-04-20")],
         Some(("Authorization", "sk-ant-oat01-env")),
     )]
     #[case::padded_oauth_api_key_as_a_bearer_with_the_oauth_beta(
@@ -2357,7 +2357,7 @@ mod tests {
     #[case::existing_betas_are_normalized_without_features(
         &[("Anthropic-Beta", "web-search-2025-03-05, interleaved-thinking-2025-05-14 ,web-search-2025-03-05"), ("x-api-key", "k")],
         json!({}),
-        &[("x-api-key", "k"), ("anthropic-beta", "interleaved-thinking-2025-05-14,web-search-2025-03-05")],
+        &[("x-api-key", "k"), ("anthropic-beta", "web-search-2025-03-05,interleaved-thinking-2025-05-14")],
     )]
     #[case::existing_advisor_beta_is_kept_without_an_advisor_tool(
         &[("anthropic-beta", "advisor-tool-2026-03-01")],
@@ -2369,7 +2369,7 @@ mod tests {
         json!({"speed": "fast"}),
         &[("anthropic-beta", "fast-mode-2026-02-01")],
     )]
-    #[case::differently_cased_beta_header_is_replaced_by_one_sorted_header(
+    #[case::differently_cased_beta_header_is_replaced_by_one_header(
         &[("Anthropic-Beta", "interleaved-thinking-2025-05-14")],
         json!({"messages": [{"role": "system", "content": "env", "output_config": {"effort": "low"}}]}),
         &[("anthropic-beta", "interleaved-thinking-2025-05-14,per-turn-control-2026-07-01")],
@@ -2377,17 +2377,17 @@ mod tests {
     #[case::every_beta_header_casing_is_unioned_into_one_header(
         &[("anthropic-beta", "interleaved-thinking-2025-05-14"), ("Anthropic-Beta", "web-search-2025-03-05")],
         json!({"speed": "fast"}),
-        &[("anthropic-beta", "fast-mode-2026-02-01,interleaved-thinking-2025-05-14,web-search-2025-03-05")],
+        &[("anthropic-beta", "interleaved-thinking-2025-05-14,web-search-2025-03-05,fast-mode-2026-02-01")],
     )]
     #[case::unknown_client_betas_survive_alongside_the_added_one(
         &[("anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,effort-2025-11-24")],
         json!({"messages": [{"role": "user", "content": "hi", "output_config": {"effort": "low"}}]}),
-        &[("anthropic-beta", "claude-code-20250219,context-management-2025-06-27,effort-2025-11-24,interleaved-thinking-2025-05-14,per-turn-control-2026-07-01")],
+        &[("anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,effort-2025-11-24")],
     )]
     #[case::safeguards_add_the_dangerous_tool_use_beta_to_the_client_betas(
         &[("anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14")],
         json!({"safeguards": [{"type": "dangerous_tool_use"}]}),
-        &[("anthropic-beta", "claude-code-20250219,dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14")],
+        &[("anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14,dangerous-tool-use-2026-09-03")],
     )]
     fn request_headers_merge_the_feature_betas(
         #[case] input: &[(&str, &str)],
@@ -2401,7 +2401,7 @@ mod tests {
     }
 
     #[test]
-    fn every_feature_merges_with_the_oauth_beta_sorted() {
+    fn every_feature_merges_with_the_oauth_beta() {
         let environment = validated(&[], Some(OAUTH_TOKEN), &[]).unwrap();
         let all_features = request(json!({
             "compaction": {"enabled": true},
@@ -2417,7 +2417,7 @@ mod tests {
                 BROWSER_ACCESS,
                 (
                     "anthropic-beta",
-                    "advanced-tool-use-2025-11-20,advisor-tool-2026-03-01,compact-2026-01-12,compact-2026-09-04,context-management-2025-06-27,fast-mode-2026-02-01,oauth-2025-04-20,per-turn-control-2026-07-01,structured-outputs-2025-11-13"
+                    "oauth-2025-04-20,compact-2026-09-04,structured-outputs-2025-11-13,fast-mode-2026-02-01,per-turn-control-2026-07-01,advisor-tool-2026-03-01,advanced-tool-use-2025-11-20,compact-2026-01-12,context-management-2025-06-27"
                 ),
             ])
         );
@@ -2481,10 +2481,10 @@ mod tests {
         "advisor-tool-2026-03-01,context-1m-2025-08-07",
         Some("context-1m-2025-08-07")
     )]
-    #[case::forwards_unknown_betas_sorted(
+    #[case::forwards_unknown_betas_in_first_seen_order(
         FOUNDRY,
         "zzz,files-api-2025-04-14,aaa",
-        Some("aaa,files-api-2025-04-14,zzz")
+        Some("zzz,files-api-2025-04-14,aaa")
     )]
     #[case::removes_the_header_when_nothing_is_left(FOUNDRY, "advisor-tool-2026-03-01", None)]
     #[case::cognitive_services_host(

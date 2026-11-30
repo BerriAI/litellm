@@ -320,7 +320,7 @@ def filter_and_transform_beta_headers(
 
     provider_mapping: Final = _provider_beta_mapping(provider, placement)
 
-    filtered_headers: Final[set[str]] = set()
+    filtered_headers: Final[list[str]] = []
 
     for header in beta_headers:
         header = header.strip()
@@ -341,9 +341,9 @@ def filter_and_transform_beta_headers(
             continue
 
         # Add the mapped header
-        filtered_headers.add(mapped_header)
+        filtered_headers.append(mapped_header)
 
-    return sorted(list(filtered_headers))
+    return list(dict.fromkeys(filtered_headers))
 
 
 def is_beta_header_supported(

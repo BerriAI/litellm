@@ -235,8 +235,8 @@ pub fn existing_betas(headers: &[(String, String)]) -> BetaSet {
 }
 
 /// Python's `_merge_beta_headers`, over every casing of the header at once: the union of what
-/// the caller sent and `added` replaces the header, sorted and deduplicated. Headers without
-/// any beta value stay as they are.
+/// the caller sent and `added` replaces the header, deduplicated first-seen-wins with the
+/// caller's values first. Headers without any beta value stay as they are.
 pub fn merge_beta_headers(headers: Headers, added: BetaSet) -> Headers {
     let merged = existing_betas(&headers).union(added);
     if merged.is_empty() {
@@ -3026,19 +3026,19 @@ mod tests {
     #[case::blank_beta_header(&[("Anthropic-Beta", " , "), ("x-api-key", "k")], &[], &[("Anthropic-Beta", " , "), ("x-api-key", "k")])]
     #[case::added_to_no_header(&[("x-api-key", "k")], &["b"], &[("x-api-key", "k"), ("anthropic-beta", "b")])]
     #[case::added_to_blank_header(&[("anthropic-beta", "  ")], &["b"], &[("anthropic-beta", "b")])]
-    #[case::sorted_after_merge(&[("anthropic-beta", "c,a")], &["b"], &[("anthropic-beta", "a,b,c")])]
+    #[case::ordered_after_merge(&[("anthropic-beta", "c,a")], &["b"], &[("anthropic-beta", "c,a,b")])]
     #[case::already_present(&[("anthropic-beta", "a,b")], &["a"], &[("anthropic-beta", "a,b")])]
     #[case::existing_normalized_without_additions(
         &[("Anthropic-Beta", "b, a ,b"), ("x-api-key", "k")],
         &[],
-        &[("x-api-key", "k"), ("anthropic-beta", "a,b")]
+        &[("x-api-key", "k"), ("anthropic-beta", "b,a")]
     )]
     #[case::every_casing_unioned_into_one_lowercase_header(
         &[("anthropic-beta", "a"), ("ANTHROPIC-BETA", "c"), ("x-api-key", "k")],
         &["b"],
-        &[("x-api-key", "k"), ("anthropic-beta", "a,b,c")]
+        &[("x-api-key", "k"), ("anthropic-beta", "a,c,b")]
     )]
-    fn merge_beta_headers_replaces_the_header_with_the_sorted_union(
+    fn merge_beta_headers_replaces_the_header_with_the_union(
         #[case] input: &[(&str, &str)],
         #[case] added: &[&str],
         #[case] expected: &[(&str, &str)],
@@ -3144,30 +3144,32 @@ mod tests {
     #[case::forwarded_bearer_merges_a_differently_cased_beta_header(
         &[("Anthropic-Beta", "web-search-2025-03-05"), ("authorization", OAUTH_BEARER)],
         None,
+        "web-search-2025-03-05,oauth-2025-04-20",
     )]
     #[case::forwarded_bearer_dedupes_an_existing_oauth_beta(
         &[("anthropic-beta", "web-search-2025-03-05, oauth-2025-04-20"), ("authorization", OAUTH_BEARER)],
         None,
+        "web-search-2025-03-05,oauth-2025-04-20",
     )]
     #[case::api_key_merges_the_existing_beta_header(
         &[("anthropic-beta", " web-search-2025-03-05 ,")],
         Some(OAUTH_TOKEN),
+        "web-search-2025-03-05,oauth-2025-04-20",
     )]
     #[case::forwarded_bearer_unions_every_beta_header_casing(
         &[("anthropic-beta", "oauth-2025-04-20"), ("ANTHROPIC-BETA", "web-search-2025-03-05"), ("authorization", OAUTH_BEARER)],
         None,
+        "oauth-2025-04-20,web-search-2025-03-05",
     )]
     fn oauth_beta_merges_into_existing_betas(
         #[case] forwarded: &[(&str, &str)],
         #[case] api_key: Option<&str>,
+        #[case] expected_beta: &str,
     ) {
         assert_eq!(
             optionally_handle_anthropic_oauth(headers(forwarded), api_key),
             OauthHandling::Bearer {
-                headers: headers(&[
-                    ("anthropic-beta", "oauth-2025-04-20,web-search-2025-03-05"),
-                    BROWSER_ACCESS,
-                ]),
+                headers: headers(&[("anthropic-beta", expected_beta), BROWSER_ACCESS]),
                 token: SecretValue::new(OAUTH_TOKEN),
             }
         );

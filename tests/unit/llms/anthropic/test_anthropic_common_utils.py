@@ -2857,7 +2857,7 @@ class TestMergeAnthropicBetaHeaders:
         from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
 
         assert merge_anthropic_beta_headers(["skills-2025-10-02", "files-api-2025-04-14"], "oauth-2025-04-20") == (
-            "files-api-2025-04-14,oauth-2025-04-20,skills-2025-10-02"
+            "skills-2025-10-02,files-api-2025-04-14,oauth-2025-04-20"
         )
 
     def test_list_and_comma_string_forms_agree(self):

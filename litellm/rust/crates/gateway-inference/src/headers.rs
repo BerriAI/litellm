@@ -11,10 +11,10 @@
 //! header bag as it writes, so a header added after the head, a stream's end included, is refused.
 //!
 //! Python only sends a custom header whose value is set, so a value that is empty is left out. It
-//! builds the call's details from the response's `_hidden_params`, which a `/v1/messages`
-//! response only carries for a stream, so the api base, the callback duration and the provider's
-//! headers of a complete Messages response are not sent. An OCR response carries them, but its
-//! provider headers are never copied in, so only its error response sends them.
+//! builds the call's details from the response's `_hidden_params`, which a complete
+//! `/v1/messages` response carries only as the provider's headers, so its api base and callback
+//! duration are not sent. An OCR response carries them, but its provider headers are never
+//! copied in, so only its error response sends them.
 
 use std::time::Instant;
 
@@ -306,9 +306,24 @@ fn request_id(headers: &Headers) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// `_ORGANIZATION_ID_HEADERS` in `get_headers.py`, in the order
+/// `get_provider_organization_id` reads them.
+const ORGANIZATION_ID_HEADERS: [&str; 2] = [
+    "anthropic-organization-id",
+    "llm_provider-anthropic-organization-id",
+];
+
+/// `get_provider_organization_id`: the first organization id header that has a value.
+fn organization_id(headers: &Headers) -> Option<String> {
+    ORGANIZATION_ID_HEADERS
+        .iter()
+        .find_map(|name| headers.get(name).filter(|value| !value.is_empty()))
+        .map(str::to_owned)
+}
+
 /// `process_response_headers` over a provider's raw headers: the OpenAI rate limit headers as
 /// they are, then every header prefixed `llm_provider-` unless it already is, then the provider's
-/// request id as `request-id`.
+/// request id as `request-id`, and its organization id as `anthropic-organization-id`.
 fn served_provider_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     let raw = provider(headers);
     let mut out = Headers::default();
@@ -329,6 +344,9 @@ fn served_provider_headers(headers: &[(String, String)]) -> Vec<(String, String)
     }
     if let Some(id) = request_id(&raw) {
         out.put("request-id", id);
+    }
+    if let Some(id) = organization_id(&raw) {
+        out.put("anthropic-organization-id", id);
     }
     out.0
 }
@@ -375,6 +393,9 @@ fn api_base(base: &str) -> String {
 fn served_details(entries: &CallState, now: Instant) -> Vec<(String, String)> {
     let stream = entries.stream_response;
     let hidden = stream || entries.call_type == Some(CallType::Aocr);
+    // A complete Messages response stamps the provider's headers into `_hidden_params`, so it
+    // sends them as a stream does; a complete OCR response never copies them in.
+    let provider_headers = stream || entries.call_type == Some(CallType::AnthropicMessages);
     let attempt = entries.attempt.as_ref();
     let deployment = entries.served_deployment.as_ref();
     let end = attempt
@@ -423,7 +444,7 @@ fn served_details(entries: &CallState, now: Instant) -> Vec<(String, String)> {
         );
     }
     let mut out = out.0;
-    if stream && let Some(record) = attempt {
+    if provider_headers && let Some(record) = attempt {
         out.extend(served_provider_headers(&record.provider_headers));
     }
     present(out)
@@ -757,7 +778,38 @@ mod tests {
         &[("via", "a"), ("via", "b")],
         &[("llm_provider-via", "a, b")]
     )]
-    fn a_served_streams_provider_headers_go_out_as_process_response_headers_makes_them(
+    #[case::the_organization_id_is_sent_bare(
+        &[("anthropic-organization-id", "org1")],
+        &[
+            ("llm_provider-anthropic-organization-id", "org1"),
+            ("anthropic-organization-id", "org1"),
+        ]
+    )]
+    #[case::the_organization_id_reads_case_insensitively(
+        &[("Anthropic-Organization-Id", "org1")],
+        &[
+            ("llm_provider-anthropic-organization-id", "org1"),
+            ("anthropic-organization-id", "org1"),
+        ]
+    )]
+    #[case::a_prefixed_only_organization_id_is_sent_bare(
+        &[("llm_provider-anthropic-organization-id", "org1")],
+        &[
+            ("llm_provider-anthropic-organization-id", "org1"),
+            ("anthropic-organization-id", "org1"),
+        ]
+    )]
+    #[case::the_bare_organization_id_wins_over_the_prefixed_one(
+        &[
+            ("llm_provider-anthropic-organization-id", "p"),
+            ("anthropic-organization-id", "b"),
+        ],
+        &[
+            ("llm_provider-anthropic-organization-id", "b"),
+            ("anthropic-organization-id", "b"),
+        ]
+    )]
+    fn a_served_responses_provider_headers_go_out_as_process_response_headers_makes_them(
         #[case] headers: &[(&str, &str)],
         #[case] expected: &[(&str, &str)],
     ) {
@@ -852,6 +904,37 @@ mod tests {
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>(),
             expected
+        );
+    }
+
+    #[rstest]
+    #[case::a_complete_messages_response(CallType::AnthropicMessages, false, true)]
+    #[case::a_messages_stream(CallType::AnthropicMessages, true, true)]
+    #[case::an_ocr_stream(CallType::Aocr, true, true)]
+    #[case::a_complete_ocr_response(CallType::Aocr, false, false)]
+    fn a_served_response_sends_the_providers_headers_as_pythons_hidden_params_carry_them(
+        #[case] call_type: CallType,
+        #[case] stream: bool,
+        #[case] sends: bool,
+    ) {
+        let mut entries = served_call(call_type, stream);
+        entries.attempt.as_mut().unwrap().provider_headers =
+            vec![("x-request-id".to_owned(), "req_up".to_owned())];
+        let sent = served_details(&entries, Instant::now());
+        let provider = sent
+            .into_iter()
+            .filter(|(name, _)| name.contains("request-id"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            provider,
+            if sends {
+                pairs(&[
+                    ("llm_provider-x-request-id", "req_up"),
+                    ("request-id", "req_up"),
+                ])
+            } else {
+                Vec::new()
+            }
         );
     }
 
