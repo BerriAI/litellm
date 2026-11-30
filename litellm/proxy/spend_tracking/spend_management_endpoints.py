@@ -1416,7 +1416,7 @@ async def get_spend_capture_rate(
       "http://localhost:4000/spend/capture_rate?provider=openai&start_date=2026-09-17&end_date=2026-09-23"
     ```
     """
-    from litellm.proxy.proxy_server import general_settings, prisma_client
+    from litellm.proxy.proxy_server import general_settings_view, prisma_client
 
     if not is_admin_view_safe(user_api_key_dict):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only proxy admins can read the capture rate")
@@ -1432,7 +1432,7 @@ async def get_spend_capture_rate(
             detail=f"Date range too large; maximum is {SPEND_CAPTURE_RATE_MAX_RANGE_DAYS} days",
         )
     configured: Final = SpendCaptureRateCheckSettings.model_validate(
-        general_settings.get("spend_capture_rate_check") or {}
+        general_settings_view().get("spend_capture_rate_check") or {}
     )
     result: Final = await capture_rate_report(
         prisma_client,

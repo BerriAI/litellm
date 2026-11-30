@@ -16723,6 +16723,7 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
     assert prometheus.set_spend_capture_rate.call_args_list == [
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
+        call(api_provider="bedrock", capture_rate=None),
     ]
 
 
