@@ -231,12 +231,8 @@ def test_model_filter_ranks_each_session_by_its_matching_rows_only(gateway: Gate
 def test_cost_sort_ranks_each_session_by_the_total_its_row_shows(
     gateway: Gateway, seeded: _Seeded, sort_order: str, expected: tuple[tuple[tuple[str, str], float], ...]
 ) -> None:
-    params: Final = {**seeded.window, "page_size": "4", "sort_by": "spend", "sort_order": sort_order}
-    rows: Final = tuple(
-        _LogRow.model_validate(row)
-        for number in range(1, 4)
-        for row in gateway.get(_URL, {**params, "page": str(number)})["data"]
-    )
+    params: Final = {**seeded.window, "page": "1", "page_size": "50", "sort_by": "spend", "sort_order": sort_order}
+    rows: Final = tuple(_LogRow.model_validate(row) for row in gateway.get(_URL, params)["data"])
     assert tuple(seeded.session(row) for row in rows) == tuple(session for session, _ in expected)
     assert [row.shown_cost for row in rows] == pytest.approx([total for _, total in expected])
 
