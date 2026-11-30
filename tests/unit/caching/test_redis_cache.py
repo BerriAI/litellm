@@ -644,6 +644,11 @@ def test_batch_get_counts_reads_counters_in_order_and_keeps_unset_keys_apart(sto
     assert cache.batch_get_counts(["dep-a", "dep-b", "dep-c"]) == (3, None, 0)
 
 
+def _redis_host_no_other_test_names() -> str:
+    """Every cache on one Redis address shares its breaker, failures already counted included."""
+    return f"redis-{uuid.uuid4().hex}.invalid"
+
+
 @pytest.fixture
 def sync_batch_cache_with_service_logger(redis_no_ping: None) -> Iterator[tuple[RedisCache, ServiceLogging]]:
     service_logger = ServiceLogging(mock_testing=True)
@@ -652,7 +657,7 @@ def sync_batch_cache_with_service_logger(redis_no_ping: None) -> Iterator[tuple[
     with patch(  # test-quality-ok: RedisCache.__init__ builds its client eagerly, with no injection point
         "litellm._redis.get_redis_client", return_value=failing_client
     ):
-        cache = RedisCache(host="127.0.0.1", port=_closed_port(), service_logger_obj=service_logger)
+        cache = RedisCache(host=_redis_host_no_other_test_names(), port=6379, service_logger_obj=service_logger)
     yield cache, service_logger
 
 
