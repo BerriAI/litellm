@@ -426,10 +426,9 @@ def _attached_context(context: Context) -> Generator[None]:
 def mcp_operation_trace_scope(*, queued: bool) -> AbstractContextManager[None]:
     """Capture the submitting message's parent before a persistent worker takes ownership."""
     current: Final = get_current_span()
-    anchor = mcp_message_transport_span()
-    if anchor is None and not current.get_span_context().is_valid:
-        root: Final = request_root_span()
-        anchor = root if root is not None and root.is_recording() else None
+    message: Final = mcp_message_transport_span()
+    root: Final = request_root_span() if message is None and not current.get_span_context().is_valid else None
+    anchor: Final = root if root is not None and root.is_recording() else message
     parent: Final = getattr(current, "parent", None)
     span: Final = (
         anchor
@@ -449,8 +448,6 @@ def inject_mcp_trace_headers(headers: MutableMapping[str, str]) -> None:
     for key in _W3C_TRACE_HEADERS:
         if key in propagated:
             headers[key] = propagated[key]
-        elif key in headers:
-            del headers[key]
 
 
 def _outgoing_trace_context(parent_span: object) -> Context | None:
