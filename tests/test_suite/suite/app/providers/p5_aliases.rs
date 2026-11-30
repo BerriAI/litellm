@@ -238,6 +238,10 @@ fn aliased_rows() -> (Rows, AliasTable) {
         kek: None,
         overrides_revision: 0,
         price_overrides: None,
+        mcp: Default::default(),
+        guardrails: Default::default(),
+        policies: Default::default(),
+        router_profiles: Vec::new(),
     };
     let org_config = OrgConfig {
         org: OrgRow {
@@ -249,6 +253,10 @@ fn aliased_rows() -> (Rows, AliasTable) {
             end_user_auto_create: false,
             end_user_cap: 0,
             end_user_default_policy: None,
+            blocked_end_users: Default::default(),
+            logging_policy: None,
+            request_log_retention_days: None,
+            search_tool_deny_by_default: false,
             is_system: false,
         },
         teams: Vec::new(),
@@ -258,6 +266,10 @@ fn aliased_rows() -> (Rows, AliasTable) {
         projects: Vec::new(),
         tags: Vec::new(),
         grants: Vec::new(),
+        mcp: Default::default(),
+        guardrails: Default::default(),
+        policies: Default::default(),
+        router_profiles: Vec::new(),
     };
     let full = ConfigSnapshotData {
         revisions: RevisionVector::default(),

@@ -176,6 +176,7 @@ fn screened<A: ApiAuthentication + 'static>(
                 captured_model: None,
                 base_url: &base,
                 provider_params: &row.params.provider,
+                flags: None,
             };
             Some(unsupported(ir, &port.caps(&view)))
         })
