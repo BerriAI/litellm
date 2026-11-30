@@ -16248,7 +16248,7 @@ def _redis_cache_from_cache_params(namespace: str | None) -> RedisCache:
         pytest.param(
             lambda: _redis_cache_from_cache_params("rslcns"),
             "rslcns:litellm_proxy.auth_cache_invalidation",
-            id="cache_params-namespace-assigned-after-the-redis-cache-is-built",
+            id="cache_params-namespace",
         ),
         pytest.param(
             lambda: RedisCache(host="127.0.0.1", port=1, namespace="rslcns"),

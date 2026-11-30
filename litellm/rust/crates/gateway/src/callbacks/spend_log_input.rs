@@ -26,8 +26,8 @@ const CACHE_OFF: &str = "Cache OFF";
 ///   `disable_spend_updates`, `disable_error_logs`, `disable_responses_id_security`,
 ///   `store_prompts_in_spend_logs`, `turn_off_message_logging`, the row's redaction and length
 ///   settings, a proxy `max_budget`, `apply_search_free_tier`, `spend_logs_metadata_fields`) is
-///   one the config types do not name, and `admit/checks/config.rs` sends any config that sets
-///   one to Python. So no prompt is stored, the row is written, and nothing is charged to a proxy
+///   not honored by the Rust gateway, and `admit/checks/config.rs` sends any config that sets one
+///   to Python. So no prompt is stored, the row is written, and nothing is charged to a proxy
 ///   budget. `BACKGROUND_INTERACTION_COST_POLLING_ENABLED` is a variable `Environment` does not
 ///   read, so admit cannot see it, but it only reaches background Responses jobs, which this
 ///   route never serves.
@@ -232,7 +232,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             litellm_call_id: served.call_id,
         },
         kwargs: Kwargs {
-            model,
+            model: deployment.served().model,
             custom_llm_provider: served.provider,
             litellm_call_id: served.call_id,
             litellm_trace_id: served.trace_id,
