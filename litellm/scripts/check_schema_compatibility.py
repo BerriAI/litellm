@@ -36,7 +36,9 @@ RENAMED_UNRELEASED_FIELDS: Final = frozenset(
 def parse_model_fields(schema: str) -> Schema:
     def fields(body: str) -> Mapping[str, str]:
         parts: Final = tuple(line.split() for line in body.splitlines())
-        return MappingProxyType({part[0]: " ".join(part[1:]) for part in parts if len(part) >= 2})
+        return MappingProxyType(
+            {part[0]: " ".join(part[1:]) for part in parts if len(part) >= 2 and part[0].isidentifier()}
+        )
 
     return MappingProxyType({match[1]: fields(match[2]) for match in MODELS.finditer(schema)})
 
