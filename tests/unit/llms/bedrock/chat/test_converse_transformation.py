@@ -9082,15 +9082,30 @@ def test_transform_request_neutralized_tool_output_guarded_mid_history(monkeypat
         ),
     ],
 )
+@pytest.mark.parametrize(
+    ("user_turn", "optional_params"),
+    [
+        pytest.param({"role": "user", "content": "look it up"}, {}, id="unguarded"),
+        pytest.param(
+            {"role": "user", "content": [{"type": "guarded_text", "text": "look it up"}]},
+            {"guardrailConfig": {"guardrailIdentifier": "gid", "guardrailVersion": "1"}},
+            id="guarded",
+        ),
+    ],
+)
 def test_transform_request_neutralized_tool_result_keeps_its_cache_point(
-    monkeypatch, tool_message: Mapping[str, object], cache_point: Mapping[str, str]
+    monkeypatch,
+    tool_message: Mapping[str, object],
+    cache_point: Mapping[str, str],
+    user_turn: Mapping[str, object],
+    optional_params: Mapping[str, object],
 ):
     monkeypatch.setattr(litellm, "modify_params", False)
 
     result: Final = AmazonConverseConfig()._transform_request(
         model="us.anthropic.claude-sonnet-5-5",
         messages=[
-            {"role": "user", "content": "look it up"},
+            user_turn,
             {
                 "role": "assistant",
                 "content": None,
@@ -9098,7 +9113,7 @@ def test_transform_request_neutralized_tool_result_keeps_its_cache_point(
             },
             tool_message,
         ],
-        optional_params={},
+        optional_params=dict(optional_params),
         litellm_params={},
         headers={},
     )

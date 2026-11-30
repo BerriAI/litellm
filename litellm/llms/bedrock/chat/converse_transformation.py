@@ -589,9 +589,14 @@ class AmazonConverseConfig(BaseConfig):
                 name = message.get("name")
                 label = f"tool result for {tool_call_id or name or 'unknown'}"
                 result_text: Final = f"[{label}: {_result_text(message)}]"
-                content: Final = [{"type": "guarded_text", "text": result_text}] if guards_tool_results else result_text
+                mark: Final = _cache_mark_of(message)
+                user_turn: Final = (
+                    {"role": "user", "content": [{"type": "guarded_text", "text": result_text, **mark}]}
+                    if guards_tool_results
+                    else {"role": "user", "content": result_text, **mark}
+                )
                 return cast(  # cast-ok: the user message keeps the tool result's cache mark, read off a loose dict
-                    AllMessageValues, {"role": "user", "content": content, **_cache_mark_of(message)}
+                    AllMessageValues, user_turn
                 )
             return message
 
