@@ -134,10 +134,8 @@ async fn arrived<T>(received: &mut BoxStream<'static, T>) -> Option<T> {
         .flatten()
 }
 
-// `Cache` assigns `cache_params.namespace` to the `RedisCache` after building it, so the native
-// client carries none, while main read the channel's prefix off the `RedisCache`
 #[tokio::test]
-async fn a_namespace_the_client_does_not_carry_prefixes_the_channel_on_the_wire() {
+async fn the_namespace_it_is_given_prefixes_the_channel_on_the_wire() {
     const PREFIXED: &str = "prod:litellm_proxy.auth_cache_invalidation";
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
     let client = connect(&deployment);

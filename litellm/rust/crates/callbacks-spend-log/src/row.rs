@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use aws_lc_rs::digest::{SHA256, digest};
 use litellm_python_compat::{BigInt, Value, datetime::IsoDateTime, truthy::truthy, unicode};
+use litellm_standard_logging::reconstruct_model_name;
 use num_traits::ToPrimitive;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -150,23 +151,6 @@ fn looks_like_model_name(model: &str) -> bool {
         .unwrap_or(model);
     candidate.chars().count() <= MAX_SPEND_LOG_MODEL_NAME_LENGTH
         && !candidate.chars().any(unicode::isspace)
-}
-
-fn reconstruct_model_name(
-    model_name: &str,
-    custom_llm_provider: Option<&str>,
-    deployment: Option<&str>,
-) -> String {
-    if let Some(deployment) = deployment
-        && deployment.contains('/')
-    {
-        return deployment.to_owned();
-    }
-    if !model_name.is_empty() && !model_name.contains('/') && custom_llm_provider == Some("bedrock")
-    {
-        return format!("bedrock/{model_name}");
-    }
-    model_name.to_owned()
 }
 
 fn scrub_raw_model_from_error_information(information: &Value, raw_model: &str) -> Value {

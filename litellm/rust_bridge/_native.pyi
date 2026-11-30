@@ -1,5 +1,5 @@
 from asyncio import Future
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Container, Mapping, Sequence
 from datetime import datetime
 from typing import (
     ClassVar,
@@ -2023,6 +2023,10 @@ def auth_managed_agent_route_allowed(route: str, method: str | None = None) -> b
 def auth_route_matches_prefix(route: str, allowed_route: str) -> bool: ...
 def classify_billable_route(path: str, method: str) -> tuple[Literal["llm", "mcp", "a2a"], str] | None: ...
 def billable_route_passthrough_prefixes() -> list[str]: ...
+def claude_code_listed_id(name: str, max_input_tokens: float | None, routes: Container[str]) -> str: ...
+def claude_code_read_back(id: str, routes: Container[str]) -> str | None: ...
+def claude_code_looks_listed(id: str) -> bool: ...
+def claude_code_picker_accepts(name: str) -> bool: ...
 def auth_route_matches_denied(route: str, denied_route: str) -> bool: ...
 def auth_first_denied_route(forwarded_routes: Sequence[str], denied_sources: Sequence[object]) -> str | None: ...
 def auth_jwt_team_routes_grant(route: str, team_allowed_routes: object) -> bool: ...
@@ -2888,6 +2892,10 @@ __all__ = [
     "budget_check_decision",
     "bundled_model_cost_map",
     "classify_billable_route",
+    "claude_code_listed_id",
+    "claude_code_looks_listed",
+    "claude_code_picker_accepts",
+    "claude_code_read_back",
     "completion",
     "drain_post_call_redis_batches",
     "embedding",
@@ -3124,7 +3132,6 @@ class _ModelInfoStep(_Step):
         "cost_entry",
         "provider",
         "pattern_models",
-        "bedrock_base",
         "discovered",
         "user_model_info",
         "group_params",
