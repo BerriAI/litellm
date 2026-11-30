@@ -967,6 +967,21 @@ class MCPRequestHandler:
                 admitted_credential=admitted_credential,
             )
 
+            if not request_route.startswith("/.well-known/"):
+                targeted_true_passthrough: Final = MCPRequestHandler._targeted_true_passthrough_servers(
+                    path=request_route,
+                    mcp_servers=mcp_servers,
+                    client_ip=IPAddressUtils.get_mcp_client_ip(request),
+                )
+                if targeted_true_passthrough:
+                    await MCPRequestHandler._validate_true_passthrough_jwt_if_configured(
+                        targets=targeted_true_passthrough,
+                        mcp_server_auth_headers=mcp_server_auth_headers,
+                        mcp_auth_header=mcp_auth_header,
+                        oauth2_headers=oauth2_headers,
+                        request=request,
+                    )
+
             return (
                 validated_user_api_key_auth,
                 mcp_auth_header,
@@ -1096,6 +1111,28 @@ class MCPRequestHandler:
         return [servers_and_path]
 
     @staticmethod
+    def _targeted_true_passthrough_servers(
+        path: str, mcp_servers: Sequence[str] | None, client_ip: str | None
+    ) -> tuple[MCPServer, ...]:
+        """Every resolved targeted server whose ``auth_type == true_passthrough``, even in mixed-target requests."""
+        from litellm.proxy.mcp_server.mcp_server_manager import (
+            global_mcp_server_manager,
+        )
+        from litellm.types.mcp import MCPAuth
+
+        target_names: Final = MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers)
+        if not target_names:
+            return ()
+
+        resolved: Final = tuple(
+            server
+            for name in target_names
+            if (server := global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)) is not None
+            and server.auth_type == MCPAuth.true_passthrough
+        )
+        return resolved
+
+    @staticmethod
     def _target_servers_are_true_passthrough(path: str, mcp_servers: list[str] | None, client_ip: str | None) -> bool:
         """
         True only when EVERY MCP server the request targets is ``auth_type == true_passthrough``.
@@ -1114,11 +1151,156 @@ class MCPRequestHandler:
         if not target_names:
             return False
 
-        for name in target_names:
-            server = global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)
-            if server is None or server.auth_type != MCPAuth.true_passthrough:
-                return False
-        return True
+        resolved: Final = tuple(
+            global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip) for name in target_names
+        )
+        return all(server is not None and server.auth_type == MCPAuth.true_passthrough for server in resolved)
+
+    @staticmethod
+    def _true_passthrough_requires_jwt_validation(server: MCPServer) -> bool:
+        return any(aud.strip() for aud in (server.accepted_audiences or ())) or any(
+            scope.strip() for scope in (server.required_scopes or ())
+        )
+
+    @staticmethod
+    def _resolve_true_passthrough_server_token(
+        server: MCPServer,
+        *,
+        mcp_server_auth_headers: Mapping[str, Mapping[str, str]] | None,
+        mcp_auth_header: str | None,
+        oauth2_headers: Mapping[str, str] | None,
+    ) -> str | None:
+        """Resolve the exact bearer credential upstream forwarding will send for ``server``.
+
+        Matches ``prepare_upstream_client`` precedence: ``_server_auth_header_for`` picks the
+        per-server header map/value (if present) or else ``x-mcp-auth``; if that chosen entry
+        carries an ``Authorization`` credential it wins, otherwise egress falls back to
+        ``oauth2_headers["Authorization"]`` (never back to ``x-mcp-auth`` when a per-server
+        header map without ``Authorization`` was supplied).
+        """
+        from litellm.proxy.mcp_server.utils import (
+            lookup_mcp_server_auth_in_headers,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        )
+
+        per_server: Final = (
+            lookup_mcp_server_auth_in_headers(
+                mcp_server_auth_headers,
+                alias=server.alias,
+                server_name=server.server_name,
+                access_groups=server.access_groups,
+            )
+            if mcp_server_auth_headers
+            else None
+        )
+        selected_header: Final = mcp_auth_header if per_server is None else per_server
+        if isinstance(selected_header, Mapping):
+            per_server_auth: Final = next((v for k, v in selected_header.items() if k.lower() == "authorization"), None)
+            if per_server_auth is not None:
+                return per_server_auth
+            if server.spec_path and mcp_auth_header:
+                return mcp_auth_header
+        elif isinstance(selected_header, str) and selected_header:
+            return selected_header
+        return (oauth2_headers or {}).get("Authorization")
+
+    @staticmethod
+    def _true_passthrough_challenge_headers(
+        server: MCPServer,
+        *,
+        request: Request | None,
+        invalid_token: bool,
+    ) -> dict[str, str] | None:
+        if request is None:
+            return None
+        server_name: Final = server.alias or server.server_name
+        if not server_name:
+            return None
+        resource_metadata_url: Final = get_passthrough_resource_metadata_url(request.scope, server_name)
+        error_attr: Final = 'error="invalid_token", ' if invalid_token else ""
+        return {"WWW-Authenticate": f'Bearer {error_attr}resource_metadata="{resource_metadata_url}"'}
+
+    @staticmethod
+    async def _validate_single_true_passthrough_server(
+        server: MCPServer,
+        *,
+        raw_credential: str | None,
+        request: Request | None = None,
+    ) -> None:
+        """Stateless fail-closed JWT gate for one configured ``true_passthrough`` server."""
+        if not MCPRequestHandler._true_passthrough_requires_jwt_validation(server):
+            return
+
+        from litellm.proxy.auth import (
+            core as auth_core,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        )
+        from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+
+        token: Final = _normalize_caller_admission_credential(raw_credential or "")
+        if not token or not proxy_jwt.is_jwt(token):
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "error": "invalid_token",
+                    "error_description": "true_passthrough JWT validation requires a verifiable JWT bearer token.",
+                },
+                headers=MCPRequestHandler._true_passthrough_challenge_headers(
+                    server, request=request, invalid_token=bool(token)
+                ),
+            )
+
+        auth_settings: Final = auth_core.proxy_settings()
+        server_audiences: Final = MCPRequestHandler._resolve_forward_authorized_token_audiences((server,))
+        try:
+            claims: Final = await proxy_jwt.verify(auth_settings, token, audience=server_audiences)
+        except (HTTPException, ProxyException):
+            raise
+        except Exception as e:  # noqa: BLE001  # RustDenial.Plain raises bare Exception; fail closed 401
+            MCPRequestHandler._raise_503_if_db_unavailable(e)
+            raise HTTPException(
+                status_code=401,
+                detail=f"Authentication Error, {e}",
+                headers=MCPRequestHandler._true_passthrough_challenge_headers(
+                    server, request=request, invalid_token=True
+                ),
+            ) from None
+
+        MCPRequestHandler._enforce_target_audiences((server,), claims)
+        MCPRequestHandler._enforce_required_scopes(server, claims)
+
+    @staticmethod
+    async def _validate_true_passthrough_jwt_if_configured(
+        *,
+        targets: Sequence[MCPServer],
+        mcp_server_auth_headers: Mapping[str, Mapping[str, str]] | None = None,
+        mcp_auth_header: str | None = None,
+        oauth2_headers: Mapping[str, str] | None = None,
+        request: Request | None = None,
+    ) -> None:
+        """Stateless fail-closed JWT gate for ``true_passthrough`` servers that opt into
+        ``accepted_audiences`` or ``required_scopes``.
+
+        Verifies signature, issuer, expiration, audience, and scopes against the proxy's JWKS
+        for the exact credential each configured server will forward upstream, without looking up
+        a LiteLLM user/team or running LiteLLM MCP permission checks. Servers that configure
+        neither ``accepted_audiences`` nor ``required_scopes`` are skipped unchanged.
+        """
+        configured_targets: Final = tuple(
+            server for server in targets if MCPRequestHandler._true_passthrough_requires_jwt_validation(server)
+        )
+        if not configured_targets:
+            return
+
+        for server in configured_targets:
+            await MCPRequestHandler._validate_single_true_passthrough_server(
+                server,
+                raw_credential=MCPRequestHandler._resolve_true_passthrough_server_token(
+                    server,
+                    mcp_server_auth_headers=mcp_server_auth_headers,
+                    mcp_auth_header=mcp_auth_header,
+                    oauth2_headers=oauth2_headers,
+                ),
+                request=request,
+            )
 
     @staticmethod
     def _legacy_delegate_targets(

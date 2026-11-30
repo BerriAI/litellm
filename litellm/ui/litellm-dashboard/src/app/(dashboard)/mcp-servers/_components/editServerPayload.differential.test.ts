@@ -267,9 +267,13 @@ const legacyBuild = (values: Record<string, any>, ui: EditServerUiState) => {
       ? Boolean(dcrBridgeRaw ?? mcpServer.dcr_bridge)
       : false,
     ...(() => {
-      if (restValues.auth_type === AUTH_TYPE.OAUTH_DELEGATE) {
+      if (isClientForwardedTokenMode(restValues.auth_type)) {
         return {
-          forward_authorized_token: Boolean(mcpServer.forward_authorized_token),
+          ...(restValues.auth_type === AUTH_TYPE.OAUTH_DELEGATE
+            ? { forward_authorized_token: Boolean(mcpServer.forward_authorized_token) }
+            : mcpServer.forward_authorized_token
+              ? { forward_authorized_token: false }
+              : {}),
           accepted_audiences: mcpServer.accepted_audiences ?? [],
           required_scopes: mcpServer.required_scopes ?? [],
           scopes_jwt_field: mcpServer.scopes_jwt_field ?? "scp",

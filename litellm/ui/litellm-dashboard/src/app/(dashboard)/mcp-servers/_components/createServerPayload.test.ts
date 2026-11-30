@@ -328,10 +328,26 @@ describe("buildCreateServerPayload forward_authorized_token", () => {
     expect(payload.scopes_jwt_field).toBe("roles");
   });
 
-  it("drops forward_authorized_token fields for non-oauth_delegate auth types", () => {
+  it("sends JWT validation fields on true_passthrough while keeping forward_authorized_token false", () => {
     const payload = payloadOf(
       build({
         auth_type: "true_passthrough",
+        forward_authorized_token: true,
+        accepted_audiences: ["api://att-billing-mcp"],
+        required_scopes: ["Mcp.Invoke"],
+        scopes_jwt_field: "roles",
+      }),
+    );
+    expect(payload.forward_authorized_token).toBe(false);
+    expect(payload.accepted_audiences).toEqual(["api://att-billing-mcp"]);
+    expect(payload.required_scopes).toEqual(["Mcp.Invoke"]);
+    expect(payload.scopes_jwt_field).toBe("roles");
+  });
+
+  it("drops forward_authorized_token fields for non-client-forwarded auth types", () => {
+    const payload = payloadOf(
+      build({
+        auth_type: "none",
         forward_authorized_token: true,
         accepted_audiences: ["api://att-billing-mcp"],
         required_scopes: ["Mcp.Invoke"],

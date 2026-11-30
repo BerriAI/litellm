@@ -3,7 +3,7 @@ import React from "react";
 import { useTranslation } from "react-i18next";
 
 import { MountedFormField } from "@/components/common_components/MountedFormField";
-import { AUTH_TYPE } from "@/components/mcp_tools/types";
+import { AUTH_TYPE, isClientForwardedTokenMode } from "@/components/mcp_tools/types";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -20,24 +20,26 @@ export default function ForwardAuthorizedTokenSection({
   initialChecked?: boolean;
 }) {
   const { t } = useTranslation();
-  if (authType !== AUTH_TYPE.OAUTH_DELEGATE) return null;
+  if (!isClientForwardedTokenMode(authType)) return null;
 
   return (
     <div className="space-y-4">
-      <MountedFormField
-        label={
-          <span className="text-sm font-medium text-foreground flex items-center">
-            {t("mcpServers.forwardAuthorizedToken.toggle.label")}
-            <SimpleTooltip content={t("mcpServers.forwardAuthorizedToken.toggle.tooltip")}>
-              <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
-            </SimpleTooltip>
-          </span>
-        }
-        name="forward_authorized_token"
-        defaultValue={initialChecked}
-      >
-        {(control) => <Switch {...switchControl(control)} />}
-      </MountedFormField>
+      {authType === AUTH_TYPE.OAUTH_DELEGATE && (
+        <MountedFormField
+          label={
+            <span className="text-sm font-medium text-foreground flex items-center">
+              {t("mcpServers.forwardAuthorizedToken.toggle.label")}
+              <SimpleTooltip content={t("mcpServers.forwardAuthorizedToken.toggle.tooltip")}>
+                <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
+              </SimpleTooltip>
+            </span>
+          }
+          name="forward_authorized_token"
+          defaultValue={initialChecked}
+        >
+          {(control) => <Switch {...switchControl(control)} />}
+        </MountedFormField>
+      )}
 
       <MountedFormField
         label={
