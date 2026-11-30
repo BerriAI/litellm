@@ -127445,5 +127445,17 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "token_count_framing": 100.0
+    },
+    "assetfeed/assetfeed-embed-v1": {
+        "litellm_provider": "assetfeed",
+        "mode": "embedding",
+        "output_vector_size": 1024,
+        "source": "https://assetfeed.com/models"
+    },
+    "assetfeed/assetfeed-ocr-v1": {
+        "litellm_provider": "assetfeed",
+        "mode": "chat",
+        "source": "https://assetfeed.com/models",
+        "supports_vision": true
     }
 }
