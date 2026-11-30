@@ -22,7 +22,9 @@ def count_tool_upstream(
             return httpx2.Response(202)
         results: Final[Mapping[str, Mapping[str, object]]] = {
             "initialize": {
-                "protocolVersion": payload.get("params", {}).get("protocolVersion"),
+                "protocolVersion": payload["params"].get("protocolVersion")
+                if payload["method"] == "initialize"
+                else None,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "count", "version": "1"},
             },

@@ -10,7 +10,7 @@ import json
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, contextmanager, nullcontext
 from functools import partial
 from importlib.metadata import version
 from types import MappingProxyType
@@ -27,7 +27,7 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._stream_protocols import ReadStream, WriteStream
-from mcp.shared.dispatcher import CallOptions
+from mcp.shared.dispatcher import CallOptions, ProgressFnT
 from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
 from mcp.shared.message import SessionMessage
 from typing_extensions import ReadOnly, TypedDict, assert_never
@@ -228,6 +228,25 @@ def _first_non_cancelled_cause(exc: BaseException, cleanup_errors: tuple[Excepti
 
 _SDK_READ_TIMEOUT_CODE: Final = REQUEST_TIMEOUT
 """The code the MCP SDK puts on its own elapsed read timeout."""
+
+
+@contextmanager
+def _tool_progress_deadline(idle_seconds: float | None, on_progress: ProgressFnT) -> Generator[ProgressFnT, None, None]:
+    if idle_seconds is None:
+        yield on_progress
+        return
+
+    with anyio.move_on_after(idle_seconds) as scope:
+
+        async def renew(progress: float, total: float | None, message: str | None) -> None:
+            now: Final = anyio.current_time()
+            if now < scope.deadline:
+                scope.deadline = now + idle_seconds
+            await on_progress(progress, total, message)
+
+        yield renew
+    if scope.cancelled_caught:
+        raise TimeoutError(f"MCP tool call received no progress for {idle_seconds:g} seconds")
 
 
 def as_mcp_read_timeout(exc: BaseException) -> TimeoutError | None:
@@ -1235,13 +1254,7 @@ class MCPClient:
         """
         verbose_logger.info("MCP client calling tool '%s'", call_tool_request_params.name)
 
-        async def on_progress(
-            idle_scope: anyio.CancelScope, progress: float, total: float | None, message: str | None
-        ) -> None:
-            if self.tool_idle_timeout_seconds is not None:
-                now: Final = anyio.current_time()
-                if now < idle_scope.deadline:
-                    idle_scope.deadline = now + self.tool_idle_timeout_seconds
+        async def on_progress(progress: float, total: float | None, message: str | None) -> None:
             percentage: Final = (progress / total * 100) if total else 0
             verbose_logger.info(
                 f"MCP Tool '{call_tool_request_params.name}' progress: "
@@ -1271,16 +1284,15 @@ class MCPClient:
             async def request(
                 responses: InputResponses | None, state: str | None
             ) -> MCPCallToolResult | InputRequiredResult:
-                with anyio.move_on_after(self.tool_idle_timeout_seconds) as idle_scope:
+                with _tool_progress_deadline(self.tool_idle_timeout_seconds, on_progress) as progress_callback:
                     return await session.call_tool(
                         name=call_tool_request_params.name,
                         arguments=call_tool_request_params.arguments,
                         input_responses=responses,
                         request_state=state,
-                        progress_callback=partial(on_progress, idle_scope),
+                        progress_callback=progress_callback,
                         allow_input_required=True,
                     )
-                raise TimeoutError(f"MCP tool call received no progress for {self.tool_idle_timeout_seconds:g} seconds")
 
             return await self._request_with_interaction(
                 session,
