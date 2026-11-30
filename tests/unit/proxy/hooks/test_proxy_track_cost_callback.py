@@ -2463,6 +2463,38 @@ async def test_enrich_remembers_a_key_missing_from_the_db_for_the_auth_cache_ttl
 
 
 @pytest.mark.asyncio
+async def test_enrich_remembers_as_many_missing_keys_as_the_auth_cache_holds_and_none_with_a_zero_ttl():
+    load_key: Final = AsyncMock(return_value=None)
+    callers: Final = tuple(f"custom-auth-caller-{n}" for n in range(300))
+
+    async def aliases_of_every_caller() -> set[object]:
+        return {
+            (await ProxyDBLogger._enrich_failure_metadata_with_key_info({"user_api_key": caller})).get(
+                "user_api_key_alias"
+            )
+            for caller in callers
+        }
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.auth.auth_checks.load_key_object", load_key),
+    ):
+        with patch(
+            "litellm.proxy.proxy_server.user_api_key_cache",
+            UserApiKeyCache(default_in_memory_ttl=60, max_size_in_memory=300),
+        ):
+            assert await aliases_of_every_caller() == {None}
+            load_key.return_value = UserAPIKeyAuth(token="created-later-hash", key_alias="created-later")
+            assert await aliases_of_every_caller() == {None}
+
+        load_key.return_value = None
+        with patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache(default_in_memory_ttl=0)):
+            assert await aliases_of_every_caller() == {None}
+            load_key.return_value = UserAPIKeyAuth(token="created-later-hash", key_alias="created-later")
+            assert await aliases_of_every_caller() == {"created-later"}
+
+
+@pytest.mark.asyncio
 async def test_enrich_failure_metadata_skips_when_team_alias_present():
     """
     When team_alias is already populated, _enrich_failure_metadata_with_key_info

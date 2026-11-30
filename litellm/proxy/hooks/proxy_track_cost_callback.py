@@ -1,6 +1,7 @@
 import asyncio
 import time
 import traceback
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -15,8 +16,6 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import reporting_nested_tool_call_failure
 from litellm._logging import verbose_proxy_logger
-from litellm.caching.dual_cache import LimitedSizeOrderedDict
-from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY
 from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import (
     BACKGROUND_INTERACTION_COST_POLLING_ENABLED,
@@ -178,12 +177,21 @@ _CAPTURED_IDENTITY_CALL_TYPES: Final[frozenset[str]] = frozenset(
 
 FAILURE_SPEND_COUNTER_WAIT_SECONDS: Final = 1.0
 
-_KEYS_MISSING_FROM_DB: Final = LimitedSizeOrderedDict(max_size=DEFAULT_MAX_SIZE_IN_MEMORY)
+_KEYS_MISSING_FROM_DB: Final[OrderedDict[str, float]] = OrderedDict()  # mutable-ok: per-process cache of lookup misses
 
 
-def _key_recently_missing_from_db(api_key_hash: object, ttl: float) -> bool:
-    missed_at: Final = _KEYS_MISSING_FROM_DB.get(api_key_hash)
-    return isinstance(missed_at, float) and time.monotonic() - missed_at < ttl
+def _key_recently_missing_from_db(api_key_hash: str | None, ttl: float) -> bool:
+    missed_at: Final = None if api_key_hash is None else _KEYS_MISSING_FROM_DB.get(api_key_hash)
+    return missed_at is not None and time.monotonic() - missed_at < ttl
+
+
+def _remember_key_missing_from_db(api_key_hash: str | None, max_size: int) -> None:
+    if api_key_hash is None:
+        return
+    _KEYS_MISSING_FROM_DB[api_key_hash] = time.monotonic()
+    _KEYS_MISSING_FROM_DB.move_to_end(api_key_hash)
+    while len(_KEYS_MISSING_FROM_DB) > max_size:
+        _ = _KEYS_MISSING_FROM_DB.popitem(last=False)
 
 
 _OBJECT_MAPPING: Final = TypeAdapter(ObjectMapping)
@@ -1288,6 +1296,8 @@ class _ProxyDBLogger(CustomLogger):
             user_api_key_cache,
         )
 
+        key_hash_text: Final = api_key_hash if isinstance(api_key_hash, str) else None
+
         # Step 1: If key fields are missing, look up the full key object
         if resolve_missing_key_identity and metadata.get("user_api_key_alias") is None:
             try:
@@ -1297,7 +1307,10 @@ class _ProxyDBLogger(CustomLogger):
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
                     check_cache_only=_key_recently_missing_from_db(
-                        api_key_hash, user_api_key_cache.default_in_memory_ttl or DEFAULT_IN_MEMORY_TTL
+                        key_hash_text,
+                        DEFAULT_IN_MEMORY_TTL
+                        if user_api_key_cache.default_in_memory_ttl is None
+                        else user_api_key_cache.default_in_memory_ttl,
                     ),
                 )
                 if metadata.get("user_api_key_alias") is None:
@@ -1312,7 +1325,7 @@ class _ProxyDBLogger(CustomLogger):
                     metadata["user_api_key_project_id"] = key_obj.project_id
             except Exception as e:
                 if isinstance(e, ProxyException) and e.type == ProxyErrorTypes.token_not_found_in_db:
-                    _KEYS_MISSING_FROM_DB[api_key_hash] = time.monotonic()
+                    _remember_key_missing_from_db(key_hash_text, user_api_key_cache.max_size_in_memory)
                 verbose_proxy_logger.debug(
                     "Failed to enrich failure metadata with key info for api_key=%s",
                     api_key_hash,
