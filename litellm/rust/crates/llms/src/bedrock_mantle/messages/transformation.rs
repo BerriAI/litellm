@@ -926,6 +926,10 @@ impl MessagesReply for BedrockMantleMessagesConfig {
     ) -> Option<RetriedRequest> {
         ANTHROPIC_MESSAGES_CONFIG.retry_after_http_error(status, error_text, request_body, context)
     }
+
+    fn retry_headers_after_http_error(&self, headers: Headers, retried_body: &Value) -> Headers {
+        ANTHROPIC_MESSAGES_CONFIG.retry_headers_after_http_error(headers, retried_body)
+    }
 }
 
 #[cfg(test)]
