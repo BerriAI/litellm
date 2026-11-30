@@ -2201,7 +2201,7 @@ def _long_prompt_body(group: str) -> dict[str, object]:
     return {"model": group, "messages": [{"role": "user", "content": _LONG_PROMPT}], "max_tokens": 16}
 
 
-def _single_deployment_router(group: str, backend_model: str) -> Router:
+def _single_deployment_router(group: str, backend_model: str, base_model: str | None = None) -> Router:
     return Router(
         model_list=[
             Deployment(
@@ -2209,6 +2209,7 @@ def _single_deployment_router(group: str, backend_model: str) -> Router:
                 litellm_params=LiteLLM_Params(model=backend_model, api_key="sk-fake"),
                 model_info=ModelInfo(
                     id=f"{group}-deployment",
+                    base_model=base_model,
                     input_cost_per_token=_LONG_PROMPT_INPUT_RATE,
                     output_cost_per_token=0.0002,
                     max_output_tokens=128000,
@@ -2349,6 +2350,34 @@ async def test_a_strict_key_refuses_a_long_prompt_sent_in_a_field_the_count_skip
 
 
 @pytest.mark.asyncio
+async def test_a_strict_key_refuses_a_long_prompt_to_an_azure_deployment_of_a_model_tiktoken_does_not_encode(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router("priced-model", "azure/team-mistral", base_model="azure/mistral-large-latest"),
+            "priced-model",
+            max_budget=len(_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE / 2,
+            fail_closed=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_strict_key_refuses_a_long_llama_prompt_counted_offline_with_tiktoken(
+    spend_counter_store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_OFFLINE_MODE", "true")
+
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router("llama-3.3-70b-versatile", "groq/llama-3.3-70b-versatile"),
+            "llama-3.3-70b-versatile",
+            max_budget=len(_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE / 2,
+            fail_closed=True,
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("group", "backend_model"),
     [
@@ -2368,7 +2397,7 @@ async def test_a_long_prompt_counted_with_the_serving_models_own_tokenizer_holds
         request_body=_long_prompt_body(group), route="/v1/chat/completions", llm_router=router, team_id=None
     )
 
-    reservation: Final = await _reserve_long_prompt(router, group, max_budget=1000.0, fail_closed=False)
+    reservation: Final = await _reserve_long_prompt(router, group, max_budget=1000.0, fail_closed=True)
 
     assert reservation is not None
     assert reservation["reserved_cost"] == pytest.approx(

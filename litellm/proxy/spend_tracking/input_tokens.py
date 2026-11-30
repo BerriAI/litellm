@@ -60,7 +60,7 @@ from litellm.rust_bridge.token_counter import (
     rust_tokenizer,
 )
 from litellm.types.utils import LlmProviders, SelectTokenizerResponse
-from litellm.utils import ProviderConfigManager, huggingface_tokenizer_kind
+from litellm.utils import ProviderConfigManager, huggingface_tokenizer_kind, huggingface_tokenizer_loaded
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -284,19 +284,25 @@ def models_held_for(model: str, llm_router: Router | None, team_id: str | None) 
     """The names to bound a request for `model` from `team_id` at one token per UTF-8 byte with, one per deployment
     whose name in `models_counted_for` counts with a tokenizer that only stands in for the serving model's own, so a
     long prompt can bill several times that count. That is any deployment serving a model tiktoken does not encode,
-    bar the Cohere, DeepSeek and Llama tokenizers and an Azure OpenAI deployment of a model the cost map does not name.
-    A deployment counted under an OpenAI name is bounded under the name of the model it serves, since `token_counter`
-    keeps an OpenAI name's own encoding."""
+    bar the Cohere, DeepSeek and Llama tokenizers once loaded, since offline mode or a failed load counts those names
+    with tiktoken. An Azure OpenAI deployment serves its `base_model`, since `azure/<name>` names the deployment, so
+    one without a `base_model` keeps its count. A deployment counted under an OpenAI name is bounded under the name of
+    the model it serves, since `token_counter` keeps an OpenAI name's own encoding."""
     deployments: Final = _routed_deployments(model, llm_router, team_id) if llm_router else ()
     names: Final = tuple(map(partial(_held_name, model), deployments)) if deployments else (_unrouted_held_name(model),)
     return tuple(dict.fromkeys(filter(None, names)))
 
 
 def _held_name(model: str, deployment: object) -> str | None:
-    served: Final = next(iter(deployment_pricing_models(deployment)), None)
     counted: Final = _counted_name(model, deployment)
-    if served is None:
-        return None if _served_provider(deployment) in _OPENAI_TOKENIZED_PROVIDERS else _unrouted_held_name(counted)
+    if _served_provider(deployment) in _OPENAI_TOKENIZED_PROVIDERS:
+        base_model: Final = next(iter(deployment_pricing_models(deployment)[:-1]), None)
+        return None if base_model is None else _held_served_name(base_model, counted)
+    served: Final = next(iter(deployment_pricing_models(deployment)), None)
+    return _unrouted_held_name(counted) if served is None else _held_served_name(served, counted)
+
+
+def _held_served_name(served: str, counted: str) -> str | None:
     if _encoded_by_tiktoken(served) or not _counted_with_stand_in(counted):
         return None
     return served if is_openai_model(counted) else counted
@@ -321,6 +327,7 @@ def _counted_with_stand_in(model: str) -> bool:
     return (
         litellm.disable_hf_tokenizer_download is True
         or huggingface_tokenizer_kind(model) not in _OWN_HUGGINGFACE_TOKENIZERS
+        or not huggingface_tokenizer_loaded(model)
     )
 
 

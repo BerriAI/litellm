@@ -230,6 +230,17 @@ def test_count_at_or_below_the_cap_is_exact():
     assert count_exactly.call_args_list == [(("a" * 5_000,),)]
 
 
+@pytest.mark.parametrize("max_exact_chars", [64, 1_000, 2_500])
+def test_a_byte_count_above_the_cap_extrapolates_to_every_byte_of_a_mixed_width_text(max_exact_chars: int):
+    mixed_width: Final = "a" * 4_000 + "中" * 1_000
+
+    count_bytes: Final = _get_extrapolating_count_function(
+        lambda chunk: len(chunk.encode()), max_exact_chars=max_exact_chars
+    )
+
+    assert count_bytes(mixed_width) == len(mixed_width.encode())
+
+
 class _SlowEncoder:
     def __init__(self) -> None:
         self._lock: Final = threading.Lock()
@@ -1134,6 +1145,7 @@ from litellm.utils import (
     _return_huggingface_tokenizer,
     _select_tokenizer_helper,
     encoding,
+    huggingface_tokenizer_loaded,
     huggingface_tokenizer_may_download,
     without_huggingface_tokenizer_downloads,
 )
@@ -1450,6 +1462,29 @@ def test_a_hub_tokenizer_may_download_only_until_it_has_loaded_once():
 
     assert before_loading
     assert not huggingface_tokenizer_may_download(model, outcomes)
+
+
+def test_a_hub_tokenizer_counts_its_model_only_once_loaded_and_while_online(monkeypatch: pytest.MonkeyPatch):
+    model: Final = "meta-llama/llama-3-8b-instruct"
+    outcomes: Final = _HuggingFaceTokenizerLoadOutcomes()
+    before_loading: Final = huggingface_tokenizer_loaded(model, outcomes)
+
+    with patch("litellm.utils.tokenizer_dispatch.from_pretrained", return_value=sentinel.tokenizer):
+        _return_huggingface_tokenizer(model, outcomes)
+    once_loaded: Final = huggingface_tokenizer_loaded(model, outcomes)
+    monkeypatch.setenv("LITELLM_OFFLINE_MODE", "true")
+
+    assert (before_loading, once_loaded, huggingface_tokenizer_loaded(model, outcomes)) == (False, True, False)
+
+
+def test_a_hub_tokenizer_that_failed_to_load_does_not_count_its_model():
+    model: Final = "meta-llama/llama-3-8b-instruct"
+    outcomes: Final = _HuggingFaceTokenizerLoadOutcomes(start_retry=_run_now)
+
+    with patch("litellm.utils.tokenizer_dispatch.from_pretrained", side_effect=RuntimeError("HF unavailable")):
+        _return_huggingface_tokenizer(model, outcomes)
+
+    assert not huggingface_tokenizer_loaded(model, outcomes)
 
 
 def test_a_count_that_must_not_wait_on_a_download_uses_only_a_tokenizer_already_loaded():

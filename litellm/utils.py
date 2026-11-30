@@ -3493,6 +3493,16 @@ def huggingface_tokenizer_may_download(
     return (kind, _huggingface_tokenizer_backend()) not in outcomes.by_tokenizer
 
 
+def huggingface_tokenizer_loaded(
+    model: str, outcomes: _HuggingFaceTokenizerLoadOutcomes = _HUGGINGFACE_TOKENIZER_LOAD_OUTCOMES
+) -> bool:
+    """Whether `token_counter` counts `model` with its HuggingFace tokenizer right now, without loading anything."""
+    kind: Final = huggingface_tokenizer_kind(model)
+    if kind is None or (kind not in _BUNDLED_TOKENIZER_LOAD_LOCKS and is_offline_mode()):
+        return False
+    return isinstance(outcomes.by_tokenizer.get((kind, _huggingface_tokenizer_backend())), _HuggingFaceTokenizerLoaded)
+
+
 def _load_huggingface_tokenizer(kind: HuggingFaceTokenizerKind) -> HuggingFace:
     match kind:
         case "cohere":

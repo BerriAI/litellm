@@ -1276,8 +1276,8 @@ def _get_extrapolating_count_function(
         if len(text) <= max_exact_chars:
             return count_exactly(text)
         samples: Final = _evenly_spaced_samples(text, max_exact_chars)
-        sampled_chars: Final = sum(len(sample) for sample in samples)
-        return round(sum(count_exactly(sample) for sample in samples) * len(text) / sampled_chars)
+        sampled_bytes: Final = sum(len(sample.encode()) for sample in samples)
+        return round(sum(count_exactly(sample) for sample in samples) * len(text.encode()) / sampled_bytes)
 
     return count_tokens
 
