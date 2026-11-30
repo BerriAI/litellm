@@ -527,7 +527,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                   className="gap-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <TabsList variant="line" className="max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto">
+                    <TabsList
+                      variant="line"
+                      className="max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto"
+                    >
                       <TabsTrigger value="cost" className="flex-none px-3">
                         {t("usage.pageView.tabs.overview")}
                       </TabsTrigger>
