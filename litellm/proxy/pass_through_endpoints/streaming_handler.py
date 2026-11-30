@@ -89,11 +89,9 @@ def _custom_llm_provider_of(litellm_logging_obj: LiteLLMLoggingObj) -> str | Non
 def _interactions_provider(
     url_route: str, litellm_logging_obj: LiteLLMLoggingObj
 ) -> Literal["vertex_ai", "gemini"] | None:
-    if not VertexPassthroughLoggingHandler.is_interactions_route(url_route):
-        return None
-    if _custom_llm_provider_of(litellm_logging_obj) == "gemini":
-        return "gemini"
-    return "vertex_ai" if VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route) else None
+    return VertexPassthroughLoggingHandler.interactions_provider(
+        url_route, _custom_llm_provider_of(litellm_logging_obj)
+    )
 
 
 class PassThroughStreamingHandler:

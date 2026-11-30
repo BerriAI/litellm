@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -122,6 +123,23 @@ async def _openai_passthrough_poll_headers(api_base: str) -> Mapping[str, str] |
     return await openai_passthrough_poll_headers(api_base)
 
 
+InteractionPollHeaders: TypeAlias = Callable[[httpx.URL], Awaitable[Mapping[str, str] | None]]
+
+_INTERACTION_PATH: Final = re.compile(r"/interactions(/[^/]+)?/?$")
+
+
+def polls_an_interaction(url: httpx.URL) -> bool:
+    return _INTERACTION_PATH.search(url.path) is not None
+
+
+async def _interactions_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (  # noqa: PLC0415  # that module imports this one
+        interactions_passthrough_poll_headers,
+    )
+
+    return await interactions_passthrough_poll_headers(url)
+
+
 def _api_base(url: httpx.URL) -> str:
     return str(url.copy_with(path="/", query=None, fragment=None))
 
@@ -143,6 +161,7 @@ class HttpxBackgroundResponseFetch:
     client: Callable[[], httpx.AsyncClient] = _pass_through_client
     timeout_seconds: float = BACKGROUND_RESPONSE_FETCH_TIMEOUT_SECONDS
     current_credential: PollHeaders = _openai_passthrough_poll_headers
+    interaction_credential: InteractionPollHeaders = _interactions_passthrough_poll_headers
 
     async def __call__(self, request: BackgroundResponsePollRequest) -> FetchOutcome:
         match await self._get(request.url, request.headers):
@@ -161,7 +180,11 @@ class HttpxBackgroundResponseFetch:
 
     async def _refreshed_headers(self, request: BackgroundResponsePollRequest) -> tuple[tuple[str, str], ...] | None:
         try:
-            credential: Final = await self.current_credential(_api_base(request.url))
+            credential: Final = (
+                await self.interaction_credential(request.url)
+                if polls_an_interaction(request.url)
+                else await self.current_credential(_api_base(request.url))
+            )
         except Exception as e:  # noqa: BLE001  # a failed token exchange stops the poll as the 401 alone would
             verbose_proxy_logger.debug("Could not refresh the credential for background response polls: %s", e)
             return None
@@ -318,6 +341,14 @@ def _resumable(creator: BackgroundResponseCreator, api_base_origin: tuple[str, s
     return _origin(httpx.URL(creator.upstream_url)) == api_base_origin and is_pollable_response_id(creator.response_id)
 
 
+def _resumable_interaction(creator: BackgroundResponseCreator) -> bool:
+    return polls_an_interaction(httpx.URL(creator.upstream_url)) and is_pollable_response_id(creator.response_id)
+
+
+async def _already(headers: Mapping[str, str] | None) -> Mapping[str, str] | None:
+    return headers
+
+
 def _resumed_poll_request(
     creator: BackgroundResponseCreator, headers: Mapping[str, str]
 ) -> BackgroundResponsePollRequest:
@@ -336,9 +367,10 @@ async def sweep_background_response_polls(
     settle: SettlePolledResponse,
     api_base: str,
     poll_headers: PollHeaders,
+    interaction_poll_headers: InteractionPollHeaders = _interactions_passthrough_poll_headers,
 ) -> tuple["asyncio.Task[None]", ...]:
     try:
-        return await _sweep(creators, poller, settle, api_base, poll_headers)
+        return await _sweep(creators, poller, settle, api_base, poll_headers, interaction_poll_headers)
     except Exception as e:  # noqa: BLE001  # a failed sweep must not end the sweeps; an unpolled row waits for the next
         verbose_proxy_logger.warning(
             "Could not resume background response polls, so the next sweep or a later read through the proxy bills "
@@ -354,6 +386,7 @@ async def _sweep(
     settle: SettlePolledResponse,
     api_base: str,
     poll_headers: PollHeaders,
+    interaction_poll_headers: InteractionPollHeaders,
 ) -> tuple["asyncio.Task[None]", ...]:
     with background_job_span("sweep_background_response_polls"):
         now: Final = poller.now()
@@ -363,24 +396,38 @@ async def _sweep(
         resumable: Final = tuple(
             creator
             for creator in unleased
-            if _resumable(creator, api_base_origin) and not poller.polls(creator.response_id)
+            if (_resumable(creator, api_base_origin) or _resumable_interaction(creator))
+            and not poller.polls(creator.response_id)
         )[: poller.free_poll_slots()]
         if not resumable:
             return ()
-        headers: Final = await poll_headers(api_base)
-        if headers is None:
-            verbose_proxy_logger.warning(
-                "Not resuming %s background response polls: the OpenAI pass-through has no credential, so a later "
-                "read through the proxy bills the key that created each",
-                len(resumable),
-            )
-            return ()
-        taken: Final = await asyncio.gather(
-            *(creators.take_lease(creator.response_id, now, poller.lease_until()) for creator in resumable)
+        openai_headers: Final = (
+            await poll_headers(api_base) if any(not _resumable_interaction(creator) for creator in resumable) else None
         )
-    leased: Final = tuple(creator for creator, took in zip(resumable, taken, strict=True) if took)
+        credentials: Final = await asyncio.gather(
+            *(
+                interaction_poll_headers(httpx.URL(creator.upstream_url))
+                if _resumable_interaction(creator)
+                else _already(openai_headers)
+                for creator in resumable
+            )
+        )
+        credentialed: Final = tuple(
+            (creator, headers) for creator, headers in zip(resumable, credentials, strict=True) if headers is not None
+        )
+        if len(credentialed) < len(resumable):
+            verbose_proxy_logger.warning(
+                "Not resuming %s background response polls: the pass-through has no credential for them, so a later "
+                "read through the proxy bills the key that created each",
+                len(resumable) - len(credentialed),
+            )
+        taken: Final = await asyncio.gather(
+            *(creators.take_lease(creator.response_id, now, poller.lease_until()) for creator, _ in credentialed)
+        )
     started: Final = (
-        poller.start(creator, _resumed_poll_request(creator, headers), settle, creators) for creator in leased
+        poller.start(creator, _resumed_poll_request(creator, headers), settle, creators)
+        for (creator, headers), took in zip(credentialed, taken, strict=True)
+        if took
     )
     return tuple(task for task in started if task is not None)
 

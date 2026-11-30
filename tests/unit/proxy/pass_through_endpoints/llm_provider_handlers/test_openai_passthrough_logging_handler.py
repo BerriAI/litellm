@@ -4956,3 +4956,208 @@ def test_the_sdk_stream_logging_handler_loads_on_an_install_without_fastapi(monk
     reloaded: Final = importlib.import_module(handler_module)
 
     assert reloaded.pricing_deployment_id(model="gpt-5.1", declared_provider=None, url_route="/v1/messages") is None
+
+
+VERTEX_INTERACTIONS_URL: Final = (
+    "https://aiplatform.googleapis.com/v1beta1/projects/qa-project/locations/global/interactions"
+)
+GEMINI_INTERACTIONS_URL: Final = "https://generativelanguage.googleapis.com/v1beta/interactions"
+INTERACTION_ID: Final = "v1_ChdZ0hPM2ZhYWJwOG8x"
+INTERACTION_MODEL: Final = "gemini-omni-flash-preview"
+INTERACTION_USAGE: Final = {
+    "total_tokens": 41,
+    "total_input_tokens": 12,
+    "input_tokens_by_modality": [{"modality": "text", "tokens": 12}],
+    "total_output_tokens": 9,
+    "output_tokens_by_modality": [{"modality": "text", "tokens": 9}],
+    "total_thought_tokens": 20,
+}
+INTERACTIONS_ROUTES: Final = pytest.mark.parametrize(
+    ("interactions_url", "provider"),
+    [
+        pytest.param(VERTEX_INTERACTIONS_URL, "vertex_ai", id="vertex"),
+        pytest.param(GEMINI_INTERACTIONS_URL, "gemini", id="gemini"),
+    ],
+)
+
+
+def _interaction(status: str, usage: Mapping[str, object] | None) -> dict[str, object]:
+    finished: Final = {} if usage is None else {"usage": dict(usage)}
+    return {"id": INTERACTION_ID, "status": status, "model": INTERACTION_MODEL, "object": "interaction", **finished}
+
+
+def _interaction_cost(provider: str) -> float:
+    rates: Final = litellm.get_model_info(model=INTERACTION_MODEL, custom_llm_provider=provider)
+    return 12 * rates["input_cost_per_token"] + 29 * rates["output_cost_per_token"]
+
+
+async def _interaction_create(
+    passthrough_logging: PassThroughEndpointLogging, interactions_url: str, provider: str, background: bool = True
+) -> None:
+    request_body: Final = {"model": INTERACTION_MODEL, "input": "hi", "background": background}
+    await _passed_through(
+        passthrough_logging,
+        _identified_logging_obj(CREATE_CALL_ID, CREATOR_METADATA),
+        httpx.Request("POST", interactions_url, headers={"authorization": UPSTREAM_AUTHORIZATION}, json=request_body),
+        interactions_url,
+        request_body,
+        _interaction("in_progress", None) if background else _interaction("completed", INTERACTION_USAGE),
+        custom_llm_provider=provider,
+    )
+
+
+async def _interaction_read(
+    passthrough_logging: PassThroughEndpointLogging,
+    interactions_url: str,
+    provider: str,
+    body: Mapping[str, object],
+) -> None:
+    url_route: Final = f"{interactions_url}/{INTERACTION_ID}"
+    await _passed_through(
+        passthrough_logging,
+        _identified_logging_obj(READ_CALL_ID, READER_METADATA),
+        httpx.Request("GET", url_route, headers={"authorization": UPSTREAM_AUTHORIZATION}),
+        url_route,
+        {},
+        dict(body),
+        custom_llm_provider=provider,
+    )
+
+
+def _assert_interaction_billed_once_to_its_creator(rows: _DispatchedSpendRows, provider: str) -> None:
+    (billed,) = rows.billed()
+    assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
+    assert billed.spend_row["api_key"] == rows.spend_rows()[0]["api_key"]
+    assert billed.spend_row["request_id"] != rows.spend_rows()[0]["request_id"]
+    assert (billed.spend_row["prompt_tokens"], billed.spend_row["completion_tokens"]) == (12, 29)
+    assert billed.spend_row["spend"] == pytest.approx(_interaction_cost(provider))
+    assert _interaction_cost(provider) > 0
+
+
+class TestInteractionsPassthroughBackgroundCreatorBilling:
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_a_background_interaction_nobody_reads_is_billed_once_to_its_creator(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, fetch, polls=True
+        )
+
+        await _interaction_create(passthrough_logging, interactions_url, provider)
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("in_progress", None)))
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", INTERACTION_USAGE)))
+        await _poll_settled(creators)
+
+        assert not rows.spend_rows()[0]["spend"]
+        _assert_interaction_billed_once_to_its_creator(rows, provider)
+        assert [str(request.url) for request in fetch.requests] == [f"{interactions_url}/{INTERACTION_ID}"] * 2
+        assert ("authorization", UPSTREAM_AUTHORIZATION) in fetch.requests[0].headers
+        assert creators.rows == {}
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_a_finished_read_by_another_key_bills_the_key_that_created_the_interaction_once(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), _CreatorTable(), _ScriptedFetch(), polls=False
+        )
+        await _interaction_create(passthrough_logging, interactions_url, provider)
+
+        await _interaction_read(passthrough_logging, interactions_url, provider, _interaction("in_progress", None))
+        finished: Final = _interaction("completed", INTERACTION_USAGE)
+        await _interaction_read(passthrough_logging, interactions_url, provider, finished)
+        await _interaction_read(passthrough_logging, interactions_url, provider, finished)
+
+        _assert_interaction_billed_once_to_its_creator(rows, provider)
+        reads: Final = rows.logged_for(READER_METADATA["user_api_key_team_id"])
+        assert len(reads) == 3
+        assert not any(read["spend"] for read in reads)
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_a_read_after_the_poll_billed_the_creator_is_not_billed_again(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, fetch, polls=True
+        )
+        await _interaction_create(passthrough_logging, interactions_url, provider)
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", INTERACTION_USAGE)))
+        await _poll_settled(creators)
+
+        await _interaction_read(
+            passthrough_logging, interactions_url, provider, _interaction("completed", INTERACTION_USAGE)
+        )
+
+        _assert_interaction_billed_once_to_its_creator(rows, provider)
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_reading_an_interaction_that_was_billed_at_its_create_bills_nothing_more(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, _ScriptedFetch(), polls=True
+        )
+
+        await _interaction_create(passthrough_logging, interactions_url, provider, background=False)
+        await _interaction_read(
+            passthrough_logging, interactions_url, provider, _interaction("completed", INTERACTION_USAGE)
+        )
+
+        assert [row.spend_row["request_id"] for row in rows.billed()] == [CREATE_CALL_ID]
+        assert rows.billed()[0].spend_row["spend"] == pytest.approx(_interaction_cost(provider))
+        assert creators.rows == {}
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_a_background_interaction_that_ends_without_usage_bills_nobody(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, fetch, polls=True
+        )
+
+        await _interaction_create(passthrough_logging, interactions_url, provider)
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("failed", None)))
+        await _poll_settled(creators)
+
+        assert [row["request_id"] for row in rows.spend_rows()] == [CREATE_CALL_ID]
+        assert not rows.spend_rows()[0]["spend"]
+        assert creators.rows == {}
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_deleting_a_finished_background_interaction_bills_its_creator_first(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), _CreatorTable(), fetch, polls=False
+        )
+        await _interaction_create(passthrough_logging, interactions_url, provider)
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", INTERACTION_USAGE)))
+
+        delete_url: Final = f"{interactions_url}/{INTERACTION_ID}?key=deleter-upstream-key"
+        await passthrough_logging.settle_background_response_before_delete(
+            "DELETE", delete_url, {"authorization": "Bearer deleter-upstream-token"}
+        )
+
+        _assert_interaction_billed_once_to_its_creator(rows, provider)
+        assert [str(request.url) for request in fetch.requests] == [delete_url]
+        assert fetch.requests[0].headers == (("authorization", "Bearer deleter-upstream-token"),)
