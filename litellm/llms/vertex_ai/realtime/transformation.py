@@ -20,8 +20,10 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Final, Literal
 
+from pydantic import TypeAdapter
+
 from litellm import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_object_list
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
 from litellm.llms.vertex_ai.audio_transcription.realtime_transformation import (
     VertexChirpRealtimeConfig,
@@ -31,6 +33,14 @@ from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
 _LIVE_ENDPOINTS: Final = frozenset(("/v1/realtime", "/vertex_ai/live"))
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+def confirm_live_setup_completed(first_message: str | bytes) -> Literal[True]:
+    message: Final = as_str_mapping(_DECODED_JSON.validate_json(first_message))
+    if message is not None and "setupComplete" in message:
+        return True
+    raise ValueError("Vertex AI Live answered the session setup without setupComplete")
 
 
 class VertexAIRealtimeConfig(GeminiRealtimeConfig):

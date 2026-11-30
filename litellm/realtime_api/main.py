@@ -48,7 +48,11 @@ from ..llms.openai.realtime.handler import OpenAIRealtime
 from ..llms.openai.workload_identity import openai_static_api_key, resolve_openai_bearer_token_async
 from ..llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from ..llms.vertex_ai.audio_transcription.realtime_transformation import is_vertex_speech_to_text_model
-from ..llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig, vertex_realtime_config
+from ..llms.vertex_ai.realtime.transformation import (
+    VertexAIRealtimeConfig,
+    confirm_live_setup_completed,
+    vertex_realtime_config,
+)
 from ..llms.vertex_ai.vertex_llm_base import VertexBase
 from ..llms.xai.realtime.handler import XAIRealtime
 from ..utils import client as wrapper_client
@@ -896,8 +900,9 @@ async def realtime_health_check(
             additional_headers=headers,
             max_size=REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
             ssl=realtime_ssl_for_url(url),
-        ):
-            return True
+        ) as vertex_connection:
+            await vertex_connection.send(vertex_realtime_config.session_configuration_request(model))
+            return confirm_live_setup_completed(await vertex_connection.recv())
     else:
         raise ValueError(f"Unsupported model: {model}")
     async with websockets.connect(
