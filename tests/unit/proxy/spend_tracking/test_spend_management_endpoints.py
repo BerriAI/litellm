@@ -8949,6 +8949,7 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
         upper_threshold=None,
         openai_project_ids=(),
         bedrock_scope=None,
+        azure_scope=None,
     ):
         windows.append((start_date, end_date))
         return compute_capture_rate(

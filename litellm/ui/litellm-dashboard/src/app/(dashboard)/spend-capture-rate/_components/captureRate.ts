@@ -3,10 +3,11 @@ import type { components } from "@/lib/http/schema";
 
 export type CaptureRateReport = components["schemas"]["CaptureRateReport"];
 export type CaptureRateProvider = CaptureRateReport["provider"];
-export const CAPTURE_RATE_PROVIDERS = ["openai", "bedrock"] as const satisfies readonly CaptureRateProvider[];
+export const CAPTURE_RATE_PROVIDERS = ["openai", "bedrock", "azure"] as const satisfies readonly CaptureRateProvider[];
 export const CAPTURE_RATE_PROVIDER_NAMES: Record<CaptureRateProvider, string> = {
   openai: productNames.openAI,
   bedrock: productNames.amazonBedrock,
+  azure: productNames.azure,
 };
 export type CaptureRateStatus = "healthy" | "below" | "above" | "no_bill";
 

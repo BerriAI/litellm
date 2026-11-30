@@ -1,0 +1,160 @@
+"""Azure Cost Management ``Query - Usage``: the USD an Azure scope was billed per UTC day.
+
+A scope is an ARM path such as ``/subscriptions/<id>`` or ``/subscriptions/<id>/resourceGroups/<name>``. It is read
+with the proxy's Azure identity, which needs the Cost Management Reader role on each scope.
+https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage
+"""
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from types import MappingProxyType
+from typing import Final, TypeAlias
+
+import httpx
+from pydantic import ConfigDict, Field, ValidationError
+
+from litellm.constants import (
+    AZURE_COST_MANAGEMENT_API_VERSION,
+    AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT,
+    PROVIDER_BILLING_TIMEOUT_SECONDS,
+)
+from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.custom_http import httpxSpecialProvider
+
+AZURE_COST_MANAGEMENT_ENDPOINT_ENV_VAR: Final = "AZURE_COST_MANAGEMENT_ENDPOINT"
+_COST_COLUMN: Final = "CostUSD"
+_DATE_COLUMN: Final = "UsageDate"
+
+AzureTokenProvider: TypeAlias = Callable[[str], Awaitable[str]]
+BillingHttpPostJson: TypeAlias = Callable[[str, Mapping[str, object], Mapping[str, str]], Awaitable[httpx.Response]]
+
+
+@dataclass(frozen=True, slots=True)
+class AzureCostManagementRequestFailed:
+    detail: str
+
+
+class _Column(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    name: str
+
+
+class _QueryProperties(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    columns: tuple[_Column, ...]
+    rows: tuple[tuple[float | int | str | None, ...], ...]
+    next_link: str | None = Field(None, alias="nextLink")
+
+
+class _QueryPage(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    properties: _QueryProperties
+
+
+async def azure_management_token(endpoint: str) -> str:
+    """A bearer token for ``endpoint`` from the proxy's Azure identity; the lookup can block, so it runs in a thread."""
+    from litellm.secret_managers.get_azure_ad_token_provider import get_azure_ad_token_provider
+
+    return await asyncio.to_thread(lambda: get_azure_ad_token_provider(azure_scope=f"{endpoint}/.default")())
+
+
+async def provider_billing_post_json(
+    url: str, body: Mapping[str, object], headers: Mapping[str, str]
+) -> httpx.Response:
+    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.ProviderBilling)
+    return await client.post(url, json=dict(body), headers=dict(headers), timeout=PROVIDER_BILLING_TIMEOUT_SECONDS)
+
+
+def _http_failure(response: httpx.Response) -> AzureCostManagementRequestFailed:
+    return AzureCostManagementRequestFailed(f"HTTP {response.status_code}: {response.text[:300]}")
+
+
+def _daily_costs(page: _QueryProperties) -> tuple[tuple[str, float], ...] | AzureCostManagementRequestFailed:
+    names: Final = tuple(column.name for column in page.columns)
+    if _COST_COLUMN not in names or _DATE_COLUMN not in names:
+        return AzureCostManagementRequestFailed(f"unexpected response shape: columns {names}")
+    cost_at: Final = names.index(_COST_COLUMN)
+    date_at: Final = names.index(_DATE_COLUMN)
+    try:
+        return tuple(
+            (datetime.strptime(str(row[date_at]), "%Y%m%d").date().isoformat(), float(row[cost_at] or 0))
+            for row in page.rows
+        )
+    except (ValueError, IndexError) as exc:
+        return AzureCostManagementRequestFailed(f"unexpected response shape: {exc}")
+
+
+async def fetch_azure_daily_costs(
+    start_date: date,
+    end_date: date,
+    *,
+    scopes: Sequence[str],
+    service_names: Sequence[str] = (),
+    endpoint: str | None = None,
+    token: AzureTokenProvider = azure_management_token,
+    http_post: BillingHttpPostJson = provider_billing_post_json,
+) -> Mapping[str, float] | AzureCostManagementRequestFailed:
+    """Actual cost in USD per UTC day (ISO date) summed over ``scopes`` for the closed range, following ``nextLink``."""
+    base: Final = (endpoint or AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT).rstrip("/")
+    by_service: Final = {
+        "filter": {"dimensions": {"name": "ServiceName", "operator": "In", "values": [*service_names]}}
+    }
+    query: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "type": "ActualCost",
+            "timeframe": "Custom",
+            "timePeriod": {"from": f"{start_date.isoformat()}T00:00:00Z", "to": f"{end_date.isoformat()}T23:59:59Z"},
+            "dataset": {
+                "granularity": "Daily",
+                "aggregation": {"totalCost": {"name": _COST_COLUMN, "function": "Sum"}},
+                **(by_service if service_names else {}),
+            },
+        }
+    )
+    try:
+        bearer: Final = await token(base)
+    except Exception as exc:  # noqa: BLE001  # azure-identity raises many types; each means the bill is unreadable
+        return AzureCostManagementRequestFailed(f"could not get an Azure token for {base}: {exc}")
+    headers: Final = MappingProxyType({"Authorization": f"Bearer {bearer}"})
+
+    async def fetch_from(url: str) -> tuple[tuple[str, float], ...] | AzureCostManagementRequestFailed:
+        try:
+            response: Final = await http_post(url, query, headers)
+        except httpx.HTTPStatusError as exc:
+            return _http_failure(exc.response)
+        except httpx.HTTPError as exc:
+            return AzureCostManagementRequestFailed(f"request failed: could not reach {base} ({type(exc).__name__})")
+        if response.status_code != 200:
+            return _http_failure(response)
+        try:
+            page: Final = _QueryPage.model_validate(response.json()).properties
+        except (ValueError, ValidationError) as exc:
+            return AzureCostManagementRequestFailed(f"unexpected response shape: {exc}")
+        costs: Final = _daily_costs(page)
+        if isinstance(costs, AzureCostManagementRequestFailed) or not page.next_link:
+            return costs
+        rest: Final = await fetch_from(page.next_link)
+        return rest if isinstance(rest, AzureCostManagementRequestFailed) else costs + rest
+
+    per_scope: Final = [
+        await fetch_from(
+            f"{base}/{scope.strip('/')}/providers/Microsoft.CostManagement/query"
+            f"?api-version={AZURE_COST_MANAGEMENT_API_VERSION}"
+        )
+        for scope in scopes
+    ]
+    failed: Final = next((costs for costs in per_scope if isinstance(costs, AzureCostManagementRequestFailed)), None)
+    if failed is not None:
+        return failed
+    rows: Final = tuple(
+        row for costs in per_scope if not isinstance(costs, AzureCostManagementRequestFailed) for row in costs
+    )
+    return MappingProxyType(
+        {day: sum(cost for other, cost in rows if other == day) for day in {day for day, _ in rows}}
+    )

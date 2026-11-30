@@ -23,6 +23,7 @@ export const productNames = {
   agentControlPlane: "Agent Control Plane",
   openAI: "OpenAI",
   amazonBedrock: "Amazon Bedrock",
+  azure: "Azure",
   openAIApi: "OpenAI API",
   openAISdk: "OpenAI SDK",
   openAIPythonSdk: "OpenAI Python SDK",

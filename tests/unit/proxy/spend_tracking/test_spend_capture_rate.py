@@ -16,8 +16,10 @@ from litellm.constants import (
 )
 from litellm.llms.openai.organization_costs import OPENAI_ADMIN_API_BASE_ENV_VAR, OPENAI_ADMIN_KEY_ENV_VAR
 from litellm.proxy.spend_tracking.spend_capture_rate import (
+    AZURE_BILLED_LITELLM_PROVIDERS,
     BEDROCK_BILLED_LITELLM_PROVIDERS,
     AwsBillingTransport,
+    AzureBillingTransport,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     alert_message,
@@ -494,3 +496,60 @@ async def test_an_unreadable_bedrock_bill_alerts_instead_of_reporting_a_rate():
     assert isinstance(result, ProviderBillingRequestFailed)
     publish.assert_called_once_with("bedrock", None)
     assert "could not read the bedrock bill" in alert.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_check_compares_azure_spend_against_the_cost_management_bill_of_the_configured_scopes():
+    requests: list[tuple[str, Mapping[str, object]]] = []
+
+    async def token(endpoint):
+        return "token"
+
+    async def post(url, body, headers):
+        requests.append((url, body))
+        columns = [{"name": "CostUSD"}, {"name": "UsageDate"}, {"name": "Currency"}]
+        return httpx.Response(200, json={"properties": {"columns": columns, "rows": [[80, 20260922, "USD"]]}})
+
+    prisma = _fake_prisma([{"date": "2026-09-22", "spend": 100.0}])
+    alert = AsyncMock()
+    publish = MagicMock()
+
+    (report,) = await run_spend_capture_rate_check(
+        prisma,
+        SpendCaptureRateCheckSettings(
+            providers=("azure",),
+            lookback_days=1,
+            upper_threshold=1.1,
+            azure_cost_management_scopes=("/subscriptions/aaaa",),
+            azure_cost_service_names=("Azure OpenAI",),
+        ),
+        alert=alert,
+        publish=publish,
+        today=date(2026, 9, 23),
+        azure_transport=AzureBillingTransport(token=token, http_post=post),
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert (report.provider, report.capture_rate, report.above_threshold) == ("azure", 1.25, True)
+    url, body = requests[0]
+    assert url.startswith("https://management.azure.com/subscriptions/aaaa/providers/Microsoft.CostManagement/query?")
+    assert body["dataset"]["filter"]["dimensions"]["values"] == ["Azure OpenAI"]
+    assert prisma.db.query_raw.await_args.args[3] == AZURE_BILLED_LITELLM_PROVIDERS
+    publish.assert_called_once_with("azure", 1.25)
+    assert "azure" in alert.await_args.args[0] and "125.0%" in alert.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_azure_without_a_configured_scope_alerts_instead_of_reading_a_bill():
+    alert = AsyncMock()
+
+    (result,) = await run_spend_capture_rate_check(
+        _fake_prisma([]),
+        SpendCaptureRateCheckSettings(providers=("azure",)),
+        alert=alert,
+        publish=MagicMock(),
+        today=date(2026, 9, 23),
+    )
+
+    assert isinstance(result, ProviderBillingRequestFailed)
+    assert "azure_cost_management_scopes" in alert.await_args.args[0]

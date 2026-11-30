@@ -17,7 +17,7 @@ from litellm.constants import (
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 
-SpendCaptureProvider = Literal["openai", "bedrock"]
+SpendCaptureProvider = Literal["openai", "bedrock", "azure"]
 
 
 class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
@@ -57,6 +57,20 @@ class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
         description=(
             "Scope the Bedrock bill to these AWS account ids; empty compares against every account the billing "
             "credential can see. Captured spend is never scoped, so list every account LiteLLM's Bedrock traffic uses"
+        ),
+    )
+    azure_cost_management_scopes: tuple[str, ...] = Field(
+        (),
+        description=(
+            "Azure Cost Management scopes summed as the Azure bill, such as /subscriptions/<id> or "
+            "/subscriptions/<id>/resourceGroups/<name>. Required for the azure provider"
+        ),
+    )
+    azure_cost_service_names: tuple[str, ...] = Field(
+        (),
+        description=(
+            "Limit the Azure bill to these Cost Management ServiceName values; empty counts every charge in the "
+            "scopes, which fits a subscription or resource group that holds only model deployments"
         ),
     )
 
