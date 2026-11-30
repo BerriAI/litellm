@@ -60,6 +60,7 @@ from litellm.proxy.agent_endpoints.identity import has_legacy_identity
 from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore, resolve_managed_agent
 from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
 from litellm.proxy.auth.auth_checks import can_team_access_model
+from litellm.proxy.auth.auth_utils import mark_authentication_failure, refusals_fail_authentication
 from litellm.proxy.auth.model_access_denied import (
     ModelAccessDeniedHTTPException,
     model_access_denied_client_message,
@@ -2511,15 +2512,16 @@ class JWTAuthManager:
 
     @staticmethod
     async def authenticate_jwt(api_key: str, jwt_handler: JWTHandler) -> dict[str, object]:
-        claims: Final = (
-            await jwt_handler.get_oidc_userinfo(token=api_key)
-            if jwt_handler.litellm_jwtauth.oidc_userinfo_enabled and not jwt_handler.is_jwt(token=api_key)
-            else await jwt_handler.auth_jwt(token=api_key)
-        )
-        validate: Final = jwt_handler.litellm_jwtauth.custom_validate
-        if validate is not None and not validate(claims):
-            raise HTTPException(status_code=403, detail="Invalid JWT token")
-        return claims
+        with refusals_fail_authentication():
+            claims: Final = (
+                await jwt_handler.get_oidc_userinfo(token=api_key)
+                if jwt_handler.litellm_jwtauth.oidc_userinfo_enabled and not jwt_handler.is_jwt(token=api_key)
+                else await jwt_handler.auth_jwt(token=api_key)
+            )
+            validate: Final = jwt_handler.litellm_jwtauth.custom_validate
+            if validate is not None and not validate(claims):
+                raise HTTPException(status_code=403, detail="Invalid JWT token")
+            return claims
 
     @staticmethod
     async def resolve_identity(
@@ -2595,7 +2597,11 @@ class JWTAuthManager:
         managed: Final = await resolve_managed_agent(jwt_valid_token, prisma_client, cache=user_api_key_cache)
         if managed is not None:
             if not handler.managed_issuer_is_trusted(jwt_valid_token.get("iss")):
-                raise HTTPException(403, "Managed agents require trusted JWT issuer and audience validation")
+                untrusted: Final = HTTPException(
+                    403, "Managed agents require trusted JWT issuer and audience validation"
+                )
+                mark_authentication_failure(untrusted)
+                raise untrusted
             if not managed_agent_route_allowed(route, request_method):
                 raise HTTPException(403, "Agent identities can only access inference and agent discovery routes")
             evidence: Final = await AgentIdentityStore.from_client(prisma_client).record_authentication(managed)
