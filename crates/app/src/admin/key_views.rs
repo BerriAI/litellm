@@ -18,16 +18,27 @@ use litellm_domain::platform::policy::wire::valid_policy_name;
 use litellm_domain::platform::prompt::template::valid_name as valid_prompt_name;
 use litellm_domain::platform::search::valid_name as valid_search_tool_name;
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger, RequiredPolicy};
 use litellm_ports::keys::{KeyAdminRepo, KeyError, KeyOwner, KeyRepo, KeyWrite};
 pub use litellm_ports::keys::{KeyListFilter, KeyPatch, KeyRow};
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::tenancy::{Actor, TenancyRepo};
 
+use super::failure::AdminFailure;
+use super::idempotent::{principal_id, request_digest, resolve};
 use super::tenancy::audit_entry;
 use crate::license::{Gate, GatedObject, LicenseError};
 
-pub struct KeyViews<A, R, T, C, G, L> {
+/// What starting a bulk edit found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BulkStart {
+    Run(IdempotencyKey),
+    Replay(serde_json::Value),
+}
+
+pub struct KeyViews<A, R, T, C, G, L, I> {
     admin: A,
+    idempotency: I,
     keys: R,
     tenancy: T,
     clock: C,
@@ -39,23 +50,86 @@ fn invalid(why: &str) -> KeyError {
     KeyError::Validation(why.to_owned())
 }
 
-impl<A, R, T, C, G, L> KeyViews<A, R, T, C, G, L>
+impl<A, R, T, C, G, L, I> KeyViews<A, R, T, C, G, L, I>
 where
     A: KeyAdminRepo,
+    I: IdempotencyLedger,
     R: KeyRepo,
     T: TenancyRepo,
     C: Clock,
     G: IdGen + 'static,
     L: LicenseRepo + 'static,
 {
-    pub fn new(admin: A, keys: R, tenancy: T, clock: C, ids: G, gate: Gate<L, G>) -> Self {
+    pub fn new(
+        admin: A,
+        idempotency: I,
+        keys: R,
+        tenancy: T,
+        clock: C,
+        ids: G,
+        gate: Gate<L, G>,
+    ) -> Self {
         Self {
             admin,
+            idempotency,
             keys,
             tenancy,
             clock,
             ids,
             gate,
+        }
+    }
+
+    /// Starts a bulk edit under the caller's idempotency key: `Fresh` to run it, `Replay` with
+    /// the original reply of a finished one; the same key with another request is a mismatch and one
+    /// still running is `IdempotencyInProgress`.
+    pub async fn bulk_begin(
+        &self,
+        actor: &Actor,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<BulkStart, AdminFailure> {
+        let key = resolve(RequiredPolicy::Required, Some(idem_key))?
+            .ok_or(AdminFailure::IdempotencyKeyRequired)?;
+        let record = IdempotencyKey {
+            principal_id: principal_id(actor),
+            key,
+            request_sha256: request_digest("keys-bulk-update", None, request),
+        };
+        match self.idempotency.begin(&record).await {
+            Err(error) => {
+                tracing::error!(%error, "the idempotency claim of a bulk edit failed");
+                Err(AdminFailure::Persistence)
+            }
+            Ok(IdemOutcome::Fresh) => Ok(BulkStart::Run(record)),
+            Ok(IdemOutcome::Mismatch) => Err(AdminFailure::IdempotencyMismatch),
+            Ok(IdemOutcome::Replay { status: 0, .. }) => Err(AdminFailure::IdempotencyInProgress),
+            Ok(IdemOutcome::Replay {
+                body: Some(body), ..
+            }) => Ok(BulkStart::Replay(body)),
+            Ok(IdemOutcome::Replay { body: None, .. }) => Err(AdminFailure::Persistence),
+        }
+    }
+
+    /// Stores the reply of a finished bulk edit so a replay returns it.
+    pub async fn bulk_complete(
+        &self,
+        record: &IdempotencyKey,
+        reply: &serde_json::Value,
+    ) -> Result<(), AdminFailure> {
+        self.idempotency
+            .complete(record, 200, reply)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "the idempotency record of a bulk edit was not completed");
+                AdminFailure::Persistence
+            })
+    }
+
+    /// Hands the key back when the request did no work.
+    pub async fn bulk_abandon(&self, record: &IdempotencyKey) {
+        if let Err(error) = self.idempotency.abandon(record).await {
+            tracing::error!(%error, "an idempotency record could not be released");
         }
     }
 
@@ -267,11 +341,28 @@ pub trait KeyViewFlows: Send + Sync + 'static {
         expected_version: u64,
         patch: KeyPatch,
     ) -> impl std::future::Future<Output = Result<u64, KeyError>> + Send;
+
+    fn bulk_begin(
+        &self,
+        actor: &Actor,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<BulkStart, AdminFailure>> + Send;
+
+    fn bulk_complete(
+        &self,
+        record: &IdempotencyKey,
+        reply: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<(), AdminFailure>> + Send;
+
+    fn bulk_abandon(&self, record: &IdempotencyKey)
+    -> impl std::future::Future<Output = ()> + Send;
 }
 
-impl<A, R, T, C, G, L> KeyViewFlows for KeyViews<A, R, T, C, G, L>
+impl<A, R, T, C, G, L, I> KeyViewFlows for KeyViews<A, R, T, C, G, L, I>
 where
     A: KeyAdminRepo + 'static,
+    I: IdempotencyLedger + 'static,
     R: KeyRepo + 'static,
     T: TenancyRepo + 'static,
     C: Clock + 'static,
@@ -300,5 +391,26 @@ where
         patch: KeyPatch,
     ) -> Result<u64, KeyError> {
         KeyViews::update(self, actor, id, expected_version, patch).await
+    }
+
+    async fn bulk_begin(
+        &self,
+        actor: &Actor,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<BulkStart, AdminFailure> {
+        KeyViews::bulk_begin(self, actor, idem_key, request).await
+    }
+
+    async fn bulk_complete(
+        &self,
+        record: &IdempotencyKey,
+        reply: &serde_json::Value,
+    ) -> Result<(), AdminFailure> {
+        KeyViews::bulk_complete(self, record, reply).await
+    }
+
+    async fn bulk_abandon(&self, record: &IdempotencyKey) {
+        KeyViews::bulk_abandon(self, record).await
     }
 }

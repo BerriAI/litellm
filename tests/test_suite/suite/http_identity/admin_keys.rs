@@ -329,9 +329,25 @@ async fn bulk_update_applies_each_item_alone_and_a_retry_cannot_apply_twice() {
         "a stale version fails alone"
     );
     assert_eq!(first["results"][2]["ok"], false);
+    // The same key and request replays the original per-item results and applies nothing again.
     let retry = body_json(send(Some("bulk-1")).send(&rig.app).await).await;
-    assert_eq!(
-        retry["results"][0]["ok"], false,
-        "the applied item is at a newer version now"
+    assert_eq!(retry, first);
+    let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM api_keys ORDER BY id")
+        .fetch_all(&rig.base.pool)
+        .await
+        .unwrap();
+    assert!(
+        versions.iter().all(|v| *v <= 2),
+        "no item applied twice: {versions:?}"
     );
+    // The same key with another body is refused.
+    let other = json!({"items": [{"id": one["key_id"], "version": 2, "name": "other"}]});
+    let mismatch = alice
+        .browser
+        .write(Method::POST, "/admin/v1/keys/bulk-update")
+        .header("idempotency-key", "bulk-1")
+        .json(&other)
+        .send(&rig.app)
+        .await;
+    assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
