@@ -1722,6 +1722,55 @@ async def test_cohere_v2_stream_returns_thinking_before_tool_calls(respx_mock: r
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_stream_cut_off_at_max_tokens_finishes_with_length(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=_cohere_v2_ndjson(
+            (
+                {"type": "message-start", "id": "3c8e", "delta": {"message": {"role": "assistant"}}},
+                *_cohere_v2_content_events(0, "thinking", ("17 * 20 is",)),
+                {"type": "message-end", "delta": {"finish_reason": "MAX_TOKENS", "usage": COHERE_THINKING_USAGE}},
+            )
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[ARITHMETIC_QUESTION],
+        stream=True,
+        max_tokens=40,
+        api_key="cohere-test-key",
+    )
+    rebuilt: Final = litellm.stream_chunk_builder(list(response))
+
+    assert rebuilt is not None
+    assert rebuilt.choices[0].finish_reason == "length"
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_stream_cut_before_message_end_raises(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=_cohere_v2_ndjson(
+            (
+                {"type": "message-start", "id": "6d0a", "delta": {"message": {"role": "assistant"}}},
+                *_cohere_v2_content_events(0, "text", ("Hello wor",)),
+            )
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[ARITHMETIC_QUESTION],
+        stream=True,
+        api_key="cohere-test-key",
+    )
+
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError, match="Stream ended before a finish_reason was received"):
+        list(response)
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize("stream", [True, False])
 def test_cohere_v2_usage_without_billed_units_counts_cohere_tokens(respx_mock: respx.MockRouter, stream: bool) -> None:
     usage: Final = {"tokens": COHERE_THINKING_USAGE["tokens"]}
