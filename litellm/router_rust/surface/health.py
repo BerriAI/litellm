@@ -637,7 +637,16 @@ class RustHealthCallbacks:
         from litellm._logging import verbose_router_logger
 
         try:
-            await self.report_stream_failure(kwargs, callbacks, sent=sent)
+            call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent)
+            litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+            refusal: Final = kwargs.get("exception")
+            _ = call is not None and self.cooled_down(
+                await self._drive_cache_steps(call),
+                _logged_deployment_id(kwargs),
+                getattr(refusal, "status_code", ""),
+                configured=first_cooldown(as_str_mapping(litellm_params.get("model_info")), litellm_params),
+                error=refusal,
+            )
         except Exception as e:  # noqa: BLE001  # the refused session already ended, as count_realtime_session_success
             verbose_router_logger.debug("count_realtime_session_refusal: not recorded. Got - %s", e)
 

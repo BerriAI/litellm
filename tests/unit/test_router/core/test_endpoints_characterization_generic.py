@@ -10,6 +10,7 @@ The Python core binds litellm's own functions for some of these endpoints instea
 ``endpoints_helpers.py``), so every call shows up in ``host.calls``.
 """
 
+import asyncio
 import re
 import inspect
 import uuid
@@ -32,6 +33,7 @@ from litellm.redis.stores.connection import RedisStores
 from litellm.redis.stores.router_usage import RouterUsage, RouterUsageStore, UsageCounter
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_core import RouterCore
+from litellm.router_utils import cooldown_handlers
 from litellm.types.videos.utils import encode_video_id_with_provider
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost, patch_direct_endpoints
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rust_core
@@ -411,6 +413,31 @@ async def test_a_realtime_session_refused_for_a_rejected_key_cools_its_deploymen
     refused_deployment: Final = host.calls[0].deployment_id
     assert refused_deployment in {"d1", "d2"}
     assert refused_deployment not in {call.deployment_id for call in host.calls[1:]}
+
+
+async def test_a_realtime_session_refused_for_a_rejected_key_fires_the_cooldown_event(
+    make_core: MakeCore, host: EndpointHost, monkeypatch: pytest.MonkeyPatch
+):
+    fired: Final[list[tuple[str, object, object]]] = []  # mutable-ok: appended as the events fire
+
+    async def record(ctx: object, deployment_id: str, exception_status: object, cooldown_time: object) -> None:
+        fired.append((deployment_id, exception_status, cooldown_time))
+
+    monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", record)
+    core: Final = make_core(model_list=[deployment("g", "d1"), deployment("g", "d2")], num_retries=0, cooldown_time=7)
+    rejected_key: Final = litellm.AuthenticationError(
+        message="Incorrect API key provided", llm_provider="openai", model="gpt-realtime-2.1"
+    )
+    await core._arealtime(
+        model="g",
+        litellm_logging_obj=_realtime_session_logging(
+            {REALTIME_SESSION_FAILURE_LOGGED_KEY: True, REALTIME_SESSION_REFUSAL_KEY: rejected_key}
+        ),
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    assert fired == [(host.calls[0].deployment_id, 401, 7)]
 
 
 class _RefusingUsage(RouterUsageStore):
