@@ -4,14 +4,14 @@ use crate::anthropic::common_utils::supports_effort_param;
 use crate::base_llm::messages::context::{
     BedrockCapabilities, MessagesModelCapabilities, NativeOutputSupport, SupportedEffortTiers,
 };
-use crate::bedrock::common_utils::{
-    bedrock_base_model, is_bedrock_application_inference_profile_arn, strip_bedrock_routing_prefix,
-};
+use crate::bedrock::common_utils::is_bedrock_application_inference_profile_arn;
 use crate::bedrock_mantle::messages::transformation::mantle_capability_lookup;
 use fancy_regex::Regex;
-use litellm_auth_aws::is_bedrock_region;
 use litellm_core_utils::get_llm_provider_logic::get_custom_llm_provider;
 use litellm_llms_types::formats::messages::EffortLevel;
+use litellm_llms_types::providers::bedrock::{
+    bedrock_base_model, is_bedrock_region, strip_bedrock_routing_prefix,
+};
 use litellm_model_catalog::{Catalog, wire::Fields};
 use litellm_python_compat::{json::from_json, truthy::truthy};
 use serde::Deserialize;
