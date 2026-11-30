@@ -2155,8 +2155,7 @@ async fn streamed_run_is_never_hedged() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn streamed_run_whose_client_leaves_is_cancelled_upstream_and_settled_once_as_partial_evidence()
- {
+async fn streamed_run_whose_client_leaves_stays_open_and_settles_from_the_providers_final_usage() {
     bounded(async {
         let r = runs_world("run_stream_cut", hard("100"), None).await;
         let owner = r.w.owner().await;
@@ -2174,31 +2173,43 @@ async fn streamed_run_whose_client_leaves_is_cancelled_upstream_and_settled_once
         }
         let id = run_id_in(&seen);
         drop(body);
-        let mut waited = 0;
-        while r.stub.cancels.load(Ordering::SeqCst) == 0 && waited < 100 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            waited += 1;
-        }
-        assert_eq!(
-            r.stub.cancels.load(Ordering::SeqCst),
-            1,
-            "the run is cancelled upstream"
-        );
         let mut row = r.row(&id).await;
         for _ in 0..100 {
-            if row.state == AsyncJobState::Finished {
+            if row.state == AsyncJobState::Cancelling {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
             row = r.row(&id).await;
         }
-        assert_eq!(row.state, AsyncJobState::Finished);
-        assert_eq!(row.provider_status.as_deref(), Some("cancelled"));
-        assert_eq!(r.spend_events(row.operation).await, 1);
         assert_eq!(
-            r.basis_of(row.operation).await.as_deref(),
-            Some("partial_evidence")
+            row.state,
+            AsyncJobState::Cancelling,
+            "a cut run stays open until the provider says how it ended"
         );
+        assert_eq!(
+            r.spend_events(row.operation).await,
+            0,
+            "nothing is settled from the gateway's own guess"
+        );
+        assert!(
+            r.reserved(&id).await > Decimal::ZERO,
+            "the reservation is kept"
+        );
+        locked(&r.stub.run_polls).push_back(run("cancelled", Some((12, 6))));
+        r.drive(&id).await;
+        assert!(
+            r.stub.cancels.load(Ordering::SeqCst) >= 1,
+            "the run is cancelled upstream"
+        );
+        let done = r.row(&id).await;
+        assert_eq!(done.state, AsyncJobState::Finished);
+        assert_eq!(r.spend_events(done.operation).await, 1);
+        assert_eq!(
+            r.basis_of(done.operation).await.as_deref(),
+            Some("authoritative"),
+            "the provider's final usage settles the cut run"
+        );
+        assert!(r.w.settled_amount(done.operation).await.unwrap_or_default() > Decimal::ZERO);
         r.w.close().await;
     })
     .await;
@@ -2253,6 +2264,49 @@ fn streamed_run_events_show_only_gateway_ids_and_allowlisted_fields() {
         "{text}"
     );
     assert_eq!(message.data["content"].as_array().map(Vec::len), Some(1));
+    let mut tools = assistants::RunEvent {
+        event: "thread.run.step.completed".to_owned(),
+        data: json!({
+            "id": "step_PROV", "object": "thread.run.step", "run_id": "run_PROV",
+            "thread_id": "thread_PROV", "assistant_id": "asst_PROV", "type": "tool_calls",
+            "step_details": { "type": "tool_calls", "tool_calls": [
+                { "id": "call_1", "type": "function",
+                  "function": { "name": "f", "arguments": "{}", "output": "42", "extra": "x" } },
+                { "id": "call_2", "type": "code_interpreter", "code_interpreter": {
+                    "input": "print(1)", "outputs": [
+                        { "type": "logs", "logs": "1" },
+                        { "type": "image", "image": { "file_id": "file_PROV" } } ] } },
+                { "id": "call_3", "type": "file_search",
+                  "file_search": { "results": [{ "file_id": "file_PROV", "content": "secret" }] } },
+                { "id": "call_4", "type": "surprise", "surprise": { "file_id": "file_PROV" } }
+            ] },
+        }),
+    };
+    shown.restamp(&mut tools);
+    let text = tools.data.to_string();
+    assert!(
+        !text.contains("PROV") && !text.contains("secret") && !text.contains("\"extra\""),
+        "provider file ids and file search results never reach the client: {text}"
+    );
+    let calls = tools.data["step_details"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls[0]["function"]["output"], "42");
+    assert_eq!(
+        calls[1]["code_interpreter"]["outputs"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(calls[2], json!({ "id": "call_3", "type": "file_search" }));
+    assert_eq!(calls[3], json!({ "id": "call_4", "type": "surprise" }));
+    let mut unknown_step = assistants::RunEvent {
+        event: "thread.run.step.created".to_owned(),
+        data: json!({ "id": "step_PROV", "step_details": { "type": "hologram", "file_id": "file_PROV" } }),
+    };
+    shown.restamp(&mut unknown_step);
+    assert_eq!(
+        unknown_step.data["step_details"],
+        json!({ "type": "hologram" })
+    );
     let mut unknown = assistants::RunEvent {
         event: "thread.surprise".to_owned(),
         data: json!({ "id": "x_PROV" }),
