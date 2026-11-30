@@ -11,45 +11,42 @@ import { Button } from "@/components/ui/button";
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from "@/components/ui/chart";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { DailyData } from "@/components/UsagePage/types";
 import { cn } from "@/lib/cva.config";
-import { colorForModel, modelColorMap } from "../overview/overviewData";
+import { formatCompact, formatCompactUsd } from "../overview/overviewData";
 import { ChartSkeleton, Panel, Segmented } from "../overview/Primitives";
-import {
-  formatCompactTokens,
-  formatPct,
-  formatUsd,
-  ModelBarChart,
-  ProviderBadgeTile,
-  type BarMetric,
-} from "./ModelBarChart";
+import { BarMetric, ModelBarChart } from "./ModelBarChart";
 import { ModelDiagnosticDialog } from "./ModelDiagnosticDialog";
 import { PromptCachingKpiStrip } from "./PromptCachingKpiStrip";
-import {
-  computePromptCachingAnalytics,
-  type ModelPromptCachingRow,
-  type PromptCachingDimension,
-} from "./promptCachingData";
+import type { ModelPromptCachingRow, PromptCachingAnalytics } from "./promptCachingData";
 
 interface PromptCachingTabProps {
-  results: readonly DailyData[];
+  analytics: PromptCachingAnalytics;
   loading: boolean;
-  dimension?: PromptCachingDimension;
   thresholdPct: number;
   onThresholdChange: (next: number) => void;
 }
 
-type FilterMode = "all" | "flagged" | "new" | "regressions";
-type SortColumn =
-  | "model"
-  | "hitRate"
-  | "deltaPct"
-  | "promptTokens"
-  | "cacheReadTokens"
-  | "cacheWriteTokens"
-  | "uncachedTokens"
-  | "estMissedSavings";
-type SortDir = "asc" | "desc";
+enum FilterMode {
+  All = "all",
+  Flagged = "flagged",
+  New = "new",
+  Regressions = "regressions",
+}
+enum SortColumn {
+  Model = "model",
+  HitRate = "hitRate",
+  Delta = "deltaPct",
+  PromptTokens = "promptTokens",
+  CacheReadTokens = "cacheReadTokens",
+  CacheWriteTokens = "cacheWriteTokens",
+  UncachedTokens = "uncachedTokens",
+  EstimatedMissedSavings = "estMissedSavings",
+}
+
+enum SortDir {
+  Ascending = "asc",
+  Descending = "desc",
+}
 
 const ALERT_RED = "#ef4444";
 
@@ -65,16 +62,16 @@ const getHitRateLabelTone = (row: ModelPromptCachingRow): string => {
   return "text-foreground";
 };
 
-const getDeltaTone = (deltaPct: number): string => {
-  if (deltaPct <= -10) return "text-destructive";
-  if (deltaPct >= 0) return "text-emerald-600";
+const getDeltaTone = (row: ModelPromptCachingRow): string => {
+  if (row.isRegression) return "text-destructive";
+  if (row.deltaPct !== null && row.deltaPct >= 0) return "text-emerald-600";
   return "text-muted-foreground";
 };
 
 function SortDirectionIcon({ active, sortDir }: { active: boolean; sortDir: SortDir }) {
   const className = cn("size-3", active ? "text-foreground" : "text-muted-foreground/70");
   if (!active) return <ArrowUpDown className={className} />;
-  if (sortDir === "asc") return <ArrowUp className={className} />;
+  if (sortDir === SortDir.Ascending) return <ArrowUp className={className} />;
   return <ArrowDown className={className} />;
 }
 
@@ -86,7 +83,7 @@ function HitRateBar({ row }: { row: ModelPromptCachingRow }) {
         <div className={cn("h-full rounded-full", getHitRateBarColor(row))} style={{ width: `${width}%` }} />
       </div>
       <span className={cn("w-12 text-right font-medium tabular-nums", getHitRateLabelTone(row))}>
-        {formatPct(row.hitRate)}
+        {`${row.hitRate.toFixed(1)}%`}
       </span>
     </div>
   );
@@ -171,7 +168,7 @@ function FlaggedAlertStrip({
               >
                 <ProviderLogo provider={row.provider} className="size-3.5 rounded-[3px]" />
                 <span className="font-mono font-medium">{row.model}</span>
-                <span className="font-semibold text-destructive tabular-nums">{formatPct(row.hitRate)}</span>
+                <span className="font-semibold text-destructive tabular-nums">{`${row.hitRate.toFixed(1)}%`}</span>
                 {row.isNew && (
                   <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
                     {t("usage.pageView.promptCaching.badgeNew")}
@@ -198,8 +195,12 @@ function FlaggedAlertStrip({
             {t("usage.pageView.promptCaching.inspectModel", { model: primaryFlagged.model })}
           </Button>
         )}
-        <Button size="sm" variant={filterMode === "flagged" ? "default" : "outline"} onClick={onToggleFlaggedFilter}>
-          {filterMode === "flagged"
+        <Button
+          size="sm"
+          variant={filterMode === FilterMode.Flagged ? "default" : "outline"}
+          onClick={onToggleFlaggedFilter}
+        >
+          {filterMode === FilterMode.Flagged
             ? t("usage.pageView.promptCaching.showAllModels")
             : t("usage.pageView.promptCaching.filterFlagged", { count: flaggedRows.length })}
         </Button>
@@ -211,56 +212,56 @@ function FlaggedAlertStrip({
 const matchesRowFilters = (
   row: ModelPromptCachingRow,
   filterMode: FilterMode,
-  selectedProvider: string,
+  selectedProvider: string | null,
   query: string,
 ): boolean => {
-  if (filterMode === "flagged" && !row.isFlagged) return false;
-  if (filterMode === "new" && !row.isNew) return false;
-  if (filterMode === "regressions" && !row.isRegression) return false;
-  if (selectedProvider !== "all" && row.provider !== selectedProvider) return false;
+  if (filterMode === FilterMode.Flagged && !row.isFlagged) return false;
+  if (filterMode === FilterMode.New && !row.isNew) return false;
+  if (filterMode === FilterMode.Regressions && !row.isRegression) return false;
+  if (selectedProvider !== null && row.provider !== selectedProvider) return false;
   if (query && !row.model.toLowerCase().includes(query) && !row.providerLabel.toLowerCase().includes(query)) {
     return false;
   }
   return true;
 };
 
-const compareRows = (a: ModelPromptCachingRow, b: ModelPromptCachingRow, sortColumn: SortColumn, sortDir: SortDir) => {
-  const av = a[sortColumn] ?? -9999;
-  const bv = b[sortColumn] ?? -9999;
-  if (typeof av === "string" && typeof bv === "string") {
-    return sortDir === "asc" ? av.localeCompare(bv) : bv.localeCompare(av);
-  }
-  return sortDir === "asc" ? Number(av) - Number(bv) : Number(bv) - Number(av);
+const compareRows = (
+  a: ModelPromptCachingRow,
+  b: ModelPromptCachingRow,
+  sortColumn: SortColumn,
+  sortDir: SortDir,
+): number => {
+  const av = a[sortColumn];
+  const bv = b[sortColumn];
+  if (av === null) return bv === null ? 0 : 1;
+  if (bv === null) return -1;
+  const difference = typeof av === "number" && typeof bv === "number" ? av - bv : String(av).localeCompare(String(bv));
+  return sortDir === SortDir.Ascending ? difference : -difference;
 };
 
 export default function PromptCachingTab({
-  results,
+  analytics,
   loading,
-  dimension = "model_groups",
   thresholdPct,
   onThresholdChange,
 }: PromptCachingTabProps) {
   const { t } = useTranslation();
-  const [barMetric, setBarMetric] = useState<BarMetric>("hitRate");
-  const [filterMode, setFilterMode] = useState<FilterMode>("all");
-  const [selectedProvider, setSelectedProvider] = useState<string>("all");
+  const [barMetric, setBarMetric] = useState<BarMetric>(BarMetric.HitRate);
+  const [filterMode, setFilterMode] = useState<FilterMode>(FilterMode.All);
+  const [selectedProvider, setSelectedProvider] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [sortColumn, setSortColumn] = useState<SortColumn>("hitRate");
-  const [sortDir, setSortDir] = useState<SortDir>("asc");
+  const [sortColumn, setSortColumn] = useState<SortColumn>(SortColumn.HitRate);
+  const [sortDir, setSortDir] = useState<SortDir>(SortDir.Ascending);
   const [inspectedModelName, setInspectedModelName] = useState<string | null>(null);
 
-  const analytics = useMemo(
-    () => computePromptCachingAnalytics(results, dimension, thresholdPct),
-    [results, dimension, thresholdPct],
-  );
-
-  const modelColors = useMemo(() => modelColorMap(results), [results]);
+  const effectiveProvider =
+    selectedProvider !== null && analytics.providers.includes(selectedProvider) ? selectedProvider : null;
 
   const barMetricOptions = useMemo(
     () => [
-      { value: "hitRate" as const, label: t("usage.pageView.promptCaching.barMetricHitRate") },
-      { value: "uncachedTokens" as const, label: t("usage.pageView.promptCaching.barMetricUncached") },
-      { value: "estMissedSavings" as const, label: t("usage.pageView.promptCaching.barMetricMissed") },
+      { value: BarMetric.HitRate, label: t("usage.pageView.promptCaching.barMetricHitRate") },
+      { value: BarMetric.UncachedTokens, label: t("usage.pageView.promptCaching.barMetricUncached") },
+      { value: BarMetric.EstimatedMissedSavings, label: t("usage.pageView.promptCaching.barMetricMissed") },
     ],
     [t],
   );
@@ -272,23 +273,27 @@ export default function PromptCachingTab({
 
   const handleSort = (column: SortColumn) => {
     if (sortColumn === column) {
-      setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+      setSortDir((prev) => (prev === SortDir.Ascending ? SortDir.Descending : SortDir.Ascending));
     } else {
       setSortColumn(column);
-      setSortDir(column === "model" || column === "hitRate" || column === "deltaPct" ? "asc" : "desc");
+      setSortDir(
+        column === SortColumn.Model || column === SortColumn.HitRate || column === SortColumn.Delta
+          ? SortDir.Ascending
+          : SortDir.Descending,
+      );
     }
   };
 
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return [...analytics.rows]
-      .filter((row) => matchesRowFilters(row, filterMode, selectedProvider, q))
+      .filter((row) => matchesRowFilters(row, filterMode, effectiveProvider, q))
       .sort((a, b) => compareRows(a, b, sortColumn, sortDir));
-  }, [analytics.rows, filterMode, selectedProvider, searchQuery, sortColumn, sortDir]);
+  }, [analytics.rows, filterMode, effectiveProvider, searchQuery, sortColumn, sortDir]);
 
   const barChartData = useMemo(() => {
     return [...analytics.rows].sort((a, b) => {
-      if (barMetric === "hitRate") return a.hitRate - b.hitRate;
+      if (barMetric === BarMetric.HitRate) return a.hitRate - b.hitRate;
       const av = a[barMetric] ?? 0;
       const bv = b[barMetric] ?? 0;
       return bv - av;
@@ -298,12 +303,12 @@ export default function PromptCachingTab({
   const trendChartConfig = useMemo<ChartConfig>(
     () =>
       Object.fromEntries(
-        analytics.trendModels.map((modelName) => [
-          modelName,
-          { label: modelName, color: colorForModel(modelName, modelColors) },
+        analytics.trend.keys.map((key, index) => [
+          key,
+          { label: analytics.trend.labels[index], color: analytics.trend.colors[index] },
         ]),
       ),
-    [analytics.trendModels, modelColors],
+    [analytics.trend],
   );
 
   const rowByModel = useMemo(() => new Map(analytics.rows.map((r) => [r.model, r])), [analytics.rows]);
@@ -319,8 +324,8 @@ export default function PromptCachingTab({
   );
 
   const getBarChartSubtitle = (): string => {
-    if (barMetric === "hitRate") return t("usage.pageView.promptCaching.barChartSubtitleHitRate");
-    if (barMetric === "uncachedTokens") return t("usage.pageView.promptCaching.barChartSubtitleUncached");
+    if (barMetric === BarMetric.HitRate) return t("usage.pageView.promptCaching.barChartSubtitleHitRate");
+    if (barMetric === BarMetric.UncachedTokens) return t("usage.pageView.promptCaching.barChartSubtitleUncached");
     return t("usage.pageView.promptCaching.barChartSubtitleMissed");
   };
 
@@ -346,7 +351,7 @@ export default function PromptCachingTab({
 
   const renderTrendChartBody = () => {
     if (loading) return <ChartSkeleton className="h-[340px]" />;
-    if (analytics.trendSeries.length === 0) {
+    if (analytics.trend.data.length === 0) {
       return (
         <p className="py-12 text-center text-sm text-muted-foreground">
           {t("usage.pageView.promptCaching.noTrendData")}
@@ -356,7 +361,7 @@ export default function PromptCachingTab({
     return (
       <div className="flex h-full flex-col justify-between gap-2">
         <ChartContainer config={trendChartConfig} className="aspect-auto h-[304px] w-full">
-          <LineChart data={[...analytics.trendSeries]} margin={{ top: 12, right: 12, left: 0, bottom: 4 }}>
+          <LineChart data={[...analytics.trend.data]} margin={{ top: 12, right: 12, left: 0, bottom: 4 }}>
             <CartesianGrid vertical={false} />
             <XAxis dataKey="label" tickLine={false} axisLine={false} minTickGap={32} />
             <YAxis
@@ -386,21 +391,23 @@ export default function PromptCachingTab({
                   formatter={(value, name, item) => (
                     <div className="flex w-full items-center gap-2">
                       <span className="size-2.5 shrink-0 rounded-[2px]" style={{ backgroundColor: item.color }} />
-                      <span className="min-w-0 flex-1 truncate text-muted-foreground">{String(name)}</span>
+                      <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                        {trendChartConfig[String(name)]?.label ?? String(name)}
+                      </span>
                       <span className="ml-3 font-medium tabular-nums text-foreground">
-                        {formatPct(Number(value ?? 0))}
+                        {`${Number(value ?? 0).toFixed(1)}%`}
                       </span>
                     </div>
                   )}
                 />
               }
             />
-            {analytics.trendModels.map((modelName) => (
+            {analytics.trend.keys.map((key, index) => (
               <Line
-                key={modelName}
+                key={key}
                 type="monotone"
-                dataKey={modelName}
-                stroke={colorForModel(modelName, modelColors)}
+                dataKey={key}
+                stroke={analytics.trend.colors[index]}
                 strokeWidth={2}
                 dot={false}
                 activeDot={{ r: 4 }}
@@ -411,18 +418,19 @@ export default function PromptCachingTab({
           </LineChart>
         </ChartContainer>
         <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 pt-1 text-xs text-muted-foreground">
-          {analytics.trendModels.map((modelName) => {
+          {analytics.trend.keys.map((key, index) => {
+            const modelName = analytics.trend.labels[index];
             const row = rowByModel.get(modelName);
             return (
               <button
-                key={modelName}
+                key={key}
                 type="button"
                 onClick={() => setInspectedModelName(modelName)}
                 className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 transition-colors hover:bg-muted/60"
               >
                 <span
                   className="size-2.5 shrink-0 rounded-[2px]"
-                  style={{ backgroundColor: colorForModel(modelName, modelColors) }}
+                  style={{ backgroundColor: analytics.trend.colors[index] }}
                 />
                 {row && <ProviderLogo provider={row.provider} className="size-3.5 rounded-[3px]" />}
                 <span className="font-mono text-[11px] text-foreground">{modelName}</span>
@@ -442,7 +450,9 @@ export default function PromptCachingTab({
           thresholdPct={thresholdPct}
           filterMode={filterMode}
           onInspect={(modelName) => setInspectedModelName(modelName)}
-          onToggleFlaggedFilter={() => setFilterMode((prev) => (prev === "flagged" ? "all" : "flagged"))}
+          onToggleFlaggedFilter={() =>
+            setFilterMode((prev) => (prev === FilterMode.Flagged ? FilterMode.All : FilterMode.Flagged))
+          }
         />
       )}
 
@@ -481,14 +491,20 @@ export default function PromptCachingTab({
               label={t("usage.pageView.promptCaching.filterStatusLabel")}
               value={filterMode}
               options={[
-                { value: "all", label: t("usage.pageView.promptCaching.filterAll", { count: filterCounts.all }) },
                 {
-                  value: "flagged",
+                  value: FilterMode.All,
+                  label: t("usage.pageView.promptCaching.filterAll", { count: filterCounts.all }),
+                },
+                {
+                  value: FilterMode.Flagged,
                   label: t("usage.pageView.promptCaching.filterFlaggedTab", { count: filterCounts.flagged }),
                 },
-                { value: "new", label: t("usage.pageView.promptCaching.filterNew", { count: filterCounts.new }) },
                 {
-                  value: "regressions",
+                  value: FilterMode.New,
+                  label: t("usage.pageView.promptCaching.filterNew", { count: filterCounts.new }),
+                },
+                {
+                  value: FilterMode.Regressions,
                   label: t("usage.pageView.promptCaching.filterDrops", { count: filterCounts.regressions }),
                 },
               ]}
@@ -524,10 +540,10 @@ export default function PromptCachingTab({
           <div className="flex flex-wrap items-center gap-1.5 border-b px-5 pb-3">
             <button
               type="button"
-              onClick={() => setSelectedProvider("all")}
+              onClick={() => setSelectedProvider(null)}
               className={cn(
                 "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
-                selectedProvider === "all"
+                effectiveProvider === null
                   ? "border-foreground bg-foreground text-background"
                   : "bg-background text-muted-foreground hover:text-foreground",
               )}
@@ -536,12 +552,12 @@ export default function PromptCachingTab({
             </button>
             {analytics.providers.map((provider) => {
               const label = analytics.rows.find((r) => r.provider === provider)?.providerLabel ?? provider;
-              const active = selectedProvider === provider;
+              const active = effectiveProvider === provider;
               return (
                 <button
                   key={provider}
                   type="button"
-                  onClick={() => setSelectedProvider(active ? "all" : provider)}
+                  onClick={() => setSelectedProvider(active ? null : provider)}
                   className={cn(
                     "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
                     active
@@ -562,7 +578,7 @@ export default function PromptCachingTab({
             <TableHeader>
               <TableRow>
                 <SortableHeader
-                  column="model"
+                  column={SortColumn.Model}
                   label={t("usage.pageView.promptCaching.columnModel")}
                   align="left"
                   sortColumn={sortColumn}
@@ -570,49 +586,49 @@ export default function PromptCachingTab({
                   onSort={handleSort}
                 />
                 <SortableHeader
-                  column="hitRate"
+                  column={SortColumn.HitRate}
                   label={t("usage.pageView.promptCaching.columnCacheHitRate")}
                   sortColumn={sortColumn}
                   sortDir={sortDir}
                   onSort={handleSort}
                 />
                 <SortableHeader
-                  column="deltaPct"
+                  column={SortColumn.Delta}
                   label={t("usage.pageView.promptCaching.columnTrend")}
                   sortColumn={sortColumn}
                   sortDir={sortDir}
                   onSort={handleSort}
                 />
                 <SortableHeader
-                  column="promptTokens"
+                  column={SortColumn.PromptTokens}
                   label={t("usage.pageView.promptCaching.columnInput")}
                   sortColumn={sortColumn}
                   sortDir={sortDir}
                   onSort={handleSort}
                 />
                 <SortableHeader
-                  column="cacheReadTokens"
+                  column={SortColumn.CacheReadTokens}
                   label={t("usage.pageView.promptCaching.columnCacheRead")}
                   sortColumn={sortColumn}
                   sortDir={sortDir}
                   onSort={handleSort}
                 />
                 <SortableHeader
-                  column="cacheWriteTokens"
+                  column={SortColumn.CacheWriteTokens}
                   label={t("usage.pageView.promptCaching.columnCacheWrite")}
                   sortColumn={sortColumn}
                   sortDir={sortDir}
                   onSort={handleSort}
                 />
                 <SortableHeader
-                  column="uncachedTokens"
+                  column={SortColumn.UncachedTokens}
                   label={t("usage.pageView.promptCaching.columnUncached")}
                   sortColumn={sortColumn}
                   sortDir={sortDir}
                   onSort={handleSort}
                 />
                 <SortableHeader
-                  column="estMissedSavings"
+                  column={SortColumn.EstimatedMissedSavings}
                   label={t("usage.pageView.promptCaching.columnEstMissed")}
                   sortColumn={sortColumn}
                   sortDir={sortDir}
@@ -630,7 +646,10 @@ export default function PromptCachingTab({
                 >
                   <TableCell className="whitespace-nowrap">
                     <div className="flex items-center gap-2.5">
-                      <ProviderBadgeTile provider={row.provider} />
+                      <ProviderLogo
+                        provider={row.provider}
+                        className="size-6 shrink-0 rounded-md border bg-background p-1 shadow-2xs"
+                      />
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
                           <span className="font-mono text-xs font-medium text-foreground">{row.model}</span>
@@ -671,31 +690,27 @@ export default function PromptCachingTab({
                   <TableCell className="text-right text-xs tabular-nums whitespace-nowrap">
                     {row.deltaPct === null ? (
                       <span className="text-muted-foreground">
-                        {t("usage.pageView.promptCaching.newDays", { days: row.activeDays })}
+                        {row.isNew ? t("usage.pageView.promptCaching.newDays", { days: row.activeDays }) : "—"}
                       </span>
                     ) : (
-                      <span className={cn("font-medium", getDeltaTone(row.deltaPct))}>
+                      <span className={cn("font-medium", getDeltaTone(row))}>
                         {t("usage.pageView.promptCaching.deltaPp", {
                           delta: row.deltaPct > 0 ? `+${row.deltaPct}` : row.deltaPct,
                         })}
                       </span>
                     )}
                   </TableCell>
+                  <TableCell className="text-right text-xs tabular-nums">{formatCompact(row.promptTokens)}</TableCell>
                   <TableCell className="text-right text-xs tabular-nums">
-                    {formatCompactTokens(row.promptTokens)}
+                    {formatCompact(row.cacheReadTokens)}
                   </TableCell>
                   <TableCell className="text-right text-xs tabular-nums">
-                    {formatCompactTokens(row.cacheReadTokens)}
+                    {formatCompact(row.cacheWriteTokens)}
                   </TableCell>
-                  <TableCell className="text-right text-xs tabular-nums">
-                    {formatCompactTokens(row.cacheWriteTokens)}
-                  </TableCell>
-                  <TableCell className="text-right text-xs tabular-nums">
-                    {formatCompactTokens(row.uncachedTokens)}
-                  </TableCell>
+                  <TableCell className="text-right text-xs tabular-nums">{formatCompact(row.uncachedTokens)}</TableCell>
                   <TableCell className="text-right text-xs font-medium tabular-nums">
                     <span className={(row.estMissedSavings ?? 0) >= 100 ? "text-amber-600" : "text-muted-foreground"}>
-                      {formatUsd(row.estMissedSavings)}
+                      {row.estMissedSavings === null ? "—" : formatCompactUsd(row.estMissedSavings)}
                     </span>
                   </TableCell>
                   <TableCell className="text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>

@@ -6,9 +6,14 @@ import { useTranslation } from "react-i18next";
 
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { cn } from "@/lib/cva.config";
+import { formatCompact, formatCompactUsd } from "../overview/overviewData";
 import type { ModelPromptCachingRow } from "./promptCachingData";
 
-export type BarMetric = "hitRate" | "uncachedTokens" | "estMissedSavings";
+export enum BarMetric {
+  HitRate = "hitRate",
+  UncachedTokens = "uncachedTokens",
+  EstimatedMissedSavings = "estMissedSavings",
+}
 
 const BRAND = "#2b3fd6";
 const ALERT_RED = "#ef4444";
@@ -17,36 +22,8 @@ const MIN_THRESHOLD = 5;
 const MAX_THRESHOLD = 80;
 const AXIS_TICKS = [0, 25, 50, 75, 100] as const;
 
-export const formatCompactTokens = (value: number): string => {
-  if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(1)}B`;
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 1_000) return `${(value / 1_000).toFixed(0)}K`;
-  return value.toLocaleString();
-};
-
-export const formatUsd = (value: number | null): string => {
-  if (value === null) return "—";
-  if (value > 0 && value < 1) return `$${value.toFixed(2)}`;
-  return `$${Math.round(value).toLocaleString()}`;
-};
-
-export const formatPct = (value: number): string => `${value.toFixed(1)}%`;
-
-export function ProviderBadgeTile({ provider, size = "sm" }: { provider: string; size?: "sm" | "md" }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center justify-center rounded-md border bg-background shadow-2xs",
-        size === "md" ? "size-9 rounded-lg" : "size-6",
-      )}
-    >
-      <ProviderLogo provider={provider} className={size === "md" ? "size-5 rounded-[4px]" : "size-3.5 rounded-[3px]"} />
-    </span>
-  );
-}
-
 const getMetricTextTone = (row: ModelPromptCachingRow, barMetric: BarMetric, thresholdPct: number): string => {
-  if (barMetric !== "hitRate") return "text-foreground";
+  if (barMetric !== BarMetric.HitRate) return "text-foreground";
   if (row.hitRate < thresholdPct) return "text-destructive";
   if (row.isRegression) return "text-amber-600";
   return "text-foreground";
@@ -70,8 +47,8 @@ export function ModelBarChart({
   const [isDragging, setIsDragging] = useState(false);
 
   const maxMetricValue = useMemo(() => {
-    if (barMetric === "hitRate") return 100;
-    return Math.max(...rows.map((r) => Number(r[barMetric] ?? 0)), 1);
+    if (barMetric === BarMetric.HitRate) return 100;
+    return Math.max(...rows.map((r) => r[barMetric] ?? 0), 1);
   }, [rows, barMetric]);
 
   const updateThresholdFromClientX = useCallback(
@@ -116,7 +93,7 @@ export function ModelBarChart({
   };
 
   const barColorFor = (row: ModelPromptCachingRow): string => {
-    if (barMetric !== "hitRate") {
+    if (barMetric !== BarMetric.HitRate) {
       return row.isFlagged ? ALERT_RED : BRAND;
     }
     if (row.hitRate < thresholdPct) return ALERT_RED;
@@ -125,14 +102,14 @@ export function ModelBarChart({
   };
 
   const formatMetric = (row: ModelPromptCachingRow): string => {
-    if (barMetric === "hitRate") return formatPct(row.hitRate);
-    if (barMetric === "uncachedTokens") return formatCompactTokens(row.uncachedTokens);
-    return formatUsd(row.estMissedSavings);
+    if (barMetric === BarMetric.HitRate) return `${row.hitRate.toFixed(1)}%`;
+    if (barMetric === BarMetric.UncachedTokens) return formatCompact(row.uncachedTokens);
+    return row.estMissedSavings === null ? "—" : formatCompactUsd(row.estMissedSavings);
   };
 
   const getMetricColumnLabel = (): string => {
-    if (barMetric === "hitRate") return t("usage.pageView.promptCaching.columnHitRate");
-    if (barMetric === "uncachedTokens") return t("usage.pageView.promptCaching.columnUncached");
+    if (barMetric === BarMetric.HitRate) return t("usage.pageView.promptCaching.columnHitRate");
+    if (barMetric === BarMetric.UncachedTokens) return t("usage.pageView.promptCaching.columnUncached");
     return t("usage.pageView.promptCaching.columnMissed");
   };
 
@@ -143,7 +120,7 @@ export function ModelBarChart({
           {t("usage.pageView.promptCaching.columnModel")}
         </div>
         <div ref={trackContainerRef} className="relative h-6 flex-1">
-          {barMetric === "hitRate" ? (
+          {barMetric === BarMetric.HitRate ? (
             <div
               role="slider"
               tabIndex={0}
@@ -171,12 +148,14 @@ export function ModelBarChart({
             <div className="flex h-full items-center justify-between text-[11px] text-muted-foreground tabular-nums">
               <span>{0}</span>
               <span>
-                {barMetric === "uncachedTokens"
-                  ? formatCompactTokens(maxMetricValue / 2)
-                  : formatUsd(maxMetricValue / 2)}
+                {barMetric === BarMetric.UncachedTokens
+                  ? formatCompact(maxMetricValue / 2)
+                  : formatCompactUsd(maxMetricValue / 2)}
               </span>
               <span>
-                {barMetric === "uncachedTokens" ? formatCompactTokens(maxMetricValue) : formatUsd(maxMetricValue)}
+                {barMetric === BarMetric.UncachedTokens
+                  ? formatCompact(maxMetricValue)
+                  : formatCompactUsd(maxMetricValue)}
               </span>
             </div>
           )}
@@ -188,7 +167,7 @@ export function ModelBarChart({
 
       <div className="relative">
         <div className="pointer-events-none absolute inset-y-0 right-[68px] left-[188px]">
-          {barMetric === "hitRate" && (
+          {barMetric === BarMetric.HitRate && (
             <>
               <div
                 className="absolute inset-y-0 left-0 rounded-l-md bg-destructive/[0.045] transition-[width] duration-75"
@@ -207,7 +186,7 @@ export function ModelBarChart({
 
         <div className="relative flex flex-col gap-1">
           {rows.map((row) => {
-            const rawVal = Number(row[barMetric] ?? 0);
+            const rawVal = row[barMetric] ?? 0;
             const widthPct =
               maxMetricValue > 0 ? Math.min(100, Math.max((rawVal / maxMetricValue) * 100, rawVal > 0 ? 1.5 : 0)) : 0;
             const fill = barColorFor(row);
@@ -220,7 +199,10 @@ export function ModelBarChart({
                 className="group flex w-full items-center gap-3 rounded-lg py-1 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
               >
                 <div className="flex w-[176px] shrink-0 items-center gap-2 overflow-hidden">
-                  <ProviderBadgeTile provider={row.provider} />
+                  <ProviderLogo
+                    provider={row.provider}
+                    className="size-6 shrink-0 rounded-md border bg-background p-1 shadow-2xs"
+                  />
                   <span
                     className="truncate font-mono text-xs font-medium text-foreground group-hover:text-primary"
                     title={row.model}
@@ -250,7 +232,7 @@ export function ModelBarChart({
         </div>
       </div>
 
-      {barMetric === "hitRate" && (
+      {barMetric === BarMetric.HitRate && (
         <div className="flex items-center gap-3 pt-1">
           <div className="w-[176px] shrink-0" />
           <div className="relative flex flex-1 justify-between text-[11px] text-muted-foreground tabular-nums">

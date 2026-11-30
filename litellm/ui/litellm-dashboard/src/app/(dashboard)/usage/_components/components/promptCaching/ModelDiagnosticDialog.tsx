@@ -1,15 +1,14 @@
 "use client";
 
-import React, { useState } from "react";
-import { Check, Copy, Sparkles } from "lucide-react";
+import React from "react";
 import { useTranslation } from "react-i18next";
 
+import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/cva.config";
-import { formatCompactTokens, formatPct, formatUsd, ProviderBadgeTile } from "./ModelBarChart";
+import { formatCompact, formatCompactUsd } from "../overview/overviewData";
 import type { ModelPromptCachingRow } from "./promptCachingData";
 
 const getHitRateTone = (model: ModelPromptCachingRow): string => {
@@ -28,24 +27,12 @@ export function ModelDiagnosticDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
-  const [copiedSnippet, setCopiedSnippet] = useState(false);
-
-  const handleCopySnippet = async (snippet: string) => {
-    try {
-      await navigator.clipboard.writeText(snippet);
-      setCopiedSnippet(true);
-      window.setTimeout(() => setCopiedSnippet(false), 1800);
-    } catch {
-      // clipboard API may be unavailable in restricted contexts
-    }
-  };
 
   return (
     <Dialog
       open={Boolean(model)}
       onOpenChange={(open) => {
         if (!open) {
-          setCopiedSnippet(false);
           onClose();
         }
       }}
@@ -55,7 +42,10 @@ export function ModelDiagnosticDialog({
           <>
             <DialogHeader>
               <div className="flex items-start gap-3 pr-8">
-                <ProviderBadgeTile provider={model.provider} size="md" />
+                <ProviderLogo
+                  provider={model.provider}
+                  className="size-9 shrink-0 rounded-lg border bg-background p-2"
+                />
                 <div className="min-w-0 space-y-1">
                   <DialogTitle className="flex flex-wrap items-center gap-2 font-mono text-base">
                     <span>{model.model}</span>
@@ -70,7 +60,7 @@ export function ModelDiagnosticDialog({
                     {model.isFlagged ? (
                       <Badge variant="destructive" className="font-sans text-xs">
                         {t("usage.pageView.promptCaching.badgeFlaggedWithRate", {
-                          rate: formatPct(model.hitRate),
+                          rate: `${model.hitRate.toFixed(1)}%`,
                         })}
                       </Badge>
                     ) : (
@@ -79,12 +69,14 @@ export function ModelDiagnosticDialog({
                         className="border-emerald-500/40 bg-emerald-500/10 font-sans text-xs text-emerald-700 dark:text-emerald-400"
                       >
                         {t("usage.pageView.promptCaching.badgeHealthyWithRate", {
-                          rate: formatPct(model.hitRate),
+                          rate: `${model.hitRate.toFixed(1)}%`,
                         })}
                       </Badge>
                     )}
                   </DialogTitle>
-                  <DialogDescription className="text-xs leading-relaxed">{model.diagnosis}</DialogDescription>
+                  <DialogDescription className="text-xs leading-relaxed">
+                    {t("usage.pageView.promptCaching.dialogDescription")}
+                  </DialogDescription>
                 </div>
               </div>
             </DialogHeader>
@@ -96,12 +88,12 @@ export function ModelDiagnosticDialog({
                     {t("usage.pageView.promptCaching.dialogCacheReadShare")}
                   </div>
                   <div className={cn("mt-1 text-xl font-semibold tabular-nums", getHitRateTone(model))}>
-                    {formatPct(model.hitRate)}
+                    {`${model.hitRate.toFixed(1)}%`}
                   </div>
                   <div className="mt-0.5 text-[11px] text-muted-foreground">
                     {t("usage.pageView.promptCaching.dialogInputShareHint", {
-                      read: formatCompactTokens(model.cacheReadTokens),
-                      total: formatCompactTokens(model.promptTokens),
+                      read: formatCompact(model.cacheReadTokens),
+                      total: formatCompact(model.promptTokens),
                     })}
                   </div>
                 </div>
@@ -109,9 +101,7 @@ export function ModelDiagnosticDialog({
                   <div className="text-xs text-muted-foreground">
                     {t("usage.pageView.promptCaching.dialogCacheWriteTokens")}
                   </div>
-                  <div className="mt-1 text-xl font-semibold tabular-nums">
-                    {formatCompactTokens(model.cacheWriteTokens)}
-                  </div>
+                  <div className="mt-1 text-xl font-semibold tabular-nums">{formatCompact(model.cacheWriteTokens)}</div>
                   <div className="mt-0.5 text-[11px] text-muted-foreground">
                     {t("usage.pageView.promptCaching.dialogRequestsHint", {
                       requests: model.requests.toLocaleString(),
@@ -124,11 +114,11 @@ export function ModelDiagnosticDialog({
                     {t("usage.pageView.promptCaching.kpiEstMissedSavings")}
                   </div>
                   <div className="mt-1 text-xl font-semibold text-amber-600 tabular-nums">
-                    {formatUsd(model.estMissedSavings)}
+                    {model.estMissedSavings === null ? "—" : formatCompactUsd(model.estMissedSavings)}
                   </div>
                   <div className="mt-0.5 text-[11px] text-muted-foreground">
                     {t("usage.pageView.promptCaching.kpiEstMissedSavingsHint", {
-                      realized: formatUsd(model.realizedSavings),
+                      realized: formatCompactUsd(model.realizedSavings),
                     })}
                   </div>
                 </div>
@@ -138,6 +128,9 @@ export function ModelDiagnosticDialog({
                 <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                   {t("usage.pageView.promptCaching.dialogTopKeysHeading", { model: model.model })}
                 </h4>
+                <p className="text-xs text-muted-foreground">
+                  {t("usage.pageView.promptCaching.dialogKeysCoverageHint")}
+                </p>
                 {model.topKeys.length > 0 ? (
                   <div className="overflow-hidden rounded-lg border">
                     <Table>
@@ -162,10 +155,10 @@ export function ModelDiagnosticDialog({
                                 k.hitRate < thresholdPct ? "text-destructive" : "text-foreground",
                               )}
                             >
-                              {formatPct(k.hitRate)}
+                              {`${k.hitRate.toFixed(1)}%`}
                             </TableCell>
                             <TableCell className="text-right text-xs tabular-nums">
-                              {formatCompactTokens(k.uncachedTokens)}
+                              {formatCompact(k.uncachedTokens)}
                             </TableCell>
                           </TableRow>
                         ))}
@@ -180,29 +173,20 @@ export function ModelDiagnosticDialog({
               </div>
 
               <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <h4 className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                    <Sparkles className="size-3.5 text-[#2b3fd6]" />
-                    <span>{t("usage.pageView.promptCaching.dialogRecommendedFix")}</span>
-                  </h4>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-7 gap-1.5 px-2 text-xs"
-                    onClick={() => void handleCopySnippet(model.configSnippet)}
-                  >
-                    {copiedSnippet ? <Check className="size-3.5 text-emerald-600" /> : <Copy className="size-3.5" />}
-                    <span>
-                      {copiedSnippet
-                        ? t("usage.pageView.promptCaching.copied")
-                        : t("usage.pageView.promptCaching.copyYaml")}
-                    </span>
-                  </Button>
-                </div>
-                <p className="text-xs leading-relaxed text-muted-foreground">{model.recommendation}</p>
-                <pre className="overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-                  {model.configSnippet}
-                </pre>
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  {t("usage.pageView.promptCaching.dialogSetupHeading")}
+                </h4>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t("usage.pageView.promptCaching.dialogSetupHint")}
+                </p>
+                <a
+                  href="https://docs.litellm.ai/docs/completion/prompt_caching"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-xs font-medium text-primary underline underline-offset-4"
+                >
+                  {t("usage.pageView.promptCaching.dialogSetupLink")}
+                </a>
               </div>
             </div>
           </>

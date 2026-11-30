@@ -1,8 +1,9 @@
 import React from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { DailyData } from "@/components/UsagePage/types";
 import PromptCachingTab from "./PromptCachingTab";
+import { computePromptCachingAnalytics } from "./promptCachingData";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -15,48 +16,6 @@ vi.mock("react-i18next", () => ({
 
 vi.mock("@/components/molecules/models/ProviderLogo", () => ({
   ProviderLogo: ({ provider }: { provider: string }) => <span data-testid={`provider-logo-${provider}`} />,
-}));
-
-vi.mock("../overview/Primitives", () => ({
-  PANEL_INSET_X: "",
-  ChartSkeleton: () => <div data-testid="chart-skeleton" />,
-  Panel: ({
-    title,
-    children,
-    action,
-  }: {
-    title: React.ReactNode;
-    children: React.ReactNode;
-    action?: React.ReactNode;
-  }) => (
-    <section>
-      <h2>{title}</h2>
-      {action}
-      {children}
-    </section>
-  ),
-  Segmented: ({
-    options,
-    onChange,
-  }: {
-    options: readonly { value: string; label: string }[];
-    onChange: (value: string) => void;
-  }) => (
-    <div>
-      {options.map((opt) => (
-        <button key={opt.value} type="button" onClick={() => onChange(opt.value)}>
-          {opt.label}
-        </button>
-      ))}
-    </div>
-  ),
-  Sparkline: () => <div data-testid="sparkline" />,
-  Stat: ({ label, value }: { label: string; value: React.ReactNode }) => (
-    <div>
-      <span>{label}</span>
-      <span>{value}</span>
-    </div>
-  ),
 }));
 
 const sampleResults: DailyData[] = [
@@ -104,7 +63,7 @@ const sampleResults: DailyData[] = [
                 successful_requests: 50,
                 failed_requests: 0,
               },
-              metadata: { key_alias: "prod-search-agent" },
+              metadata: { key_alias: "prod-search-agent", team_id: null },
             },
           },
         },
@@ -133,26 +92,39 @@ const sampleResults: DailyData[] = [
   },
 ];
 
-describe("PromptCachingTab", () => {
-  it("opens the diagnostic dialog popup when clicking a model bar and renders provider logos", () => {
-    render(<PromptCachingTab results={sampleResults} loading={false} thresholdPct={20} onThresholdChange={vi.fn()} />);
+const analytics = computePromptCachingAnalytics(sampleResults);
 
+describe("PromptCachingTab", () => {
+  it("should render the prompt caching overview and model breakdown", () => {
+    render(<PromptCachingTab analytics={analytics} loading={false} thresholdPct={20} onThresholdChange={vi.fn()} />);
+
+    expect(screen.getByRole("heading", { name: "usage.pageView.promptCaching.barChartTitle" })).toBeInTheDocument();
+    expect(screen.getByRole("table")).toBeInTheDocument();
     expect(screen.getAllByTestId("provider-logo-gemini").length).toBeGreaterThan(0);
     expect(screen.getAllByTestId("provider-logo-anthropic").length).toBeGreaterThan(0);
+  });
 
-    const inspectButtons = screen.getAllByRole("button", { name: "usage.pageView.promptCaching.inspect" });
-    fireEvent.click(inspectButtons[0]);
+  it("should open the selected model's metrics and virtual keys from Inspect", () => {
+    render(<PromptCachingTab analytics={analytics} loading={false} thresholdPct={20} onThresholdChange={vi.fn()} />);
+
+    const modelRow = screen.getByRole("row", { name: /gemini-hydrogen/ });
+    act(() => {
+      fireEvent.click(within(modelRow).getByRole("button", { name: "usage.pageView.promptCaching.inspect" }));
+    });
 
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText("prod-search-agent")).toBeInTheDocument();
-    expect(screen.getByText(/model: gemini\/gemini-hydrogen/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "usage.pageView.promptCaching.dialogSetupLink" })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/completion/prompt_caching",
+    );
   });
 
-  it("adjusts the alert threshold when using keyboard controls on the bar chart threshold slider", () => {
+  it("should adjust the alert threshold with the chart's keyboard controls", () => {
     const onThresholdChange = vi.fn();
     render(
       <PromptCachingTab
-        results={sampleResults}
+        analytics={analytics}
         loading={false}
         thresholdPct={20}
         onThresholdChange={onThresholdChange}
@@ -162,10 +134,52 @@ describe("PromptCachingTab", () => {
     const slider = screen.getByRole("slider", { name: "usage.pageView.promptCaching.dragThresholdAria" });
     expect(slider).toHaveAttribute("aria-valuenow", "20");
 
-    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    act(() => {
+      fireEvent.keyDown(slider, { key: "ArrowRight" });
+    });
     expect(onThresholdChange).toHaveBeenCalledWith(25);
 
-    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    act(() => {
+      fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    });
     expect(onThresholdChange).toHaveBeenCalledWith(15);
+  });
+
+  it("should show available models when a refreshed range no longer contains the selected provider", () => {
+    const { rerender } = render(
+      <PromptCachingTab analytics={analytics} loading={false} thresholdPct={20} onThresholdChange={vi.fn()} />,
+    );
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Anthropic", exact: true }));
+    });
+    expect(screen.queryByRole("row", { name: /gemini-hydrogen/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /claude-sonnet-5-5/ })).toBeInTheDocument();
+
+    const onlyGemini = sampleResults.map((day) => ({
+      ...day,
+      breakdown: {
+        ...day.breakdown,
+        model_groups: { "gemini-hydrogen": day.breakdown.model_groups["gemini-hydrogen"] },
+      },
+    }));
+    rerender(
+      <PromptCachingTab
+        analytics={computePromptCachingAnalytics(onlyGemini)}
+        loading={false}
+        thresholdPct={20}
+        onThresholdChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("row", { name: /gemini-hydrogen/ })).toBeInTheDocument();
+    expect(screen.queryByText("usage.pageView.promptCaching.noMatchingModels")).not.toBeInTheDocument();
+  });
+
+  it("should distinguish an unavailable trend from a newly active model", () => {
+    render(<PromptCachingTab analytics={analytics} loading={false} thresholdPct={20} onThresholdChange={vi.fn()} />);
+
+    const modelRow = screen.getByRole("row", { name: /claude-sonnet-5-5/ });
+    expect(within(modelRow).getByText("—")).toBeInTheDocument();
+    expect(within(modelRow).queryByText(/usage.pageView.promptCaching.newDays/)).not.toBeInTheDocument();
   });
 });

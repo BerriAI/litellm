@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 
 import { cn } from "@/lib/cva.config";
 import { PANEL_INSET_X, Sparkline, Stat } from "../overview/Primitives";
-import { formatCompactTokens, formatPct, formatUsd } from "./ModelBarChart";
+import { formatCompact, formatCompactUsd } from "../overview/overviewData";
 import type { PromptCachingAnalytics } from "./promptCachingData";
 
 const BRAND = "#2b3fd6";
@@ -43,7 +43,7 @@ export function PromptCachingKpiStrip({
       >
         <Stat
           label={t("usage.pageView.promptCaching.kpiOverallHitRate")}
-          value={loading ? null : formatPct(analytics.summary.overallHitRate)}
+          value={loading ? null : `${analytics.summary.overallHitRate.toFixed(1)}%`}
           pending={loading}
           hint={
             analytics.summary.deltaPct !== null
@@ -86,14 +86,14 @@ export function PromptCachingKpiStrip({
       >
         <Stat
           label={t("usage.pageView.promptCaching.kpiUncachedTokens")}
-          value={loading ? null : formatCompactTokens(analytics.summary.totalUncachedTokens)}
+          value={loading ? null : formatCompact(analytics.summary.totalUncachedTokens)}
           pending={loading}
           hint={
             loading
               ? undefined
               : t("usage.pageView.promptCaching.kpiUncachedTokensHint", {
-                  read: formatCompactTokens(analytics.summary.totalCacheReadTokens),
-                  write: formatCompactTokens(analytics.summary.totalCacheWriteTokens),
+                  read: formatCompact(analytics.summary.totalCacheReadTokens),
+                  write: formatCompact(analytics.summary.totalCacheWriteTokens),
                 })
           }
         />
@@ -107,13 +107,13 @@ export function PromptCachingKpiStrip({
       >
         <Stat
           label={t("usage.pageView.promptCaching.kpiEstMissedSavings")}
-          value={loading ? null : formatUsd(analytics.summary.totalEstMissedSavings)}
+          value={loading ? null : formatCompactUsd(analytics.summary.totalEstMissedSavings)}
           pending={loading}
           hint={
             loading
               ? undefined
               : t("usage.pageView.promptCaching.kpiEstMissedSavingsHint", {
-                  realized: formatUsd(analytics.summary.totalRealizedSavings),
+                  realized: formatCompactUsd(analytics.summary.totalRealizedSavings),
                 })
           }
         />

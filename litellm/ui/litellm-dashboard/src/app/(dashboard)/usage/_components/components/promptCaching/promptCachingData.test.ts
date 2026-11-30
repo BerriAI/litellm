@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { DailyData, SpendMetrics } from "@/components/UsagePage/types";
+import type { DailyData, KeyMetadata, SpendMetrics } from "@/components/UsagePage/types";
 import { computePromptCachingAnalytics } from "./promptCachingData";
+import { computeCacheLeakage } from "@/app/(dashboard)/cost-optimization/_components/costOptimizationUtils";
+import { colorForModel, formatDayLabel, modelColorMap } from "../overview/overviewData";
 
 function makeMetrics(overrides: Partial<SpendMetrics> = {}): SpendMetrics {
   return {
@@ -24,7 +26,7 @@ function makeDay(
     string,
     {
       metrics: Partial<SpendMetrics>;
-      api_key_breakdown?: Record<string, { metrics: Partial<SpendMetrics>; metadata: { key_alias?: string } }>;
+      api_key_breakdown?: Record<string, { metrics: Partial<SpendMetrics>; metadata: Partial<KeyMetadata> }>;
     }
   >,
 ): DailyData {
@@ -34,16 +36,15 @@ function makeDay(
       {
         metrics: makeMetrics(cfg.metrics),
         metadata: {},
-        ...(cfg.api_key_breakdown
-          ? {
-              api_key_breakdown: Object.fromEntries(
-                Object.entries(cfg.api_key_breakdown).map(([k, v]) => [
-                  k,
-                  { metrics: makeMetrics(v.metrics), metadata: v.metadata },
-                ]),
-              ),
-            }
-          : {}),
+        api_key_breakdown: Object.fromEntries(
+          Object.entries(cfg.api_key_breakdown ?? {}).map(([key, value]) => [
+            key,
+            {
+              metrics: makeMetrics(value.metrics),
+              metadata: { key_alias: null, team_id: null, ...value.metadata },
+            },
+          ]),
+        ),
       },
     ]),
   );
@@ -63,7 +64,7 @@ function makeDay(
 }
 
 describe("computePromptCachingAnalytics", () => {
-  it("flags low hit-rate models, new launches, and regressions with provider logos", () => {
+  it("should flag low hit-rate models, new launches, and regressions", () => {
     const days: DailyData[] = [
       makeDay("2026-11-20", {
         "claude-sonnet-5-5": {
@@ -161,7 +162,7 @@ describe("computePromptCachingAnalytics", () => {
     expect(analytics.rows.filter((r) => r.isRegression).map((r) => r.model)).toEqual(["gemini-3.8-flash"]);
   });
 
-  it("re-evaluates low-cache flags when thresholdPct changes", () => {
+  it("should re-evaluate low-cache flags when thresholdPct changes", () => {
     const days: DailyData[] = [
       makeDay("2026-11-25", {
         "o4-mini": {
@@ -177,19 +178,99 @@ describe("computePromptCachingAnalytics", () => {
     expect(relaxed.rows[0]?.isLow).toBe(false);
   });
 
-  it("avoids duplicating provider prefix in configSnippet when model already includes provider", () => {
-    const days: DailyData[] = [
+  it("should preserve date and label aliases in chart values and model labels", () => {
+    const days = [
       makeDay("2026-11-25", {
-        "gemini/gemini-hydrogen": {
-          metrics: { prompt_tokens: 1_000_000, cache_read_input_tokens: 10_000 },
-        },
+        date: { metrics: { prompt_tokens: 100, cache_read_input_tokens: 10 } },
+        label: { metrics: { prompt_tokens: 100, cache_read_input_tokens: 40 } },
+        "deployment/model.with.dots": { metrics: { prompt_tokens: 100, cache_read_input_tokens: 70 } },
       }),
     ];
 
-    const analytics = computePromptCachingAnalytics(days, "models", 20);
-    expect(analytics.rows[0]?.configSnippet).toContain("model: gemini/gemini-hydrogen");
-    expect(analytics.rows[0]?.configSnippet).not.toContain("gemini/gemini/");
-    expect(analytics.dailySparklines).toHaveLength(1);
-    expect(analytics.dailySparklines[0]?.flaggedModels).toBe(1);
+    const analytics = computePromptCachingAnalytics(days);
+    const point = analytics.trend.data[0];
+    const colors = modelColorMap(days);
+
+    expect(point.date).toBe(days[0].date);
+    expect(point.label).toBe(formatDayLabel(days[0].date));
+    expect(new Set(analytics.trend.labels)).toEqual(new Set(Object.keys(days[0].breakdown.model_groups)));
+    for (const [index, model] of analytics.trend.labels.entries()) {
+      const row = analytics.rows.find((entry) => entry.model === model);
+      expect(point[analytics.trend.keys[index]]).toBe(row?.hitRate);
+      expect(analytics.trend.colors[index]).toBe(colorForModel(model, colors));
+    }
+  });
+
+  it("should use model groups and a 20 percent alert threshold when options are omitted", () => {
+    const day = makeDay("2026-11-25", {
+      low: { metrics: { prompt_tokens: 100, cache_read_input_tokens: 19 } },
+      boundary: { metrics: { prompt_tokens: 100, cache_read_input_tokens: 20 } },
+    });
+    day.breakdown.models = {
+      deployment: { metrics: makeMetrics(), metadata: {}, api_key_breakdown: {} },
+    };
+
+    const analytics = computePromptCachingAnalytics([day]);
+
+    expect(analytics.rows.map((row) => row.model)).toEqual(["low", "boundary"]);
+    expect(analytics.flaggedRows.map((row) => row.model)).toEqual(["low"]);
+    expect(computePromptCachingAnalytics([day], "models").rows[0]?.model).toBe("deployment");
+  });
+
+  it("should agree with cost optimization on blended savings and uncached tokens", () => {
+    const days = [
+      makeDay("2026-11-25", {
+        cached: {
+          metrics: {
+            prompt_tokens: 2000,
+            cache_read_input_tokens: 800,
+            cache_creation_input_tokens: 200,
+            prompt_caching_savings_spend: 2,
+          },
+        },
+        uncached: { metrics: { prompt_tokens: 500 } },
+      }),
+    ];
+    const analytics = computePromptCachingAnalytics(days);
+    const leakage = computeCacheLeakage(days, "model");
+
+    for (const row of analytics.rows) {
+      const existing = leakage.rows.find((entry) => entry.id === row.model);
+      expect(row.uncachedTokens).toBe(existing?.uncachedPromptTokens);
+      expect(row.hitRate).toBe((existing?.cacheHitRatio ?? 0) * 100);
+      expect(row.estMissedSavings).toBe(existing?.potentialSavings);
+    }
+    expect(analytics.summary.totalEstMissedSavings).toBe(3);
+  });
+
+  it.each([0, -1])("should leave estimates unavailable when net savings are %s", (savings) => {
+    const days = [
+      makeDay("2026-11-25", {
+        writer: {
+          metrics: {
+            prompt_tokens: 2000,
+            cache_read_input_tokens: 100,
+            cache_creation_input_tokens: 1500,
+            prompt_caching_savings_spend: savings,
+          },
+        },
+        uncached: { metrics: { prompt_tokens: 500 } },
+      }),
+    ];
+
+    const analytics = computePromptCachingAnalytics(days);
+
+    expect(analytics.rows.every((row) => row.estMissedSavings === null)).toBe(true);
+    expect(analytics.summary.totalEstMissedSavings).toBe(0);
+  });
+
+  it("should return empty analytics without cache usage or model data", () => {
+    const analytics = computePromptCachingAnalytics([]);
+
+    expect(analytics.rows).toEqual([]);
+    expect(analytics.flaggedRows).toEqual([]);
+    expect(analytics.trend.data).toEqual([]);
+    expect(analytics.summary.overallHitRate).toBe(0);
+    expect(analytics.summary.deltaPct).toBeNull();
   });
 });

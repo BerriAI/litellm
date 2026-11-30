@@ -420,7 +420,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     () => processActivityData(userSpendData, "mcp_servers", teams),
     [userSpendData, teams],
   );
-  const promptCachingPreview = useMemo(
+  const promptCachingAnalytics = useMemo(
     () =>
       computePromptCachingAnalytics(
         sortedDailyResults,
@@ -546,10 +546,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       <TabsTrigger value="prompt-caching" className="flex-none px-3">
                         <span className="inline-flex items-center gap-1.5">
                           <span>{t("usage.pageView.tabs.promptCaching")}</span>
-                          {!loading && promptCachingPreview.flaggedRows.length > 0 && (
+                          {!loading && promptCachingAnalytics.flaggedRows.length > 0 && (
                             <Badge variant="destructive" className="h-4 px-1.5 text-[10px]">
                               {t("usage.pageView.promptCaching.lowBadge", {
-                                count: promptCachingPreview.flaggedRows.length,
+                                count: promptCachingAnalytics.flaggedRows.length,
                               })}
                             </Badge>
                           )}
@@ -589,7 +589,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       requestCountsPending={requestCountsPending}
                       budget={currentUser?.max_budget ?? null}
                       promptCachingAlert={
-                        !loading && promptCachingPreview.flaggedRows.length > 0 ? (
+                        !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
                           <Alert
                             variant="warning"
                             className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
@@ -599,12 +599,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                               <div className="space-y-1">
                                 <AlertTitle>
                                   {t("usage.pageView.promptCaching.overviewAlertTitle", {
-                                    count: promptCachingPreview.flaggedRows.length,
+                                    count: promptCachingAnalytics.flaggedRows.length,
                                     threshold: cacheAlertThreshold,
                                   })}
                                 </AlertTitle>
                                 <AlertDescription className="flex flex-wrap items-center gap-2">
-                                  {promptCachingPreview.flaggedRows.slice(0, 3).map((row) => (
+                                  {promptCachingAnalytics.flaggedRows.slice(0, 3).map((row) => (
                                     <span
                                       key={row.model}
                                       className="inline-flex items-center gap-1.5 rounded-md border bg-background/80 px-2 py-0.5 text-xs text-foreground"
@@ -761,9 +761,8 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       <ModelViewToggle value={modelViewType} onChange={setModelViewType} />
                     </div>
                     <PromptCachingTab
-                      results={sortedDailyResults}
+                      analytics={promptCachingAnalytics}
                       loading={loading}
-                      dimension={modelViewType === "groups" ? "model_groups" : "models"}
                       thresholdPct={cacheAlertThreshold}
                       onThresholdChange={setCacheAlertThreshold}
                     />

@@ -15921,7 +15921,7 @@
         "noTrendData": "No daily trend data available.",
         "alertLineLabel": "Alert {{threshold}}%",
         "tableTitle": "Model prompt caching breakdown",
-        "tableSubtitle": "Click any model or Inspect to open root-cause signals, uncached callers, and gateway config",
+        "tableSubtitle": "Click any model or Inspect to view cache metrics, available keys, and caching setup docs",
         "filterStatusLabel": "Filter models by status",
         "filterAll": "All ({{count}})",
         "filterFlaggedTab": "Flagged ({{count}})",
@@ -15938,11 +15938,13 @@
         "dialogInputShareHint": "{{read}} of {{total}} input",
         "dialogCacheWriteTokens": "Cache write tokens",
         "dialogRequestsHint": "{{requests}} requests · {{days}} active days",
-        "dialogTopKeysHeading": "Top virtual keys hitting {{model}}",
+        "dialogDescription": "Cache metrics for the selected date range.",
+        "dialogTopKeysHeading": "Available virtual keys hitting {{model}}",
+        "dialogKeysCoverageHint": "Sorted by uncached tokens within the available key breakdown. The daily API limits this breakdown to the highest-spend keys.",
         "dialogNoKeysHint": "Per-key breakdown appears when virtual keys send traffic to this model.",
-        "dialogRecommendedFix": "Recommended fix",
-        "copyYaml": "Copy YAML",
-        "copied": "Copied"
+        "dialogSetupHeading": "Prompt caching setup",
+        "dialogSetupHint": "Review your provider's cache requirements and prompt layout. Usage totals do not show whether cache control is configured.",
+        "dialogSetupLink": "View prompt caching setup docs"
       },
       "exportData": "Export Data",
       "gatewayByEndpoint": {
