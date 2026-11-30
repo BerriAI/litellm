@@ -2937,7 +2937,7 @@ class CustomStreamWrapper:
             verbose_logger.warning(
                 "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
                 self.custom_llm_provider,
-                self.received_finish_reason,
+                self.received_finish_reason or self.received_finish_reasons.get(0) or self.intermittent_finish_reason,
                 type(e).__name__,
                 e,
             )

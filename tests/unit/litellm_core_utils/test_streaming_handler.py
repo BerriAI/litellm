@@ -2972,10 +2972,13 @@ async def test_gemini_stream_with_a_usage_chunk_after_its_finish_reason_still_co
 
 
 _GEMINI_TEXT_EVENT: Final = {"candidates": [{"content": {"parts": [{"text": "1\n2"}], "role": "model"}, "index": 0}]}
-_GEMINI_FINISH_EVENT: Final = {
-    "candidates": [{"content": {"parts": [{"text": "\n3"}], "role": "model"}, "finishReason": "STOP", "index": 0}],
+_GEMINI_FINISH_CANDIDATES: Final = {
+    "candidates": [{"content": {"parts": [{"text": "\n3"}], "role": "model"}, "finishReason": "STOP", "index": 0}]
+}
+_GEMINI_USAGE_EVENT: Final = {
     "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 5, "totalTokenCount": 14},
 }
+_GEMINI_FINISH_EVENT: Final = {**_GEMINI_FINISH_CANDIDATES, **_GEMINI_USAGE_EVENT}
 
 
 async def _sse_lines_then_connection_reset(events: Sequence[Mapping[str, object]]) -> AsyncIterator[str]:
@@ -2999,13 +3002,24 @@ def _gemini_stream_cut_after(events: Sequence[Mapping[str, object]], logging_obj
 
 
 @pytest.mark.asyncio
-async def test_gemini_stream_reset_after_its_finish_reason_event_ends_with_stop(logging_obj: Logging) -> None:
-    wrapper: Final = _gemini_stream_cut_after((_GEMINI_TEXT_EVENT, _GEMINI_FINISH_EVENT), logging_obj)
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param((_GEMINI_TEXT_EVENT, _GEMINI_FINISH_EVENT), id="usage-in-finish-event"),
+        pytest.param((_GEMINI_TEXT_EVENT, _GEMINI_FINISH_CANDIDATES, _GEMINI_USAGE_EVENT), id="usage-event-after-finish"),
+    ],
+)
+async def test_gemini_stream_reset_after_its_finish_reason_event_ends_with_stop(
+    events: Sequence[Mapping[str, object]], logging_obj: Logging, caplog: pytest.LogCaptureFixture
+) -> None:
+    wrapper: Final = _gemini_stream_cut_after(events, logging_obj)
 
-    received: Final = [chunk async for chunk in wrapper]
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        received: Final = [chunk async for chunk in wrapper]
 
     assert "".join(c.choices[0].delta.content or "" for c in received if c.choices) == "1\n2\n3"
     assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
+    assert "lost its upstream connection after finish_reason=stop" in caplog.text
 
 
 @pytest.mark.asyncio
