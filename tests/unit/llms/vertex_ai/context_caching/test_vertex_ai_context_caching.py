@@ -3302,12 +3302,53 @@ async def test_a_web_link_vertex_fetches_itself_leaves_the_request_uncached_with
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    ("question", "link_host"),
+    [
+        (_button_question({"url": "https://images.example.com/button.png"}), "images.example.com"),
+        (
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Summarize this talk."},
+                    {"type": "video_url", "video_url": {"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw"}},
+                ],
+            },
+            "www.youtube.com",
+        ),
+        (
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Summarize this talk."},
+                    {"type": "video_url", "video_url": {"url": "https://videos.example.com/talk.mp4"}},
+                ],
+            },
+            "videos.example.com",
+        ),
+        (
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Summarize this talk."},
+                    {"type": "video_url", "video_url": {"url": "https://videos.example.com/talk"}, "format": "video/mp4"},
+                ],
+            },
+            "videos.example.com",
+        ),
+    ],
+    ids=["image-link", "youtube-video-part", "web-video-part", "typed-web-video-part"],
+)
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 async def test_a_web_link_vertex_fetches_itself_leaves_the_turns_uncached_and_caches_the_system_prompt_alone(
-    local_model_cost_map: None, served_images: list[str], use_async: bool
+    local_model_cost_map: None,
+    served_images: list[str],
+    question: AllMessageValues,
+    link_host: str,
+    use_async: bool,
 ) -> None:
     system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
-    turns: Final = _conversation_cached_through_notes(*_button_link_opening("https://images.example.com/button.png"))
+    turns: Final = _conversation_cached_through_notes(question, {"role": "assistant", "content": "Deploy."})
 
     (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
 
@@ -3315,8 +3356,31 @@ async def test_a_web_link_vertex_fetches_itself_leaves_the_turns_uncached_and_ca
     assert cache_name == "cachedContents/created"
     assert uncached == turns
     assert [cache["system_instruction"] for cache in created] == [{"parts": [{"text": "house rules " * 3000}]}]
-    assert "images.example.com" not in json.dumps(created)
+    assert link_host not in json.dumps(created)
     assert served_images == []
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_audio_before_the_mark_is_cached_with_the_turns_through_it(
+    local_model_cost_map: None, use_async: bool
+) -> None:
+    clip: Final = base64.b64encode(b"RIFF$\x00\x00\x00WAVEfmt ").decode()
+    turns: Final = _conversation_cached_through_notes(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Transcribe this."},
+                {"type": "input_audio", "input_audio": {"data": clip, "format": "wav"}},
+            ],
+        },
+        {"role": "assistant", "content": "Done."},
+    )
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check(turns, {}, "gemini-2.5-flash", use_async)
+
+    assert cache_name == "cachedContents/created"
+    assert uncached == turns[3:]
+    assert clip in json.dumps(_created_caches(calls))
 
 
 @pytest.mark.parametrize(

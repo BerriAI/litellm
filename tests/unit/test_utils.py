@@ -11418,6 +11418,21 @@ def test_is_prompt_caching_enabled_error_handling():
         assert result is False
 
 
+def test_is_prompt_caching_valid_prompt_counts_past_audio_it_cannot_read():
+    model = "anthropic/claude-sonnet-5-5"
+    notes = {"role": "user", "content": "Background notes. " * 600}
+    audio_turn = {
+        "role": "user",
+        "content": [{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}],
+    }
+
+    assert litellm.utils.is_prompt_caching_valid_prompt(
+        model=model,
+        messages=[audio_turn, notes],
+        min_token_count=litellm.token_counter(model=model, messages=[notes]),
+    )
+
+
 def test_token_counter_with_image_url_with_detail_high():
     """
     Assert that token_counter does not make a GET request to the image url when `use_default_image_token_count=True`

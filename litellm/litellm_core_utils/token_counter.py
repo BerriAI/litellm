@@ -1049,12 +1049,14 @@ def messages_reach_token_count(
     threshold: int,
     tools: list[ChatCompletionToolParam] | None = None,
     use_default_image_token_count: bool = False,
+    default_token_count: int | None = None,
 ) -> bool:
     """Whether ``messages`` plus ``tools`` hold at least ``threshold`` prompt tokens for ``model``.
 
     Same arithmetic as ``token_counter(messages=..., tools=...) >= threshold``, counted one message
     at a time and stopped at the first message that crosses the threshold, so a prompt far above it
-    costs the tokenizer a few messages rather than the whole conversation.
+    costs the tokenizer a few messages rather than the whole conversation. ``default_token_count`` works
+    as in ``token_counter``.
     """
     from litellm.utils import convert_list_message_to_dict
 
@@ -1066,7 +1068,8 @@ def messages_reach_token_count(
     params: Final = _MessageCountParams(model, None)
     includes_system_message: Final = any(message.get("role", None) == "system" for message in new_messages)
     per_message_counts: Final = (
-        _count_messages(params, [message], use_default_image_token_count, None) for message in new_messages
+        _count_messages(params, [message], use_default_image_token_count, default_token_count)
+        for message in new_messages
     )
     running_totals: Final = accumulate(
         per_message_counts,

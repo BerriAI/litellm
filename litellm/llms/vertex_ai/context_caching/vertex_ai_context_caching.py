@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Final, Literal
@@ -13,9 +13,11 @@ from litellm.caching.caching import Cache, LiteLLMCacheType
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    RemoteMedia,
     async_inline_remote_media,
     has_remote_media,
     inline_remote_media,
+    remote_videos,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import split_leading_system_run
 from litellm.llms.custom_httpx.http_handler import (
@@ -36,6 +38,7 @@ from ..common_utils import (
 )
 from ..gemini.transformation import (
     openai_messages_may_need_sync_media_fetch,
+    process_gemini_media_downloads,
     reject_system_message_videos,
     should_inline_remote_media,
 )
@@ -171,11 +174,14 @@ def _links_web_media_gemini_fetches(
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
 ) -> bool:
     should_inline: Final = should_inline_remote_media(custom_llm_provider)
-    turns_start: Final = _conversation_turns_start(cached_messages, model, custom_llm_provider)
-    return has_remote_media(
-        cached_messages[turns_start:],
-        lambda media: not should_inline(media) and not media.url.startswith(GEMINI_FILES_API_URI_PREFIXES),
+    turns: Final = cached_messages[_conversation_turns_start(cached_messages, model, custom_llm_provider) :]
+    return has_remote_media(turns, lambda media: _gemini_fetches(media, should_inline)) or any(
+        _gemini_fetches(video, process_gemini_media_downloads) for video in remote_videos(turns)
     )
+
+
+def _gemini_fetches(media: RemoteMedia, inlines: Callable[[RemoteMedia], bool]) -> bool:
+    return not inlines(media) and not media.url.startswith(GEMINI_FILES_API_URI_PREFIXES)
 
 
 def _inline_cached_turns(

@@ -367,7 +367,7 @@ def openai_messages_may_need_sync_media_fetch(
             if source.url.startswith(("http://", "https://")) and (
                 _ai_studio_inlines
                 if nested_inline_only and msg.get("role") in ("tool", "function")
-                else _vertex_inlines
+                else process_gemini_media_downloads
             )(RemoteMedia(source.url, {"format": source.format}, "file")):
                 return True
     return False
@@ -1784,7 +1784,7 @@ def _ai_studio_inlines(media: RemoteMedia) -> bool:
     return not gemini_fetches_url_itself(media.url)
 
 
-def _vertex_inlines(media: RemoteMedia) -> bool:
+def process_gemini_media_downloads(media: RemoteMedia) -> bool:
     if gemini_fetches_url_itself(media.url):
         return False
     return media.url.startswith("http://") or (
@@ -1793,7 +1793,7 @@ def _vertex_inlines(media: RemoteMedia) -> bool:
 
 
 def should_inline_remote_media(custom_llm_provider: str) -> Callable[[RemoteMedia], bool]:
-    return _ai_studio_inlines if custom_llm_provider == "gemini" else _vertex_inlines
+    return _ai_studio_inlines if custom_llm_provider == "gemini" else process_gemini_media_downloads
 
 
 async def async_transform_request_body(

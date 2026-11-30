@@ -12518,6 +12518,7 @@ def is_prompt_caching_valid_prompt(
             threshold=min_token_count,
             tools=tools,
             use_default_image_token_count=True,
+            default_token_count=0,
         )
     except Exception as e:
         verbose_logger.error("Error in is_prompt_caching_valid_prompt: %s", e)

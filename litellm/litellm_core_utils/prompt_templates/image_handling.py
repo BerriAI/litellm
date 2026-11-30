@@ -660,6 +660,20 @@ def has_remote_media(messages: Iterable[AllMessageValues], matches: Callable[[Re
     return any(matches(_remote_media(remote)) for remote in remotes)
 
 
+def _remote_video(part: object) -> RemoteMedia | None:
+    fields: Final = _as_mapping(part)
+    if fields is None or fields.get("type") != "video_url":
+        return None
+    video_url: Final = fields.get("video_url")
+    video_url_fields: Final = _as_mapping(video_url)
+    url: Final = _remote_url(video_url_fields.get("url") if video_url_fields is not None else video_url)
+    return None if url is None else RemoteMedia(url, {**fields, **(video_url_fields or _NO_FIELDS)}, "video_url")
+
+
+def remote_videos(messages: Iterable[AllMessageValues]) -> tuple[RemoteMedia, ...]:
+    return tuple(video for part in _message_parts(messages) if (video := _remote_video(part)) is not None)
+
+
 def inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
