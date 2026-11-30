@@ -1,7 +1,7 @@
 """Trace-context + Baggage helpers."""
 
 import os
-from collections.abc import Generator, Mapping, MutableMapping
+from collections.abc import Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from types import MappingProxyType
@@ -440,14 +440,12 @@ def mcp_operation_trace_scope(*, queued: bool) -> AbstractContextManager[None]:
     return _attached_context(set_span_in_context(span, Context() if queued else get_current()))
 
 
-def inject_mcp_trace_headers(headers: MutableMapping[str, str]) -> None:
+def mcp_trace_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     span: Final = get_current_span()
     if not span.get_span_context().is_valid:
-        return
+        return {}
     propagated: Final = inject_trace_context(headers, parent_span=span)
-    for key in _W3C_TRACE_HEADERS:
-        if key in propagated:
-            headers[key] = propagated[key]
+    return {key: propagated[key] for key in _W3C_TRACE_HEADERS if key in propagated}
 
 
 def _outgoing_trace_context(parent_span: object) -> Context | None:
