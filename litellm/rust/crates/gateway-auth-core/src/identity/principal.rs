@@ -1,7 +1,7 @@
 use litellm_config::RbacRole;
 use serde_json::Value;
 
-use super::jwt::{AgentMode, HeaderTeam, ManagedAgent, Team, User};
+use super::jwt::{AgentMode, HeaderTeam, ManagedAgent, Team, TeamJoin, User};
 use crate::{Rows, commit::Grants};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,4 +42,5 @@ pub(crate) struct Principal<R: Rows> {
     pub(crate) end_user_id: Option<String>,
     pub(crate) end_user: Option<R::EndUser>,
     pub(crate) grants: Grants<R>,
+    pub(crate) joins: Option<TeamJoin>,
 }

@@ -70,6 +70,7 @@ fn admin_jwt() -> Caller<Held> {
             actor: auth_core::JwtActor::User {
                 role: LitellmRole::ProxyAdmin,
             },
+            joins: None,
         },
         affiliation: Affiliation::nobody(),
         end_user: None,

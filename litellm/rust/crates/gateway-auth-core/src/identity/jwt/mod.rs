@@ -144,6 +144,14 @@ pub struct ClaimIdentity<R> {
     pub user: Option<R>,
 }
 
+/// The team a provisioned user joins as a `user`, `team_member_add` as the request earned it. The
+/// core hands it to the host, which makes it once the request is certain to be served.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamJoin {
+    pub user_id: String,
+    pub team_id: String,
+}
+
 /// A `JWTAuthBuilderResult`: the ids the core decided, what the caller belongs to and the end user
 /// the claims name. The host still builds its token from the ids in `finish_jwt`, so they stay
 /// beside `affiliation` until that build moves into the core.
@@ -165,6 +173,7 @@ pub struct JwtIdentity<R: Rows> {
     /// A JWT has no project, and a proxy admin no membership.
     pub affiliation: Affiliation<R>,
     pub end_user: Option<R::EndUser>,
+    pub joins: Option<TeamJoin>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

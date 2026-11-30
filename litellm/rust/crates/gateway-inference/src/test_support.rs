@@ -57,6 +57,7 @@ pub(crate) fn jwt(claims: Value) -> Caller<Held> {
             actor: JwtActor::User {
                 role: LitellmRole::InternalUser,
             },
+            joins: None,
         },
         affiliation: Affiliation::nobody(),
         end_user: Some(()),

@@ -506,6 +506,7 @@ mod tests {
                 project: None,
             },
             end_user: None,
+            joins: None,
         }
     }
 

@@ -11,7 +11,7 @@ use crate::{
     Affiliation, KeyHash, Rows,
     authn::key::KeyRecord,
     identity::{
-        jwt::{JwtIdentity, ManagedAgent},
+        jwt::{JwtIdentity, ManagedAgent, TeamJoin},
         key::{KeyContext, KeyIdentity},
     },
     outcome::Identity,
@@ -55,6 +55,7 @@ pub enum Credential<R: Rows> {
     Jwt {
         jwt: JwtStamp,
         actor: JwtActor<R::Agent>,
+        joins: Option<TeamJoin>,
     },
 }
 
@@ -154,6 +155,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
                     managed_agent,
                     affiliation,
                     end_user,
+                    joins,
                     ..
                 } = *identity;
                 let role = if is_proxy_admin {
@@ -172,6 +174,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
                     credential: Credential::Jwt {
                         jwt: JwtStamp { claims, user_email },
                         actor,
+                        joins,
                     },
                     affiliation,
                     end_user,
@@ -324,6 +327,7 @@ mod tests {
                 project: None,
             },
             end_user: Some("end-user".to_owned()),
+            joins: None,
         }))
     }
 
@@ -478,6 +482,7 @@ mod tests {
             Credential::Jwt {
                 jwt: stamp(),
                 actor: expected_actor,
+                joins: None,
             }
         );
     }

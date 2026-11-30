@@ -15,7 +15,7 @@ use crate::{
         Caller, CallerKind, Principal,
         jwt::{
             AgentMode, AutoRegisteredJwt, ClaimIdentity, JwtIdentity, JwtMapping, JwtOutcome,
-            Provisioning, Team, TeamSettings, UserInfo, agent, caller, claims, org,
+            Provisioning, Team, TeamJoin, TeamSettings, UserInfo, agent, caller, claims, org,
             team::{self, Joined},
             user::{self, ResolvedUser},
         },
@@ -70,8 +70,12 @@ pub(crate) async fn authorize_jwt<H: AuthHost>(
     jwt::custom_validate(host, &claims, settings).await?;
     let Authorized { identity, grants } =
         authorize(host, &claims, request, settings, policy, provisioning).await?;
-    commit::apply(host, grants).await?;
-    Ok(identity)
+    let joins = identity.joins;
+    commit::apply(host, grants.joining(joins)).await?;
+    Ok(JwtIdentity {
+        joins: None,
+        ..identity
+    })
 }
 
 /// `JWTAuthManager.authenticate_jwt`, then `_resolve_jwt_to_virtual_key` without provisioning.
@@ -249,6 +253,7 @@ async fn admin<H: AuthHost>(
         agent_id: caller.agent_id,
         managed_agent: None,
         end_user: None,
+        joins: None,
     })
 }
 
@@ -363,14 +368,14 @@ async fn principal<H: AuthHost>(
         None
     };
     let team = bind_team_member(host, team, user_id.as_deref()).await?;
-    let grants = match (provisioned, &user, grant_team.as_ref().or(team.as_ref())) {
+    let joins = match (provisioned, &user, grant_team.as_ref().or(team.as_ref())) {
         (Some(_), Some(user), Some(team)) if !team.members.contains(&user.user_id) => {
-            grants.with(Grant::AddTeamMember {
+            Some(TeamJoin {
                 user_id: user.user_id.clone(),
                 team_id: team.team_id.clone(),
             })
         }
-        _ => grants,
+        _ => None,
     };
     Ok(Principal {
         caller,
@@ -386,6 +391,7 @@ async fn principal<H: AuthHost>(
         end_user_id,
         end_user,
         grants,
+        joins,
     })
 }
 
@@ -415,6 +421,7 @@ fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> 
         end_user_id,
         end_user,
         grants,
+        joins,
     } = principal;
     let is_proxy_admin = caller.agent.is_none()
         && user.as_ref().is_some_and(|user| {
@@ -445,6 +452,7 @@ fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> 
         managed_agent: caller.agent,
         affiliation,
         end_user,
+        joins,
     };
     Authorized { identity, grants }
 }
@@ -508,8 +516,15 @@ async fn register<H: AuthHost>(
         mapping::remember_proxy_admin(host, pending, settings).await?;
         return Ok(JwtOutcome::Jwt(identity));
     }
+    let joins = identity.joins;
+    let identity = JwtIdentity {
+        joins: None,
+        ..identity
+    };
     let registration = mapping::registration(host, pending, &identity, settings).await?;
-    let grants = grants.with(Grant::CreateKeyMapping(registration.clone()));
+    let grants = grants
+        .joining(joins)
+        .with(Grant::CreateKeyMapping(registration.clone()));
     let registered = match commit::apply(host, grants).await?.key_mapping {
         Some(write) => mapping::registered(host, &registration, write, settings).await?,
         None => None,
@@ -1536,6 +1551,59 @@ mod tests {
             .map_err(|denial| denial.public());
         assert_eq!(user_id, expected.map(|id| id.map(str::to_owned)));
         assert_eq!(calls(&host).last().map(String::as_str), Some(last_call));
+    }
+
+    /// The team join a request earns is handed back with the identity, never written while the
+    /// request is still being decided, so a request a later check refuses joins nothing. The host
+    /// writes it with `commit_earned` once it serves the request.
+    #[rstest]
+    #[case::served(None, Some("add_member u1 t1"))]
+    #[case::refused_by_the_users_model_budget(Some(exceeded()), None)]
+    #[tokio::test]
+    async fn a_team_join_is_written_only_once_committed(
+        #[case] over_budget: Option<BudgetExceeded>,
+        #[case] committed: Option<&str>,
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("t1", team_of("t1", &[]))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &["t1"]))]),
+            jwt_user_over_budget: over_budget,
+            ..host(json!({"sub": "u1", "team": "t1"}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_id_jwt_field: Some("team".into()),
+            ..config()
+        });
+
+        let outcome = build_with(&host, CHAT, &settings).await;
+        let written_while_deciding = calls(&host)
+            .iter()
+            .any(|call| call.starts_with("add_member"));
+        let identity = match outcome {
+            Ok(JwtOutcome::Jwt(identity)) => Some(identity),
+            Ok(other) => panic!("expected the JWT's own identity, got {other:?}"),
+            Err(_) => None,
+        };
+        if let Some(identity) = identity {
+            assert_eq!(
+                identity.joins,
+                Some(TeamJoin {
+                    user_id: "u1".to_owned(),
+                    team_id: "t1".to_owned(),
+                })
+            );
+            let outcome = crate::Outcome::Authenticated(crate::Identity::Jwt(Box::new(identity)));
+            crate::commit_earned(&host, outcome).await.unwrap();
+        }
+
+        assert!(!written_while_deciding);
+        assert_eq!(
+            calls(&host)
+                .last()
+                .map(String::as_str)
+                .filter(|call| call.starts_with("add_member")),
+            committed
+        );
     }
 
     async fn build_with(
