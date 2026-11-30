@@ -287,6 +287,8 @@ pub struct LiteLlmSettings {
     #[serde_as(as = "LaxBool")]
     pub drop_params: Option<bool>,
     #[serde_as(as = "LaxBool")]
+    pub include_cost_in_streaming_usage: Option<bool>,
+    #[serde_as(as = "LaxBool")]
     pub modify_params: Option<bool>,
     #[serde_as(as = "LaxBool")]
     pub enable_anthropic_prompt_caching: Option<bool>,

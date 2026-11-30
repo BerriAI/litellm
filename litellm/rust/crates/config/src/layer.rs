@@ -164,6 +164,7 @@ impl Config {
             "litellm_settings",
             [
                 drop_params,
+                include_cost_in_streaming_usage,
                 modify_params,
                 enable_anthropic_prompt_caching,
                 use_chat_completions_url_for_anthropic_messages,
@@ -310,6 +311,57 @@ mod tests {
                 config.litellm_settings.drop_params,
                 config.origins.variable(KEY),
                 config.origins.unread(KEY)
+            ),
+            (value, variable, unread)
+        );
+    }
+
+    #[rstest]
+    #[case::config_takes_precedence(
+        "litellm_settings:\n  include_cost_in_streaming_usage: true\n",
+        Some("false"),
+        Some(true),
+        None,
+        None
+    )]
+    #[case::the_variable_when_unset(
+        "model_list: []\n",
+        Some("yes"),
+        Some(true),
+        Some("LITELLM_INCLUDE_COST_IN_STREAMING_USAGE"),
+        None
+    )]
+    #[case::an_unreadable_variable(
+        "model_list: []\n",
+        Some("maybe"),
+        None,
+        None,
+        Some("LITELLM_INCLUDE_COST_IN_STREAMING_USAGE")
+    )]
+    fn include_cost_in_streaming_usage_uses_the_flag_layer(
+        #[case] yaml: &str,
+        #[case] written: Option<&str>,
+        #[case] value: Option<bool>,
+        #[case] variable: Option<&str>,
+        #[case] unread: Option<&str>,
+    ) {
+        let lookup = |name: &str| {
+            (name == "LITELLM_INCLUDE_COST_IN_STREAMING_USAGE")
+                .then_some(written)
+                .flatten()
+                .map(str::to_owned)
+        };
+        let config = Config::from_yaml(yaml).unwrap().with_environment(&lookup);
+
+        assert_eq!(
+            (
+                config.litellm_settings.include_cost_in_streaming_usage,
+                config
+                    .origins
+                    .variable("litellm_settings.include_cost_in_streaming_usage"),
+                config
+                    .origins
+                    .unread("litellm_settings.include_cost_in_streaming_usage"),
             ),
             (value, variable, unread)
         );

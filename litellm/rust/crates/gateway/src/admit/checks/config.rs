@@ -31,8 +31,9 @@ const HONORED_GENERAL_SETTINGS: [&str; 2] = ["supported_db_objects", "encryption
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
 /// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
 /// is here.
-const LAYERED: [&str; 11] = [
+const LAYERED: [&str; 12] = [
     "litellm_settings.drop_params",
+    "litellm_settings.include_cost_in_streaming_usage",
     "litellm_settings.modify_params",
     "litellm_settings.enable_anthropic_prompt_caching",
     "litellm_settings.use_chat_completions_url_for_anthropic_messages",
@@ -427,6 +428,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         disable_aiohttp_trust_env: _,
         disable_aiohttp_transport: _,
         drop_params: _,
+        include_cost_in_streaming_usage: _,
         reasoning_auto_summary: _,
         json_logs: _,
         set_verbose: _,
@@ -754,6 +756,18 @@ mod tests {
     fn a_setting_the_native_app_honors_is_honored_when_the_environment_set_it() {
         assert_eq!(
             found(&set_by("LITELLM_DROP_PARAMS", "true")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[rstest]
+    fn include_cost_in_streaming_usage_is_honored_from_config_and_environment() {
+        assert_eq!(
+            written("litellm_settings:\n  include_cost_in_streaming_usage: true\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            found(&set_by("LITELLM_INCLUDE_COST_IN_STREAMING_USAGE", "true")),
             Vec::<String>::new()
         );
     }
