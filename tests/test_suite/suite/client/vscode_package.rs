@@ -132,6 +132,10 @@ fn script_does_not_publish() {
         assert!(!script.contains(command), "package.sh runs `{command}`");
     }
     assert!(script.contains("npm ci --ignore-scripts"));
+    assert!(
+        script.contains("package --no-dependencies"),
+        "package.sh must pass `--no-dependencies` to `vsce package`"
+    );
 }
 
 #[test]
