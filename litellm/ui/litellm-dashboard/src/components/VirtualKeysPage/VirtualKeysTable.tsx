@@ -330,10 +330,7 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
 
   const resetDetailState = useResetDetailState();
   const [selectedKeyId, setSelectedKeyId] = useQueryState("key", parseAsString.withOptions({ history: "push" }));
-  const [viewMode, setViewMode] = useQueryState(
-    "view",
-    parseAsStringLiteral(VIEW_MODES).withDefault("key"),
-  );
+  const [viewMode, setViewMode] = useQueryState("view", parseAsStringLiteral(VIEW_MODES).withDefault("key"));
   const {
     search: searchInput,
     setSearch,
@@ -464,7 +461,8 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
   }, [columnDeps, t, bulkSelectionAllowed, selectionMode]);
 
   const selectedKeyFromList = useMemo(
-    () => keyList.find((key) => key.token === selectedKeyId) ?? rollupKeyList.find((key) => key.token === selectedKeyId),
+    () =>
+      keyList.find((key) => key.token === selectedKeyId) ?? rollupKeyList.find((key) => key.token === selectedKeyId),
     [keyList, rollupKeyList, selectedKeyId],
   );
   const { data: fetchedSelectedKey, isError: selectedKeyLoadFailed } = useKeyInfo(selectedKeyId, {

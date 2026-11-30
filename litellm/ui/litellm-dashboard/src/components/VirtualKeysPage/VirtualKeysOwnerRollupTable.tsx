@@ -1,10 +1,6 @@
 "use client";
 
-import {
-  DataTable,
-  DataTableSortHeader,
-  DataTableToolbar,
-} from "@/components/shared/DataTable";
+import { DataTable, DataTableSortHeader, DataTableToolbar } from "@/components/shared/DataTable";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/cva.config";
 import { getSpendString } from "@/utils/dataUtils";
@@ -169,10 +165,7 @@ export function VirtualKeysOwnerRollupTable({
                 <Icon className="size-3.5" />
               </button>
               {ownerHref ? (
-                <Link
-                  href={ownerHref}
-                  className="truncate font-semibold text-foreground hover:underline"
-                >
+                <Link href={ownerHref} className="truncate font-semibold text-foreground hover:underline">
                   {group.label}
                 </Link>
               ) : (
