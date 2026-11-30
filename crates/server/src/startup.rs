@@ -62,6 +62,7 @@ use litellm_app::responses::{ResponsesService, StoredResponses};
 use litellm_app::router::Router as CallRouter;
 use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, DeploymentStateSource};
 use litellm_app::router::health::HealthView;
+use litellm_app::sandbox::HarnessReaper;
 use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::secrets::{CredentialService, OauthTokenVault, PlaintextCache, TeamSealer};
 use litellm_app::session_summary::SessionSummaries;
@@ -560,6 +561,19 @@ async fn start(
     for job in identity.jobs(&pools)? {
         jobs.register(job);
     }
+    let harness = p9_wiring::harness_service(p9_wiring::HarnessParts {
+        cfg,
+        pools: &pools,
+        billing: &billing,
+        snapshot: &snapshot,
+        resolver: &secrets.resolver,
+    })
+    .await?;
+    if let Some(service) = &harness {
+        jobs.register(Box::new(HarnessReaper {
+            service: Arc::clone(service),
+        }));
+    }
     metrics.register_source(
         "jobs",
         Arc::new(jobs.metrics_source(Arc::new(PgJobRunStats::new(&pools)))),
@@ -603,6 +617,7 @@ async fn start(
                 live,
                 readiness: readiness.handle.clone(),
                 metrics: Arc::clone(&metrics),
+                harness,
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -696,6 +711,7 @@ struct Inference {
     drain: Arc<DrainState>,
     surface: Surface,
     a2a: Option<Router>,
+    harness: Option<Router>,
 }
 
 /// What shutdown needs of the inference side.
@@ -740,6 +756,7 @@ struct InferenceParts<'a> {
     live: watch::Receiver<u32>,
     readiness: ReadinessHandle,
     metrics: Arc<MetricsRegistry>,
+    harness: Option<Arc<p9_wiring::PgSessionService>>,
 }
 
 /// The sealer of team data keys over the PostgreSQL key store.
@@ -984,6 +1001,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         live,
         readiness,
         metrics,
+        harness,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1178,6 +1196,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         sealer: Arc::clone(&team_sealer),
         credentials: Arc::clone(&passthrough_credentials),
     });
+    let harness = harness.map(|service| p9_wiring::harness_routes(service, &services, &edge));
     let surface = p4_wiring::surface(
         &services,
         SurfaceParts {
@@ -1202,6 +1221,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         drain,
         surface,
         a2a,
+        harness,
     })
 }
 
@@ -2094,12 +2114,17 @@ async fn http_listen(
             edge,
             surface,
             a2a,
+            harness,
             ..
         }) => {
             inbound_config.body_limit_exemption = surface.exemption();
             let inference = inference_http::router(services, edge);
             let inference = match a2a {
                 Some(a2a) => a2a.merge(inference),
+                None => inference,
+            };
+            let inference = match harness {
+                Some(harness) => harness.merge(inference),
                 None => inference,
             };
             surface.attach(match search {

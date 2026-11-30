@@ -244,6 +244,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) a2a: A2aSection,
     #[serde(default)]
+    pub(crate) harness: HarnessSection,
+    #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
     pub(crate) telemetry: TelemetrySection,
@@ -355,6 +357,7 @@ impl BootstrapConfig {
         self.rag.check()?;
         self.prompts.check()?;
         self.a2a.check()?;
+        self.harness.check(self.server.public_base_url())?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -2200,6 +2203,144 @@ const MAX_A2A_FORWARD_SECONDS: u64 = 3600;
 const MAX_A2A_KEEPALIVE_SECONDS: u64 = 300;
 const MIN_A2A_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_A2A_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+/// `[harness]` (plan P9 Task 25, design §8.23.6): how the gateway reaches the sandbox runner. Without
+/// `runner_url` there is no runner, so the harness API is not mounted and no session is reaped.
+/// The CLIs a session runs call back into `server.public_base_url`, so it is required with a runner.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct HarnessSection {
+    #[serde(deserialize_with = "de_opt_http_url")]
+    runner_url: Option<Url>,
+    #[serde(deserialize_with = "de_empty_path")]
+    runner_ca_file: Option<PathBuf>,
+    #[serde(deserialize_with = "de_empty_path")]
+    client_cert_file: Option<PathBuf>,
+    client_key: Option<SecretField>,
+    signing_key: Option<SecretField>,
+    signing_key_id: Option<String>,
+    #[serde(deserialize_with = "de_empty_path")]
+    envelope_public_key_file: Option<PathBuf>,
+    #[serde(deserialize_with = "de_duration")]
+    request_timeout: Duration,
+    #[serde(deserialize_with = "de_opt_duration")]
+    heartbeat_timeout: Option<Duration>,
+    #[serde(deserialize_with = "de_opt_duration")]
+    session_ttl: Option<Duration>,
+}
+
+impl Default for HarnessSection {
+    fn default() -> Self {
+        HarnessSection {
+            runner_url: None,
+            runner_ca_file: None,
+            client_cert_file: None,
+            client_key: None,
+            signing_key: None,
+            signing_key_id: None,
+            envelope_public_key_file: None,
+            request_timeout: Duration::from_secs(30),
+            heartbeat_timeout: None,
+            session_ttl: None,
+        }
+    }
+}
+
+/// The files and secrets that make up the mTLS identity, the request token key and the envelope
+/// key of the runner client, with the runner's address.
+pub(crate) struct RunnerSettings<'a> {
+    pub(crate) url: &'a Url,
+    pub(crate) ca_file: &'a Path,
+    pub(crate) cert_file: &'a Path,
+    pub(crate) client_key: &'a SecretField,
+    pub(crate) signing_key: &'a SecretField,
+    pub(crate) signing_key_id: Option<&'a str>,
+    pub(crate) envelope_public_key_file: &'a Path,
+    pub(crate) request_timeout: Duration,
+}
+
+impl HarnessSection {
+    fn check(&self, public_base_url: Option<&Url>) -> Result<(), ConfigError> {
+        let Some(url) = &self.runner_url else {
+            return Ok(());
+        };
+        if url.scheme() != "https" {
+            return Err(invalid(
+                "harness.runner_url",
+                "the runner is reached over mTLS, so the scheme must be https",
+            ));
+        }
+        if public_base_url.is_none() {
+            return Err(invalid(
+                "harness.runner_url",
+                "needs server.public_base_url, the address the session CLIs call back",
+            ));
+        }
+        let required = [
+            ("harness.runner_ca_file", self.runner_ca_file.is_some()),
+            ("harness.client_cert_file", self.client_cert_file.is_some()),
+            ("harness.client_key", self.client_key.is_some()),
+            ("harness.signing_key", self.signing_key.is_some()),
+            (
+                "harness.envelope_public_key_file",
+                self.envelope_public_key_file.is_some(),
+            ),
+        ];
+        if let Some((key, _)) = required.into_iter().find(|(_, set)| !set) {
+            return Err(invalid(key, "is required with harness.runner_url"));
+        }
+        within(
+            "harness.request_timeout",
+            self.request_timeout.as_secs(),
+            MIN_HARNESS_SECONDS,
+            MAX_HARNESS_REQUEST_SECONDS,
+        )?;
+        if let Some(timeout) = self.heartbeat_timeout {
+            within(
+                "harness.heartbeat_timeout",
+                timeout.as_secs(),
+                MIN_HARNESS_SECONDS,
+                MAX_HARNESS_REQUEST_SECONDS,
+            )?;
+        }
+        if let Some(ttl) = self.session_ttl {
+            within(
+                "harness.session_ttl",
+                ttl.as_secs(),
+                MIN_HARNESS_TTL_SECONDS,
+                MAX_HARNESS_TTL_SECONDS,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The runner connection settings; `None` without `harness.runner_url`.
+    pub(crate) fn runner(&self) -> Option<RunnerSettings<'_>> {
+        Some(RunnerSettings {
+            url: self.runner_url.as_ref()?,
+            ca_file: self.runner_ca_file.as_deref()?,
+            cert_file: self.client_cert_file.as_deref()?,
+            client_key: self.client_key.as_ref()?,
+            signing_key: self.signing_key.as_ref()?,
+            signing_key_id: self.signing_key_id.as_deref(),
+            envelope_public_key_file: self.envelope_public_key_file.as_deref()?,
+            request_timeout: self.request_timeout,
+        })
+    }
+
+    pub(crate) fn heartbeat_timeout(&self) -> Option<Duration> {
+        self.heartbeat_timeout
+    }
+
+    pub(crate) fn session_ttl(&self) -> Option<Duration> {
+        self.session_ttl
+    }
+}
+
+const MIN_HARNESS_SECONDS: u64 = 5;
+const MAX_HARNESS_REQUEST_SECONDS: u64 = 3600;
+const MIN_HARNESS_TTL_SECONDS: u64 = 60;
+const MAX_HARNESS_TTL_SECONDS: u64 = 7 * 24 * 3600;
 
 /// `[rag]` (plan P9 Task 54, design §8.23.8): how PDF text is extracted for a RAG ingest.
 /// `pdf_worker_path` names the `litellm-pdf-worker` program; with it a parse runs in a child that

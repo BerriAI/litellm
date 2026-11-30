@@ -1,12 +1,15 @@
 //! P9 server wiring (plan Task 54; design §8.23.8): the `[rag]` section that bounds PDF text
 //! extraction, checked offline by `check-config` and logged at startup.
 
+use std::time::{Duration, Instant};
+
+use litellm_test_suite::runner_harness::{RigOptions, RunnerRig};
 use serial_test::serial;
 
 use super::config::check_config;
 use super::p3_wiring::{Live, Setup, post_request, send};
 use super::p6_wiring::{ADMIN_EMAIL, MASTER, http, with_master_key};
-use super::{Fixture, STARTUP, set};
+use super::{Fixture, STARTUP, set, str_field};
 
 fn rag_config(fx: &Fixture, key: &str, value: toml::Value) -> String {
     let mut config = fx.config();
@@ -512,4 +515,185 @@ async fn mcp_settings_routes_need_the_platform_admin_and_guard_against_lost_upda
     assert_eq!(status, 404, "{body}");
     let (status, body) = http(&server, "PUT", &org_path, &json_auth, r#"{"top_k":500}"#).await;
     assert_ne!(status, 200, "{body}");
+}
+
+fn harness_config(fx: &Fixture, rig: &RunnerRig) -> toml::Table {
+    let dir = &rig.dir;
+    let client_cert = dir.join("gateway-client.pem");
+    let envelope = dir.join("envelope-public.pem");
+    std::fs::write(&client_cert, &rig.pki.gateway.cert_pem).unwrap();
+    std::fs::write(&envelope, &rig.envelope_public_pem).unwrap();
+    let signing = std::fs::read_to_string(dir.join("gateway-signing.pem")).unwrap();
+    let path = |file: &std::path::Path| toml::Value::from(file.to_str().unwrap());
+    let mut config = fx.config();
+    with_public_base_url(&mut config);
+    set(&mut config, "harness.runner_url", rig.base.as_str().into());
+    set(&mut config, "harness.runner_ca_file", path(&dir.join("ca.pem")));
+    set(&mut config, "harness.client_cert_file", path(&client_cert));
+    set(
+        &mut config,
+        "harness.client_key",
+        rig.pki.gateway.key_pem.as_str().into(),
+    );
+    set(&mut config, "harness.signing_key", signing.into());
+    set(&mut config, "harness.signing_key_id", "gw1".into());
+    set(&mut config, "harness.envelope_public_key_file", path(&envelope));
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_configured_runner_mounts_the_harness_api_and_registers_the_reaper() {
+    let rig = RunnerRig::start("server_p9_harness_runner", RigOptions::default())
+        .await
+        .unwrap();
+    let fx = Fixture::new("server_p9_harness");
+    let server = fx.spawn("server_p9_harness", &harness_config(&fx, &rig), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let configured = server
+        .wait_for_log(
+            |line| str_field(line, "event") == Some("harness_runner_configured"),
+            STARTUP,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        str_field(&configured, "callback_base"),
+        Some("http://127.0.0.1:4000/harness"),
+        "the runner appends /v1, so the session CLIs reach /harness/v1"
+    );
+
+    let (status, body) = http(&server, "GET", "/v1/harness/capabilities", &[], "").await;
+    assert_eq!(status, 401, "{body}");
+    let (status, body) = http(&server, "GET", "/harness/v1/models", &[], "").await;
+    assert_eq!(status, 401, "{body}");
+
+    let pool = fx.db.pool().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let ran = sqlx::query_scalar!(
+            "SELECT count(*) AS \"n!\" FROM job_runs WHERE job_name = 'harness_reaper'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if ran > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the harness reaper never ran");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    pool.close().await;
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn without_a_runner_there_is_no_harness_api_and_no_reaper() {
+    let fx = Fixture::new("server_p9_harness_none");
+    let server = fx.spawn("server_p9_harness_none", &fx.config(), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+
+    let (status, body) = http(&server, "GET", "/v1/harness/capabilities", &[], "").await;
+    assert_eq!(status, 404, "{body}");
+
+    let pool = fx.db.pool().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let jobs: Vec<String> = sqlx::query_scalar!("SELECT job_name FROM job_runs")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        if jobs.iter().any(|job| job == "heartbeat_cleanup") {
+            assert!(!jobs.iter().any(|job| job == "harness_reaper"), "{jobs:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the scheduler never ran");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn harness_keys_that_cannot_work_exit_2_with_the_key_path_only() {
+    let fx = Fixture::new("server_p9_harness_check");
+    let rig = RunnerRig::start("server_p9_harness_check_runner", RigOptions::default())
+        .await
+        .unwrap();
+    let complete = harness_config(&fx, &rig);
+    let without = |key: &str| {
+        let mut config = complete.clone();
+        let (section, name) = key.split_once('.').unwrap();
+        config
+            .get_mut(section)
+            .and_then(|table| table.as_table_mut())
+            .unwrap()
+            .remove(name);
+        toml::to_string(&config).unwrap()
+    };
+    for (n, key) in [
+        "harness.runner_ca_file",
+        "harness.client_cert_file",
+        "harness.client_key",
+        "harness.signing_key",
+        "harness.envelope_public_key_file",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (code, stderr) = check_config(&format!("server_p9_harness_missing_{n}"), &without(key));
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+    }
+    let mut plain = complete.clone();
+    set(&mut plain, "harness.runner_url", "http://runner.internal".into());
+    let (code, stderr) = check_config("server_p9_harness_http", &toml::to_string(&plain).unwrap());
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("harness.runner_url"), "{stderr}");
+    let mut unreachable = complete.clone();
+    unreachable
+        .get_mut("server")
+        .and_then(|table| table.as_table_mut())
+        .unwrap()
+        .remove("public_base_url");
+    let (code, stderr) = check_config(
+        "server_p9_harness_no_base",
+        &toml::to_string(&unreachable).unwrap(),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("server.public_base_url"), "{stderr}");
+    for (n, (key, value)) in [
+        ("harness.request_timeout", "1s"),
+        ("harness.request_timeout", "2h"),
+        ("harness.heartbeat_timeout", "1s"),
+        ("harness.session_ttl", "10s"),
+        ("harness.session_ttl", "30d"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut config = complete.clone();
+        set(&mut config, key, value.into());
+        let (code, stderr) = check_config(
+            &format!("server_p9_harness_range_{n}"),
+            &toml::to_string(&config).unwrap(),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+    }
+    let (code, stderr) = check_config(
+        "server_p9_harness_ok",
+        &toml::to_string(&complete).unwrap(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let mut unknown = complete;
+    set(&mut unknown, "harness.runners", 2.into());
+    let (code, stderr) = check_config(
+        "server_p9_harness_unknown",
+        &toml::to_string(&unknown).unwrap(),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("runners"), "{stderr}");
+    rig.stop().await;
 }
