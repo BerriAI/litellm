@@ -255,9 +255,12 @@ def _compaction_point(
     return None
 
 
+def _stored_input_key(proxy_server_request: Mapping[str, object]) -> str:
+    return "messages" if proxy_server_request.get("input") is None else "input"
+
+
 def _stored_input(proxy_server_request: Mapping[str, object]) -> object:
-    stored_request_input: Final = proxy_server_request.get("input")
-    return proxy_server_request.get("messages") if stored_request_input is None else stored_request_input
+    return proxy_server_request.get(_stored_input_key(proxy_server_request))
 
 
 def _replies_through(start: _ReplayStart, turn: int) -> int:
@@ -375,15 +378,12 @@ def _replayed_request(
     if proxy_server_request is None or index != start.index:
         return proxy_server_request
     stored_input: Final = _stored_input(proxy_server_request)
+    input_key: Final = _stored_input_key(proxy_server_request)
     if start.at_output:
-        return {
-            **proxy_server_request,
-            "input": [*earlier_instructions, *instruction_items(stored_input)],
-            "messages": None,
-        }
+        return {**proxy_server_request, input_key: [*earlier_instructions, *instruction_items(stored_input)]}
     if not earlier_instructions:
         return proxy_server_request
-    return {**proxy_server_request, "input": [*earlier_instructions, *input_items(stored_input)]}
+    return {**proxy_server_request, input_key: [*earlier_instructions, *input_items(stored_input)]}
 
 
 def _instruction_items_before(
