@@ -4067,6 +4067,9 @@ async def test_mcp_http_headers_preserve_explicit_trace_context_and_skip_baggage
                 parent = f"00-{current.trace_id:032x}-{current.span_id:016x}-{current.trace_flags:02x}"
                 assert generated["traceparent"] == parent
                 assert "baggage" not in generated
+                configured = (await http.get(url, headers={"tracestate": "vendor=configured"})).request.headers
+                assert configured["traceparent"] == parent
+                assert configured["tracestate"] == "vendor=configured"
                 headers = [("TraceParent", foreign), ("TraceState", "vendor=opaque"), ("X-Tag", "a"), ("X-Tag", "b")]
                 explicit = (await http.get(url, headers=headers)).request.headers
                 assert explicit.get_list("traceparent") == [foreign]
