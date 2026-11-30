@@ -54,6 +54,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
 )
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     drops_unsupported_params,
@@ -679,6 +680,12 @@ def previous_response_not_found(
     message: Final = f"Previous response with id '{client_response_ids[-1]}' not found. " + (
         _PROXY_REPLAY_REQUIREMENTS if "litellm.proxy.proxy_server" in sys.modules else _SDK_REPLAY_REQUIREMENTS
     )
+    return _previous_response_refused(client_response_ids, message, model, provider)
+
+
+def _previous_response_refused(
+    client_response_ids: tuple[str, ...], message: str, model: str, provider: str | None
+) -> UnresolvablePreviousResponseError:
     return previous_response_refusal(client_response_ids)(
         message=message,
         model=model,
@@ -696,11 +703,42 @@ def _input_item_role(input_item: Mapping[str, object]) -> str:
     return cast(str, input_item.get("role") or "user")  # cast-ok: client-supplied role forwarded verbatim, unvalidated
 
 
+def _is_earlier_reply(input_item: Mapping[str, object]) -> bool:
+    return _input_item_role(input_item) == "assistant" or input_item.get("type") in _TOOL_CALL_ITEM_TYPES
+
+
+def _is_user_message(input_item: Mapping[str, object]) -> bool:
+    return input_item.get("type") in (None, "message") and _input_item_role(input_item) == "user"
+
+
 def holds_an_earlier_reply(request_input: str | ResponseInputParam | None) -> bool:
-    return isinstance(request_input, list) and any(
-        _input_item_role(input_item) == "assistant" or input_item.get("type") in _TOOL_CALL_ITEM_TYPES
-        for input_item in request_input
+    return isinstance(request_input, list) and any(map(_is_earlier_reply, request_input))
+
+
+def _is_client_tool_search_output(input_item: Mapping[str, object]) -> bool:
+    return input_item.get("type") == "tool_search_output" and input_item.get("execution") == "client"
+
+
+def _earlier_reply_count(input_items: Sequence[Mapping[str, object]]) -> int:
+    turn_items: Final = tuple(
+        item
+        for item in input_items
+        if _is_earlier_reply(item) or _starts_a_turn(item) or _is_client_tool_search_output(item)
     )
+    return sum(1 for is_reply, _ in groupby(turn_items, key=_is_earlier_reply) if is_reply)
+
+
+def resent_reply_count(request_input: object) -> int | None:
+    input_items: Final = tuple(filter(None, map(as_str_mapping, as_object_list(request_input) or ())))
+    first_reply: Final = next((index for index, item in enumerate(input_items) if _is_earlier_reply(item)), None)
+    if first_reply is None or not any(map(_is_user_message, input_items[:first_reply])):
+        return None
+    return _earlier_reply_count(input_items)
+
+
+def _resends_the_conversation(request_input: object, earlier_replies: int) -> bool:
+    resent_replies: Final = resent_reply_count(request_input)
+    return resent_replies is not None and resent_replies >= earlier_replies
 
 
 def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
@@ -1201,12 +1239,25 @@ class ChatCompletionSession(TypedDict, total=False):
     messages: list[SessionMessage]
     litellm_session_id: object
     instructions: ReadOnly[str | None]
+    replays_redacted_turns: ReadOnly[bool]
+    replayed_replies: ReadOnly[int]
     previous_response_ids: ReadOnly[tuple[str, ...]]
     """Spend log request ids of the replayed turns, root first, stored on the new turn so a follow-up or a fork
     rebuilds exactly this path instead of the whole session."""
 
 
 ########### End of Initialize Classes used for Responses API  ###########
+
+
+def _redacted_history_error(
+    client_response_ids: tuple[str, ...], model: str, provider: str | None
+) -> UnresolvablePreviousResponseError:
+    message: Final = (
+        f"Previous response with id '{client_response_ids[-1]}' cannot be replayed. LiteLLM stored the earlier turns "
+        "of this conversation redacted, so it no longer has their content. "
+        "Send the whole conversation in input, starting from its first user message."
+    )
+    return _previous_response_refused(client_response_ids, message, model, provider)
 
 
 def _chain_session_metadata(chain_session: object, request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
@@ -1854,14 +1905,26 @@ class LiteLLMCompletionResponsesConfig:
             if previous_response_id
             else ChatCompletionSession(messages=[], litellm_session_id=None)
         )
+        input_stands_alone: Final = input_replaces_history or holds_an_earlier_reply(request_input)
+        replays_redacted_turns: Final = bool(chat_completion_session.get("replays_redacted_turns"))
+        resent_over_redacted_turns: Final = replays_redacted_turns and _resends_the_conversation(
+            request_input, chat_completion_session.get("replayed_replies", 0)
+        )
+        if (
+            previous_response_id
+            and replays_redacted_turns
+            and not (input_replaces_history or resent_over_redacted_turns)
+        ):
+            raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
         route: Final = CompletionRoute(model=model, custom_llm_provider=provider)
         session_history: Final = chat_completion_session.get("messages") or []
-        input_stands_alone: Final = input_replaces_history or holds_an_earlier_reply(request_input)
         if previous_response_id and not session_history and not input_stands_alone:
             raise previous_response_not_found(previous_response_client_ids or (previous_response_id,), model, provider)
         stored_messages: Final = LiteLLMCompletionResponsesConfig._with_compaction_blocks_the_route_takes(
-            _instruction_messages(session_history) if input_replaces_history else session_history,
+            _instruction_messages(session_history)
+            if input_replaces_history or resent_over_redacted_turns
+            else session_history,
             route,
             request_fields.get("context_management"),
         )
