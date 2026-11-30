@@ -1012,12 +1012,14 @@ async def invoke_agent_a2a(
 
         # 2. Convention-based forwarding: x-a2a-{agent_id_or_name}-{header_name}
         #    Matches both agent_id (UUID) and agent_name (alias), case-insensitive.
+        #    Any client can use this path, so it never sets an x-litellm-* header. Those reach
+        #    the agent only when an admin names them in extra_headers or static_headers.
         for alias in (agent.agent_id.lower(), agent.agent_name.lower()):
             prefix = f"x-a2a-{alias}-"
             for key, val in normalized.items():
                 if key.startswith(prefix):
                     header_name = key[len(prefix) :]
-                    if header_name:
+                    if header_name and not header_name.startswith("x-litellm-"):
                         dynamic_headers[header_name] = val
 
         merged_agent_headers: Final = merge_agent_headers(

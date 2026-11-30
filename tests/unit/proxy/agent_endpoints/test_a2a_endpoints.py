@@ -3095,6 +3095,30 @@ async def test_message_methods_forward_allowlisted_x_litellm_api_key(method: str
     assert forwarded.get("X-LiteLLM-Team-Id") == "t1"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["message/send", "message/stream"])
+async def test_message_methods_do_not_forward_x_litellm_headers_from_the_x_a2a_prefix(method: str):
+    """Any client can send x-a2a-<agent>-<name>, so it must not set an x-litellm-* header or
+    replace the value of one the admin allowlisted. Only extra_headers and static_headers can"""
+    agent = _make_agent_mock()
+    agent.extra_headers = ["x-litellm-api-key"]
+    mock_request = _make_request_mock(method, _HELLO_MESSAGE_PARAMS)
+    mock_request.headers = {
+        "x-litellm-api-key": "sk-allowlisted",
+        "x-a2a-test-agent-x-litellm-api-key": "sk-from-prefix",
+        "x-a2a-test-agent-x-litellm-agent-id": "spoofed-agent",
+        "x-a2a-test-agent-x-custom": "kept",
+    }
+    user_api_key_dict = UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1")
+
+    captured = await _invoke_message_method(method, mock_request, user_api_key_dict, agent=agent)
+
+    forwarded = {name.lower(): value for name, value in (captured.agent_extra_headers or {}).items()}
+    assert forwarded["x-litellm-api-key"] == "sk-allowlisted"
+    assert forwarded["x-custom"] == "kept"
+    assert "x-litellm-agent-id" not in forwarded
+
+
 _UPSTREAM_STATUS_ONLY_ERROR: Final = {
     "jsonrpc": "2.0",
     "id": "req-1",
