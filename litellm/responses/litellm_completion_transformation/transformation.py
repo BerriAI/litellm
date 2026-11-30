@@ -719,14 +719,17 @@ def _earlier_reply_count(input_items: Sequence[Mapping[str, object]]) -> int:
     return sum(1 for is_reply, _ in groupby(input_items, key=_is_earlier_reply) if is_reply)
 
 
-def resends_the_conversation(request_input: object, earlier_turns: int) -> bool:
+def resent_reply_count(request_input: object) -> int | None:
     input_items: Final = tuple(filter(None, map(as_str_mapping, as_object_list(request_input) or ())))
     first_reply: Final = next((index for index, item in enumerate(input_items) if _is_earlier_reply(item)), None)
-    return (
-        first_reply is not None
-        and any(map(_is_user_message, input_items[:first_reply]))
-        and _earlier_reply_count(input_items) >= earlier_turns
-    )
+    if first_reply is None or not any(map(_is_user_message, input_items[:first_reply])):
+        return None
+    return _earlier_reply_count(input_items)
+
+
+def _resends_the_conversation(request_input: object, earlier_replies: int) -> bool:
+    resent_replies: Final = resent_reply_count(request_input)
+    return resent_replies is not None and resent_replies >= earlier_replies
 
 
 def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
@@ -1228,7 +1231,7 @@ class ChatCompletionSession(TypedDict, total=False):
     litellm_session_id: object
     instructions: ReadOnly[str | None]
     replays_redacted_turns: ReadOnly[bool]
-    replayed_turns: ReadOnly[int]
+    replayed_replies: ReadOnly[int]
     previous_response_ids: ReadOnly[tuple[str, ...]]
     """Spend log request ids of the replayed turns, root first, stored on the new turn so a follow-up or a fork
     rebuilds exactly this path instead of the whole session."""
@@ -1895,8 +1898,8 @@ class LiteLLMCompletionResponsesConfig:
         )
         input_stands_alone: Final = input_replaces_history or holds_an_earlier_reply(request_input)
         replays_redacted_turns: Final = bool(chat_completion_session.get("replays_redacted_turns"))
-        resent_over_redacted_turns: Final = replays_redacted_turns and resends_the_conversation(
-            request_input, chat_completion_session.get("replayed_turns", 0)
+        resent_over_redacted_turns: Final = replays_redacted_turns and _resends_the_conversation(
+            request_input, chat_completion_session.get("replayed_replies", 0)
         )
         if (
             previous_response_id

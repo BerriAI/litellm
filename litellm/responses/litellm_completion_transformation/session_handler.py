@@ -236,6 +236,7 @@ def _stored_responses_api_output(stored_response: object) -> ResponseInputParam 
 class _ReplayStart:
     index: int
     at_output: bool
+    resent_replies: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,35 +260,47 @@ def _stored_input(proxy_server_request: Mapping[str, object]) -> object:
     return proxy_server_request.get("messages") if stored_request_input is None else stored_request_input
 
 
+def _replies_through(start: _ReplayStart, turn: int) -> int:
+    return start.resent_replies + turn - start.index
+
+
 def _resend_point(
     index: int,
     proxy_server_requests: Sequence[Mapping[str, object] | None],
     start: _ReplayStart,
-    resends_the_conversation: Callable[[object, int], bool],
+    resent_reply_count: Callable[[object], int | None],
 ) -> _ReplayStart | None:
     request: Final = proxy_server_requests[index]
-    if (
-        request is None
-        or not any(map(_is_redacted_request, proxy_server_requests[start.index : index]))
-        or not resends_the_conversation(_stored_input(request), index - start.index)
-    ):
+    if request is None or not any(map(_is_redacted_request, proxy_server_requests[start.index : index])):
         return None
-    return _ReplayStart(index=index, at_output=False)
+    resent_replies: Final = resent_reply_count(_stored_input(request))
+    if resent_replies is None or resent_replies < _replies_through(start, index):
+        return None
+    return _ReplayStart(index=index, at_output=False, resent_replies=resent_replies)
+
+
+def _opening_start(
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+    resent_reply_count: Callable[[object], int | None],
+) -> _ReplayStart:
+    first_request: Final = proxy_server_requests[0] if proxy_server_requests else None
+    resent_replies: Final = None if first_request is None else resent_reply_count(_stored_input(first_request))
+    return _ReplayStart(index=0, at_output=False, resent_replies=resent_replies or 0)
 
 
 def _replay_start(
     spend_logs: Sequence[Mapping[str, object]],
     proxy_server_requests: Sequence[Mapping[str, object] | None],
-    resends_the_conversation: Callable[[object, int], bool],
+    resent_reply_count: Callable[[object], int | None],
 ) -> _ReplayStart:
     return reduce(
         lambda start, index: (
             _compaction_point(index, spend_logs[index], proxy_server_requests[index])
-            or _resend_point(index, proxy_server_requests, start, resends_the_conversation)
+            or _resend_point(index, proxy_server_requests, start, resent_reply_count)
             or start
         ),
         range(len(spend_logs)),
-        _ReplayStart(index=0, at_output=False),
+        _opening_start(proxy_server_requests, resent_reply_count),
     )
 
 
@@ -647,7 +660,7 @@ class ResponsesSessionHandler:
         """
         from litellm.responses.litellm_completion_transformation.transformation import (
             ChatCompletionSession,
-            resends_the_conversation,
+            resent_reply_count,
             with_stored_calls_the_input_answers,
         )
 
@@ -671,7 +684,7 @@ class ResponsesSessionHandler:
             all_spend_logs, _referenced_request_ids(previous_response_id, client_response_ids)
         )
         start: Final = _replay_start(
-            all_spend_logs[:replayable_turns], proxy_server_requests[:replayable_turns], resends_the_conversation
+            all_spend_logs[:replayable_turns], proxy_server_requests[:replayable_turns], resent_reply_count
         )
         replayed_turns: Final = (
             replayable_turns if _holds_compaction_point(all_spend_logs, proxy_server_requests) else len(all_spend_logs)
@@ -714,7 +727,7 @@ class ResponsesSessionHandler:
             litellm_session_id=litellm_session_id,
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
-            replayed_turns=replayed_turns - start.index,
+            replayed_replies=_replies_through(start, replayed_turns),
             previous_response_ids=tuple(
                 _REQUEST_IDS_ADAPTER.validate_python(
                     [spend_log["request_id"] for spend_log in all_spend_logs[:replayed_turns]]
