@@ -254,13 +254,13 @@ from litellm.secret_managers.base_secret_manager import raise_if_unsafe_secret_n
 from litellm.secret_managers.main import get_secret
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.key_management_endpoints import (
-    BulkUpdateKeyRequest,
-    BulkUpdateKeyResponse,
     BULK_GENERATE_TEAM_ID_PLACEHOLDER,
     BULK_GENERATE_USER_ID_PLACEHOLDER,
     BulkGeneratedTeamKey,
     BulkGenerateTeamKeysRequest,
     BulkGenerateTeamKeysResponse,
+    BulkUpdateKeyRequest,
+    BulkUpdateKeyResponse,
     BulkUpdateTeamKeysRequest,
     CustomKeyPolicyRequest,
     FailedKeyUpdate,
@@ -4995,7 +4995,7 @@ async def _key_created_email_status(
 ) -> tuple[Literal["sent", "not_sent"], str | None]:
     try:
         handed_off: Final = await KeyManagementEventHooks.send_key_created_email(response)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # any sender failure is reported as not_sent, the key already exists
         verbose_proxy_logger.warning("Failed to send key created email to user_id=%s: %s", response.user_id, e)
         return "not_sent", f"Sending the email failed: {e}"
     if not handed_off:
@@ -5030,7 +5030,7 @@ async def _generate_team_member_key(
             litellm_changed_by=litellm_changed_by,
             key_writer=None,
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # one member failing must not stop the rest of the batch
         return FailedTeamKeyMember(
             user_id=user_id,
             failed_reason=e.message if isinstance(e, ProxyException) else str(e),
@@ -5058,11 +5058,13 @@ async def _generate_team_member_key(
 @management_endpoint_wrapper
 async def bulk_generate_team_keys(
     data: BulkGenerateTeamKeysRequest,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-    litellm_changed_by: str | None = Header(
-        None,
-        description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability",
-    ),
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    litellm_changed_by: Annotated[
+        str | None,
+        Header(
+            description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability"
+        ),
+    ] = None,
 ) -> BulkGenerateTeamKeysResponse:
     """
     Create one key for each member of a team, each owned by that member.
@@ -5176,20 +5178,20 @@ async def bulk_generate_team_keys(
 
     return BulkGenerateTeamKeysResponse(
         total_requested=len(requested_ids),
-        created_keys=[result for result in results if isinstance(result, BulkGeneratedTeamKey)],
-        skipped_members=[
+        created_keys=tuple(result for result in results if isinstance(result, BulkGeneratedTeamKey)),
+        skipped_members=tuple(
             SkippedTeamKeyMember(user_id=user_id, reason="Member already has an active key in this team")
             for user_id in requested_ids
             if user_id in members_with_key
-        ],
-        failed_members=[
+        ),
+        failed_members=(
             *(
                 FailedTeamKeyMember(user_id=user_id, failed_reason=f"User is not a member of team {data.team_id}")
                 for user_id in requested_ids
                 if user_id in non_members
             ),
             *(result for result in results if isinstance(result, FailedTeamKeyMember)),
-        ],
+        ),
         members_remaining=max(len(without_key) - BULK_GENERATE_MAX_BATCH_SIZE, 0),
     )
 

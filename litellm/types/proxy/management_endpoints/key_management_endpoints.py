@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Literal, TypeAlias
 
@@ -139,17 +140,17 @@ class BulkUpdateTeamKeysRequest(LiteLLMBaseModel):
 class BulkGenerateTeamKeyFields(LiteLLMBaseModel):
     """Settings every key created by /team/key/bulk_generate shares; `extra="forbid"` keeps scope and ownership fields out."""
 
-    model_config = ConfigDict(extra="forbid", protected_namespaces=())
+    model_config = ConfigDict(frozen=True, extra="forbid", protected_namespaces=())
 
     duration: str | None = None
-    models: list[str] | None = None
+    models: tuple[str, ...] | None = None
     max_budget: float | None = None
     budget_duration: str | None = None
     tpm_limit: int | None = Field(default=None, ge=0)
     rpm_limit: int | None = Field(default=None, ge=0)
     max_parallel_requests: int | None = None
-    tags: list[str] | None = None
-    metadata: dict[str, object] | None = None
+    tags: tuple[str, ...] | None = None
+    metadata: Mapping[str, object] | None = None
 
 
 BULK_GENERATE_USER_ID_PLACEHOLDER: Final = "{user_id}"
@@ -159,8 +160,10 @@ BULK_GENERATE_TEAM_ID_PLACEHOLDER: Final = "{team_id}"
 class BulkGenerateTeamKeysRequest(LiteLLMBaseModel):
     """Create one key per team member; provide either `user_ids` or `all_members_without_key=True`."""
 
+    model_config = ConfigDict(frozen=True)
+
     team_id: str
-    user_ids: list[str] | None = None
+    user_ids: tuple[str, ...] | None = None
     all_members_without_key: bool = False
     key_fields: BulkGenerateTeamKeyFields = Field(default_factory=BulkGenerateTeamKeyFields)
     key_alias_template: str | None = Field(
@@ -186,6 +189,8 @@ class BulkGenerateTeamKeysRequest(LiteLLMBaseModel):
 
 
 class BulkGeneratedTeamKey(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     user_id: str
     key: str
     token_id: str | None = None
@@ -196,20 +201,26 @@ class BulkGeneratedTeamKey(LiteLLMBaseModel):
 
 
 class SkippedTeamKeyMember(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     user_id: str
     reason: str
 
 
 class FailedTeamKeyMember(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     user_id: str
     failed_reason: str
 
 
 class BulkGenerateTeamKeysResponse(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     total_requested: int
-    created_keys: list[BulkGeneratedTeamKey]
-    skipped_members: list[SkippedTeamKeyMember]
-    failed_members: list[FailedTeamKeyMember]
+    created_keys: tuple[BulkGeneratedTeamKey, ...]
+    skipped_members: tuple[SkippedTeamKeyMember, ...]
+    failed_members: tuple[FailedTeamKeyMember, ...]
     members_remaining: int = Field(
         default=0,
         description="Members without a key that this call left for the next one because of the batch limit.",
