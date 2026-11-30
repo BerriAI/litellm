@@ -63,6 +63,7 @@ from litellm.litellm_core_utils.core_helpers import (
     lax_bool,
     without,
 )
+from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.routing_common_utils import (
     format_content_policy_fallback_hint,
     format_fallback_outcome_message,
@@ -290,6 +291,15 @@ from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     get_deployment_successes_for_current_minute,
     increment_deployment_failures_for_current_minute,
     increment_deployment_successes_for_current_minute,
+)
+from litellm.router_utils.routing_attempt_evidence import (
+    ActiveRoutingAttempt,
+    RoutingAttemptLedger,
+    classify_attempt_type,
+    clear_routing_evidence_from_metadata,
+    prepare_cached_response_for_evidence,
+    sanitize_deployment_id,
+    sanitize_routed_model,
 )
 from litellm.router_utils.routing_read_batch import RoutingReadBatch
 from litellm.types.router import (
@@ -2840,6 +2850,8 @@ class RustCore(
             from litellm.router_utils.fallback_event_handlers import clear_pre_routing_selection
 
             clear_pre_routing_selection(prepared)
+            if plan.stamps_walk:
+                clear_routing_evidence_from_metadata(prepared.get(plan.prepare_field or plan.metadata_field))
         # `async_function_with_fallbacks` raises a pick for no model group as it is, with no fallback.
         routed: Final = {**(overrides or {}), "disable_fallbacks": True} if model is None else overrides
         return self._handle.start(plan.endpoint, self._routing_inputs(plan, request, prepared, name, routed)), prepared
@@ -4766,6 +4778,11 @@ class _Driver:
         # only place the outcome message is appended: not its early raises, nor its order path.
         self._explains_failure: bool = False
         self._fallback_ran: bool = False
+        self._root_metadata: Final = request.get(plan.prepare_field or plan.metadata_field)
+        self._attempt_evidence: Final = RoutingAttemptLedger()
+        if plan.stamps_walk:
+            clear_routing_evidence_from_metadata(self._root_metadata)
+            clear_routing_evidence_from_metadata(request.get(plan.metadata_field))
 
     def clear_errors(self) -> None:
         self._last_error = None
@@ -5229,6 +5246,133 @@ class _Driver:
             if error is not None and type(error) in self._core._host.dynamic().exception_types:  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
                 error.max_retries = event.get("max")  # pyright: ignore[reportAttributeAccessIssue]  # Python's router stamps the same attributes
                 error.num_retries = event.get("attempted")  # pyright: ignore[reportAttributeAccessIssue]  # same
+
+    def _metadata_targets(self, call: "AttemptCall | None" = None) -> tuple[object, ...]:
+        if not self._plan.stamps_walk:
+            return ()
+        field: Final = self._plan.metadata_field
+        prepare_field: Final = self._plan.prepare_field or field
+        logging_obj: Final = (
+            call.kwargs.get("litellm_logging_obj") if call is not None else None
+        ) or self._request.get("litellm_logging_obj")
+        details: Final = as_str_mapping(getattr(logging_obj, "model_call_details", None))
+        logging_params: Final = as_str_mapping(details.get("litellm_params")) if details is not None else None
+        return (
+            self._root_metadata,
+            self._request.get(prepare_field),
+            self._request.get(field),
+            self._served[1].get(field),
+            call.served.get(field) if call is not None else None,
+            call.kwargs.get(field) if call is not None else None,
+            logging_params.get(field) if logging_params is not None else None,
+        )
+
+    def _publish_routing_evidence(self, *, response: object = None, call: "AttemptCall | None" = None) -> None:
+        try:
+            active_call: Final = (
+                call if call is not None else (self._latest_call[1] if self._latest_call is not None else None)
+            )
+            _ = self._attempt_evidence.publish_snapshot(
+                response=response,
+                metadata_targets=self._metadata_targets(active_call),
+            )
+        except Exception:  # noqa: BLE001  # observability must never interrupt routing or mask upstream outcomes
+            return
+
+    def _prepare_final_routing_evidence(self) -> None:
+        try:
+            self._last_response = prepare_cached_response_for_evidence(
+                self._last_response,
+                keep_evidence=self._attempt_evidence.total_count > 0,
+            )
+        except Exception:  # noqa: BLE001  # observability must never fail final response delivery
+            pass
+        self._publish_routing_evidence(response=self._last_response)
+
+    def _settle_attempt_success(
+        self, active_attempt: ActiveRoutingAttempt | None, response: object, call: "AttemptCall"
+    ) -> None:
+        if active_attempt is None:
+            return
+        try:
+            if served_from_cache(response):
+                _ = active_attempt.discard_cache_hit()
+            elif self._blocked(response, call.host_op) is not None:
+                _ = active_attempt.finalize_blocked(response)
+            else:
+                _ = active_attempt.finalize_success(response)
+            self._publish_routing_evidence(call=call)
+        except Exception:  # noqa: BLE001  # observability must never fail a successful attempt
+            return
+
+    def _settle_attempt_error(
+        self, active_attempt: ActiveRoutingAttempt | None, error: BaseException, call: "AttemptCall | None"
+    ) -> None:
+        if active_attempt is None:
+            return
+        try:
+            _ = active_attempt.finalize_error(error)
+            self._publish_routing_evidence(call=call)
+        except Exception:  # noqa: BLE001  # observability must never mask the upstream provider exception
+            return
+
+    def _settle_attempt_cancelled(
+        self,
+        active_attempt: ActiveRoutingAttempt | None,
+        cancelled: BaseException,
+        call: "AttemptCall | None",
+    ) -> None:
+        if active_attempt is None:
+            return
+        try:
+            _ = active_attempt.finalize_cancelled(cancelled)
+            self._publish_routing_evidence(call=call)
+        except Exception:  # noqa: BLE001  # observability must never block cancellation cleanup
+            return
+
+    def _start_routing_attempt(
+        self,
+        step: Mapping[str, object],
+        deployment: Mapping[str, object],
+        call: "AttemptCall",
+        shape: "AttemptShape",
+    ) -> ActiveRoutingAttempt | None:
+        try:
+            if bool(call.kwargs.get("stream")) or self._plan.kind == "create_file":
+                return None
+            retry_raw: Final = step.get("retry")
+            retry_count: Final = retry_raw if type(retry_raw) is int else 0
+            depth_raw: Final = step.get("fallback_depth")
+            fallback_depth: Final = depth_raw if type(depth_raw) is int else 0
+            model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+            deployment_id: Final = sanitize_deployment_id(model_info.get("id"))
+            params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+            raw_provider: Final = call.kwargs.get("custom_llm_provider") or deployment_provider(params)
+            provider: Final = sanitize_routed_model(raw_provider)
+            routed_model: Final = sanitize_routed_model(params.get("model") or call.model_name)
+            original_model_group: Final = sanitize_routed_model(self._request.get("model"))
+            raw_group: Final = deployment.get("model_name")
+            group_candidate: Final = (
+                raw_group if isinstance(raw_group, str) and raw_group and "*" not in raw_group else call.group
+            )
+            resolved_group: Final = sanitize_routed_model(group_candidate)
+            return self._attempt_evidence.start_attempt(
+                attempt_type=classify_attempt_type(
+                    retry_count=retry_count,
+                    fallback_depth=fallback_depth,
+                    is_fallback=shape.is_fallback,
+                ),
+                model_group=resolved_group,
+                original_model_group=original_model_group,
+                deployment_id=deployment_id,
+                provider=provider,
+                routed_model=routed_model,
+                retry_count=retry_count,
+                fallback_depth=fallback_depth,
+                metadata_targets=self._metadata_targets(call),
+            )
+        except Exception:  # noqa: BLE001  # observability setup must never interrupt routing
+            return None
 
     def _call(self, step: Mapping[str, object]) -> "tuple[Mapping[str, object], AttemptCall, Mapping[str, object]]":
         name: Final = step.get("model")
@@ -5760,6 +5904,8 @@ class _Driver:
         # A guardrail configuration error is terminal and never a provider attempt failure.
         _validate_deployment_guardrails(deployment)
         call: AttemptCall | None = None  # rebind-ok: built inside the try
+        shape: AttemptShape | None = None  # rebind-ok: read after _call builds the attempt
+        active_attempt: ActiveRoutingAttempt | None = None  # rebind-ok: set right before host execution
         # Whether a failure raised now runs the failure callbacks: none raised before the litellm
         # call or after it answered does, nor any but the first on a shared logging object.
         logs_failure: bool = False  # rebind-ok: set around the litellm call
@@ -5771,6 +5917,10 @@ class _Driver:
             return {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
         try:
             deployment, call, request = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
+            from litellm.rust_bridge._native import AttemptShape as _NativeAttemptShape
+
+            raw_shape: Final = step.get("shape")
+            shape = raw_shape if isinstance(raw_shape, _NativeAttemptShape) else None  # rebind-ok: checked shape
             enforce_total_timeout_scope(call.kwargs)
             if call.refused is not None:
                 await log_refused_call(call, call.refused)
@@ -5801,6 +5951,9 @@ class _Driver:
                 first_to_log: Final = not failure_already_logged(call.kwargs, "async_failure")
                 logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
                 in_call = True  # rebind-ok: see above
+                active_attempt = (  # rebind-ok: opened only when the upstream call actually runs
+                    self._start_routing_attempt(step, deployment, call, shape) if shape is not None else None
+                )
                 pending: Final[object] = (
                     self._core._endpoints.create_file_everywhere(  # pyright: ignore[reportPrivateUsage]  # see above
                         _with_target_order(call.kwargs, step.get("target_order")),
@@ -5823,10 +5976,12 @@ class _Driver:
                 response: Final = await open_attempt_stream(stream, answered)  # pyright: ignore[reportUnknownArgumentType]  # see above
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
+                self._settle_attempt_success(active_attempt, response, call)
                 # `self.success_calls[model_name] += 1`, inside the try: a counter replaced with a
                 # plain dict fails the attempt.
                 self._core._endpoints.counters.succeeded(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # see above
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancelled:
+            self._settle_attempt_cancelled(active_attempt, cancelled, call)
             try:
                 await self._give_turn_back(admission)
             finally:
@@ -5839,6 +5994,7 @@ class _Driver:
         except TotalTimeoutNotApplicable:
             raise
         except Exception as error:  # noqa: BLE001  # every attempt failure is classified and handed to the Rust call loop
+            self._settle_attempt_error(active_attempt, error, call)
             if call is not None:
                 try:
                     await released(self._release(call, attempt, refund_io_tokens=True))
@@ -5864,6 +6020,7 @@ class _Driver:
         # A guardrail configuration error is terminal and never a provider attempt failure.
         _validate_deployment_guardrails(deployment)
         call: AttemptCall | None = None  # rebind-ok: see attempt
+        active_attempt: ActiveRoutingAttempt | None = None  # rebind-ok: set right before host execution
         logs_failure: bool = False  # rebind-ok: see attempt
         in_call: bool = False  # rebind-ok: see attempt
         self._reading_first_chunk = False
@@ -5872,6 +6029,10 @@ class _Driver:
             return {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
         try:
             deployment, call, _ = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
+            from litellm.rust_bridge._native import AttemptShape as _NativeAttemptShape
+
+            raw_shape: Final = step.get("shape")
+            shape: Final = raw_shape if isinstance(raw_shape, _NativeAttemptShape) else None
             if call.refused is not None:
                 log_refused_call_sync(call, call.refused)
                 raise call.refused
@@ -5883,6 +6044,9 @@ class _Driver:
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
+            active_attempt = (  # rebind-ok: opened only when the upstream call actually runs
+                self._start_routing_attempt(step, deployment, call, shape) if shape is not None else None
+            )
             answered: Final = self._core._host.invoke(call.host_op)(**call.kwargs)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
@@ -5897,10 +6061,12 @@ class _Driver:
             self._reading_first_chunk = False
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
+            self._settle_attempt_success(active_attempt, response, call)
             self._core._endpoints.counters.succeeded(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # see attempt
         except _NotSynchronous:
             raise
         except Exception as error:  # noqa: BLE001  # see attempt
+            self._settle_attempt_error(active_attempt, error, call)
             failed: Final = self._failed(step, deployment, call, error)
             return {**failed, "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call)}
         return self._succeeded(call, response, "", stream)
@@ -6029,6 +6195,7 @@ class _Driver:
         """The response with the router's headers, in the order ``make_call`` and the wrappers above it
         stamp them: a usage read that raises leaves the counts off."""
         self.clear_errors()
+        self._prepare_final_routing_evidence()
         if not self._plan.sets_headers:
             self.log_outcomes_sync()
             return self._last_response
@@ -6050,6 +6217,7 @@ class _Driver:
     async def finish_async(self, step: Mapping[str, object]) -> object:
         """``finish``, with the usage read on the call's own loop."""
         self.clear_errors()
+        self._prepare_final_routing_evidence()
         if not self._plan.sets_headers:
             await await_all(self.outcomes.take_pending())
             return self._last_response
@@ -6072,6 +6240,7 @@ class _Driver:
 
     def failed(self, step: Mapping[str, object]) -> BaseException:
         try:
+            self._publish_routing_evidence()
             failure: Final = self._failure(step)
             self._walk.log_client_seen(failure)
             return failure
