@@ -115,6 +115,7 @@ from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 from litellm.types.utils import (
     CachingDetails,
     Delta,
+    GenericStreamingChunk,
     ModelResponse,
     ModelResponseStream,
     SpecialEnums,
@@ -12748,6 +12749,260 @@ class TestStreamingClientDisconnectBilling:
         assert partial_response.usage.total_tokens > 0
 
     @pytest.mark.asyncio
+    async def test_disconnect_before_any_output_bills_the_usage_the_provider_reports_and_releases_the_slot_once(
+        self, monkeypatch
+    ):
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.responses.streaming_iterator import (
+            ResponsesAPIStreamingIterator,
+            keep_responses_stream_open_for_disconnect_drain,
+        )
+
+        response_fields: Final = {
+            "id": "resp_cut_while_reasoning",
+            "object": "response",
+            "created_at": 1700000000.0,
+            "model": "gpt-4o-mini",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+        provider_usage: Final = {
+            "input_tokens": 1200,
+            "input_tokens_details": {"cached_tokens": 1024},
+            "output_tokens": 900,
+            "output_tokens_details": {"reasoning_tokens": 832},
+            "total_tokens": 2100,
+        }
+        client_left: Final = asyncio.Event()
+
+        class UpstreamStillReasoningWhenTheClientLeaves:
+            headers: dict[str, str] = {}
+            closed = False
+
+            async def aiter_bytes(self):
+                created: Final = {
+                    "type": "response.created",
+                    "sequence_number": 0,
+                    "response": {**response_fields, "status": "in_progress"},
+                }
+                yield f"data: {json.dumps(created)}\n\n".encode()
+                await client_left.wait()
+                completed: Final = {
+                    "type": "response.completed",
+                    "sequence_number": 1,
+                    "response": {**response_fields, "status": "completed", "usage": provider_usage},
+                }
+                yield f"data: {json.dumps(completed)}\n\n".encode()
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        class CountsExplicitSlotReleases:
+            releases = 0
+
+            async def arelease_max_parallel_requests_on_disconnect(self, user_api_key_dict: object) -> None:
+                self.releases += 1
+
+        recorder: Final = _RecordingSuccessLogger()
+        logging_obj: Final = LiteLLMLoggingObj(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.datetime(2026, 11, 26, 12, 0, 0),
+            litellm_call_id="cut-while-reasoning",
+            function_id="cut-while-reasoning",
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-4o-mini",
+            optional_params={"stream": True},
+            litellm_params={"custom_llm_provider": "openai", "aresponses": True},
+        )
+        logging_obj.dynamic_async_success_callbacks = [recorder]
+        upstream: Final = UpstreamStillReasoningWhenTheClientLeaves()
+        stream: Final = ResponsesAPIStreamingIterator(
+            response=upstream,
+            model="gpt-4o-mini",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            request_data={"model": "gpt-4o-mini", "input": "think hard"},
+            custom_llm_provider="openai",
+        )
+        keep_responses_stream_open_for_disconnect_drain(stream)
+        assert (await stream.__anext__()).type == "response.created"
+        waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await stream.aclose()
+        client_left.set()
+        slot_releases: Final = CountsExplicitSlotReleases()
+        reservations_released_early: Final[list[object]] = []
+
+        async def record_early_release(budget_reservation: object) -> None:
+            reservations_released_early.append(budget_reservation)
+
+        monkeypatch.setattr(
+            "litellm.proxy.common_request_processing.release_budget_reservation_on_cancel", record_early_release
+        )
+
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": logging_obj},
+            response=stream,
+            stream_completed=False,
+            client_disconnected=True,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-cut", budget_reservation={"reserved_cost": 1.0}),
+            proxy_logging_obj=slot_releases,
+            release_reservation_if_unbilled=True,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+        (success_event,) = recorder.success_events
+        logged: Final = success_event["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1200, 900, 2100)
+        assert logged["response"]["usage"]["completion_tokens_details"]["reasoning_tokens"] == 832
+        assert logged["response"]["usage"]["prompt_tokens_details"]["cached_tokens"] == 1024
+        assert slot_releases.releases == 0, (
+            "the success event releases the slot, a second release would free another request's"
+        )
+        assert reservations_released_early == [], (
+            "the budget reservation is settled by the provider's usage, never refunded while the provider still generates"
+        )
+        assert upstream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_a_response_the_provider_fails_after_the_client_left_is_billed_once_with_the_usage_it_reports(
+        self, monkeypatch
+    ):
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.responses.streaming_iterator import (
+            ResponsesAPIStreamingIterator,
+            keep_responses_stream_open_for_disconnect_drain,
+        )
+
+        response_fields: Final = {
+            "id": "resp_failed_after_the_client_left",
+            "object": "response",
+            "created_at": 1700000000.0,
+            "model": "gpt-4o-mini",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+        provider_usage: Final = {
+            "input_tokens": 1200,
+            "input_tokens_details": {"cached_tokens": 1024},
+            "output_tokens": 900,
+            "output_tokens_details": {"reasoning_tokens": 832},
+            "total_tokens": 2100,
+        }
+        client_left: Final = asyncio.Event()
+
+        class UpstreamStillReasoningWhenTheClientLeaves:
+            headers: dict[str, str] = {}
+            closed = False
+
+            async def aiter_bytes(self):
+                created: Final = {
+                    "type": "response.created",
+                    "sequence_number": 0,
+                    "response": {**response_fields, "status": "in_progress"},
+                }
+                yield f"data: {json.dumps(created)}\n\n".encode()
+                await client_left.wait()
+                failed: Final = {
+                    "type": "response.failed",
+                    "sequence_number": 1,
+                    "response": {
+                        **response_fields,
+                        "status": "failed",
+                        "error": {"code": "server_error", "message": "The model had an internal error"},
+                        "usage": provider_usage,
+                    },
+                }
+                yield f"data: {json.dumps(failed)}\n\n".encode()
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        class CountsExplicitSlotReleases:
+            releases = 0
+
+            async def arelease_max_parallel_requests_on_disconnect(self, user_api_key_dict: object) -> None:
+                self.releases += 1
+
+        recorder: Final = _RecordingSuccessLogger()
+        logging_obj: Final = LiteLLMLoggingObj(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.datetime(2026, 11, 26, 12, 0, 0),
+            litellm_call_id="failed-after-the-client-left",
+            function_id="failed-after-the-client-left",
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-4o-mini",
+            optional_params={"stream": True},
+            litellm_params={"custom_llm_provider": "openai", "aresponses": True},
+        )
+        logging_obj.dynamic_async_success_callbacks = [recorder]
+        upstream: Final = UpstreamStillReasoningWhenTheClientLeaves()
+        stream: Final = ResponsesAPIStreamingIterator(
+            response=upstream,
+            model="gpt-4o-mini",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            request_data={"model": "gpt-4o-mini", "input": "think hard"},
+            custom_llm_provider="openai",
+        )
+        keep_responses_stream_open_for_disconnect_drain(stream)
+        assert (await stream.__anext__()).type == "response.created"
+        waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await stream.aclose()
+        client_left.set()
+        slot_releases: Final = CountsExplicitSlotReleases()
+        reservations_released_early: Final[list[object]] = []
+
+        async def record_early_release(budget_reservation: object) -> None:
+            reservations_released_early.append(budget_reservation)
+
+        monkeypatch.setattr(
+            "litellm.proxy.common_request_processing.release_budget_reservation_on_cancel", record_early_release
+        )
+
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": logging_obj},
+            response=stream,
+            stream_completed=False,
+            client_disconnected=True,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-cut", budget_reservation={"reserved_cost": 1.0}),
+            proxy_logging_obj=slot_releases,
+            release_reservation_if_unbilled=True,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+        (success_event,) = recorder.success_events
+        logged: Final = success_event["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1200, 900, 2100)
+        assert logged["response"]["usage"]["completion_tokens_details"]["reasoning_tokens"] == 832
+        assert logged["response"]["usage"]["prompt_tokens_details"]["cached_tokens"] == 1024
+        assert slot_releases.releases == 0, (
+            "the success event that bills the failed response releases the slot, a second release would free another's"
+        )
+        assert upstream.closed is True
+
+    @pytest.mark.asyncio
     async def test_completed_stream_does_not_double_bill_on_late_disconnect(self):
         recorder = _RecordingSuccessLogger()
         original_callbacks = litellm.callbacks
@@ -13134,6 +13389,264 @@ class TestStreamingClientDisconnectBilling:
 
         assert stream.built_while_loop_served is True
         assert billed is False
+
+
+class _ProviderWithLateUsage(litellm.CustomLLM):
+    """Streams a few words, holds the rest until ``tail`` is set, then reports the usage it billed."""
+
+    def __init__(self, fail_after_tail: bool = False, usage_before_tail: bool = False) -> None:
+        super().__init__()
+        self.usage_before_tail: Final = usage_before_tail
+        self.tail: Final = asyncio.Event()
+        self.tail_streamed = False
+        self.stream_closed = False
+        self.fail_after_tail: Final = fail_after_tail
+
+    async def astreaming(self, *args: object, **kwargs: object) -> AsyncGenerator[GenericStreamingChunk, None]:
+        try:
+            for word in ("Once ", "upon ", "a "):
+                yield _generic_chunk(word)
+            if self.usage_before_tail:
+                yield _final_usage_chunk()
+                await self.tail.wait()
+                return
+            await self.tail.wait()
+            self.tail_streamed = True
+            if self.fail_after_tail:
+                raise litellm.InternalServerError(message="provider dropped", llm_provider="late", model="m")
+            for word in ("time ", "there ", "was "):
+                yield _generic_chunk(word)
+            yield _final_usage_chunk()
+        finally:
+            self.stream_closed = True
+
+
+def _final_usage_chunk() -> GenericStreamingChunk:
+    return {
+        **_generic_chunk(""),
+        "is_finished": True,
+        "finish_reason": "stop",
+        "usage": {"prompt_tokens": 50, "completion_tokens": 2000, "total_tokens": 2050},
+    }
+
+
+def _generic_chunk(text: str) -> GenericStreamingChunk:
+    return {"text": text, "is_finished": False, "finish_reason": None, "usage": None, "index": 0, "tool_use": None}
+
+
+class _RecordingFailureLogger(_RecordingSuccessLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failure_events: Final[list[Mapping[str, object]]] = []
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failure_events.append(kwargs)
+        self.logged.set()
+
+
+class TestStreamingDisconnectDrainsProviderUsage:
+    async def _disconnect_mid_read(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: _ProviderWithLateUsage,
+        recorder: _RecordingSuccessLogger,
+        use_router: bool = False,
+        release_tail: bool = True,
+        reads_before_disconnect: int = 3,
+        include_usage: bool = False,
+        settle: Callable[[], Awaitable[None]] | None = None,
+        drain_providers: Sequence[str] | None = ("late",),
+    ) -> Router | None:
+        from litellm.proxy import common_request_processing
+        from litellm.proxy.common_request_processing import arm_disconnect_drain
+
+        if drain_providers is not None:
+            monkeypatch.setattr(
+                common_request_processing, "CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS", frozenset(drain_providers)
+            )
+        monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "late", "custom_handler": provider}])
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+        messages: Final = [{"role": "user", "content": "tell me a long story"}]
+        router: Final = (
+            Router(model_list=[{"model_name": "m", "litellm_params": {"model": "late/m", "tpm": 100000}}])
+            if use_router
+            else None
+        )
+        response: Final = (
+            await router.acompletion(
+                model="m", messages=messages, stream=True, stream_options={"include_usage": include_usage}
+            )
+            if router is not None
+            else await litellm.acompletion(model="late/m", messages=messages, stream=True)
+        )
+        arm_disconnect_drain(response)
+        stream: Final = response.__aiter__()
+        for _ in range(reads_before_disconnect):
+            await stream.__anext__()
+        if not provider.tail.is_set():
+            waiting_for_tail: Final = asyncio.ensure_future(stream.__anext__())
+            await asyncio.sleep(0.05)
+            waiting_for_tail.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting_for_tail
+        await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": response.logging_obj},
+            response=response,
+            stream_completed=False,
+            client_disconnected=True,
+        )
+        if release_tail:
+            provider.tail.set()
+        if settle is not None:
+            await settle()
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+        await asyncio.sleep(0.2)
+        return router
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
+    async def test_disconnect_bills_the_usage_the_provider_reported_after_the_client_left(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+
+        router: Final = await self._disconnect_mid_read(monkeypatch, provider, recorder, use_router)
+
+        assert len(recorder.success_events) == 1, recorder.success_events
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"]) == (50, 2000)
+        if router is not None:
+            assert await router.get_model_group_usage("m") == (2050, 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_read_the_usage_chunk", [False, True])
+    async def test_disconnect_after_the_usage_chunk_still_counts_its_tokens_on_the_router(
+        self, monkeypatch: pytest.MonkeyPatch, client_read_the_usage_chunk: bool
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage(usage_before_tail=True)
+        recorder: Final = _RecordingSuccessLogger()
+        if client_read_the_usage_chunk:
+            provider.tail.set()
+
+        router: Final = await self._disconnect_mid_read(
+            monkeypatch,
+            provider,
+            recorder,
+            use_router=True,
+            reads_before_disconnect=5 if client_read_the_usage_chunk else 4,
+            include_usage=client_read_the_usage_chunk,
+        )
+
+        assert router is not None
+        assert await router.get_model_group_usage("m") == (2050, 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drain_cap", [0, 1])
+    async def test_disconnect_over_the_drain_cap_bills_what_was_sent_and_stops_the_provider(
+        self, monkeypatch: pytest.MonkeyPatch, drain_cap: int
+    ) -> None:
+        from litellm.proxy import common_request_processing
+
+        monkeypatch.setattr(common_request_processing, "CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS", drain_cap)
+        running_drain: Final = asyncio.ensure_future(asyncio.Event().wait())
+        monkeypatch.setattr(common_request_processing, "_DETACHED_STREAM_DRAINS", {running_drain})
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+        try:
+            await self._disconnect_mid_read(monkeypatch, provider, recorder)
+        finally:
+            running_drain.cancel()
+
+        assert len(recorder.success_events) == 1
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert 0 < logged["completion_tokens"] < 2000
+        assert provider.tail_streamed is False, "the provider stream kept running past the drain cap"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
+    async def test_disconnect_from_a_provider_that_is_not_drained_bills_what_was_sent_and_stops_the_provider(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+
+        await self._disconnect_mid_read(monkeypatch, provider, recorder, use_router=use_router, drain_providers=None)
+
+        assert len(recorder.success_events) == 1
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert 0 < logged["completion_tokens"] < 2000
+        assert provider.tail_streamed is False, "a provider that stops on disconnect was read to the end"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
+    async def test_drain_past_its_time_limit_bills_what_was_read_and_closes_the_provider(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    ) -> None:
+        from litellm.proxy import common_request_processing
+
+        monkeypatch.setattr(common_request_processing, "CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS", 0.2)
+        monkeypatch.setattr(common_request_processing, "_DETACHED_STREAM_DRAINS", set())
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+
+        router: Final = await self._disconnect_mid_read(
+            monkeypatch, provider, recorder, use_router=use_router, release_tail=False
+        )
+
+        assert len(recorder.success_events) == 1
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert 0 < logged["completion_tokens"] < 2000
+        if router is not None:
+            assert await router.get_model_group_usage("m") == (logged["total_tokens"], 1)
+        assert provider.tail_streamed is False
+        assert provider.stream_closed is True, "the stalled provider read was left running past the drain limit"
+        assert common_request_processing._DETACHED_STREAM_DRAINS == set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
+    async def test_drain_stopped_at_shutdown_bills_what_was_read_and_closes_the_provider(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    ) -> None:
+        from litellm.proxy import common_request_processing
+
+        monkeypatch.setattr(common_request_processing, "_DETACHED_STREAM_DRAINS", set())
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+
+        router: Final = await self._disconnect_mid_read(
+            monkeypatch,
+            provider,
+            recorder,
+            use_router=use_router,
+            release_tail=False,
+            settle=partial(common_request_processing.bill_detached_stream_drains_on_shutdown, 5.0),
+        )
+
+        assert len(recorder.success_events) == 1
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert 0 < logged["completion_tokens"] < 2000
+        if router is not None:
+            assert await router.get_model_group_usage("m") == (logged["total_tokens"], 1)
+        assert provider.tail_streamed is False
+        assert provider.stream_closed is True
+        assert common_request_processing._DETACHED_STREAM_DRAINS == set()
+
+    @pytest.mark.asyncio
+    async def test_provider_error_after_disconnect_logs_a_failure_not_a_success(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage(fail_after_tail=True)
+        recorder: Final = _RecordingFailureLogger()
+
+        await self._disconnect_mid_read(monkeypatch, provider, recorder)
+
+        assert recorder.success_events == []
+        assert len(recorder.failure_events) == 1
+        assert recorder.failure_events[0]["standard_logging_object"]["status"] == "failure"
 
 
 def _apply_stream_usage_tracking(
