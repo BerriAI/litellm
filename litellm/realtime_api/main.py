@@ -79,6 +79,7 @@ from ..llms.openai.workload_identity import openai_static_api_key, resolve_opena
 from ..llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from ..llms.soniox.realtime.transformation import SonioxRealtimeOptions, soniox_realtime_health_check
 from ..llms.vertex_ai.audio_transcription.realtime_transformation import is_vertex_speech_to_text_model
+from ..llms.vertex_ai.common_utils import VertexAIError
 from ..llms.vertex_ai.realtime.transformation import (
     VertexAIRealtimeConfig,
     confirm_live_setup_completed,
@@ -1260,6 +1261,7 @@ def _is_transcription_only_realtime_model(model: str, custom_llm_provider: str) 
 
 _REALTIME_SERVED_ENDPOINTS: Final = ("/v1/realtime", "/v1/audio/transcriptions", "/v1/live")
 _GATEWAY_FIRST_EVENT_WAIT_SECONDS: Final = 3.0
+_VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS: Final = 10.0
 
 
 def _cost_map_lists_outside_realtime(model: str) -> bool:
@@ -1316,6 +1318,7 @@ async def realtime_health_check(
     realtime_protocol: str | None = None,
     model_params: Mapping[str, object] | None = None,
     gateway_first_event_wait_seconds: float = _GATEWAY_FIRST_EVENT_WAIT_SECONDS,
+    vertex_setup_reply_wait_seconds: float = _VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS,
 ) -> bool:
     """
     Health check for realtime API - tries connection to the realtime API websocket
@@ -1332,7 +1335,7 @@ async def realtime_health_check(
 
     Returns:
         bool - True once the connection is open, on Vertex AI once Live answers the session's setup frame with
-            setupComplete, and on OpenAI's own hosts once the first server event is not an
+            setupComplete within `vertex_setup_reply_wait_seconds`, and on OpenAI's own hosts once the first server event is not an
             error, since OpenAI accepts the websocket handshake with missing or invalid credentials and only reports
             the failure in its first server event. Behind any other OpenAI api_base the first event is read for
             `gateway_first_event_wait_seconds` only, and a gateway that stays silent that long counts as healthy.
@@ -1448,7 +1451,14 @@ async def realtime_health_check(
             ssl=realtime_ssl_for_url(url),
         ) as vertex_connection:
             await vertex_connection.send(vertex_realtime_config.session_configuration_request(model))
-            return confirm_live_setup_completed(await vertex_connection.recv())
+            try:
+                setup_reply: Final = await asyncio.wait_for(vertex_connection.recv(), vertex_setup_reply_wait_seconds)
+            except asyncio.TimeoutError:
+                raise VertexAIError(
+                    status_code=504,
+                    message=f"Vertex AI Live did not answer the session setup within {vertex_setup_reply_wait_seconds}s",
+                ) from None
+            return confirm_live_setup_completed(setup_reply)
     else:
         raise ValueError(f"Unsupported model: {model}")
     async with websockets.connect(
