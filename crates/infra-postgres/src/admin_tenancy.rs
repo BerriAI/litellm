@@ -375,7 +375,9 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                 ids(orgs.iter().map(|o| o.ulid())),
                 ids(teams.iter().map(|t| t.ulid())),
             ),
-            VisibleScope::Own { .. } | VisibleScope::Nothing => return Ok(Vec::new()),
+            VisibleScope::Own { .. } | VisibleScope::Projects(_) | VisibleScope::Nothing => {
+                return Ok(Vec::new());
+            }
         };
         let (after_name, after_id) = match after {
             Some((name, id)) => (Some(name), Some(to_uuid(id.ulid()))),
@@ -419,18 +421,33 @@ fn ids(ulids: impl Iterator<Item = ulid::Ulid>) -> Vec<Uuid> {
     ulids.map(to_uuid).collect()
 }
 
-fn scope_arrays(scope: &VisibleScope) -> Option<(bool, Vec<Uuid>, Vec<Uuid>)> {
+/// The organizations, teams and projects a scope reaches; `None` when it reaches no row of a
+/// tenancy table (a user's own objects are not tenancy rows).
+fn scope_arrays(scope: &VisibleScope) -> Option<(bool, Vec<Uuid>, Vec<Uuid>, Vec<Uuid>)> {
+    let of = |orgs: Vec<Uuid>, teams: Vec<Uuid>, projects: Vec<Uuid>| {
+        Some((false, orgs, teams, projects))
+    };
     match scope {
-        VisibleScope::Platform => Some((true, Vec::new(), Vec::new())),
-        VisibleScope::Orgs(orgs) => Some((false, ids(orgs.iter().map(|o| o.ulid())), Vec::new())),
+        VisibleScope::Platform => Some((true, Vec::new(), Vec::new(), Vec::new())),
+        VisibleScope::Orgs(orgs) => of(ids(orgs.iter().map(|o| o.ulid())), Vec::new(), Vec::new()),
         VisibleScope::Teams(teams) => {
-            Some((false, Vec::new(), ids(teams.iter().map(|t| t.ulid()))))
+            of(Vec::new(), ids(teams.iter().map(|t| t.ulid())), Vec::new())
         }
-        VisibleScope::Scoped { orgs, teams, .. } => Some((
-            false,
+        VisibleScope::Projects(projects) => of(
+            Vec::new(),
+            Vec::new(),
+            ids(projects.iter().map(|p| p.ulid())),
+        ),
+        VisibleScope::Scoped {
+            orgs,
+            teams,
+            projects,
+            ..
+        } => of(
             ids(orgs.iter().map(|o| o.ulid())),
             ids(teams.iter().map(|t| t.ulid())),
-        )),
+            ids(projects.iter().map(|p| p.ulid())),
+        ),
         VisibleScope::Own { .. } | VisibleScope::Nothing => None,
     }
 }
@@ -533,21 +550,22 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
         after: Option<ProjectId>,
         limit: u32,
     ) -> Result<Vec<ProjectRow>, TenancyError> {
-        let Some((platform, orgs, teams)) = scope_arrays(scope) else {
+        let Some((platform, orgs, teams, projects)) = scope_arrays(scope) else {
             return Ok(Vec::new());
         };
         let rows = sqlx::query!(
             r#"SELECT id, org_id, team_id, name, version, allowed_models, priority_class, policies,
                       allowed_prompts, allowed_plugins, allowed_search_tools, allowed_harnesses
                  FROM projects
-                WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3))
+                WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3) OR id = ANY($6))
                   AND deleted_at IS NULL AND ($4::uuid IS NULL OR id > $4)
                 ORDER BY id LIMIT $5"#,
             platform,
             &orgs,
             &teams,
             after.map(|p| to_uuid(p.ulid())),
-            i64::from(limit)
+            i64::from(limit),
+            &projects
         )
         .fetch_all(&self.pool)
         .await
@@ -579,7 +597,7 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
         after: Option<MembershipId>,
         limit: u32,
     ) -> Result<Vec<MemberRow>, TenancyError> {
-        let Some((platform, orgs, teams)) = scope_arrays(scope) else {
+        let Some((platform, orgs, teams, _projects)) = scope_arrays(scope) else {
             return Ok(Vec::new());
         };
         let rows = sqlx::query!(

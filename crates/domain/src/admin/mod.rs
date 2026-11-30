@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::authz::grant_allows;
 use crate::authz::{Action, AdminResource, Caller, RoleGrant, RoleScope, Subject, Target};
-use crate::ids::{OrgId, TeamId, UserId};
+use crate::ids::{OrgId, ProjectId, TeamId, UserId};
 
 /// Which rows of a resource a caller may list; every list query applies it in SQL, never after
 /// the fact, so a tampered cursor can move the position but never widen what is visible.
@@ -18,6 +18,8 @@ pub enum VisibleScope {
     Orgs(BTreeSet<OrgId>),
     /// The rows of these teams.
     Teams(BTreeSet<TeamId>),
+    /// The rows of these projects (a project administrator).
+    Projects(BTreeSet<ProjectId>),
     /// Only the caller's own objects, and only in the teams whose grants allow it: the rows with
     /// `owner_user = user AND team_id IN teams`.
     Own {
@@ -28,6 +30,7 @@ pub enum VisibleScope {
     Scoped {
         orgs: BTreeSet<OrgId>,
         teams: BTreeSet<TeamId>,
+        projects: BTreeSet<ProjectId>,
         own: Option<(UserId, BTreeSet<TeamId>)>,
     },
     /// Nothing: the caller holds no role that reads this resource.
@@ -59,6 +62,7 @@ pub fn visible_scope(subject: &Subject, resource: AdminResource) -> VisibleScope
     };
     let mut orgs = BTreeSet::new();
     let mut teams = BTreeSet::new();
+    let mut projects = BTreeSet::new();
     let mut own_teams = BTreeSet::new();
     for grant in &subject.grants {
         let RoleGrant { scope, .. } = *grant;
@@ -94,17 +98,31 @@ pub fn visible_scope(subject: &Subject, resource: AdminResource) -> VisibleScope
                     }
                 }
             }
-            RoleScope::Project(_) => {}
+            RoleScope::Project(project) => {
+                let at = Target {
+                    project: Some(project),
+                    ..Target::default()
+                };
+                if grant_allows(grant, me, &action, &at) {
+                    projects.insert(project);
+                }
+            }
         }
     }
     let own = me
         .filter(|_| !own_teams.is_empty())
         .map(|user| (user, own_teams));
-    match (orgs.is_empty(), teams.is_empty(), own) {
-        (true, true, None) => VisibleScope::Nothing,
-        (false, true, None) => VisibleScope::Orgs(orgs),
-        (true, false, None) => VisibleScope::Teams(teams),
-        (true, true, Some((user, teams))) => VisibleScope::Own { user, teams },
-        (_, _, own) => VisibleScope::Scoped { orgs, teams, own },
+    match (orgs.is_empty(), teams.is_empty(), projects.is_empty(), own) {
+        (true, true, true, None) => VisibleScope::Nothing,
+        (false, true, true, None) => VisibleScope::Orgs(orgs),
+        (true, false, true, None) => VisibleScope::Teams(teams),
+        (true, true, false, None) => VisibleScope::Projects(projects),
+        (true, true, true, Some((user, teams))) => VisibleScope::Own { user, teams },
+        (_, _, _, own) => VisibleScope::Scoped {
+            orgs,
+            teams,
+            projects,
+            own,
+        },
     }
 }

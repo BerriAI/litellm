@@ -66,7 +66,7 @@ rows = [
   # project_admin: own project's keys and limits only
   ["project_admin", "own_project", "Keys", "write", "allow"],
   ["project_admin", "own_project", "Limits", "write", "allow"],
-  ["project_admin", "own_project", "Projects", "read", "deny"],
+  ["project_admin", "own_project", "Projects", "read", "allow"],
   ["project_admin", "own_project", "Projects", "write", "deny"],
   ["project_admin", "other_project_same_team", "Keys", "read", "deny"],
   # member: own objects only
