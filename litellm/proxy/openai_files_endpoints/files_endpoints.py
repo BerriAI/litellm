@@ -565,10 +565,9 @@ async def route_create_file(
                 custom_llm_provider=credentials["custom_llm_provider"],
             )
 
-        routed_file: Final = routed_upload.model_copy(
-            update={"id": encode_file_id_with_model(file_id=routed_upload.id, model=model)}
-        )
-        return await _with_recorded_owner(routed_file, routed_upload.id, model, proxy_logging_obj, user_api_key_dict)
+        provider_file_id: Final = routed_upload.id
+        routed_upload.id = encode_file_id_with_model(file_id=provider_file_id, model=model)
+        return await _with_recorded_owner(routed_upload, provider_file_id, model, proxy_logging_obj, user_api_key_dict)
 
     # Handle managed files (supports loadbalancing via llm_router.acreate_file)
     # Priority: Check for managed files BEFORE deprecated loadbalancing
