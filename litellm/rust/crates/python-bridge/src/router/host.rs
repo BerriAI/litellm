@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use litellm_model_catalog::bedrock_base_model;
+use litellm_llms_types::providers::bedrock::bedrock_base_model;
 use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, Blocked, BuildAsk, BuildPath, Built, CallbackFiltered,
     Deployment, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
