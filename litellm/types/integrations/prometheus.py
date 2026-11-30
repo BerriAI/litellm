@@ -591,14 +591,14 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.MODEL_ID.value,
     ]
 
-    litellm_provider_ratelimit_limit = [
+    litellm_provider_ratelimit_limit: ClassVar[tuple[str, ...]] = (
         UserAPIKeyLabelNames.API_PROVIDER.value,
         UserAPIKeyLabelNames.v1_LITELLM_MODEL_NAME.value,
         UserAPIKeyLabelNames.API_BASE.value,
         UserAPIKeyLabelNames.MODEL_ID.value,
         "quota_type",
-    ]
-    litellm_provider_ratelimit_utilization = list(litellm_provider_ratelimit_limit)
+    )
+    litellm_provider_ratelimit_utilization: ClassVar[tuple[str, ...]] = litellm_provider_ratelimit_limit
 
     litellm_requests_metric = [
         UserAPIKeyLabelNames.END_USER.value,
