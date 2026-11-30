@@ -290,3 +290,77 @@ fn key_caller_needs_admin_scope_before_grants_apply() {
         );
     }
 }
+
+#[test]
+fn team_admin_creates_service_accounts_only_inside_own_team_and_not_above_its_own_role() {
+    use litellm_domain::authz::authorize_service_account_write;
+    let subject = subject_of(Role::TeamAdmin);
+    let own_team = target_of("own_team");
+    for granted in [Role::TeamAdmin, Role::Member, Role::Viewer] {
+        assert_eq!(
+            authorize_service_account_write(&subject, granted, &own_team),
+            Decision::Allow,
+            "{granted:?}"
+        );
+    }
+    // A role above the team admin, or one that does not belong to a team, is refused.
+    for granted in [
+        Role::OrgAdmin,
+        Role::PlatformAdmin,
+        Role::PlatformViewer,
+        Role::BillingAdmin,
+        Role::ProjectAdmin,
+    ] {
+        assert_eq!(
+            authorize_service_account_write(&subject, granted, &own_team),
+            Decision::Deny(DenyReason::NotPermitted),
+            "{granted:?}"
+        );
+    }
+    // Another team, the organization level, the platform level and a project are not its own team.
+    for relation in [
+        "other_team_same_org",
+        "own_org",
+        "other_org",
+        "platform",
+        "own_project",
+    ] {
+        assert_eq!(
+            authorize_service_account_write(&subject, Role::Member, &target_of(relation)),
+            Decision::Deny(DenyReason::NotPermitted),
+            "{relation}"
+        );
+    }
+    // Plain authorization never lets a team admin write a service account.
+    assert_eq!(
+        authorize(
+            &subject,
+            &Action::Write(AdminResource::ServiceAccounts),
+            &own_team
+        ),
+        Decision::Deny(DenyReason::NotPermitted)
+    );
+    // An org admin passes the same gate at its own organization, within its own ceiling.
+    let org_admin = subject_of(Role::OrgAdmin);
+    assert_eq!(
+        authorize_service_account_write(&org_admin, Role::TeamAdmin, &own_team),
+        Decision::Allow
+    );
+    assert_eq!(
+        authorize_service_account_write(&org_admin, Role::OrgAdmin, &target_of("own_org")),
+        Decision::Allow
+    );
+    assert_eq!(
+        authorize_service_account_write(&org_admin, Role::TeamAdmin, &target_of("other_org")),
+        Decision::Deny(DenyReason::NotPermitted)
+    );
+    // A member never writes one.
+    assert_eq!(
+        authorize_service_account_write(
+            &subject_of(Role::Member),
+            Role::Member,
+            &target_of("own_object")
+        ),
+        Decision::Deny(DenyReason::NotPermitted)
+    );
+}

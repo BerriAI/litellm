@@ -406,3 +406,67 @@ impl From<LoginError> for AdminError {
         }
     }
 }
+
+impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
+    fn from(failure: litellm_app::admin::failure::AdminFailure) -> AdminError {
+        use litellm_app::admin::failure::AdminFailure as F;
+        match failure {
+            F::NotFound => AdminError::not_found(),
+            F::Forbidden => AdminError::forbidden(),
+            F::VersionConflict => AdminError::version_conflict(),
+            F::PreconditionRequired => AdminError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "precondition_required",
+                "the request needs an If-Match header",
+            ),
+            F::IdempotencyMismatch => AdminError::idempotency_mismatch(),
+            F::IdempotencyKeyRequired => AdminError::new(
+                StatusCode::BAD_REQUEST,
+                "idempotency_key_required",
+                "the request needs an Idempotency-Key header",
+            ),
+            F::SecretAlreadyIssued { key } => {
+                AdminError::secret_already_issued(json!({"key_id": key}))
+            }
+            F::CascadeConflict { kind, count } => AdminError::new(
+                StatusCode::CONFLICT,
+                "cascade_conflict",
+                "dependent rows exist",
+            )
+            .with_details(json!({"kind": kind, "count": count})),
+            F::Validation { fields } => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_failed",
+                "the request is not valid",
+            )
+            .with_details(json!({
+                "fields": fields
+                    .iter()
+                    .map(|f| json!({"path": f.path, "reason": f.reason}))
+                    .collect::<Vec<_>>()
+            })),
+            F::InvalidRequest { reason } => AdminError::bad_request(&reason),
+            F::PayloadTooLarge => AdminError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "the request body is too large",
+            ),
+            F::RateLimited { retry_after } => AdminError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many requests",
+            )
+            .with_retry_after(retry_after),
+            F::Lockout => AdminError::new(
+                StatusCode::CONFLICT,
+                "lockout_warning",
+                "the change would lock the caller out",
+            ),
+            F::Persistence => AdminError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "persistence_unavailable",
+                "persistence is unavailable",
+            ),
+        }
+    }
+}

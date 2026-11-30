@@ -16,7 +16,7 @@ use litellm_domain::keys::{KeyTimes, lifecycle_due};
 use litellm_domain::state::api_key::{
     ApiKeyEvent, ApiKeyState, BlockReason, KeyCascade, transition,
 };
-use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
+use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey};
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::keys::{
     DueKey, IssuedSecret, KeyError, KeyNetworkUse, KeyOwner, KeyRepo, KeyWrite, NewKey,
@@ -25,6 +25,7 @@ use litellm_ports::keys::{
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::idempotency::{claim, finish};
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::jobs::fence;
 use crate::pools::PgPools;
@@ -86,52 +87,25 @@ async fn take_slot(
     idem: &IdempotencyKey,
     resource: ApiKeyId,
 ) -> Result<(), KeyError> {
-    let retention = i64::try_from(RETENTION.as_micros()).map_err(persistence)?;
-    let taken = sqlx::query_scalar!(
-        r#"INSERT INTO idempotency_keys
-                  (principal_id, key, request_sha256, completed, resource_id, expires_at)
-           VALUES ($1, $2, encode($3, 'hex'), true, $4,
-                   clock_timestamp() + $5::bigint * interval '1 microsecond')
-           ON CONFLICT (principal_id, key) DO UPDATE
-              SET request_sha256 = EXCLUDED.request_sha256, completed = true,
-                  resource_id = EXCLUDED.resource_id, response = NULL,
-                  created_at = clock_timestamp(), expires_at = EXCLUDED.expires_at
-            WHERE idempotency_keys.expires_at <= clock_timestamp()
-           RETURNING true AS "taken!""#,
-        idem.principal_id,
-        idem.key,
-        &idem.request_sha256[..],
-        resource.to_string(),
-        retention
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(write_error)?;
-    if taken.is_some() {
-        return Ok(());
+    let found = claim(&mut *conn, idem).await.map_err(persistence)?;
+    match found {
+        IdemOutcome::Fresh => {
+            // The response carries the key plaintext: only the status and the id are kept.
+            finish(&mut *conn, idem, Some(&resource.to_string()), 201, None)
+                .await
+                .map_err(persistence)
+        }
+        IdemOutcome::Mismatch => Err(KeyError::IdempotencyMismatch),
+        IdemOutcome::Replay { resource_id, .. } => {
+            let key = resource_id
+                .as_deref()
+                .map(ApiKeyId::from_str)
+                .transpose()
+                .map_err(persistence)?
+                .ok_or_else(|| persistence("idempotency record without a key id"))?;
+            Err(KeyError::SecretAlreadyIssued { key })
+        }
     }
-    let live = sqlx::query!(
-        r#"SELECT request_sha256 = encode($3, 'hex') AS "same!", resource_id
-             FROM idempotency_keys WHERE principal_id = $1 AND key = $2"#,
-        idem.principal_id,
-        idem.key,
-        &idem.request_sha256[..]
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(persistence)?
-    .ok_or_else(|| persistence("idempotency record vanished while held"))?;
-    if !live.same {
-        return Err(KeyError::IdempotencyMismatch);
-    }
-    let key = live
-        .resource_id
-        .as_deref()
-        .map(ApiKeyId::from_str)
-        .transpose()
-        .map_err(persistence)?
-        .ok_or_else(|| persistence("idempotency record without a key id"))?;
-    Err(KeyError::SecretAlreadyIssued { key })
 }
 
 /// The owner columns of a key row.

@@ -1,10 +1,12 @@
 //! Idempotency record reads and the fenced expiry cleanup (design §8.11; plan D28, R3). Records
 //! are written only by the issuing [`crate::keys::PgKeyRepo`] transactions.
 
-use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo};
+use litellm_ports::idempotency::{
+    IdemError, IdemOutcome, IdemState, IdempotencyKey, IdempotencyRepo, RETENTION,
+};
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::keys::KeyError;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use crate::jobs::fence;
 use crate::pools::PgPools;
@@ -61,5 +63,99 @@ impl IdempotencyRepo for PgIdempotencyRepo {
                 .rows_affected();
         tx.commit().await.map_err(persistence)?;
         Ok(deleted)
+    }
+}
+
+fn failed(e: impl std::fmt::Display) -> IdemError {
+    IdemError(e.to_string())
+}
+
+/// Takes the slot of `k` inside the caller's transaction (design §8.11; plan P10 Task 5). The
+/// slot is inserted unfinished; a live record of the same key makes the insert wait for the
+/// holder's commit or rollback, then the digests are compared; an expired record is replaced.
+/// A rolled-back transaction leaves no record, so the key can be retried.
+pub async fn claim(conn: &mut PgConnection, k: &IdempotencyKey) -> Result<IdemOutcome, IdemError> {
+    let retention = i64::try_from(RETENTION.as_micros()).map_err(failed)?;
+    let taken = sqlx::query_scalar!(
+        r#"INSERT INTO idempotency_keys (principal_id, key, request_sha256, completed, expires_at)
+           VALUES ($1, $2, encode($3, 'hex'), false,
+                   clock_timestamp() + $4::bigint * interval '1 microsecond')
+           ON CONFLICT (principal_id, key) DO UPDATE
+              SET request_sha256 = EXCLUDED.request_sha256, completed = false,
+                  resource_id = NULL, response = NULL,
+                  created_at = clock_timestamp(), expires_at = EXCLUDED.expires_at
+            WHERE idempotency_keys.expires_at <= clock_timestamp()
+           RETURNING true AS "taken!""#,
+        k.principal_id,
+        k.key,
+        &k.request_sha256[..],
+        retention
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(failed)?;
+    if taken.is_some() {
+        return Ok(IdemOutcome::Fresh);
+    }
+    let live = sqlx::query!(
+        r#"SELECT request_sha256 = encode($3, 'hex') AS "same!", resource_id, response
+             FROM idempotency_keys WHERE principal_id = $1 AND key = $2"#,
+        k.principal_id,
+        k.key,
+        &k.request_sha256[..]
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(failed)?
+    .ok_or_else(|| failed("idempotency record vanished while held"))?;
+    if !live.same {
+        return Ok(IdemOutcome::Mismatch);
+    }
+    let status = live
+        .response
+        .as_ref()
+        .and_then(|response| response.get("status"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok())
+        .unwrap_or(0);
+    let body = live
+        .response
+        .as_ref()
+        .and_then(|response| response.get("body"))
+        .filter(|body| !body.is_null())
+        .cloned();
+    Ok(IdemOutcome::Replay {
+        resource_id: live.resource_id,
+        status,
+        body,
+    })
+}
+
+/// Completes the record `claim` made, in the same transaction: the id of what the write made, the
+/// status it answered and, only when the response carries no secret, its body.
+pub async fn finish(
+    conn: &mut PgConnection,
+    k: &IdempotencyKey,
+    resource_id: Option<&str>,
+    status: u16,
+    body: Option<&serde_json::Value>,
+) -> Result<(), IdemError> {
+    let response = serde_json::json!({"status": status, "body": body});
+    let updated = sqlx::query!(
+        "UPDATE idempotency_keys SET completed = true, resource_id = $3, response = $4
+          WHERE principal_id = $1 AND key = $2",
+        k.principal_id,
+        k.key,
+        resource_id,
+        response
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(failed)?
+    .rows_affected();
+    if updated == 1 {
+        Ok(())
+    } else {
+        Err(failed("idempotency record to finish is missing"))
     }
 }

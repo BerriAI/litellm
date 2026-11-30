@@ -1,0 +1,58 @@
+//! The failures of the management API as the use cases state them (design §8.11; plan P10 D2,
+//! D3): one enum, each variant with one status and code (mapped in `api-http`). Messages are fixed
+//! text; nothing here carries a secret, a constraint name, SQL or an internal id.
+
+/// One invalid field of a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldError {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AdminFailure {
+    /// 404: the row does not exist, or the caller may not see it (D3).
+    #[error("not found")]
+    NotFound,
+    /// 403: the caller may not do this; a write to a missing or invisible row looks the same (D3).
+    #[error("not permitted")]
+    Forbidden,
+    /// 409 `version_conflict`: `If-Match` names a version that is no longer current.
+    #[error("the resource changed since it was read")]
+    VersionConflict,
+    /// 428 `precondition_required`: a write without `If-Match`.
+    #[error("the request needs an If-Match header")]
+    PreconditionRequired,
+    /// 422 `idempotency_mismatch`: the key was used with a different request.
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
+    /// 400 `idempotency_key_required`: a route that must carry `Idempotency-Key` did not.
+    #[error("the request needs an Idempotency-Key header")]
+    IdempotencyKeyRequired,
+    /// 409 `secret_already_issued`: the secret left with an earlier request; `key` is the id of
+    /// what that request made.
+    #[error("the secret was already issued")]
+    SecretAlreadyIssued { key: String },
+    /// 409 `cascade_conflict`: the delete would orphan `count` rows of `kind`.
+    #[error("{count} dependent {kind} rows exist")]
+    CascadeConflict { kind: String, count: u64 },
+    /// 422 `validation_failed` with `details.fields`.
+    #[error("the request is not valid")]
+    Validation { fields: Vec<FieldError> },
+    /// 400 `invalid_request`: malformed JSON, an unknown query parameter, a header in a form the
+    /// API does not accept.
+    #[error("{reason}")]
+    InvalidRequest { reason: String },
+    /// 413.
+    #[error("the request body is too large")]
+    PayloadTooLarge,
+    /// 429 `rate_limited`, with the seconds to wait.
+    #[error("too many requests")]
+    RateLimited { retry_after: u64 },
+    /// 409 `lockout_warning`: the write would lock the caller out; it needs confirmation.
+    #[error("the change would lock the caller out")]
+    Lockout,
+    /// 503 `persistence_unavailable`; the text never names the cause (logged instead).
+    #[error("persistence is unavailable")]
+    Persistence,
+}
