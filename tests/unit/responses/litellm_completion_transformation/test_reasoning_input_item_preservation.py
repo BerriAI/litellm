@@ -14,6 +14,7 @@ JSON array of thinking blocks on the response side.
 """
 
 import json
+from typing import Final
 
 import pytest
 
@@ -118,41 +119,9 @@ class TestReasoningInputItemMerging:
         )
         assert len(messages) == 2
         assert messages[0]["role"] == "assistant"
-        assert messages[0]["content"] == ""
+        assert messages[0]["content"] is None
         assert messages[0]["reasoning_content"] == "secret BLUEBERRY"
         assert messages[1]["role"] == "user"
-
-    @pytest.mark.parametrize(
-        "trailing_items",
-        [
-            pytest.param([{"role": "user", "content": "go on"}], id="followed_by_user"),
-            pytest.param([], id="last_item"),
-            pytest.param(
-                [{"type": "function_call_output", "call_id": "call_1", "output": "sunny"}],
-                id="followed_by_tool_output",
-            ),
-        ],
-    )
-    def test_dangling_reasoning_reaches_the_provider_with_a_content_key(self, trailing_items):
-        """Strict backends (llama.cpp) reject an assistant message with neither content nor tool_calls."""
-        messages = _transform_input(
-            [
-                {"role": "user", "content": "hi"},
-                {
-                    "type": "reasoning",
-                    "id": "rs_1",
-                    "content": [{"type": "output_text", "text": "the user greeted me"}],
-                },
-                *trailing_items,
-            ]
-        )
-        wire_assistants = [
-            {key: value for key, value in dict(message).items() if value is not None}
-            for message in messages
-            if message["role"] == "assistant"
-        ]
-        assert [message["reasoning_content"] for message in wire_assistants] == ["the user greeted me"]
-        assert all("content" in message or message.get("tool_calls") for message in wire_assistants)
 
     def test_reasoning_merged_into_function_call_assistant(self):
         """Reasoning + function_call becomes one assistant tool-call message."""
@@ -210,16 +179,12 @@ class TestEncryptedReasoningRoundTrip:
         item = {
             "type": "reasoning",
             "id": "rs_1",
-            "encrypted_content": json.dumps(
-                [{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]
-            ),
+            "encrypted_content": json.dumps([{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]),
         }
         messages = _transform_item(item)
         assert len(messages) == 1
         assert messages[0]["content"] is None
-        assert messages[0]["thinking_blocks"] == [
-            {"type": "thinking", "thinking": "hidden", "signature": "sig-one"}
-        ]
+        assert messages[0]["thinking_blocks"] == [{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]
 
     def test_unsigned_blocks_dropped(self):
         """Blocks without a signature or redacted payload are not replayed."""
@@ -261,9 +226,7 @@ class TestEncryptedReasoningRoundTrip:
         )
         assert len(messages) == 1
         assert messages[0]["reasoning_content"] == "look it up"
-        assert messages[0]["thinking_blocks"] == [
-            {"type": "thinking", "thinking": "hidden", "signature": "sig-one"}
-        ]
+        assert messages[0]["thinking_blocks"] == [{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]
         assert len(messages[0]["tool_calls"]) == 1
 
     def test_replayed_blocks_precede_existing_blocks(self):
@@ -306,6 +269,94 @@ class TestEncryptedReasoningRoundTrip:
         assert messages[1]["role"] == "user"
 
 
+_DANGLING_REASONING: Final = {
+    "type": "reasoning",
+    "id": "rs_1",
+    "content": [{"type": "output_text", "text": "the user greeted me"}],
+}
+
+
+def _provider_bound_assistants(
+    model: str, custom_llm_provider: str, input_items: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=input_items,
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
+    )
+    return [dict(message) for message in request["messages"] if message["role"] == "assistant"]
+
+
+_OPENAI_WIRE_TARGETS: Final = (
+    ("llamafile/m", "llamafile"),
+    ("lm_studio/m", "lm_studio"),
+    ("hosted_vllm/m", "hosted_vllm"),
+    ("openai/m", "openai"),
+    ("openai_like/m", "openai_like"),
+)
+_TARGETS_LEFT_AS_BUILT: Final = (
+    ("anthropic/claude-haiku-5-5", "anthropic"),
+    ("bedrock/converse/anthropic.claude-haiku-5-5-v1:0", "bedrock"),
+    ("gemini/gemini-2.5-flash", "gemini"),
+    ("vertex_ai/gemini-2.5-flash", "vertex_ai"),
+    ("deepseek/deepseek-reasoner", "deepseek"),
+)
+_HISTORIES_WITH_DANGLING_REASONING: Final = (
+    pytest.param([{"role": "user", "content": "go on"}], id="followed_by_user"),
+    pytest.param([], id="last_item"),
+    pytest.param(
+        [{"type": "function_call_output", "call_id": "call_1", "output": "sunny"}], id="followed_by_tool_output"
+    ),
+)
+
+
+class TestDanglingReasoningReachesTheProviderAsAValidAssistantTurn:
+    """Strict chat backends (llama.cpp) reject an assistant message with neither content nor tool_calls."""
+
+    @pytest.mark.parametrize(("model", "custom_llm_provider"), _OPENAI_WIRE_TARGETS)
+    @pytest.mark.parametrize("trailing_items", _HISTORIES_WITH_DANGLING_REASONING)
+    def test_openai_wire_target_gets_an_empty_content(
+        self, model: str, custom_llm_provider: str, trailing_items: list[dict[str, object]]
+    ) -> None:
+        assistants: Final = _provider_bound_assistants(
+            model, custom_llm_provider, [{"role": "user", "content": "hi"}, _DANGLING_REASONING, *trailing_items]
+        )
+        assert [(turn["content"], turn["reasoning_content"]) for turn in assistants] == [("", "the user greeted me")]
+
+    @pytest.mark.parametrize(("model", "custom_llm_provider"), _TARGETS_LEFT_AS_BUILT)
+    @pytest.mark.parametrize("trailing_items", _HISTORIES_WITH_DANGLING_REASONING)
+    def test_other_targets_keep_the_reasoning_turn_without_content(
+        self, model: str, custom_llm_provider: str, trailing_items: list[dict[str, object]]
+    ) -> None:
+        assistants: Final = _provider_bound_assistants(
+            model, custom_llm_provider, [{"role": "user", "content": "hi"}, _DANGLING_REASONING, *trailing_items]
+        )
+        assert [(turn["content"], turn["reasoning_content"]) for turn in assistants] == [(None, "the user greeted me")]
+
+    @pytest.mark.parametrize(("model", "custom_llm_provider"), _OPENAI_WIRE_TARGETS)
+    def test_reasoning_merged_into_an_answer_or_tool_call_keeps_that_turn_as_built(
+        self, model: str, custom_llm_provider: str
+    ) -> None:
+        assistants: Final = _provider_bound_assistants(
+            model,
+            custom_llm_provider,
+            [
+                {"role": "user", "content": "hi"},
+                _DANGLING_REASONING,
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hello!"}]},
+                {"role": "user", "content": "weather?"},
+                _DANGLING_REASONING,
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+            ],
+        )
+        answer, tool_turn = assistants
+        assert answer["reasoning_content"] == tool_turn["reasoning_content"] == "the user greeted me"
+        assert answer["content"] not in ("", None)
+        assert tool_turn.get("content") is None
+        assert len(tool_turn["tool_calls"]) == 1
+
+
 class TestInspectionCallersStillSeeReasoningText:
     """Token counting, rate limiting and guardrails read the request as text.
 
@@ -342,7 +393,7 @@ class TestInspectionCallersStillSeeReasoningText:
         provider_bound = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=input_items, responses_api_request={}, replay_reasoning=True
         )
-        assert provider_bound[0]["content"] == ""
+        assert provider_bound[0]["content"] is None
         assert provider_bound[0]["reasoning_content"] == "hidden plan"
 
         inspected = _inspect_input(input_items)

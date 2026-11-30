@@ -1057,6 +1057,33 @@ def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bo
     return isinstance(chat_config, AmazonConverseConfig) or chat_config_builds_anthropic_request(chat_config)
 
 
+_PROVIDERS_NEEDING_ASSISTANT_CONTENT: Final = frozenset(
+    ("hosted_vllm", "llamafile", "lm_studio", "openai", "openai_like")
+)
+
+
+def _is_reasoning_only_turn(message: object) -> bool:
+    return (
+        isinstance(message, dict)
+        and message.get("role") == "assistant"
+        and message.get("content") is None
+        and not message.get("tool_calls")
+        and not message.get("function_call")
+        and (message.get("reasoning_content") is not None or message.get("thinking_blocks") is not None)
+    )
+
+
+def with_content_on_reasoning_only_turns(
+    messages: Sequence[_MessageT],
+) -> list[_MessageT]:  # mutable-ok: litellm.completion takes a list
+    return [
+        cast(_MessageT, {**message, "content": ""})  # cast-ok: the same message with its content set
+        if _is_reasoning_only_turn(message)
+        else message
+        for message in messages
+    ]
+
+
 def _replays_compaction_block(input: str | ResponseInputParam, context_management: object) -> bool:
     return requests_compaction(context_management) and holds_compaction_summary(input)
 
@@ -1598,7 +1625,7 @@ class LiteLLMCompletionResponsesConfig:
         )
         if malformed_field_error is not None:
             raise malformed_field_error
-        bridged_messages: Final = [
+        replayed_messages: Final = [
             *converted_messages,
             *empty_user_turn_for_model_turn_end(
                 input[-1] if isinstance(input, list) and input else None,
@@ -1608,6 +1635,11 @@ class LiteLLMCompletionResponsesConfig:
                 request_kwargs,
             ),
         ]
+        bridged_messages: Final = (
+            with_content_on_reasoning_only_turns(replayed_messages)
+            if custom_llm_provider in _PROVIDERS_NEEDING_ASSISTANT_CONTENT
+            else replayed_messages
+        )
 
         litellm_completion_request: dict[str, object] = {
             "messages": (
@@ -2207,15 +2239,7 @@ class LiteLLMCompletionResponsesConfig:
                 else:
                     setattr(msg, "thinking_blocks", replayed)  # noqa: B010  # attribute name is fixed, not dynamic
 
-        def _standalone(
-            reasoning_text: str | None,
-            thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None,
-        ) -> ChatCompletionResponseMessage:
-            message: Final = LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
-                reasoning_text, thinking_blocks
-            )
-            message["content"] = ""
-            return message
+        _standalone: Final = LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message
 
         merged: list[  # mutable-ok: accumulator  # rebind-ok: accumulator
             AllMessageValues
