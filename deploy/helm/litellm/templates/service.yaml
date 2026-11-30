@@ -1,0 +1,19 @@
+{{- range $role := (include "litellm.roles" . | fromJsonArray) }}
+{{- $ctx := dict "root" $ "role" $role }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "litellm.roleFullname" $ctx }}
+  labels:
+    {{- include "litellm.roleLabels" $ctx | nindent 4 }}
+spec:
+  type: {{ $.Values.service.type }}
+  ports:
+    - name: http
+      port: {{ $.Values.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "litellm.roleSelectorLabels" $ctx | nindent 4 }}
+{{- end }}

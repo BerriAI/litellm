@@ -1,0 +1,161 @@
+use std::collections::BTreeMap;
+
+use ::xtask::release_check::{
+    FORMULA_TARGETS, asset_name, fill_formula, parse_checksums, reject_placeholders, verify_formula,
+};
+use sha2::{Digest, Sha256};
+
+use crate::deploy::read_text;
+
+const TEMPLATE: &str = "deploy/homebrew/litellm.rb";
+pub(crate) const VERSION: &str = "1.2.3";
+
+fn digest_of(asset: &str) -> String {
+    hex::encode(Sha256::digest(format!("archive bytes of {asset}")))
+}
+
+pub(crate) fn checksums_file(version: &str) -> String {
+    FORMULA_TARGETS
+        .iter()
+        .map(|target| {
+            let asset = asset_name(version, target);
+            format!("{}  {asset}\n", digest_of(&asset))
+        })
+        .collect()
+}
+
+fn checksums(version: &str) -> BTreeMap<String, String> {
+    parse_checksums(&checksums_file(version)).unwrap()
+}
+
+fn filled() -> String {
+    fill_formula(&read_text(TEMPLATE), VERSION, &checksums(VERSION)).unwrap()
+}
+
+#[test]
+fn fill_writes_each_platform_digest_after_its_own_url() {
+    let formula = filled();
+    let lines: Vec<&str> = formula.lines().map(str::trim).collect();
+    for target in FORMULA_TARGETS {
+        let asset = asset_name(VERSION, target);
+        let url_at = lines
+            .iter()
+            .position(|line| line.starts_with("url ") && line.ends_with(&format!("/{asset}\"")))
+            .unwrap_or_else(|| panic!("no url for {asset}"));
+        assert_eq!(
+            lines.get(url_at + 1).copied(),
+            Some(format!("sha256 \"{}\"", digest_of(&asset)).as_str()),
+            "{asset}"
+        );
+    }
+    assert!(lines.contains(&format!("version \"{VERSION}\"").as_str()));
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("sha256 "))
+            .count(),
+        FORMULA_TARGETS.len()
+    );
+    reject_placeholders(&formula).unwrap();
+    verify_formula(&formula, VERSION, &checksums(VERSION)).unwrap();
+}
+
+#[test]
+fn fill_refuses_a_platform_without_a_checksum() {
+    let mut table = checksums(VERSION);
+    let missing = asset_name(VERSION, "x86_64-unknown-linux-musl");
+    table.remove(&missing);
+    let err = fill_formula(&read_text(TEMPLATE), VERSION, &table).unwrap_err();
+    assert!(err.to_string().contains(&missing), "{err}");
+}
+
+#[test]
+fn fill_refuses_a_template_with_an_unfilled_extra_placeholder() {
+    let template = format!("{}\n# @SHA256_RISCV64@\n", read_text(TEMPLATE));
+    let err = fill_formula(&template, VERSION, &checksums(VERSION)).unwrap_err();
+    assert!(err.to_string().contains("@SHA256_RISCV64@"), "{err}");
+}
+
+#[test]
+fn fill_refuses_a_template_missing_a_platform_placeholder() {
+    let template = read_text(TEMPLATE).replace("@SHA256_AARCH64_APPLE_DARWIN@", "0");
+    assert!(fill_formula(&template, VERSION, &checksums(VERSION)).is_err());
+}
+
+#[test]
+fn fill_refuses_versions_that_are_not_release_versions() {
+    for version in ["1.2", "v1.2.3", "1.2.3; rm -rf /", "1.2.x", "", "1.2.3-"] {
+        assert!(
+            fill_formula(&read_text(TEMPLATE), version, &checksums(VERSION)).is_err(),
+            "`{version}` was accepted"
+        );
+    }
+    let pre = "1.2.3-rc.1";
+    let formula = fill_formula(&read_text(TEMPLATE), pre, &checksums(pre)).unwrap();
+    verify_formula(&formula, pre, &checksums(pre)).unwrap();
+}
+
+#[test]
+fn verify_refuses_the_unfilled_template() {
+    let err = verify_formula(&read_text(TEMPLATE), VERSION, &checksums(VERSION)).unwrap_err();
+    assert!(err.to_string().contains("placeholder"), "{err}");
+}
+
+#[test]
+fn verify_refuses_digests_swapped_between_platforms() {
+    let first = digest_of(&asset_name(VERSION, FORMULA_TARGETS[0]));
+    let second = digest_of(&asset_name(VERSION, FORMULA_TARGETS[1]));
+    let swapped = filled()
+        .replace(&first, "TMP")
+        .replace(&second, &first)
+        .replace("TMP", &second);
+    assert!(verify_formula(&swapped, VERSION, &checksums(VERSION)).is_err());
+}
+
+#[test]
+fn verify_refuses_a_formula_for_another_version() {
+    let other = "1.2.4";
+    assert!(verify_formula(&filled(), other, &checksums(other)).is_err());
+}
+
+#[test]
+fn verify_refuses_a_formula_missing_a_platform_download() {
+    let target = FORMULA_TARGETS[3];
+    let asset = asset_name(VERSION, target);
+    let digest = digest_of(&asset);
+    let formula: String = filled()
+        .lines()
+        .filter(|line| !line.contains(&asset) && !line.contains(&digest))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let err = verify_formula(&formula, VERSION, &checksums(VERSION)).unwrap_err();
+    assert!(err.to_string().contains(&asset), "{err}");
+}
+
+#[test]
+fn parse_checksums_accepts_text_and_binary_mode_lines() {
+    let digest = "a".repeat(64);
+    let parsed =
+        parse_checksums(&format!("{digest}  one.tar.gz\n\n{digest} *two.tar.gz\n")).unwrap();
+    assert_eq!(parsed.get("one.tar.gz"), Some(&digest));
+    assert_eq!(parsed.get("two.tar.gz"), Some(&digest));
+    parse_checksums(&format!("{digest}  one.tar.gz\n{digest}  one.tar.gz\n")).unwrap();
+}
+
+#[test]
+fn parse_checksums_refuses_malformed_lines_and_conflicting_digests() {
+    let digest = "a".repeat(64);
+    let other = "b".repeat(64);
+    for bad in [
+        format!("{}  x.tar.gz", "a".repeat(63)),
+        format!("{}  x.tar.gz", "A".repeat(64)),
+        format!("{}  x.tar.gz", "g".repeat(64)),
+        format!("{digest} x.tar.gz"),
+        format!("{digest}  dir/x.tar.gz"),
+        format!("{digest}  "),
+        digest.clone(),
+        format!("{digest}  one.tar.gz\n{other}  one.tar.gz"),
+    ] {
+        assert!(parse_checksums(&bad).is_err(), "accepted `{bad}`");
+    }
+}

@@ -1,0 +1,22 @@
+image:
+  repository: registry.invalid/litellm-server
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+secrets:
+  pgUrl:
+    existingSecret: litellm-test
+  pgListenUrl:
+    existingSecret: litellm-test
+  redisUrl:
+    existingSecret: litellm-test
+  kek:
+    existingSecret: litellm-test
+
+networkPolicy:
+  egress:
+    postgres:
+      cidrs:
+        - 192.0.2.10/32
+    redis:
+      cidrs:
+        - 192.0.2.11/32

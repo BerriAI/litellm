@@ -1,0 +1,190 @@
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+role: all
+
+replicaCount: 2
+
+server:
+  listenPort: 4000
+  shutdownGrace: "30s"
+  drainTimeout: "30s"
+
+postgres:
+  closeTimeout: "30s"
+
+terminationGracePeriodSeconds: 150
+
+config:
+  bootstrap: |
+    [server]
+    listen = "0.0.0.0:4000"
+    shutdown_grace = "30s"
+    drain_timeout = "30s"
+
+    [postgres]
+    durability = "sync_replicated"
+    url = "secret://env/LITELLM_PG_URL"
+    listen_url = "secret://env/LITELLM_PG_LISTEN_URL"
+
+    [postgres.pools]
+    close_timeout = "30s"
+
+    [redis]
+    mode = "single"
+    url = "secret://env/LITELLM_REDIS_URL"
+
+    [[kek]]
+    id = "k1"
+    source = "secret://env/LITELLM_KEK_K1"
+
+secrets:
+  pgUrl:
+    existingSecret: ""
+    key: pg-url
+  pgListenUrl:
+    existingSecret: ""
+    key: pg-listen-url
+  redisUrl:
+    existingSecret: ""
+    key: redis-url
+  kek:
+    existingSecret: ""
+    key: kek-k1
+  masterKey:
+    existingSecret: ""
+    key: master-key
+  license:
+    existingSecret: ""
+    key: license
+  drainToken:
+    existingSecret: ""
+    key: drain-token
+
+drain:
+  enabled: false
+
+service:
+  type: ClusterIP
+  port: 4000
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+probes:
+  liveness:
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+  readiness:
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 3
+  startup:
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 30
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    cpu: "2"
+    memory: 1Gi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  runAsNonRoot: true
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+keda:
+  enabled: false
+  minReplicaCount: 2
+  maxReplicaCount: 10
+  pollingInterval: 30
+  cooldownPeriod: 300
+  triggers: []
+
+podDisruptionBudget:
+  minAvailable: 1
+
+networkPolicy:
+  enabled: true
+  ingress:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ingress
+    monitoringPodSelector:
+      matchLabels:
+        app.kubernetes.io/name: prometheus
+  egress:
+    postgres:
+      cidrs: []
+      port: 5432
+    redis:
+      cidrs: []
+      port: 6379
+    providers:
+      cidrs:
+        - 0.0.0.0/0
+    # Off by default. Turn it on only when pods get cloud credentials from the metadata service
+    # (IRSA, Workload Identity or node identity). A compromised pod can then read those tokens.
+    cloudMetadata:
+      enabled: false
+    k8sServicePods: []
+
+serviceMonitor:
+  enabled: false
+  path: /metrics
+  interval: 30s
+
+prometheusRule:
+  enabled: false
+  labels: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: ""
+  tls: []
+  adminPaths:
+    - /admin
+
+httpRoute:
+  enabled: false
+  parentRefs: []
+  hostnames: []
+  adminPaths:
+    - /admin

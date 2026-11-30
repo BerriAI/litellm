@@ -80,7 +80,7 @@
 
 | 编号 | 决策点 | 选项 | 推荐与理由 | 影响任务 |
 |---|---|---|---|---|
-| OD-1 | CI 托管位置（路线图对照表第 11 条遗留，设计 §11 未指定） | GitHub Actions、GitLab CI、只交付 xtask 命令 | **GitHub Actions**。C 轨已为 adr_034 落地 `.github/workflows/saml-xmlsec1-crosscheck.yml` 并被接受，仓库主机是 GitHub（PR 模板与 issue 模板都在 `.github/`），再引入第二套 CI 没有收益。所有门禁仍然是可在任何 CI 调用的 `xtask` 命令，工作流只做编排。**路线图要求先向用户确认再落地，所以这条不按推荐直接执行**：Task 1 Step 8 先问用户，确认前 Task 4、6、7、33、42a 不开工 | 4、6、7、33、42a |
+| OD-1 | CI 托管位置（路线图对照表第 11 条遗留，设计 §11 未指定） | GitHub Actions、GitLab CI、只交付 xtask 命令 | **GitHub Actions**。C 轨已为 adr_034 落地 `.github/workflows/saml-xmlsec1-crosscheck.yml` 并被接受，仓库主机是 GitHub（PR 模板与 issue 模板都在 `.github/`），再引入第二套 CI 没有收益。所有门禁仍然是可在任何 CI 调用的 `xtask` 命令，工作流只做编排。**路线图要求先向用户确认再落地，所以这条不按推荐直接执行**：Task 1 Step 8 先问用户，确认前 Task 4、6、7、33、42a 不开工 | 4、6、7、33、42a（2026-11-12 用户裁定"CI later, not now"，五个任务推迟，见 E-OD1-1） |
 | OD-2 | OpenAPI 到 client 类型与方法的生成方式 | (a) `progenitor`（对 3.1 支持不完整）；(b) `typify` 生成 schema 类型，`xtask` 另生成操作表（operationId、方法、路径模板、请求与响应类型名），手写一层泛型调用；(c) 完全自写生成器 | **(b)**。设计要求"生成物纳入版本控制，CI 校验与 OpenAPI 一致"，没有规定工具。(b) 只依赖成熟的类型生成，操作表由本仓库的 xtask 控制，不被 3.1 支持度卡住，方法层手写量小（泛型 `call::<Op>`） | 10 |
 | OD-3 | CLI 退出码表（设计无定义） | 只有 0 与 1；按失败类别区分 | **区分**：0 成功，1 未分类，2 用法错误（clap 默认），3 未登录或令牌失效，4 权限不足（403），5 未找到（404），6 版本冲突或前置条件失败（409、412），7 网络或服务端不可用（含 5xx、429）。脚本与 CI 需要据此分支，且不与 `litellm-server` 的 0 至 4 混用（二者是不同二进制） | 13 |
 | OD-4 | CLI 输出格式（设计无定义） | 只 JSON；`table` 与 `json`；再加 yaml | **`--output table\|json`**，stdout 是 TTY 时默认 `table`，否则 `json`。不做 yaml（无调用方，YAGNI）。`json` 输出是网关响应的原样字段，供 `jq` 使用 | 13 |
@@ -90,7 +90,7 @@
 | OD-8 | 镜像签名与 SBOM | cosign keyless（GitHub OIDC，无长期密钥）；cosign 自管密钥；不签名。SBOM 用 CycloneDX 或 SPDX | **cosign keyless 加 CycloneDX（`syft` 生成镜像 SBOM，`cargo-cyclonedx` 生成源码级 SBOM）**。无长期私钥可泄露，验证者用 `cosign verify` 对照工作流身份。**需用户确认**使用 GitHub 仓库的 OIDC 与 Rekor 公共日志，默认工作流写好但不触发发布 | 33、42 |
 | OD-9 | 对外发布目的地与账号 | crates.io、VS Code Marketplace 与 Open VSX、Terraform Registry（需要 GPG 签名密钥与注册）、Homebrew tap 仓库、OCI registry（镜像与 chart） | **默认只构建，不发布**。每个目的地都需要用户的账号、令牌或密钥，计划只交付"构建出可发布产物 + 发布工作流（`workflow_dispatch`，带 `publish: false` 默认值）+ 发布清单"，实际发布由用户确认后手动触发。`litellm-client` 的 crates.io 发布整体推迟（OD-16），本阶段不跑 `cargo publish`，也不跑其 dry-run | 12、27、30b、41、42a |
 | OD-10 | 变更日志工具（设计只说发布与版本，未指定） | `git-cliff`（按 conventional commits 生成）；自写 `xtask changelog`；手写 | **`git-cliff`**，钉版本并校验 SHA-256，只在 CI 的发布工作流里运行，`cliff.toml` 入库，`CHANGELOG.md` 由发布工作流生成并提交到 Release 说明，不手写。提交信息已是 conventional commits，不重复造工具。需用户确认引入该工具 | 42 |
-| OD-11 | CLI 对非 TLS 的远端 base URL | 允许并警告；拒绝；拒绝但允许显式开关 | **拒绝**非回环主机的 `http://`（`ClientError::InsecureTransport`），回环地址放行以便本地 compose 与测试，判定只认字面 `127.0.0.0/8` 与 `::1`，以及解析结果**全部**为回环的 `localhost`（解析经可注入的 `HostResolver` 在构建时校验，不按主机名字符串放行）。显式开关等于"可被静默关闭 TLS"，违反安全要求 S4。需要明文内网网关的用户在前面放 TLS 终结 | 8、13 |
+| OD-11 | CLI 对非 TLS 的远端 base URL | 允许并警告；拒绝；拒绝但允许显式开关 | **拒绝**非回环主机的 `http://`（`ClientError::InsecureTransport`），回环地址放行以便本地 compose 与测试，判定只认字面 `127.0.0.0/8`、`::1` 与字面名 `localhost`，**不做任何 DNS 解析判定**（解析结果在连接时可变，存在 TOCTOU 与 DNS 重绑定，裁定 E-T8-1，2026-11-12，与 VS Code 扩展的 E-T26-2 一致），其余一律必须 `https://`，`localhost.evil.test` 这类名字被拒绝。显式开关等于"可被静默关闭 TLS"，违反安全要求 S4。需要明文内网网关的用户在前面放 TLS 终结 | 8、13 |
 | OD-12 | 版本号 | 一律 `0.1.0` 到 GA；client 与 API 主版本绑定后 `1.0.0` | **P12 门禁前全部 `0.y.z`**（workspace 当前 `0.1.0`，`publish = false`）。设计规定 client 主版本与 HTTP API 主版本绑定（`/admin/v1` 即主版本 1），因此 GA 发布时 `litellm-client` 为 `1.0.0`，CLI 与 server 同步到 `1.0.0`。`xtask release-check` 断言 client 主版本等于 OpenAPI 路径前缀的主版本 | 12、42 |
 | OD-13 | Windows 目标 | 编译并测试；只编译；不做 | **只编译**（`x86_64-pc-windows-msvc`，CLI 二进制随 Release 发布，设计 §8.27.4 列出），不做运行测试，因为没有 Windows 环境，登记欠账 P11-G8。keyring 用 `windows-native` | 42 |
 | OD-14 | AWS 与 GCP 部署模块的计算目标（设计 §8.27.3 只说保留旧模块的托管 PG、Redis、负载均衡、IAM 与 secret） | AWS：ECS Fargate 或 EKS。GCP：Cloud Run 或 GKE | **ECS Fargate 与 GKE（待 Task 40 核对后可改）**。ECS 的 `stopTimeout` 上限与 Cloud Run 的终止宽限都必须以官方文档核对并引用来源与核对日期，据评审 Cloud Run 终止宽限约 10 秒且不可配置（**未实证**），而最坏关停约 100 秒（默认值）无法覆盖。Task 39、40 先核对再定：Fargate 上限不足则 AWS 改 EKS（用 Helm chart，不另写模块）或在 README 明确降级并拒绝超限组合；Cloud Run 不成立则 GCP 改 GKE（同样用 Helm chart）或明确降级。不得在未核对时把默认值写成"足够" | 39、40 |
@@ -220,6 +220,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 ### Task 4: 依赖审计工具与 CVSS 4.0 公告（承接 P6 Task 33 登记项）
 
+**状态（2026-11-12）：用户裁定"CI later, not now"，本任务推迟，不开工。不创建 `.github/workflows` 与任何 CI 配置，门禁只以 `xtask` 命令存在。见 E-OD1-1。**
+
 **Files:**
 - Modify: `deny.toml`（C 轨合入后存在）
 - Create: `.github/workflows/supply-chain.yml`
@@ -262,6 +264,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 ### Task 6: workspace 级 Linux 原生构建验证与 CI 主工作流（P6 Task 21 的 CI 欠账）
 
+**状态（2026-11-12）：用户裁定"CI later, not now"，本任务推迟，不开工。不创建 `.github/workflows` 与任何 CI 配置，门禁只以 `xtask` 命令存在。见 E-OD1-1。**
+
 **Files:**
 - Create: `.github/workflows/ci-linux.yml`
 - Modify: `tests/test_suite/src/live.rs`（新增 `require_tools`）
@@ -281,6 +285,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 ---
 
 ### Task 7: xmlsec1 交叉验证作业落地与供应链修正
+
+**状态（2026-11-12）：用户裁定"CI later, not now"，本任务推迟，不开工。不创建 `.github/workflows` 与任何 CI 配置，门禁只以 `xtask` 命令存在。见 E-OD1-1。**
 
 **Files:**
 - Modify: `.github/workflows/saml-xmlsec1-crosscheck.yml`（C 轨合入后存在）
@@ -312,9 +318,9 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
   - `litellm_client::Auth::{None, Bearer(litellm_util::secret::SecretValue)}`
   - `litellm_client::ClientError`（`thiserror`）：`InsecureTransport { host: String }`、`InvalidCaBundle`、`Transport(String)`（不含 URL 查询与头，防泄露）、`Unauthenticated`、`Forbidden`、`NotFound`、`VersionConflict`、`PreconditionFailed`、`RateLimited { retry_after: Option<Duration> }`、`Server { status: u16 }`、`Api(ApiError)`、`Decode { path: String }`（只报字段路径，不回显取值）
   - `ApiError { status: u16, code: String, message: String, request_id: Option<String> }`，字段映射以 Task 1 记录的 P10 信封为准
-- 规则：`build()` 在 base URL 为 `http://` 且主机不是回环（`127.0.0.1`、`::1`、`localhost`）时返回 `InsecureTransport`（OD-11），主机判定经 `trait HostResolver { fn resolve(&self, host: &str) -> Vec<IpAddr>; }`（新增，默认实现用 `std::net::ToSocketAddrs`，测试注入固定实现，不用 monkeypatch）。crate 内**唯一**构建 `reqwest::Client` 的位置是 `builder.rs`。`crates/client/clippy.toml` 是 crate 级配置，**逐条复制**根 `clippy.toml` 中 TLS 相关的 `disallowed-methods`（`danger_accept_invalid_certs`、`tls_danger_accept_invalid_certs`、`tls_danger_accept_invalid_hostnames`、`use_preconfigured_tls`、`tls_backend_preconfigured`）并只去掉 `Client::new`、`Client::builder`、`Client`、`ClientBuilder` 的构建禁令（crate 级 clippy.toml 会完全替代根配置，所以必须复制）。
+- 规则：`build()` 在 base URL 为 `http://` 且主机不是回环（`127.0.0.1`、`::1`、`localhost`）时返回 `InsecureTransport`（OD-11），主机判定只认字面量：`127.0.0.0/8`、`::1` 与字面名 `localhost`，不做 DNS 解析判定，所以没有 `HostResolver`（E-T8-1，2026-11-12，用户裁定适用于 client 与 CLI，CLI 的 base URL 校验复用 client 的同一判定函数）。crate 内**唯一**构建 `reqwest::Client` 的位置是 `builder.rs`。`crates/client/clippy.toml` 是 crate 级配置，**逐条复制**根 `clippy.toml` 中 TLS 相关的 `disallowed-methods`（`danger_accept_invalid_certs`、`tls_danger_accept_invalid_certs`、`tls_danger_accept_invalid_hostnames`、`use_preconfigured_tls`、`tls_backend_preconfigured`）并只去掉 `Client::new`、`Client::builder`、`Client`、`ClientBuilder` 的构建禁令（crate 级 clippy.toml 会完全替代根配置，所以必须复制）。
 
-- [ ] **Step 1: 写失败测试**：`client::tls::invalid_certificate_fails_regardless_of_env_and_options`（行为测试：对自签证书的本地 TLS 服务，在设置 `LITELLM_INSECURE=1`、`SSL_CERT_FILE` 指向无关文件等环境下 `build()` 后请求仍以 `Transport` 失败，不做源码关键字扫描，因为 `InsecureTransport` 这类命名会误伤）、`client::tls::ca_bundle_adds_trust_and_wrong_ca_still_fails`（`ServerProcess` 无 TLS，故改用测试内以 `rcgen` 一类 dev 依赖生成自签证书的本地 TLS 回显服务，一例信任其 CA 成功、一例不提供 CA 失败，另一例提供不相关 CA 仍失败；dev 依赖选型写入提交正文）、`client::transport::plain_http_to_non_loopback_is_refused`（`http://example.test` 返回 `InsecureTransport`，`http://127.0.0.1:1` 与 `http://[::1]:1` 通过构建，`http://localhost:1` 仅当注入的 `HostResolver` 返回的全部地址为回环时通过，返回含非回环地址时拒绝）、`xtask::client_clippy::tls_bans_survive_the_crate_override`（解析根与 `crates/client/clippy.toml`，断言根配置中每个含 `TLS verification must stay on` 的条目在 crate 配置里仍存在）、`xtask::deps::client_depends_only_on_util_and_protocol`（对真实 `cargo metadata` 跑 `CrateGraph::from_metadata` 加 `check`，断言无违规）。
+- [ ] **Step 1: 写失败测试**：`client::tls::invalid_certificate_fails_regardless_of_env_and_options`（行为测试：对自签证书的本地 TLS 服务，在设置 `LITELLM_INSECURE=1`、`SSL_CERT_FILE` 指向无关文件等环境下 `build()` 后请求仍以 `Transport` 失败，不做源码关键字扫描，因为 `InsecureTransport` 这类命名会误伤）、`client::tls::ca_bundle_adds_trust_and_wrong_ca_still_fails`（`ServerProcess` 无 TLS，故改用测试内以 `rcgen` 一类 dev 依赖生成自签证书的本地 TLS 回显服务，一例信任其 CA 成功、一例不提供 CA 失败，另一例提供不相关 CA 仍失败；dev 依赖选型写入提交正文）、`client::transport::plain_http_to_non_loopback_is_refused`（`http://example.test` 返回 `InsecureTransport`，`http://127.0.0.1:1` 与 `http://[::1]:1` 通过构建，`http://localhost:1` 与 `http://127.0.0.2:1` 通过，`http://localhost.evil.test:1` 被拒绝，且用例断言构建过程不发起任何 DNS 解析）、`xtask::client_clippy::tls_bans_survive_the_crate_override`（解析根与 `crates/client/clippy.toml`，断言根配置中每个含 `TLS verification must stay on` 的条目在 crate 配置里仍存在）、`xtask::deps::client_depends_only_on_util_and_protocol`（对真实 `cargo metadata` 跑 `CrateGraph::from_metadata` 加 `check`，断言无违规）。
 - [ ] **Step 2: 红灯**：`cargo check -p litellm-test-suite --tests` 失败。
 - [ ] **Step 3: 实现** crate 骨架、`ClientBuilder::build`（reqwest 的 `rustls-tls-native-roots`，仅追加 `add_root_certificate`，禁用重定向到不同 origin 时携带 `Authorization`：自定义 redirect policy 对跨 origin 重定向直接停止）、`ClientError` 与状态码映射。
 - [ ] **Step 4: 过滤测试** `client:: xtask::client_clippy xtask::deps`，并跑 `cargo clippy --profile release-fast -p litellm-client -- -D warnings` 与 `xtask deps`，期望全部通过。
@@ -696,6 +702,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 ### Task 33: 镜像流水线（多架构、SBOM、扫描、签名）
 
+**状态（2026-11-12）：用户裁定"CI later, not now"，本任务推迟，不开工。不创建 `.github/workflows` 与任何 CI 配置，门禁只以 `xtask` 命令存在。见 E-OD1-1。**
+
 **Files:** Create: `.github/workflows/image.yml`；Test: `tests/test_suite/suite/deploy/ci.rs`（追加）
 
 **Interfaces:**
@@ -768,6 +776,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 ### Task 38: docker compose 快速开始
 
+**状态（2026-11-12）：部分完成，文件已写并做了 YAML 解析与 `check-config` 核对，未运行，Rust 用例与真实 `compose up` 待办，见 E-T38-1。**
+
 **Files:** Create: `deploy/compose/{compose.yaml, .env.example, otel-collector.yaml, README.md}`；Test: `tests/test_suite/suite/deploy/compose.rs`
 
 **Interfaces:**
@@ -780,6 +790,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 ### Task 39: 部署用 Terraform 模块（AWS）
 
+**状态（2026-11-12）：部分完成，模块已写，未经 `terraform validate`，Rust 用例与 live 验证待办，见 E-T39-1。**
+
 **Files:** Create: `deploy/terraform/aws/{main.tf, variables.tf, outputs.tf, versions.tf, README.md, modules/...}`；Test: `tests/test_suite/suite/deploy/terraform_modules.rs`
 
 **Interfaces:**
@@ -791,6 +803,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 ---
 
 ### Task 40: 部署用 Terraform 模块（GCP）
+
+**状态（2026-11-12）：部分完成，Step 0 已核对并改为 GKE，模块已写，未经 `terraform validate`，外部负载均衡与 db-init 依赖 Task 36，见 E-T40-1。**
 
 **Files:** Create: `deploy/terraform/gcp/{main.tf, variables.tf, outputs.tf, versions.tf, README.md}`；Test: `tests/test_suite/suite/deploy/terraform_modules.rs`（追加）
 
@@ -814,6 +828,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 ---
 
 ### Task 42a: 发布工作流与可复现构建
+
+**状态（2026-11-12）：用户裁定"CI later, not now"，本任务推迟，不开工。不创建 `.github/workflows` 与任何 CI 配置，门禁只以 `xtask` 命令存在。见 E-OD1-1。**
 
 **Files:** Create: `.github/workflows/release.yml`；Test: `tests/test_suite/suite/deploy/release.rs`
 
@@ -1000,7 +1016,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 核对范围：设计 §2.2（两条）、§2.4（镜像行）、§5.1 与 §5.2 中与 client、cli、`clients/`、`deploy/` 相关的行、§8.27.1（定位、依赖规则、存储、命令表 17 行、`autoroute` 不对等、CLI 授权服务器）、§8.27.2、§8.27.3（provider 与部署模块）、§8.27.4（镜像、Schema 初始化、Helm、Homebrew、发布）、§16.1 第 6 与第 8 项、附录 A.4 全部 25 行、A.4.1；路线图 P11 节及 P3、P6 计划登记给 P11 的转来项；`adr_013`、`adr_034`。
 
-结论：正向与反向各有一处需要说明，处理后无遗漏、无超范围。**[不匹配] 设计 §8.27.1 存储用 Secret Service ↔ 任务 14 只用 keyutils**：musl 静态发布与 D-Bus 冲突，按 OD-5 收窄，需写回设计，任务 43 承担。**[不匹配] 设计 §8.27.4 未列 `healthcheck` 与 `drain` 子命令 ↔ 任务 3**：distroless 无 shell 与 curl，compose 的 exec 健康检查与 preStop 带 secret 都做不到，按 OD-6 新增，被否决时任务 3 删除，任务 32、35、38 的相关项按各自分支处理。**[不匹配] 设计 §8.27.3 要求 testcontainers ↔ 任务 31 默认 `ServerProcess`**：按 OD-7 处理，testcontainers 变体保留为 live 用例。**[不匹配] 设计 §2.2 要求内部 crate 全部 `publish = false` ↔ 任务 12 的 client 依赖 `litellm-protocol` 与 `litellm-util`**：发布依赖链冲突，计划不自行裁定，默认只做 dry-run 并把冲突作为需用户确认项（OD-9 子项）。其余条目一一对应。A.4 中管理 UI（`console/`）与"版本更新检查、博客 feed"两行归 P10，不在本计划范围，已在表中注明。路线图对照表第 11 条（CI 托管位置）由 OD-1 处理，用户确认前按推荐执行。
+结论：正向与反向各有一处需要说明，处理后无遗漏、无超范围。**[不匹配] 设计 §8.27.1 存储用 Secret Service ↔ 任务 14 只用 keyutils**：musl 静态发布与 D-Bus 冲突，按 OD-5 收窄，需写回设计，任务 43 承担。**[不匹配] 设计 §8.27.4 未列 `healthcheck` 与 `drain` 子命令 ↔ 任务 3**：distroless 无 shell 与 curl，compose 的 exec 健康检查与 preStop 带 secret 都做不到，按 OD-6 新增，被否决时任务 3 删除，任务 32、35、38 的相关项按各自分支处理。**[不匹配] 设计 §8.27.3 要求 testcontainers ↔ 任务 31 默认 `ServerProcess`**：按 OD-7 处理，testcontainers 变体保留为 live 用例。**[不匹配] 设计 §2.2 要求内部 crate 全部 `publish = false` ↔ 任务 12 的 client 依赖 `litellm-protocol` 与 `litellm-util`**：发布依赖链冲突，计划不自行裁定，默认只做 dry-run 并把冲突作为需用户确认项（OD-9 子项）。其余条目一一对应。A.4 中管理 UI（`console/`）与"版本更新检查、博客 feed"两行归 P10，不在本计划范围，已在表中注明。路线图对照表第 11 条（CI 托管位置）由 OD-1 处理。2026-11-12 用户裁定 CI 后做（E-OD1-1），对照表中归属 Task 4、6、7、33、42a 的行（S11、依赖审计、CI 主工作流、xmlsec1 作业、镜像流水线、发布工作流）在本阶段推迟，不算遗漏，也不算超范围。
 
 ## 执行期回写
 
@@ -1008,7 +1024,17 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 | 编号 | 裁定 | 来源 | 影响任务 |
 |---|---|---|---|
-| 无 | 无 | 无 | 无 |
+| E-T5-1 | crypto provider：CLI 与 client 强制只用 `ring`（依赖图用例留给 Task 13）。server 本阶段保留 `ring` 与 `aws-lc` 并存。`aws-lc-sys` 的来源只有 `infra-cloud-auth` 下的两条：`aws-config` 默认 HTTPS 客户端（`aws-smithy-http-client` 的 `rustls-aws-lc`）与 `azure_core -> typespec_client_core -> reqwest 0.13.5` 的 `rustls`（固定 `__rustls-aws-lc-rs`）。`quinn-proto` 不是来源。收敛 server 需改 `infra-cloud-auth` 的 HTTP 客户端注入并编译验证，Task 5 的"收敛则改特性并 `cargo check`"分支未执行 | `docs/adrs/adr_043_single_crypto_provider.md`，`cargo tree --offline --locked` 实测（2026-11-12） | 5、13、42a |
+| E-T26-1 | VS Code 扩展的测试用 Node 26 的原生类型剥离直接运行 `.ts`（`node --test test/*.test.ts`，无需 `tsc`、无需 `npm ci`），所以 `client::vscode::node_unit_tests_pass` 的联网门控只作用于 `typecheck` 与 `build`，不作用于 `node --test`。`parseModelList` 返回 `{models, dropped}` 以同时满足"返回条目"与"丢弃并计数"。`x_litellm.capabilities` 的键名设计未定义，暂按 §8.8 目录字段名 `supports_vision`、`supports_function_calling` 读取，待 P3、P10 的 `/v1/models` 生产者落地后核对。API key 只经 `litellm.setApiKey` 命令写入 `SecretStorage`，设置项只有 `litellm.baseUrl`。reasoning effort 的选择入口沿用旧扩展的 `configurationSchema` 与 `modelConfiguration`（旧扩展以 `vscode.proposed.d.ts` 声明，稳定版类型未含），是否依赖该提案 API 待用户确认。`package-lock.json` 的四个条目取自 `main:vscode-extension/package-lock.json`（真实 `integrity`），未经 `npm ci` 验证 | `clients/vscode/`，`main:vscode-extension/src/{models,provider}.ts` | 26、27 |
+| E-T26-2 | 安全评审后修订 Task 26：`litellm.baseUrl` 声明 `scope: application` 与 `untrustedWorkspaces.restrictedConfigurations`，读取只取 `globalValue ?? defaultValue`，工作区值不被使用。存储的 key 与其输入时的 origin 绑定（`SecretStorage` 内为 `{origin, key}` JSON），origin 变化后不放行并要求重新设置。明文 http 只允许 `127.0.0.0/8`、`::1` 与字面名 `localhost`，不做 DNS 解析判定（TOCTOU，DNS 重绑定），因此扩展不再有 `HostResolver`，这收紧了 OD-11 的"解析结果全部回环"口径。Task 8 的 client 与 CLI 是否同样改为只认字面量，待用户确认（OD-11 原文用可注入解析器） | 控制方转来的安全评审 | 8、13、26 |
+| E-T35-1 | Task 35 的 chart 基础。Step 0 核对：示例配置无新增必需键，`[license] import_secret_ref` 可选，故 `secrets.license` 注入环境变量 `LITELLM_LICENSE`（名称由 chart 定义，计划与示例配置均未给出，待确认）。`config.bootstrap` 是 SSOT 的 TOML 原文，`server.listenPort`、`shutdownGrace`、`drainTimeout`、`postgres.closeTimeout` 与它重复，故模板用正则断言两者一致，不一致 `fail`；bootstrap 引用了某 `LITELLM_*` 而对应 secret 未设时 `fail`，`drain.enabled` 要求 bootstrap 含 `drain_token` 引用。`image.digest` 的 schema 为严格 `sha256:` 格式，默认空值使无覆盖的渲染失败（fail closed），`ci/test-values.yaml` 补全。`role` 枚举暂为 `all`。默认值 `replicaCount: 2`、资源 requests 500m 与 512Mi、limits 2 与 1Gi、secret 键名（`pg-url` 等）是未经基准的选择，计划未给，P12 基准前待确认。preStop 的 `drain` 子命令与 `/litellm-server` 路径依赖 Task 3 与 Task 32，目前不存在 | `deploy/helm/litellm/`，`config/litellm.example.toml`，`crates/server/src/config.rs` | 35、36、37 |
+| E-OD1-1 | CI 托管位置：用户裁定"CI later, not now"（2026-11-12）。Task 4、6、7、33、42a 推迟，不创建 `.github/workflows` 与任何 CI 配置，门禁只以 `xtask` 命令存在。S11 的扫描器与 `deploy::ci` 用例随这些任务推迟，不在本阶段验收。Task 43 把它们登记为推迟项而不是欠账，OD-1 的"先问用户"检查点视为已关闭 | 用户裁定，2026-11-12 | 4、6、7、33、42a、43 |
+| E-T8-1 | 字面量回环规则适用于 client 与 CLI：`127.0.0.0/8`、`::1`、字面名 `localhost` 放行明文 http，其余一律 https，不做 DNS 解析判定，没有 `HostResolver`。OD-11 与 Task 8 的文字已改，Rust 代码在 Task 8 落地。这收紧了 E-T26-2 提出的问题，也让 S4 的行为测试不依赖解析器注入 | 用户裁定，2026-11-12 | 8、13 |
+| E-T26-3 | `x_litellm.capabilities` 的键名已按代码核对：生产者 `crates/app/src/inference/models.rs` 的 `XLitellm.capabilities` 是 `Vec<String>`，值来自 `crates/domain/src/cost/catalog.rs` 的 `supports`（目录里为 `true` 的 `supports_*` 字段去掉前缀），所以线上形态是 `["vision","function_calling",...]`，不是 E-T26-1 假设的 `supports_vision` 键。`crates/protocol/src/models.rs` 的 `LitellmModelInfo.capabilities` 却声明为 `BTreeMap<String, bool>`，两者不一致（见 protocol 与 app 的待裁定项，不在本任务改）。扩展同时接受名称数组与布尔映射，去掉 `supports_` 前缀，取 `vision` 与 `function_calling`。`npm ci --ignore-scripts` 在 `clients/vscode` 成功（4 个包，lockfile 的 integrity 全部通过，无需改 lockfile），`tsc --noEmit` 首次失败：`verbatimModuleSyntax` 与 CommonJS 输出冲突，`findLast` 与 `Promise.withResolvers` 缺 `lib`。修正为去掉 `verbatimModuleSyntax`、`lib` 取 `ES2024`，`tsc --noEmit` 通过，`tsc --noEmit false` 产出 CommonJS，`node --test` 13 个通过 | `clients/vscode/`，上述 crates 只读核对，2026-11-12 | 26、27、43 |
+| E-T35-2 | Helm 默认值 `replicaCount: 2`、requests `500m` 与 `512Mi`、limits `2` 与 `1Gi`、secret 键名与 `LITELLM_LICENSE` 环境变量名暂定接受，待 P12 基准后复核，在此之前标记为 provisional | 用户裁定，2026-11-12 | 35、36 |
+| E-T38-1 | Task 38 的 compose。引导 TOML 以 compose `configs` 的 `content` 内联，不增文件（需要 Compose 2.23.1 或更新）。网关端口绑定 `127.0.0.1:4000`（比计划的"只发布 4000"更严）。`.env.example` 的值全部留空并写生成命令，compose 以 `${VAR:?}` 在空值时拒绝启动，比占位文本更强。新增 `stop_grace_period: 150s`（最坏关停 100 秒，开启 drain 为 130 秒，compose 默认 10 秒会在优雅停机中途 SIGKILL）。otel-collector 只带 OTLP 接收与 debug 导出，因 `config.rs` 尚无 `[telemetry.otlp]`，服务端暂不外送。postgres 与 redis 默认主版本标签，摘要钉死未做（离线无法解析）。栈的启动依赖 Task 2、3、32，目前均不存在 | `deploy/compose/` | 38、2、3、32 |
+| E-T39-1 | Task 39 的 AWS 模块。Fargate `stopTimeout` 取值 2 至 120 秒、默认 30、需 Linux 平台 1.3.0 以上（Amazon ECS API 参考 ContainerDefinition，2026-11-12 核对），默认最坏关停 100 秒可容纳，开启 drain 的默认值 130 秒超限，由变量校验拒绝，故 OD-14 保持 ECS Fargate，超过 120 秒的需求走 EKS 加 Helm。数据库用 RDS PostgreSQL Multi-AZ DB 集群（AWS 文档称半同步，至少一个 reader 确认）而不是设计原文的 Aurora，该集群能否通过网关的 `synchronous_standby_names` 与 `pg_stat_replication` 探针未实证，需 live 验证，不通过则 `sync_replication_unavailable` 且保持未就绪（fail closed）。`pg_monitor` 无法由 Terraform 授予，README 给出 SQL。Fargate 无配置文件机制且镜像无 shell，用摘要钉死的 config-writer 边车把引导 TOML 写入共享卷。Terraform 与 AWS provider 的 schema 未验证（无 terraform），Rust 静态用例与 `terraform_validate_passes` 待办（P11-G5） | `deploy/terraform/aws/`，AWS 文档 | 39、43 |
+| E-T40-1 | Task 40 的 Step 0 核对结论（2026-11-12）：Cloud Run 容器契约写明 SIGTERM 后有"10 second period"，未说明可配置，service YAML 参考无任何终止宽限字段，无法覆盖默认最坏关停 100 秒，故不写 Cloud Run 模块，OD-14 的 GCP 目标定为 GKE Autopilot，模块用 `helm_release` 调用 Helm chart，不写 K8s 清单。`termination_grace_period_seconds` 由变量校验对照最坏关停公式，GKE 自身的上限未核对。Cloud SQL HA 的文档称写入同步复制到两个可用区磁盘后才提交，备库是否出现在 `pg_stat_replication` 文档未说明，网关探针能否通过未实证（与 E-T39-1 同一风险，fail closed）。外部 HTTPS 负载均衡未做（chart 在 Task 36 前无 Ingress，裸 `LoadBalancer` 会明文暴露，`service_type` 只允许 `ClusterIP` 与 `NodePort`），db-init 一次性任务依赖 Task 36 的 chart Job，之前由操作者手动执行，网关数据库角色与 `pg_monitor` 授权需手动。Terraform 与 provider schema 未验证，Rust 用例与 live 验证待办（P11-G5） | `deploy/terraform/gcp/`，Google Cloud 文档 | 40、36、43 |
 
 ## 匹配性审查与修订记录
 

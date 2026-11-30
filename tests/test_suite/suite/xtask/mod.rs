@@ -6,6 +6,7 @@ mod gen_guardrails;
 mod gen_integrations;
 mod guardrail_manifest;
 mod license;
+pub(crate) mod release_check;
 mod replay;
 mod single_api_authenticator;
 mod zero_python;

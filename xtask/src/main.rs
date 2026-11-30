@@ -18,6 +18,7 @@ use xtask::license_keys::{
     LicenseKeysError, SIGN_USAGE, SignArgs, VERIFY_USAGE, VerifyArgs, check as check_license_keys,
     pin_from_env, sign as sign_license_file, verify as verify_license_file,
 };
+use xtask::release_check::{fill_formula, parse_checksums, verify_formula};
 use xtask::replay::{
     DEFAULT_FIXTURES, ImportArgs, exit_code as scan_exit_code, import as replay_import,
     parse_flags, scan as replay_scan,
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         Some("k6-quantiles") => k6_quantiles_command(args.get(1..).unwrap_or_default()),
         Some("license") => license_command(args.get(1..).unwrap_or_default()),
         Some("license-keys") => license_keys_command(args.get(1..).unwrap_or_default()),
+        Some("release-check") => release_check_command(args.get(1..).unwrap_or_default()),
         Some(name) => {
             eprintln!("xtask: unknown subcommand `{name}`");
             ExitCode::from(2)
@@ -361,6 +363,67 @@ fn license_verify(args: &[String]) -> Result<(), LicenseKeysError> {
         verified.purpose, verified.key_id
     );
     Ok(())
+}
+
+const FORMULA_TEMPLATE: &str = "deploy/homebrew/litellm.rb";
+const RELEASE_FORMULA_USAGE: &str = "usage: xtask release-check formula --version <v> --checksums <file> (--out <file> [--template <file>] | --verify <file>)";
+
+fn release_check_command(args: &[String]) -> ExitCode {
+    let Some((_, flags)) = args.split_first().filter(|(sub, _)| *sub == "formula") else {
+        eprintln!("{RELEASE_FORMULA_USAGE}");
+        return ExitCode::from(2);
+    };
+    let Ok(mut parsed) = parse_flags(
+        flags,
+        &["version", "checksums", "template", "out", "verify"],
+    ) else {
+        eprintln!("{RELEASE_FORMULA_USAGE}");
+        return ExitCode::from(2);
+    };
+    let (Some(version), Some(checksums)) = (parsed.remove("version"), parsed.remove("checksums"))
+    else {
+        eprintln!("{RELEASE_FORMULA_USAGE}");
+        return ExitCode::from(2);
+    };
+    match (
+        parsed.remove("out"),
+        parsed.remove("verify"),
+        parsed.remove("template"),
+    ) {
+        (Some(out), None, template) => finish(
+            "release-check",
+            run_formula_fill(&version, &checksums, template, &out),
+        ),
+        (None, Some(formula), None) => finish(
+            "release-check",
+            run_formula_verify(&version, &checksums, &formula),
+        ),
+        _ => {
+            eprintln!("{RELEASE_FORMULA_USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_formula_fill(
+    version: &str,
+    checksums: &str,
+    template: Option<String>,
+    out: &str,
+) -> Result<(), XtaskError> {
+    let template = match template {
+        Some(path) => path.into(),
+        None => workspace_root()?.join(FORMULA_TEMPLATE),
+    };
+    let checksums = parse_checksums(&std::fs::read_to_string(checksums)?)?;
+    let filled = fill_formula(&std::fs::read_to_string(template)?, version, &checksums)?;
+    std::fs::write(out, filled)?;
+    Ok(())
+}
+
+fn run_formula_verify(version: &str, checksums: &str, formula: &str) -> Result<(), XtaskError> {
+    let checksums = parse_checksums(&std::fs::read_to_string(checksums)?)?;
+    verify_formula(&std::fs::read_to_string(formula)?, version, &checksums)
 }
 
 fn license_keys_command(flags: &[String]) -> ExitCode {
