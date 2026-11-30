@@ -3756,13 +3756,15 @@ class PrometheusLogger(CustomLogger):
     ) -> None:
         """Read router usage for dimensions with no remaining count attached to the response."""
         try:
-            hidden_params: Final = standard_logging_payload.get("hidden_params")
-            additional_headers: Final = (hidden_params.get("additional_headers") if hidden_params else None) or {}
+            hidden_params: Final[Mapping[str, object]] = standard_logging_payload.get("hidden_params") or {}
+            additional_headers: Final = _ADDITIONAL_HEADERS.validate_python(
+                hidden_params.get("additional_headers") or {}
+            )
             already_have_tokens: Final = additional_headers.get("x_ratelimit_remaining_tokens") is not None or (
-                hidden_params is not None and hidden_params.get("router_remaining_tokens") is not None
+                hidden_params.get("router_remaining_tokens") is not None
             )
             already_have_requests: Final = additional_headers.get("x_ratelimit_remaining_requests") is not None or (
-                hidden_params is not None and hidden_params.get("router_remaining_requests") is not None
+                hidden_params.get("router_remaining_requests") is not None
             )
             if already_have_tokens and already_have_requests:
                 return
@@ -3856,7 +3858,7 @@ class PrometheusLogger(CustomLogger):
                     model_group=enum_values.model_group,
                 )
 
-            hidden_params: Final = standard_logging_payload["hidden_params"]
+            hidden_params: Final = _LOGGED_FIELDS.validate_python(standard_logging_payload["hidden_params"])
             additional_headers: Final = _ADDITIONAL_HEADERS.validate_python(hidden_params["additional_headers"] or {})
 
             if litellm_overhead_time_ms := standard_logging_payload["hidden_params"].get("litellm_overhead_time_ms"):
@@ -3877,7 +3879,7 @@ class PrometheusLogger(CustomLogger):
 
             router_requests: Final = hidden_params.get("router_remaining_requests")
             router_tokens: Final = hidden_params.get("router_remaining_tokens")
-            for metric, gauge, value in (
+            remaining_metrics: Final[tuple[tuple[DEFINED_PROMETHEUS_METRICS, _MetricLike[Gauge], object], ...]] = (
                 (
                     "litellm_remaining_requests_metric",
                     self.litellm_remaining_requests_metric,
@@ -3894,7 +3896,8 @@ class PrometheusLogger(CustomLogger):
                     router_requests,
                 ),
                 ("litellm_router_remaining_tokens_metric", self.litellm_router_remaining_tokens_metric, router_tokens),
-            ):
+            )
+            for metric, gauge, value in remaining_metrics:
                 if (reading := _gauge_reading_or_none(value)) is not None:
                     _labels = prometheus_label_factory(
                         supported_enum_labels=self.get_labels_for_metric(metric),
