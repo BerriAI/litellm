@@ -1,7 +1,6 @@
 import itertools
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date
 from typing import Final
 
 from langchain_core.language_models import BaseChatModel
@@ -11,7 +10,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from sdk_watch.github import GitHub, PullRequest
 from sdk_watch.triage import Finding
 
-BOT_LOGIN: Final = "github-actions[bot]"
 BODY_CHARS: Final = 2000
 
 MATCH_PROMPT: Final = """You check whether a LiteLLM pull request already makes a change that a provider SDK release \
@@ -34,18 +32,12 @@ class MatchVerdict(BaseModel):
     pr_url: str | None = Field(description="URL of the pull request that already makes this change, or null")
 
 
-def could_cover(pr: PullRequest, released: date) -> bool:
-    if pr.state == "open":
-        return True
-    if pr.merged_at is not None:
-        return pr.merged_at.date() >= released
-    return pr.author == BOT_LOGIN
-
-
 def candidate_queries(finding: Finding) -> tuple[str, ...]:
     release: Final = finding.candidate.release
     by_bot: Final = f'author:app/github-actions in:body "{finding.candidate.sdk.name} {release.version}"'
-    return (by_bot, *(f'in:title "{term}"' for term in finding.change.search_terms))
+    states: Final = ("is:open", f"is:merged merged:>={release.released.isoformat()}")
+    by_title: Final = itertools.product(finding.change.search_terms, states)
+    return (by_bot, *(f'{state} in:title "{term}"' for term, state in by_title))
 
 
 def already_handled(github: GitHub, judge: Judge, finding: Finding) -> Match | None:
@@ -54,9 +46,8 @@ def already_handled(github: GitHub, judge: Judge, finding: Finding) -> Match | N
     on_branch: Final = github.branch_prs(finding.branch)
     if on_branch:
         return _match(on_branch[0])
-    released: Final = finding.candidate.release.released
     found: Final = itertools.chain.from_iterable(map(github.search_prs, candidate_queries(finding)))
-    candidates: Final = tuple({pr.html_url: pr for pr in found if could_cover(pr, released)}.values())
+    candidates: Final = tuple({pr.html_url: pr for pr in found}.values())
     if not candidates:
         return None
     chosen: Final = judge(finding, candidates)

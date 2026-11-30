@@ -226,7 +226,7 @@ jobs:
 
       - name: Stop whatever the agent's code left running
         if: always()
-        run: sudo -n -u sdkwatch-tests -- kill -KILL -1 || true
+        run: sudo -n -u sdkwatch-tests -- kill -KILL -- -1 || true
 
       - name: Save this run's history for the next scheduled run
         if: always() && github.event_name == 'schedule'
@@ -336,7 +336,7 @@ jobs:
 
       - name: Stop whatever the agent's code left running
         if: always()
-        run: sudo -n -u sdkwatch-tests -- kill -KILL -1 || true
+        run: sudo -n -u sdkwatch-tests -- kill -KILL -- -1 || true
 
       - name: Upload the recordings
         uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1

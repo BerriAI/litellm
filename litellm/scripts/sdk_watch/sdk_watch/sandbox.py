@@ -48,7 +48,7 @@ def _stop_everything(process: subprocess.Popen[bytes], user: str | None) -> None
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
     else:
-        subprocess.run(("sudo", "-n", "-u", user, "--", "kill", "-KILL", "-1"), check=False)
+        subprocess.run(("sudo", "-n", "-u", user, "--", "kill", "-KILL", "--", "-1"), check=False)
     process.wait()
 
 

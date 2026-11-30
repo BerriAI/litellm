@@ -53,6 +53,25 @@ def test_a_run_as_the_test_user_starts_in_its_home_and_cannot_read_the_callers_e
     assert run == Finished(exit_code=0, output=f"{home}\n{TEST_USER}\nsealed\n")
 
 
+def still_running(pid: str) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+    except FileNotFoundError:
+        return False
+
+
+@pytest.mark.skipif(TEST_USER is None, reason="set SDK_WATCH_TEST_USER to a user this process may sudo to")
+def test_a_background_process_the_test_user_leaves_behind_is_killed_when_the_run_ends() -> None:
+    assert TEST_USER is not None
+    home = Path(pwd.getpwnam(TEST_USER).pw_dir)
+    leave_a_sleeper = "setsid sleep 300 < /dev/null > /dev/null 2>&1 & echo $!"
+
+    run = run_captured(("sh", "-c", leave_a_sleeper), home, TEST_USER, 30)
+
+    assert isinstance(run, Finished)
+    assert not still_running(run.output.strip())
+
+
 @pytest.mark.skipif(TEST_USER is None, reason="set SDK_WATCH_TEST_USER to a user this process may sudo to")
 def test_two_runs_as_the_test_user_at_once_both_finish() -> None:
     assert TEST_USER is not None
