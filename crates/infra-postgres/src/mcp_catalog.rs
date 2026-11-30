@@ -1459,4 +1459,45 @@ impl litellm_ports::mcp_catalog::ToolPolicySource for PgMcpCatalogRepo {
             row.policy.as_deref().map(policy_of).transpose()
         })
     }
+
+    fn denied<'a>(
+        &'a self,
+        servers: &'a [McpServerId],
+        key: Option<ApiKeyId>,
+        team: TeamId,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<BTreeSet<(McpServerId, String)>, CatalogRepoError>,
+    > {
+        Box::pin(async move {
+            let ids: Vec<Uuid> = servers.iter().map(|id| to_uuid(id.ulid())).collect();
+            let rows = sqlx::query!(
+                r#"SELECT m.server_id AS "server_id!", m.tool_name AS "tool_name!", COALESCE(
+                       (SELECT o.policy FROM tool_policy_overrides o
+                         WHERE o.tool_id = t.id AND o.key_id = $2),
+                       (SELECT o.policy FROM tool_policy_overrides o
+                         WHERE o.tool_id = t.id AND o.team_id = $3),
+                       (SELECT p.policy FROM tool_policies p WHERE p.tool_id = t.id)
+                   ) AS "policy?"
+                     FROM tools t JOIN mcp_tools m ON m.id = t.mcp_tool_id
+                    WHERE m.server_id = ANY($1)"#,
+                &ids,
+                key.map(|id| to_uuid(id.ulid())),
+                to_uuid(team.ulid()),
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+            let mut denied = BTreeSet::new();
+            for row in rows {
+                let Some(policy) = row.policy.as_deref() else {
+                    continue;
+                };
+                if policy_of(policy)? == ToolPolicy::Deny {
+                    denied.insert((McpServerId::new(from_uuid(row.server_id)), row.tool_name));
+                }
+            }
+            Ok(denied)
+        })
+    }
 }

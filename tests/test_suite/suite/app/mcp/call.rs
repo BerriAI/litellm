@@ -538,6 +538,7 @@ impl Rig {
             McpRepo::new(&stack.fx.h.pools),
             Arc::new(SystemClock),
             Arc::new(UlidGen),
+            Arc::new(PgMcpCatalogRepo::new(&stack.fx.h.pools)),
             catalog_config(),
         ));
         let principal = McpPrincipal {
@@ -1340,6 +1341,18 @@ mod tool_policy {
         ) -> BoxFuture<'a, Result<Option<ToolPolicy>, CatalogRepoError>> {
             Box::pin(async { Err(CatalogRepoError::Db("unreadable".to_owned())) })
         }
+
+        fn denied<'a>(
+            &'a self,
+            _servers: &'a [McpServerId],
+            _key: Option<litellm_domain::ids::ApiKeyId>,
+            _team: litellm_domain::ids::TeamId,
+        ) -> BoxFuture<
+            'a,
+            Result<std::collections::BTreeSet<(McpServerId, String)>, CatalogRepoError>,
+        > {
+            Box::pin(async { Err(CatalogRepoError::Db("unreadable".to_owned())) })
+        }
     }
 
     impl Rig {
@@ -1474,6 +1487,70 @@ mod tool_policy {
             rig.set_policy("allow").await;
             rig.set_team_override("deny").await;
             rig.assert_refused("tool_denied", 1).await;
+            rig.close().await;
+        })
+        .await;
+    }
+
+    fn names(page: &litellm_app::mcp::catalog::ToolPage) -> Vec<String> {
+        page.items.iter().map(|tool| tool.name.clone()).collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_denied_tool_is_hidden_from_the_listing_by_the_same_precedence_as_the_call() {
+        bounded(async {
+            let rig = Rig::open("mcp_policy_listing", e2e::Setup::default(), priced()).await;
+            let list = || async {
+                rig.catalog
+                    .list_tools(&rig.principal, &RouteScope::Aggregate, None)
+                    .await
+                    .unwrap()
+            };
+            assert!(names(&list().await).contains(&"e2e_tools-echo".to_owned()));
+            rig.set_policy("deny").await;
+            let hidden = names(&list().await);
+            assert!(!hidden.contains(&"e2e_tools-echo".to_owned()));
+            assert!(hidden.contains(&"e2e_tools-free".to_owned()));
+            rig.set_team_override("allow").await;
+            assert!(names(&list().await).contains(&"e2e_tools-echo".to_owned()));
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn an_unreadable_policy_fails_the_listing_instead_of_showing_every_tool() {
+        bounded(async {
+            let rig = Rig::open(
+                "mcp_policy_listing_unreadable",
+                e2e::Setup::default(),
+                priced(),
+            )
+            .await;
+            let mut key = [0_u8; 32];
+            OsRng.fill_bytes(&mut key);
+            let catalog = CatalogService::new(
+                rig.stack.running.handle.clone(),
+                Arc::new(FakeConnector(Arc::clone(&rig.up))),
+                rig.creds.clone(),
+                Keys(key),
+                rig.hooks.clone(),
+                McpRepo::new(&rig.stack.fx.h.pools),
+                Arc::new(SystemClock),
+                Arc::new(UlidGen),
+                Arc::new(Unreadable),
+                catalog_config(),
+            );
+            let error = catalog
+                .list_tools(&rig.principal, &RouteScope::Aggregate, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error,
+                litellm_app::mcp::catalog::CatalogError::PolicyUnavailable
+            );
             rig.close().await;
         })
         .await;

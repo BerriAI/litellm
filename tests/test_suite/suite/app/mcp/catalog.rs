@@ -33,8 +33,8 @@ use litellm_ports::clock::Clock;
 use litellm_ports::config::{McpServerRow, McpToolsetRow};
 use litellm_ports::mcp::{
     CallContext, CatalogAlert, CatalogRepoError, ConnectError, CredentialSource, ItemPage,
-    McpCatalogRepo, OutboundHeaders, ResolvedCredential, ToolIdentity, ToolPage, ToolResume, UpstreamClient,
-    UpstreamConnector, UpstreamError,
+    McpCatalogRepo, OutboundHeaders, ResolvedCredential, ToolIdentity, ToolPage, ToolResume,
+    UpstreamClient, UpstreamConnector, UpstreamError,
 };
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -633,6 +633,7 @@ impl Rig {
             },
             clock.clone(),
             Arc::new(UlidGen),
+            Arc::new(AllowAll),
             config,
         );
         let access = Effective {
@@ -1616,4 +1617,36 @@ async fn servers_outside_the_grant_are_not_listed_or_resolved() {
     );
     assert_eq!(rig.fake.total_connects(), 1);
     rig.close().await;
+}
+
+/// A policy source with no policy at all, for the cases that do not exercise tool policy.
+struct AllowAll;
+
+impl litellm_ports::mcp_catalog::ToolPolicySource for AllowAll {
+    fn effective<'a>(
+        &'a self,
+        _tool: litellm_domain::ids::McpToolId,
+        _key: Option<litellm_domain::ids::ApiKeyId>,
+        _team: litellm_domain::ids::TeamId,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Option<litellm_ports::mcp_catalog::ToolPolicy>,
+            litellm_ports::mcp_catalog::CatalogRepoError,
+        >,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn denied<'a>(
+        &'a self,
+        _servers: &'a [McpServerId],
+        _key: Option<litellm_domain::ids::ApiKeyId>,
+        _team: litellm_domain::ids::TeamId,
+    ) -> BoxFuture<
+        'a,
+        Result<BTreeSet<(McpServerId, String)>, litellm_ports::mcp_catalog::CatalogRepoError>,
+    > {
+        Box::pin(async { Ok(BTreeSet::new()) })
+    }
 }
