@@ -8927,8 +8927,8 @@ def test_transform_request_neutralized_tool_output_guarded_mid_history(monkeypat
                 ],
                 "cache_control": {"type": "ephemeral"},
             },
-            {"type": "default", "ttl": "1h"},
-            id="part-mark-over-message-mark",
+            {"type": "default"},
+            id="message-mark-over-part-mark",
         ),
     ],
 )
@@ -8974,6 +8974,63 @@ def test_transform_request_neutralized_tool_result_keeps_its_cache_point(
     last_blocks: Final = result["messages"][-1]["content"]
     assert "lookup result" in json.dumps(last_blocks)
     assert last_blocks[-1] == {"cachePoint": cache_point}
+
+
+@pytest.mark.parametrize(
+    "tool_message",
+    [
+        pytest.param(
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "lookup result", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                ],
+                "cache_control": {"type": "ephemeral"},
+            },
+            id="message-and-part-marks",
+        ),
+        pytest.param(
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "lookup", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "result", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                ],
+            },
+            id="two-marked-parts",
+        ),
+    ],
+)
+def test_transform_request_tool_result_cache_point_matches_with_and_without_tools(
+    monkeypatch, tool_message: Mapping[str, object]
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+    tools: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+
+    def cache_points(optional_params: Mapping[str, object]) -> list[object]:
+        result: Final = AmazonConverseConfig()._transform_request(
+            model="us.anthropic.claude-sonnet-5-5",
+            messages=[
+                {"role": "user", "content": "look it up"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+                },
+                dict(tool_message),
+            ],
+            optional_params=dict(optional_params),
+            litellm_params={},
+            headers={},
+        )
+        blocks: Final = chain.from_iterable(message["content"] for message in result["messages"])
+        return [block for block in blocks if "cachePoint" in block]
+
+    with_tools: Final = cache_points({"tools": tools})
+    assert len(with_tools) == 1
+    assert cache_points({}) == with_tools
 
 
 @pytest.mark.asyncio
