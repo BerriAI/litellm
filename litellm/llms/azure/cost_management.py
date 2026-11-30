@@ -8,7 +8,7 @@ https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -74,6 +74,13 @@ def _http_failure(response: httpx.Response) -> AzureCostManagementRequestFailed:
     return AzureCostManagementRequestFailed(f"HTTP {response.status_code}: {response.text[:300]}")
 
 
+def _usage_date(value: str) -> date:
+    """Cost Management returns UsageDate as the number YYYYMMDD."""
+    if len(value) != 8 or not value.isdigit():
+        raise ValueError(f"UsageDate {value!r} is not YYYYMMDD")
+    return date(int(value[:4]), int(value[4:6]), int(value[6:]))
+
+
 def _daily_costs(page: _QueryProperties) -> tuple[tuple[str, float], ...] | AzureCostManagementRequestFailed:
     names: Final = tuple(column.name for column in page.columns)
     if _COST_COLUMN not in names or _DATE_COLUMN not in names:
@@ -81,10 +88,7 @@ def _daily_costs(page: _QueryProperties) -> tuple[tuple[str, float], ...] | Azur
     cost_at: Final = names.index(_COST_COLUMN)
     date_at: Final = names.index(_DATE_COLUMN)
     try:
-        return tuple(
-            (datetime.strptime(str(row[date_at]), "%Y%m%d").date().isoformat(), float(row[cost_at] or 0))
-            for row in page.rows
-        )
+        return tuple((_usage_date(str(row[date_at])).isoformat(), float(row[cost_at] or 0)) for row in page.rows)
     except (ValueError, IndexError) as exc:
         return AzureCostManagementRequestFailed(f"unexpected response shape: {exc}")
 
