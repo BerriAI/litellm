@@ -573,7 +573,7 @@ async fn org_team_rows_carry_the_team_and_still_sum_to_the_org_total() {
 }
 
 #[tokio::test]
-async fn manual_requests_are_queued_once_taken_once_and_refused_while_a_run_is_live() {
+async fn manual_requests_are_queued_once_taken_once_and_refused_while_a_run_is_active() {
     bounded(async {
         let h = harness("export_requests").await;
         let id = h.destination().await;

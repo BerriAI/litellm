@@ -126,7 +126,6 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
         "vercel_ai_gateway",
         include_str!("../specs/vercel_ai_gateway.toml"),
     ),
-    ("cloudflare", include_str!("../specs/cloudflare.toml")),
     ("litellm_proxy", include_str!("../specs/litellm_proxy.toml")),
     ("ovhcloud", include_str!("../specs/ovhcloud.toml")),
     ("zai", include_str!("../specs/zai.toml")),
