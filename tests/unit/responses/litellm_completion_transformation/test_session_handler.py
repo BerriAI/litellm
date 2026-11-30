@@ -1233,6 +1233,69 @@ async def test_previous_response_keeps_earlier_developer_messages_when_replaying
     assert REDACTED_BY_LITELLM not in sent_body
 
 
+_RESENT_CONVERSATION: Final = [*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, *_FEW_SHOT_INPUT[:1]]
+_RESEND_OF_THE_LAST_TWO_EXCHANGES: Final = [
+    *_FEW_SHOT_INPUT[:2],
+    {"role": "user", "content": "What should I pack?"},
+    {"role": "assistant", "content": "An umbrella."},
+    {"role": "user", "content": "Thanks."},
+]
+_REDACTED_TURN_AFTER_A_RESEND: Final = "chatcmpl-turn-3"
+
+
+def _redacted_turn_after_a_stored_resend(earlier_redacted_turns: int) -> _SpendLogTable:
+    return _SpendLogTable(
+        (
+            *(
+                _turn_stored_redacted(f"chatcmpl-turn-0-{index}", "My code word is PLUM-42.")
+                for index in range(earlier_redacted_turns)
+            ),
+            _turn_stored_in_full("chatcmpl-turn-2", _RESENT_CONVERSATION, "Day 1: Asakusa."),
+            _turn_stored_redacted(_REDACTED_TURN_AFTER_A_RESEND, "What should I pack?"),
+        )
+    )
+
+
+@pytest.mark.parametrize("earlier_redacted_turns", [1, 0], ids=["after_redacted_turns", "as_the_first_turn"])
+async def test_previous_response_refuses_a_resend_that_drops_exchanges_a_stored_turn_resent(
+    earlier_redacted_turns: int, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _redacted_turn_after_a_stored_resend(earlier_redacted_turns)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input=_RESEND_OF_THE_LAST_TWO_EXCHANGES,
+                previous_response_id=_gemini_response_id(_REDACTED_TURN_AFTER_A_RESEND),
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
+
+
+async def test_previous_response_answers_from_a_resend_holding_the_exchanges_a_stored_turn_resent(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _redacted_turn_after_a_stored_resend(1)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=[*_RESENT_CONVERSATION, *_RESEND_OF_THE_LAST_TWO_EXCHANGES[1:]],
+            previous_response_id=_gemini_response_id(_REDACTED_TURN_AFTER_A_RESEND),
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
 async def test_previous_response_refusal_is_not_rerun_for_num_retries(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     stored: Final = _SpendLogTable((_turn_stored_redacted("chatcmpl-turn-1", "My code word is PLUM-42."),))

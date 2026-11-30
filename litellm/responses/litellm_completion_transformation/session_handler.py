@@ -149,29 +149,39 @@ def _stored_input(proxy_server_request: Mapping[str, object]) -> object:
     return proxy_server_request.get("input") or proxy_server_request.get("messages")
 
 
+def _replies_through(
+    start: int,
+    turn: int,
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+    resent_reply_count: Callable[[object], int | None],
+) -> int:
+    start_request: Final = proxy_server_requests[start] if start < len(proxy_server_requests) else None
+    resent_replies: Final = None if start_request is None else resent_reply_count(_stored_input(start_request))
+    return (resent_replies or 0) + turn - start
+
+
 def _resends_over_redacted_turns(
     index: int,
     start: int,
     proxy_server_requests: Sequence[Mapping[str, object] | None],
-    resends_the_conversation: Callable[[object, int], bool],
+    resent_reply_count: Callable[[object], int | None],
 ) -> bool:
     request: Final = proxy_server_requests[index]
-    return (
-        request is not None
-        and any(map(_is_redacted_request, proxy_server_requests[start:index]))
-        and resends_the_conversation(_stored_input(request), index - start)
+    if request is None or not any(map(_is_redacted_request, proxy_server_requests[start:index])):
+        return False
+    resent_replies: Final = resent_reply_count(_stored_input(request))
+    return resent_replies is not None and resent_replies >= _replies_through(
+        start, index, proxy_server_requests, resent_reply_count
     )
 
 
 def _replay_start(
     proxy_server_requests: Sequence[Mapping[str, object] | None],
-    resends_the_conversation: Callable[[object, int], bool],
+    resent_reply_count: Callable[[object], int | None],
 ) -> int:
     return reduce(
         lambda start, index: (
-            index
-            if _resends_over_redacted_turns(index, start, proxy_server_requests, resends_the_conversation)
-            else start
+            index if _resends_over_redacted_turns(index, start, proxy_server_requests, resent_reply_count) else start
         ),
         range(len(proxy_server_requests)),
         0,
@@ -219,7 +229,7 @@ class ResponsesSessionHandler:
         """
         from litellm.responses.litellm_completion_transformation.transformation import (
             ChatCompletionSession,
-            resends_the_conversation,
+            resent_reply_count,
         )
 
         verbose_proxy_logger.debug("inside get_chat_completion_message_history_for_previous_response_id")
@@ -247,7 +257,7 @@ class ResponsesSessionHandler:
             await ResponsesSessionHandler.get_proxy_server_request_from_spend_log(spend_log=spend_log)
             for spend_log in all_spend_logs
         ]
-        start: Final = _replay_start(proxy_server_requests, resends_the_conversation)
+        start: Final = _replay_start(proxy_server_requests, resent_reply_count)
         earlier_instructions: Final = tuple(chain.from_iterable(map(_instruction_items, proxy_server_requests[:start])))
         replayed_requests: Final = [
             _replayed_request(index, proxy_server_requests[index], start, earlier_instructions)
@@ -279,7 +289,9 @@ class ResponsesSessionHandler:
                 None,
             ),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start:])),
-            replayed_turns=len(proxy_server_requests) - start,
+            replayed_replies=_replies_through(
+                start, len(proxy_server_requests), proxy_server_requests, resent_reply_count
+            ),
         )
 
     @staticmethod
