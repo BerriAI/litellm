@@ -1680,6 +1680,7 @@ logger._route_priced_cost = 0.75
             },
             service_tier: Some("priority".into()),
             data_residency: Some("EU".into()),
+            output_tokens: None,
         }
     }
 

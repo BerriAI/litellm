@@ -31,13 +31,13 @@ impl TryFrom<&EntryWire> for Prices {
     }
 }
 
-/// The prices main bills a row at. Unlike `Prices::try_from` this never fails, because a
+/// The prices Python bills a row at. Unlike `Prices::try_from` this never fails, because a
 /// deployment's `model_info` merged over a catalog row can hold what the catalog checks reject
 #[derive(Clone, Debug, PartialEq)]
 pub enum BilledPrices {
     /// One price list, whatever the prompt size
     Flat(Prices),
-    /// Token tiers price input, so main bills the whole call from the tier the prompt picks
+    /// Token tiers price input, so Python bills the whole call from the tier the prompt picks
     Tiered {
         /// The tiers as prompt bands, beside the flat prices they do not replace
         tiers: Prices,
@@ -56,12 +56,12 @@ impl BilledPrices {
     }
 }
 
-/// Lowers `wire` the way main reads it
+/// Lowers `wire` the way Python reads it
 /// - A row whose token tiers price input is `Tiered`. The flat text token prices the tiers replace
 ///   are dropped from `tiers`, and a tier's missing cache and reasoning rates are that tier's
 ///   input and output rate
 /// - Result tiers are left out, the search calculator prices them
-/// - A modality input token price main could not parse is 0, where a missing one borrows the text rate
+/// - A modality input token price Python could not parse is 0, where a missing one borrows the text rate
 /// - Any other contradiction keeps the price read first
 pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
     let flat: Vec<FlatPrice> = wire
@@ -110,7 +110,7 @@ fn tiers_price(wire: &EntryWire, meter: &Meter) -> bool {
         .any(|row| row.range.is_some() && row.prices.iter().any(|price| price.flat.meter == *meter))
 }
 
-/// Whether main ignores a flat price because the row has token tiers. A tier supplies input and
+/// Whether Python ignores a flat price because the row has token tiers. A tier supplies input and
 /// the cache rates, which fall back to the tier's input. It supplies output and reasoning only
 /// when a tier prices output, otherwise the standard flat output price stands in
 fn replaced_by_tiers(wire: &EntryWire, flat: &FlatKey) -> bool {
@@ -145,9 +145,9 @@ const TEXT_INPUT: Meter = Meter::Input(InputUnit::Token(TokenKind::Text));
 enum Tiers {
     /// Every tier is a price, the catalog's reading
     Priced,
-    /// Token tiers are the prices of the whole call, main's reading of a prompt that picks a tier
+    /// Token tiers are the prices of the whole call, Python's reading of a prompt that picks a tier
     WholeCall,
-    /// No tier is read, main's reading of an empty prompt or of tiers that price no input
+    /// No tier is read, Python's reading of an empty prompt or of tiers that price no input
     Unread,
 }
 
@@ -171,7 +171,7 @@ fn lowered(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, Vec<E
     (Prices::new(rates, off_peak, billing), problems)
 }
 
-/// Main fills a tier's missing cache-read and cache-write rates with that tier's input rate and its
+/// Python fills a tier's missing cache-read and cache-write rates with that tier's input rate and its
 /// missing reasoning rate with that tier's output rate, before any off-peak swap
 fn with_tier_fallbacks(tiered: Vec<Sourced>) -> Vec<Sourced> {
     const TEXT_OUTPUT: Meter = Meter::Output(OutputUnit::Token(TokenKind::Text));
@@ -287,8 +287,8 @@ impl From<&EntryWire> for Adjustments {
     }
 }
 
-/// The geo and `speed: fast` multipliers main reads out of `provider_specific_entry`, every numeric key but `fast`
-/// being a geo. A served `global` or `not_available` geo is never uplifted on main, so those keys are skipped
+/// The geo and `speed: fast` multipliers Python reads out of `provider_specific_entry`, every numeric key but `fast`
+/// being a geo. A served `global` or `not_available` geo is never uplifted in Python, so those keys are skipped
 fn provider_specific_uplifts(wire: &EntryWire) -> impl Iterator<Item = (Uplift, Multiplier)> + '_ {
     wire.attributes
         .provider_specific_entry

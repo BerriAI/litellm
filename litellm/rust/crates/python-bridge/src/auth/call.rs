@@ -2,11 +2,11 @@ use http::Method;
 use jiff::Timestamp;
 use litellm_config::RouteList;
 use litellm_gateway_auth_core::{
-    self as core, AgentIdentityFailure, BudgetExceeded, Error, Identity, JwtDenial, KeyHash,
-    Outcome, PublicDenial, Request, Token, VerifyDenial,
+    self as core, AgentIdentityFailure, BudgetExceeded, Error, Identity, JwtDenial, KeyHash, Model,
+    Outcome, PublicDenial, Refreshed, Request, Token, VerifyDenial,
     authn::{
         jwt::{self, Expected, KeyMappingWrite, KeyOrigin, MappedJwt, MappedKey},
-        key::{CachedTeam, KeyRecord, Keyed},
+        key::{KeyRecord, Keyed},
     },
     identity::{
         jwt::{
@@ -14,7 +14,7 @@ use litellm_gateway_auth_core::{
             ManagedAgent, ModelAccess, Org, Provisioning, RegisteredAgent, Team, TeamRead, User,
             UserRead,
         },
-        key::{KeyContext, KeyIdentity, Owner, TeamGrant},
+        key::{KeyContext, KeyIdentity, Owner},
     },
     plan::Plan,
     routes::passthrough::{ForwardedRoutes, PassthroughGrants},
@@ -31,7 +31,7 @@ use super::passthrough::route_list;
 
 use super::{
     convert::{py_method, py_optional_timestamp, py_timestamp, timestamp},
-    host::{Ask, Finished, PyRow, PyRows, PythonAuthHost},
+    host::{Ask, PyRow, PyRows, PythonAuthHost},
     settings::AuthSettings,
     stepper::Stepper,
 };
@@ -79,7 +79,7 @@ impl RequestFacts {
             route: &self.route,
             method: self.method.as_ref(),
             token: self.token.as_ref(),
-            model: self.model.as_deref(),
+            model: Model::Named(self.model.as_deref()),
             end_user_id: self.end_user_id.as_deref(),
             team_header: self.team_header.as_deref(),
             is_llm_api_route: self.is_llm_api_route,
@@ -112,6 +112,8 @@ pub(crate) struct KeyFacts {
     #[pyo3(attribute)]
     team_object_permission_id: Option<String>,
     #[pyo3(attribute)]
+    org_id: Option<String>,
+    #[pyo3(attribute)]
     project_id: Option<String>,
     #[pyo3(attribute, from_py_with = py_optional_timestamp)]
     last_refreshed_at: Option<Timestamp>,
@@ -127,6 +129,7 @@ impl From<KeyFacts> for KeyRecord {
             user_id: facts.user_id,
             team_id: facts.team_id,
             team_object_permission_id: facts.team_object_permission_id,
+            org_id: facts.org_id,
             project_id: facts.project_id,
             last_refreshed_at: facts.last_refreshed_at,
         }
@@ -174,6 +177,10 @@ fn row(py: Python<'_>, row: &PyRow) -> Py<PyAny> {
 
 fn rows(py: Python<'_>, row: Option<&PyRow>) -> Option<Py<PyAny>> {
     row.map(|row| row.object(py))
+}
+
+fn stored(py: Python<'_>, named: Option<&core::Named<PyRow>>) -> Option<Py<PyAny>> {
+    rows(py, named.and_then(core::Named::stored))
 }
 
 /// `facts.TeamFacts`
@@ -319,6 +326,11 @@ pub(crate) enum AuthStep {
         owner: Option<Py<PyAny>>,
         runs_inference_checks: bool,
     },
+    JwtUserModelBudget {
+        user: Py<PyAny>,
+        user_id: String,
+        team_id: Option<String>,
+    },
     KeyTeam {
         team_id: String,
     },
@@ -423,20 +435,6 @@ pub(crate) enum AuthStep {
     JwtEndUser {
         end_user_id: String,
     },
-    /// A `RustIdentity.Jwt` to finish a token from.
-    FinishJwt {
-        identity: Py<PyAny>,
-    },
-    /// The key auto-registered for a JWT, to finish a token from. `org_id` and `user` are those
-    /// of `RustIdentity.AutoRegisteredJwtKey`.
-    FinishAutoRegisteredJwt {
-        claims: Py<PyAny>,
-        end_user_id: Option<String>,
-        user_email: Option<String>,
-        org_id: Option<String>,
-        user: Option<Py<PyAny>>,
-        key: Py<PyAny>,
-    },
     KeyMappingHash {
         claim_field: String,
         claim_value: String,
@@ -488,7 +486,7 @@ pub(crate) enum AuthStep {
 enum Ended {
     Outcome(Outcome<PyRows>),
     Verified(Result<jwt::Claims, Error>),
-    Authorized(Result<JwtIdentity<PyRows>, Error>),
+    Authorized(Result<Box<JwtIdentity<PyRows>>, Error>),
     Resolved(Result<ClaimIdentity<PyRow>, Error>),
     Mapped(Result<JwtMapping<PyRow>, Error>),
 }
@@ -594,13 +592,14 @@ impl KeyContextView {
 
 impl KeyContextView {
     fn new(py: Python<'_>, context: &KeyContext<PyRows>) -> PyResult<Py<Self>> {
-        let team = match &context.team {
-            TeamGrant::NoTeam => TeamGrantView::NoTeam(),
-            TeamGrant::Loaded(team) => TeamGrantView::Loaded {
+        let affiliation = &context.affiliation;
+        let team = match affiliation.holder.team() {
+            Some(core::Team::Unstored(_)) | None => TeamGrantView::NoTeam(),
+            Some(core::Team::Row(team)) => TeamGrantView::Loaded {
                 team: row(py, team),
             },
-            TeamGrant::KeyCopy(permission) => TeamGrantView::KeyCopy {
-                object_permission: rows(py, permission.as_ref()),
+            Some(core::Team::KeyCopy(copy)) => TeamGrantView::KeyCopy {
+                object_permission: rows(py, copy.object_permission.as_ref()),
             },
         };
         Py::new(
@@ -608,9 +607,9 @@ impl KeyContextView {
             Self {
                 key: row(py, &context.key),
                 end_user: row(py, &context.end_user),
-                owner: rows(py, context.owner.as_ref()),
+                owner: stored(py, affiliation.holder.user()),
                 team: team.into_pyobject(py)?.into_any().unbind(),
-                project: rows(py, context.project.as_ref()),
+                project: stored(py, affiliation.project.as_ref()),
             },
         )
     }
@@ -652,12 +651,19 @@ pub(crate) enum IdentityView {
         user: Option<Py<PyAny>>,
         context: Py<KeyContextView>,
     },
-    /// The token the host's `finish_jwt` built.
-    FinishedJwt {
-        token: Py<PyAny>,
+    /// A key auto-registered for a JWT that stands in for it without the key checks, with the
+    /// key's project. `org_id` and `user` are as on `AutoRegisteredJwtKey`.
+    AutoRegisteredJwt {
+        claims: Py<PyAny>,
+        end_user_id: Option<String>,
+        user_email: Option<String>,
+        org_id: Option<String>,
+        user: Option<Py<PyAny>>,
+        key: Py<PyAny>,
+        project: Option<Py<PyAny>>,
     },
-    /// A JWT's ids and the rows behind them: a proxy admin's outcome or `authorize_jwt`'s result.
-    /// `RustAuthStep.FinishJwt` carries one too, for the host to finish.
+    /// A JWT's ids and the rows behind them: the outcome of a JWT that acts as itself, or
+    /// `authorize_jwt`'s result.
     Jwt {
         claims: Py<PyAny>,
         is_proxy_admin: bool,
@@ -699,11 +705,14 @@ impl IdentityView {
             end_user_id: jwt.end_user_id.clone(),
             agent_id: jwt.agent_id.clone(),
             managed_agent: jwt.managed_agent.as_ref().map(|agent| row(py, &agent.row)),
-            user: rows(py, jwt.rows.user.as_ref()),
-            team: rows(py, jwt.rows.team.as_ref()),
-            membership: rows(py, jwt.rows.membership.as_ref()),
-            org: rows(py, jwt.rows.org.as_ref()),
-            end_user: rows(py, jwt.rows.end_user.as_ref()),
+            user: stored(py, jwt.affiliation.holder.user()),
+            team: match jwt.affiliation.holder.team() {
+                Some(core::Team::Row(team)) => Some(row(py, team)),
+                Some(core::Team::Unstored(_) | core::Team::KeyCopy(_)) | None => None,
+            },
+            membership: rows(py, jwt.affiliation.holder.membership()),
+            org: stored(py, jwt.affiliation.org.as_ref()),
+            end_user: rows(py, jwt.end_user.as_ref()),
         })
     }
 
@@ -752,9 +761,15 @@ impl IdentityView {
                 context: KeyContextView::new(py, context)?,
             },
             Identity::MappedJwtKey(mapped, context) => Self::mapped(py, mapped, context)?,
-            Identity::AdminJwt(jwt) => Self::jwt(py, jwt)?,
-            Identity::FinishedJwt(token) => Self::FinishedJwt {
-                token: row(py, token),
+            Identity::Jwt(jwt) => Self::jwt(py, jwt)?,
+            Identity::AutoRegisteredJwt(registered) => Self::AutoRegisteredJwt {
+                claims: to_py(py, &registered.jwt.claims)?,
+                end_user_id: registered.jwt.end_user_id.clone(),
+                user_email: registered.jwt.user_email.clone(),
+                org_id: minted_org_id(&registered.jwt.origin),
+                user: rows(py, registered.jwt.user.as_ref()),
+                key: row(py, &registered.key),
+                project: rows(py, registered.project.as_ref()),
             },
         })
     }
@@ -911,6 +926,19 @@ impl AuthOutcome {
         self.public_denial().map(DenialView::from)
     }
 
+    /// Whether the denial came before the credential authenticated, which keeps it out of the spend logs.
+    #[getter]
+    fn failed_authentication(&self) -> bool {
+        match &self.0 {
+            Ended::Outcome(Outcome::Denied(error, _))
+            | Ended::Verified(Err(error))
+            | Ended::Authorized(Err(error))
+            | Ended::Resolved(Err(error))
+            | Ended::Mapped(Err(error)) => error.failed_authentication(),
+            _ => false,
+        }
+    }
+
     /// The key the request had resolved before it was denied, which labels the failure.
     #[getter]
     fn denied_key(&self, py: Python<'_>) -> Option<Py<PyAny>> {
@@ -1050,6 +1078,16 @@ impl AuthStep {
                 owner: rows(py, owner.as_ref()),
                 runs_inference_checks: *runs_inference_checks,
             },
+            Ask::JwtUserModelBudget {
+                user,
+                user_id,
+                team_id,
+                ..
+            } => Self::JwtUserModelBudget {
+                user: row(py, user),
+                user_id: user_id.clone(),
+                team_id: team_id.clone(),
+            },
             Ask::KeyTeam { team_id, .. } => Self::KeyTeam {
                 team_id: team_id.clone(),
             },
@@ -1178,26 +1216,6 @@ impl AuthStep {
             },
             Ask::JwtEndUser { end_user_id, .. } => Self::JwtEndUser {
                 end_user_id: end_user_id.clone(),
-            },
-            Ask::FinishJwt {
-                finished: Finished::Identity(identity),
-                ..
-            } => Self::FinishJwt {
-                identity: IdentityView::jwt(py, identity)?
-                    .into_pyobject(py)?
-                    .into_any()
-                    .unbind(),
-            },
-            Ask::FinishJwt {
-                finished: Finished::AutoRegisteredKey(jwt, key),
-                ..
-            } => Self::FinishAutoRegisteredJwt {
-                claims: to_py(py, &jwt.claims)?,
-                end_user_id: jwt.end_user_id.clone(),
-                user_email: jwt.user_email.clone(),
-                org_id: minted_org_id(&jwt.origin),
-                user: rows(py, jwt.user.as_ref()),
-                key: row(py, key),
             },
             Ask::KeyMappingHash {
                 claim_field,
@@ -1385,7 +1403,9 @@ impl AuthCall {
         let provisioning = provisioning.then(|| Provisioning::from(&settings.jwt));
         call(move |host| async move {
             ended(
-                core::authorize_jwt(&host, &request.request(), &settings, provisioning).await,
+                core::authorize_jwt(&host, &request.request(), &settings, provisioning)
+                    .await
+                    .map(Box::new),
                 Ended::Authorized,
             )
         })
@@ -1479,7 +1499,9 @@ impl AuthCall {
                 reply.send(());
                 Ok(())
             }
-            Ask::TeamMemberBudget { reply, .. } | Ask::KeyBudgets { reply, .. } => {
+            Ask::TeamMemberBudget { reply, .. }
+            | Ask::KeyBudgets { reply, .. }
+            | Ask::JwtUserModelBudget { reply, .. } => {
                 reply.send(Ok(()));
                 Ok(())
             }
@@ -1492,11 +1514,13 @@ impl AuthCall {
     fn budget_exceeded(&self, error: BudgetFacts) -> PyResult<()> {
         let exceeded = BudgetExceeded::from(error);
         self.stepper.answer("an exceeded budget", |ask| match ask {
-            Ask::TeamMemberBudget { reply, .. } | Ask::KeyBudgets { reply, .. } => {
+            Ask::TeamMemberBudget { reply, .. }
+            | Ask::KeyBudgets { reply, .. }
+            | Ask::JwtUserModelBudget { reply, .. } => {
                 reply.send(Err(exceeded));
                 Ok(())
             }
-            Ask::EndUser { reply, .. } | Ask::FinishJwt { reply, .. } => {
+            Ask::EndUser { reply, .. } => {
                 reply.send(Err(exceeded));
                 Ok(())
             }
@@ -1514,12 +1538,12 @@ impl AuthCall {
         })
     }
 
-    /// A row the host built: the end user, a key with team values or prepared for the checks, a
-    /// user with its role or teams synced, or a finished JWT token.
+    /// A row the host built: the end user, a key with team values or prepared for the checks, or a
+    /// user with its role or teams synced.
     fn row(&self, row: Py<PyAny>) -> PyResult<()> {
         let row = PyRow::new(row);
         self.stepper.answer("a row", |ask| match ask {
-            Ask::EndUser { reply, .. } | Ask::FinishJwt { reply, .. } => {
+            Ask::EndUser { reply, .. } => {
                 reply.send(Ok(row));
                 Ok(())
             }
@@ -1595,8 +1619,8 @@ impl AuthCall {
 
     #[pyo3(signature = (row = None, *, refreshed_at = None))]
     fn cached_team(&self, row: Option<Py<PyAny>>, refreshed_at: Option<f64>) -> PyResult<()> {
-        let team = row.map(|row| CachedTeam {
-            refreshed_at: refreshed_at.map(timestamp),
+        let team = row.map(|row| Refreshed {
+            at: refreshed_at.map(timestamp),
             row: PyRow::new(row),
         });
         self.stepper.answer("a cached team", |ask| match ask {

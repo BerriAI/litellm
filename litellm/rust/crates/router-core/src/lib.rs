@@ -151,7 +151,10 @@ pub use crate::{
     outcome::{OutcomeCallbacks, OutcomeWrite},
     prerouting::{PreRoute, PreRouted},
     reach::{HostStep, Reached},
-    registry::{ChangeSet, Deployment, DeploymentSpec, Registry, RegistryVersion},
+    registry::{
+        ChangeSet, Deployment, DeploymentSpec, Registry, RegistryVersion, ServedModel,
+        parse_model_name,
+    },
     select::{Randomness, SeededRandomness, ThreadRandomness},
     settings::Settings,
 };
