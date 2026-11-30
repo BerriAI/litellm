@@ -66,9 +66,16 @@ def test_provider_list_lists_every_provider():
     assert litellm.provider_list == list(litellm.LlmProviders)
 
 
-@pytest.mark.parametrize("name", ["proxy", "guardrails", "harness", "_service_logger", "fine_tuning"])
+@pytest.mark.parametrize(
+    "name",
+    ["proxy", "guardrails", "harness", "_service_logger", "fine_tuning", "anthropic_interface", "messages"],
+)
 def test_submodule_attribute_is_the_submodule(name: str):
     assert getattr(litellm, name) is importlib.import_module(f"litellm.{name}")
+
+
+def test_anthropic_attribute_is_the_anthropic_interface():
+    assert litellm.anthropic is importlib.import_module("litellm.anthropic_interface")
 
 
 @pytest.mark.parametrize("module", [litellm, litellm.utils])
