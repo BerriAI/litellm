@@ -8009,18 +8009,20 @@ export interface paths {
          *     of rotation until the pod restarts.
          *
          *     Because the kubelet calls preStop hooks without proxy credentials, the
-         *     endpoint does not require ``user_api_key_auth``. To prevent any
-         *     pod-reachable caller from triggering shutdown, set
-         *     ``general_settings.drain_endpoint_token`` (or the ``DRAIN_ENDPOINT_TOKEN``
-         *     env var) and supply the same value on the ``X-Drain-Token`` header from
-         *     the preStop hook. Calls without the header (or with a wrong value) get a
-         *     401 and have no side effect.
+         *     endpoint does not require ``user_api_key_auth``. Instead, whenever it is
+         *     enabled it requires ``general_settings.drain_endpoint_token`` (or the
+         *     ``DRAIN_ENDPOINT_TOKEN`` env var), and the preStop hook must send the same
+         *     value on the ``X-Drain-Token`` header. A call with no token configured, no
+         *     header or a wrong value gets a 401 and starts no drain.
          *
-         *     When enabled, it marks the worker as shutting down (so /health/readiness
+         *     An authorized call marks the worker as shutting down (so /health/readiness
          *     and /health/liveliness immediately start returning 503, removing the pod
          *     from service) and blocks until the in-flight request counter drains to
-         *     zero or ``GRACEFUL_SHUTDOWN_TIMEOUT`` elapses. Unlike a fixed ``sleep``,
-         *     this returns as soon as real in-flight work is done.
+         *     zero. Each HTTP/1.x response that starts during the drain carries
+         *     ``Connection: close``, so clients open a new connection elsewhere. The
+         *     drain also waits at least ``GRACEFUL_SHUTDOWN_MIN_SECONDS`` (default 0)
+         *     after it starts and after the last response sent without that header
+         *     ended. ``GRACEFUL_SHUTDOWN_TIMEOUT`` bounds the whole wait.
          *
          *     Wire it up as:
          *
