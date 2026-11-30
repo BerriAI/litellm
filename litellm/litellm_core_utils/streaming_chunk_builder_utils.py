@@ -1113,9 +1113,9 @@ class ChunkProcessor:
             speed=self._last_provider_pricing_field(usage_chunks, "speed"),
             iterations=next(
                 (
-                    tuple(attempts)
+                    attempts
                     for usage_chunk in reversed(usage_chunks)
-                    if isinstance(attempts := getattr(usage_chunk, "iterations", None), Sequence)
+                    if (attempts := _iterations_of(usage_chunk)) is not None
                 ),
                 None,
             ),
@@ -1345,6 +1345,16 @@ def concatenate_base64_list(base64_strings: Sequence[str]) -> str:
 
     # Encode the concatenated bytes back to base64
     return base64.b64encode(combined_bytes).decode("utf-8")
+
+
+_ITERATIONS: Final[TypeAdapter[tuple[object, ...] | None]] = TypeAdapter(tuple[object, ...] | None)
+
+
+def _iterations_of(usage_chunk: object) -> tuple[object, ...] | None:
+    try:
+        return _ITERATIONS.validate_python(getattr(usage_chunk, "iterations", None))
+    except ValidationError:
+        return None
 
 
 _CHOICE_DICTS: Final = TypeAdapter(list[dict[str, object]])
