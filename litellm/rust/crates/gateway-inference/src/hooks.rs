@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 
 use crate::{
-    Ended, Error, Gateway, Host,
+    Ended, Error, Gateway, Host, group_usage,
     headers::Routing,
     observed_stream::BlockWatcher,
     record::{self, AttemptRecord, CallFailure, ServedDeployment},
@@ -288,6 +288,7 @@ where
             response,
             success_log,
         }) => {
+            group_usage::tell(gateway).await;
             if let Some(served) = success_log {
                 litellm_call_scope::spawn_in_call(async move {
                     end(&*hooks, Ending::Served(served)).await;
@@ -298,6 +299,7 @@ where
         Err(mut ended) => {
             let failure = raised(&mut ended);
             end(&*hooks, Ending::Raised(failure)).await;
+            group_usage::tell(gateway).await;
             Err(ended)
         }
     }

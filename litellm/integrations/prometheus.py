@@ -1025,6 +1025,18 @@ class PrometheusLogger(CustomLogger):
                 labelnames=self.get_labels_for_metric("litellm_remaining_tokens_metric"),
             )
 
+            self.litellm_router_remaining_requests_metric = self._gauge_factory(
+                "litellm_router_remaining_requests_metric",
+                "Requests remaining in the LiteLLM router model group's configured RPM window",
+                labelnames=self.get_labels_for_metric("litellm_router_remaining_requests_metric"),
+            )
+
+            self.litellm_router_remaining_tokens_metric = self._gauge_factory(
+                "litellm_router_remaining_tokens_metric",
+                "Tokens remaining in the LiteLLM router model group's configured TPM window",
+                labelnames=self.get_labels_for_metric("litellm_router_remaining_tokens_metric"),
+            )
+
             self.litellm_overhead_latency_metric = self._histogram_factory(
                 "litellm_overhead_latency_metric",
                 "Latency overhead (milliseconds) added by LiteLLM processing",
@@ -2005,11 +2017,6 @@ class PrometheusLogger(CustomLogger):
             label_context=label_context,
         )
 
-        # Provider-agnostic fallback: providers like Bedrock and Vertex don't return
-        # x-ratelimit-remaining-* headers, so the gauges above only fire for OpenAI /
-        # Anthropic / Azure. When the proxy router has tpm/rpm configured for the
-        # model_group, derive remaining from configured-limit minus current usage so
-        # the same metric is populated for any provider.
         await self._async_set_router_remaining_metrics(
             standard_logging_payload=standard_logging_payload,
             enum_values=enum_values,
@@ -3747,26 +3754,16 @@ class PrometheusLogger(CustomLogger):
         enum_values: UserAPIKeyLabelValues,
         label_context: PrometheusLabelFactoryContext | None = None,
     ) -> None:
-        """
-        Populate ``litellm_remaining_tokens_metric`` /
-        ``litellm_remaining_requests_metric`` from the router's internal usage
-        counters when the upstream provider did not return
-        ``x-ratelimit-remaining-*`` response headers.
-
-        OpenAI / Anthropic / Azure return remaining tokens/requests in response
-        headers, but Bedrock and Vertex AI do not. This fallback computes
-        ``configured_limit - current_usage`` via
-        ``Router.health().usage(model_group, kind="remaining")`` so the same gauges are
-        emitted for every provider when tpm/rpm is configured on the
-        deployment.
-        """
+        """Read router usage for dimensions with no remaining count attached to the response."""
         try:
-            additional_headers: Final = (standard_logging_payload.get("hidden_params", {}) or {}).get(
-                "additional_headers"
-            ) or {}
-
-            already_have_tokens: Final = additional_headers.get("x_ratelimit_remaining_tokens") is not None
-            already_have_requests: Final = additional_headers.get("x_ratelimit_remaining_requests") is not None
+            hidden_params: Final = standard_logging_payload.get("hidden_params")
+            additional_headers: Final = (hidden_params.get("additional_headers") if hidden_params else None) or {}
+            already_have_tokens: Final = additional_headers.get("x_ratelimit_remaining_tokens") is not None or (
+                hidden_params is not None and hidden_params.get("router_remaining_tokens") is not None
+            )
+            already_have_requests: Final = additional_headers.get("x_ratelimit_remaining_requests") is not None or (
+                hidden_params is not None and hidden_params.get("router_remaining_requests") is not None
+            )
             if already_have_tokens and already_have_requests:
                 return
 
@@ -3800,19 +3797,19 @@ class PrometheusLogger(CustomLogger):
 
             if not already_have_tokens and remaining_tokens is not None:
                 _labels = prometheus_label_factory(
-                    supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_remaining_tokens_metric"),
+                    supported_enum_labels=self.get_labels_for_metric("litellm_router_remaining_tokens_metric"),
                     enum_values=enum_values,
                     label_context=label_context,
                 )
-                self.litellm_remaining_tokens_metric.labels(**_labels).set(remaining_tokens)
+                self.litellm_router_remaining_tokens_metric.labels(**_labels).set(remaining_tokens)
 
             if not already_have_requests and remaining_requests is not None:
                 _labels = prometheus_label_factory(
-                    supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_remaining_requests_metric"),
+                    supported_enum_labels=self.get_labels_for_metric("litellm_router_remaining_requests_metric"),
                     enum_values=enum_values,
                     label_context=label_context,
                 )
-                self.litellm_remaining_requests_metric.labels(**_labels).set(remaining_requests)
+                self.litellm_router_remaining_requests_metric.labels(**_labels).set(remaining_requests)
         except Exception as e:
             verbose_logger.exception("Prometheus Error: _async_set_router_remaining_metrics. Exception occured - %s", e)
 
@@ -3859,11 +3856,8 @@ class PrometheusLogger(CustomLogger):
                     model_group=enum_values.model_group,
                 )
 
-            additional_headers: Final = _ADDITIONAL_HEADERS.validate_python(
-                standard_logging_payload["hidden_params"]["additional_headers"] or {}
-            )
-            remaining_requests: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_requests"))
-            remaining_tokens: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_tokens"))
+            hidden_params: Final = standard_logging_payload["hidden_params"]
+            additional_headers: Final = _ADDITIONAL_HEADERS.validate_python(hidden_params["additional_headers"] or {})
 
             if litellm_overhead_time_ms := standard_logging_payload["hidden_params"].get("litellm_overhead_time_ms"):
                 _labels = prometheus_label_factory(
@@ -3881,27 +3875,33 @@ class PrometheusLogger(CustomLogger):
                 label_context=label_context,
             )
 
-            if remaining_requests is not None:
-                """
-                "model_group",
-                "api_provider",
-                "api_base",
-                "litellm_model_name"
-                """
-                _labels = prometheus_label_factory(
-                    supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_remaining_requests_metric"),
-                    enum_values=enum_values,
-                    label_context=label_context,
-                )
-                self.litellm_remaining_requests_metric.labels(**_labels).set(remaining_requests)
-
-            if remaining_tokens is not None:
-                _labels = prometheus_label_factory(
-                    supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_remaining_tokens_metric"),
-                    enum_values=enum_values,
-                    label_context=label_context,
-                )
-                self.litellm_remaining_tokens_metric.labels(**_labels).set(remaining_tokens)
+            router_requests: Final = hidden_params.get("router_remaining_requests")
+            router_tokens: Final = hidden_params.get("router_remaining_tokens")
+            for metric, gauge, value in (
+                (
+                    "litellm_remaining_requests_metric",
+                    self.litellm_remaining_requests_metric,
+                    additional_headers.get("x_ratelimit_remaining_requests") if router_requests is None else None,
+                ),
+                (
+                    "litellm_remaining_tokens_metric",
+                    self.litellm_remaining_tokens_metric,
+                    additional_headers.get("x_ratelimit_remaining_tokens") if router_tokens is None else None,
+                ),
+                (
+                    "litellm_router_remaining_requests_metric",
+                    self.litellm_router_remaining_requests_metric,
+                    router_requests,
+                ),
+                ("litellm_router_remaining_tokens_metric", self.litellm_router_remaining_tokens_metric, router_tokens),
+            ):
+                if (reading := _gauge_reading_or_none(value)) is not None:
+                    _labels = prometheus_label_factory(
+                        supported_enum_labels=self.get_labels_for_metric(metric),
+                        enum_values=enum_values,
+                        label_context=label_context,
+                    )
+                    gauge.labels(**_labels).set(reading)
 
             """
             log these labels

@@ -208,12 +208,19 @@ def response_total_token_count(response: object) -> int:
 
 
 def apply_remaining_usage_headers(
-    additional_headers: dict[str, object],
+    response: object,
     remaining_usage: Mapping[str, object],
 ) -> None:
+    additional_headers: Final = ensure_response_additional_headers(response)
+    hidden_params: Final = get_hidden_params_dict(response)
     for header, value in remaining_usage.items():
         if value is not None and header not in additional_headers:
             additional_headers[header] = value
+            if header == "x-ratelimit-remaining-requests":
+                hidden_params["router_remaining_requests"] = value
+            elif header == "x-ratelimit-remaining-tokens":
+                hidden_params["router_remaining_tokens"] = value
+    _write_hidden_params(response, hidden_params)
 
 
 def _normalize_hidden_params(hidden_params: object) -> dict[str, object]:

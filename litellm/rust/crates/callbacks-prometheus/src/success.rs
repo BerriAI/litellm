@@ -672,6 +672,8 @@ impl Success<'_> {
         }
         let remaining_requests = gauge_reading(&py(state.provider_remaining_requests.as_ref()));
         let remaining_tokens = gauge_reading(&py(state.provider_remaining_tokens.as_ref()));
+        let router_requests = gauge_reading(&py(state.router_remaining_requests.as_ref()));
+        let router_tokens = gauge_reading(&py(state.router_remaining_tokens.as_ref()));
         let context = values.context(self.settings());
         let overhead = py(facts.timing.overhead_ms.as_ref());
         if is_truthy(&overhead) {
@@ -699,6 +701,8 @@ impl Success<'_> {
         for (name, reading) in [
             ("litellm_remaining_requests_metric", remaining_requests),
             ("litellm_remaining_tokens_metric", remaining_tokens),
+            ("litellm_router_remaining_requests_metric", router_requests),
+            ("litellm_router_remaining_tokens_metric", router_tokens),
         ] {
             if let Some(reading) = reading {
                 let labels = self.emit.labels(name, &context);

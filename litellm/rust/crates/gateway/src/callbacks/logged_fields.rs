@@ -264,6 +264,8 @@ fn rate_limit_state(payload: &Value) -> Value {
         "limiter_headers": limiter_headers,
         "provider_remaining_requests": header("x_ratelimit_remaining_requests"),
         "provider_remaining_tokens": header("x_ratelimit_remaining_tokens"),
+        "router_remaining_requests": get(hidden, "router_remaining_requests"),
+        "router_remaining_tokens": get(hidden, "router_remaining_tokens"),
         "hidden_params_present": hidden.is_object(),
         "additional_headers_present": headers.is_some(),
     })

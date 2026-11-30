@@ -631,6 +631,34 @@
       ]
     },
     {
+      "declared": "litellm_router_remaining_requests_metric",
+      "documentation": "Requests remaining in the LiteLLM router model group's configured RPM window",
+      "kind": "gauge",
+      "labelnames": [
+        "model_group",
+        "api_provider",
+        "api_base",
+        "litellm_model_name",
+        "hashed_api_key",
+        "api_key_alias",
+        "model_id"
+      ]
+    },
+    {
+      "declared": "litellm_router_remaining_tokens_metric",
+      "documentation": "Tokens remaining in the LiteLLM router model group's configured TPM window",
+      "kind": "gauge",
+      "labelnames": [
+        "model_group",
+        "api_provider",
+        "api_base",
+        "litellm_model_name",
+        "hashed_api_key",
+        "api_key_alias",
+        "model_id"
+      ]
+    },
+    {
       "declared": "litellm_overhead_latency_metric",
       "documentation": "Latency overhead (milliseconds) added by LiteLLM processing",
       "kind": "histogram",
@@ -1380,6 +1408,24 @@
       "model_id"
     ],
     "litellm_remaining_tokens_metric": [
+      "model_group",
+      "api_provider",
+      "api_base",
+      "litellm_model_name",
+      "hashed_api_key",
+      "api_key_alias",
+      "model_id"
+    ],
+    "litellm_router_remaining_requests_metric": [
+      "model_group",
+      "api_provider",
+      "api_base",
+      "litellm_model_name",
+      "hashed_api_key",
+      "api_key_alias",
+      "model_id"
+    ],
+    "litellm_router_remaining_tokens_metric": [
       "model_group",
       "api_provider",
       "api_base",

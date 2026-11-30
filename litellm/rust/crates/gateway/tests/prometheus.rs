@@ -29,8 +29,17 @@ fn config(upstream: &MockServer) -> Config {
 
 /// The config of one deployment at `upstream`, with `callbacks` and more `general_settings`.
 fn configured(upstream: &MockServer, callbacks: &str, general: &str) -> Config {
+    configured_with_deployment(upstream, callbacks, general, "")
+}
+
+fn configured_with_deployment(
+    upstream: &MockServer,
+    callbacks: &str,
+    general: &str,
+    deployment: &str,
+) -> Config {
     Config::from_yaml(&format!(
-        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: claude-1\nrouter_settings:\n  num_retries: 0\nlitellm_settings:\n  callbacks: {callbacks}\ngeneral_settings:\n  master_key: {MASTER_KEY}\n{general}",
+        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\n{deployment}    model_info:\n      id: claude-1\nrouter_settings:\n  num_retries: 0\nlitellm_settings:\n  callbacks: {callbacks}\ngeneral_settings:\n  master_key: {MASTER_KEY}\n{general}",
         upstream.uri()
     ))
     .unwrap()
@@ -680,6 +689,68 @@ fn gauge(text: &str, name: &str, labels: &[&str]) -> Option<f64> {
         .collect();
     assert!(found.len() <= 1, "{name} {labels:?} in {text}");
     found.first().map(|line| value(line).parse().unwrap())
+}
+
+#[rstest]
+#[case::provider(Some("12"), Some("700"), true)]
+#[case::mixed(Some("12"), None, true)]
+#[case::router(None, None, true)]
+#[case::no_limits(None, None, false)]
+#[tokio::test]
+async fn provider_and_router_remaining_quota_use_separate_gauges(
+    #[case] requests: Option<&str>,
+    #[case] tokens: Option<&str>,
+    #[case] router_limits: bool,
+) {
+    let upstream = MockServer::start().await;
+    let mut reply = ResponseTemplate::new(200).set_body_json(json!({
+        "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-unlisted-9",
+        "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 5}
+    }));
+    if let Some(requests) = requests {
+        reply = reply.insert_header("anthropic-ratelimit-requests-remaining", requests);
+    }
+    if let Some(tokens) = tokens {
+        reply = reply.insert_header("anthropic-ratelimit-tokens-remaining", tokens);
+    }
+    Mock::given(method("POST"))
+        .respond_with(reply)
+        .mount(&upstream)
+        .await;
+    let deployment = if router_limits {
+        "      rpm: 200\n      tpm: 2000\n"
+    } else {
+        ""
+    };
+    let config = configured_with_deployment(&upstream, "[prometheus]", "", deployment);
+    let app = app(&config).await;
+
+    let response = app.clone().oneshot(messages_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let router_requests = (router_limits && requests.is_none())
+        .then(|| header_number(&response, "x-ratelimit-remaining-requests"));
+    let router_tokens = (router_limits && tokens.is_none())
+        .then(|| header_number(&response, "x-ratelimit-remaining-tokens"));
+    let _ = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+    let text = once_logged(&app, "litellm_proxy_total_requests_metric_total").await;
+
+    assert_eq!(
+        gauge(&text, "litellm_remaining_requests_metric", &[]),
+        requests.map(|value| value.parse().unwrap())
+    );
+    assert_eq!(
+        gauge(&text, "litellm_remaining_tokens_metric", &[]),
+        tokens.map(|value| value.parse().unwrap())
+    );
+    assert_eq!(
+        gauge(&text, "litellm_router_remaining_requests_metric", &[]),
+        router_requests
+    );
+    assert_eq!(
+        gauge(&text, "litellm_router_remaining_tokens_metric", &[]),
+        router_tokens
+    );
 }
 
 /// The limiter's counts reach the logger through the logging payload's `additional_headers`, as

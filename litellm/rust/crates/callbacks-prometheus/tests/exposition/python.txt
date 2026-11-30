@@ -103,6 +103,10 @@ litellm_spend_metric_total{api_key_alias="alias",api_provider="line\nbreak",clie
 # TYPE litellm_remaining_requests_metric gauge
 # HELP litellm_remaining_tokens_metric remaining tokens for model, returned from LLM API Provider
 # TYPE litellm_remaining_tokens_metric gauge
+# HELP litellm_router_remaining_requests_metric Requests remaining in the LiteLLM router model group's configured RPM window
+# TYPE litellm_router_remaining_requests_metric gauge
+# HELP litellm_router_remaining_tokens_metric Tokens remaining in the LiteLLM router model group's configured TPM window
+# TYPE litellm_router_remaining_tokens_metric gauge
 # HELP litellm_overhead_latency_metric Latency overhead (milliseconds) added by LiteLLM processing
 # TYPE litellm_overhead_latency_metric histogram
 # HELP litellm_overhead_with_guardrails_latency_metric Total internal latency (seconds) added by LiteLLM, including pre/post-call guardrails (excludes the LLM API call)

@@ -88,6 +88,8 @@ fn hidden_params(hidden_params: HiddenParams, cache_key: Option<String>) -> wire
         api_base: hidden_params.api_base,
         response_cost: hidden_params.response_cost,
         additional_headers: hidden_params.additional_headers,
+        router_remaining_requests: hidden_params.router_remaining_requests,
+        router_remaining_tokens: hidden_params.router_remaining_tokens,
         litellm_overhead_time_ms: hidden_params.litellm_overhead_time_ms,
         batch_models: hidden_params.batch_models,
         batch_successful_requests: hidden_params.batch_successful_requests,

@@ -2630,6 +2630,17 @@
           "legendFormat": "{{model_group}} / {{api_provider}}",
           "range": true,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "min by (model_group) (litellm_router_remaining_requests_metric)",
+          "legendFormat": "{{model_group}} / router",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "litellm_remaining_requests_metric",
@@ -2687,6 +2698,17 @@
           "legendFormat": "{{model_group}} / {{api_provider}}",
           "range": true,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "min by (model_group) (litellm_router_remaining_tokens_metric)",
+          "legendFormat": "{{model_group}} / router",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "litellm_remaining_tokens_metric",

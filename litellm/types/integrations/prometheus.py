@@ -249,6 +249,8 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_overhead_with_guardrails_latency_metric",
     "litellm_remaining_requests_metric",
     "litellm_remaining_tokens_metric",
+    "litellm_router_remaining_requests_metric",
+    "litellm_router_remaining_tokens_metric",
     "litellm_proxy_total_requests_metric",
     "litellm_proxy_failed_requests_metric",
     "litellm_deployment_latency_per_output_token",
@@ -588,6 +590,9 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.API_KEY_ALIAS.value,
         UserAPIKeyLabelNames.MODEL_ID.value,
     ]
+
+    litellm_router_remaining_requests_metric = litellm_remaining_requests_metric
+    litellm_router_remaining_tokens_metric = litellm_remaining_tokens_metric
 
     litellm_requests_metric = [
         UserAPIKeyLabelNames.END_USER.value,

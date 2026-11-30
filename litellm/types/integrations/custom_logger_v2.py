@@ -414,6 +414,8 @@ class RateLimitState(Record):
     limiter_headers: Mapping[str, Scalar] | None = None
     provider_remaining_requests: Scalar | None = None
     provider_remaining_tokens: Scalar | None = None
+    router_remaining_requests: Scalar | None = None
+    router_remaining_tokens: Scalar | None = None
     hidden_params_present: bool | None = None
     additional_headers_present: bool | None = None
 
