@@ -451,6 +451,12 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
                 "payload_too_large",
                 "the request body is too large",
             ),
+            F::LicenseRequired { feature } => AdminError::new(
+                StatusCode::FORBIDDEN,
+                "license_required",
+                "the feature requires a license",
+            )
+            .with_details(json!({"feature_id": feature})),
             F::UnsupportedMediaType => AdminError::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "unsupported_media_type",

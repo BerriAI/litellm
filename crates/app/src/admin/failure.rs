@@ -43,6 +43,9 @@ pub enum AdminFailure {
     /// API does not accept.
     #[error("{reason}")]
     InvalidRequest { reason: String },
+    /// 403 `license_required`: the feature the license lacks.
+    #[error("the feature {feature} needs a license")]
+    LicenseRequired { feature: String },
     /// 413.
     #[error("the request body is too large")]
     PayloadTooLarge,
