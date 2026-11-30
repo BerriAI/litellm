@@ -125,7 +125,10 @@ interface ModelAccumulator {
   realizedSavings: number;
   gatewayInjectedSavings: number;
   daily: Map<string, { promptTokens: number; cacheReadTokens: number }>;
-  keys: Map<string, { alias: string; teamId: string | null; promptTokens: number; cacheReadTokens: number; cacheWriteTokens: number }>;
+  keys: Map<
+    string,
+    { alias: string; teamId: string | null; promptTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
+  >;
 }
 
 const emptyAccumulator = (): ModelAccumulator => ({
@@ -255,6 +258,96 @@ const buildDiagnosis = (params: {
   };
 };
 
+interface ModelRowContext {
+  sortedDates: readonly string[];
+  latestDates: ReadonlySet<string>;
+  thresholdPct: number;
+  netSavingsPerCachedToken: number | null;
+}
+
+const buildModelRow = (model: string, acc: ModelAccumulator, ctx: ModelRowContext): ModelPromptCachingRow => {
+  const { sortedDates, latestDates, thresholdPct, netSavingsPerCachedToken } = ctx;
+  const provider = providerForModel(model) ?? "unknown";
+  const uncachedTokens = Math.max(0, acc.promptTokens - acc.cacheReadTokens - acc.cacheWriteTokens);
+  const hitRate = Number(((acc.cacheReadTokens / acc.promptTokens) * 100).toFixed(1));
+  const daily: ModelDailyHitRate[] = [...acc.daily.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, bucket]) => ({
+      date,
+      promptTokens: bucket.promptTokens,
+      cacheReadTokens: bucket.cacheReadTokens,
+      hitRate: bucket.promptTokens > 0 ? Number(((bucket.cacheReadTokens / bucket.promptTokens) * 100).toFixed(1)) : 0,
+    }));
+
+  const firstSeenDate = daily[0]?.date ?? sortedDates[0] ?? "";
+  const activeDays = daily.length;
+  const isNew =
+    sortedDates.length >= NEW_MODEL_MIN_RANGE_DAYS &&
+    activeDays <= NEW_MODEL_MAX_ACTIVE_DAYS &&
+    daily.every((d) => latestDates.has(d.date));
+  const deltaPct = isNew ? null : computeSplitDelta(daily, sortedDates);
+  const isRegression = deltaPct !== null && deltaPct <= -REGRESSION_DROP_THRESHOLD_PP;
+  const isLow = hitRate < thresholdPct;
+  const isFlagged = isLow || isRegression;
+  const estMissedSavings =
+    netSavingsPerCachedToken !== null ? Number((uncachedTokens * netSavingsPerCachedToken).toFixed(2)) : null;
+
+  const topKeys: ModelCacheKeyRow[] = [...acc.keys.entries()]
+    .map(([apiKey, k]) => {
+      const keyUncached = Math.max(0, k.promptTokens - k.cacheReadTokens - k.cacheWriteTokens);
+      return {
+        apiKey,
+        keyAlias: k.alias,
+        teamId: k.teamId,
+        promptTokens: k.promptTokens,
+        cacheReadTokens: k.cacheReadTokens,
+        cacheWriteTokens: k.cacheWriteTokens,
+        uncachedTokens: keyUncached,
+        hitRate: k.promptTokens > 0 ? Number(((k.cacheReadTokens / k.promptTokens) * 100).toFixed(1)) : 0,
+      };
+    })
+    .sort((a, b) => b.uncachedTokens - a.uncachedTokens)
+    .slice(0, 5);
+
+  const diagnosisInput = {
+    model,
+    provider,
+    hitRate,
+    cacheWriteTokens: acc.cacheWriteTokens,
+    isNew,
+    isRegression,
+    deltaPct,
+    thresholdPct,
+  };
+  const guidance = buildDiagnosis(diagnosisInput);
+
+  return {
+    model,
+    provider,
+    providerLabel: providerLabelFor(provider),
+    promptTokens: acc.promptTokens,
+    cacheReadTokens: acc.cacheReadTokens,
+    cacheWriteTokens: acc.cacheWriteTokens,
+    uncachedTokens,
+    hitRate,
+    deltaPct,
+    requests: acc.requests,
+    spend: acc.spend,
+    realizedSavings: acc.realizedSavings,
+    gatewayInjectedSavings: acc.gatewayInjectedSavings,
+    estMissedSavings,
+    firstSeenDate,
+    activeDays,
+    isNew,
+    isLow,
+    isRegression,
+    isFlagged,
+    ...guidance,
+    daily,
+    topKeys,
+  };
+};
+
 export function computePromptCachingAnalytics(
   results: readonly DailyData[],
   dimension: PromptCachingDimension = "model_groups",
@@ -286,87 +379,17 @@ export function computePromptCachingAnalytics(
 
   const latestDates = new Set(sortedDates.slice(-NEW_MODEL_MAX_ACTIVE_DAYS));
 
+  const rowContext: ModelRowContext = {
+    sortedDates,
+    latestDates,
+    thresholdPct,
+    netSavingsPerCachedToken,
+  };
   const rows: ModelPromptCachingRow[] = [];
   for (const [model, acc] of byModel.entries()) {
     if (acc.promptTokens <= 0) continue;
-    const provider = providerForModel(model) ?? "unknown";
-    const uncachedTokens = Math.max(0, acc.promptTokens - acc.cacheReadTokens - acc.cacheWriteTokens);
-    const hitRate = Number(((acc.cacheReadTokens / acc.promptTokens) * 100).toFixed(1));
-    const daily: ModelDailyHitRate[] = [...acc.daily.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([date, bucket]) => ({
-        date,
-        promptTokens: bucket.promptTokens,
-        cacheReadTokens: bucket.cacheReadTokens,
-        hitRate: bucket.promptTokens > 0 ? Number(((bucket.cacheReadTokens / bucket.promptTokens) * 100).toFixed(1)) : 0,
-      }));
-
-    const firstSeenDate = daily[0]?.date ?? sortedDates[0] ?? "";
-    const activeDays = daily.length;
-    const isNew =
-      sortedDates.length >= NEW_MODEL_MIN_RANGE_DAYS &&
-      activeDays <= NEW_MODEL_MAX_ACTIVE_DAYS &&
-      daily.every((d) => latestDates.has(d.date));
-    const deltaPct = isNew ? null : computeSplitDelta(daily, sortedDates);
-    const isRegression = deltaPct !== null && deltaPct <= -REGRESSION_DROP_THRESHOLD_PP;
-    const isLow = hitRate < thresholdPct;
-    const isFlagged = isLow || isRegression;
-    const estMissedSavings =
-      netSavingsPerCachedToken !== null ? Number((uncachedTokens * netSavingsPerCachedToken).toFixed(2)) : null;
-
-    const topKeys: ModelCacheKeyRow[] = [...acc.keys.entries()]
-      .map(([apiKey, k]) => {
-        const keyUncached = Math.max(0, k.promptTokens - k.cacheReadTokens - k.cacheWriteTokens);
-        return {
-          apiKey,
-          keyAlias: k.alias,
-          teamId: k.teamId,
-          promptTokens: k.promptTokens,
-          cacheReadTokens: k.cacheReadTokens,
-          cacheWriteTokens: k.cacheWriteTokens,
-          uncachedTokens: keyUncached,
-          hitRate: k.promptTokens > 0 ? Number(((k.cacheReadTokens / k.promptTokens) * 100).toFixed(1)) : 0,
-        };
-      })
-      .sort((a, b) => b.uncachedTokens - a.uncachedTokens)
-      .slice(0, 5);
-
-    const guidance = buildDiagnosis({
-      model,
-      provider,
-      hitRate,
-      cacheWriteTokens: acc.cacheWriteTokens,
-      isNew,
-      isRegression,
-      deltaPct,
-      thresholdPct,
-    });
-
-    rows.push({
-      model,
-      provider,
-      providerLabel: providerLabelFor(provider),
-      promptTokens: acc.promptTokens,
-      cacheReadTokens: acc.cacheReadTokens,
-      cacheWriteTokens: acc.cacheWriteTokens,
-      uncachedTokens,
-      hitRate,
-      deltaPct,
-      requests: acc.requests,
-      spend: acc.spend,
-      realizedSavings: acc.realizedSavings,
-      gatewayInjectedSavings: acc.gatewayInjectedSavings,
-      estMissedSavings,
-      firstSeenDate,
-      activeDays,
-      isNew,
-      isLow,
-      isRegression,
-      isFlagged,
-      ...guidance,
-      daily,
-      topKeys,
-    });
+    const row = buildModelRow(model, acc, rowContext);
+    rows.push(row);
   }
 
   rows.sort((a, b) => a.hitRate - b.hitRate);
@@ -377,7 +400,8 @@ export function computePromptCachingAnalytics(
   const totalCacheWriteTokens = rows.reduce((sum, r) => sum + r.cacheWriteTokens, 0);
   const totalUncachedTokens = rows.reduce((sum, r) => sum + r.uncachedTokens, 0);
   const totalEstMissedSavings = rows.reduce((sum, r) => sum + (r.estMissedSavings ?? 0), 0);
-  const overallHitRate = totalPromptTokens > 0 ? Number(((totalCacheReadTokens / totalPromptTokens) * 100).toFixed(1)) : 0;
+  const overallHitRate =
+    totalPromptTokens > 0 ? Number(((totalCacheReadTokens / totalPromptTokens) * 100).toFixed(1)) : 0;
 
   const overallDaily: ModelDailyHitRate[] = sortedDays.map((day) => {
     const p = day.metrics.prompt_tokens ?? 0;

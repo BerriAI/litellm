@@ -135,11 +135,7 @@ describe("computePromptCachingAnalytics", () => {
 
     const analytics = computePromptCachingAnalytics(days, "model_groups", 20);
 
-    expect(analytics.rows.map((r) => r.model)).toEqual([
-      "gemini-hydrogen",
-      "gemini-3.8-flash",
-      "claude-sonnet-5-5",
-    ]);
+    expect(analytics.rows.map((r) => r.model)).toEqual(["gemini-hydrogen", "gemini-3.8-flash", "claude-sonnet-5-5"]);
 
     const hydrogen = analytics.rows[0];
     expect(hydrogen.provider).toBe("gemini");

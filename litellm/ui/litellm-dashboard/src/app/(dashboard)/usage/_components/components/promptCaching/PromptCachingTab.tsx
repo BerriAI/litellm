@@ -14,7 +14,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import type { DailyData } from "@/components/UsagePage/types";
 import { cn } from "@/lib/cva.config";
 import { colorForModel, modelColorMap } from "../overview/overviewData";
-import { ChartSkeleton, PANEL_INSET_X, Panel, Segmented, Sparkline, Stat } from "../overview/Primitives";
+import { ChartSkeleton, Panel, Segmented } from "../overview/Primitives";
 import {
   formatCompactTokens,
   formatPct,
@@ -24,6 +24,7 @@ import {
   type BarMetric,
 } from "./ModelBarChart";
 import { ModelDiagnosticDialog } from "./ModelDiagnosticDialog";
+import { PromptCachingKpiStrip } from "./PromptCachingKpiStrip";
 import {
   computePromptCachingAnalytics,
   type ModelPromptCachingRow,
@@ -50,7 +51,6 @@ type SortColumn =
   | "estMissedSavings";
 type SortDir = "asc" | "desc";
 
-const BRAND = "#2b3fd6";
 const ALERT_RED = "#ef4444";
 
 const getHitRateBarColor = (row: ModelPromptCachingRow): string => {
@@ -76,15 +76,6 @@ function SortDirectionIcon({ active, sortDir }: { active: boolean; sortDir: Sort
   if (!active) return <ArrowUpDown className={className} />;
   if (sortDir === "asc") return <ArrowUp className={className} />;
   return <ArrowDown className={className} />;
-}
-
-function StatCell({ children, trend }: { children: React.ReactNode; trend?: React.ReactNode }) {
-  return (
-    <div className="flex flex-col justify-between border-b pt-4 lg:border-b-0">
-      <div className={cn("pb-3", PANEL_INSET_X)}>{children}</div>
-      {trend && <div className="px-2 pb-1">{trend}</div>}
-    </div>
-  );
 }
 
 function HitRateBar({ row }: { row: ModelPromptCachingRow }) {
@@ -133,6 +124,114 @@ function SortableHeader({
     </TableHead>
   );
 }
+
+function FlaggedAlertStrip({
+  flaggedRows,
+  thresholdPct,
+  filterMode,
+  onInspect,
+  onToggleFlaggedFilter,
+}: {
+  flaggedRows: readonly ModelPromptCachingRow[];
+  thresholdPct: number;
+  filterMode: FilterMode;
+  onInspect: (modelName: string) => void;
+  onToggleFlaggedFilter: () => void;
+}) {
+  const { t } = useTranslation();
+  const primaryFlagged = flaggedRows[0] ?? null;
+
+  return (
+    <div
+      role="alert"
+      className="flex flex-col gap-3 rounded-xl border border-destructive/25 border-l-[3px] border-l-destructive bg-card px-4 py-3 shadow-2xs sm:flex-row sm:items-center sm:justify-between"
+    >
+      <div className="flex items-start gap-2.5">
+        <span className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-destructive/10 text-destructive">
+          <AlertTriangle className="size-3.5" />
+        </span>
+        <div className="space-y-1.5">
+          <div className="text-sm font-medium text-foreground">
+            <span>
+              {t("usage.pageView.promptCaching.flaggedBannerTitle", {
+                count: flaggedRows.length,
+              })}
+            </span>{" "}
+            <span className="font-normal text-muted-foreground">
+              {t("usage.pageView.promptCaching.flaggedBannerCriteria", { threshold: thresholdPct })}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {flaggedRows.map((row) => (
+              <button
+                key={row.model}
+                type="button"
+                onClick={() => onInspect(row.model)}
+                className="inline-flex items-center gap-1.5 rounded-md border bg-muted/35 px-2 py-0.5 text-xs text-foreground transition-colors hover:border-destructive/40 hover:bg-destructive/5"
+              >
+                <ProviderLogo provider={row.provider} className="size-3.5 rounded-[3px]" />
+                <span className="font-mono font-medium">{row.model}</span>
+                <span className="font-semibold text-destructive tabular-nums">{formatPct(row.hitRate)}</span>
+                {row.isNew && (
+                  <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
+                    {t("usage.pageView.promptCaching.badgeNew")}
+                  </Badge>
+                )}
+                {row.isRegression && row.deltaPct !== null && (
+                  <span className="text-destructive tabular-nums">
+                    {`(${t("usage.pageView.promptCaching.deltaPp", { delta: row.deltaPct })})`}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {primaryFlagged && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="border-destructive/30 text-destructive hover:bg-destructive/10"
+            onClick={() => onInspect(primaryFlagged.model)}
+          >
+            {t("usage.pageView.promptCaching.inspectModel", { model: primaryFlagged.model })}
+          </Button>
+        )}
+        <Button size="sm" variant={filterMode === "flagged" ? "default" : "outline"} onClick={onToggleFlaggedFilter}>
+          {filterMode === "flagged"
+            ? t("usage.pageView.promptCaching.showAllModels")
+            : t("usage.pageView.promptCaching.filterFlagged", { count: flaggedRows.length })}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+const matchesRowFilters = (
+  row: ModelPromptCachingRow,
+  filterMode: FilterMode,
+  selectedProvider: string,
+  query: string,
+): boolean => {
+  if (filterMode === "flagged" && !row.isFlagged) return false;
+  if (filterMode === "new" && !row.isNew) return false;
+  if (filterMode === "regressions" && !row.isRegression) return false;
+  if (selectedProvider !== "all" && row.provider !== selectedProvider) return false;
+  if (query && !row.model.toLowerCase().includes(query) && !row.providerLabel.toLowerCase().includes(query)) {
+    return false;
+  }
+  return true;
+};
+
+const compareRows = (a: ModelPromptCachingRow, b: ModelPromptCachingRow, sortColumn: SortColumn, sortDir: SortDir) => {
+  const av = a[sortColumn] ?? -9999;
+  const bv = b[sortColumn] ?? -9999;
+  if (typeof av === "string" && typeof bv === "string") {
+    return sortDir === "asc" ? av.localeCompare(bv) : bv.localeCompare(av);
+  }
+  return sortDir === "asc" ? Number(av) - Number(bv) : Number(bv) - Number(av);
+};
 
 export default function PromptCachingTab({
   results,
@@ -183,22 +282,8 @@ export default function PromptCachingTab({
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return [...analytics.rows]
-      .filter((row) => {
-        if (filterMode === "flagged" && !row.isFlagged) return false;
-        if (filterMode === "new" && !row.isNew) return false;
-        if (filterMode === "regressions" && !row.isRegression) return false;
-        if (selectedProvider !== "all" && row.provider !== selectedProvider) return false;
-        if (q && !row.model.toLowerCase().includes(q) && !row.providerLabel.toLowerCase().includes(q)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        const av = a[sortColumn] ?? -9999;
-        const bv = b[sortColumn] ?? -9999;
-        if (typeof av === "string" && typeof bv === "string") {
-          return sortDir === "asc" ? av.localeCompare(bv) : bv.localeCompare(av);
-        }
-        return sortDir === "asc" ? Number(av) - Number(bv) : Number(bv) - Number(av);
-      });
+      .filter((row) => matchesRowFilters(row, filterMode, selectedProvider, q))
+      .sort((a, b) => compareRows(a, b, sortColumn, sortDir));
   }, [analytics.rows, filterMode, selectedProvider, searchQuery, sortColumn, sortDir]);
 
   const barChartData = useMemo(() => {
@@ -232,8 +317,6 @@ export default function PromptCachingTab({
     }),
     [analytics.rows, analytics.flaggedRows.length],
   );
-
-  const primaryFlagged = analytics.flaggedRows[0] ?? null;
 
   const getBarChartSubtitle = (): string => {
     if (barMetric === "hitRate") return t("usage.pageView.promptCaching.barChartSubtitleHitRate");
@@ -354,161 +437,16 @@ export default function PromptCachingTab({
   return (
     <div className="grid gap-3" data-testid="usage-prompt-caching-tab">
       {!loading && analytics.flaggedRows.length > 0 && (
-        <div
-          role="alert"
-          className="flex flex-col gap-3 rounded-xl border border-destructive/25 border-l-[3px] border-l-destructive bg-card px-4 py-3 shadow-2xs sm:flex-row sm:items-center sm:justify-between"
-        >
-          <div className="flex items-start gap-2.5">
-            <span className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-destructive/10 text-destructive">
-              <AlertTriangle className="size-3.5" />
-            </span>
-            <div className="space-y-1.5">
-              <div className="text-sm font-medium text-foreground">
-                <span>
-                  {t("usage.pageView.promptCaching.flaggedBannerTitle", {
-                    count: analytics.flaggedRows.length,
-                  })}
-                </span>{" "}
-                <span className="font-normal text-muted-foreground">
-                  {t("usage.pageView.promptCaching.flaggedBannerCriteria", { threshold: thresholdPct })}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {analytics.flaggedRows.map((row) => (
-                  <button
-                    key={row.model}
-                    type="button"
-                    onClick={() => setInspectedModelName(row.model)}
-                    className="inline-flex items-center gap-1.5 rounded-md border bg-muted/35 px-2 py-0.5 text-xs text-foreground transition-colors hover:border-destructive/40 hover:bg-destructive/5"
-                  >
-                    <ProviderLogo provider={row.provider} className="size-3.5 rounded-[3px]" />
-                    <span className="font-mono font-medium">{row.model}</span>
-                    <span className="font-semibold text-destructive tabular-nums">{formatPct(row.hitRate)}</span>
-                    {row.isNew && (
-                      <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
-                        {t("usage.pageView.promptCaching.badgeNew")}
-                      </Badge>
-                    )}
-                    {row.isRegression && row.deltaPct !== null && (
-                      <span className="text-destructive tabular-nums">
-                        {`(${t("usage.pageView.promptCaching.deltaPp", { delta: row.deltaPct })})`}
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            {primaryFlagged && (
-              <Button
-                size="sm"
-                variant="outline"
-                className="border-destructive/30 text-destructive hover:bg-destructive/10"
-                onClick={() => setInspectedModelName(primaryFlagged.model)}
-              >
-                {t("usage.pageView.promptCaching.inspectModel", { model: primaryFlagged.model })}
-              </Button>
-            )}
-            <Button
-              size="sm"
-              variant={filterMode === "flagged" ? "default" : "outline"}
-              onClick={() => setFilterMode((prev) => (prev === "flagged" ? "all" : "flagged"))}
-            >
-              {filterMode === "flagged"
-                ? t("usage.pageView.promptCaching.showAllModels")
-                : t("usage.pageView.promptCaching.filterFlagged", { count: analytics.flaggedRows.length })}
-            </Button>
-          </div>
-        </div>
+        <FlaggedAlertStrip
+          flaggedRows={analytics.flaggedRows}
+          thresholdPct={thresholdPct}
+          filterMode={filterMode}
+          onInspect={(modelName) => setInspectedModelName(modelName)}
+          onToggleFlaggedFilter={() => setFilterMode((prev) => (prev === "flagged" ? "all" : "flagged"))}
+        />
       )}
 
-      <div className="grid grid-cols-1 overflow-hidden rounded-xl border bg-card sm:grid-cols-2 lg:grid-cols-4 lg:divide-x">
-        <StatCell
-          trend={
-            analytics.dailySparklines.length > 1 ? (
-              <Sparkline data={analytics.dailySparklines} dataKey="hitRate" color={BRAND} className="h-14" />
-            ) : undefined
-          }
-        >
-          <Stat
-            label={t("usage.pageView.promptCaching.kpiOverallHitRate")}
-            value={loading ? null : formatPct(analytics.summary.overallHitRate)}
-            pending={loading}
-            hint={
-              analytics.summary.deltaPct !== null
-                ? t("usage.pageView.promptCaching.kpiOverallHitRateDelta", {
-                    delta: `${analytics.summary.deltaPct > 0 ? "+" : ""}${analytics.summary.deltaPct}`,
-                  })
-                : t("usage.pageView.promptCaching.kpiOverallHitRateHint")
-            }
-          />
-        </StatCell>
-        <StatCell
-          trend={
-            analytics.dailySparklines.length > 1 ? (
-              <Sparkline data={analytics.dailySparklines} dataKey="flaggedModels" color={BRAND} className="h-14" />
-            ) : undefined
-          }
-        >
-          <Stat
-            label={t("usage.pageView.promptCaching.kpiFlaggedModels")}
-            value={loading ? null : `${analytics.summary.flaggedCount} / ${analytics.summary.totalModels}`}
-            pending={loading}
-            tone={analytics.summary.flaggedCount > 0 ? "destructive" : undefined}
-            hint={
-              loading
-                ? undefined
-                : t("usage.pageView.promptCaching.kpiFlaggedModelsHint", {
-                    low: analytics.rows.filter((r) => r.isLow).length,
-                    threshold: thresholdPct,
-                    drops: analytics.summary.regressionCount,
-                  })
-            }
-          />
-        </StatCell>
-        <StatCell
-          trend={
-            analytics.dailySparklines.length > 1 ? (
-              <Sparkline data={analytics.dailySparklines} dataKey="uncachedTokens" color={BRAND} className="h-14" />
-            ) : undefined
-          }
-        >
-          <Stat
-            label={t("usage.pageView.promptCaching.kpiUncachedTokens")}
-            value={loading ? null : formatCompactTokens(analytics.summary.totalUncachedTokens)}
-            pending={loading}
-            hint={
-              loading
-                ? undefined
-                : t("usage.pageView.promptCaching.kpiUncachedTokensHint", {
-                    read: formatCompactTokens(analytics.summary.totalCacheReadTokens),
-                    write: formatCompactTokens(analytics.summary.totalCacheWriteTokens),
-                  })
-            }
-          />
-        </StatCell>
-        <StatCell
-          trend={
-            analytics.dailySparklines.length > 1 ? (
-              <Sparkline data={analytics.dailySparklines} dataKey="realizedSavings" color={BRAND} className="h-14" />
-            ) : undefined
-          }
-        >
-          <Stat
-            label={t("usage.pageView.promptCaching.kpiEstMissedSavings")}
-            value={loading ? null : formatUsd(analytics.summary.totalEstMissedSavings)}
-            pending={loading}
-            hint={
-              loading
-                ? undefined
-                : t("usage.pageView.promptCaching.kpiEstMissedSavingsHint", {
-                    realized: formatUsd(analytics.summary.totalRealizedSavings),
-                  })
-            }
-          />
-        </StatCell>
-      </div>
+      <PromptCachingKpiStrip analytics={analytics} loading={loading} thresholdPct={thresholdPct} />
 
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         <Panel

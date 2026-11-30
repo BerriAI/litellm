@@ -20,7 +20,15 @@ vi.mock("@/components/molecules/models/ProviderLogo", () => ({
 vi.mock("../overview/Primitives", () => ({
   PANEL_INSET_X: "",
   ChartSkeleton: () => <div data-testid="chart-skeleton" />,
-  Panel: ({ title, children, action }: { title: React.ReactNode; children: React.ReactNode; action?: React.ReactNode }) => (
+  Panel: ({
+    title,
+    children,
+    action,
+  }: {
+    title: React.ReactNode;
+    children: React.ReactNode;
+    action?: React.ReactNode;
+  }) => (
     <section>
       <h2>{title}</h2>
       {action}
@@ -127,14 +135,7 @@ const sampleResults: DailyData[] = [
 
 describe("PromptCachingTab", () => {
   it("opens the diagnostic dialog popup when clicking a model bar and renders provider logos", () => {
-    render(
-      <PromptCachingTab
-        results={sampleResults}
-        loading={false}
-        thresholdPct={20}
-        onThresholdChange={vi.fn()}
-      />,
-    );
+    render(<PromptCachingTab results={sampleResults} loading={false} thresholdPct={20} onThresholdChange={vi.fn()} />);
 
     expect(screen.getAllByTestId("provider-logo-gemini").length).toBeGreaterThan(0);
     expect(screen.getAllByTestId("provider-logo-anthropic").length).toBeGreaterThan(0);

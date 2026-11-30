@@ -195,11 +195,7 @@ export function ModelBarChart({
                 style={{ width: `${thresholdPct}%` }}
               />
               {AXIS_TICKS.map((tick) => (
-                <div
-                  key={tick}
-                  className="absolute inset-y-0 border-l border-border/50"
-                  style={{ left: `${tick}%` }}
-                />
+                <div key={tick} className="absolute inset-y-0 border-l border-border/50" style={{ left: `${tick}%` }} />
               ))}
               <div
                 className="absolute inset-y-0 z-raised border-l-2 border-dashed border-destructive/80 transition-[left] duration-75"
