@@ -169,6 +169,12 @@ fn main() {
             out.flush().unwrap();
         }
     }
+    if let Some(name) = turn["stderr_env"].as_str() {
+        eprintln!(
+            "request failed with credential {}",
+            std::env::var(name).unwrap_or_default()
+        );
+    }
     write_record(&turn, count, &record);
     if let Some(ms) = turn["hold_ms"].as_u64() {
         std::thread::sleep(Duration::from_millis(ms));
