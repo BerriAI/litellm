@@ -18,9 +18,10 @@ from typing import Final
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlencode, urlparse
 
+import httpx
 import pytest
 import time_machine
-from fastapi import HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 pytest.importorskip("onelogin", reason="python3-saml (saml extra) is required for SAML SSO tests")
@@ -201,7 +202,9 @@ def _fake_request(cookies: dict[str, str] | None = None):
 async def _acs_login(
     b64: str, cache: DualCache, cookies: dict[str, str] | None = None
 ) -> tuple[CustomOpenID, SSOIdentityAssertion | None]:
-    return await SAMLAuthHandler.handle_acs(_fake_request(cookies), cache, {"SAMLResponse": b64})
+    identity: Final = await SAMLAuthHandler.handle_acs(_fake_request(cookies), cache, {"SAMLResponse": b64})
+    assert isinstance(identity, tuple)
+    return identity
 
 
 async def _acs(b64, cache, cookies=None):
@@ -229,6 +232,32 @@ def saml_env(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
 def saml_env_idp_initiated(saml_env: tuple[str, str], monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
     monkeypatch.setenv("SAML_ALLOW_UNSOLICITED", "true")
     return saml_env
+
+
+@pytest.mark.asyncio
+async def test_saml_debug_callback_is_disabled_after_opt_in_is_removed(
+    saml_env: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.ui_sso import router
+
+    key, cert = saml_env
+    monkeypatch.setattr(proxy_server, "saml_sso_cache", _shared_cache())
+    monkeypatch.setenv("ENABLE_SSO_DEBUG", "true")
+    for name in ("GOOGLE_CLIENT_ID", "MICROSOFT_CLIENT_ID", "GENERIC_CLIENT_ID", "DISABLE_ADMIN_UI"):
+        monkeypatch.delenv(name, raising=False)
+    app: Final = FastAPI()
+    app.include_router(router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=PROXY_BASE_URL) as browser:
+        login: Final = await browser.get("/sso/debug/login")
+        ticket: Final = login.cookies[_SAML_AUTHN_STATE_COOKIE]
+        relay: Final = parse_qs(urlparse(login.headers["location"]).query)["RelayState"][0]
+        signed: Final = _build_signed_response(key, cert, in_response_to=ticket)
+        monkeypatch.delenv("ENABLE_SSO_DEBUG")
+        callback: Final = await browser.post(
+            "/sso/saml/callback", data={"SAMLResponse": _b64(signed), "RelayState": relay}
+        )
+    assert callback.status_code == 404
 
 
 @pytest.mark.asyncio
