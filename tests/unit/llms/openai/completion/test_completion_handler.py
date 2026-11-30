@@ -453,7 +453,9 @@ def test_text_completion_sends_a_field_the_sdk_has_no_keyword_for_in_the_body(
 
 
 @respx.mock
-async def test_async_text_completion_keeps_the_callers_extra_body_next_to_a_body_only_field(monkeypatch) -> None:
+async def test_async_text_completion_keeps_the_callers_extra_body_next_to_a_body_only_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     route: Final = respx.post("http://provider.test/v1/completions").mock(return_value=Response(200, json=_COMPLETION))
 
