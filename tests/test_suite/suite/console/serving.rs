@@ -406,7 +406,7 @@ async fn server_serves_the_built_console_from_dist_dir_and_503_without_it() {
     drop(server);
 
     let fx = Fixture::new("console_serving_unbuilt");
-    let server = fx.spawn("console_serving_unbuilt", &with_console(&fx, None), &[]);
+    let server = fx.spawn("console_serving_unbuilt", &with_console(&fx, Some("/nonexistent/console-dist")), &[]);
     server.wait_ready(STARTUP).await.unwrap();
     let (status, _, body) = raw(&server, "GET", "/ui", &[], "").await;
     assert_eq!(status, 503);
