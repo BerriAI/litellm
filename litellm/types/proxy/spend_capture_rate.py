@@ -12,12 +12,13 @@ from pydantic import ConfigDict, Field
 
 from litellm.constants import (
     BEDROCK_COST_EXPLORER_DEFAULT_SERVICES,
+    GCP_BILLING_DEFAULT_SERVICES,
     SPEND_CAPTURE_RATE_MAX_RANGE_DAYS,
     SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 
-SpendCaptureProvider = Literal["openai", "bedrock", "azure"]
+SpendCaptureProvider = Literal["openai", "bedrock", "azure", "vertex_ai"]
 
 
 class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
@@ -71,6 +72,28 @@ class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
         description=(
             "Limit the Azure bill to these Cost Management ServiceName values; empty counts every charge in the "
             "scopes, which fits a subscription or resource group that holds only model deployments"
+        ),
+    )
+    gcp_billing_export_table: str | None = Field(
+        None,
+        description=(
+            "The Cloud Billing standard usage cost export table in BigQuery, as <project>.<dataset>.<table>. Required "
+            "for the vertex_ai provider"
+        ),
+    )
+    gcp_billing_service_names: tuple[str, ...] = Field(
+        GCP_BILLING_DEFAULT_SERVICES,
+        min_length=1,
+        description=(
+            "service.description values in the export summed as the Vertex AI bill. Partner models are billed under "
+            "their own service name, so list each one LiteLLM calls"
+        ),
+    )
+    gcp_billing_project_ids: tuple[str, ...] = Field(
+        (),
+        description=(
+            "Scope the Google Cloud bill to these project ids; empty compares against every project in the export. "
+            "Captured spend is never scoped, so list every project LiteLLM's Vertex AI traffic uses"
         ),
     )
 

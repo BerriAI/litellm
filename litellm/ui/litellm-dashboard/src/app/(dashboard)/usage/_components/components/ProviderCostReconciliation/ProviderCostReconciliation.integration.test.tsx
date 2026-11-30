@@ -47,10 +47,11 @@ const renderPage = (searchParams = "?start=2026-03-01&end=2026-03-02&upper=1.1")
 const requestedUrls = (fetchSpy: { mock: { calls: unknown[][] } }) =>
   fetchSpy.mock.calls.map(([request]) => new URL((request as Request).url));
 
-/** OpenAI and Azure answer with a bill; Bedrock has no billing access. */
+/** OpenAI and Azure answer with a bill; Bedrock and Vertex AI have no billing access. */
 const mockProviders = () =>
   vi.spyOn(globalThis, "fetch").mockImplementation((request) => {
     const provider = new URL((request as Request).url).searchParams.get("provider");
+    if (provider === "vertex_ai") return Promise.resolve(jsonResponse({ detail: "set gcp_billing_export_table" }, 502));
     if (provider === "bedrock")
       return Promise.resolve(jsonResponse({ detail: "not authorized to perform ce:GetCostAndUsage" }, 503));
     return Promise.resolve(jsonResponse(provider === "azure" ? AZURE_REPORT : REPORT));
@@ -69,7 +70,12 @@ describe("ProviderCostReconciliation", () => {
 
     await screen.findByLabelText("Billed");
     const urls = requestedUrls(fetchSpy);
-    expect(urls.map((url) => url.searchParams.get("provider")).sort()).toEqual(["azure", "bedrock", "openai"]);
+    expect(urls.map((url) => url.searchParams.get("provider")).sort()).toEqual([
+      "azure",
+      "bedrock",
+      "openai",
+      "vertex_ai",
+    ]);
     expect(urls.find((url) => url.searchParams.get("provider") === "openai")?.search).toBe(
       "?start_date=2026-03-01&end_date=2026-03-02&threshold=0.9&upper_threshold=1.1&provider=openai",
     );
@@ -83,7 +89,7 @@ describe("ProviderCostReconciliation", () => {
     expect(within(billed).getByText("$150.00")).toBeVisible();
     expect(within(billed).getByText("$100.00")).toBeVisible();
     expect(within(billed).getByText("$50.00")).toBeVisible();
-    expect(within(billed).getByText("not connected")).toBeVisible();
+    expect(within(billed).getAllByText("not connected")).toHaveLength(2);
     expect(within(screen.getByLabelText("LiteLLM tracked")).getByText("$125.00")).toBeVisible();
     const difference = screen.getByLabelText("Difference");
     expect(within(difference).getByText("+$25.00")).toBeVisible();
@@ -93,6 +99,7 @@ describe("ProviderCostReconciliation", () => {
     expect(await screen.findByText("LiteLLM tracked · OpenAI")).toBeVisible();
     expect(screen.getByText("LiteLLM tracked · Azure")).toBeVisible();
     expect(screen.queryByText("LiteLLM tracked · Amazon Bedrock")).not.toBeInTheDocument();
+    expect(screen.queryByText("LiteLLM tracked · Google Vertex AI")).not.toBeInTheDocument();
   });
 
   it("shows why a provider is not connected in its row", async () => {

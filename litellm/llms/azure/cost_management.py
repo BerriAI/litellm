@@ -16,12 +16,12 @@ from typing import Final, TypeAlias
 import httpx
 from pydantic import ConfigDict, Field, ValidationError
 
-from litellm.constants import (
-    AZURE_COST_MANAGEMENT_API_VERSION,
-    AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT,
-    PROVIDER_BILLING_TIMEOUT_SECONDS,
+from litellm.constants import AZURE_COST_MANAGEMENT_API_VERSION, AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT
+from litellm.llms.custom_httpx.provider_billing import (
+    PROVIDER_BILLING_TRANSPORT_ERRORS,
+    BillingHttpPostJson,
+    provider_billing_post_json,
 )
-from litellm.llms.custom_httpx.provider_billing import PROVIDER_BILLING_TRANSPORT_ERRORS, provider_billing_client
 from litellm.types.llms.base import LiteLLMBaseModel
 
 AZURE_COST_MANAGEMENT_ENDPOINT_ENV_VAR: Final = "AZURE_COST_MANAGEMENT_ENDPOINT"
@@ -29,7 +29,6 @@ _COST_COLUMN: Final = "CostUSD"
 _DATE_COLUMN: Final = "UsageDate"
 
 AzureTokenProvider: TypeAlias = Callable[[str], Awaitable[str]]
-BillingHttpPostJson: TypeAlias = Callable[[str, Mapping[str, object], Mapping[str, str]], Awaitable[httpx.Response]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,13 +61,6 @@ async def azure_management_token(endpoint: str) -> str:
     from litellm.secret_managers.get_azure_ad_token_provider import get_azure_ad_token_provider
 
     return await asyncio.to_thread(lambda: get_azure_ad_token_provider(azure_scope=f"{endpoint}/.default")())
-
-
-async def provider_billing_post_json(
-    url: str, body: Mapping[str, object], headers: Mapping[str, str]
-) -> httpx.Response:
-    client: Final = provider_billing_client()
-    return await client.post(url, json=dict(body), headers=dict(headers), timeout=PROVIDER_BILLING_TIMEOUT_SECONDS)
 
 
 def _http_failure(response: httpx.Response) -> AzureCostManagementRequestFailed:

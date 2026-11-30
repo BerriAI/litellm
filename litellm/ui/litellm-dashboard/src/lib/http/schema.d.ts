@@ -31833,7 +31833,7 @@ export interface components {
              * Provider
              * @enum {string}
              */
-            provider: "openai" | "bedrock" | "azure";
+            provider: "openai" | "bedrock" | "azure" | "vertex_ai";
             /** Provider Spend */
             provider_spend: number;
             /** Start Date */
@@ -51204,6 +51204,25 @@ export interface components {
              */
             bedrock_linked_account_ids: string[];
             /**
+             * Gcp Billing Export Table
+             * @description The Cloud Billing standard usage cost export table in BigQuery, as <project>.<dataset>.<table>. Required for the vertex_ai provider
+             */
+            gcp_billing_export_table?: string | null;
+            /**
+             * Gcp Billing Project Ids
+             * @description Scope the Google Cloud bill to these project ids; empty compares against every project in the export. Captured spend is never scoped, so list every project LiteLLM's Vertex AI traffic uses
+             * @default []
+             */
+            gcp_billing_project_ids: string[];
+            /**
+             * Gcp Billing Service Names
+             * @description service.description values in the export summed as the Vertex AI bill. Partner models are billed under their own service name, so list each one LiteLLM calls
+             * @default [
+             *       "Vertex AI"
+             *     ]
+             */
+            gcp_billing_service_names: string[];
+            /**
              * Lookback Days
              * @default 7
              */
@@ -51220,7 +51239,7 @@ export interface components {
              *       "openai"
              *     ]
              */
-            providers: ("openai" | "bedrock" | "azure")[];
+            providers: ("openai" | "bedrock" | "azure" | "vertex_ai")[];
             /**
              * Settle Days
              * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
@@ -82399,8 +82418,8 @@ export interface operations {
                 start_date: string;
                 /** @description Last UTC day of the range, YYYY-MM-DD, inclusive */
                 end_date: string;
-                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity, both scoped by general_settings.spend_capture_rate_check */
-                provider?: "openai" | "bedrock" | "azure";
+                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
+                provider?: "openai" | "bedrock" | "azure" | "vertex_ai";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
                 /** @description Ratio over which the report flags above_threshold; omit to never flag it */

@@ -219,7 +219,8 @@ export default function ProviderCostReconciliation() {
   const openai = useSpendCaptureRate("openai", query);
   const bedrock = useSpendCaptureRate("bedrock", query);
   const azure = useSpendCaptureRate("azure", query);
-  const results: Record<CaptureRateProvider, typeof openai> = { openai, bedrock, azure };
+  const vertexAI = useSpendCaptureRate("vertex_ai", query);
+  const results: Record<CaptureRateProvider, typeof openai> = { openai, bedrock, azure, vertex_ai: vertexAI };
   const numberOrNull = (value: string) => (value === "" ? null : Number(value));
 
   if (!proxyAdminTierRoles.includes(userRole || ""))

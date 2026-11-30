@@ -65,6 +65,7 @@ from litellm.proxy.spend_tracking.session_page import (
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     AzureBillingScope,
     BedrockBillingScope,
+    GcpBillingScope,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     capture_rate_report,
@@ -1385,7 +1386,8 @@ async def get_spend_capture_rate(
             description=(
                 "Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads "
                 "AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the "
-                "proxy's Azure identity, both scoped by general_settings.spend_capture_rate_check"
+                "proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google "
+                "credentials, all three scoped by general_settings.spend_capture_rate_check"
             )
         ),
     ] = "openai",
@@ -1448,6 +1450,11 @@ async def get_spend_capture_rate(
             configured.bedrock_cost_explorer_services, configured.bedrock_linked_account_ids
         ),
         azure_scope=AzureBillingScope(configured.azure_cost_management_scopes, configured.azure_cost_service_names),
+        gcp_scope=GcpBillingScope(
+            configured.gcp_billing_export_table,
+            configured.gcp_billing_service_names,
+            configured.gcp_billing_project_ids,
+        ),
     )
     match result:
         case ProviderBillingCredentialMissing(env_var=env_var):

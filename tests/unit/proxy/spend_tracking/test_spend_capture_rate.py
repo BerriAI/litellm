@@ -17,9 +17,11 @@ from litellm.constants import (
 from litellm.llms.openai.organization_costs import OPENAI_ADMIN_API_BASE_ENV_VAR, OPENAI_ADMIN_KEY_ENV_VAR
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     AZURE_BILLED_LITELLM_PROVIDERS,
+    VERTEX_AI_BILLED_LITELLM_PROVIDERS,
     BEDROCK_BILLED_LITELLM_PROVIDERS,
     AwsBillingTransport,
     AzureBillingTransport,
+    GcpBillingTransport,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     alert_message,
@@ -553,3 +555,59 @@ async def test_azure_without_a_configured_scope_alerts_instead_of_reading_a_bill
 
     assert isinstance(result, ProviderBillingRequestFailed)
     assert "azure_cost_management_scopes" in alert.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_check_compares_vertex_ai_spend_against_the_billing_export_table():
+    requests: list[tuple[str, Mapping[str, object]]] = []
+
+    async def token(project_id):
+        return "token"
+
+    async def post(url, body, headers):
+        requests.append((url, body))
+        row = {"f": [{"v": "2026-09-22"}, {"v": "USD"}, {"v": "200"}]}
+        return httpx.Response(200, json={"jobComplete": True, "rows": [row]})
+
+    prisma = _fake_prisma([{"date": "2026-09-22", "spend": 100.0}])
+    alert = AsyncMock()
+    publish = MagicMock()
+
+    (report,) = await run_spend_capture_rate_check(
+        prisma,
+        SpendCaptureRateCheckSettings(
+            providers=("vertex_ai",),
+            lookback_days=1,
+            gcp_billing_export_table="billing-admin.billing.export_v1",
+            gcp_billing_project_ids=("llm-prod",),
+        ),
+        alert=alert,
+        publish=publish,
+        today=date(2026, 9, 23),
+        gcp_transport=GcpBillingTransport(token=token, http_post=post),
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert (report.provider, report.capture_rate, report.below_threshold) == ("vertex_ai", 0.5, True)
+    url, body = requests[0]
+    assert url == "https://bigquery.googleapis.com/bigquery/v2/projects/billing-admin/queries"
+    assert "FROM `billing-admin.billing.export_v1`" in body["query"]
+    assert prisma.db.query_raw.await_args.args[3] == VERTEX_AI_BILLED_LITELLM_PROVIDERS
+    publish.assert_called_once_with("vertex_ai", 0.5)
+    assert "vertex_ai" in alert.await_args.args[0] and "50.0%" in alert.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_vertex_ai_without_a_configured_export_table_alerts_instead_of_reading_a_bill():
+    alert = AsyncMock()
+
+    (result,) = await run_spend_capture_rate_check(
+        _fake_prisma([]),
+        SpendCaptureRateCheckSettings(providers=("vertex_ai",)),
+        alert=alert,
+        publish=MagicMock(),
+        today=date(2026, 9, 23),
+    )
+
+    assert isinstance(result, ProviderBillingRequestFailed)
+    assert "gcp_billing_export_table" in alert.await_args.args[0]
