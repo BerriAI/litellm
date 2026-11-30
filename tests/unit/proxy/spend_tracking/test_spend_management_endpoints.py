@@ -8939,7 +8939,9 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
     windows = []
 
-    async def fake_report(prisma_client, *, provider, start_date, end_date, threshold, openai_project_ids=()):
+    async def fake_report(
+        prisma_client, *, provider, start_date, end_date, threshold, upper_threshold=None, openai_project_ids=()
+    ):
         windows.append((start_date, end_date))
         return compute_capture_rate(
             provider=provider,
@@ -8987,13 +8989,15 @@ def test_capture_rate_returns_the_report_for_the_requested_window(client, monkey
             captured_by_day={"2026-09-17": 8.0},
             billed_by_day={"2026-09-17": 10.0},
             threshold=kwargs["threshold"],
+            upper_threshold=kwargs["upper_threshold"],
         )
 
     monkeypatch.setattr(spend_management_endpoints, "capture_rate_report", fake_report)
     app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
     try:
         response = client.get(
-            "/spend/capture_rate?start_date=2026-09-17&end_date=2026-09-18&threshold=0.5&project_ids=p1&project_ids=p2",
+            "/spend/capture_rate?start_date=2026-09-17&end_date=2026-09-18&threshold=0.5&upper_threshold=1.5"
+            "&project_ids=p1&project_ids=p2",
             headers={"Authorization": "Bearer sk-test"},
         )
     finally:
@@ -9003,6 +9007,7 @@ def test_capture_rate_returns_the_report_for_the_requested_window(client, monkey
     assert (body["provider"], body["start_date"], body["end_date"]) == ("openai", "2026-09-17", "2026-09-18")
     assert (body["captured_spend"], body["provider_spend"], body["capture_rate"]) == (8.0, 10.0, 0.8)
     assert (body["threshold"], body["below_threshold"]) == (0.5, False)
+    assert (body["upper_threshold"], body["above_threshold"]) == (1.5, False)
     assert [d["date"] for d in body["days"]] == ["2026-09-17", "2026-09-18"]
     assert seen["openai_project_ids"] == ("p1", "p2")
 

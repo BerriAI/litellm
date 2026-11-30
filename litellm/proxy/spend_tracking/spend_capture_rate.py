@@ -22,6 +22,7 @@ from litellm.constants import (
     SPEND_CAPTURE_RATE_DOCS_URL,
 )
 from litellm.llms.openai.organization_costs import (
+    OPENAI_ADMIN_API_BASE_ENV_VAR,
     OPENAI_ADMIN_KEY_ENV_VAR,
     BillingHttpGet,
     OpenAICostsRequestFailed,
@@ -117,6 +118,7 @@ def compute_capture_rate(
     captured_by_day: Mapping[str, float],
     billed_by_day: Mapping[str, float],
     threshold: float,
+    upper_threshold: float | None = None,
 ) -> CaptureRateReport:
     days: Final = tuple(
         CaptureRateDay(
@@ -139,6 +141,8 @@ def compute_capture_rate(
         capture_rate=rate,
         threshold=threshold,
         below_threshold=rate is not None and rate < threshold,
+        upper_threshold=upper_threshold,
+        above_threshold=rate is not None and upper_threshold is not None and rate > upper_threshold,
         days=days,
     )
 
@@ -150,6 +154,7 @@ async def capture_rate_report(
     start_date: date,
     end_date: date,
     threshold: float,
+    upper_threshold: float | None = None,
     openai_project_ids: Sequence[str] = (),
     http_get: BillingHttpGet = provider_billing_get,
 ) -> CheckResult:
@@ -159,7 +164,12 @@ async def capture_rate_report(
             if admin_key is None:
                 return ProviderBillingCredentialMissing(provider, OPENAI_ADMIN_KEY_ENV_VAR)
             billed: Final = await fetch_openai_daily_costs(
-                start_date, end_date, admin_key=admin_key, project_ids=openai_project_ids, http_get=http_get
+                start_date,
+                end_date,
+                admin_key=admin_key,
+                admin_api_base=get_secret_str(OPENAI_ADMIN_API_BASE_ENV_VAR),
+                project_ids=openai_project_ids,
+                http_get=http_get,
             )
             if isinstance(billed, OpenAICostsRequestFailed):
                 return ProviderBillingRequestFailed(provider, billed.detail)
@@ -176,6 +186,7 @@ async def capture_rate_report(
                 captured_by_day=captured,
                 billed_by_day=billed,
                 threshold=threshold,
+                upper_threshold=upper_threshold,
             )
         case _:
             assert_never(provider)
@@ -192,15 +203,26 @@ def alert_message(result: CheckResult) -> str | None:
         case ProviderBillingRequestFailed(provider=provider, detail=detail):
             return f"Spend capture-rate check: could not read the {provider} bill ({detail}). {SPEND_CAPTURE_RATE_DOCS_URL}"
         case CaptureRateReport():
-            if not result.below_threshold or result.capture_rate is None:
+            if result.capture_rate is None:
                 return None
-            return (
-                f"Spend capture rate for {result.provider} is {result.capture_rate:.1%}, under the "
-                f"{result.threshold:.0%} threshold: LiteLLM captured ${result.captured_spend:,.2f} of the "
-                f"${result.provider_spend:,.2f} {result.provider} bill for {result.start_date} to {result.end_date}. "
-                f"Requests reach {result.provider} outside LiteLLM or cost tracking is dropping spend. "
-                f"{SPEND_CAPTURE_RATE_DOCS_URL}"
+            compared: Final = (
+                f"LiteLLM captured ${result.captured_spend:,.2f} against the ${result.provider_spend:,.2f} "
+                f"{result.provider} bill for {result.start_date} to {result.end_date}"
             )
+            if result.below_threshold:
+                return (
+                    f"Spend capture rate for {result.provider} is {result.capture_rate:.1%}, under the "
+                    f"{result.threshold:.0%} threshold: {compared}. "
+                    f"Requests reach {result.provider} outside LiteLLM or cost tracking is dropping spend. "
+                    f"{SPEND_CAPTURE_RATE_DOCS_URL}"
+                )
+            if result.above_threshold and result.upper_threshold is not None:
+                return (
+                    f"Spend capture rate for {result.provider} is {result.capture_rate:.1%}, over the "
+                    f"{result.upper_threshold:.0%} upper threshold: {compared}. "
+                    f"LiteLLM prices above what {result.provider} billed. {SPEND_CAPTURE_RATE_DOCS_URL}"
+                )
+            return None
         case _:
             assert_never(result)
 
@@ -218,8 +240,8 @@ async def _check_every_provider(
     today: date | None,
     http_get: BillingHttpGet,
 ) -> tuple[CheckResult, ...]:
-    """Check every configured provider over the closed days before ``today`` and publish each outcome."""
-    end_date: Final = (today or datetime.now(timezone.utc).date()) - timedelta(days=1)
+    """Check every configured provider over the settled days before ``today`` and publish each outcome."""
+    end_date: Final = (today or datetime.now(timezone.utc).date()) - timedelta(days=settings.settle_days)
     start_date: Final = end_date - timedelta(days=settings.lookback_days - 1)
     results: Final = tuple(
         [
@@ -229,6 +251,7 @@ async def _check_every_provider(
                 start_date=start_date,
                 end_date=end_date,
                 threshold=settings.threshold,
+                upper_threshold=settings.upper_threshold,
                 openai_project_ids=settings.openai_project_ids,
                 http_get=http_get,
             )

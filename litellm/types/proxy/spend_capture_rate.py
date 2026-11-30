@@ -2,14 +2,15 @@
 
 ``capture_rate = captured_spend / provider_spend`` over the same UTC days. 1.0 means LiteLLM saw and priced every
 dollar the provider billed, lower means traffic reaches the provider outside LiteLLM or cost tracking drops spend,
-higher means LiteLLM prices above the bill. ``None`` means the provider billed nothing, so there is no ratio.
+higher means LiteLLM prices above the bill or the provider bills under its listed prices. ``None`` means the provider
+billed nothing, so there is no ratio.
 """
 
 from typing import Literal
 
 from pydantic import ConfigDict, Field
 
-from litellm.constants import SPEND_CAPTURE_RATE_MAX_RANGE_DAYS
+from litellm.constants import SPEND_CAPTURE_RATE_MAX_RANGE_DAYS, SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS
 from litellm.types.llms.base import LiteLLMBaseModel
 
 SpendCaptureProvider = Literal["openai"]
@@ -22,7 +23,16 @@ class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
 
     providers: tuple[SpendCaptureProvider, ...] = Field(("openai",), min_length=1)
     threshold: float = Field(0.9, gt=0, le=1)
+    upper_threshold: float | None = Field(
+        None, gt=1, description="Also alert when the rate is over this; unset never alerts on a rate above 1.0"
+    )
     lookback_days: int = Field(7, ge=1, le=SPEND_CAPTURE_RATE_MAX_RANGE_DAYS)
+    settle_days: int = Field(
+        1,
+        ge=1,
+        le=SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS,
+        description="Most recent UTC days left out of the window, today included, so a bill that lags is not read early",
+    )
     openai_project_ids: tuple[str, ...] = Field(
         (),
         description=(
@@ -52,4 +62,6 @@ class CaptureRateReport(LiteLLMBaseModel):
     capture_rate: float | None
     threshold: float
     below_threshold: bool
+    upper_threshold: float | None
+    above_threshold: bool
     days: tuple[CaptureRateDay, ...]

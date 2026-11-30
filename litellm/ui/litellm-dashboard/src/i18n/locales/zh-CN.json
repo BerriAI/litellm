@@ -8777,6 +8777,7 @@
         "loggingAndAlerts": "日志与告警",
         "adminSettings": "管理设置",
         "costTracking": "成本追踪",
+        "spendCaptureRate": "成本对账",
         "uiTheme": "UI 主题",
         "telemetry": "遥测",
         "customers": "$t(customerPortal.entities.organizations)"
@@ -8814,6 +8815,7 @@
       "caching": "配置响应缓存和协同 Redis",
       "transformRequest": "设置请求转换规则",
       "costTracking": "跟踪和分析 API 成本",
+      "spendCaptureRate": "将 LiteLLM 记录的支出与提供商的账单进行比较",
       "uiTheme": "自定义管理后台外观",
       "tagManagement": "通过标签组织资源",
       "prompts": "管理提示词模板及其版本",
@@ -16802,6 +16804,40 @@
       "loading": "正在加载图表数据…",
       "processingDateHint": "请稍候，即将完成",
       "loadingHint": "正在获取数据"
+    }
+  },
+  "spendCaptureRate": {
+    "filters": {
+      "end": "最后一个 UTC 日",
+      "start": "第一个 UTC 日",
+      "threshold": "低于此比率时告警",
+      "upper": "高于此比率时告警",
+      "upperPlaceholder": "关闭"
+    },
+    "page": {
+      "adminOnly": "成本对账仅对代理管理员开放",
+      "description": "LiteLLM 记录的 OpenAI 支出除以 OpenAI 在相同 UTC 日期的账单金额。比率低于下限表示有请求绕过 LiteLLM 到达提供商，或成本追踪丢失了支出。比率高于上限表示 LiteLLM 的定价高于账单",
+      "invalidFilters": "请选择不晚于结束日的开始日、介于 0 和 1 之间的下限，以及大于 1 的上限",
+      "lagNote": "提供商账单结算较晚，因此最近几天的数值可能偏低。默认范围截至昨天",
+      "loadFailed": "无法加载对账结果：",
+      "loading": "正在读取提供商账单...",
+      "title": "成本对账"
+    },
+    "status": {
+      "above": "高于账单",
+      "below": "低于账单",
+      "healthy": "在范围内",
+      "noBill": "无账单"
+    },
+    "summary": {
+      "billed": "提供商账单",
+      "captureRate": "捕获率",
+      "captured": "LiteLLM 记录",
+      "gap": "差额"
+    },
+    "table": {
+      "date": "日期 (UTC)",
+      "status": "状态"
     }
   },
   "telemetry": {

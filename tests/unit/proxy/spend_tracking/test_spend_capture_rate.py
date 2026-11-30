@@ -12,8 +12,9 @@ from litellm.constants import (
     SPEND_CAPTURE_RATE_CHECK_JOB_ID,
     SPEND_CAPTURE_RATE_DOCS_URL,
     SPEND_CAPTURE_RATE_MAX_RANGE_DAYS,
+    SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS,
 )
-from litellm.llms.openai.organization_costs import OPENAI_ADMIN_KEY_ENV_VAR
+from litellm.llms.openai.organization_costs import OPENAI_ADMIN_API_BASE_ENV_VAR, OPENAI_ADMIN_KEY_ENV_VAR
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
@@ -139,6 +140,54 @@ def test_alert_messages_name_the_cause_and_link_the_docs():
     assert missing_message is not None and OPENAI_ADMIN_KEY_ENV_VAR in missing_message
     assert failed_message is not None and "HTTP 401: nope" in failed_message
     assert all(SPEND_CAPTURE_RATE_DOCS_URL in m for m in (below_message, missing_message, failed_message))
+
+
+def test_a_rate_over_the_upper_threshold_is_flagged_and_alerts_only_when_one_is_set():
+    window = {
+        "provider": "openai",
+        "start_date": date(2026, 9, 14),
+        "end_date": date(2026, 9, 20),
+        "captured_by_day": {"2026-09-14": 1200.0},
+        "billed_by_day": {"2026-09-14": 1000.0},
+        "threshold": 0.9,
+    }
+    unbounded = compute_capture_rate(**window)
+    inside = compute_capture_rate(**window, upper_threshold=1.2)
+    over = compute_capture_rate(**window, upper_threshold=1.1)
+
+    assert (unbounded.above_threshold, inside.above_threshold, over.above_threshold) == (False, False, True)
+    assert alert_message(unbounded) is None
+    assert alert_message(inside) is None
+    over_message = alert_message(over)
+    assert over_message is not None and "120.0%" in over_message and "over the 110%" in over_message
+    assert "$1,200.00" in over_message and "$1,000.00" in over_message
+    assert SPEND_CAPTURE_RATE_DOCS_URL in over_message
+
+
+@pytest.mark.asyncio
+async def test_check_leaves_out_the_unsettled_days_and_alerts_over_the_upper_threshold(monkeypatch):
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+    monkeypatch.setenv(OPENAI_ADMIN_API_BASE_ENV_VAR, "https://gov.example.test/v1")
+    api = _FakeCostsApi(_page(_bucket("2026-09-19", 100.0), _bucket("2026-09-20", 100.0)))
+    prisma = _fake_prisma([{"date": "2026-09-19", "spend": 150.0}, {"date": "2026-09-20", "spend": 150.0}])
+    alert = AsyncMock()
+
+    (report,) = await run_spend_capture_rate_check(
+        prisma,
+        SpendCaptureRateCheckSettings(lookback_days=2, settle_days=3, upper_threshold=1.25),
+        alert=alert,
+        publish=MagicMock(),
+        today=date(2026, 9, 23),
+        http_get=api,
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert (report.start_date, report.end_date) == ("2026-09-19", "2026-09-20")
+    assert api.calls[0][0] == "https://gov.example.test/v1/organization/costs"
+    assert api.calls[0][1]["end_time"] == _utc_midnight("2026-09-21")
+    assert prisma.db.query_raw.await_args.args[1:3] == ("2026-09-19", "2026-09-20")
+    alert.assert_awaited_once()
+    assert "150.0%" in alert.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -366,6 +415,12 @@ def test_settings_reject_typos_and_out_of_range_values():
         SpendCaptureRateCheckSettings.model_validate({"providers": ["anthropic"]})
     with pytest.raises(ValidationError, match="lookback_days"):
         SpendCaptureRateCheckSettings.model_validate({"lookback_days": SPEND_CAPTURE_RATE_MAX_RANGE_DAYS + 1})
+    with pytest.raises(ValidationError, match="upper_threshold"):
+        SpendCaptureRateCheckSettings.model_validate({"upper_threshold": 1.0})
+    with pytest.raises(ValidationError, match="settle_days"):
+        SpendCaptureRateCheckSettings.model_validate({"settle_days": 0})
+    with pytest.raises(ValidationError, match="settle_days"):
+        SpendCaptureRateCheckSettings.model_validate({"settle_days": SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS + 1})
     parsed = SpendCaptureRateCheckSettings.model_validate(
         json.loads('{"providers": ["openai"], "threshold": 0.8, "lookback_days": 3, "openai_project_ids": ["p"]}')
     )

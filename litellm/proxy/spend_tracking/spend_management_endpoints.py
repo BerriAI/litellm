@@ -1380,6 +1380,10 @@ async def get_spend_capture_rate(
     threshold: Annotated[
         float, fastapi.Query(gt=0, le=1, description="Ratio under which the report flags below_threshold")
     ] = 0.9,
+    upper_threshold: Annotated[
+        float | None,
+        fastapi.Query(gt=1, description="Ratio over which the report flags above_threshold; omit to never flag it"),
+    ] = None,
     project_ids: Annotated[
         list[str] | None,
         fastapi.Query(
@@ -1423,6 +1427,7 @@ async def get_spend_capture_rate(
         start_date=start_date,
         end_date=end_date,
         threshold=threshold,
+        upper_threshold=upper_threshold,
         openai_project_ids=tuple(project_ids or ()),
     )
     match result:

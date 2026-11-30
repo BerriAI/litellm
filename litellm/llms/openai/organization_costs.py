@@ -11,8 +11,8 @@ import httpx
 from pydantic import ConfigDict, ValidationError
 
 from litellm.constants import (
+    OPENAI_ADMIN_API_DEFAULT_BASE,
     OPENAI_ORGANIZATION_COSTS_PAGE_LIMIT,
-    OPENAI_ORGANIZATION_COSTS_URL,
     PROVIDER_BILLING_TIMEOUT_SECONDS,
 )
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -20,6 +20,12 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
 OPENAI_ADMIN_KEY_ENV_VAR: Final = "OPENAI_ADMIN_KEY"
+OPENAI_ADMIN_API_BASE_ENV_VAR: Final = "OPENAI_ADMIN_API_BASE"
+
+
+def openai_organization_costs_url(admin_api_base: str | None) -> str:
+    return f"{(admin_api_base or OPENAI_ADMIN_API_DEFAULT_BASE).rstrip('/')}/organization/costs"
+
 
 BillingHttpGet: TypeAlias = Callable[
     [str, Mapping[str, object], Mapping[str, str]],
@@ -83,6 +89,7 @@ async def fetch_openai_daily_costs(
     end_date: date,
     *,
     admin_key: str,
+    admin_api_base: str | None = None,
     project_ids: Sequence[str] = (),
     http_get: BillingHttpGet = provider_billing_get,
 ) -> Mapping[str, float] | OpenAICostsRequestFailed:
@@ -101,13 +108,14 @@ async def fetch_openai_daily_costs(
         }
     )
     headers: Final[Mapping[str, str]] = MappingProxyType({"Authorization": f"Bearer {admin_key}"})
+    costs_url: Final = openai_organization_costs_url(admin_api_base)
 
     async def fetch_from(page: str | None) -> tuple[_OpenAICostBucket, ...] | OpenAICostsRequestFailed:
         params: Final[Mapping[str, object]] = MappingProxyType(
             {key: value for key, value in (*window.items(), ("page", page)) if value is not None}
         )
         try:
-            response: Final = await http_get(OPENAI_ORGANIZATION_COSTS_URL, params, headers)
+            response: Final = await http_get(costs_url, params, headers)
         except httpx.HTTPError as exc:
             return OpenAICostsRequestFailed(f"request failed: {exc}")
         if response.status_code != 200:

@@ -31817,6 +31817,8 @@ export interface components {
         };
         /** CaptureRateReport */
         CaptureRateReport: {
+            /** Above Threshold */
+            above_threshold: boolean;
             /** Below Threshold */
             below_threshold: boolean;
             /** Capture Rate */
@@ -31838,6 +31840,8 @@ export interface components {
             start_date: string;
             /** Threshold */
             threshold: number;
+            /** Upper Threshold */
+            upper_threshold: number | null;
         };
         /** ChangePasswordRequest */
         ChangePasswordRequest: {
@@ -51192,10 +51196,21 @@ export interface components {
              */
             providers: "openai"[];
             /**
+             * Settle Days
+             * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
+             * @default 1
+             */
+            settle_days: number;
+            /**
              * Threshold
              * @default 0.9
              */
             threshold: number;
+            /**
+             * Upper Threshold
+             * @description Also alert when the rate is over this; unset never alerts on a rate above 1.0
+             */
+            upper_threshold?: number | null;
         };
         /** SpendLogsMetadataFields */
         SpendLogsMetadataFields: {
@@ -82362,6 +82377,8 @@ export interface operations {
                 provider?: "openai";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
+                /** @description Ratio over which the report flags above_threshold; omit to never flag it */
+                upper_threshold?: number | null;
                 /** @description Scope the OpenAI bill to these project ids; omit to compare against the whole organization. Captured spend is never scoped, so pass every project LiteLLM's OpenAI keys belong to */
                 project_ids?: string[] | null;
             };

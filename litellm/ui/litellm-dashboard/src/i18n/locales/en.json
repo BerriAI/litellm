@@ -8777,6 +8777,7 @@
         "loggingAndAlerts": "Logging & Alerts",
         "adminSettings": "Admin Settings",
         "costTracking": "Cost Tracking",
+        "spendCaptureRate": "Cost Reconciliation",
         "uiTheme": "UI Theme",
         "telemetry": "Telemetry",
         "customers": "$t(customerPortal.entities.organizations)"
@@ -8814,6 +8815,7 @@
       "caching": "Configure response caching and coordination Redis settings",
       "transformRequest": "Set up request transformation rules",
       "costTracking": "Track and analyze API costs",
+      "spendCaptureRate": "Compare the spend LiteLLM tracked against the provider's own bill",
       "uiTheme": "Customize dashboard appearance",
       "tagManagement": "Organize resources with tags",
       "prompts": "Manage and version prompt templates",
@@ -16802,6 +16804,40 @@
       "loading": "Loading chart data...",
       "processingDateHint": "This will only take a moment",
       "loadingHint": "Fetching your data"
+    }
+  },
+  "spendCaptureRate": {
+    "filters": {
+      "end": "Last UTC day",
+      "start": "First UTC day",
+      "threshold": "Alert under (ratio)",
+      "upper": "Alert over (ratio)",
+      "upperPlaceholder": "Off"
+    },
+    "page": {
+      "adminOnly": "Cost reconciliation is available to proxy admins only",
+      "description": "Spend LiteLLM tracked for OpenAI divided by what OpenAI billed for the same UTC days. A rate under the lower bound means requests reach the provider outside LiteLLM or cost tracking drops spend. A rate over the upper bound means LiteLLM prices above the bill",
+      "invalidFilters": "Pick a start day on or before the end day, a lower bound between 0 and 1, and an upper bound above 1",
+      "lagNote": "Provider bills settle late, so the most recent days can read low. The default range ends yesterday",
+      "loadFailed": "Could not load the reconciliation: ",
+      "loading": "Reading the provider bill...",
+      "title": "Cost Reconciliation"
+    },
+    "status": {
+      "above": "Over bill",
+      "below": "Under bill",
+      "healthy": "Within range",
+      "noBill": "Nothing billed"
+    },
+    "summary": {
+      "billed": "Provider bill",
+      "captureRate": "Capture rate",
+      "captured": "LiteLLM tracked",
+      "gap": "Gap"
+    },
+    "table": {
+      "date": "Date (UTC)",
+      "status": "Status"
     }
   },
   "telemetry": {
