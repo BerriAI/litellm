@@ -245,6 +245,7 @@ struct LedgerRow {
     attempt_index: i32,
     deployment: Option<Uuid>,
     cost: String,
+    price_version: String,
     basis: Option<String>,
     detail: Value,
     evidence: Option<Value>,
@@ -252,8 +253,11 @@ struct LedgerRow {
 
 async fn ledger(pool: &sqlx::PgPool) -> Vec<LedgerRow> {
     sqlx::query!(
-        r#"SELECT attempt_index, deployment_id, cost::text AS "cost!", settlement_basis, detail, evidence
-           FROM spend_events WHERE kind = 'usage' ORDER BY event_at, attempt_index"#
+        r#"SELECT se.attempt_index, se.deployment_id, se.cost::text AS "cost!",
+                  cv.content_sha256 || ':' || se.overrides_revision::text AS "price_version!",
+                  se.settlement_basis, se.detail, se.evidence
+           FROM spend_events se JOIN catalog_versions cv ON cv.id = se.catalog_version_id
+           WHERE se.kind = 'usage' ORDER BY se.event_at, se.attempt_index"#
     )
     .fetch_all(pool)
     .await
@@ -263,6 +267,7 @@ async fn ledger(pool: &sqlx::PgPool) -> Vec<LedgerRow> {
         attempt_index: row.attempt_index,
         deployment: row.deployment_id,
         cost: row.cost,
+        price_version: row.price_version,
         basis: row.settlement_basis,
         detail: row.detail,
         evidence: row.evidence,
@@ -423,10 +428,12 @@ async fn run_gateway(
                 .sum::<Result<Decimal, _>>()
                 .map_err(|e| e.to_string())?,
         );
+        observed.price_version = Some(last.price_version.clone());
         observed.usage = last
             .detail
-            .get("usage")
-            .or(Some(&last.detail))
+            .as_object()
+            .and_then(|variants| variants.values().next())
+            .and_then(|variant| variant.get("usage"))
             .and_then(Value::as_object)
             .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
         observed.settlement = last.basis.clone().map(|basis| ObservedSettlement {
