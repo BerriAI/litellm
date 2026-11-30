@@ -296,7 +296,7 @@ async fn azure_credentials_resolve_in_pythons_order(
 }
 
 /// Without a Python host, as in the Rust gateway, a deployment without a key fails before sending
-/// as on main, whatever Entra ID settings it holds.
+/// as in Python, whatever Entra ID settings it holds.
 #[rstest]
 #[case::nothing(json!({}), &[])]
 #[case::a_static_token(json!({"azure_ad_token": "entra-token"}), &[])]

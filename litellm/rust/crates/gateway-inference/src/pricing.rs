@@ -141,14 +141,14 @@ static ANTHROPIC_TOKENIZER: LazyLock<Option<TokenCounter>> = LazyLock::new(|| {
     .ok()
 });
 
-/// main's default encoding, `get_default_encoding`.
+/// Python's default encoding, `get_default_encoding`.
 static DEFAULT_TOKENIZER: LazyLock<Option<TokenCounter>> = LazyLock::new(|| {
     TokenCounter::from_tiktoken("cl100k_base")
         .inspect_err(|error| tracing::error!(%error, "the cl100k_base tokenizer did not load"))
         .ok()
 });
 
-/// Counts as main's `token_counter` counts response text: with the Anthropic tokenizer for a model
+/// Counts as Python's `token_counter` counts response text: with the Anthropic tokenizer for a model
 /// the cost map lists under the `anthropic` provider (`uses_anthropic_tokenizer`), and with
 /// `cl100k_base` for any other.
 impl OutputCount for CostMapPricing {
@@ -342,7 +342,7 @@ mod tests {
     const TOOL_CALL: &str = r#"{"function":{"arguments":"{\"location\": \"Paris\"","name":"get_weather"},"id":"toolu_01","type":"function"}"#;
 
     /// The counts are Python's `litellm.token_counter(model=model, text=text,
-    /// count_response_tokens=True)` on main at 11142e93c16, run once over the same texts. A model
+    /// count_response_tokens=True)` in Python at commit 11142e93c16, run once over the same texts. A model
     /// the cost map lists under another provider, or none, counts on `cl100k_base`.
     #[rstest]
     #[case::text_on_an_anthropic_model("claude-opus-4-6", TEXT.to_owned(), 51)]
@@ -396,7 +396,7 @@ mod tests {
     }
 
     /// A call on the `bedrock_mantle` provider is priced at the rates of the row for its model and region, with
-    /// no uplift on top, as main's `generic_cost_per_token` prices it.
+    /// no uplift on top, as Python's `generic_cost_per_token` prices it.
     #[rstest]
     #[case::claude(
         "anthropic.claude-opus-5-5",
@@ -438,7 +438,7 @@ mod tests {
         );
     }
 
-    /// Main bills a Mantle web search per call at the row's medium context price, one call when the response
+    /// Python bills a Mantle web search per call at the row's medium context price, one call when the response
     /// reports none.
     #[rstest]
     #[case::the_reported_requests(2, 2.0)]
