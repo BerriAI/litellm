@@ -31,9 +31,8 @@ const HONORED_GENERAL_SETTINGS: [&str; 2] = ["supported_db_objects", "encryption
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
 /// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
 /// is here.
-const LAYERED: [&str; 12] = [
+const LAYERED: [&str; 11] = [
     "litellm_settings.drop_params",
-    "litellm_settings.include_cost_in_streaming_usage",
     "litellm_settings.modify_params",
     "litellm_settings.enable_anthropic_prompt_caching",
     "litellm_settings.use_chat_completions_url_for_anthropic_messages",
@@ -410,9 +409,10 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 }
 
 /// `drop_params` and `reasoning_auto_summary` are honored whichever of the config and its
-/// variable set them, `request_timeout` unless it is [`unkept`], and
-/// `use_chat_completions_url_for_anthropic_messages` is [`messages_only`]. The three callback
-/// lists are left to [`registration::unserved`]. The dynamic rate limiter reads
+/// variable set them, `include_cost_in_streaming_usage` as the config sets it, `request_timeout`
+/// unless it is [`unkept`], and `use_chat_completions_url_for_anthropic_messages` is
+/// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
+/// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
 /// unless [`s3_log::python_hosted`] names them. The others the native app does not read only shape
 /// another route or the UI.
@@ -756,18 +756,6 @@ mod tests {
     fn a_setting_the_native_app_honors_is_honored_when_the_environment_set_it() {
         assert_eq!(
             found(&set_by("LITELLM_DROP_PARAMS", "true")),
-            Vec::<String>::new()
-        );
-    }
-
-    #[rstest]
-    fn include_cost_in_streaming_usage_is_honored_from_config_and_environment() {
-        assert_eq!(
-            written("litellm_settings:\n  include_cost_in_streaming_usage: true\n"),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            found(&set_by("LITELLM_INCLUDE_COST_IN_STREAMING_USAGE", "true")),
             Vec::<String>::new()
         );
     }

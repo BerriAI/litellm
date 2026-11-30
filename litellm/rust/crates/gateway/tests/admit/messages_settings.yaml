@@ -16,6 +16,7 @@ config:
         request_timeout: 0
   litellm_settings:
     reasoning_auto_summary: "false"
+    include_cost_in_streaming_usage: true
     request_timeout: 60
   general_settings:
     master_key: gateway-key

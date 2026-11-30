@@ -13,14 +13,10 @@
 //! once when `litellm` is imported, before the config's `environment_variables` are exported, so a
 //! timeout the config exports times nothing out there.
 //!
-//! The proxy's environment handling differs in two places, and neither is kept. It reads some of
-//! the `LITELLM_<KEY>` variables only when it starts too, where the variable here is read from
-//! whatever `environment` is given. It reads each flag variable by a rule of its own, one of which
-//! takes any word as on, where a word that is no flag leaves the key unset here.
-//!
-//! `include_cost_in_streaming_usage` also uses `lax_bool` for config values. The Python proxy's
-//! stream-cost helper tests the value it loaded for truthiness, so a quoted `"false"` enables it
-//! there but is false here.
+//! The proxy differs in two places, and neither is kept. It reads some of the `LITELLM_<KEY>`
+//! variables only when it starts too, where the variable here is read from whatever `environment`
+//! is given. It reads each flag variable by a rule of its own, one of which takes any word as on,
+//! where a word that is no flag leaves the key unset here.
 
 use std::collections::BTreeMap;
 
@@ -168,7 +164,6 @@ impl Config {
             "litellm_settings",
             [
                 drop_params,
-                include_cost_in_streaming_usage,
                 modify_params,
                 enable_anthropic_prompt_caching,
                 use_chat_completions_url_for_anthropic_messages,
@@ -315,64 +310,6 @@ mod tests {
                 config.litellm_settings.drop_params,
                 config.origins.variable(KEY),
                 config.origins.unread(KEY)
-            ),
-            (value, variable, unread)
-        );
-    }
-
-    #[rstest]
-    #[case::config_takes_precedence(
-        "litellm_settings:\n  include_cost_in_streaming_usage: true\n",
-        Some("false"),
-        Some(true),
-        None,
-        None
-    )]
-    #[case::quoted_false_is_off(
-        "litellm_settings:\n  include_cost_in_streaming_usage: \"false\"\n",
-        None,
-        Some(false),
-        None,
-        None
-    )]
-    #[case::the_variable_when_unset(
-        "model_list: []\n",
-        Some("yes"),
-        Some(true),
-        Some("LITELLM_INCLUDE_COST_IN_STREAMING_USAGE"),
-        None
-    )]
-    #[case::an_unreadable_variable(
-        "model_list: []\n",
-        Some("maybe"),
-        None,
-        None,
-        Some("LITELLM_INCLUDE_COST_IN_STREAMING_USAGE")
-    )]
-    fn include_cost_in_streaming_usage_uses_the_flag_layer(
-        #[case] yaml: &str,
-        #[case] written: Option<&str>,
-        #[case] value: Option<bool>,
-        #[case] variable: Option<&str>,
-        #[case] unread: Option<&str>,
-    ) {
-        let lookup = |name: &str| {
-            (name == "LITELLM_INCLUDE_COST_IN_STREAMING_USAGE")
-                .then_some(written)
-                .flatten()
-                .map(str::to_owned)
-        };
-        let config = Config::from_yaml(yaml).unwrap().with_environment(&lookup);
-
-        assert_eq!(
-            (
-                config.litellm_settings.include_cost_in_streaming_usage,
-                config
-                    .origins
-                    .variable("litellm_settings.include_cost_in_streaming_usage"),
-                config
-                    .origins
-                    .unread("litellm_settings.include_cost_in_streaming_usage"),
             ),
             (value, variable, unread)
         );
