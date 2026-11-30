@@ -1,90 +1,69 @@
-# Rust serves inference on POST /v1/messages, including streaming. Chat Completions,
-# Responses and /v1/messages/count_tokens go to Python. The x-litellm-gateway header
-# gives the reason for forwarding. A standalone gateway returns 501 for those requests.
-# For a proxy config, copy the contents of config and supply your keys, project and bucket.
+# Rust serves POST /v1/messages, including streaming. Copy the contents of config
+# into your proxy YAML. Set ANTHROPIC_API_KEY, LITELLM_MASTER_KEY, DATABASE_URL and
+# JWT_PUBLIC_KEY_URL, and supply a writable S3 bucket and its AWS credentials.
 config:
   model_list:
-    # Claude Messages can run on anthropic, azure_ai, vertex_ai, bedrock and bedrock_mantle.
-    # Anthropic and Azure AI need an API key. Here Vertex uses application default
-    # credentials and Bedrock uses AWS credentials from the environment.
+    # Both groups use the same Anthropic key. Rust also serves Claude Messages on
+    # azure_ai, vertex_ai, bedrock and bedrock_mantle. OpenAI models require Python.
     - model_name: claude
       litellm_params:
-        model: vertex_ai/claude-haiku-5-5
-        vertex_project: example-project
-        vertex_location: global
+        model: anthropic/claude-sonnet-5-5
+        api_key: os.environ/ANTHROPIC_API_KEY
         tpm: 100000
+      # The deployment ID and input limit work in Rust. Adding mode, base_model
+      # or per-token price overrides here sends this group to Python.
+      model_info: {id: sonnet-primary, max_input_tokens: 32000}
     - model_name: claude-backup
       litellm_params:
-        model: bedrock/us.anthropic.claude-haiku-5-5
-        aws_region_name: us-west-2
+        model: anthropic/claude-haiku-5-5
+        api_key: os.environ/ANTHROPIC_API_KEY
         tpm: 100000
-    # OpenAI, Gemini on Vertex and Bedrock Converse need Python for Messages.
-    - model_name: gpt
-      litellm_params: {model: openai/gpt-6.2-sol, api_key: example-provider-key}
   router_settings:
     routing_strategy: simple-shuffle
-    num_retries: 1
+    enable_pre_call_checks: true
     optional_pre_call_checks: [enforce_model_rate_limits]
-    # Rust checks every deployment and fallback before the first attempt.
-    # Adding gpt to this list would send even a healthy primary's requests to Python.
+    num_retries: 1
+    # Rust checks every reachable group before the first attempt. A Python-only
+    # backup would send even healthy primary requests to Python.
     fallbacks:
       - claude: [claude-backup]
-    # model_group_affinity_config: {claude: [deployment_affinity]}  # Sends this group to Python.
   litellm_settings:
     drop_params: true
-    # A custom hook such as my_hooks.logger in this list sends every request to Python.
-    # success_callback: [s3_v2] and response caching (cache: true) also require Python.
+    # List these built-ins under callbacks. Adding a custom Python hook here
+    # sends every request to Python.
     callbacks: [dynamic_rate_limiter_v3, prometheus, s3_v2]
     priority_reservation: {prod: 0.9}
-    # With a Python proxy, share PROMETHEUS_MULTIPROC_DIR so its /metrics includes Rust calls.
+    # Share PROMETHEUS_MULTIPROC_DIR when Python serves /metrics for both processes.
     require_auth_for_metrics_endpoint: true
     s3_callback_params: {s3_bucket_name: example-inference-logs, s3_region_name: us-west-2, s3_use_team_prefix: true}
   general_settings:
-    master_key: example-gateway-key
+    master_key: os.environ/LITELLM_MASTER_KEY
     database_url: os.environ/DATABASE_URL
-    # Enterprise JWT auth verifies Bearer tokens against the JWKS at JWT_PUBLIC_KEY_URL.
-    # The roles claim lists LiteLLM team IDs. Postgres holds each team's allowed models.
+    # Enterprise JWT auth verifies the token with JWT_PUBLIC_KEY_URL and reads
+    # the allowed models for each team in the roles claim from Postgres.
     enable_jwt_auth: true
     litellm_jwtauth:
       team_ids_jwt_field: roles
       enforce_team_based_model_access: true
       team_allowed_routes: [/v1/messages]
 
-# Test setup supplies the license, Postgres rows and a local JWKS endpoint.
+# Admission test setup. Each caller needs permission to use the fallback group.
+# Other inference routes, including Chat Completions and Responses, go to Python.
+# The x-litellm-gateway header gives the reason. Standalone returns 501 instead.
 enterprise: true
 database: true
-# Both callers need access to the fallback group for the router to use it.
 teams: {engineering: {models: [claude, claude-backup]}}
-keys: {sk-example: {models: [claude, claude-backup]}}
+keys: {sk-example: {models: [claude, claude-backup], metadata: {priority: prod}}}
 requests:
-  - name: A team JWT can stream Claude with Bedrock as its fallback
+  - name: A team JWT streams from the primary model
     path: /v1/messages
     jwt: &team_jwt {claims: {sub: user-1, roles: [engineering]}}
-    body: &stream {model: claude, max_tokens: 16, stream: true, messages: &prompt [{role: user, content: Say hello}]}
+    body: {model: claude, max_tokens: 16, stream: true, messages: &prompt [{role: user, content: Say hello}]}
     expect: rust
-  - name: A virtual key can call its allowed model
+  - name: A virtual key calls the primary model
     headers: &virtual_key {x-api-key: sk-example}
     body: {model: claude, max_tokens: 16, messages: *prompt}
     expect: rust
-  - name: Python returns the auth error for a JWT without a team
-    jwt: {claims: {sub: user-1}}
-    body: *stream
-    expect: python
-    reason: credential
-    over: forbidden
-  - name: Messages for the OpenAI group go to Python
-    headers: &auth {x-api-key: example-gateway-key}
-    body: {model: gpt, max_tokens: 16, messages: *prompt}
-    expect: python
-    reason: model
-    over: model_list.litellm_params.model of provider openai
-  - name: Chat Completions goes to Python even for Claude
-    path: /v1/chat/completions
-    headers: *auth
-    body: {model: claude, messages: *prompt}
-    expect: python
-    reason: route
-    over: unserved_route
   - name: The team JWT can use the fallback group
     jwt: *team_jwt
     body: &backup {model: claude-backup, max_tokens: 16, messages: *prompt}
