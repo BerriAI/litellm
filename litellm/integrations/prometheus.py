@@ -3896,7 +3896,9 @@ class PrometheusLogger(CustomLogger):
                 standard_logging_payload=standard_logging_payload,
                 enum_values=enum_values,
                 label_context=label_context,
-                overhead_starts_at_proxy_receive=isinstance(_metadata.get("litellm_received_at"), datetime),
+                overhead_starts_at_proxy_receive=isinstance(
+                    cast("Mapping[str, object]", _metadata).get("litellm_received_at"), datetime
+                ),
             )
 
             if remaining_requests is not None:
