@@ -87,8 +87,8 @@ def connect_invalidation(
     spend_counters: SpendCounterStore,
     python_caches: PythonCaches,
 ) -> CacheInvalidation | None:
-    """None without a Redis client. ``namespace`` is ``RedisCache.namespace``, which prefixes the channel; the native
-    client's own namespace misses one assigned to the ``RedisCache`` after it was built. Both stores must be native,
+    """None without a Redis client. ``namespace`` is ``RedisCache.namespace``, which prefixes the channel even when
+    empty, as main spelled it, while the native client drops an empty namespace from keys. Both stores must be native,
     since Rust applies each message to them: one that is not raises, so a worker can never run with invalidation
     silently off."""
     if redis.client is None:

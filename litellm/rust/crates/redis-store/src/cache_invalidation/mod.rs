@@ -38,8 +38,8 @@ pub struct CacheInvalidation {
 }
 
 impl CacheInvalidation {
-    /// `namespace` is `RedisCache.namespace`, which main prefixed the channel with. The client's
-    /// own namespace misses one assigned to the `RedisCache` after it was built.
+    /// `namespace` is `RedisCache.namespace`, which main prefixed the channel with even when empty.
+    /// The client's own namespace drops an empty one, as it does for keys.
     pub fn new(client: RedisClient, namespace: Option<&str>, runtime: Handle) -> Self {
         Self {
             channel: channel(namespace).into(),
