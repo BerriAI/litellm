@@ -3,7 +3,9 @@ import hashlib
 import hmac
 import json
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from itertools import accumulate
 from threading import BoundedSemaphore
 from typing import Final
@@ -11,27 +13,31 @@ from typing import Final
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
-from litellm.caching.dual_cache import DualCache
 from litellm.constants import (
     PREFIX_BLOCK_HASHES_BLOCK_SIZE,
     PREFIX_BLOCK_HASHES_MAX_CHARS,
+    REDACTED_BY_LITELLM,
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
 )
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # legacy helper accepts an untyped dict
 )
-from litellm.proxy._types import UserAPIKeyAuth
-from litellm.types.utils import CallTypesLiteral
+from litellm.types.utils import ModelResponseStream
 from litellm.utils import (
     encode,  # pyright: ignore[reportUnknownVariableType]  # tokenizer SDKs have partial return types
 )
 
 _TOKEN_IDS: Final = TypeAdapter(tuple[int, ...])
 _ITEMS: Final = TypeAdapter(tuple[object, ...])
-_HASH_JOBS: Final = BoundedSemaphore(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+_CHAT_CALL_TYPES: Final = frozenset(("completion", "acompletion"))
+_PREFIX_HASH_EXECUTOR: Final = ThreadPoolExecutor(
+    max_workers=TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
+    thread_name_prefix="prefix_block_hash",
+)
+_DEFAULT_ADMISSION: Final = BoundedSemaphore(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS * 3)
 
 
 def _secret() -> str | None:
@@ -64,6 +70,25 @@ def _encode_and_hash(
     return _hash_ids(tokenizer(model, prompt), key)
 
 
+def _serialize_tokenize_and_hash(
+    tokenizer: Callable[[str, str], tuple[int, ...]],
+    *,
+    model: str,
+    messages: Sequence[object],
+    tools: object,
+    key: str,
+) -> tuple[str, ...] | None:
+    prompt: Final = _prompt_from_messages(messages, tools)
+    if prompt is None:
+        return None
+    return _encode_and_hash(tokenizer, model, prompt, key)
+
+
+def _consume_future_exception(completed: asyncio.Future[tuple[str, ...] | None]) -> None:
+    if not completed.cancelled():
+        completed.exception()
+
+
 def _hash_ids(tokens: tuple[int, ...], key: str) -> tuple[str, ...]:
     blocks: Final = tuple(
         json.dumps(tokens[offset : offset + PREFIX_BLOCK_HASHES_BLOCK_SIZE], separators=(",", ":")).encode()
@@ -75,74 +100,155 @@ def _hash_ids(tokens: tuple[int, ...], key: str) -> tuple[str, ...]:
     return tuple(digest.hex()[:16] for digest in digests if digest)
 
 
+def _prompt_from_messages(messages: Sequence[object], tools: object) -> str | None:
+    tools_text: Final = json.dumps(tools, sort_keys=True, separators=(",", ":")) if tools else ""
+    prompt: Final = tools_text + "".join(_message_text(message) for message in _ITEMS.validate_python(messages))
+    if len(prompt) > PREFIX_BLOCK_HASHES_MAX_CHARS:
+        verbose_logger.debug("Prefix block hashing skipped because the prompt exceeds its size budget")
+        return None
+    return prompt
+
+
+def _messages_unredacted(value: object) -> Sequence[object] | None:
+    messages: Final = as_object_list(value)
+    if not messages:
+        return None
+    first: Final = as_str_mapping(messages[0])
+    if first is not None and first.get("content") == REDACTED_BY_LITELLM:
+        return None
+    return messages
+
+
+def _tools_from_logging_kwargs(kwargs: Mapping[str, object]) -> object:
+    tools: Final = kwargs.get("tools")
+    if tools is not None:
+        return tools
+    optional_params: Final = as_str_mapping(kwargs.get("optional_params")) or {}
+    return optional_params.get("tools")
+
+
+def _is_final_stream_success(kwargs: Mapping[str, object], result: object) -> bool:
+    if kwargs.get("stream") is not True:
+        return True
+    if kwargs.get("async_complete_streaming_response") is not None:
+        return True
+    if kwargs.get("complete_streaming_response") is not None:
+        return True
+    return not isinstance(result, ModelResponseStream)
+
+
+async def _hash_prefix(
+    admission: BoundedSemaphore,
+    tokenizer: Callable[[str, str], tuple[int, ...]],
+    *,
+    model: str,
+    messages: Sequence[object],
+    tools: object,
+    key: str,
+) -> tuple[str, ...] | None:
+    if not admission.acquire(blocking=False):
+        verbose_logger.debug("Prefix block hashing skipped because hash workers are busy")
+        return None
+    try:
+        concurrent_future: Final = _PREFIX_HASH_EXECUTOR.submit(
+            copy_context().run,
+            _serialize_tokenize_and_hash,
+            tokenizer,
+            model=model,
+            messages=messages,
+            tools=tools,
+            key=key,
+        )
+    except Exception:
+        admission.release()
+        raise
+    concurrent_future.add_done_callback(lambda completed: admission.release())
+    future: Final = asyncio.wrap_future(concurrent_future)
+    future.add_done_callback(_consume_future_exception)
+    return await asyncio.shield(future)
+
+
+def _metadata_buckets(litellm_params: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(
+        bucket for bucket in ("litellm_metadata", "metadata") if isinstance(litellm_params.get(bucket), Mapping)
+    ) or ("metadata",)
+
+
+def _should_skip_for_redaction(kwargs: Mapping[str, object], litellm_params: Mapping[str, object]) -> bool:
+    dynamic_params: Final = kwargs.get("standard_callback_dynamic_params")
+    return should_redact_message_logging(
+        {
+            "litellm_params": dict(litellm_params),
+            "standard_callback_dynamic_params": (
+                dynamic_params
+                if isinstance(dynamic_params, Mapping)
+                else initialize_standard_callback_dynamic_params(dict(litellm_params))
+            ),
+        }
+    )
+
+
+def _metadata_with_hashes(value: object, hashes: Mapping[str, object]) -> dict[str, object]:
+    metadata: Final = as_str_mapping(value) or {}
+    spend_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata")) or {}
+    return {**metadata, "spend_logs_metadata": {**spend_metadata, "prefix_block_hashes": hashes}}
+
+
+def _with_prefix_hashes(litellm_params: Mapping[str, object], hash_ids: tuple[str, ...]) -> dict[str, object]:
+    hashes: Final = {"block_size": PREFIX_BLOCK_HASHES_BLOCK_SIZE, "hash_ids": hash_ids}
+    return {
+        **litellm_params,
+        **{
+            bucket: _metadata_with_hashes(litellm_params.get(bucket), hashes)
+            for bucket in _metadata_buckets(litellm_params)
+        },
+    }
+
+
 class PrefixBlockHashes(CustomLogger):
     def __init__(
         self,
         tokenizer: Callable[[str, str], tuple[int, ...]] = _encode_prompt,
         secret: Callable[[], str | None] = _secret,
-        hash_jobs: BoundedSemaphore = _HASH_JOBS,
+        hash_jobs: BoundedSemaphore | None = None,
     ) -> None:
         super().__init__()  # pyright: ignore[reportUnknownMemberType]  # legacy base accepts untyped optional kwargs
         self._tokenizer: Final = tokenizer
         self._secret: Final = secret
-        self._hash_jobs: Final = hash_jobs
+        self._admission: Final = hash_jobs if hash_jobs is not None else _DEFAULT_ADMISSION
 
-    async def async_pre_call_hook(
-        self,
-        user_api_key_dict: UserAPIKeyAuth,
-        cache: DualCache,
-        data: Mapping[str, object],
-        call_type: CallTypesLiteral,
-    ) -> dict[str, object]:  # mutable-ok: CustomLogger requires a dictionary return value
-        messages: Final = data.get("messages")
-        if call_type not in ("completion", "acompletion") or not isinstance(messages, list) or not messages:
-            return data if isinstance(data, dict) else dict(data)
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
+        if litellm_params is None or call_type not in _CHAT_CALL_TYPES:
+            return kwargs, result
+        if not _is_final_stream_success(kwargs, result):
+            return kwargs, result
+        messages: Final = _messages_unredacted(kwargs.get("messages"))
+        if messages is None:
+            return kwargs, result
         try:
-            if should_redact_message_logging(
-                {
-                    "litellm_params": dict(data),
-                    "standard_callback_dynamic_params": initialize_standard_callback_dynamic_params(dict(data)),
-                }
-            ):
+            if _should_skip_for_redaction(kwargs, litellm_params):
                 verbose_logger.debug("Prefix block hashing skipped because message logging is redacted")
-                return data if isinstance(data, dict) else dict(data)
+                return kwargs, result
             key: Final = self._secret()
             if not key:
                 verbose_logger.debug("Prefix block hashing skipped because no dedicated secret is configured")
-                return data if isinstance(data, dict) else dict(data)
-            tools: Final = data.get("tools")
-            tools_text: Final = json.dumps(tools, sort_keys=True, separators=(",", ":")) if tools else ""
-            prompt: Final = tools_text + "".join(_message_text(message) for message in _ITEMS.validate_python(messages))
-            if len(prompt) > PREFIX_BLOCK_HASHES_MAX_CHARS:
-                verbose_logger.debug("Prefix block hashing skipped because the prompt exceeds its size budget")
-                return data if isinstance(data, dict) else dict(data)
-            model: Final = data.get("model")
-            if not self._hash_jobs.acquire(blocking=False):
-                verbose_logger.debug("Prefix block hashing skipped because hash workers are busy")
-                return data if isinstance(data, dict) else dict(data)
-            job: Final = asyncio.create_task(
-                asyncio.to_thread(
-                    _encode_and_hash, self._tokenizer, model if isinstance(model, str) else "", prompt, key
-                )
+                return kwargs, result
+            model: Final = kwargs.get("model")
+            hash_ids: Final = await _hash_prefix(
+                self._admission,
+                self._tokenizer,
+                model=model if isinstance(model, str) else "",
+                messages=messages,
+                tools=_tools_from_logging_kwargs(kwargs),
+                key=key,
             )
-            job.add_done_callback(lambda completed: self._hash_jobs.release())
-            hash_ids: Final = await asyncio.shield(job)
-            bucket: Final = get_metadata_variable_name_from_kwargs(data)
-            metadata: Final[Mapping[str, object]] = as_str_mapping(data.get(bucket)) or {}
-            spend_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata")) or {}
+            if hash_ids is None:
+                return kwargs, result
         except Exception as error:  # noqa: BLE001  # optional observability must never fail a request
             verbose_logger.debug("Prefix block hashing skipped: %s", type(error).__name__)
-            return data if isinstance(data, dict) else dict(data)
-        return {
-            **data,
-            bucket: {
-                **metadata,
-                "spend_logs_metadata": {
-                    **spend_metadata,
-                    "prefix_block_hashes": {
-                        "block_size": PREFIX_BLOCK_HASHES_BLOCK_SIZE,
-                        "hash_ids": hash_ids,
-                    },
-                },
-            },
-        }
+            return kwargs, result
+        updated_params: Final = _with_prefix_hashes(litellm_params, hash_ids)
+        return {**kwargs, "litellm_params": updated_params}, result

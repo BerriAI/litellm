@@ -3,6 +3,7 @@ import copy
 import json
 import math
 import threading
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Final
 
@@ -10,38 +11,78 @@ import pytest
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.caching.dual_cache import DualCache
 from litellm.constants import (
     PREFIX_BLOCK_HASHES_BLOCK_SIZE,
     PREFIX_BLOCK_HASHES_MAX_CHARS,
 )
 from litellm.integrations.prefix_block_hashes import PrefixBlockHashes
+from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
 from litellm.litellm_core_utils.litellm_logging import (
     build_custom_logger_compatible_class,
     get_custom_logger_compatible_class,
 )
-from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.types.utils import CallTypesLiteral
+from litellm.types.utils import ModelResponseStream
 from litellm.utils import encode
 
 
-def _hashes(data: dict[str, object], bucket: str = "metadata") -> list[str]:
-    metadata: Final = TypeAdapter(dict[str, object]).validate_python(data[bucket])
+def _hashes(litellm_params: dict[str, object], bucket: str = "metadata") -> list[str]:
+    metadata: Final = TypeAdapter(dict[str, object]).validate_python(litellm_params[bucket])
     spend: Final = TypeAdapter(dict[str, object]).validate_python(metadata["spend_logs_metadata"])
     value: Final = TypeAdapter(dict[str, object]).validate_python(spend["prefix_block_hashes"])
     assert value["block_size"] == PREFIX_BLOCK_HASHES_BLOCK_SIZE
     return TypeAdapter(list[str]).validate_python(value["hash_ids"])
 
 
-async def _call(data: dict[str, object], call_type: CallTypesLiteral = "completion") -> dict[str, object]:
-    return await PrefixBlockHashes().async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, call_type)
+def _logging_kwargs(data: Mapping[str, object], call_type: str = "acompletion") -> dict[str, object]:
+    litellm_params: Final[dict[str, object]] = {}
+    for bucket in ("metadata", "litellm_metadata"):
+        if bucket in data and isinstance(data[bucket], Mapping):
+            litellm_params[bucket] = dict(data[bucket])
+    dynamic_params: Final = initialize_standard_callback_dynamic_params({**dict(data), **litellm_params})
+    return {
+        "model": data.get("model", ""),
+        "messages": data.get("messages"),
+        "tools": data.get("tools"),
+        "stream": data.get("stream"),
+        "call_type": call_type,
+        "litellm_params": litellm_params,
+        "standard_callback_dynamic_params": dynamic_params,
+    }
+
+
+async def _call(data: dict[str, object], call_type: str = "acompletion") -> dict[str, object]:
+    kwargs: Final = _logging_kwargs(data, call_type=call_type)
+    updated, _ = await PrefixBlockHashes().async_logging_hook(kwargs, {}, call_type)
+    params: Final = updated.get("litellm_params")
+    return TypeAdapter(dict[str, object]).validate_python(params) if isinstance(params, dict) else {}
 
 
 @pytest.fixture(autouse=True)
 def secret(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_PREFIX_BLOCK_HASHES_SECRET", "prefix-test-secret")
     monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+
+
+@pytest.mark.asyncio
+async def test_streaming_partial_chunk_is_not_hashed() -> None:
+    kwargs: Final = _logging_kwargs(
+        {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}], "stream": True}
+    )
+    chunk: Final = ModelResponseStream(id="chunk", created=0, model="gpt-4o")
+    updated, _ = await PrefixBlockHashes().async_logging_hook(kwargs, chunk, "acompletion")
+    assert updated["litellm_params"] == kwargs["litellm_params"]
+
+
+@pytest.mark.asyncio
+async def test_streaming_final_assembled_response_is_hashed() -> None:
+    kwargs: Final = _logging_kwargs(
+        {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}], "stream": True}
+    )
+    kwargs["async_complete_streaming_response"] = {"id": "final"}
+    updated, _ = await PrefixBlockHashes().async_logging_hook(kwargs, {"id": "final"}, "acompletion")
+    params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
+    assert len(_hashes(params)) == 1
 
 
 @pytest.mark.asyncio
@@ -62,9 +103,10 @@ async def test_tokenizer_runs_off_the_event_loop_thread() -> None:
         return (1, 2, 3)
 
     callback: Final = PrefixBlockHashes(tokenizer=tokenizer)
-    data: Final = {"messages": [{"role": "user", "content": "hello"}]}
-    result: Final = await callback.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "completion")
-    assert len(_hashes(result)) == 1
+    kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]})
+    updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
+    params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
+    assert len(_hashes(params)) == 1
 
 
 @pytest.mark.asyncio
@@ -89,74 +131,91 @@ async def test_secret_changes_ids(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("repetitions", (0, 10, 1500))
 async def test_includes_final_partial_block(repetitions: int) -> None:
     content: Final = " hello" * repetitions
-    data: Final = await _call({"model": "gpt-4o", "messages": [{"role": "user", "content": content}]})
+    litellm_params: Final = await _call({"model": "gpt-4o", "messages": [{"role": "user", "content": content}]})
     tokens: Final = TypeAdapter(list[int]).validate_python(encode(model="gpt-4o", text="\nuser\n" + content))
-    assert len(_hashes(data)) == math.ceil(len(tokens) / PREFIX_BLOCK_HASHES_BLOCK_SIZE)
+    assert len(_hashes(litellm_params)) == math.ceil(len(tokens) / PREFIX_BLOCK_HASHES_BLOCK_SIZE)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bucket", ("metadata", "litellm_metadata"))
 @pytest.mark.parametrize("stream", (False, True))
-async def test_preserves_metadata_without_mutation_and_reaches_spend_row(bucket: str, stream: bool) -> None:
+async def test_preserves_metadata_and_reaches_spend_row(bucket: str, stream: bool) -> None:
     data: Final[dict[str, object]] = {
         "model": "gpt-4o",
         "messages": [{"role": "user", "content": "hello"}],
         "stream": stream,
         bucket: {"spend_logs_metadata": {"existing": "retained"}, "tags": ["original"]},
     }
-    before: Final = copy.deepcopy(data)
-    result: Final = await _call(data)
-    assert data == before
-    assert result is not data
+    kwargs: Final = _logging_kwargs(data)
+    before: Final = copy.deepcopy(kwargs)
+    callback: Final = PrefixBlockHashes()
+    updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
+    assert kwargs == before
+    result: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
     timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    hash_ids: Final = _hashes(result, bucket)
+    prompt_tokens: Final = (len(hash_ids) - 1) * PREFIX_BLOCK_HASHES_BLOCK_SIZE + 1
     payload: Final = get_logging_payload(
         kwargs={"model": "gpt-4o", "call_type": "acompletion", "litellm_params": {bucket: result[bucket]}},
-        response_obj={},
+        response_obj={"usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 0, "total_tokens": prompt_tokens}},
         start_time=timestamp,
         end_time=timestamp,
     )
     stored: Final = json.loads(payload["metadata"])
+    assert payload["prompt_tokens"] == prompt_tokens
     assert stored["spend_logs_metadata"] == {
         "existing": "retained",
-        "prefix_block_hashes": {"block_size": PREFIX_BLOCK_HASHES_BLOCK_SIZE, "hash_ids": _hashes(result, bucket)},
+        "prefix_block_hashes": {"block_size": PREFIX_BLOCK_HASHES_BLOCK_SIZE, "hash_ids": hash_ids},
     }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call_type", ("embedding", "aresponses"))
-async def test_non_chat_requests_are_untouched(call_type: CallTypesLiteral) -> None:
-    data: Final = {"messages": [{"role": "user", "content": "hello"}]}
-    assert await _call(data, call_type) is data
+async def test_non_chat_requests_are_untouched(call_type: str) -> None:
+    kwargs: Final = _logging_kwargs({"messages": [{"role": "user", "content": "hello"}]}, call_type=call_type)
+    updated, _ = await PrefixBlockHashes().async_logging_hook(kwargs, {}, call_type)
+    assert updated["litellm_params"] == kwargs["litellm_params"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("data", ({}, {"messages": []}))
 async def test_missing_messages_are_untouched(data: dict[str, object]) -> None:
-    assert await _call(data) is data
+    kwargs: Final = _logging_kwargs(data)
+    updated, _ = await PrefixBlockHashes().async_logging_hook(kwargs, {}, "acompletion")
+    assert updated["litellm_params"] == kwargs["litellm_params"]
 
 
 @pytest.mark.asyncio
-async def test_missing_secret_leaves_request_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_missing_secret_leaves_logging_kwargs_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LITELLM_PREFIX_BLOCK_HASHES_SECRET")
     monkeypatch.setenv("LITELLM_SALT_KEY", "not-a-hashing-secret")
     monkeypatch.setenv("LITELLM_MASTER_KEY", "not-a-hashing-secret")
-    data: Final = {"messages": [{"role": "user", "content": "hello"}]}
-    assert await _call(data) is data
+    kwargs: Final = _logging_kwargs({"messages": [{"role": "user", "content": "hello"}]})
+    updated, _ = await PrefixBlockHashes().async_logging_hook(kwargs, {}, "acompletion")
+    assert updated["litellm_params"] == kwargs["litellm_params"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", (PREFIX_BLOCK_HASHES_MAX_CHARS, 20 * 1024 * 1024))
 async def test_oversize_prompt_skips_tokenization(size: int) -> None:
     callback: Final = PrefixBlockHashes(tokenizer=lambda model, prompt: (1,))
-    data: Final = {"messages": [{"role": "user", "content": "x" * size}]}
-    assert await callback.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "completion") is data
+    kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "x" * size}]})
+    updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
+    assert updated["litellm_params"] == kwargs["litellm_params"]
 
 
 @pytest.mark.asyncio
 async def test_prompt_at_size_budget_still_hashes() -> None:
     callback: Final = PrefixBlockHashes(tokenizer=lambda model, prompt: (1,))
-    data: Final = {"messages": [{"role": "user", "content": "x" * (PREFIX_BLOCK_HASHES_MAX_CHARS - len("\nuser\n"))}]}
-    assert len(_hashes(await callback.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "completion"))) == 1
+    kwargs: Final = _logging_kwargs(
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "x" * (PREFIX_BLOCK_HASHES_MAX_CHARS - len("\nuser\n"))}],
+        }
+    )
+    updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
+    params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
+    assert len(_hashes(params)) == 1
 
 
 @pytest.mark.asyncio
@@ -174,16 +233,45 @@ async def test_message_redaction_controls_hashing(monkeypatch: pytest.MonkeyPatc
         if control == "header"
         else {}
     )
-    data: Final = {"messages": [{"role": "user", "content": "hello"}], **controls}
-    result: Final = await _call(data)
+    data: Final = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}], **controls}
+    litellm_params: Final = await _call(data)
     if enabled:
-        assert result is data
+        spend: Final = (
+            TypeAdapter(dict[str, object])
+            .validate_python(litellm_params.get("litellm_metadata") or litellm_params.get("metadata") or {})
+            .get("spend_logs_metadata", {})
+        )
+        assert "prefix_block_hashes" not in (spend if isinstance(spend, Mapping) else {})
     else:
-        assert len(_hashes(result, "litellm_metadata" if control == "litellm_metadata" else "metadata")) == 1
+        assert len(_hashes(litellm_params, "litellm_metadata" if control == "litellm_metadata" else "metadata")) == 1
 
 
 @pytest.mark.asyncio
-async def test_busy_hash_workers_skip_without_queuing_and_cancellation_keeps_limit() -> None:
+async def test_cancelled_logging_hook_wait_keeps_admission_until_tokenizer_finishes() -> None:
+    admission: Final = threading.BoundedSemaphore(1)
+    tokenizer_started: Final = threading.Event()
+    release_tokenizer: Final = threading.Event()
+
+    def tokenizer(model: str, prompt: str) -> tuple[int, ...]:
+        tokenizer_started.set()
+        release_tokenizer.wait()
+        return (1, 2, 3)
+
+    callback: Final = PrefixBlockHashes(tokenizer=tokenizer, hash_jobs=admission)
+    kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]})
+    task: Final = asyncio.create_task(callback.async_logging_hook(kwargs, {}, "acompletion"))
+    await asyncio.to_thread(tokenizer_started.wait)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert admission.acquire(blocking=False) is False
+    release_tokenizer.set()
+    await asyncio.to_thread(admission.acquire, True)
+    admission.release()
+
+
+@pytest.mark.asyncio
+async def test_busy_hash_workers_skip_without_queuing() -> None:
     loop: Final = asyncio.get_running_loop()
     started: Final[asyncio.Queue[None]] = asyncio.Queue()
     release: Final = threading.Event()
@@ -194,34 +282,30 @@ async def test_busy_hash_workers_skip_without_queuing_and_cancellation_keeps_lim
         return (1,)
 
     callback: Final = PrefixBlockHashes(tokenizer=tokenizer, hash_jobs=threading.BoundedSemaphore(2))
-    data: Final = {"messages": [{"role": "user", "content": "hello"}]}
+    kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]})
     jobs: Final = tuple(
-        asyncio.create_task(callback.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "completion"))
-        for _ in range(2)
+        asyncio.create_task(callback.async_logging_hook(copy.deepcopy(kwargs), {}, "acompletion")) for _ in range(2)
     )
     try:
         for _ in jobs:
             await started.get()
-        assert await callback.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "completion") is data
-        jobs[0].cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await jobs[0]
-        assert await callback.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "completion") is data
+        blocked, _ = await callback.async_logging_hook(copy.deepcopy(kwargs), {}, "acompletion")
+        assert blocked["litellm_params"] == kwargs["litellm_params"]
     finally:
         release.set()
-        await asyncio.gather(*jobs, return_exceptions=True)
+        await asyncio.gather(*jobs)
 
 
 @pytest.mark.asyncio
-async def test_registered_callback_is_built_reused_and_hashes_requests() -> None:
+async def test_registered_callback_is_built_reused_and_hashes_via_logging_hook() -> None:
     callback: Final = build_custom_logger_compatible_class("prefix_block_hashes", None, None)
     assert isinstance(callback, PrefixBlockHashes)
     assert build_custom_logger_compatible_class("prefix_block_hashes", None, None) is callback
     assert get_custom_logger_compatible_class("prefix_block_hashes") is callback
-    result: Final = await callback.async_pre_call_hook(
-        UserAPIKeyAuth(), DualCache(), {"messages": [{"role": "user", "content": "hello"}]}, "completion"
-    )
-    assert len(_hashes(result)) == 1
+    kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]})
+    updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
+    params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
+    assert len(_hashes(params)) == 1
 
 
 @pytest.mark.asyncio
@@ -255,13 +339,13 @@ async def test_serialization_uses_sorted_tools_roles_and_only_text_parts() -> No
 
 @pytest.mark.asyncio
 async def test_tokenizer_failure_does_not_fail_request() -> None:
-    data: Final = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]}
-
     def unavailable_tokenizer(model: str, prompt: str) -> tuple[int, ...]:
         raise RuntimeError("tokenizer unavailable")
 
     callback: Final = PrefixBlockHashes(tokenizer=unavailable_tokenizer)
-    assert await callback.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "completion") is data
+    kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]})
+    updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
+    assert updated["litellm_params"] == kwargs["litellm_params"]
 
 
 @pytest.mark.asyncio
