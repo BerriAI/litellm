@@ -113,3 +113,65 @@ fn branding_images_are_bitmaps_by_magic_number_within_512_kib() {
     big.truncate(MAX_ASSET_BYTES);
     assert_eq!(check_asset(&big), Ok(ImageKind::Png));
 }
+
+#[test]
+fn routing_request_logging_and_websearch_shapes_refuse_unknown_keys_and_bad_bounds() {
+    use litellm_domain::admin::settings::{
+        BodyMode, RequestLoggingSettings, RoutingDefaults, WebsearchInterceptionSettings,
+    };
+    // Routing defaults: every field optional, nothing unknown.
+    assert!(serde_json::from_value::<RoutingDefaults>(json!({})).is_ok());
+    assert!(
+        serde_json::from_value::<RoutingDefaults>(json!({"cooldown": {"cooldown_ms": 5000}}))
+            .is_ok()
+    );
+    assert!(serde_json::from_value::<RoutingDefaults>(json!({"nonsense": 1})).is_err());
+    assert!(
+        serde_json::from_value::<RoutingDefaults>(
+            json!({"cooldown": {"cooldown_ms": 5000, "x": 1}})
+        )
+        .is_err()
+    );
+    // Request logging: privacy-first defaults and the bounds of §8.26.4.
+    let defaults = RequestLoggingSettings::default();
+    assert_eq!(defaults.body_mode, BodyMode::None);
+    assert_eq!(
+        (defaults.body_retention_days, defaults.max_body_bytes),
+        (7, 65_536)
+    );
+    assert!(defaults.validate(30).is_ok());
+    assert!(
+        serde_json::from_value::<RequestLoggingSettings>(json!({"body_mode": "everything"}))
+            .is_err()
+    );
+    assert!(serde_json::from_value::<RequestLoggingSettings>(json!({"surprise": true})).is_err());
+    let with = |f: fn(&mut RequestLoggingSettings)| {
+        let mut s = RequestLoggingSettings::default();
+        f(&mut s);
+        s.validate(30)
+    };
+    assert!(with(|s| s.body_retention_days = 0).is_err());
+    assert!(with(|s| s.body_retention_days = 31).is_err());
+    assert!(with(|s| s.max_body_bytes = 0).is_err());
+    assert!(with(|s| s.success_sample_rate = 1.5).is_err());
+    assert!(with(|s| s.success_sample_rate = f64::NAN).is_err());
+    assert!(with(|s| s.redaction.extra_patterns = vec![String::new()]).is_err());
+    assert!(with(|s| s.redaction.extra_patterns = vec!["a".repeat(501)]).is_err());
+    assert!(with(|s| s.body_mode = BodyMode::All).is_ok());
+    // Web search interception.
+    assert!(
+        serde_json::from_value::<WebsearchInterceptionSettings>(json!({"enabled": false, "x": 1}))
+            .is_err()
+    );
+    let on = WebsearchInterceptionSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(on.validate().is_err(), "enabled needs a search tool");
+    let ok = WebsearchInterceptionSettings {
+        enabled: true,
+        enabled_providers: vec!["openai".into()],
+        search_tool_name: Some("web".into()),
+    };
+    assert!(ok.validate().is_ok());
+}

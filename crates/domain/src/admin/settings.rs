@@ -188,3 +188,160 @@ pub fn check_asset(bytes: &[u8]) -> Result<ImageKind, AssetRefusal> {
     }
     ImageKind::sniff(bytes).ok_or(AssetRefusal::UnsupportedType)
 }
+
+use crate::router::policy::{CooldownPolicy, RoutingPolicy, TimeoutPolicy};
+use crate::router::{fallback::FallbackPolicy, retry::RetryPolicy, strategy::Strategy};
+
+/// The global routing defaults (`routing-defaults`, design §8.11.4): the policy, retries,
+/// cooldown, timeouts and global fallbacks a model group inherits when it sets none of its own.
+/// Every field is optional in the request and takes the router's default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingDefaults {
+    pub strategy: Strategy,
+    pub retry: RetryPolicy,
+    pub fallbacks: FallbackPolicy,
+    pub cooldown: CooldownPolicy,
+    pub timeouts: TimeoutPolicy,
+}
+
+impl RoutingDefaults {
+    /// The defaults as the policy of a group with nothing else set.
+    pub fn as_policy(&self) -> RoutingPolicy {
+        RoutingPolicy {
+            strategy: self.strategy.clone(),
+            retry: self.retry.clone(),
+            fallbacks: self.fallbacks.clone(),
+            cooldown: self.cooldown.clone(),
+            timeouts: self.timeouts,
+            ..RoutingPolicy::default()
+        }
+    }
+
+    /// The defaults hold only types that validate themselves when read; nothing is left to check
+    /// here, and the method exists so every namespace validates the same way.
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        Ok(())
+    }
+}
+
+/// When a request body is kept (`request-logging.body_mode`, design §8.26.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyMode {
+    None,
+    ErrorsOnly,
+    All,
+}
+
+/// Redaction beyond the built-in secret rules, which are always on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RedactionSettings {
+    pub extra_patterns: Vec<String>,
+    pub use_guardrail_mask: bool,
+}
+
+/// The request log policy (`request-logging`, design §8.26.4): privacy first, body off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestLoggingSettings {
+    pub body_mode: BodyMode,
+    pub body_retention_days: u32,
+    pub max_body_bytes: u32,
+    pub redaction: RedactionSettings,
+    pub store_upstream_request: bool,
+    pub success_sample_rate: f64,
+}
+
+impl Default for RequestLoggingSettings {
+    fn default() -> RequestLoggingSettings {
+        RequestLoggingSettings {
+            body_mode: BodyMode::None,
+            body_retention_days: 7,
+            max_body_bytes: 64 * 1024,
+            redaction: RedactionSettings::default(),
+            store_upstream_request: false,
+            success_sample_rate: 1.0,
+        }
+    }
+}
+
+/// The platform's default ceiling for body retention (design §8.26.4).
+pub const DEFAULT_BODY_RETENTION_CAP_DAYS: u32 = 30;
+const MAX_REDACTION_PATTERNS: usize = 50;
+const MAX_REDACTION_PATTERN_CHARS: usize = 500;
+const MAX_BODY_BYTES_CEILING: u32 = 1024 * 1024;
+
+impl RequestLoggingSettings {
+    pub fn validate(&self, retention_cap_days: u32) -> Result<(), SettingsError> {
+        if !(1..=retention_cap_days).contains(&self.body_retention_days) {
+            return Err(SettingsError {
+                path: "body_retention_days",
+                reason: "must be at least 1 and at most the platform ceiling",
+            });
+        }
+        if !(1..=MAX_BODY_BYTES_CEILING).contains(&self.max_body_bytes) {
+            return Err(SettingsError {
+                path: "max_body_bytes",
+                reason: "must be between 1 byte and 1 MiB",
+            });
+        }
+        if !(0.0..=1.0).contains(&self.success_sample_rate) || self.success_sample_rate.is_nan() {
+            return Err(SettingsError {
+                path: "success_sample_rate",
+                reason: "must be between 0 and 1",
+            });
+        }
+        let patterns = &self.redaction.extra_patterns;
+        if patterns.len() > MAX_REDACTION_PATTERNS
+            || patterns
+                .iter()
+                .any(|p| p.is_empty() || p.chars().count() > MAX_REDACTION_PATTERN_CHARS)
+        {
+            return Err(SettingsError {
+                path: "redaction.extra_patterns",
+                reason: "at most 50 patterns of 1 to 500 characters",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Web search interception (`websearch-interception`): which providers' tool calls the gateway
+/// answers itself, and with which search tool (§8.23.9). The design names the namespace and
+/// leaves the fields to the legacy settings, `enabled_providers` and `search_tool_name`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebsearchInterceptionSettings {
+    pub enabled: bool,
+    pub enabled_providers: Vec<String>,
+    pub search_tool_name: Option<String>,
+}
+
+impl WebsearchInterceptionSettings {
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.enabled_providers.len() > MAX_LIST
+            || self
+                .enabled_providers
+                .iter()
+                .any(|p| p.is_empty() || p.len() > 64)
+        {
+            return Err(SettingsError {
+                path: "enabled_providers",
+                reason: "at most 100 provider names of 1 to 64 bytes",
+            });
+        }
+        match (&self.search_tool_name, self.enabled) {
+            (None, true) => Err(SettingsError {
+                path: "search_tool_name",
+                reason: "is required when interception is enabled",
+            }),
+            (Some(name), _) if name.is_empty() || name.len() > 128 => Err(SettingsError {
+                path: "search_tool_name",
+                reason: "must be 1 to 128 bytes",
+            }),
+            _ => Ok(()),
+        }
+    }
+}

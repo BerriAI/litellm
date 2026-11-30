@@ -5,8 +5,9 @@
 //! policy, which is not written yet, so they fail closed (`Forbidden`).
 
 use litellm_domain::admin::settings::{
-    AssetRefusal, HubSettings, ObservabilitySettings, PricingSettings, ReleaseCheckSettings,
-    UiSettings, check_asset,
+    AssetRefusal, DEFAULT_BODY_RETENTION_CAP_DAYS, HubSettings, ObservabilitySettings,
+    PricingSettings, ReleaseCheckSettings, RequestLoggingSettings, RoutingDefaults, UiSettings,
+    WebsearchInterceptionSettings, check_asset,
 };
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::ids::EventId;
@@ -119,16 +120,12 @@ pub fn validated(ns: Namespace, value: &Value) -> Result<Value, AdminFailure> {
         }
         Namespace::UiSettings => typed::<UiSettings>(value, UiSettings::validate),
         Namespace::Hub => typed::<HubSettings>(value, HubSettings::validate),
-        Namespace::RoutingDefaults
-        | Namespace::RequestLogging
-        | Namespace::WebsearchInterception => {
-            if value.is_object() {
-                Ok(value.clone())
-            } else {
-                Err(AdminFailure::InvalidRequest {
-                    reason: "the value must be a JSON object".to_owned(),
-                })
-            }
+        Namespace::RoutingDefaults => typed::<RoutingDefaults>(value, RoutingDefaults::validate),
+        Namespace::RequestLogging => {
+            typed::<RequestLoggingSettings>(value, |s| s.validate(DEFAULT_BODY_RETENTION_CAP_DAYS))
+        }
+        Namespace::WebsearchInterception => {
+            typed::<WebsearchInterceptionSettings>(value, WebsearchInterceptionSettings::validate)
         }
     }
 }
