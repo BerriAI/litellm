@@ -8304,7 +8304,7 @@ async def test_a_caller_credential_keeps_the_profile_id_it_sent_in_a_body_field(
             {
                 "x-trace": "t1",
                 "Authorization": "Bearer caller-token",
-                "Anthropic-User-Profile-Id": "uprof_client",
+                USER_PROFILE_ID_HEADER: "uprof_client",
                 "anthropic-beta": "beta-1",
             },
         ),
@@ -8585,6 +8585,49 @@ def test_a_completion_sends_the_client_profile_id_to_claude_models_unless_the_de
 
     assert upstream.call_count == 1
     assert upstream.calls[0].request.headers.get_list("anthropic-user-profile-id") == ([sent] if sent else [])
+
+
+@pytest.mark.parametrize(
+    "deployment_headers,sent",
+    [({"anthropic-user-profile-id": "uprof_deployment"}, "uprof_deployment"), ({}, "uprof_client")],
+    ids=["deployment_id_beats_client_id", "client_id_alone"],
+)
+@pytest.mark.parametrize(
+    "request_headers",
+    [{}, {"anthropic-user-profile-id": "uprof_client"}],
+    ids=["provider_specific_header_only", "provider_specific_header_and_request_header"],
+)
+def test_a_client_profile_id_in_provider_specific_header_yields_to_the_deployment_and_is_sent_once(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_headers: Mapping[str, str],
+    sent: str,
+    request_headers: dict[str, str],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.route(host="profile-test.services.ai.azure.com").respond(
+        json=dict(_ANTHROPIC_MESSAGE_REPLY)
+    )
+    proxy_request_data: Final[dict[str, object]] = {  # mutable-ok: the function under test writes into it
+        "provider_specific_header": {
+            "custom_llm_provider": "azure_ai",
+            "extra_headers": {"Anthropic-User-Profile-Id": "uprof_client"},
+        }
+    }
+    add_provider_specific_headers_to_request(data=proxy_request_data, headers=request_headers)
+
+    litellm.completion(
+        model="azure_ai/claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "Say OK"}],
+        api_base=f"{_FOUNDRY_BASE}/anthropic",
+        api_key="foundry-key",
+        extra_headers=dict(deployment_headers),
+        **proxy_request_data,
+    )
+
+    assert upstream.call_count == 1
+    assert upstream.calls[0].request.headers.get_list("anthropic-user-profile-id") == [sent]
 
 
 @pytest.mark.asyncio
