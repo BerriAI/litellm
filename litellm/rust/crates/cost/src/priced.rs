@@ -18,9 +18,9 @@ pub struct Priced {
     pub lines: Vec<Line>,
     /// Meters with usage and no price and no fallback
     pub missing: Vec<Meter>,
-    /// The prompt-side lines summed in main's order, then uplifted
+    /// The prompt-side lines summed in Python's order, then uplifted
     pub prompt: Usd,
-    /// The completion-side lines summed in main's order, then uplifted
+    /// The completion-side lines summed in Python's order, then uplifted
     pub completion: Usd,
 }
 
@@ -42,7 +42,7 @@ pub struct Line {
     pub amount: Usd,
     /// The meter whose rate was borrowed, when this meter had none
     pub fallback_from: Option<Meter>,
-    /// Which half of main's `(prompt, completion)` pair the line belongs to
+    /// Which half of Python's `(prompt, completion)` pair the line belongs to
     pub side: Side,
 }
 
@@ -53,7 +53,7 @@ pub enum Quantity {
     Duration(Duration),
 }
 
-/// Meters main bills as one total (video, Replicate, Amazon Transcribe) take a fixed side, chosen in 09
+/// Meters Python bills as one total (video, Replicate, Amazon Transcribe) take a fixed side, chosen in 09
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Prompt,
