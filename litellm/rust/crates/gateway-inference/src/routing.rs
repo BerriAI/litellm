@@ -261,7 +261,7 @@ pub fn attempt_failure(attempt: &Attempt, error: Error) -> AttemptFailure<Error>
         Error::Route(route) => route_failure(route, no_response_error),
         Error::Ocr(ocr) => ocr
             .upstream_response()
-            .map(|(status, body, ..)| AttemptError::from_provider(status, body, None)),
+            .map(|response| AttemptError::from_provider(response.status, response.body, None)),
         _ => None,
     };
     match facts {

@@ -950,9 +950,6 @@ def _signing_failure(kind: str, profile: str | None) -> Exception | None:
     return None
 
 
-_STS_FAILURE: Final = TypeAdapter(tuple[str, str, str, str])
-
-
 def _sts_failure(failure: object) -> Exception | None:
     """The exception Python's AWS credential code lets through for an STS call that failed, which the
     Bedrock Mantle signer does not wrap: botocore's own class, or `AwsAuthError` for a refused web identity token."""
@@ -960,15 +957,13 @@ def _sts_failure(failure: object) -> Exception | None:
 
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
-    try:
-        kind, operation, code, message = _STS_FAILURE.validate_python(failure)
-    except ValidationError:
+    if not isinstance(failure, _native.StsFailure):
         return None
-    if kind == "invalid_web_identity_token":
-        return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {message}")
-    if kind == "rejected":
-        return ClientError({"Error": {"Code": code, "Message": message}}, operation)
-    return EndpointConnectionError(endpoint_url="AWS STS") if kind == "unreachable" else None
+    if failure.kind == "invalid_web_identity_token":
+        return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {failure.message}")
+    if failure.kind == "rejected":
+        return ClientError({"Error": {"Code": failure.code, "Message": failure.message}}, failure.operation)
+    return EndpointConnectionError(endpoint_url="AWS STS") if failure.kind == "unreachable" else None
 
 
 def _python_signing_failure(request: Mapping[str, object]) -> Exception | None:

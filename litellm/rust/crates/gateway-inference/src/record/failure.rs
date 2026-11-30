@@ -16,7 +16,7 @@ use litellm_core_utils::exception_mapping_utils::{
 };
 use litellm_gateway_auth_core::{AuthzDenial, DeniedList};
 use litellm_inference::Error as InferenceError;
-use litellm_llms::base_llm::ocr::error::Error as OcrError;
+use litellm_llms::base_llm::ocr::error::{Error as OcrError, UpstreamResponse};
 use litellm_python_compat::{Value as PyValue, repr::repr};
 use litellm_router_core::{AttemptError, FailureKind};
 use litellm_standard_logging::{
@@ -344,7 +344,11 @@ fn route_failure(
 
 fn ocr_failure(ocr: &OcrError, provider: Option<&str>, report: &str) -> LoggedException {
     let (original, headers) = match ocr.upstream_response() {
-        Some((status, body, headers)) => {
+        Some(UpstreamResponse {
+            status,
+            body,
+            headers,
+        }) => {
             let headers: Vec<(String, String)> = headers
                 .iter()
                 .filter_map(|(name, value)| {
