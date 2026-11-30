@@ -1021,6 +1021,9 @@ class HostRegistry(HostModelInfo):
 
         if provider not in MODEL_INFO_DISCOVERY_PROVIDERS or api_base is None or "*" in model:
             return None
+        model_info: Final = _model_info_of(raw_deployment)
+        if model_info.get("max_input_tokens") is not None and model_info.get("max_output_tokens") is not None:
+            return None
         resolved_key: Final = await aresolve_api_key_secret_reference(
             api_key, model=model, llm_provider=provider, upstream=MappingProxyType({"api_base": params.api_base})
         )
