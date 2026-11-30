@@ -385,6 +385,7 @@ impl Sent {
 #[case::jwt_team_by_model("jwt_team_by_model")]
 #[case::jwt_team_model_resolution("jwt_team_model_resolution")]
 #[case::jwt_team_alias("jwt_team_alias")]
+#[case::jwt_route_groups("jwt_route_groups")]
 #[case::jwt_team_id_upsert("jwt_team_id_upsert")]
 #[case::jwt_user_claim("jwt_user_claim")]
 #[case::jwt_user_id_upsert("jwt_user_id_upsert")]
