@@ -9183,17 +9183,16 @@ async def enqueue_spend_logs(
             if at_head
             else tuple(prisma_client.spend_log_transactions) + tuple(logs)
         )
-        kept, kept_bytes = spend_log_queue_within_budget(queued, PrismaClient.spend_log_queue_bytes + added, max_bytes)
-        rescued: Final = tuple(
-            accounting_only_spend_log(row) for row in queued[: len(queued) - len(kept)] if _carries_a_charge(row)
+        kept, kept_bytes, dropped = spend_log_queue_within_budget(
+            queued, PrismaClient.spend_log_queue_bytes + added, max_bytes, keep=_what_a_dropped_spend_log_keeps
         )
-        prisma_client.spend_log_transactions[:] = (*rescued, *kept)
-        PrismaClient.spend_log_queue_bytes = kept_bytes + sum(spend_log_row_bytes(row) for row in rescued)
-    if len(kept) < len(queued):
+        prisma_client.spend_log_transactions[:] = kept
+        PrismaClient.spend_log_queue_bytes = kept_bytes
+    if dropped > 0:
         verbose_proxy_logger.error(
             "Spend tracking - spend log queue is at its %d byte budget; dropped the %d oldest spend logs",
             max_bytes,
-            len(queued) - len(kept),
+            dropped,
         )
 
 
@@ -9976,6 +9975,17 @@ def accounting_only_spend_log(row: Mapping[str, object]) -> Mapping[str, object]
         **{key: value for key, value in row.items() if key in _ACCOUNTING_ONLY_KEYS},
         "accounting_log_disabled": True,
     }
+
+
+def _what_a_dropped_spend_log_keeps(row: Mapping[str, object]) -> Mapping[str, object] | None:
+    """A log dropped past the queue budget keeps its charge, so the request is still billed.
+
+    A log already reduced to its charge is kept as it is: it cannot shrink further, so
+    dropping it frees nothing.
+    """
+    if not _carries_a_charge(row):
+        return None
+    return row if row.get("accounting_log_disabled") is True else accounting_only_spend_log(row)
 
 
 def _spend_logs_allowed_at_flush(rows: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:

@@ -22,8 +22,7 @@ a 2 MB byte budget.
 """
 
 import json
-from collections.abc import Iterator, Mapping, Sequence
-from itertools import accumulate
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Final
 
 SpendLogRow = Mapping[str, object]
@@ -67,17 +66,30 @@ def spend_log_row_bytes(row: SpendLogRow) -> int:
     return _row_payload_bytes(row)
 
 
+def _keeps_nothing(row: SpendLogRow) -> SpendLogRow | None:
+    return None
+
+
 def spend_log_queue_within_budget(
     rows: Sequence[SpendLogRow],
     queued_bytes: int,
     max_bytes: int,
-) -> tuple[Sequence[SpendLogRow], int]:
+    keep: Callable[[SpendLogRow], SpendLogRow | None] = _keeps_nothing,
+) -> tuple[Sequence[SpendLogRow], int, int]:
     """Drop the oldest rows until the queue costs at most ``max_bytes``.
 
-    Returns the rows to keep and what they cost, so a caller tracking the total
-    across calls does not have to re-measure the rows it kept. ``queued_bytes``
-    is that running total for ``rows``; only the rows actually dropped are
-    measured here, which is what keeps an append off an O(queue) path.
+    Returns the rows to keep, what they cost and how many rows were dropped, so
+    a caller tracking the total across calls does not have to re-measure the
+    rows it kept. ``queued_bytes`` is that running total for ``rows``; only the
+    rows actually dropped are measured here, which is what keeps an append off
+    an O(queue) path.
+
+    ``keep`` says what survives a dropped row in its place: ``None`` for
+    nothing, a smaller row (a log reduced to its charge), or the row itself for
+    one already as small as it gets. Such a row is passed over rather than
+    dropped: dropping it frees nothing, and dropping it on every call would
+    measure every one of them again on every append for as long as the queue
+    stays over budget.
 
     A queue is bounded by bytes rather than by row count because a row's size
     swings by orders of magnitude with ``store_prompts_in_spend_logs``, so any
@@ -89,16 +101,26 @@ def spend_log_queue_within_budget(
     admission filter, and losing spend data to protect RSS is the worse failure.
     """
     if queued_bytes <= max_bytes or len(rows) <= 1:
-        return rows, queued_bytes
-    droppable: Final = rows[:-1]
-    remaining_by_drops: Final = (
-        queued_bytes - freed for freed in accumulate(_row_payload_bytes(row) for row in droppable)
-    )
-    fits: Final = next(
-        ((drops, remaining) for drops, remaining in enumerate(remaining_by_drops, start=1) if remaining <= max_bytes),
-        (len(droppable), _row_payload_bytes(rows[-1])),
-    )
-    return rows[fits[0] :], fits[1]
+        return rows, queued_bytes, 0
+    kept: Final[list[SpendLogRow]] = []  # mutable-ok: built in one pass, handed back as a sequence
+    newest: Final = len(rows) - 1
+    remaining = queued_bytes
+    dropped = 0
+    index = 0
+    while index < newest and remaining > max_bytes:
+        row = rows[index]
+        index += 1
+        survivor = keep(row)
+        if survivor is row:
+            kept.append(row)
+            continue
+        remaining -= _row_payload_bytes(row)
+        dropped += 1
+        if survivor is not None:
+            remaining += _row_payload_bytes(survivor)
+            kept.append(survivor)
+    kept.extend(rows[index:])
+    return kept, max(0, remaining), dropped
 
 
 def spend_log_write_batches(
