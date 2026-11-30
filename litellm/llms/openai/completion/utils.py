@@ -1,6 +1,10 @@
 import inspect
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, cast
+from typing import (
+    Any,  # noqa: TID251  # the SDK call only takes a splatted dict whose values are Any
+    Final,
+    cast,
+)
 
 from openai.resources.completions import Completions
 
