@@ -21,7 +21,8 @@ from litellm.constants import (
     request_timeout,
 )
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments
+from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, keyword_arguments, str_param
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.base_llm.realtime.http_transformation import BaseRealtimeHTTPConfig
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig
@@ -79,7 +80,12 @@ from ..llms.openai.workload_identity import openai_static_api_key, resolve_opena
 from ..llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from ..llms.soniox.realtime.transformation import SonioxRealtimeOptions, soniox_realtime_health_check
 from ..llms.vertex_ai.audio_transcription.realtime_transformation import is_vertex_speech_to_text_model
-from ..llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig, vertex_realtime_config
+from ..llms.vertex_ai.common_utils import VertexAIError
+from ..llms.vertex_ai.realtime.transformation import (
+    VertexAIRealtimeConfig,
+    confirm_live_setup_completed,
+    vertex_realtime_config,
+)
 from ..llms.vertex_ai.vertex_llm_base import VertexBase
 from ..llms.xai.realtime.handler import XAIRealtime
 from ..utils import client as wrapper_client
@@ -346,7 +352,7 @@ async def acreate_realtime_client_secret(
     session: Mapping[str, object] | None = None,
     expires_after: Mapping[str, object] | None = None,
     timeout: float | None = None,
-    **kwargs,
+    **kwargs: object,
 ):
     req: Final = RealtimeClientSecretRequest(
         model=model,
@@ -368,7 +374,7 @@ async def acreate_realtime_client_secret(
         or req.model
         or "gpt-4o-realtime-preview"
     )
-    litellm_logging_obj: Final[LiteLLMLogging] = kwargs.get("litellm_logging_obj")
+    raw_logging_obj: Final = kwargs.get("litellm_logging_obj")
     litellm_params: Final = GenericLiteLLMParams(**kwargs)
 
     model_name, custom_llm_provider, dynamic_api_key, dynamic_api_base = get_llm_provider(
@@ -394,6 +400,7 @@ async def acreate_realtime_client_secret(
         resolved_api_key=resolved_api_key,
         extra_headers=caller_extra_headers,
     )
+    litellm_logging_obj: Final = logging_obj_of(raw_logging_obj)
     litellm_logging_obj.update_from_kwargs(
         kwargs=kwargs,
         model=model_name,
@@ -416,7 +423,7 @@ async def acreate_realtime_client_secret(
         provider_config=provider_config,
         model=model_name,
         extra_headers=resolved_extra_headers,
-        client=kwargs.get("client"),
+        client=http_client_of(kwargs.get("client")),
         api_version=litellm_params.api_version,
     )
 
@@ -536,7 +543,7 @@ async def acreate_realtime_transcription_session(
     model: str | None = None,
     transcription_session: Mapping[str, object] | None = None,
     timeout: float | None = None,
-    **kwargs,
+    **kwargs: object,
 ):
     """
     Create an ephemeral transcription session via POST
@@ -554,7 +561,7 @@ async def acreate_realtime_transcription_session(
         ),
     )
     model_name = req.resolved_model() or "gpt-realtime-whisper"
-    litellm_logging_obj: Final[LiteLLMLogging] = kwargs.get("litellm_logging_obj")
+    raw_logging_obj: Final = kwargs.get("litellm_logging_obj")
     litellm_params: Final = GenericLiteLLMParams(**kwargs)
 
     (
@@ -589,6 +596,7 @@ async def acreate_realtime_transcription_session(
         resolved_api_key=resolved_api_key,
         extra_headers=caller_extra_headers,
     )
+    litellm_logging_obj: Final = logging_obj_of(raw_logging_obj)
     litellm_logging_obj.update_from_kwargs(
         kwargs=kwargs,
         model=model_name,
@@ -612,7 +620,7 @@ async def acreate_realtime_transcription_session(
         provider_config=provider_config,
         model=model_name,
         extra_headers=resolved_extra_headers,
-        client=kwargs.get("client"),
+        client=http_client_of(kwargs.get("client")),
         api_version=litellm_params.api_version,
     )
 
@@ -624,10 +632,10 @@ async def arealtime_calls(
     model: str | None = None,
     session: dict[str, object] | None = None,
     timeout: float | None = None,
-    **kwargs,
+    **kwargs: object,
 ):
     model_name = model or "gpt-4o-realtime-preview"
-    litellm_logging_obj: Final[LiteLLMLogging] = kwargs.get("litellm_logging_obj")
+    raw_logging_obj: Final = kwargs.get("litellm_logging_obj")
     litellm_params: Final = GenericLiteLLMParams(**kwargs)
 
     (
@@ -649,6 +657,7 @@ async def arealtime_calls(
     )
     if session is not None:
         session = with_resolved_session_model(session, model_name)
+    litellm_logging_obj: Final = logging_obj_of(raw_logging_obj)
     litellm_logging_obj.update_from_kwargs(
         kwargs=kwargs,
         model=model_name,
@@ -665,8 +674,8 @@ async def arealtime_calls(
         provider_config=provider_config,
         model=model_name,
         session_config=session,
-        extra_headers=kwargs.get("extra_headers"),
-        client=kwargs.get("client"),
+        extra_headers=as_str_mapping(kwargs.get("extra_headers")),
+        client=http_client_of(kwargs.get("client")),
         api_version=litellm_params.api_version,
     )
 
@@ -743,6 +752,12 @@ async def vertex_access_token_resolver(
         project_id=project_id,
         custom_llm_provider=custom_llm_provider,
     )
+
+
+def _vertex_credentials_of(value: object) -> VERTEX_CREDENTIALS_TYPES | None:
+    if isinstance(value, str):
+        return value
+    return value if has_attributes(value, dict[str, str], "keys") else None
 
 
 async def _resolve_vertex_access_token_bounded(
@@ -955,7 +970,7 @@ async def _arealtime(
     realtime_mode: str = "realtime",
     live_attach: LiveAttach | None = None,
     live_client_frame_gate: LiveProviderFrameGate | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> None:
     """
     Handle the realtime API call.
@@ -969,11 +984,14 @@ async def _arealtime(
         headers = {}
     if extra_headers is not None:
         headers.update(extra_headers)
-    litellm_logging_obj: Final[LiteLLMLogging] = kwargs.get("litellm_logging_obj")
+    raw_logging_obj: Final = kwargs.get("litellm_logging_obj")
     user: Final = kwargs.get("user", None)
     litellm_params: Final = GenericLiteLLMParams(**kwargs)
 
-    litellm_params_dict: Final = {**get_litellm_params(**kwargs), CallTypes.arealtime.value: True}
+    litellm_params_dict: Final[dict[str, object]] = {  # mutable-ok: update_from_kwargs pops from it
+        **get_litellm_params(**kwargs),
+        CallTypes.arealtime.value: True,
+    }
 
     model, _custom_llm_provider, dynamic_api_key, dynamic_api_base = get_llm_provider(
         model=model,
@@ -990,6 +1008,7 @@ async def _arealtime(
         if "model" in query_params:
             query_params["model"] = model
 
+    litellm_logging_obj: Final = logging_obj_of(raw_logging_obj)
     litellm_logging_obj.update_from_kwargs(
         kwargs=kwargs,
         model=model,
@@ -1124,17 +1143,17 @@ async def _arealtime(
         )
     elif _custom_llm_provider == "bedrock":
         # Extract AWS parameters from kwargs
-        aws_region_name: Final = kwargs.get("aws_region_name")
-        aws_access_key_id: Final = kwargs.get("aws_access_key_id")
-        aws_secret_access_key: Final = kwargs.get("aws_secret_access_key")
-        aws_session_token: Final = kwargs.get("aws_session_token")
-        aws_role_name: Final = kwargs.get("aws_role_name")
-        aws_session_name: Final = kwargs.get("aws_session_name")
-        aws_profile_name: Final = kwargs.get("aws_profile_name")
-        aws_web_identity_token: Final = kwargs.get("aws_web_identity_token")
-        aws_sts_endpoint: Final = kwargs.get("aws_sts_endpoint")
-        aws_bedrock_runtime_endpoint: Final = kwargs.get("aws_bedrock_runtime_endpoint")
-        aws_external_id: Final = kwargs.get("aws_external_id")
+        aws_region_name: Final = str_param(kwargs, "aws_region_name")
+        aws_access_key_id: Final = str_param(kwargs, "aws_access_key_id")
+        aws_secret_access_key: Final = str_param(kwargs, "aws_secret_access_key")
+        aws_session_token: Final = str_param(kwargs, "aws_session_token")
+        aws_role_name: Final = str_param(kwargs, "aws_role_name")
+        aws_session_name: Final = str_param(kwargs, "aws_session_name")
+        aws_profile_name: Final = str_param(kwargs, "aws_profile_name")
+        aws_web_identity_token: Final = str_param(kwargs, "aws_web_identity_token")
+        aws_sts_endpoint: Final = str_param(kwargs, "aws_sts_endpoint")
+        aws_bedrock_runtime_endpoint: Final = str_param(kwargs, "aws_bedrock_runtime_endpoint")
+        aws_external_id: Final = str_param(kwargs, "aws_external_id")
         aws_session_tags: Final = kwargs.get("aws_session_tags")
 
         await bedrock_realtime.async_realtime(
@@ -1180,18 +1199,18 @@ async def _arealtime(
             litellm_metadata=session_litellm_metadata,
         )
     elif _custom_llm_provider == "vertex_ai":
-        vertex_credentials: Final = (
+        vertex_credentials: Final = _vertex_credentials_of(
             kwargs.get("vertex_credentials")
             or kwargs.get("vertex_ai_credentials")
             or get_secret_str("VERTEXAI_CREDENTIALS")
         )
-        vertex_project: Final = (
+        vertex_project: Final = optional_str(
             kwargs.get("vertex_project")
             or kwargs.get("vertex_ai_project")
             or litellm.vertex_project
             or get_secret_str("VERTEXAI_PROJECT")
         )
-        vertex_location: Final = (
+        vertex_location: Final = optional_str(
             kwargs.get("vertex_location")
             or kwargs.get("vertex_ai_location")
             or litellm.vertex_location
@@ -1256,6 +1275,7 @@ def _is_transcription_only_realtime_model(model: str, custom_llm_provider: str) 
 
 _REALTIME_SERVED_ENDPOINTS: Final = ("/v1/realtime", "/v1/audio/transcriptions", "/v1/live")
 _GATEWAY_FIRST_EVENT_WAIT_SECONDS: Final = 3.0
+_VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS: Final = 10.0
 
 
 def _cost_map_lists_outside_realtime(model: str) -> bool:
@@ -1312,6 +1332,7 @@ async def realtime_health_check(
     realtime_protocol: str | None = None,
     model_params: Mapping[str, object] | None = None,
     gateway_first_event_wait_seconds: float = _GATEWAY_FIRST_EVENT_WAIT_SECONDS,
+    vertex_setup_reply_wait_seconds: float = _VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS,
 ) -> bool:
     """
     Health check for realtime API - tries connection to the realtime API websocket
@@ -1327,7 +1348,8 @@ async def realtime_health_check(
             without the OpenAI-Beta header is bridged to, with transcription-only models adding intent=transcription
 
     Returns:
-        bool - True once the connection is open, and on OpenAI's own hosts once the first server event is not an
+        bool - True once the connection is open, on Vertex AI once Live answers the session's setup frame with
+            setupComplete within `vertex_setup_reply_wait_seconds`, and on OpenAI's own hosts once the first server event is not an
             error, since OpenAI accepts the websocket handshake with missing or invalid credentials and only reports
             the failure in its first server event. Behind any other OpenAI api_base the first event is read for
             `gateway_first_event_wait_seconds` only, and a gateway that stays silent that long counts as healthy.
@@ -1441,8 +1463,16 @@ async def realtime_health_check(
             additional_headers=headers,
             max_size=REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
             ssl=realtime_ssl_for_url(url),
-        ):
-            return True
+        ) as vertex_connection:
+            await vertex_connection.send(vertex_realtime_config.session_configuration_request(model))
+            try:
+                setup_reply: Final = await asyncio.wait_for(vertex_connection.recv(), vertex_setup_reply_wait_seconds)
+            except asyncio.TimeoutError:
+                raise VertexAIError(
+                    status_code=504,
+                    message=f"Vertex AI Live did not answer the session setup within {vertex_setup_reply_wait_seconds}s",
+                ) from None
+            return confirm_live_setup_completed(setup_reply)
     else:
         raise ValueError(f"Unsupported model: {model}")
     async with websockets.connect(
