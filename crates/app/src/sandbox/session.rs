@@ -11,12 +11,14 @@ use std::time::Duration;
 use litellm_domain::admission::scopes::PrincipalFacts;
 use litellm_domain::authz::{KeyScope, Role, RoleScope};
 use litellm_domain::ids::{
-    ApiKeyId, EventId, HarnessSessionId, MembershipId, ModelGroupId, SandboxProfileId,
+    ApiKeyId, EventId, HarnessSessionId, MembershipId, ModelGroupId, OrgId, SandboxProfileId,
 };
 use litellm_domain::sandbox::harness::{PrecheckError, SessionRequest, precheck};
+use litellm_domain::sandbox::profile::{EgressPolicy, EgressRule, SandboxProfile};
 use litellm_domain::sandbox::session::{
     HarnessSessionState, NoModelInCommon, SessionEvent, harness_permitted, session_models,
 };
+use litellm_domain::sandbox::wire::{WireEgress, WireResources};
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::keys::{KeyKind, KeyOwner, KeyWrite, NewKey};
@@ -24,8 +26,12 @@ use litellm_ports::platform::{
     AgentScope, HarnessRepoError, HarnessSessionRepo, NewHarnessSession, SandboxProfileRepo,
     StoredHarnessSession,
 };
-use litellm_ports::sandbox::{HarnessEnsure, HarnessRunner, RunnerError};
+use litellm_ports::sandbox::{HarnessCreate, HarnessRunner, RunnerError};
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
+use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use url::Url;
 
 use super::billing::{
     BillingScope, SandboxBillingError, SandboxTerms, SessionBilling, SessionEnd, TurnReport,
@@ -123,14 +129,25 @@ pub struct SessionConfig {
     pub heartbeat_timeout: Duration,
     pub max_ttl: Duration,
     pub settle_page: u32,
+    pub callback_base_url: Url,
+    pub default_resources: WireResources,
 }
 
-impl Default for SessionConfig {
-    fn default() -> SessionConfig {
+impl SessionConfig {
+    pub fn new(callback_base_url: Url) -> SessionConfig {
         SessionConfig {
             heartbeat_timeout: Duration::from_secs(30),
             max_ttl: Duration::from_secs(24 * 3600),
             settle_page: 1000,
+            callback_base_url,
+            default_resources: WireResources {
+                cpu_millis: 1000,
+                memory_mib: 2048,
+                pids: 512,
+                tmp_disk_mib: 1024,
+                max_lifetime_secs: 3600,
+                idle_ttl_secs: 300,
+            },
         }
     }
 }
@@ -318,6 +335,12 @@ where
             return Err(SessionError::Forbidden);
         }
         let models = session_models(&grants.key_models, &request.models)?;
+        let model = request
+            .models
+            .first()
+            .or(models.first())
+            .cloned()
+            .ok_or_else(|| SessionError::Invalid("a session names the model it runs".to_owned()))?;
         let now = self.clock.now();
         let lifetime = Duration::from_secs(u64::from(profile.profile.max_session_seconds))
             .min(self.cfg.max_ttl);
@@ -339,18 +362,15 @@ where
             .reserve(&scope, &terms, id)
             .await
             .map_err(billing_error)?;
-        let ensured = match self
-            .runner
-            .create_session(&HarnessEnsure {
-                session: id,
-                org: principal.org,
-                profile: request.profile,
-                harness,
-                session_key: secret,
-                max_session_seconds: profile.profile.max_session_seconds,
-            })
-            .await
-        {
+        let create = self.harness_create(
+            id,
+            principal,
+            &request.request,
+            &profile.profile,
+            model,
+            secret,
+        );
+        let ensured = match self.runner.create_session(&create).await {
             Ok(ensured) => ensured,
             Err(error) => {
                 self.release(&terms, id, &billing).await;
@@ -387,7 +407,7 @@ where
             harness,
             profile: request.profile,
             model_group: request.model_group,
-            runner_id: ensured.runner_id,
+            runner_id: ensured.session_id,
             expires_at,
             billing,
         };
@@ -405,7 +425,7 @@ where
         match written {
             Ok(stored) => Ok(stored),
             Err(error) => {
-                self.discard(id).await;
+                self.discard(principal.org, id).await;
                 self.release(&terms, id, &billing).await;
                 Err(repo_error(error))
             }
@@ -442,8 +462,66 @@ where
         }
     }
 
-    async fn discard(&self, id: HarnessSessionId) {
-        if let Err(error) = self.runner.delete_session(id).await {
+    fn harness_create(
+        &self,
+        id: HarnessSessionId,
+        principal: &SessionCaller,
+        request: &SessionRequest,
+        profile: &SandboxProfile,
+        model: String,
+        callback_token: SecretValue,
+    ) -> HarnessCreate {
+        let defaults = self.cfg.default_resources;
+        let resources = WireResources {
+            cpu_millis: profile
+                .cpu
+                .and_then(|cpu| (cpu * Decimal::ONE_THOUSAND).ceil().to_u32())
+                .unwrap_or(defaults.cpu_millis),
+            memory_mib: profile
+                .memory_mib
+                .and_then(|mib| u32::try_from(mib).ok())
+                .unwrap_or(defaults.memory_mib),
+            pids: profile.pids.unwrap_or(defaults.pids),
+            tmp_disk_mib: profile
+                .disk_mib
+                .and_then(|mib| u32::try_from(mib).ok())
+                .unwrap_or(defaults.tmp_disk_mib),
+            max_lifetime_secs: u64::from(profile.max_session_seconds),
+            idle_ttl_secs: defaults.idle_ttl_secs,
+        };
+        let egress = match &profile.egress {
+            EgressPolicy::DenyAllExceptGateway => Vec::new(),
+            EgressPolicy::Allowlist(rules) => rules
+                .iter()
+                .filter_map(|rule| match rule {
+                    EgressRule::Host(target) => Some(WireEgress {
+                        host: target.host.clone(),
+                        port: target.port,
+                    }),
+                    EgressRule::Cidr(_) => None,
+                })
+                .collect(),
+        };
+        HarnessCreate {
+            session_id: id.ulid(),
+            org: principal.org,
+            harness: request.harness,
+            model,
+            permissions: request.permissions,
+            instructions: None,
+            disable_tools: Vec::new(),
+            max_turns: request.max_turns,
+            max_turn_seconds: profile.max_turn_seconds,
+            resources,
+            egress,
+            callback_base_url: self.cfg.callback_base_url.clone(),
+            callback_token,
+            resume: request.resume,
+        }
+    }
+
+    async fn discard(&self, org: OrgId, id: HarnessSessionId) {
+        if let Err(error) = self.runner.delete_session(org, id.ulid()).await {
             tracing::error!(event = "harness_runner_delete_failed", session = %id, %error);
         }
     }
@@ -493,7 +571,7 @@ where
             Err(error) => return Err(repo_error(error)),
         }
         self.settle_and_release(&session, SessionEnd::Closed).await;
-        self.discard(id).await;
+        self.discard(session.org, id).await;
         Ok(())
     }
 
@@ -753,7 +831,7 @@ where
         {
             Ok(_) => {
                 self.settle_and_release(&session, reason).await;
-                self.discard(id).await;
+                self.discard(session.org, id).await;
                 Ok(true)
             }
             Err(HarnessRepoError::InvalidTransition(_) | HarnessRepoError::NotFound) => Ok(false),

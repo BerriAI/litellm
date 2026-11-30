@@ -119,7 +119,7 @@ fn group_alive(pgid: Pid) -> bool {
     !matches!(killpg(pgid, None), Err(Errno::ESRCH))
 }
 
-async fn terminate_group(pgid: Pid, grace: Duration) {
+pub(crate) async fn terminate_group(pgid: Pid, grace: Duration) {
     if killpg(pgid, Signal::SIGTERM).is_err() {
         return;
     }
