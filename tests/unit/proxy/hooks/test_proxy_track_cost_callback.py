@@ -16,7 +16,8 @@ from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.llms.gemini.empty_image_response import UnservedImageError
-from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.collector import SpendEventConsumer
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
@@ -24,17 +25,17 @@ from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction
 from litellm.proxy.db.spend_log_tool_index import response_tool_call_names
 from litellm.proxy.hooks.proxy_track_cost_callback import (
     HealthProbeFailureBiller,
-    _get_budget_reservation_from_metadata,
     ProxyDBLogger,
+    _get_budget_reservation_from_metadata,
     _should_track_cost_callback,
     _update_database_and_spend_counters,
     run_spend_event,
 )
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend
 from litellm.proxy.spend_tracking.spend_event import SpendEventDecodeError, build_spend_event, decode_spend_event
 from litellm.proxy.spend_tracking.spend_event_producer import SpendEventProducer, UnixAddress
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CallTypes, LiteLLMBatch, ModelResponse, PromptTokensDetailsWrapper, Usage
 
@@ -3777,3 +3778,27 @@ async def test_batch_accounting_does_not_retry_after_a_search_allowance_update(m
     assert sum(counter.totals.values()) == 5
     assert outcome.failed is True
     assert outcome.retryable_failure is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marked", "rows_written"), [(False, 1), (True, 0)], ids=["refused-caller", "failed-authentication"]
+)
+async def test_async_post_call_failure_hook_writes_no_row_for_a_failed_authentication(
+    marked: bool, rows_written: int
+) -> None:
+    writer: Final = _RecordingSpendWriter()
+    refusal: Final = ProxyException(
+        message="Authentication Error, Invalid API key provided.",
+        type=ProxyErrorTypes.auth_error,
+        param=None,
+        code=401,
+    )
+    if marked:
+        mark_authentication_failure(refusal)
+    await ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, writer)).async_post_call_failure_hook(
+        request_data={"metadata": dict[str, object]()},
+        original_exception=refusal,
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", request_route="/chat/completions"),
+    )
+    assert len(writer.rows) == rows_written
