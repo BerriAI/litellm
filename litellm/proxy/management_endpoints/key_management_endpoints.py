@@ -256,10 +256,17 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.key_management_endpoints import (
     BulkUpdateKeyRequest,
     BulkUpdateKeyResponse,
+    BULK_GENERATE_TEAM_ID_PLACEHOLDER,
+    BULK_GENERATE_USER_ID_PLACEHOLDER,
+    BulkGeneratedTeamKey,
+    BulkGenerateTeamKeysRequest,
+    BulkGenerateTeamKeysResponse,
     BulkUpdateTeamKeysRequest,
     CustomKeyPolicyRequest,
     FailedKeyUpdate,
+    FailedTeamKeyMember,
     KeySearchWhere,
+    SkippedTeamKeyMember,
     SuccessfulKeyUpdate,
 )
 from litellm.types.router import Deployment
@@ -4978,6 +4985,213 @@ def _build_failed_team_key_update(
             key_info.pop("token", None)
 
     return FailedKeyUpdate(key=token, key_info=key_info, failed_reason=error_message)
+
+
+BULK_GENERATE_MAX_BATCH_SIZE: Final = 500
+
+
+async def _key_created_email_status(
+    response: GenerateKeyResponse,
+) -> tuple[Literal["sent", "not_sent"], str | None]:
+    try:
+        handed_off: Final = await KeyManagementEventHooks.send_key_created_email(response)
+    except Exception as e:
+        verbose_proxy_logger.warning("Failed to send key created email to user_id=%s: %s", response.user_id, e)
+        return "not_sent", f"Sending the email failed: {e}"
+    if not handed_off:
+        return "not_sent", "Email is not configured on this proxy"
+    return "sent", None
+
+
+async def _generate_team_member_key(
+    data: BulkGenerateTeamKeysRequest,
+    user_id: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    litellm_changed_by: str | None,
+) -> BulkGeneratedTeamKey | FailedTeamKeyMember:
+    key_alias: Final = (
+        None
+        if data.key_alias_template is None
+        else data.key_alias_template.replace(BULK_GENERATE_USER_ID_PLACEHOLDER, user_id).replace(
+            BULK_GENERATE_TEAM_ID_PLACEHOLDER, data.team_id
+        )
+    )
+    try:
+        response: Final = await generate_key_fn(
+            data=GenerateKeyRequest.model_validate(
+                {
+                    **data.key_fields.model_dump(exclude_unset=True),
+                    "team_id": data.team_id,
+                    "user_id": user_id,
+                    "key_alias": key_alias,
+                }
+            ),
+            user_api_key_dict=user_api_key_dict,
+            litellm_changed_by=litellm_changed_by,
+            key_writer=None,
+        )
+    except Exception as e:
+        return FailedTeamKeyMember(
+            user_id=user_id,
+            failed_reason=e.message if isinstance(e, ProxyException) else str(e),
+        )
+    email_status, email_not_sent_reason = (
+        await _key_created_email_status(response) if data.send_invite_email else ("not_requested", None)
+    )
+    return BulkGeneratedTeamKey(
+        user_id=user_id,
+        key=response.key,
+        token_id=response.token_id,
+        key_alias=response.key_alias,
+        expires=response.expires,
+        email_status=email_status,
+        email_not_sent_reason=email_not_sent_reason,
+    )
+
+
+@router.post(
+    "/team/key/bulk_generate",
+    tags=["key management"],
+    dependencies=[Depends(user_api_key_auth)],
+    response_model=BulkGenerateTeamKeysResponse,
+)
+@management_endpoint_wrapper
+async def bulk_generate_team_keys(
+    data: BulkGenerateTeamKeysRequest,
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    litellm_changed_by: str | None = Header(
+        None,
+        description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability",
+    ),
+) -> BulkGenerateTeamKeysResponse:
+    """
+    Create one key for each member of a team, each owned by that member.
+
+    Pass `team_id` plus either `user_ids` or `all_members_without_key=True`. `key_fields` is applied to every key, and
+    `key_alias_template` names them, e.g. `"eng-{user_id}"`. Every member goes through the same checks as
+    `/key/generate`, and one member failing does not stop the others.
+
+    `all_members_without_key=True` leaves out `default_user_id`, the member the master key adds when it creates a
+    team. A member who already owns a key in the team that is neither blocked nor expired is skipped, so the call can be
+    repeated safely. At most 500 members are handled per call. With `all_members_without_key=True` on a larger team,
+    `members_remaining` says how many are left, and calling again continues with them.
+
+    With `send_invite_email=True` each member is emailed their own key, and `email_status` reports the outcome per
+    member. The key is created and returned even when the email cannot be sent.
+
+    Callable by proxy admins, or by team admins when a proxy admin has added `create_member_keys` to
+    `team_admin_editable_team_fields`.
+
+    Example:
+    ```bash
+    curl --location 'http://0.0.0.0:4000/team/key/bulk_generate' \
+    --header 'Authorization: Bearer sk-1234' \
+    --header 'Content-Type: application/json' \
+    --data '{
+        "team_id": "my-team",
+        "all_members_without_key": true,
+        "key_fields": {"duration": "90d", "rpm_limit": 100},
+        "key_alias_template": "my-team-{user_id}",
+        "send_invite_email": true
+    }'
+    ```
+    """
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if prisma_client is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error": CommonProxyErrors.db_not_connected_error.value},
+        )
+    if data.user_ids is not None and len(data.user_ids) > BULK_GENERATE_MAX_BATCH_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": f"Maximum {BULK_GENERATE_MAX_BATCH_SIZE} members can be given keys at once. Found {len(data.user_ids)} user_ids."
+            },
+        )
+
+    try:
+        team_table: Final = await get_team_object(
+            team_id=data.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            check_db_only=True,
+        )
+    except Exception as e:
+        verbose_proxy_logger.debug("Error getting team object in `/team/key/bulk_generate`: %s", e)
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "Only proxy admins and admins of this team can create keys for its members."},
+            ) from e
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail={"error": f"Team not found for team_id={data.team_id}"}
+        ) from e
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value and not is_team_admin(
+        user_api_key_dict=user_api_key_dict, team_obj=team_table
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "Only proxy admins and admins of this team can create keys for its members."},
+        )
+
+    member_ids: Final = tuple(
+        dict.fromkeys(member.user_id for member in team_table.members_with_roles if member.user_id is not None)
+    )
+    requested_ids: Final = (
+        tuple(user_id for user_id in member_ids if user_id != SpecialProxyStrings.default_user_id.value)
+        if data.user_ids is None
+        else tuple(dict.fromkeys(data.user_ids))
+    )
+    non_members: Final = frozenset(requested_ids) - frozenset(member_ids)
+
+    now: Final = datetime.now(timezone.utc)
+    active_keys: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
+        where={
+            "team_id": data.team_id,
+            "user_id": {"in": [user_id for user_id in requested_ids if user_id not in non_members]},
+            "AND": [
+                {"OR": [{"blocked": False}, {"blocked": None}]},
+                {"OR": [{"expires": None}, {"expires": {"gt": now}}]},
+            ],
+        },
+    )
+    members_with_key: Final = frozenset(row.user_id for row in active_keys)
+
+    without_key: Final = tuple(
+        user_id for user_id in requested_ids if user_id not in non_members and user_id not in members_with_key
+    )
+    results: Final = [
+        await _generate_team_member_key(
+            data=data,
+            user_id=user_id,
+            user_api_key_dict=user_api_key_dict,
+            litellm_changed_by=litellm_changed_by,
+        )
+        for user_id in without_key[:BULK_GENERATE_MAX_BATCH_SIZE]
+    ]
+
+    return BulkGenerateTeamKeysResponse(
+        total_requested=len(requested_ids),
+        created_keys=[result for result in results if isinstance(result, BulkGeneratedTeamKey)],
+        skipped_members=[
+            SkippedTeamKeyMember(user_id=user_id, reason="Member already has an active key in this team")
+            for user_id in requested_ids
+            if user_id in members_with_key
+        ],
+        failed_members=[
+            *(
+                FailedTeamKeyMember(user_id=user_id, failed_reason=f"User is not a member of team {data.team_id}")
+                for user_id in requested_ids
+                if user_id in non_members
+            ),
+            *(result for result in results if isinstance(result, FailedTeamKeyMember)),
+        ],
+        members_remaining=max(len(without_key) - BULK_GENERATE_MAX_BATCH_SIZE, 0),
+    )
 
 
 @router.post(

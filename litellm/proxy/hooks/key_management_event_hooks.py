@@ -91,7 +91,7 @@ class KeyManagementEventHooks:
         # Send email notification - non-blocking, independent operation
         if data.send_invite_email is True:
             try:
-                await KeyManagementEventHooks._send_key_created_email(response.model_dump(exclude_none=True))
+                await KeyManagementEventHooks.send_key_created_email(response)
             except Exception as e:
                 verbose_proxy_logger.warning("Failed to send key created email: %s", e)
 
@@ -544,17 +544,20 @@ class KeyManagementEventHooks:
         return False
 
     @staticmethod
-    async def _send_key_created_email(response: dict):
+    async def send_key_created_email(response: GenerateKeyResponse) -> bool:
+        return await KeyManagementEventHooks._send_key_created_email(response.model_dump(exclude_none=True))
+
+    @staticmethod
+    async def _send_key_created_email(response: dict) -> bool:
         """
         Send key created email if email sending is enabled.
 
-        This method is non-blocking - it will return silently if email is not
-        configured, and will log warnings instead of raising exceptions on failure.
+        Returns whether an email integration took the email. Raises when that integration fails to send it.
         """
         # Early exit if email is not enabled
         if not KeyManagementEventHooks._is_email_sending_enabled():
             verbose_proxy_logger.debug("Email sending not enabled, skipping key created email")
-            return
+            return False
 
         from litellm.proxy.proxy_server import general_settings, proxy_logging_obj
 
@@ -590,7 +593,7 @@ class KeyManagementEventHooks:
                         await email_logger.send_key_created_email(
                             send_key_created_email_event=event,
                         )
-                return
+                return True
         except ImportError:
             pass
 
@@ -617,6 +620,8 @@ class KeyManagementEventHooks:
                     webhook_event=event,
                 )
             )
+            return True
+        return False
 
     @staticmethod
     async def _send_key_rotated_email(response: dict[str, object], existing_key_alias: str | None):

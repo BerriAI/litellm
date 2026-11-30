@@ -18834,6 +18834,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/team/key/bulk_generate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Generate Team Keys
+         * @description Create one key for each member of a team, each owned by that member.
+         *
+         *     Pass `team_id` plus either `user_ids` or `all_members_without_key=True`. `key_fields` is applied to every key, and
+         *     `key_alias_template` names them, e.g. `"eng-{user_id}"`. Every member goes through the same checks as
+         *     `/key/generate`, and one member failing does not stop the others.
+         *
+         *     `all_members_without_key=True` leaves out `default_user_id`, the member the master key adds when it creates a
+         *     team. A member who already owns a key in the team that is neither blocked nor expired is skipped, so the call can be
+         *     repeated safely. At most 500 members are handled per call. With `all_members_without_key=True` on a larger team,
+         *     `members_remaining` says how many are left, and calling again continues with them.
+         *
+         *     With `send_invite_email=True` each member is emailed their own key, and `email_status` reports the outcome per
+         *     member. The key is created and returned even when the email cannot be sent.
+         *
+         *     Callable by proxy admins, or by team admins when a proxy admin has added `create_member_keys` to
+         *     `team_admin_editable_team_fields`.
+         *
+         *     Example:
+         *     ```bash
+         *     curl --location 'http://0.0.0.0:4000/team/key/bulk_generate'     --header 'Authorization: Bearer sk-1234'     --header 'Content-Type: application/json'     --data '{
+         *         "team_id": "my-team",
+         *         "all_members_without_key": true,
+         *         "key_fields": {"duration": "90d", "rpm_limit": 100},
+         *         "key_alias_template": "my-team-{user_id}",
+         *         "send_invite_email": true
+         *     }'
+         *     ```
+         */
+        post: operations["bulk_generate_team_keys_team_key_bulk_generate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/team/key/bulk_update": {
         parameters: {
             query?: never;
@@ -31039,6 +31085,95 @@ export interface components {
             data: components["schemas"]["UserDeleteResult"][];
         };
         /**
+         * BulkGenerateTeamKeyFields
+         * @description Settings every key created by /team/key/bulk_generate shares; `extra="forbid"` keeps scope and ownership fields out.
+         */
+        BulkGenerateTeamKeyFields: {
+            /** Budget Duration */
+            budget_duration?: string | null;
+            /** Duration */
+            duration?: string | null;
+            /** Max Budget */
+            max_budget?: number | null;
+            /** Max Parallel Requests */
+            max_parallel_requests?: number | null;
+            /** Metadata */
+            metadata?: {
+                [key: string]: unknown;
+            } | null;
+            /** Models */
+            models?: string[] | null;
+            /** Rpm Limit */
+            rpm_limit?: number | null;
+            /** Tags */
+            tags?: string[] | null;
+            /** Tpm Limit */
+            tpm_limit?: number | null;
+        };
+        /**
+         * BulkGenerateTeamKeysRequest
+         * @description Create one key per team member; provide either `user_ids` or `all_members_without_key=True`.
+         */
+        BulkGenerateTeamKeysRequest: {
+            /**
+             * All Members Without Key
+             * @default false
+             */
+            all_members_without_key: boolean;
+            /**
+             * Key Alias Template
+             * @description Alias given to each key. Must contain `{user_id}`, and may contain `{team_id}`.
+             */
+            key_alias_template?: string | null;
+            key_fields?: components["schemas"]["BulkGenerateTeamKeyFields"];
+            /**
+             * Send Invite Email
+             * @default false
+             */
+            send_invite_email: boolean;
+            /** Team Id */
+            team_id: string;
+            /** User Ids */
+            user_ids?: string[] | null;
+        };
+        /** BulkGenerateTeamKeysResponse */
+        BulkGenerateTeamKeysResponse: {
+            /** Created Keys */
+            created_keys: components["schemas"]["BulkGeneratedTeamKey"][];
+            /** Failed Members */
+            failed_members: components["schemas"]["FailedTeamKeyMember"][];
+            /**
+             * Members Remaining
+             * @description Members without a key that this call left for the next one because of the batch limit.
+             * @default 0
+             */
+            members_remaining: number;
+            /** Skipped Members */
+            skipped_members: components["schemas"]["SkippedTeamKeyMember"][];
+            /** Total Requested */
+            total_requested: number;
+        };
+        /** BulkGeneratedTeamKey */
+        BulkGeneratedTeamKey: {
+            /** Email Not Sent Reason */
+            email_not_sent_reason?: string | null;
+            /**
+             * Email Status
+             * @enum {string}
+             */
+            email_status: "sent" | "not_sent" | "not_requested";
+            /** Expires */
+            expires?: string | null;
+            /** Key */
+            key: string;
+            /** Key Alias */
+            key_alias?: string | null;
+            /** Token Id */
+            token_id?: string | null;
+            /** User Id */
+            user_id: string;
+        };
+        /**
          * BulkNewUserItem
          * @description One row of `POST /management/v1/users/bulk`: the `/user/new` body, with keys opt-in and invite emails
          *     unsupported. Unknown fields are rejected, as on every `/management/v1` request body.
@@ -35983,6 +36118,13 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        /** FailedTeamKeyMember */
+        FailedTeamKeyMember: {
+            /** Failed Reason */
+            failed_reason: string;
+            /** User Id */
+            user_id: string;
+        };
         /**
          * FallbackCreateRequest
          * @description Request model for creating/updating fallbacks
@@ -37499,7 +37641,7 @@ export interface components {
          * @description Enum for key management routes
          * @enum {string}
          */
-        KeyManagementRoutes: "/key/generate" | "/key/update" | "/key/delete" | "/key/regenerate" | "/key/service-account/generate" | "/key/{key_id}/regenerate" | "/key/block" | "/key/unblock" | "/key/bulk_update" | "/team/key/bulk_update" | "/key/{key_id}/reset_spend" | "/key/access_group_assignment" | "/auto_router/manage" | "/key/info" | "/key/health" | "/key/list" | "/key/aliases" | "/team/daily/activity" | "/team/daily/activity/aggregated" | "/spend/logs" | "/spend/logs/v2";
+        KeyManagementRoutes: "/key/generate" | "/key/update" | "/key/delete" | "/key/regenerate" | "/key/service-account/generate" | "/key/{key_id}/regenerate" | "/key/block" | "/key/unblock" | "/key/bulk_update" | "/team/key/bulk_update" | "/team/key/bulk_generate" | "/key/{key_id}/reset_spend" | "/key/access_group_assignment" | "/auto_router/manage" | "/key/info" | "/key/health" | "/key/list" | "/key/aliases" | "/team/daily/activity" | "/team/daily/activity/aggregated" | "/spend/logs" | "/spend/logs/v2";
         /**
          * KeyManagementSystem
          * @enum {string}
@@ -51075,6 +51217,13 @@ export interface components {
              * @default false
              */
             use_llm: boolean;
+        };
+        /** SkippedTeamKeyMember */
+        SkippedTeamKeyMember: {
+            /** Reason */
+            reason: string;
+            /** User Id */
+            user_id: string;
         };
         /** Span */
         Span: {
@@ -84460,6 +84609,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bulk_generate_team_keys_team_key_bulk_generate_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability */
+                "litellm-changed-by"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkGenerateTeamKeysRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkGenerateTeamKeysResponse"];
                 };
             };
             /** @description Validation Error */

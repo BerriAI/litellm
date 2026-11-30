@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Final, Literal, TypeAlias
 
-from pydantic import ConfigDict, model_validator
+from pydantic import ConfigDict, Field, model_validator
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.models.verification_token import LiteLLM_VerificationToken
@@ -134,6 +134,86 @@ class BulkUpdateTeamKeysRequest(LiteLLMBaseModel):
         if not has_key_ids and not self.all_keys_in_team:
             raise ValueError("Must provide either `key_ids` (non-empty) or `all_keys_in_team=True`.")
         return self
+
+
+class BulkGenerateTeamKeyFields(LiteLLMBaseModel):
+    """Settings every key created by /team/key/bulk_generate shares; `extra="forbid"` keeps scope and ownership fields out."""
+
+    model_config = ConfigDict(extra="forbid", protected_namespaces=())
+
+    duration: str | None = None
+    models: list[str] | None = None
+    max_budget: float | None = None
+    budget_duration: str | None = None
+    tpm_limit: int | None = Field(default=None, ge=0)
+    rpm_limit: int | None = Field(default=None, ge=0)
+    max_parallel_requests: int | None = None
+    tags: list[str] | None = None
+    metadata: dict[str, object] | None = None
+
+
+BULK_GENERATE_USER_ID_PLACEHOLDER: Final = "{user_id}"
+BULK_GENERATE_TEAM_ID_PLACEHOLDER: Final = "{team_id}"
+
+
+class BulkGenerateTeamKeysRequest(LiteLLMBaseModel):
+    """Create one key per team member; provide either `user_ids` or `all_members_without_key=True`."""
+
+    team_id: str
+    user_ids: list[str] | None = None
+    all_members_without_key: bool = False
+    key_fields: BulkGenerateTeamKeyFields = Field(default_factory=BulkGenerateTeamKeyFields)
+    key_alias_template: str | None = Field(
+        default=None,
+        description="Alias given to each key. Must contain `{user_id}`, and may contain `{team_id}`.",
+    )
+    send_invite_email: bool = False
+
+    @model_validator(mode="after")
+    def validate_selection(self) -> "BulkGenerateTeamKeysRequest":
+        has_user_ids: Final = self.user_ids is not None and len(self.user_ids) > 0
+        if has_user_ids and self.all_members_without_key:
+            raise ValueError("Provide either `user_ids` or `all_members_without_key=True`, not both.")
+        if not has_user_ids and not self.all_members_without_key:
+            raise ValueError("Must provide either `user_ids` (non-empty) or `all_members_without_key=True`.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_key_alias_template(self) -> "BulkGenerateTeamKeysRequest":
+        if self.key_alias_template is not None and BULK_GENERATE_USER_ID_PLACEHOLDER not in self.key_alias_template:
+            raise ValueError("key_alias_template must contain `{user_id}` so every key gets a different alias.")
+        return self
+
+
+class BulkGeneratedTeamKey(LiteLLMBaseModel):
+    user_id: str
+    key: str
+    token_id: str | None = None
+    key_alias: str | None = None
+    expires: datetime | None = None
+    email_status: Literal["sent", "not_sent", "not_requested"]
+    email_not_sent_reason: str | None = None
+
+
+class SkippedTeamKeyMember(LiteLLMBaseModel):
+    user_id: str
+    reason: str
+
+
+class FailedTeamKeyMember(LiteLLMBaseModel):
+    user_id: str
+    failed_reason: str
+
+
+class BulkGenerateTeamKeysResponse(LiteLLMBaseModel):
+    total_requested: int
+    created_keys: list[BulkGeneratedTeamKey]
+    skipped_members: list[SkippedTeamKeyMember]
+    failed_members: list[FailedTeamKeyMember]
+    members_remaining: int = Field(
+        default=0,
+        description="Members without a key that this call left for the next one because of the batch limit.",
+    )
 
 
 CustomKeyPolicyOperation: TypeAlias = Literal["generate", "update", "regenerate"]

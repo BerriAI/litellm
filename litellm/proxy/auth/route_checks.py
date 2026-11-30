@@ -71,6 +71,7 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
         KeyManagementRoutes.KEY_UNBLOCK.value,
         KeyManagementRoutes.KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
+        KeyManagementRoutes.TEAM_KEY_BULK_GENERATE.value,
     ]
 )
 
@@ -970,6 +971,7 @@ class RouteChecks:
             "/key/block",
             "/key/unblock",
             "/team/key/bulk_update",
+            "/team/key/bulk_generate",
         ]
     )
 
