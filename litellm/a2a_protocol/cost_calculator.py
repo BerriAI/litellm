@@ -6,9 +6,9 @@ to define custom costs per agent query or per token.
 """
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Annotated, Any, Final
 
-from pydantic import ConfigDict, ValidationError
+from pydantic import AllowInfNan, ConfigDict, NonNegativeFloat, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.types.utils import CustomPricingLiteLLMParams
@@ -24,7 +24,7 @@ else:
 class _AgentPrices(CustomPricingLiteLLMParams):
     model_config = ConfigDict(frozen=True)
 
-    cost_per_query: float | None = None
+    cost_per_query: Annotated[NonNegativeFloat, AllowInfNan(False)] | None = None
 
 
 _AGENT_PRICE_KEYS: Final = frozenset(_AgentPrices.model_fields)

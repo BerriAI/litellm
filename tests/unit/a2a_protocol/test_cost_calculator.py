@@ -3,10 +3,13 @@ Test A2A cost calculator with cost_per_query parameter.
 """
 
 import asyncio
+from collections.abc import Mapping
+from types import SimpleNamespace
 from typing import Any, AsyncIterator, Final, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -291,70 +294,91 @@ async def test_asend_message_uses_input_output_cost_per_token(monkeypatch):
 _TEXT_INPUT_PRICE_AGENT: Final = {"input_cost_per_token": "abc", "output_cost_per_token": 0.0002}
 
 
+class BilledCall(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    call_type: str
+    completion_tokens: int
+    response_cost: float
+
+
 class BilledCallLogger(CustomLogger):
     def __init__(self, call_type: str) -> None:
         self.call_type: Final = call_type
-        self.completion_tokens: int | None = None
-        self.response_cost: float | None = None
+        self.billed: BilledCall | None = None
         self.logged: Final = asyncio.Event()
         super().__init__()
 
-    async def async_log_success_event(self, kwargs: Any, response_obj: Any, start_time: Any, end_time: Any) -> None:
-        slp: Final = kwargs.get("standard_logging_object") or {}
-        if slp.get("call_type") != self.call_type:
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        call: Final = BilledCall.model_validate(kwargs.get("standard_logging_object"))
+        if call.call_type != self.call_type:
             return
-        self.completion_tokens = slp.get("completion_tokens")
-        self.response_cost = slp.get("response_cost")
+        self.billed = call
         self.logged.set()
 
+    async def billed_call(self) -> BilledCall:
+        await asyncio.wait_for(self.logged.wait(), timeout=5)
+        assert self.billed is not None
+        return self.billed
 
-async def _mock_execute_a2a_send_agent_message(a2a_client: Any, request: Any, **kwargs: Any) -> Any:
-    from a2a.compat.v0_3.types import (
-        Message,
-        Part,
-        Role,
-        SendMessageResponse,
-        SendMessageSuccessResponse,
-        TextPart,
-    )
 
-    reply = Message(message_id="msg-agent", role=Role.agent, parts=[Part(root=TextPart(kind="text", text="pong"))])
-    return SendMessageResponse(root=SendMessageSuccessResponse(id=request.id, result=reply))
+class FakeA2AClient:
+    def __init__(self, *replies: str) -> None:
+        self.replies: Final = replies
+        self._litellm_agent_card: Final = SimpleNamespace(name="test-agent", url="http://test-agent.local")
+
+    async def send_message(self, request: object, *, context: object = None) -> AsyncIterator[object]:
+        from a2a.compat.v0_3.conversions import pb2_v10
+
+        for text in self.replies:
+            event: Final = pb2_v10.StreamResponse()
+            event.message.message_id = "msg-agent"
+            event.message.role = pb2_v10.ROLE_AGENT
+            event.message.parts.add().text = text
+            yield event
 
 
 @pytest.mark.asyncio
-async def test_asend_message_bills_numeric_price_when_another_price_is_text(monkeypatch):
+@pytest.mark.parametrize(
+    "unusable_price",
+    [{"input_cost_per_token": "abc"}, {"cost_per_query": "abc"}, {"cost_per_query": "nan"}, {"cost_per_query": -1}],
+    ids=["text-token-price", "text-query-fee", "nan-query-fee", "negative-query-fee"],
+)
+async def test_asend_message_bills_numeric_price_when_another_price_is_unusable(
+    monkeypatch: pytest.MonkeyPatch, unusable_price: Mapping[str, object]
+) -> None:
     from litellm.a2a_protocol import asend_message
 
     await _reset_callbacks_and_settle_pending_logs()
-    token_cost_logger = BilledCallLogger("asend_message")
+    token_cost_logger: Final = BilledCallLogger("asend_message")
     monkeypatch.setattr(litellm, "callbacks", [token_cost_logger])
 
-    mock_client = MagicMock()
-    mock_client._litellm_agent_card.name = "test-agent"
+    response: Final = await asend_message(
+        a2a_client=FakeA2AClient("pong"),
+        request=_make_send_message_request("test-123"),
+        litellm_params={"output_cost_per_token": 0.0002, **unusable_price},
+    )
 
-    with patch("litellm.a2a_protocol.main._execute_a2a_send_with_retry", new=_mock_execute_a2a_send_agent_message):
-        await asend_message(
-            a2a_client=mock_client,
-            request=_make_send_message_request("test-123"),
-            litellm_params=dict(_TEXT_INPUT_PRICE_AGENT),
-        )
-
-    assert await asyncio.wait_for(token_cost_logger.logged.wait(), timeout=5)
-    assert token_cost_logger.completion_tokens
-    assert token_cost_logger.response_cost == pytest.approx(token_cost_logger.completion_tokens * 0.0002)
+    assert "pong" in str(response.model_dump())
+    billed: Final = await token_cost_logger.billed_call()
+    assert billed.completion_tokens
+    assert billed.response_cost == pytest.approx(billed.completion_tokens * 0.0002)
 
 
 @pytest.mark.asyncio
-async def test_asend_message_completion_bridge_answers_and_bills_numeric_price_when_another_price_is_text(monkeypatch):
+async def test_asend_message_completion_bridge_answers_and_bills_numeric_price_when_another_price_is_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.a2a_protocol import asend_message
 
     await _reset_callbacks_and_settle_pending_logs()
-    token_cost_logger = BilledCallLogger("acompletion")
+    token_cost_logger: Final = BilledCallLogger("acompletion")
     monkeypatch.setattr(litellm, "callbacks", [token_cost_logger])
     monkeypatch.setattr(litellm, "drop_params", False)
 
-    response = await asend_message(
+    response: Final = await asend_message(
         request=_make_send_message_request("test-bridge-123"),
         litellm_params={
             "custom_llm_provider": "databricks_agent",
@@ -366,36 +390,32 @@ async def test_asend_message_completion_bridge_answers_and_bills_numeric_price_w
     )
 
     assert "pong" in str(response.model_dump())
-    assert await asyncio.wait_for(token_cost_logger.logged.wait(), timeout=5)
-    assert token_cost_logger.completion_tokens
-    assert token_cost_logger.response_cost == pytest.approx(token_cost_logger.completion_tokens * 0.0002)
+    billed: Final = await token_cost_logger.billed_call()
+    assert billed.completion_tokens
+    assert billed.response_cost == pytest.approx(billed.completion_tokens * 0.0002)
 
 
 @pytest.mark.asyncio
-async def test_asend_message_streaming_bills_numeric_price_when_another_price_is_text():
+async def test_asend_message_streaming_bills_numeric_price_when_another_price_is_text() -> None:
     from litellm.a2a_protocol import asend_message_streaming
 
     await _reset_callbacks_and_settle_pending_logs()
-    token_cost_logger = BilledCallLogger("asend_message_streaming")
+    token_cost_logger: Final = BilledCallLogger("asend_message_streaming")
     litellm.logging_callback_manager.add_litellm_async_success_callback(token_cost_logger)
 
-    mock_client = MagicMock()
-    mock_client._litellm_agent_card.name = "test-agent"
-
-    with patch("litellm.a2a_protocol.main._stream_messages", new=_mock_stream_messages):
-        chunks: Final = [
-            chunk
-            async for chunk in asend_message_streaming(
-                a2a_client=mock_client,
-                request=_make_streaming_request("test-stream-123"),
-                litellm_params=dict(_TEXT_INPUT_PRICE_AGENT),
-            )
-        ]
+    chunks: Final = [
+        chunk
+        async for chunk in asend_message_streaming(
+            a2a_client=FakeA2AClient("hello", "hello"),
+            request=_make_streaming_request("test-stream-123"),
+            litellm_params=dict(_TEXT_INPUT_PRICE_AGENT),
+        )
+    ]
 
     assert len(chunks) == 2
-    assert await asyncio.wait_for(token_cost_logger.logged.wait(), timeout=5)
-    assert token_cost_logger.completion_tokens
-    assert token_cost_logger.response_cost == pytest.approx(token_cost_logger.completion_tokens * 0.0002)
+    billed: Final = await token_cost_logger.billed_call()
+    assert billed.completion_tokens
+    assert billed.response_cost == pytest.approx(billed.completion_tokens * 0.0002)
 
 
 class AgentIdLogger(CustomLogger):

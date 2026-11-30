@@ -174,7 +174,7 @@ async def route_a2a_agent_request(
                 detail=f"Agent '{agent_name}' is not allowed for your key/team. Contact proxy admin for access.",
             )
 
-    litellm_params: Final = agent.litellm_params or {}
+    litellm_params: Final = numeric_prices(agent.litellm_params or {})
 
     if litellm_params.get("custom_llm_provider") in A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS:
         _bill_as_agent(data, agent, litellm_params, bridge_model_name(litellm_params))
@@ -243,9 +243,9 @@ def _agent_prices_the_client_left_unset(
 ) -> Mapping[str, object]:
     if any(data.get(key) is not None for key in _PER_SECOND_PRICES):
         return {}
-    return numeric_prices(
-        {key: value for key, value in litellm_params.items() if key in _CUSTOM_PRICING_PARAMS and data.get(key) is None}
-    )
+    return {
+        key: value for key, value in litellm_params.items() if key in _CUSTOM_PRICING_PARAMS and data.get(key) is None
+    }
 
 
 def _call_prices(litellm_params: Mapping[str, object], data: Mapping[str, object]) -> Mapping[str, object]:
