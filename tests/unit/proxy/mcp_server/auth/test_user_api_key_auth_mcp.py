@@ -11898,6 +11898,7 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(
         transport=MCPTransport.http,
     )
     database = _session_credential_storage(rust_auth_stores, user)
+    rust_auth_stores.team.rows["team-eng"] = LiteLLM_TeamTable(team_id="team-eng", team_alias="eng").model_dump()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     tool = Tool(name="eng_server-list_repos", description="list repos", inputSchema={"type": "object"})
