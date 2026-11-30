@@ -4987,8 +4987,11 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "fancy-regex 0.19.2",
+ "proptest",
  "regex",
+ "regex-automata",
  "rstest",
+ "serde_json",
 ]
 
 [[package]]
