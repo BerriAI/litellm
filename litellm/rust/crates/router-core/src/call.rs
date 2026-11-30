@@ -23,6 +23,7 @@ use crate::{
     host_index::python_str,
     lookup::Lookup,
     mock::MockFailure,
+    model_info::provider_model_id,
     outcome::{OutcomeCallbacks, OutcomeWrite},
     precall::{PreCallFacts, named_model},
     prerouting::{PreRoute, PreRouted},
@@ -324,13 +325,14 @@ fn is_bad_request_without_fallback(failure: &AttemptError) -> bool {
     if failure.is_a("UnsupportedParamsError") {
         return true;
     }
-    if [
-        "ContextWindowExceededError",
-        "ContentPolicyViolationError",
-        "UnsupportedEndpointError",
-    ]
-    .iter()
-    .any(|class| failure.is_a(class))
+    if failure.is_retried_refusal()
+        || [
+            "ContextWindowExceededError",
+            "ContentPolicyViolationError",
+            "UnresolvablePreviousResponseError",
+        ]
+        .iter()
+        .any(|class| failure.is_a(class))
     {
         return false;
     }
@@ -350,15 +352,11 @@ fn retried_failure(error: &Error) -> Option<Cow<'_, AttemptError>> {
     }
 }
 
-fn served_model<H: RouterHost>(host: &H, deployment: &Deployment) -> String {
-    let named = named_model(deployment);
-    let model_id = named.rsplit_once('/').map_or(named.as_str(), |(_, id)| id);
-    host.provider_model_id(model_id, deployment.provider())
-        .to_owned()
+fn served_model(deployment: &Deployment) -> String {
+    provider_model_id(&named_model(deployment), deployment.provider()).to_owned()
 }
 
-fn serving_the_refused_model<'a, H: RouterHost>(
-    host: &'a H,
+fn serving_the_refused_model<'a>(
     snapshot: &RouterStateSnapshot,
     refused: &'a str,
     candidates: &'a Candidates,
@@ -367,12 +365,12 @@ fn serving_the_refused_model<'a, H: RouterHost>(
         .healthy
         .iter()
         .find(|d| d.id == refused)
-        .map(|d| served_model(host, d))
+        .map(|d| served_model(d))
         .or_else(|| {
             snapshot
                 .registry
                 .deployment(refused)
-                .map(|deployment| served_model(host, &deployment))
+                .map(|deployment| served_model(&deployment))
         });
     let refused_window = candidates.pre_call.max_input_tokens(refused);
     let has_a_larger_window = move |d: &Deployment| {
@@ -385,8 +383,7 @@ fn serving_the_refused_model<'a, H: RouterHost>(
         .healthy
         .iter()
         .filter(move |d| {
-            d.id == refused
-                || (model.as_ref() == Some(&served_model(host, d)) && !has_a_larger_window(d))
+            d.id == refused || (model.as_ref() == Some(&served_model(d)) && !has_a_larger_window(d))
         })
         .map(|d| d.id.clone())
 }
@@ -443,11 +440,13 @@ fn fallback_lookup<'a>(
     lookup
 }
 
-/// The host refused an attempt, or the dynamic queue did, somewhere in the walk: the request ends
-/// with that error, whichever level or fallback hop raised it.
+/// The host refused an attempt, the dynamic queue did, or a follow-up names a response no provider
+/// holds, somewhere in the walk: the request ends with that error, whichever level or fallback hop
+/// raised it.
 fn ends_call(error: &Error) -> bool {
     matches!(error, Error::Refused(_))
-        || retried_failure(error).is_some_and(|failure| failure.queue_rejected())
+        || retried_failure(error)
+            .is_some_and(|failure| failure.queue_rejected() || failure.is_unknown_follow_up())
 }
 
 fn may_have_created(error: &Error) -> bool {
@@ -913,8 +912,8 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// `async_function_with_fallbacks_common_utils` raises before looking for any fallback:
-    /// fallbacks are off, the error is a guardrail's, a bad request without
-    /// `fallback_on_unsupported_params`, or no fallback serves the error at all.
+    /// fallbacks are off, the error is a guardrail's or an unresolvable follow-up's, a bad request
+    /// without `fallback_on_unsupported_params`, or no fallback serves the error at all.
     fn raises_without_fallback(
         &self,
         snapshot: &RouterStateSnapshot,
@@ -931,6 +930,7 @@ impl<H: RouterHost> Call<'_, H> {
             failure.kind == FailureKind::GuardrailIntervention
                 || failure.create_may_exist
                 || failure.queue_rejected()
+                || failure.is_unknown_follow_up()
                 || (!snapshot.settings.fallback_on_unsupported_params
                     && is_bad_request_without_fallback(&failure))
         })
@@ -1308,7 +1308,7 @@ impl<H: RouterHost> Call<'_, H> {
             _ => return 0,
         };
         let serving: Vec<String> =
-            serving_the_refused_model(self.host, snapshot, refused, &candidates).collect();
+            serving_the_refused_model(snapshot, refused, &candidates).collect();
         let untried = candidates
             .healthy
             .iter()
@@ -1774,10 +1774,17 @@ impl<H: RouterHost> Call<'_, H> {
         deployment: &crate::registry::Deployment,
         failure: &AttemptError,
     ) {
-        if failure.uncounted_request {
+        let counted = if failure.answered_tokens > 0 {
+            self.health()
+                .add_usage(deployment, None, f64::from(failure.answered_tokens), 1.0)
+                .await
+                .map(|_| ())
+        } else if failure.uncounted_request {
             return;
-        }
-        if let Err(error) = self.health().count_failed_request(deployment, None).await {
+        } else {
+            self.health().count_failed_request(deployment, None).await
+        };
+        if let Err(error) = counted {
             warn!(deployment_id = %deployment.id, error = %error, "usage was not recorded");
         }
     }

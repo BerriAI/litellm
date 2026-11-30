@@ -6370,6 +6370,18 @@ async def test_mock_acompletion_stream_reports_zero_admission_input_tokens_witho
     assert _prompt_token_counter_calls(token_counter) == []
 
 
+@pytest.mark.parametrize("prompt", [{"not": "a prompt"}, 7, [], [{"not": "a prompt"}]])
+def test_text_completion_prompt_of_the_wrong_type_is_a_400_naming_prompt(prompt: object):
+    with pytest.raises(litellm.MalformedRequestFieldError, match="'prompt'") as exc_info:
+        litellm.text_completion(
+            model="hosted_vllm/Qwen/Qwen3-0.6B", prompt=prompt, api_base="http://127.0.0.1:9", mock_response="ok"
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.param == "prompt"
+    assert exc_info.value.model == "hosted_vllm/Qwen/Qwen3-0.6B"
+    assert exc_info.value.llm_provider == "hosted_vllm"
+
+
 def test_mock_text_completion_stream_and_non_stream_report_the_same_zero_admission_usage():
     metadata: Final = _admission_metadata(0)
     non_stream: Final = litellm.text_completion(
