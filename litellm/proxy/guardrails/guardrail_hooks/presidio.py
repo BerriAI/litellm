@@ -2219,7 +2219,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
         scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
         tool_calls: Final = inputs.get("tool_calls")
-        if input_type == "request" or not self.mask_tool_calls or not tool_calls:
+        if not tool_calls or (input_type == "response" and not self.mask_tool_calls):
             return scanned
         scanned_tool_calls: Final = [await _processed_tool_call(call, masker.json) for call in tool_calls]
         return {
