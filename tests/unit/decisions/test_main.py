@@ -2596,6 +2596,26 @@ async def test_prompt_cache_controls_reach_openai_on_the_wire(
     }
 
 
+@pytest.mark.asyncio
+async def test_litellm_proxy_hop_keeps_breakpoints_but_not_cache_key_or_options(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://proxy.example/v1/decisions").respond(json=_OPENAI_RESPONSE)
+
+    await litellm.adecisions(
+        model="litellm_proxy/gemini/gemini-decision-1",
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        input=[_CACHED_POLICY_MESSAGE, _REVIEW_MESSAGE],
+        questions=_PREDICATE_QUESTIONS,
+        **_PROMPT_CACHE_KWARGS,
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "gemini/gemini-decision-1",
+        "input": [_CACHED_POLICY_MESSAGE, _REVIEW_MESSAGE],
+        "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+    }
+
+
 def _policy_message_with_breakpoint(marker: object) -> Mapping[str, object]:
     return {
         "type": "message",

@@ -129,7 +129,10 @@ class LiteLLMProxyDecisionsConfig(_LiteLLMProxyHop, OpenAIDecisionsConfig):
         request: DecisionsIRRequest,
         custom_llm_provider: str,
     ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
-        body: Final = ir_to_openai_request(self.request_model(model), replace(request, audio=(), videos=()))
+        body: Final = ir_to_openai_request(
+            self.request_model(model),
+            replace(request, audio=(), videos=(), prompt_cache_key=None, prompt_cache_options=None),
+        )
         if isinstance(body, UnsupportedDecisionsRequest):
             return body
         return {**body, **_media_fields(request), **_drop_params_field(request)}
