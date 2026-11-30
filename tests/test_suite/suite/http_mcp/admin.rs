@@ -153,15 +153,59 @@ mod sessions {
     use litellm_ports::mcp::McpSessionStore;
     use litellm_test_suite::redis::TestRedis;
 
+    use litellm_ports::mcp::{DirectoryError, UserRoles};
+
     use super::*;
     use crate::infra_redis::limiter::connect;
     use crate::infra_redis::mcp::{cfg, now_ms, record, sid};
+
+    /// The roles of session owners: a user not listed holds a member role in `home` only.
+    #[derive(Clone)]
+    struct Roles {
+        home: OrgId,
+        listed: Arc<
+            std::sync::Mutex<std::collections::BTreeMap<UserId, Vec<(RoleGrant, Option<OrgId>)>>>,
+        >,
+    }
+
+    fn member(org: OrgId) -> (RoleGrant, Option<OrgId>) {
+        (
+            RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Org(org),
+            },
+            Some(org),
+        )
+    }
+
+    impl UserRoles for Roles {
+        async fn held(
+            &self,
+            users: &[UserId],
+        ) -> Result<
+            std::collections::BTreeMap<UserId, Vec<(RoleGrant, Option<OrgId>)>>,
+            DirectoryError,
+        > {
+            let listed = self.listed.lock().unwrap();
+            Ok(users
+                .iter()
+                .map(|user| {
+                    let held = listed
+                        .get(user)
+                        .cloned()
+                        .unwrap_or_else(|| vec![member(self.home)]);
+                    (*user, held)
+                })
+                .collect())
+        }
+    }
 
     struct World {
         app: axum::Router,
         store: Arc<RedisMcpSessions>,
         org_a: OrgId,
         org_b: OrgId,
+        roles: Roles,
         _redis: TestRedis,
     }
 
@@ -171,13 +215,18 @@ mod sessions {
         let keys = KeySpace::new(redis.prefix());
         let store = Arc::new(RedisMcpSessions::new(client.clone(), keys.clone(), cfg()));
         let admin_store = RedisMcpSessions::new(client, keys, cfg());
+        let org_a = OrgId::new(ulid::Ulid::new());
+        let roles = Roles {
+            home: org_a,
+            listed: Arc::default(),
+        };
         let proxies = TrustedProxies {
             cidrs: Vec::new(),
             xff_hops: 1,
         };
         let app = router(
             MasterOnly(proxies.clone()),
-            Arc::new(SessionAdminService::new(admin_store)),
+            Arc::new(SessionAdminService::new(admin_store, roles.clone())),
             PublicEdge {
                 trusted_proxies: proxies,
                 cookies: CookieConfig {
@@ -189,13 +238,26 @@ mod sessions {
         World {
             app,
             store,
-            org_a: OrgId::new(ulid::Ulid::new()),
+            org_a,
             org_b: OrgId::new(ulid::Ulid::new()),
+            roles,
             _redis: redis,
         }
     }
 
     impl World {
+        async fn open_for(
+            &self,
+            org: OrgId,
+            user: UserId,
+        ) -> litellm_domain::mcp::session::SessionId {
+            let id = sid();
+            let mut rec = record("key_1", Some(org), now_ms());
+            rec.meta.user = Some(user);
+            self.store.create(&id, &rec, b"{}").await.unwrap();
+            id
+        }
+
         async fn open(&self, org: OrgId) -> litellm_domain::mcp::session::SessionId {
             let id = sid();
             self.store
@@ -307,5 +369,49 @@ mod sessions {
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(w.store.load(&second).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn org_admin_cannot_end_sessions_of_users_whose_roles_also_lie_elsewhere() {
+        let w = world("http_mcp_sessions_reach").await;
+        let local = UserId::new(ulid::Ulid::new());
+        let shared = UserId::new(ulid::Ulid::new());
+        w.roles
+            .listed
+            .lock()
+            .unwrap()
+            .insert(shared, vec![member(w.org_a), member(w.org_b)]);
+        let mine = w.open_for(w.org_a, local).await;
+        let theirs = w.open_for(w.org_a, shared).await;
+        let org_admin = format!("org:{}", w.org_a);
+        let (status, body) = w
+            .call("GET", &format!("org_id={}", w.org_a), &org_admin)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Reading reaches a user who also holds roles elsewhere; ending a session does not.
+        assert_eq!(body["items"].as_array().unwrap().len(), 2, "{body}");
+        let (_, body) = w
+            .call("GET", &format!("org_id={}", w.org_a), "platform")
+            .await;
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+        // Ending both by user: one of them is not the org admin's, so none is ended.
+        let (status, _) = w
+            .call(
+                "DELETE",
+                &format!("org_id={}&user_id={shared}", w.org_a),
+                &org_admin,
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(w.store.load(&theirs).await.unwrap().is_some());
+        let (status, _) = w
+            .call(
+                "DELETE",
+                &format!("org_id={}&user_id={local}", w.org_a),
+                &org_admin,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(w.store.load(&mine).await.unwrap().is_none());
     }
 }

@@ -1,18 +1,26 @@
 //! Management of live downstream sessions (design §8.10.5 session management API). Only the
 //! management plane sees a whole session id, and only for the organization it is allowed to
 //! manage. A selector that names more than one session terminates none of them.
+//!
+//! Who may see or end a session is decided per session: an organization administrator reaches the
+//! sessions of users whose roles lie in that organization only (`authz::owner_reach`, from the
+//! roles the user holds now). A session no user owns (a key's) belongs to the organization it was
+//! opened under.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::Arc;
 
-use litellm_domain::authz::{Action, AdminResource};
+use litellm_domain::authz::{
+    Action, AdminResource, Decision, OwnerReach, Target, authorize, owner_reach,
+};
 use litellm_domain::ids::{OrgId, UserId};
 use litellm_domain::mcp::session::SessionId;
 pub use litellm_ports::mcp::SessionSummary;
-use litellm_ports::mcp::{IdentifiedSession, McpSessionStore, McpStoreError};
+use litellm_ports::mcp::{
+    IdentifiedSession, McpSessionStore, McpStoreError, SessionRevoker, UserRoles,
+};
 use litellm_ports::tenancy::Actor;
-
-use crate::platform::allowed;
 
 /// The shortest `session_id_prefix` that selects sessions: the shown prefix is 8 characters, so a
 /// shorter one would be a guess.
@@ -73,13 +81,67 @@ pub trait SessionAdminFlows: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<SessionSummary>, SessionAdminError>> + Send;
 }
 
-pub struct SessionAdminService<S> {
+pub struct SessionAdminService<S, R> {
     store: S,
+    roles: R,
+    revoker: Option<Arc<dyn SessionRevoker>>,
 }
 
-impl<S: McpSessionStore> SessionAdminService<S> {
-    pub fn new(store: S) -> SessionAdminService<S> {
-        SessionAdminService { store }
+fn permitted(
+    actor: &Actor,
+    action: Action,
+    org: OrgId,
+    user: Option<UserId>,
+    reach: OwnerReach,
+) -> bool {
+    let target = Target {
+        org: Some(org),
+        owner_user: user,
+        owner_reach: Some(reach),
+        ..Target::default()
+    };
+    matches!(authorize(&actor.subject, &action, &target), Decision::Allow)
+}
+
+impl<S: McpSessionStore, R: UserRoles> SessionAdminService<S, R> {
+    pub fn new(store: S, roles: R) -> SessionAdminService<S, R> {
+        SessionAdminService {
+            store,
+            roles,
+            revoker: None,
+        }
+    }
+
+    /// Closes the streams of a terminated session on the instance that holds them at once.
+    pub fn with_revoker(mut self, revoker: Arc<dyn SessionRevoker>) -> SessionAdminService<S, R> {
+        self.revoker = Some(revoker);
+        self
+    }
+
+    /// The reach of each session owner into `org`. A user whose roles cannot be read is outside
+    /// the organization, so only an actor whose role does not depend on reach acts on it.
+    async fn reaches(
+        &self,
+        org: OrgId,
+        users: impl Iterator<Item = UserId>,
+    ) -> Result<BTreeMap<UserId, OwnerReach>, SessionAdminError> {
+        let wanted: Vec<UserId> = users.collect::<BTreeSet<_>>().into_iter().collect();
+        if wanted.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let held = self.roles.held(&wanted).await.map_err(|error| {
+            tracing::error!(%error, "mcp_session_admin_roles_failed");
+            SessionAdminError::Unavailable
+        })?;
+        Ok(wanted
+            .into_iter()
+            .map(|user| {
+                let reach = held
+                    .get(&user)
+                    .map_or(OwnerReach::NotInOrg, |grants| owner_reach(grants, org));
+                (user, reach)
+            })
+            .collect())
     }
 
     async fn matching(
@@ -114,7 +176,9 @@ impl<S: McpSessionStore> SessionAdminService<S> {
     }
 }
 
-impl<S: McpSessionStore + 'static> SessionAdminFlows for SessionAdminService<S> {
+impl<S: McpSessionStore + 'static, R: UserRoles + 'static> SessionAdminFlows
+    for SessionAdminService<S, R>
+{
     async fn list(
         &self,
         actor: &Actor,
@@ -122,13 +186,27 @@ impl<S: McpSessionStore + 'static> SessionAdminFlows for SessionAdminService<S> 
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<SessionListing, SessionAdminError> {
-        if !allowed(actor, Action::Read(AdminResource::McpSessions), Some(org)) {
+        let read = Action::Read(AdminResource::McpSessions);
+        if !permitted(actor, read, org, None, OwnerReach::OrgOnly) {
             return Err(SessionAdminError::Forbidden);
         }
         let page = self.store.list_by_org(org, cursor, limit.min(PAGE)).await?;
+        let reach = self
+            .reaches(org, page.items.iter().filter_map(|session| session.user))
+            .await?;
+        let sessions: Vec<SessionSummary> = page
+            .items
+            .into_iter()
+            .filter(|session| {
+                let owner_reach = session.user.map_or(OwnerReach::OrgOnly, |user| {
+                    reach.get(&user).copied().unwrap_or(OwnerReach::NotInOrg)
+                });
+                permitted(actor, read, org, session.user, owner_reach)
+            })
+            .collect();
         let mut by_client = BTreeMap::new();
         let mut by_user = BTreeMap::new();
-        for session in &page.items {
+        for session in &sessions {
             let client = session
                 .client_name
                 .clone()
@@ -139,7 +217,7 @@ impl<S: McpSessionStore + 'static> SessionAdminFlows for SessionAdminService<S> 
             }
         }
         Ok(SessionListing {
-            sessions: page.items,
+            sessions,
             next: page.next,
             by_client,
             by_user,
@@ -152,7 +230,13 @@ impl<S: McpSessionStore + 'static> SessionAdminFlows for SessionAdminService<S> 
         org: OrgId,
         selector: &SessionSelector,
     ) -> Result<Vec<SessionSummary>, SessionAdminError> {
-        if !allowed(actor, Action::McpTerminateSession, Some(org)) {
+        if !permitted(
+            actor,
+            Action::McpTerminateSession,
+            org,
+            None,
+            OwnerReach::OrgOnly,
+        ) {
             return Err(SessionAdminError::Forbidden);
         }
         if selector.session_id_prefix.is_none() && selector.user.is_none() {
@@ -170,9 +254,32 @@ impl<S: McpSessionStore + 'static> SessionAdminFlows for SessionAdminService<S> 
         if selector.session_id_prefix.is_some() && selector.user.is_none() && selected.len() > 1 {
             return Err(SessionAdminError::Ambiguous);
         }
+        let reach = self
+            .reaches(org, selected.iter().filter_map(|entry| entry.summary.user))
+            .await?;
+        // Every selected session must be the actor's to end before any is ended.
+        let all_reachable = selected.iter().all(|entry| {
+            let owner_reach = entry.summary.user.map_or(OwnerReach::OrgOnly, |user| {
+                reach.get(&user).copied().unwrap_or(OwnerReach::NotInOrg)
+            });
+            permitted(
+                actor,
+                Action::McpTerminateSession,
+                org,
+                entry.summary.user,
+                owner_reach,
+            )
+        });
+        if !all_reachable {
+            return Err(SessionAdminError::Forbidden);
+        }
         let mut ended = Vec::new();
         for entry in selected {
             let sid: SessionId = entry.sid;
+            // The holder is found through the record, which terminate deletes: revoke first.
+            if let Some(revoker) = &self.revoker {
+                revoker.revoke(&sid).await;
+            }
             self.store.terminate(&sid).await?;
             tracing::info!(
                 event = "mcp_session_terminated",

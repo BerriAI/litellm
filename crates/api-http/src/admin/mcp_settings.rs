@@ -12,7 +12,8 @@ use axum::response::Response;
 use axum::routing::get;
 use http::StatusCode;
 use litellm_app::mcp::settings::{
-    OrgSemanticSettings, PlatformSemanticSettings, SettingsError, SettingsFlows,
+    OrgSemanticSettings, PlatformSemanticSettings, Section, SectionFlows, SectionView,
+    SettingsError, SettingsFlows,
 };
 use litellm_domain::ids::OrgId;
 use litellm_domain::mcp::semantic::{SemanticFilterOverride, SemanticFilterSettings};
@@ -54,6 +55,12 @@ impl From<SettingsError> for AdminError {
                 "the settings are not valid",
             )
             .with_details(json!({"reason": reason.to_string()})),
+            SettingsError::Rejected(reason) => AdminError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "the settings are not valid",
+            )
+            .with_details(json!({"reason": reason})),
             SettingsError::VersionConflict => AdminError::new(
                 StatusCode::PRECONDITION_FAILED,
                 "version_conflict",
@@ -125,4 +132,100 @@ async fn write_org<Au: AdminAuthority, S: SettingsFlows>(
         .put_org(&caller.actor, org, over, if_match.0)
         .await?;
     Ok(ok(&org_json(&saved)))
+}
+
+/// The other sections of the settings document: tool search, the client allowlist and the public
+/// catalog switch (design §8.10.11, §8.10.7). The platform section is read and written under
+/// `/admin/v1/mcp-settings/{section}`, an organization's override under
+/// `/admin/v1/organizations/{id}/mcp-settings/{section}` (the public catalog has none).
+pub fn sections_router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: SectionFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/mcp-settings/{section}",
+            get(read_section::<Au, S>).put(write_section::<Au, S>),
+        )
+        .route(
+            "/admin/v1/organizations/{id}/mcp-settings/{section}",
+            get(read_org_section::<Au, S>).put(write_org_section::<Au, S>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+fn section_of(name: &str) -> Result<Section, AdminError> {
+    match name {
+        "tool-search" => Ok(Section::ToolSearch),
+        "client-allowlist" => Ok(Section::ClientAllowlist),
+        "public-catalog" => Ok(Section::PublicCatalog),
+        _ => Err(AdminError::not_found()),
+    }
+}
+
+fn section_json(view: &SectionView) -> Value {
+    json!({"value": view.value, "effective": view.effective, "version": view.version})
+}
+
+async fn read_section<Au: AdminAuthority, S: SectionFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(name): Path<String>,
+) -> Result<Response, AdminError> {
+    let section = section_of(&name)?;
+    Ok(ok(&section_json(
+        &st.service.read(&caller.actor, section, None).await?,
+    )))
+}
+
+async fn write_section<Au: AdminAuthority, S: SectionFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(name): Path<String>,
+    if_match: IfMatch,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let section = section_of(&name)?;
+    let (parts, body) = request.into_parts();
+    let value: Value = json_body(&parts.headers, body).await?;
+    let saved = st
+        .service
+        .write(&caller.actor, section, None, value, if_match.0)
+        .await?;
+    Ok(ok(&section_json(&saved)))
+}
+
+async fn read_org_section<Au: AdminAuthority, S: SectionFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Response, AdminError> {
+    let org: OrgId = path_id(&id)?;
+    let section = section_of(&name)?;
+    Ok(ok(&section_json(
+        &st.service.read(&caller.actor, section, Some(org)).await?,
+    )))
+}
+
+async fn write_org_section<Au: AdminAuthority, S: SectionFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path((id, name)): Path<(String, String)>,
+    if_match: IfMatch,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let org: OrgId = path_id(&id)?;
+    let section = section_of(&name)?;
+    let (parts, body) = request.into_parts();
+    let value: Value = json_body(&parts.headers, body).await?;
+    let saved = st
+        .service
+        .write(&caller.actor, section, Some(org), value, if_match.0)
+        .await?;
+    Ok(ok(&section_json(&saved)))
 }

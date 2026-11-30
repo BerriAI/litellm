@@ -142,6 +142,7 @@ async fn call<F: McpFlows>(State(st): State<Arc<McpHttp<F>>>, request: Request<B
         meta: None,
         source: CallSource::Rest,
         tags: Vec::new(),
+        resume: None,
         end_user: RequestIdentities {
             header: None,
             body_user: None,
@@ -160,6 +161,7 @@ async fn call<F: McpFlows>(State(st): State<Arc<McpHttp<F>>>, request: Request<B
         Ok(ToolReply::Failed(failure)) => call_failure(&failure),
         Ok(ToolReply::InvalidArguments) => error_reply(400, "invalid_params", None),
         Ok(ToolReply::UnknownTool) => error_reply(404, "unknown_tool", None),
+        Ok(ToolReply::InvalidContinuation) => error_reply(400, "invalid_params", None),
         Err(error) => flow_failure(&error),
     }
 }

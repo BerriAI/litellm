@@ -372,6 +372,7 @@ async fn run_call<I: ToolInvoker>(
         meta: None,
         source: CallSource::Bridge,
         tags: Vec::new(),
+        resume: None,
         end_user: no_identities(),
     };
     match invoker

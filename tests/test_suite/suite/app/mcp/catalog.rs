@@ -33,7 +33,7 @@ use litellm_ports::clock::Clock;
 use litellm_ports::config::{McpServerRow, McpToolsetRow};
 use litellm_ports::mcp::{
     CallContext, CatalogAlert, CatalogRepoError, ConnectError, CredentialSource, ItemPage,
-    McpCatalogRepo, OutboundHeaders, ResolvedCredential, ToolIdentity, ToolPage, UpstreamClient,
+    McpCatalogRepo, OutboundHeaders, ResolvedCredential, ToolIdentity, ToolPage, ToolResume, UpstreamClient,
     UpstreamConnector, UpstreamError,
 };
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
@@ -218,6 +218,7 @@ impl UpstreamClient for FakeClient {
         &'a self,
         _: &'a str,
         _: Option<Value>,
+        _: Option<&'a ToolResume>,
         _: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
         unused()

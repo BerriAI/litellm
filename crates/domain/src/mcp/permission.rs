@@ -124,3 +124,36 @@ pub fn toolset_scope(effective: &Effective, toolset: &ToolsetDef) -> Effective {
         ..effective.clone()
     }
 }
+
+fn within<T: Ord>(upper: &Option<BTreeSet<T>>, set: &Option<BTreeSet<T>>) -> bool {
+    match (upper, set) {
+        (Some(upper), Some(set)) => set.is_subset(upper),
+        (Some(_), None) | (None, _) => true,
+    }
+}
+
+/// Whether `set` only narrows `upper` (design §8.10.7: every layer narrows, none widens). An
+/// inherited (`None`) whitelist narrows trivially; a whitelist must lie inside the upper one; a
+/// per-server tool whitelist must lie inside the upper one for the same server and name only
+/// servers the upper layer allows; tool search may not be switched on under a layer that
+/// switched it off. Blocks only ever add, so they cannot widen.
+pub fn narrows(upper: &McpPermissionSet, set: &McpPermissionSet) -> bool {
+    if !within(&upper.servers, &set.servers) || !within(&upper.toolsets, &set.toolsets) {
+        return false;
+    }
+    if let (Some(servers), Some(allow)) = (&upper.servers, &set.tool_allow)
+        && !allow.keys().all(|server| servers.contains(server))
+    {
+        return false;
+    }
+    if let (Some(upper_allow), Some(allow)) = (&upper.tool_allow, &set.tool_allow)
+        && !allow.iter().all(|(server, tools)| {
+            upper_allow
+                .get(server)
+                .is_none_or(|upper_tools| tools.is_subset(upper_tools))
+        })
+    {
+        return false;
+    }
+    !(upper.tool_search == TriState::Off && set.tool_search == TriState::On)
+}

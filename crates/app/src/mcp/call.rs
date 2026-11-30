@@ -31,6 +31,7 @@ use litellm_ports::billing::{BillingRepo, EventMeta, OperationKey, SettleItem};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::end_users::EndUserRepo;
 use litellm_ports::limits::{ConcurrencyLimiter, RateLimiter};
+pub use litellm_ports::mcp::ToolResume;
 use litellm_ports::mcp::{
     CallContext, ConnectError, McpCatalogRepo, ToolUsageEmitter, UpstreamClient, UpstreamConnector,
     UpstreamError,
@@ -92,6 +93,10 @@ pub struct ToolCallRequest {
     pub meta: Option<RequestMeta>,
     pub source: CallSource,
     pub tags: Vec<String>,
+    /// Resume fields of a 2026-07-28 continuation. Across the downstream seam (`McpFlows`) the
+    /// `request_state` is the client's sealed token; the gateway opens it and the pipeline sees only
+    /// the upstream's own state.
+    pub resume: Option<ToolResume>,
     pub end_user: RequestIdentities,
 }
 
@@ -720,6 +725,7 @@ where
             let upstream = client.call_tool(
                 original,
                 Some(Value::Object(arguments.clone())),
+                req.resume.as_ref(),
                 &upstream_cancel,
             );
             let during = async {

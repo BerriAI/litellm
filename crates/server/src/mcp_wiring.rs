@@ -7,15 +7,27 @@ use std::sync::Arc;
 use axum::Router;
 use ipnet::IpNet;
 use litellm_api_http::admin::mcp_network::{self, InternalRanges};
-use litellm_api_http::admin::{mcp_servers, mcp_sessions, mcp_toolsets};
+use litellm_api_http::admin::{
+    mcp_catalog, mcp_servers, mcp_sessions, mcp_settings, mcp_toolsets, tools,
+};
 use litellm_app::UlidGen;
+use litellm_app::mcp::access::{AccessGroupService, GrantService};
+use litellm_app::mcp::permissions::{PermissionService, ToolPriceService};
 use litellm_app::mcp::servers::ServerService;
 use litellm_app::mcp::sessions::SessionAdminService;
+use litellm_app::mcp::settings::SettingsService;
+use litellm_app::mcp::tool_registry::ToolRegistryService;
 use litellm_app::mcp::toolsets::ToolsetService;
+use litellm_domain::mcp::exposure::{AllowedClient, ClientAllowlist};
+use litellm_infra_mcp::InstanceRevoker;
+use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
+use litellm_infra_postgres::mcp_directory::PgMcpDirectory;
 use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
+use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::mcp_toolsets::PgMcpToolsetRepo;
 use litellm_infra_postgres::pools::PgPools;
-use litellm_infra_redis::{KeySpace, McpRedisConfig, RedisClient, RedisMcpSessions};
+use litellm_infra_redis::{KeySpace, McpRedisConfig, RedisClient, RedisMcpEvents, RedisMcpSessions};
+use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use std::time::Duration;
 
 use crate::config::McpSection;
@@ -55,11 +67,15 @@ pub(crate) fn admin_routes(parts: McpAdminParts<'_>) -> Router {
         .iter()
         .filter_map(|cidr| cidr.parse().ok())
         .collect();
-    mcp_sessions::router(
-        identity.admin_auth(),
-        Arc::new(SessionAdminService::new(sessions)),
-        identity.edge(),
-    )
+    let admin = SessionAdminService::new(sessions.clone(), PgMcpDirectory::new(pools));
+    let admin = match revoker(cfg, identity, redis, keys, sessions) {
+        Some(revoker) => admin.with_revoker(revoker),
+        None => admin,
+    };
+    let repo = || PgMcpCatalogRepo::new(pools);
+    let auth = || identity.admin_auth();
+    let edge = || identity.edge();
+    mcp_sessions::router(auth(), Arc::new(admin), edge())
     .merge(mcp_servers::router(
         identity.admin_auth(),
         Arc::new(ServerService::new(PgMcpServerRepo::new(pools), UlidGen)),
@@ -75,4 +91,77 @@ pub(crate) fn admin_routes(parts: McpAdminParts<'_>) -> Router {
         Arc::new(InternalRanges(ranges)),
         identity.edge(),
     ))
+    .merge(mcp_settings::sections_router(
+        auth(),
+        Arc::new(
+            SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)
+                .with_bootstrap_allowlist(bootstrap_allowlist(cfg)),
+        ),
+        edge(),
+    ))
+    .merge(mcp_catalog::access_groups_router(
+        auth(),
+        Arc::new(AccessGroupService::new(repo(), UlidGen)),
+        edge(),
+    ))
+    .merge(mcp_catalog::grants_router(
+        auth(),
+        Arc::new(GrantService::new(repo(), UlidGen)),
+        edge(),
+    ))
+    .merge(mcp_catalog::permissions_router(
+        auth(),
+        Arc::new(PermissionService::new(repo(), repo(), UlidGen)),
+        edge(),
+    ))
+    .merge(mcp_catalog::tool_prices_router(
+        auth(),
+        Arc::new(ToolPriceService::new(repo(), UlidGen)),
+        edge(),
+    ))
+    .merge(tools::router(
+        auth(),
+        Arc::new(ToolRegistryService::new(repo(), repo(), UlidGen)),
+        edge(),
+    ))
+}
+
+/// The platform client allowlist the bootstrap configuration names, until a stored setting
+/// replaces it.
+pub(crate) fn bootstrap_allowlist(cfg: &McpSection) -> ClientAllowlist {
+    ClientAllowlist {
+        enabled: !cfg.allowed_clients.is_empty(),
+        allowed: cfg
+            .allowed_clients
+            .iter()
+            .map(|client| AllowedClient {
+                alias: client.clone(),
+                value: client.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Closes the streams of a terminated session on the instance that holds them. Without the event
+/// key the termination still marks the record, and the holder closes at its next epoch check.
+fn revoker(
+    cfg: &McpSection,
+    identity: &Identity,
+    redis: &RedisClient,
+    keys: &KeySpace,
+    sessions: RedisMcpSessions,
+) -> Option<Arc<InstanceRevoker<RedisMcpSessions, RedisMcpEvents>>> {
+    let ring = match identity.subkeys().subkeys(SubkeyPurpose::McpEventTag) {
+        Ok(ring) => ring,
+        Err(error) => {
+            tracing::error!(%error, "mcp_session_revoker_key_unavailable");
+            return None;
+        }
+    };
+    let tag_key = **ring.first()?;
+    let events = RedisMcpEvents::new(redis.clone(), keys.clone(), redis_config(cfg), tag_key);
+    Some(Arc::new(InstanceRevoker::new(
+        Arc::new(sessions),
+        Arc::new(events),
+    )))
 }

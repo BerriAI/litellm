@@ -11,10 +11,13 @@ use jiff::Timestamp;
 use litellm_domain::ids::InstanceId;
 use litellm_domain::mcp::server::ProtocolVersion;
 use litellm_domain::mcp::session::{
-    DownstreamTransport, McpSessionRecord, OwnerFp, SessionId, SessionOrigin,
+    DownstreamTransport, McpSessionRecord, SessionId, SessionOrigin,
 };
 use litellm_domain::state::mcp_session::McpSessionState;
-use litellm_ports::mcp::{InstanceMsg, LegacyRelay, McpEventBus, McpSessionStore, RelayError};
+use litellm_ports::mcp::{
+    InstanceMsg, LegacyRelay, LegacySender, McpEventBus, McpSessionStore, RelayError,
+    SessionRevoker,
+};
 use serde_json::{Value, json};
 
 pub struct RedisLegacyRelay<S, B> {
@@ -106,7 +109,7 @@ where
     fn forward<'a>(
         &'a self,
         sid: &'a SessionId,
-        owner: &'a OwnerFp,
+        sender: &'a LegacySender,
         body: Value,
     ) -> BoxFuture<'a, Result<(), RelayError>> {
         Box::pin(async move {
@@ -116,7 +119,11 @@ where
                 .await
                 .map_err(|_| RelayError::Unavailable)?
                 .ok_or(RelayError::NotHeld)?;
-            if record.transport != DownstreamTransport::LegacySse || &record.owner_fp != owner {
+            if record.transport != DownstreamTransport::LegacySse
+                || record.owner_fp != sender.owner
+                || record.principal_ref != sender.principal_ref
+                || record.config_generation != sender.generation
+            {
                 return Err(RelayError::NotHeld);
             }
             let holder = record.stream_owner.ok_or(RelayError::NotHeld)?;
@@ -129,11 +136,54 @@ where
                     &holder,
                     &InstanceMsg::LegacyMessage {
                         sid: sid.clone(),
+                        sender: sender.clone(),
                         body,
                     },
                 )
                 .await
                 .map_err(|_| RelayError::Unavailable)
+        })
+    }
+}
+
+/// Publishes `Revoke` to the instance that holds the streams of a session, so an administrator's
+/// termination closes them at once instead of at the next epoch check. A session with no record
+/// or no holder has nothing to close.
+pub struct InstanceRevoker<S, B> {
+    sessions: Arc<S>,
+    bus: Arc<B>,
+}
+
+impl<S, B> InstanceRevoker<S, B> {
+    pub fn new(sessions: Arc<S>, bus: Arc<B>) -> InstanceRevoker<S, B> {
+        InstanceRevoker { sessions, bus }
+    }
+}
+
+impl<S, B> SessionRevoker for InstanceRevoker<S, B>
+where
+    S: McpSessionStore + 'static,
+    B: McpEventBus + 'static,
+{
+    fn revoke<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let holder = match self.sessions.load(sid).await {
+                Ok(Some(record)) => record.stream_owner,
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(%error, "mcp_revoke_load_failed");
+                    None
+                }
+            };
+            let Some(holder) = holder else { return };
+            // No epoch is newer than the maximum: every stream the holder has for the session ends.
+            let message = InstanceMsg::Revoke {
+                sid: sid.clone(),
+                epoch: u64::MAX,
+            };
+            if let Err(error) = self.bus.publish_instance(&holder, &message).await {
+                tracing::warn!(%error, "mcp_revoke_publish_failed");
+            }
         })
     }
 }

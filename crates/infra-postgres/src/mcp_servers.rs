@@ -2,9 +2,15 @@
 //! the owner scope and writes its audit entry in the transaction of the write.
 
 use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, ProtocolPin};
 use litellm_ports::config::McpServerRow;
+use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
+use litellm_ports::mcp_server_ops::{
+    DraftOAuthClient, HealthErrorClass, HealthStatus, ImportEntry, ImportFailure, ServerHealth,
+    ServerOpsRepo,
+};
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -26,6 +32,33 @@ impl PgMcpServerRepo {
         PgMcpServerRepo {
             pool: pools.admin().clone(),
         }
+    }
+
+    /// The server an earlier request with the same idempotency key made; `None` when there is no
+    /// live record.
+    async fn replay(&self, key: &IdempotencyKey) -> Result<Option<McpServerId>, ServerRepoError> {
+        let live = sqlx::query!(
+            r#"SELECT request_sha256 = $3 AS "same!", resource_id
+                 FROM idempotency_keys
+                WHERE principal_id = $1 AND key = $2 AND expires_at > clock_timestamp()"#,
+            key.principal_id,
+            key.key,
+            hex::encode(key.request_sha256)
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        let Some(record) = live else {
+            return Ok(None);
+        };
+        if !record.same {
+            return Err(ServerRepoError::IdempotencyMismatch);
+        }
+        record
+            .resource_id
+            .and_then(|text| text.parse().ok())
+            .map(Some)
+            .ok_or(ServerRepoError::NotFound)
     }
 }
 
@@ -107,7 +140,14 @@ impl McpServerRepo for PgMcpServerRepo {
         id: McpServerId,
         def: &McpServerDef,
         created_by: UserId,
-    ) -> Result<(), ServerRepoError> {
+        client: Option<&DraftOAuthClient>,
+        idempotency: Option<&IdempotencyKey>,
+    ) -> Result<McpServerId, ServerRepoError> {
+        if let Some(key) = idempotency
+            && let Some(replayed) = self.replay(key).await?
+        {
+            return Ok(replayed);
+        }
         let mut tx = self.pool.begin().await.map_err(db)?;
         insert_row(&mut tx, id, def, Some(created_by)).await?;
         if def.approval_status == ApprovalStatus::PendingReview {
@@ -119,6 +159,9 @@ impl McpServerRepo for PgMcpServerRepo {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
+        }
+        if let Some(client) = client {
+            link_oauth_client(&mut tx, id, client).await?;
         }
         revision::bump(&mut tx, &scope_of(def.owner_org))
             .await
@@ -134,10 +177,34 @@ impl McpServerRepo for PgMcpServerRepo {
             action,
             id,
             def.owner_org,
-            json!({"name": def.name, "transport": def.transport.name()}),
+            json!({"name": def.name, "transport": def.transport.name(), "oauth_client_migrated": client.is_some()}),
         )
         .await?;
-        tx.commit().await.map_err(db)
+        if let Some(key) = idempotency {
+            let recorded = sqlx::query!(
+                "INSERT INTO idempotency_keys
+                   (principal_id, key, request_sha256, completed, resource_id, expires_at)
+                 VALUES ($1, $2, $3, true, $4, clock_timestamp() + interval '24 hours')",
+                key.principal_id,
+                key.key,
+                hex::encode(key.request_sha256),
+                id.to_string()
+            )
+            .execute(&mut *tx)
+            .await;
+            if let Err(error) = recorded {
+                let raced = error
+                    .as_database_error()
+                    .is_some_and(|d| d.code().as_deref() == Some("23505"));
+                drop(tx);
+                if raced && let Some(replayed) = self.replay(key).await? {
+                    return Ok(replayed);
+                }
+                return Err(db(error));
+            }
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(id)
     }
 
     async fn update(
@@ -277,6 +344,215 @@ impl McpServerRepo for PgMcpServerRepo {
             .await
             .map_err(db)?
             .ok_or(ServerRepoError::NotFound)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row)
+    }
+}
+
+/// Records the OAuth client a draft obtained and makes it the server's client, inside the
+/// caller's transaction.
+async fn link_oauth_client(
+    tx: &mut PgConnection,
+    server: McpServerId,
+    client: &DraftOAuthClient,
+) -> Result<(), ServerRepoError> {
+    let client_row = to_uuid(ulid::Ulid::new());
+    let expires_micros = client.expires_at.map(|at| at.as_microsecond());
+    sqlx::query!(
+        "INSERT INTO mcp_oauth_clients (id, server_id, issuer, client_id, redirect_uris, expires_at)
+         VALUES ($1, $2, $3, $4, $5, to_timestamp($6::bigint::double precision / 1000000.0))",
+        client_row,
+        to_uuid(server.ulid()),
+        client.issuer,
+        client.client_id,
+        &client.redirect_uris,
+        expires_micros
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    sqlx::query!(
+        "UPDATE mcp_servers SET oauth_client_id = $2 WHERE id = $1",
+        to_uuid(server.ulid()),
+        client_row
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+impl ServerOpsRepo for PgMcpServerRepo {
+    async fn create_many(
+        &self,
+        entries: &[ImportEntry],
+        created_by: UserId,
+    ) -> Result<(), ImportFailure> {
+        let fail = |index: usize, error: ServerRepoError| ImportFailure { index, error };
+        let mut tx = self.pool.begin().await.map_err(|e| fail(0, db(e)))?;
+        for (index, entry) in entries.iter().enumerate() {
+            insert_row(&mut tx, entry.id, &entry.def, Some(created_by))
+                .await
+                .map_err(|e| fail(index, e.into()))?;
+            revision::bump(&mut tx, &scope_of(entry.def.owner_org))
+                .await
+                .map_err(|e| fail(index, db(e)))?;
+            audit(
+                &mut tx,
+                &entry.audit,
+                "mcp_server.import",
+                entry.id,
+                entry.def.owner_org,
+                json!({"name": entry.def.name, "transport": entry.def.transport.name()}),
+            )
+            .await
+            .map_err(|e| fail(index, e))?;
+        }
+        tx.commit().await.map_err(|e| fail(entries.len(), db(e)))
+    }
+
+    async fn health(&self, server: McpServerId) -> Result<Option<ServerHealth>, ServerRepoError> {
+        let row = sqlx::query!(
+            r#"SELECT status, error_class,
+                      (extract(epoch from checked_at) * 1000000)::bigint AS "checked_us!",
+                      checked_by_instance
+                 FROM mcp_server_health WHERE server_id = $1"#,
+            to_uuid(server.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.map(|r| {
+            Ok::<ServerHealth, ServerRepoError>(ServerHealth {
+                status: HealthStatus::from_name(&r.status)
+                    .ok_or_else(|| db("unknown health status"))?,
+                error_class: r
+                    .error_class
+                    .as_deref()
+                    .map(|name| {
+                        HealthErrorClass::from_name(name)
+                            .ok_or_else(|| db("unknown health error class"))
+                    })
+                    .transpose()?,
+                checked_at: crate::ids::ts_from_micros(r.checked_us).map_err(db)?,
+                checked_by_instance: r.checked_by_instance,
+            })
+        })
+        .transpose()
+    }
+
+    async fn record_health(
+        &self,
+        server: McpServerId,
+        status: HealthStatus,
+        error_class: Option<HealthErrorClass>,
+        checked_by_instance: &str,
+    ) -> Result<(), ServerRepoError> {
+        Ok(crate::mcp::record_health_row(
+            &self.pool,
+            server,
+            status,
+            error_class,
+            checked_by_instance,
+        )
+        .await?)
+    }
+
+    async fn pin(
+        &self,
+        entry: &AuditEntry,
+        server: McpServerId,
+        tools: &[ToolDef],
+        pinned_by: UserId,
+    ) -> Result<(), ServerRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let owner = owner_of(&mut tx, server)
+            .await?
+            .ok_or(ServerRepoError::NotFound)?;
+        sqlx::query!(
+            "DELETE FROM mcp_pinned_catalogs WHERE server_id = $1",
+            to_uuid(server.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+        let descriptions: Vec<Option<String>> =
+            tools.iter().map(|t| t.description.clone()).collect();
+        let schemas: Vec<serde_json::Value> =
+            tools.iter().map(|t| t.input_schema.clone()).collect();
+        sqlx::query!(
+            "INSERT INTO mcp_pinned_catalogs (server_id, tool_name, description, input_schema, pinned_by_user_id)
+             SELECT $1, t.tool_name, t.description, t.input_schema, $5
+               FROM UNNEST($2::text[], $3::text[], $4::jsonb[])
+                    AS t(tool_name, description, input_schema)",
+            to_uuid(server.ulid()),
+            &names,
+            &descriptions as &[Option<String>],
+            &schemas,
+            to_uuid(pinned_by.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        revision::bump(&mut tx, &scope_of(owner))
+            .await
+            .map_err(db)?;
+        audit(
+            &mut tx,
+            entry,
+            if tools.is_empty() {
+                "mcp_server.unpin"
+            } else {
+                "mcp_server.pin"
+            },
+            server,
+            owner,
+            json!({"tools": tools.len()}),
+        )
+        .await?;
+        tx.commit().await.map_err(db)
+    }
+
+    async fn set_public_listing(
+        &self,
+        entry: &AuditEntry,
+        server: McpServerId,
+        listed: bool,
+        expected_version: u64,
+    ) -> Result<McpServerRow, ServerRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let expected = i64::try_from(expected_version).map_err(db)?;
+        let updated = sqlx::query!(
+            "UPDATE mcp_servers
+                SET public_listing = $3, version = version + 1, updated_at = now()
+              WHERE id = $1 AND deleted_at IS NULL AND version = $2",
+            to_uuid(server.ulid()),
+            expected,
+            listed
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if updated.rows_affected() == 0 {
+            return Err(match owner_of(&mut tx, server).await? {
+                Some(_) => ServerRepoError::VersionConflict,
+                None => ServerRepoError::NotFound,
+            });
+        }
+        let row = fetch_server(&mut tx, server)
+            .await
+            .map_err(db)?
+            .ok_or(ServerRepoError::NotFound)?;
+        audit(
+            &mut tx,
+            entry,
+            "mcp_server.public_listing",
+            server,
+            row.def.owner_org,
+            json!({"public_listing": listed}),
+        )
+        .await?;
         tx.commit().await.map_err(db)?;
         Ok(row)
     }

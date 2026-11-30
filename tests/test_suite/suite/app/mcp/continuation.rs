@@ -2,12 +2,17 @@
 //! §8.10.5): what binds a token, and that any instance holding the key ring opens it.
 
 use jiff::{SignedDuration, Timestamp};
+use litellm_app::mcp::McpPrincipal;
+use litellm_app::mcp::call::{CallSource, ToolCallRequest, ToolResume};
 use litellm_app::mcp::continuation::{
-    ContinuationError, ContinuationSealer, fresh_nonce, op_digest, target_digest,
+    CallBinding, ContinuationError, ContinuationSealer, ResumeRefusal, fresh_nonce, op_digest,
+    target_digest,
 };
+use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::mcp::continuation::{
     ContinuationInvalid, ContinuationState, Expect, InputResponse, MAX_STATE_TOKEN,
 };
+use litellm_domain::mcp::permission::TriState;
 use litellm_domain::mcp::session::RouteScope;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use litellm_util::envelope::EnvelopeError;
@@ -195,5 +200,160 @@ fn continuation_key_rotation_keeps_old_kid_decryptable() {
     assert_eq!(
         ring(&[2]).open(&token, &expect(&c), now),
         Err(ContinuationError::Invalid)
+    );
+}
+
+fn principal() -> McpPrincipal {
+    crate::app::mcp::features::mcp_principal(TriState::Off)
+}
+
+fn tool_call(resume: Option<ToolResume>) -> ToolCallRequest {
+    ToolCallRequest {
+        name: "echo".to_owned(),
+        arguments: json!({"text": "x"})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        meta: None,
+        source: CallSource::JsonRpc,
+        tags: Vec::new(),
+        resume,
+        end_user: RequestIdentities {
+            header: None,
+            body_user: None,
+            anthropic_user_id: None,
+            safety_identifier: None,
+        },
+    }
+}
+
+fn input_required(state: &str) -> Value {
+    json!({
+        "resultType": "input_required",
+        "inputRequests": {"ask": {"method": "elicitation/create"}},
+        "requestState": state,
+    })
+}
+
+#[test]
+fn gateway_seals_input_required_and_never_shows_the_upstream_state() {
+    let sealer = ring(&[1]);
+    let p = principal();
+    let request = tool_call(None);
+    let binding = CallBinding::of(&p, &RouteScope::Aggregate, &request);
+    let now = Timestamp::now();
+    let sealed = sealer
+        .guard_input_required(input_required("upstream-secret"), &binding, None, now)
+        .unwrap();
+    let token = sealed["requestState"].as_str().unwrap();
+    assert!(!token.contains("upstream-secret"));
+    assert_eq!(sealed["resultType"], "input_required");
+    assert_eq!(
+        sealed["inputRequests"],
+        input_required("x")["inputRequests"]
+    );
+    // Opening it again hands the upstream its own state back.
+    let mut resumed = tool_call(Some(ToolResume {
+        request_state: Some(token.to_owned()),
+        input_responses: Some(json!({"ask": {"action": "accept"}})),
+    }));
+    let opened = sealer.open_resume(&binding, &mut resumed, now).unwrap();
+    assert!(opened.is_some());
+    let resume = resumed.resume.unwrap();
+    assert_eq!(resume.request_state.as_deref(), Some("upstream-secret"));
+    assert_eq!(
+        resume.input_responses,
+        Some(json!({"ask": {"action": "accept"}}))
+    );
+    // A result that is not an input request passes untouched.
+    let plain = json!({"content": [], "isError": false});
+    assert_eq!(
+        sealer
+            .guard_input_required(plain.clone(), &binding, None, now)
+            .unwrap(),
+        plain
+    );
+}
+
+#[test]
+fn resume_with_forged_foreign_or_missing_token_never_reaches_the_upstream() {
+    let sealer = ring(&[1]);
+    let p = principal();
+    let binding = CallBinding::of(&p, &RouteScope::Aggregate, &tool_call(None));
+    let now = Timestamp::now();
+    let refuse = |resume: ToolResume, binding: &CallBinding| {
+        let mut request = tool_call(Some(resume));
+        sealer.open_resume(binding, &mut request, now)
+    };
+    // Forged token, and the client's own upstream state is never taken as one.
+    let forged = ToolResume {
+        request_state: Some("upstream-state".to_owned()),
+        input_responses: None,
+    };
+    assert_eq!(
+        refuse(forged, &binding).unwrap_err(),
+        ResumeRefusal::Invalid
+    );
+    // Answers without any token.
+    let answers_only = ToolResume {
+        request_state: None,
+        input_responses: Some(json!({"ask": {}})),
+    };
+    assert_eq!(
+        refuse(answers_only, &binding).unwrap_err(),
+        ResumeRefusal::Invalid
+    );
+    // A token sealed for another caller.
+    let token = sealer
+        .guard_input_required(input_required("s"), &binding, None, now)
+        .unwrap()["requestState"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut other = (*p.principal).clone();
+    other.user = Some(litellm_domain::ids::UserId::new(ulid::Ulid::new()));
+    let other = McpPrincipal {
+        principal: std::sync::Arc::new(other),
+        ..p.clone()
+    };
+    let other_binding = CallBinding::of(&other, &RouteScope::Aggregate, &tool_call(None));
+    let stolen = ToolResume {
+        request_state: Some(token),
+        input_responses: None,
+    };
+    assert_eq!(
+        refuse(stolen, &other_binding).unwrap_err(),
+        ResumeRefusal::Invalid
+    );
+}
+
+#[test]
+fn a_second_round_keeps_the_lifetime_of_the_first_issue() {
+    let sealer = ring(&[1]);
+    let p = principal();
+    let request = tool_call(None);
+    let binding = CallBinding::of(&p, &RouteScope::Aggregate, &request);
+    let start = Timestamp::now();
+    let first = sealer
+        .guard_input_required(input_required("one"), &binding, None, start)
+        .unwrap();
+    let mut resume = tool_call(Some(ToolResume {
+        request_state: first["requestState"].as_str().map(str::to_owned),
+        input_responses: Some(json!({"ask": {}})),
+    }));
+    let nine = start.checked_add(SignedDuration::from_mins(9)).unwrap();
+    let opened = sealer.open_resume(&binding, &mut resume, nine).unwrap();
+    let second = sealer
+        .guard_input_required(input_required("two"), &binding, opened.as_ref(), nine)
+        .unwrap();
+    let mut late = tool_call(Some(ToolResume {
+        request_state: second["requestState"].as_str().map(str::to_owned),
+        input_responses: Some(json!({"ask": {}})),
+    }));
+    let eleven = start.checked_add(SignedDuration::from_mins(11)).unwrap();
+    assert_eq!(
+        sealer.open_resume(&binding, &mut late, eleven).unwrap_err(),
+        ResumeRefusal::Invalid,
+        "answering again did not buy time"
     );
 }

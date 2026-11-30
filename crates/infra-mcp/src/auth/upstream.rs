@@ -217,6 +217,26 @@ impl<F, S, L> McpUpstreamTokens<F, S, L> {
     }
 }
 
+impl<F, S, L> McpUpstreamTokens<F, S, L>
+where
+    F: FlowStore,
+    S: OrgRowSealer,
+    L: TokenLock,
+{
+    /// Drops the cached id-jag token of one (user, server) pair on this instance and the shared
+    /// sealed copy, after the pair's credentials changed.
+    pub async fn forget(
+        &self,
+        user: UserId,
+        server_id: McpServerId,
+    ) -> Result<(), UpstreamTokenError> {
+        self.id_jag
+            .forget(user, server_id)
+            .await
+            .map_err(|error| exchange_error(&error))
+    }
+}
+
 impl<F, S, L> UpstreamTokens for McpUpstreamTokens<F, S, L>
 where
     F: FlowStore,

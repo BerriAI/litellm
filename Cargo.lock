@@ -3842,6 +3842,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -4735,6 +4736,7 @@ dependencies = [
  "litellm-infra-integrations-sinks",
  "litellm-infra-integrations-tracing",
  "litellm-infra-license",
+ "litellm-infra-mcp",
  "litellm-infra-postgres",
  "litellm-infra-prompt-sources",
  "litellm-infra-providers-anthropic",
@@ -4764,6 +4766,7 @@ dependencies = [
  "tracing",
  "ulid",
  "url",
+ "zeroize",
 ]
 
 [[package]]

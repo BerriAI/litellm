@@ -37,7 +37,7 @@ use litellm_ports::config::McpServerRow;
 use litellm_ports::limits::LimitKind;
 use litellm_ports::mcp::{
     CallContext, ConnectError, CredentialSource, ItemPage, OutboundHeaders, ResolvedCredential,
-    ToolPage, UpstreamClient, UpstreamConnector, UpstreamError,
+    ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
 };
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
 use litellm_test_suite::spans::SpanCapture;
@@ -193,6 +193,7 @@ impl UpstreamClient for FakeClient {
         &'a self,
         name: &'a str,
         arguments: Option<Value>,
+        _resume: Option<&'a ToolResume>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
         Box::pin(async move {
@@ -584,6 +585,7 @@ impl Rig {
             meta: None,
             source: CallSource::JsonRpc,
             tags: Vec::new(),
+            resume: None,
             end_user: RequestIdentities {
                 header: None,
                 body_user: None,

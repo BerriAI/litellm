@@ -29,7 +29,7 @@ pub use failure::FailureClass;
 pub use http::{BackendCredential, BackendError, BackendLimits, GatewayHttpBackend};
 pub use manager::{GatewaySessionConfig, GatewaySessionManager, ManagerError, ResponseRoute};
 pub use ownership::{OwnershipConfig, OwnershipLayer, OwnershipService, SessionOrigin};
-pub use relay::RedisLegacyRelay;
+pub use relay::{InstanceRevoker, RedisLegacyRelay};
 pub use sse::{LegacySseTransport, SseContext, SseError};
 pub use stdio::{RoutedConnector, StdioConnectorConfig, StdioUpstreamConnector};
 pub use store::{GatewaySessionStore, SessionStoreFault};

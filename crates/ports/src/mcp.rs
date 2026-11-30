@@ -243,6 +243,17 @@ pub enum ReplayError {
 pub type ReplayStream =
     Pin<Box<dyn Stream<Item = Result<(EventId, ServerEvent), ReplayError>> + Send>>;
 
+/// The verified sender of a message forwarded to the holder of a legacy SSE stream: the owner
+/// fingerprint (which includes the route scope), the principal reference and the permission
+/// generation the receiving instance resolved for it. The holder accepts the message only when all
+/// three still equal those of the stream it holds. No credential is part of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacySender {
+    pub owner: OwnerFp,
+    pub principal_ref: String,
+    pub generation: u64,
+}
+
 /// A message between gateway instances.
 #[derive(Clone, PartialEq)]
 pub enum InstanceMsg {
@@ -260,6 +271,7 @@ pub enum InstanceMsg {
     /// stream.
     LegacyMessage {
         sid: SessionId,
+        sender: LegacySender,
         body: Value,
     },
 }
@@ -344,14 +356,21 @@ pub trait LegacyRelay: Send + Sync + fmt::Debug {
 
     fn forget<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, ()>;
 
-    /// Passes `body` to the holder of the session of `owner`. A session of another owner is
-    /// `NotHeld`, exactly like an unknown one.
+    /// Passes `body` to the holder of the session of `sender`. A session of another owner, or one
+    /// opened under another principal or permission generation, is `NotHeld`, exactly like an
+    /// unknown one.
     fn forward<'a>(
         &'a self,
         sid: &'a SessionId,
-        owner: &'a OwnerFp,
+        sender: &'a LegacySender,
         body: Value,
     ) -> BoxFuture<'a, Result<(), RelayError>>;
+}
+
+/// Tells the instance that holds the streams of a session to close them now, used when an
+/// administrator terminates the session.
+pub trait SessionRevoker: Send + Sync {
+    fn revoke<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, ()>;
 }
 
 /// Per-request context of an upstream call.
@@ -490,6 +509,15 @@ pub trait UpstreamConnector: Send + Sync {
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>>;
 }
 
+/// What a resumed 2026-07-28 `tools/call` carries to the upstream: the upstream's own
+/// `requestState` (only ever the one the gateway sealed and opened again) and the answers the
+/// downstream client gave to the inputs the upstream asked for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolResume {
+    pub request_state: Option<String>,
+    pub input_responses: Option<Value>,
+}
+
 pub trait UpstreamClient: Send + Sync {
     /// The upstream session id to store in the gateway session, when the transport has one.
     fn session_id(&self) -> Option<String>;
@@ -504,6 +532,7 @@ pub trait UpstreamClient: Send + Sync {
         &'a self,
         name: &'a str,
         arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>>;
 
@@ -1321,6 +1350,8 @@ pub enum ServerRepoError {
     VersionConflict,
     #[error("the server is not waiting for a decision")]
     NotReviewable,
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
     #[error("database error: {0}")]
     Db(String),
 }
@@ -1340,13 +1371,17 @@ pub trait McpServerRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<crate::config::McpServerRow>, ServerRepoError>> + Send;
 
     /// Inserts a server. A definition that is `pending_review` records `created_by` as submitter.
+    /// `client` is linked to the new server and `idempotency` recorded in the same transaction;
+    /// when the key made a server before, that server's id is returned and nothing is written.
     fn create(
         &self,
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
         created_by: UserId,
-    ) -> impl Future<Output = Result<(), ServerRepoError>> + Send;
+        client: Option<&crate::mcp_server_ops::DraftOAuthClient>,
+        idempotency: Option<&crate::idempotency::IdempotencyKey>,
+    ) -> impl Future<Output = Result<McpServerId, ServerRepoError>> + Send;
 
     /// Writes the mutable part of the definition (alias, short prefix, url, protocol, auth, static
     /// and forwarded headers, visibility, network exposure) when the stored version is
@@ -1429,4 +1464,58 @@ pub trait McpToolsetRepo: Send + Sync {
         audit: &AuditEntry,
         id: litellm_domain::ids::McpToolsetId,
     ) -> impl Future<Output = Result<(), ToolsetRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("directory error: {0}")]
+pub struct DirectoryError(pub String);
+
+/// The roles users hold now, as `authz::owner_reach` takes them (every role row with the
+/// organization of its membership, `None` for a platform role), read from the database and never
+/// from a request. A user that does not exist has no entry.
+pub trait UserRoles: Send + Sync {
+    fn held(
+        &self,
+        users: &[UserId],
+    ) -> impl Future<
+        Output = Result<
+            BTreeMap<UserId, Vec<(litellm_domain::authz::RoleGrant, Option<OrgId>)>>,
+            DirectoryError,
+        >,
+    > + Send;
+}
+
+/// What the public registry shows of one server: the name and the description, nothing that
+/// reaches the upstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicServer {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// The active, undeleted global servers marked `public_listing` whose network exposure is
+/// `public`, ordered by name.
+pub trait PublicServers: Send + Sync {
+    fn list(&self) -> impl Future<Output = Result<Vec<PublicServer>, DirectoryError>> + Send;
+}
+
+/// The OAuth client a server's authorization code flow runs as, the one `mcp_servers.oauth_client_id`
+/// names: where the user authorizes, the client id, and the credential row holding the client
+/// secret (absent for a public client).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamOAuthClient {
+    pub issuer: url::Url,
+    pub client_id: String,
+    pub credential_id: Option<litellm_domain::ids::CredentialId>,
+    pub redirect_uris: Vec<String>,
+}
+
+/// Reads the registered upstream OAuth client of a server.
+pub trait UpstreamOAuthClients: Send + Sync {
+    /// The client of `server`; `None` when the server has none registered or it expired, in which
+    /// case no user can have authorized yet.
+    fn for_server(
+        &self,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Option<UpstreamOAuthClient>, UserCredentialError>> + Send;
 }

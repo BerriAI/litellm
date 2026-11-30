@@ -33,8 +33,8 @@ use litellm_domain::mcp::session::{
 };
 use litellm_domain::state::mcp_session::McpSessionState;
 use litellm_ports::mcp::{
-    CapOutcome, IdentifiedSession, InstanceMsg, InstanceStream, Lease, McpEventBus, McpSessionStore, McpStoreError,
-    Page, ReplayError, ReplayStream, SessionSummary, StreamClaim,
+    CapOutcome, IdentifiedSession, InstanceMsg, InstanceStream, Lease, LegacySender, McpEventBus,
+    McpSessionStore, McpStoreError, Page, ReplayError, ReplayStream, SessionSummary, StreamClaim,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -1088,8 +1088,15 @@ fn encode_msg(msg: &InstanceMsg) -> Vec<u8> {
         InstanceMsg::ClientResponse { sid, rpc_id, body } => {
             json!({"t": "client_response", "sid": sid.as_str(), "rpc_id": rpc_id, "body": body})
         }
-        InstanceMsg::LegacyMessage { sid, body } => {
-            json!({"t": "legacy_message", "sid": sid.as_str(), "body": body})
+        InstanceMsg::LegacyMessage { sid, sender, body } => {
+            json!({
+                "t": "legacy_message",
+                "sid": sid.as_str(),
+                "owner": sender.owner.as_str(),
+                "principal": sender.principal_ref,
+                "generation": sender.generation,
+                "body": body,
+            })
         }
     }
     .to_string()
@@ -1112,6 +1119,11 @@ fn decode_msg(raw: &[u8]) -> Option<InstanceMsg> {
         }),
         "legacy_message" => Some(InstanceMsg::LegacyMessage {
             sid,
+            sender: LegacySender {
+                owner: OwnerFp::parse(value.get("owner")?.as_str()?)?,
+                principal_ref: value.get("principal")?.as_str()?.to_owned(),
+                generation: value.get("generation")?.as_u64()?,
+            },
             body: value.get("body")?.clone(),
         }),
         _ => None,

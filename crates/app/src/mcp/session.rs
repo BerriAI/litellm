@@ -10,10 +10,9 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use http::HeaderMap;
 use jiff::Timestamp;
-use litellm_domain::mcp::continuation::{ContinuationState, Expect};
 use litellm_domain::mcp::session::{RouteScope, SessionMeta, SessionOrigin, owner_fingerprint};
 use litellm_ports::mcp::McpPermissionRepo;
-pub use litellm_ports::mcp::{LegacyRelay, RelayError};
+pub use litellm_ports::mcp::{LegacyRelay, LegacySender, RelayError};
 use litellm_ports::secrets::SubkeySource;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -22,7 +21,7 @@ use super::McpPrincipal;
 use super::authz::{McpAuthorizer, McpDenied, McpRequest};
 use super::call::{CallSource, McpCallError, ToolCallOutcome, ToolCallRequest};
 use super::catalog::{CatalogError, CatalogService, ItemPage, ToolPage};
-use super::continuation::{self, ContinuationError, ContinuationSealer};
+use super::continuation::{CallBinding, ContinuationSealer, ResumeRefusal};
 use super::features::{
     CALL_TOOL, PROXY_CALL_TOOL, PROXY_SCHEMA_TOOL, PROXY_SEARCH_TOOL, SEARCH_TOOL, ToolCatalog,
     ToolInvoker, ToolSearch, VirtualCall, proxy_tools,
@@ -133,6 +132,10 @@ pub enum ToolReply {
     /// The arguments of a virtual tool do not match its schema.
     InvalidArguments,
     UnknownTool,
+    /// The `requestState` of a resuming call is not a continuation this gateway sealed for this
+    /// caller, call and route (or has expired), or the call resumes a virtual tool, or carries
+    /// answers without one. JSON-RPC `-32602`.
+    InvalidContinuation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -190,16 +193,6 @@ pub trait McpFlows: Send + Sync + 'static {
         request: ToolCallRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<ToolReply, McpFlowError>>;
-
-    /// Checks the continuation token a resuming `tools/call` carries: it must be one this gateway
-    /// sealed for this caller, this call and this route, and must not have expired.
-    fn check_continuation(
-        &self,
-        principal: &McpPrincipal,
-        scope: &RouteScope,
-        request: &ToolCallRequest,
-        token: &str,
-    ) -> Result<(), ContinuationError>;
 }
 
 /// The tool search presentation of `tools/list` (design §8.10.11): on or off by default, and the
@@ -309,44 +302,20 @@ where
         })
     }
 
-    /// An upstream that asks for input gets its `requestState` replaced by a sealed continuation, so
-    /// the upstream's own state never reaches the client. A state that cannot be sealed is an
-    /// internal error rather than a leak.
-    fn guard_input_required(&self, value: Value, issuer: &IssueFor) -> Result<Value, McpCallError> {
-        if value.get("resultType").and_then(Value::as_str) != Some("input_required") {
-            return Ok(value);
-        }
-        let upstream = value
-            .get("requestState")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let state = ContinuationState::first_issue(
-            issuer.principal.clone(),
-            issuer.op,
-            issuer.target,
-            upstream,
-            continuation::fresh_nonce(),
-            Timestamp::now(),
-        )
-        .ok_or(McpCallError::Internal)?;
-        let token = self
-            .sealer
-            .seal(&state)
-            .map_err(|_| McpCallError::Internal)?;
-        let Value::Object(mut map) = value else {
-            return Err(McpCallError::Internal);
-        };
-        map.insert("requestState".to_owned(), Value::String(token));
-        Ok(Value::Object(map))
-    }
-
     async fn call_of(
         &self,
         principal: &McpPrincipal,
         scope: &RouteScope,
-        request: ToolCallRequest,
+        mut request: ToolCallRequest,
         cancel: CancellationToken,
     ) -> Result<ToolReply, McpFlowError> {
+        let is_virtual = matches!(
+            (scope, request.name.as_str()),
+            (RouteScope::Proxy, _) | (_, SEARCH_TOOL | CALL_TOOL)
+        );
+        if is_virtual && request.resume.is_some() {
+            return Ok(ToolReply::InvalidContinuation);
+        }
         let virtual_call = match (scope, request.name.as_str()) {
             (RouteScope::Proxy, PROXY_SEARCH_TOOL) => {
                 return self
@@ -384,6 +353,17 @@ where
                     .await
             }
             _ => {
+                let binding = CallBinding::of(principal, scope, &request);
+                let opened = match self
+                    .sealer
+                    .open_resume(&binding, &mut request, Timestamp::now())
+                {
+                    Ok(opened) => opened,
+                    Err(ResumeRefusal::Invalid) => return Ok(ToolReply::InvalidContinuation),
+                    Err(ResumeRefusal::KeyUnavailable) => {
+                        return Ok(ToolReply::Failed(McpCallError::Internal));
+                    }
+                };
                 let request = ToolCallRequest {
                     source: if request.source == CallSource::Rest {
                         CallSource::Rest
@@ -392,13 +372,17 @@ where
                     },
                     ..request
                 };
-                let issuer = IssueFor::of(principal, scope, &request);
                 return Ok(
                     match self.invoker.invoke(principal, scope, request, cancel).await {
                         Ok(outcome) => {
-                            match self.guard_input_required(outcome_value(&outcome), &issuer) {
+                            match self.sealer.guard_input_required(
+                                outcome_value(&outcome),
+                                &binding,
+                                opened.as_ref(),
+                                Timestamp::now(),
+                            ) {
                                 Ok(value) => ToolReply::Result(value),
-                                Err(error) => ToolReply::Failed(error),
+                                Err(_) => ToolReply::Failed(McpCallError::Internal),
                             }
                         }
                         Err(error) => ToolReply::Failed(error),
@@ -518,24 +502,6 @@ where
     ) -> BoxFuture<'a, Result<ToolReply, McpFlowError>> {
         Box::pin(self.call_of(principal, scope, request, cancel))
     }
-
-    fn check_continuation(
-        &self,
-        principal: &McpPrincipal,
-        scope: &RouteScope,
-        request: &ToolCallRequest,
-        token: &str,
-    ) -> Result<(), ContinuationError> {
-        let owner = continuation::principal_ref(principal);
-        let expect = Expect {
-            principal: &owner,
-            op_digest: call_digest(request),
-            target_digest: continuation::target_digest(scope, &request.name),
-        };
-        self.sealer
-            .open(token, &expect, Timestamp::now())
-            .map(|_| ())
-    }
 }
 
 /// Who owns the sessions of `principal` on `scope`: the stable id of the key, user or service
@@ -572,28 +538,4 @@ pub fn session_origin(
             client_ip,
         },
     })
-}
-
-/// What a continuation issued for one call is bound to.
-struct IssueFor {
-    principal: String,
-    op: [u8; 32],
-    target: [u8; 32],
-}
-
-impl IssueFor {
-    fn of(principal: &McpPrincipal, scope: &RouteScope, request: &ToolCallRequest) -> IssueFor {
-        IssueFor {
-            principal: continuation::principal_ref(principal),
-            op: call_digest(request),
-            target: continuation::target_digest(scope, &request.name),
-        }
-    }
-}
-
-fn call_digest(request: &ToolCallRequest) -> [u8; 32] {
-    continuation::op_digest(
-        "tools/call",
-        &json!({ "name": request.name, "arguments": request.arguments }),
-    )
 }
