@@ -9231,6 +9231,60 @@ def test_transform_request_assistant_tool_call_cache_point_matches_with_and_with
     assert cache_points_by_message({}) == with_tools
 
 
+@pytest.mark.parametrize(
+    ("system_marked", "cached_results"),
+    [
+        pytest.param(False, [1, 2, 3, 4], id="no-system-point"),
+        pytest.param(True, [2, 3, 4], id="system-point"),
+    ],
+)
+def test_transform_request_without_tools_keeps_only_the_newest_tool_result_cache_points_bedrock_accepts(
+    monkeypatch, system_marked: bool, cached_results: list[int]
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+    exchanges: Final = chain.from_iterable(
+        (
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": f"c{index}", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": f"c{index}",
+                "content": f"result {index}",
+                "cache_control": {"type": "ephemeral"},
+            },
+        )
+        for index in range(5)
+    )
+    system_mark: Final = {"cache_control": {"type": "ephemeral"}} if system_marked else {}
+
+    result: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-5-5",
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "be brief", **system_mark}]},
+            {"role": "user", "content": "look it up"},
+            *exchanges,
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    _assert_no_structured_tool_blocks(result)
+    system_points: Final = sum(1 for block in result["system"] if "cachePoint" in block)
+    marked_messages: Final = [
+        json.dumps(message["content"])
+        for message in result["messages"]
+        if any("cachePoint" in block for block in message["content"])
+    ]
+    assert system_points + len(marked_messages) == 4
+    assert [index for index in range(5) if any(f"result {index}]" in text for text in marked_messages)] == cached_results
+
+
 @pytest.mark.asyncio
 async def test_async_transform_request_no_tools_with_tool_history(monkeypatch):
     """Async is a separate request assembler; it must neutralize identically."""

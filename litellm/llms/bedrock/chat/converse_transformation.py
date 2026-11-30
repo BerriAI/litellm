@@ -413,6 +413,10 @@ def _cache_mark_kept(block: Mapping[str, object], keeps_cache_marks: bool) -> Ma
     return {"cache_control": cache_control} if keeps_cache_marks and cache_control is not None else {}
 
 
+def _system_cache_points(system_content_blocks: Sequence[SystemContentBlock]) -> int:
+    return sum(1 for block in system_content_blocks if "cachePoint" in block)
+
+
 def _cache_mark_of(message: object) -> Mapping[str, object]:
     holders: Final = (message, *parts_of(message_field(message, "content")))
     mark: Final = next(
@@ -538,7 +542,11 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _neutralize_orphaned_tool_blocks(
-        messages: list[AllMessageValues], optional_params: dict[str, object], *, guards_tool_results: bool
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        *,
+        guards_tool_results: bool,
+        system_cache_points: int = 0,
     ) -> list[AllMessageValues]:
         if optional_params.get("tools") or not AmazonConverseConfig._has_orphaned_tool_blocks(messages):
             return messages
@@ -548,11 +556,13 @@ class AmazonConverseConfig(BaseConfig):
             "accepts the request without a toolConfig. Non-text tool-result "
             "payloads are dropped. Pass `tools=` to preserve structured tool calling."
         )
-        return list(AmazonConverseConfig._orphaned_tool_blocks_as_text(messages, guards_tool_results))
+        return list(
+            AmazonConverseConfig._orphaned_tool_blocks_as_text(messages, guards_tool_results, system_cache_points)
+        )
 
     @staticmethod
     def _orphaned_tool_blocks_as_text(
-        messages: Sequence[AllMessageValues], guards_tool_results: bool
+        messages: Sequence[AllMessageValues], guards_tool_results: bool, system_cache_points: int = 0
     ) -> tuple[AllMessageValues, ...]:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             convert_content_list_to_str,
@@ -570,7 +580,7 @@ class AmazonConverseConfig(BaseConfig):
             rendered = convert_content_list_to_str(message).strip()
             return rendered or "<non-text tool result omitted>"
 
-        def _rewrite(message: AllMessageValues) -> AllMessageValues:
+        def _rewrite(message: AllMessageValues, keeps_mark: bool) -> AllMessageValues:
             role = message.get("role")
             tool_calls = message.get("tool_calls")
             if role == "assistant" and tool_calls:
@@ -584,14 +594,15 @@ class AmazonConverseConfig(BaseConfig):
                 base_text: Final = convert_content_list_to_str(message)
                 text: Final = "\n".join(part for part in (base_text, *call_texts) if part)
                 return cast(  # cast-ok: the assistant message keeps the tool call's cache mark, read off a loose dict
-                    AllMessageValues, {"role": "assistant", "content": text, **_cache_mark_of(message)}
+                    AllMessageValues,
+                    {"role": "assistant", "content": text, **(_cache_mark_of(message) if keeps_mark else {})},
                 )
             if role in ("tool", "function"):
                 tool_call_id = message.get("tool_call_id")
                 name = message.get("name")
                 label = f"tool result for {tool_call_id or name or 'unknown'}"
                 result_text: Final = f"[{label}: {_result_text(message)}]"
-                mark: Final = _cache_mark_of(message)
+                mark: Final[Mapping[str, object]] = _cache_mark_of(message) if keeps_mark else {}
                 user_turn: Final = (
                     {"role": "user", "content": [{"type": "guarded_text", "text": result_text, **mark}]}
                     if guards_tool_results
@@ -602,7 +613,17 @@ class AmazonConverseConfig(BaseConfig):
                 )
             return message
 
-        return tuple(map(_rewrite, messages))
+        unmarked: Final = tuple(_rewrite(message, keeps_mark=False) for message in messages)
+        with_marks: Final = tuple(_rewrite(message, keeps_mark=True) for message in messages)
+        marked: Final = tuple(index for index, sent in enumerate(unmarked) if with_marks[index] != sent)
+        room: Final = max(
+            0,
+            MAX_CACHE_CONTROL_BLOCKS
+            - system_cache_points
+            - sum(map(AnthropicCacheControlHook.count_converse_cache_points, unmarked)),
+        )
+        kept: Final = frozenset(marked[max(0, len(marked) - room) :])
+        return tuple(with_marks[index] if index in kept else sent for index, sent in enumerate(unmarked))
 
     def _response_format_adds_tools(
         self, chat_params: Mapping[str, object], model: str, model_info: Mapping[str, object] | None
@@ -662,11 +683,18 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _handle_orphaned_tool_blocks(
-        messages: list[AllMessageValues], optional_params: dict[str, object], *, guards_tool_results: bool
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        *,
+        guards_tool_results: bool,
+        system_cache_points: int,
     ) -> list[AllMessageValues]:
         if litellm.bedrock_neutralize_orphaned_tool_blocks:
             return AmazonConverseConfig._neutralize_orphaned_tool_blocks(
-                messages, optional_params, guards_tool_results=guards_tool_results
+                messages,
+                optional_params,
+                guards_tool_results=guards_tool_results,
+                system_cache_points=system_cache_points,
             )
 
         if "tools" in optional_params or not has_tool_call_blocks(messages):
@@ -2110,7 +2138,7 @@ class AmazonConverseConfig(BaseConfig):
         if message_cache_points == 0:
             return False
         cache_points: Final = (
-            sum(1 for block in system_content_blocks if "cachePoint" in block)
+            _system_cache_points(system_content_blocks)
             + message_cache_points
             + self._tool_cache_points_on_the_wire(model, deployment_model, optional_params, litellm_params, model_info)
         )
@@ -2758,7 +2786,10 @@ class AmazonConverseConfig(BaseConfig):
         )
 
         guard_input: Final = self._handle_orphaned_tool_blocks(
-            messages, optional_params, guards_tool_results=guards_user_input
+            messages,
+            optional_params,
+            guards_tool_results=guards_user_input,
+            system_cache_points=_system_cache_points(system_content_blocks),
         )
         messages = (
             guard_input
@@ -2898,7 +2929,10 @@ class AmazonConverseConfig(BaseConfig):
         )
 
         guard_input: Final = self._handle_orphaned_tool_blocks(
-            messages, optional_params, guards_tool_results=guards_user_input
+            messages,
+            optional_params,
+            guards_tool_results=guards_user_input,
+            system_cache_points=_system_cache_points(system_content_blocks),
         )
         messages = (
             guard_input
