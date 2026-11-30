@@ -1,9 +1,12 @@
 import asyncio
 import base64
 import importlib
+import logging
 import os
 import shutil
+import sys
 import tempfile
+import threading
 from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -394,6 +397,16 @@ def isolate_host_environment(isolated_aws_config_files: tuple[Path, Path]) -> It
 
 
 @pytest.fixture(autouse=True)
+def isolate_exception_hooks() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as hooks:
+        hooks.setattr(sys, "excepthook", sys.excepthook)
+        hooks.setattr(sys, "unraisablehook", sys.unraisablehook)
+        hooks.setattr(threading, "excepthook", threading.excepthook)
+        hooks.setattr(logging, "lastResort", logging.lastResort)
+        yield
+
+
+@pytest.fixture(autouse=True)
 def isolate_litellm_globals() -> Iterator[None]:
     original_callbacks: Final = {name: list(getattr(litellm, name) or []) for name in CALLBACK_LISTS}
     original_callback_holders: Final = frozenset(routers_holding_global_callbacks)
@@ -468,6 +481,9 @@ def isolate_model_catalog() -> Iterator[None]:
     models_by_provider: Final = litellm.models_by_provider
     models_by_provider_entries: Final = dict(models_by_provider)
     provider_model_sets: Final = tuple((models, frozenset(models)) for models in _provider_model_sets())
+    model_list_entries: Final = tuple(litellm.model_list)
+    model_list_set: Final = litellm.model_list_set
+    model_list_set_entries: Final = frozenset(model_list_set)
     yield
     model_cost.clear()
     model_cost.update(model_cost_entries)
@@ -476,6 +492,9 @@ def isolate_model_catalog() -> Iterator[None]:
     for models, entries in provider_model_sets:
         models.clear()
         models.update(entries)
+    litellm.model_list[:] = model_list_entries
+    model_list_set.clear()
+    model_list_set.update(model_list_set_entries)
     publish(litellm.model_cost)
     litellm.get_model_info.cache_clear()
 

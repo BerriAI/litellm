@@ -85,11 +85,13 @@ pub(crate) enum Held<E> {
 }
 
 /// Hold `chunks` until the stream settles: until it sends content, fails, ends, or has sent all
-/// that `budget` holds. `read` reads the events of the stream's format.
+/// that `budget` holds. `read` reads the events of the stream's format, and `seen` hears each
+/// block that arrives while it is held.
 pub(crate) async fn hold<E: Send + 'static>(
     chunks: Chunks<E>,
     read: Read,
     budget: Budget,
+    seen: &mut (impl FnMut(&SseBlock) + Send),
 ) -> Held<E> {
     // A stream read to its end is handed back too, and may not be polled past it.
     let mut rest = chunks.fuse();
@@ -109,6 +111,7 @@ pub(crate) async fn hold<E: Send + 'static>(
                 });
             }
         };
+        seen(&block);
         if block.event.is_some() {
             first_event.get_or_insert_with(SystemTime::now);
         }
@@ -187,7 +190,7 @@ mod tests {
             left.next().map(|chunk| (chunk, left))
         });
         let chunks = sse::blocks(chunks).boxed();
-        let (failure, sent) = match hold(chunks, read_event, budget).await {
+        let (failure, sent) = match hold(chunks, read_event, budget, &mut |_| {}).await {
             Held::Committed(sent, _) => (None, sent),
             Held::Failed(failed) => {
                 let failure = match &failed.cause {
@@ -270,7 +273,8 @@ mod tests {
     ) {
         let before = SystemTime::now();
         let blocks = sse::blocks(stream::iter(bytes(&chunks))).boxed();
-        let Held::Committed(_, first_event) = hold(blocks, read_event, HELD).await else {
+        let Held::Committed(_, first_event) = hold(blocks, read_event, HELD, &mut |_| {}).await
+        else {
             panic!("the stream failed");
         };
         assert_eq!(

@@ -62,11 +62,11 @@ Catalog errors use one opaque `Error` with typed causes and JSON Pointer accesso
 
 - `names.rs` builds the seven names `get_model_info` tries for a known provider (`Candidates::potential`)
 - `mod.rs` has `lookup`, the `get_model_info` walk over a `CatalogView`: the first name whose row's provider matches, else a capability rule when no name is a key
-- `bedrock.rs` reads Bedrock model id spellings (region paths, ARNs, base model). The routing prefix and cross-region profile spellings the billing walk needs live in `litellm_cost::candidates::bedrock`, and this file re-exports them. `litellm-llms` re-exports it, so the routes and the lookups share one copy
+- Bedrock model id spellings (routing prefixes, cross-region profiles, region paths, ARNs, base model) live in `litellm_llms_types::providers::bedrock`, which the billing walk, the routes and these lookups all read
 - `tests/candidate_walk.rs` tests litellm-cost's walk over this catalog against `cost_candidates.json`. The walk cannot see a catalog from litellm-cost, so its parity tests run here
 - `tests/cost_candidates.json` (marked generated) is main's answer for each test case, captured once from `completion_cost` with `NativePrices` spied. Recapture it when main's selection changes on purpose, never to make a Rust change pass
 
-`view.rs` is everything resolving and pricing read from a host. `CostLookup` is the table and the context of one call, and it implements litellm-cost's `CandidateTable` with row facts only (which key a name finds, whether a row declares a rate, what `register_model` wrote)
+`view.rs` is everything resolving and pricing read from a host. `CostLookup` is the table and the context of one call, and it implements litellm-cost's `CandidateTable` with row facts (which key a name finds, whether a row declares a rate, what `register_model` wrote) and name spellings (`name_forms`, `is_cross_region_profile_of`), so litellm-cost holds no Bedrock id rule
 
 - `CatalogView` is the whole table interface: exact key, folded key, a row's fields, its `registered_fields`, and `lowered`, whose default lowers the row each time it is asked. A host that keeps lowerings overrides it
 - `PricingContext` is the immutable rest: the capability rules, `KnownNames` (the two lists only Python has, every provider name and the model names `get_model_info` renames) and litellm-cost's `CostConfig`, the discount and margin config
@@ -85,7 +85,6 @@ Each line is main's behavior kept on purpose. Fixing one is a separate behavior 
 - A model only a capability rule knows bills from the rule, which prices nothing, so main charges 0 (`get_model_info_helper` generalization). Here it is `RustRefusal::Generalization`
 - A Bedrock Mantle row without token or tier prices bills 0 instead of trying the next candidate (the `else` branch of `cost_per_token`)
 - `stripped_model_name` keeps a Mantle region path, `us-gov-west-1/anthropic.claude-x` (`get_potential_model_names`)
-- A region path is any `<letters-digits-dashes>/` segment (`is_bedrock_region`), where Python checks a fixed region list (`get_all_bedrock_regions`)
 - A geo or speed multiplier below 1 is dropped, since `Multiplier` refuses it, where Python applies any number
 
 ## Prices
