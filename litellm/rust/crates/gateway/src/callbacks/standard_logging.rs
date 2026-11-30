@@ -109,15 +109,15 @@ fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
             alias: team.as_ref().and_then(|team| team.alias.clone()),
             ..Team::default()
         },
-        organization: named(org.as_ref()),
-        project: named(project.as_ref()),
+        organization: named_from_label(org.as_ref()),
+        project: named_from_label(project.as_ref()),
         end_user_id: end_user_id.clone(),
         request_route: request_route.map(str::to_owned),
         ..Caller::default()
     }
 }
 
-fn named(label: Option<&Label>) -> Named {
+fn named_from_label(label: Option<&Label>) -> Named {
     Named {
         id: label.map(|label| label.id.clone()),
         alias: label.and_then(|label| label.alias.clone()),
@@ -160,7 +160,7 @@ fn error(
 /// provider's own figure is taken as `response_cost_calculator` takes `_provider_reported_cost`,
 /// with no breakdown.
 fn settled_cost(entries: &CallState) -> Option<(f64, Option<Value>)> {
-    let priced = match entries.served()?.charge.cost.as_ref()? {
+    let priced = match entries.served_call()?.charge.cost.as_ref()? {
         Settled::Reported { amount } => return Some((amount.as_f64()?, None)),
         Settled::Priced(priced) => &**priced,
         Settled::CacheHit => return Some((0.0, None)),
@@ -288,7 +288,7 @@ pub fn standard_logging_payload(
     context: &Context<'_>,
 ) -> Result<StandardLoggingPayload, Unbuilt> {
     let end = entries.end().ok_or(Unbuilt::NotEnded)?;
-    let served = entries.served();
+    let served = entries.served_call();
     let deployment = match served {
         Some(served) => Some(served.deployment.as_ref()),
         None => context.failed_on,
@@ -572,7 +572,7 @@ mod tests {
             ..Charged::default()
         };
         let body = request_body(stream);
-        entries.logged_request.sent(
+        entries.logged_request.record_request_body(
             &body,
             litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
         );
@@ -1134,7 +1134,7 @@ mod tests {
     }
 
     fn costed_as(entries: &mut CallState, cost: Option<Settled>) {
-        if let Some(served) = entries.served().cloned() {
+        if let Some(served) = entries.served_call().cloned() {
             entries.serve(ServedCall {
                 charge: Charge {
                     cost,

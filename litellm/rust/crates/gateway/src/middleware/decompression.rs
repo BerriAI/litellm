@@ -86,7 +86,7 @@ struct Peeked {
 
 /// `_receive_prefix`: reads until the body shows whether it starts like its coding, and hands it
 /// back whole.
-async fn peeked(body: Body) -> Peeked {
+async fn receive_prefix(body: Body) -> Peeked {
     let mut rest = body.into_data_stream();
     let mut head = Vec::new();
     let mut seen = 0;
@@ -352,7 +352,7 @@ pub(super) async fn decompress(
         signature,
         failed,
         body,
-    } = peeked(body).await;
+    } = receive_prefix(body).await;
     let decodes = coding.starts(&signature);
     if (decodes || failed)
         && let Some(Extension(overflow)) = &overflow

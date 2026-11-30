@@ -60,7 +60,7 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         }
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
     }
-    unhonored(&admit.config, &admit.environment)
+    unhonored_settings(&admit.config, &admit.environment)
         .chain(stored_objects(admit))
         .chain(forwarded_mcp_headers(admit))
         .next()
@@ -110,11 +110,11 @@ pub(super) fn messages_only(config: &Config) -> Option<Box<str>> {
         [],
         on: [use_chat_completions_url_for_anthropic_messages]
     )
-    .map(|key| spelled(config, key))
+    .map(|key| to_origin_name(config, key))
     .next()
 }
 
-fn unhonored<'a>(
+fn unhonored_settings<'a>(
     config: &'a Config,
     environment: &Environment,
 ) -> impl Iterator<Item = Box<str>> + 'a {
@@ -123,7 +123,7 @@ fn unhonored<'a>(
         .chain(general(config))
         .chain(router(&config.router_settings))
         .chain(litellm(config))
-        .chain(registration::unserved(config))
+        .chain(registration::unserved_callbacks(config))
         .chain(s3_log::python_hosted(config, environment))
         .chain(sections(config))
 }
@@ -139,7 +139,7 @@ fn unread(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
 
 /// The key as the variable that set it, when the environment did, so the reason names what to
 /// change.
-fn spelled(config: &Config, key: Box<str>) -> Box<str> {
+fn to_origin_name(config: &Config, key: Box<str>) -> Box<str> {
     config.origins.variable(&key).map_or(key, Box::from)
 }
 
@@ -229,7 +229,7 @@ fn set_by_its_variable(config: &Config) -> bool {
 
 /// The database settings are read as the proxy reads them, and what the proxy holds in its
 /// database beyond keys is not checked here. `store_model_in_db` and `supported_db_objects` are
-/// honored, since boot layers the stored config in, and [`settings`] checks what it could not
+/// honored, since boot layers the stored config in, and [`find_settings`] checks what it could not
 /// load. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
@@ -346,7 +346,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         additional_fields.keys(),
         &HONORED_GENERAL_SETTINGS,
     ))
-    .map(|key| spelled(config, key))
+    .map(|key| to_origin_name(config, key))
 }
 
 /// The settings router-core never reads. It reads every other one as Python's router does, and
@@ -491,7 +491,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         additional_fields.keys(),
         &[s3_log::PARAMS],
     ))
-    .map(|key| spelled(config, key))
+    .map(|key| to_origin_name(config, key))
 }
 
 fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
@@ -556,7 +556,7 @@ mod tests {
     use crate::McpServers;
 
     fn found(config: &Config) -> Vec<String> {
-        unhonored(config, &Environment::default())
+        unhonored_settings(config, &Environment::default())
             .map(String::from)
             .collect()
     }
@@ -568,12 +568,12 @@ mod tests {
     #[rstest]
     #[case::s3_v2_beside_a_forwarding_server(
         "litellm_settings:\n  callbacks: [s3_v2]\n",
-        McpServers::found(true),
+        McpServers::with_forwards_headers(true),
         Some("LiteLLM_MCPServerTable.extra_headers")
     )]
     #[case::s3_v2_beside_servers_forwarding_nothing(
         "litellm_settings:\n  callbacks: [s3_v2]\n",
-        McpServers::found(false),
+        McpServers::with_forwards_headers(false),
         None
     )]
     #[case::s3_v2_over_a_database_the_gateway_cannot_read(
@@ -586,10 +586,10 @@ mod tests {
         McpServers::default(),
         None
     )]
-    #[case::no_s3_v2("model_list: []\n", McpServers::found(true), None)]
+    #[case::no_s3_v2("model_list: []\n", McpServers::with_forwards_headers(true), None)]
     #[case::stored_servers_left_out(
         "litellm_settings:\n  callbacks: [s3_v2]\ngeneral_settings:\n  supported_db_objects: [models]\n",
-        McpServers::found(true),
+        McpServers::with_forwards_headers(true),
         None
     )]
     fn a_stored_mcp_server_forwarding_headers_sends_s3_v2_to_python(
@@ -886,7 +886,7 @@ mod tests {
         };
 
         assert_eq!(
-            unhonored(&Config::from_yaml(yaml).unwrap(), &environment)
+            unhonored_settings(&Config::from_yaml(yaml).unwrap(), &environment)
                 .map(String::from)
                 .collect::<Vec<_>>(),
             named

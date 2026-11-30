@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use serde_json::{Map, Value};
 
 /// `read` followed by `rest`, as one body.
-fn replayed(
+fn replay_body(
     read: Vec<Bytes>,
     rest: impl Stream<Item = Result<Bytes, axum::Error>> + Send + 'static,
 ) -> Body {
@@ -39,7 +39,7 @@ pub(super) async fn read(request: &Parts, mut body: Body, limit: usize) -> (Body
             Ok(Err(_trailers)) => continue,
             Err(broke) => {
                 return (
-                    replayed(read, stream::once(future::ready(Err(broke)))),
+                    replay_body(read, stream::once(future::ready(Err(broke)))),
                     None,
                 );
             }
@@ -47,7 +47,7 @@ pub(super) async fn read(request: &Parts, mut body: Body, limit: usize) -> (Body
         size += data.len();
         read.push(data);
         if size > limit {
-            return (replayed(read, body.into_data_stream()), None);
+            return (replay_body(read, body.into_data_stream()), None);
         }
     }
     let whole = Bytes::from(read.concat());
@@ -56,7 +56,7 @@ pub(super) async fn read(request: &Parts, mut body: Body, limit: usize) -> (Body
 
 /// [`read`], with the bytes parsed as the JSON object a Rust route takes. A body that is not
 /// one is sent on as the client sent it.
-pub(super) async fn parsed(
+pub(super) async fn read_json_fields(
     request: &Parts,
     body: Body,
     limit: usize,

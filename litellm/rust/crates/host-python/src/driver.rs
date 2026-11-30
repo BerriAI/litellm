@@ -110,7 +110,7 @@ enum Setup<E> {
 
 /// The route's public exception for a Rust failure. When classification itself fails,
 /// that failure is raised with the Rust error's text as its `__context__`.
-fn classified<H: PythonBinding>(py: Python<'_>, binding: &H, error: ErrorOf<H>) -> PyErr {
+fn to_public_error<H: PythonBinding>(py: Python<'_>, binding: &H, error: ErrorOf<H>) -> PyErr {
     let rust = litellm_error::Report::new(&error).to_string();
     let classifier_error = match binding.map_error(py, error) {
         Ok(failure) => return failure.into(),
@@ -257,7 +257,7 @@ where
             let op = match result {
                 Ok(MachineStep::Suspended(op)) => op,
                 Ok(MachineStep::Complete(completion)) => {
-                    return self.completed(completion).await;
+                    return self.finish_completion(completion).await;
                 }
                 Err(error) => return self.machine_failed(error).await,
             };
@@ -359,7 +359,7 @@ where
                 let observed = !self
                     .unobserved_tail
                     .as_ref()
-                    .is_some_and(UnobservedTail::begun);
+                    .is_some_and(UnobservedTail::has_begun);
                 let chunk = {
                     let mut parts = self.parts();
                     let Parts { binding, hooks, .. } = &mut *parts;
@@ -410,7 +410,7 @@ where
         self.settle(step).await
     }
 
-    async fn completed(
+    async fn finish_completion(
         &mut self,
         completion: HostedCompletion<ResponseOf<H>>,
     ) -> PyResult<Py<PyAny>> {
@@ -421,7 +421,7 @@ where
             | HostedCompletion::Detached
             | HostedCompletion::HandedOver => {
                 let none = Python::attach(|py| py.None());
-                let succeeded = self.succeeded(none).await;
+                let succeeded = self.finish_success(none).await;
                 let cancelled = self.parts().interrupted.take();
                 return match cancelled {
                     Some(cancelled) => Err(Python::attach(|py| {
@@ -440,7 +440,7 @@ where
             Err(error) => return self.failure(error, FailureOrigin::Call).await,
         };
         if self.streaming {
-            return self.succeeded(public).await;
+            return self.finish_success(public).await;
         }
         let transform = {
             let mut parts = self.parts();
@@ -460,7 +460,7 @@ where
             Python::attach(|py| parts.binding.deliver_response(py, response))
         };
         match delivered {
-            Ok(response) => self.succeeded(response).await,
+            Ok(response) => self.finish_success(response).await,
             Err(error) => self.failure(error, FailureOrigin::Host).await,
         }
     }
@@ -480,7 +480,7 @@ where
                 {
                     return PyErr::from_value(retained.into_bound(py).into_any());
                 }
-                classified(py, &parts.binding, error)
+                to_public_error(py, &parts.binding, error)
             })
         };
         self.failure(error, origin).await
@@ -488,7 +488,7 @@ where
 
     /// The terminal hooks may suspend. Until they finish, the selected response is held
     /// only in the traversed parts, so a cycle through it stays collectable.
-    async fn succeeded(&mut self, response: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    async fn finish_success(&mut self, response: Py<PyAny>) -> PyResult<Py<PyAny>> {
         let step = {
             let mut parts = self.parts();
             let timing = parts.observation.timing();

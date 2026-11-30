@@ -63,7 +63,7 @@ fn whole(deployments: &[Arc<Deployment>], kind: Kind) -> Option<i64> {
 }
 
 /// `_usage_total`: the counts that are `int`s, summed, `None` when there is none.
-fn used(counts: &[Option<Number>]) -> Option<i64> {
+fn usage_total(counts: &[Option<Number>]) -> Option<i64> {
     counts
         .iter()
         .filter_map(|count| match count {
@@ -107,7 +107,7 @@ async fn group_headers<H: Host>(gateway: &Gateway<H>, group: &str) -> Vec<(&'sta
             })
         })
         .collect();
-    let counts = match gateway.routing().counted(&counters).await {
+    let counts = match gateway.routing().read_counters(&counters).await {
         Ok(counts) => counts,
         Err(error) => {
             tracing::warn!(%error, model_group = group, "model group usage was not read");
@@ -117,7 +117,7 @@ async fn group_headers<H: Host>(gateway: &Gateway<H>, group: &str) -> Vec<(&'sta
     limits
         .into_iter()
         .zip(counts.chunks(deployments.len()))
-        .filter_map(|((_, names, limit), counts)| Some((names, limit?, used(counts))))
+        .filter_map(|((_, names, limit), counts)| Some((names, limit?, usage_total(counts))))
         .flat_map(|([remaining_name, limit_name], limit, used)| {
             [
                 (remaining_name, remaining(limit, used)),
@@ -130,7 +130,7 @@ async fn group_headers<H: Host>(gateway: &Gateway<H>, group: &str) -> Vec<(&'sta
 /// Writes the served group's remaining-usage headers to the call's record as defaults, which
 /// `headers::render_response_headers` sends only where nothing else set a header of the same name,
 /// as `apply_remaining_usage_headers` does.
-pub(crate) async fn told<H: Host>(
+pub(crate) async fn apply_remaining_usage_headers<H: Host>(
     State(gateway): State<Arc<Gateway<H>>>,
     request: Request,
     next: Next,

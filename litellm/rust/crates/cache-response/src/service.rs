@@ -87,7 +87,7 @@ pub struct CachePolicy {
 }
 
 impl CachePolicy {
-    pub fn enabled(&self) -> bool {
+    pub fn is_enabled(&self) -> bool {
         self.caching != Some(false) && !(self.no_cache && self.no_store)
     }
 }

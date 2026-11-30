@@ -100,7 +100,7 @@ impl Live {
     /// Puts `request` to the current [`Admit`]. An admitted request carries what admitted it, so
     /// the Rust app answers it from the same config. A refused one comes back as the client
     /// sent it, with why.
-    pub async fn admitted(
+    pub async fn admit(
         self: Arc<Self>,
         request: Request,
     ) -> Result<Request, (Box<Request>, Refused)> {
@@ -108,7 +108,7 @@ impl Live {
     }
 
     /// The Rust app of whatever admitted each request, or of the current [`Served`] for a
-    /// request [`Live::admitted`] did not admit.
+    /// request [`Live::admit`] did not admit.
     pub fn rust(
         self: Arc<Self>,
     ) -> impl Service<Request, Response = Response, Error = Infallible, Future: Send + 'static>
@@ -211,7 +211,7 @@ mod tests {
         released: Arc<Semaphore>,
     ) {
         let live = Arc::new(Live::new(served("before", "claude", &released).await));
-        let admitted = live.clone().admitted(request_for("claude")).await.unwrap();
+        let admitted = live.clone().admit(request_for("claude")).await.unwrap();
 
         swapped_to(&live, served("after", "sonnet", &released).await).await;
         let response = live.clone().rust().oneshot(admitted).await.unwrap();
@@ -231,7 +231,7 @@ mod tests {
         let live = Arc::new(Live::new(served("before", "claude", &released).await));
 
         swapped_to(&live, served("after", "sonnet", &released).await).await;
-        let admitted = live.clone().admitted(request_for(model)).await;
+        let admitted = live.clone().admit(request_for(model)).await;
 
         assert_eq!(admitted.as_ref().err().map(|(_, why)| *why), refused);
     }
@@ -244,7 +244,7 @@ mod tests {
         let live = Arc::new(Live::new(served("before", "claude", &released).await));
         swapped_to(&live, served("after", "sonnet", &released).await).await;
 
-        let admitted = live.clone().admitted(request_for("sonnet")).await.unwrap();
+        let admitted = live.clone().admit(request_for("sonnet")).await.unwrap();
         let response = live.clone().rust().oneshot(admitted).await.unwrap();
 
         assert_eq!(served_by(response).await, "after");
@@ -257,12 +257,12 @@ mod tests {
         released: Arc<Semaphore>,
     ) {
         let live = Arc::new(Live::new(served("before", "claude", &held).await));
-        let admitted = live.clone().admitted(request_for("claude")).await.unwrap();
+        let admitted = live.clone().admit(request_for("claude")).await.unwrap();
         let in_flight = tokio::spawn(live.clone().rust().oneshot(admitted));
         tokio::time::sleep(Duration::from_millis(10)).await;
 
         swapped_to(&live, served("after", "claude", &released).await).await;
-        let after = live.clone().admitted(request_for("claude")).await.unwrap();
+        let after = live.clone().admit(request_for("claude")).await.unwrap();
         let after = live.clone().rust().oneshot(after).await.unwrap();
         held.add_permits(1);
         let before = in_flight.await.unwrap().unwrap();
@@ -283,7 +283,7 @@ mod tests {
         let failed = live
             .swap(|_| async { Err::<Served, _>("unbuildable") })
             .await;
-        let admitted = live.clone().admitted(request_for("claude")).await.unwrap();
+        let admitted = live.clone().admit(request_for("claude")).await.unwrap();
         let response = live.clone().rust().oneshot(admitted).await.unwrap();
 
         assert_eq!(

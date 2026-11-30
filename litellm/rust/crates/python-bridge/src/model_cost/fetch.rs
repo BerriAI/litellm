@@ -43,7 +43,7 @@ impl Connection {
     /// With a client of its own, so an importing process can still fork
     pub(super) fn unpooled(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
         let client = crate::http::pool()
-            .unpooled(&self.http, ClientVariant::Provider)
+            .build_unpooled(&self.http, ClientVariant::Provider)
             .map_err(crate::http::client_error)?;
         Ok(RemoteSource::new(
             self.url.clone(),

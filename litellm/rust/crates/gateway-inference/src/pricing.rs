@@ -207,7 +207,7 @@ pub(crate) fn priced_wherever_served(
         .into_iter()
         .all(|secret| {
             identity(deployment, catalog, &|_| secret.map(str::to_owned)).is_some_and(|identity| {
-                litellm_inference_messages::priced(
+                litellm_inference_messages::has_price(
                     pricing,
                     &deployment.params.model,
                     deployment.params.custom_llm_provider.as_deref(),
@@ -666,7 +666,7 @@ mod tests {
                 .map(|(_, value)| (*value).to_owned())
         })
         .is_some_and(|identity| {
-            litellm_inference_messages::priced(
+            litellm_inference_messages::has_price(
                 &pricing,
                 &deployment.params.model,
                 deployment.params.custom_llm_provider.as_deref(),

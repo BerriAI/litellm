@@ -131,7 +131,7 @@ pub struct Registered {
 }
 
 impl Registered {
-    pub fn hosted(callback: Arc<dyn ErasedCallback>, host: Arc<dyn HostCallHandler>) -> Self {
+    pub fn with_host(callback: Arc<dyn ErasedCallback>, host: Arc<dyn HostCallHandler>) -> Self {
         Self {
             callback,
             from_caller: None,
@@ -141,7 +141,7 @@ impl Registered {
     }
 
     /// The callback of a sink the [`FlushSupervisor`] flushes.
-    pub fn batched(held: Arc<Held>) -> Self {
+    pub fn for_sink(held: Arc<Held>) -> Self {
         Self {
             _held: Some(held.clone()),
             ..Self::from(held.callback())
@@ -224,7 +224,7 @@ impl Callbacks {
 
     pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<RustRows>) -> Call {
         Call {
-            charged: fields::charged(identity),
+            charged: fields::to_charged(identity),
             states: self
                 .callbacks
                 .iter()
@@ -390,11 +390,11 @@ impl CallHooks for Call {
         let _ = self.run(Point::ResponseHeaders).await;
     }
 
-    async fn succeeded(&self) {
+    async fn log_success(&self) {
         let _ = self.run(Point::AttemptEnded).await;
     }
 
-    async fn failed(&self) {
+    async fn log_failure(&self) {
         record::write(|entries| {
             if entries.charged == Charged::default() {
                 entries.charged = self.charged.clone();
@@ -586,7 +586,7 @@ mod tests {
         let admitted = in_call(async {
             let admitted = call.pre_call(body()).await;
             record::write(|entries| entries.serve(served()));
-            call.succeeded().await;
+            call.log_success().await;
             admitted
         })
         .await;
@@ -661,7 +661,7 @@ mod tests {
         ])
         .await;
 
-        in_call(call.failed()).await;
+        in_call(call.log_failure()).await;
 
         assert_eq!(
             log.lock().clone(),
@@ -686,8 +686,8 @@ mod tests {
             .unwrap(),
         );
         let caller = crate::test_support::master();
-        in_call(callbacks.begin(&caller).failed()).await;
-        in_call(callbacks.begin(&caller).failed()).await;
+        in_call(callbacks.begin(&caller).log_failure()).await;
+        in_call(callbacks.begin(&caller).log_failure()).await;
 
         assert_eq!(
             log.lock().clone(),
@@ -711,7 +711,7 @@ mod tests {
         let caller = crate::test_support::master();
         let started_at = 7;
 
-        in_call(callbacks.begin(&caller).failed()).await;
+        in_call(callbacks.begin(&caller).log_failure()).await;
 
         assert_eq!(
             log.lock().clone(),
@@ -793,7 +793,7 @@ mod tests {
                     None,
                 );
             });
-            call.failed().await;
+            call.log_failure().await;
         })
         .await;
 
@@ -810,7 +810,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 documents[0]["status"].clone(),
                 documents[0] == documents[1],
-                callbacks.payloads.host().held(),
+                callbacks.payloads.host().held_count(),
             ),
             (vec!["call-1", "call-1"], json!("failure"), true, 0)
         );

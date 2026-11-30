@@ -106,7 +106,7 @@ mod tests {
     fn holding(max: Option<f64>) -> Authenticated<RustRows> {
         Authenticated::from(litellm_gateway_auth_core::Caller {
             credential: Credential::Key {
-                key: Key::stored("hash", None).with_budget(Budget { max, spend: 3.0 }),
+                key: Key::from_hash("hash", None).with_budget(Budget { max, spend: 3.0 }),
                 via: Via::OwnToken,
             },
             affiliation: Affiliation::nobody(),

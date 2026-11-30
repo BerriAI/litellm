@@ -61,7 +61,7 @@ impl Host for RustHost {
         auth::allowed_models(identity)
     }
 
-    async fn credentials(
+    async fn find_credentials(
         &self,
         names: &BTreeSet<String>,
     ) -> Result<Credentials, litellm_gateway_auth_core::Error> {

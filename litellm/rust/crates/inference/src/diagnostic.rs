@@ -41,7 +41,7 @@ impl Drop for Completion {
     }
 }
 
-pub fn provider(model: &str, provider: &str) {
+pub fn record_provider(model: &str, provider: &str) {
     let span = Span::current();
     span.record("resolved_model", model);
     span.record("provider", provider);

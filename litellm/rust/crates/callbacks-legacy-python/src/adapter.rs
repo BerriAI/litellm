@@ -497,7 +497,11 @@ impl LegacyLogging {
         }
         let logger = self.logger()?;
         let billing = self.stream_billing().ok_or(HostError::MissingState)?;
-        if let Some(priced) = self.stream_meter.as_ref().and_then(StreamMeter::settled) {
+        if let Some(priced) = self
+            .stream_meter
+            .as_ref()
+            .and_then(StreamMeter::settled_cost)
+        {
             record_route_cost(py, logger.object(py), Some(priced))?;
         }
         let billed = Streaming::Success.call(

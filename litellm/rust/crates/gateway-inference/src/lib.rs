@@ -216,12 +216,12 @@ pub fn router<H: Host>(gateway: Arc<Gateway<H>>) -> Router {
         ))
         .layer(axum::middleware::from_fn_with_state(
             gateway.clone(),
-            group_usage::told::<H>,
+            group_usage::apply_remaining_usage_headers::<H>,
         ))
         .layer(axum::middleware::from_fn(headers::render_response_headers))
         .layer(axum::middleware::from_fn_with_state(
             gateway.use_x_forwarded_for,
-            record::scoped,
+            record::scope_call_record,
         ))
         .with_state(gateway)
 }

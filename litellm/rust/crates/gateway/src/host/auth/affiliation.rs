@@ -136,7 +136,7 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
 /// sends its caller to Python. The record is taken apart by name, so a column added to it does
 /// not compile here until it is named as read or listed. Whoever makes the Rust app honor a
 /// column takes it off the list in the same change.
-pub(crate) fn unserved(team: &TeamRecord) -> Option<&'static str> {
+pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
     let TeamRecord {
         team_id: _,
         team_alias: _,
@@ -708,7 +708,10 @@ mod tests {
         let team = team(&cached(r#"{"team_id": "squad", "organization_id": "org"}"#)).unwrap();
 
         assert_eq!(
-            (team.row.organization_id.as_deref(), unserved(&team.row)),
+            (
+                team.row.organization_id.as_deref(),
+                unserved_team(&team.row)
+            ),
             (Some("org"), Some("organization_id"))
         );
     }

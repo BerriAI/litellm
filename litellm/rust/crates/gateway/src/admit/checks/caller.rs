@@ -7,7 +7,7 @@ use crate::{
     callbacks::budgets,
     host::{
         RustRows,
-        auth::{unserved, unserved_membership, unserved_org, unserved_project, unserved_user},
+        auth::{unserved_membership, unserved_org, unserved_project, unserved_team, unserved_user},
     },
 };
 
@@ -39,7 +39,7 @@ pub(super) fn caller(
         Ok(caller) => {
             let key_team = || {
                 let project = caller.affiliation.project.as_ref();
-                charged(&caller.affiliation.holder)
+                unserved_key_holder(&caller.affiliation.holder)
                     .or_else(|| {
                         caller.affiliation.org.as_ref().map(|org| {
                             org.as_stored()
@@ -78,7 +78,7 @@ pub(super) fn caller(
 }
 
 /// What keeps a key's holder with Python, if it holds a team or an owner.
-fn charged(holder: &Holder<RustRows>) -> Option<&'static str> {
+fn unserved_key_holder(holder: &Holder<RustRows>) -> Option<&'static str> {
     unserved_held(holder)
         .or_else(|| holder.team().map(|_| "team"))
         .or_else(|| holder.user().map(|_| "user"))
@@ -99,7 +99,7 @@ fn unserved_held(holder: &Holder<RustRows>) -> Option<&'static str> {
 /// holds none. A key's own copy of its team is no row the Rust app reads, so it is never served.
 fn unserved_team_column(team: &Team<RustRows>) -> Option<&'static str> {
     match team {
-        Team::Row(record) => unserved(record),
+        Team::Row(record) => unserved_team(record),
         Team::Unstored(_) => None,
         Team::KeyCopy(_) => Some("team"),
     }
@@ -196,7 +196,7 @@ mod tests {
     fn budgeted_key(max: f64) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Key {
-                key: Key::stored("hash", None).with_budget(budget(max)),
+                key: Key::from_hash("hash", None).with_budget(budget(max)),
                 via: Via::OwnToken,
             },
             affiliation: Affiliation::nobody(),
@@ -245,7 +245,7 @@ mod tests {
     fn key_of(holder: Holder<RustRows>, project: Option<&str>) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Key {
-                key: Key::stored("hash", None),
+                key: Key::from_hash("hash", None),
                 via: Via::OwnToken,
             },
             affiliation: Affiliation {

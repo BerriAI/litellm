@@ -12,7 +12,7 @@ pub(super) struct RustModelInfoHost<'a> {
     pub(super) deployment: &'a Deployment,
 }
 
-fn unmapped(model: &str) -> Error {
+fn unmapped_model_error(model: &str) -> Error {
     Error::ModelInfo {
         exception: "Exception",
         detail: format!("This model isn't mapped yet. model={model}"),
@@ -63,7 +63,7 @@ impl RegistryHost for RustModelInfoHost<'_> {
                     }
                     (Some((row, _)), _, false) => Value::Object(row),
                     (None, true, _) => json!({"failed": true}),
-                    (None, false, _) => return Err(unmapped(model)),
+                    (None, false, _) => return Err(unmapped_model_error(model)),
                 }
             }
             ModelInfoLookup::CostEntry { key, .. } => match self.catalog.lookup(key) {
@@ -72,8 +72,8 @@ impl RegistryHost for RustModelInfoHost<'_> {
             },
             ModelInfoLookup::Provider { model } => {
                 let declared = self.deployment.params.custom_llm_provider.as_deref();
-                let resolved =
-                    get_custom_llm_provider(model, declared).ok_or_else(|| unmapped(model))?;
+                let resolved = get_custom_llm_provider(model, declared)
+                    .ok_or_else(|| unmapped_model_error(model))?;
                 json!([resolved.model, resolved.custom_llm_provider])
             }
             ModelInfoLookup::UserModelInfo => Value::Object(self.deployment.model_info.raw.clone()),
