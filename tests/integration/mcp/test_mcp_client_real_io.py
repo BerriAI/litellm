@@ -1546,24 +1546,24 @@ async def test_upstream_tool_call_propagates_its_own_send_span(
         set_mcp_message_transport_span,
     )
 
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    exporter: Final = InMemorySpanExporter()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    tracer = provider.get_tracer("mcp-test")
+    tracer: Final = provider.get_tracer("mcp-test")
     monkeypatch.setattr(_otel, "_tracer", tracer)
 
     with mcp_peer(transport) as peer, tracer.start_as_current_span("distributed trace", context=OtelContext()) as root:
-        client = MCPClient(peer.url, transport_type=MCPTransport(transport), protocol_version="2025-11-25")
-        root_context = trace.set_span_in_context(root)
-        expected: dict[int, trace.SpanContext | None] = {}
+        client: Final = MCPClient(peer.url, transport_type=MCPTransport(transport), protocol_version="2025-11-25")
+        root_context: Final = trace.set_span_in_context(root)
+        expected: Final[dict[int, trace.SpanContext | None]] = {}
 
         async def call(a: int, session: PersistentMCPSession | None) -> None:
             with tracer.start_as_current_span("message transport", context=root_context) as incoming:
-                token = set_mcp_message_transport_span(incoming)
+                token: Final = set_mcp_message_transport_span(incoming)
                 try:
                     # A stale sibling can share the trace ID while belonging to a different message.
-                    ambient_parent = root_context if session else trace.set_span_in_context(incoming)
-                    ambient_context = baggage.set_baggage("private-key", "private-value", context=ambient_parent)
+                    ambient_parent: Final = root_context if session else trace.set_span_in_context(incoming)
+                    ambient_context: Final = baggage.set_baggage("private-key", "private-value", context=ambient_parent)
                     with tracer.start_as_current_span("ambient", context=ambient_context) as ambient:
                         expected[a] = (incoming if session else ambient).get_span_context()
                         await client.call_tool(
@@ -1575,10 +1575,9 @@ async def test_upstream_tool_call_propagates_its_own_send_span(
                     reset_mcp_message_transport_span(token)
 
         await asyncio.create_task(call(1, None))
-        session = client.open_persistent_session()
+        session: Final = client.open_persistent_session()
         try:
             await asyncio.gather(call(2, session), call(3, session))
-            # With no submitting span, the SDK send must start its own trace.
             with trace.use_span(trace.INVALID_SPAN):
                 expected[4] = None
                 await client.call_tool(
@@ -1590,17 +1589,17 @@ async def test_upstream_tool_call_propagates_its_own_send_span(
             session.close()
             await session.wait_closed()
 
-        calls = tool_calls(peer.drain())
+        calls: Final = tool_calls(peer.drain())
         assert len(calls) == 4
-        finished = {span.context.span_id: span for span in exporter.get_finished_spans()}
+        finished: Final = {span.context.span_id: span for span in exporter.get_finished_spans()}
         for observed in calls:
-            headers = httpx2.Headers(observed["headers"])
-            params = observed["body"]["params"]
+            headers: Final = httpx2.Headers(observed["headers"])
+            params: Final = observed["body"]["params"]
             assert headers["traceparent"] == params["_meta"]["traceparent"]
             assert "baggage" not in headers
-            remote = trace.get_current_span(TraceContextTextMapPropagator().extract(headers)).get_span_context()
-            argument = params["arguments"]["a"]
-            parent = expected.pop(argument)
+            remote: Final = trace.get_current_span(TraceContextTextMapPropagator().extract(headers)).get_span_context()
+            argument: Final = params["arguments"]["a"]
+            parent: Final = expected.pop(argument)
             if argument != 1:
                 assert "baggage" not in params["_meta"]
             if parent is not None:
