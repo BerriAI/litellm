@@ -34,6 +34,8 @@ class _AccountingAlerts(Protocol):
 
 
 _JOB: Final = "accounting_delivery"
+_APPLY_JOB: Final = "accounting_delivery_apply"
+_APPLY_LOCK_TTL_SECONDS: Final = 30
 
 
 def _filled(result: DeliveryBatchResult, batch_size: int) -> bool:
@@ -82,14 +84,25 @@ async def flush_accounting_deliveries(
             )
         return result
 
-    fresh_deadline: Final = time.monotonic() + 5
-    for _ in range(batch_size):
-        if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
-            break
-    retry_deadline: Final = time.monotonic() + 5
-    for _ in range(batch_size):
-        if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
-            break
+    async def deliver() -> None:
+        fresh_deadline: Final = time.monotonic() + 5
+        for _ in range(batch_size):
+            if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
+                break
+        retry_deadline: Final = time.monotonic() + 5
+        for _ in range(batch_size):
+            if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
+                break
+
+    delivering: Final = await writer.pod_lock_manager.acquire_lock(
+        cronjob_id=_APPLY_JOB, ttl=_APPLY_LOCK_TTL_SECONDS, allow_reentrant=False
+    )
+    if delivering is not False:
+        try:
+            await deliver()
+        finally:
+            if delivering:
+                await writer.pod_lock_manager.release_lock(cronjob_id=_APPLY_JOB)
     acquired: Final = await writer.pod_lock_manager.acquire_lock(cronjob_id=_JOB, allow_reentrant=False)
     if acquired is False:
         return
