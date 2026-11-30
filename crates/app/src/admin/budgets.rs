@@ -130,11 +130,26 @@ impl<B: BillingRepo, V: BudgetReadRepo, R: TenancyRepo, C: Clock> BudgetAdmin<B,
     }
 
     /// The current balances of one owner (`spend:read` at the owner).
+    /// The caller's own accounts (`scope=me`): the budgets of its memberships and of the keys it
+    /// owns. Any signed-in user may ask; the rows are the user's own.
+    pub async fn my_balances(
+        &self,
+        actor: &Actor,
+        resource_kind: Option<&str>,
+    ) -> Result<Vec<BalanceRow>, AdminFailure> {
+        let user = acting_user(actor)?;
+        self.reads
+            .current_balances_of_user(user, resource_kind)
+            .await
+            .map_err(super::scope::failure)
+    }
+
     pub async fn balances(
         &self,
         actor: &Actor,
         scope_type: &str,
         scope_id: &str,
+        resource_kind: Option<&str>,
     ) -> Result<Vec<BalanceRow>, AdminFailure> {
         let kind: ScopeKind = scope_type
             .parse()
@@ -142,7 +157,7 @@ impl<B: BillingRepo, V: BudgetReadRepo, R: TenancyRepo, C: Clock> BudgetAdmin<B,
         self.authorized(actor, kind, scope_id, Action::Read(AdminResource::Spend))
             .await?;
         self.reads
-            .current_balances(kind.as_str(), scope_id)
+            .current_balances(kind.as_str(), scope_id, resource_kind)
             .await
             .map_err(super::scope::failure)
     }
@@ -206,6 +221,13 @@ pub trait BudgetFlows: Send + Sync + 'static {
         actor: &Actor,
         scope_type: &str,
         scope_id: &str,
+        resource_kind: Option<&str>,
+    ) -> impl std::future::Future<Output = Result<Vec<BalanceRow>, AdminFailure>> + Send;
+
+    fn my_balances(
+        &self,
+        actor: &Actor,
+        resource_kind: Option<&str>,
     ) -> impl std::future::Future<Output = Result<Vec<BalanceRow>, AdminFailure>> + Send;
 
     fn adjust(
@@ -229,8 +251,17 @@ where
         actor: &Actor,
         scope_type: &str,
         scope_id: &str,
+        resource_kind: Option<&str>,
     ) -> Result<Vec<BalanceRow>, AdminFailure> {
-        BudgetAdmin::balances(self, actor, scope_type, scope_id).await
+        BudgetAdmin::balances(self, actor, scope_type, scope_id, resource_kind).await
+    }
+
+    async fn my_balances(
+        &self,
+        actor: &Actor,
+        resource_kind: Option<&str>,
+    ) -> Result<Vec<BalanceRow>, AdminFailure> {
+        BudgetAdmin::my_balances(self, actor, resource_kind).await
     }
 
     async fn adjust(

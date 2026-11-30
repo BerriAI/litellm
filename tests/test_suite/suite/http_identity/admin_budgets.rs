@@ -136,3 +136,80 @@ async fn org_admin_adjusts_only_own_org_and_a_plain_member_cannot() {
         StatusCode::FORBIDDEN
     );
 }
+
+#[tokio::test]
+async fn scope_me_lists_only_the_callers_own_accounts_and_resource_kind_filters() {
+    let rig = AdminRig::new("budgets_scope_me").await;
+    rig.bootstrap().await;
+    let alice = rig.browser_with("alice@example.test", None, false).await;
+    // A team account is nobody's "own"; the user's own accounts are those of its memberships and keys.
+    account(&rig).await;
+    let own = alice
+        .get("/admin/v1/budget-balances?scope=me")
+        .send(&rig.app)
+        .await;
+    assert_eq!(own.status(), StatusCode::OK);
+    assert!(body_json(own).await["items"].as_array().unwrap().is_empty());
+    let membership = sqlx::query_scalar::<_, uuid::Uuid>(
+        "INSERT INTO memberships (id, user_id, org_id, team_id, role)
+         SELECT $1, u.id, $2, $3, 'member' FROM users u WHERE u.email = 'alice@example.test' RETURNING id",
+    )
+    .bind(uuid::Uuid::from_u128(Ulid::new().0))
+    .bind(litellm_infra_postgres::ids::to_uuid(rig.base.org.ulid()))
+    .bind(litellm_infra_postgres::ids::to_uuid(rig.base.team.ulid()))
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    let mine = ulid::Ulid::from_bytes(*membership.as_bytes()).to_string();
+    sqlx::query(
+        "INSERT INTO budget_accounts (id, scope_kind, scope_id, period_type, period_start, hard_limit, policy_version)
+         VALUES ($1, 'membership', $2, 'month', date_trunc('month', now() AT TIME ZONE 'UTC')::date, 5.00, 1)",
+    )
+    .bind(uuid::Uuid::from_u128(Ulid::new().0))
+    .bind(&mine)
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    let rows = body_json(
+        alice
+            .get("/admin/v1/budget-balances?scope=me")
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    let items = rows["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["scope_type"], "membership");
+    assert_eq!(items[0]["scope_id"], mine);
+    // Another user sees none of it.
+    let bob = rig.browser_with("bob@example.test", None, false).await;
+    let theirs = body_json(
+        bob.get("/admin/v1/budget-balances?scope=me")
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert!(theirs["items"].as_array().unwrap().is_empty());
+    // resource_kind: "-" keeps the owner's own budget, another kind keeps none of these.
+    let own_budget = body_json(
+        alice
+            .get("/admin/v1/budget-balances?scope=me&resource_kind=-")
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(own_budget["items"].as_array().unwrap().len(), 1);
+    let model_only = body_json(
+        alice
+            .get("/admin/v1/budget-balances?scope=me&resource_kind=model_group")
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert!(model_only["items"].as_array().unwrap().is_empty());
+    let bad = alice
+        .get("/admin/v1/budget-balances?scope=everyone")
+        .send(&rig.app)
+        .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
