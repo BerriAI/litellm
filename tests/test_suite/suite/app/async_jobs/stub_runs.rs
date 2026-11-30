@@ -55,6 +55,8 @@ pub(crate) struct StubRuns {
     pub(crate) run_submits: Mutex<Vec<(String, assistants::CreateRunRequest)>>,
     pub(crate) output_submits: Mutex<Vec<(String, String, assistants::SubmitToolOutputsRequest)>>,
     pub(crate) output_refuse: Mutex<Option<UpstreamError>>,
+    /// The failure the next request to cancel a run answers with (taken once).
+    pub(crate) cancel_refuse: Mutex<Option<UpstreamError>>,
     /// The scripts of the next streamed runs, and of the next streamed continuations.
     pub(crate) run_streams: Mutex<VecDeque<RunScript>>,
     pub(crate) tool_streams: Mutex<VecDeque<RunScript>>,
@@ -88,6 +90,7 @@ impl Default for StubRuns {
             run_submits: Mutex::default(),
             output_submits: Mutex::default(),
             output_refuse: Mutex::default(),
+            cancel_refuse: Mutex::default(),
             run_streams: Mutex::default(),
             tool_streams: Mutex::default(),
             stream_runs: Mutex::default(),
@@ -494,6 +497,9 @@ impl AssistantsProvider for StubRuns {
         _: &'a ResolvedCredentials,
         _: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, CancelAck> {
+        if let Some(error) = locked(&self.cancel_refuse).take() {
+            return Box::pin(ready(Err(error)));
+        }
         self.cancels.fetch_add(1, Ordering::SeqCst);
         Box::pin(ready(Ok(CancelAck::Accepted)))
     }

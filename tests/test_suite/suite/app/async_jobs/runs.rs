@@ -2153,6 +2153,21 @@ async fn streamed_run_is_never_hedged() {
     .await;
 }
 
+/// The row of a run whose stream was cut, once the hand-over has committed and the client's
+/// request to stop it has been recorded.
+async fn cut_run_row(r: &Runs, id: &str) -> AsyncJobRow {
+    let mut row = r.row(id).await;
+    for _ in 0..100 {
+        if row.cancel_requested_at.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        row = r.row(id).await;
+    }
+    assert!(row.cancel_requested_at.is_some(), "the stop is requested");
+    row
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn streamed_run_whose_client_leaves_stays_open_and_settles_from_the_providers_final_usage() {
@@ -2173,17 +2188,10 @@ async fn streamed_run_whose_client_leaves_stays_open_and_settles_from_the_provid
         }
         let id = run_id_in(&seen);
         drop(body);
-        let mut row = r.row(&id).await;
-        for _ in 0..100 {
-            if row.state == AsyncJobState::Cancelling {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            row = r.row(&id).await;
-        }
+        let row = cut_run_row(&r, &id).await;
         assert_eq!(
             row.state,
-            AsyncJobState::Cancelling,
+            AsyncJobState::AwaitingInput,
             "a cut run stays open until the provider says how it ended"
         );
         assert_eq!(
@@ -2210,6 +2218,73 @@ async fn streamed_run_whose_client_leaves_stays_open_and_settles_from_the_provid
             "the provider's final usage settles the cut run"
         );
         assert!(r.w.settled_amount(done.operation).await.unwrap_or_default() > Decimal::ZERO);
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn streamed_run_whose_cancel_fails_stays_open_and_the_next_poll_retries_it() {
+    bounded(async {
+        let r = runs_world("run_stream_cancel_fails", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        r.stub.stream_hangs.store(true, Ordering::SeqCst);
+        let mut script = script("completed", Some((10, 5)));
+        script.truncate(2);
+        locked(&r.stub.run_streams).push_back(script);
+        let response = streamed(&r, &owner, (&thread, &assistant)).await.unwrap();
+        let mut body = stream_of(response);
+        let mut seen = String::new();
+        while !seen.contains("hello") {
+            let frame = body.next().await.expect("the stream goes on");
+            seen.push_str(&String::from_utf8_lossy(&frame));
+        }
+        let id = run_id_in(&seen);
+        drop(body);
+        let row = cut_run_row(&r, &id).await;
+        let failing = UpstreamError {
+            class: UpstreamErrorClass::Server,
+            status: Some(500),
+            provider_code: None,
+            retry_after: None,
+            sent: true,
+        };
+        *locked(&r.stub.cancel_refuse) = Some(failing);
+        locked(&r.stub.run_polls).push_back(run("in_progress", None));
+        r.drive(&id).await;
+        let open = r.row(&id).await;
+        assert_ne!(
+            open.state,
+            AsyncJobState::Finished,
+            "a failed cancel closes nothing"
+        );
+        assert_eq!(r.spend_events(row.operation).await, 0, "nothing is settled");
+        assert!(
+            r.reserved(&id).await > Decimal::ZERO,
+            "the reservation is kept"
+        );
+        assert_eq!(
+            r.stub.cancels.load(Ordering::SeqCst),
+            0,
+            "the cancel did not go through"
+        );
+        locked(&r.stub.run_polls).push_back(run("cancelled", Some((12, 6))));
+        r.drive(&id).await;
+        assert_eq!(
+            r.stub.cancels.load(Ordering::SeqCst),
+            1,
+            "the next poll retries the cancel"
+        );
+        let done = r.row(&id).await;
+        assert_eq!(done.state, AsyncJobState::Finished);
+        assert_eq!(r.spend_events(done.operation).await, 1);
+        assert_eq!(
+            r.basis_of(done.operation).await.as_deref(),
+            Some("authoritative"),
+            "the provider's final usage settles the run"
+        );
         r.w.close().await;
     })
     .await;
