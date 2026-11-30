@@ -1738,7 +1738,7 @@ class PrometheusLogger(CustomLogger):
         started_at: Final = info.get("start_time")
         if started_at is not None and llm_call_started_at is not None:
             return started_at < llm_call_started_at
-        return PrometheusLogger._guardrail_mode_values(info) == {GuardrailEventHooks.pre_call.value}
+        return PrometheusLogger._guardrail_mode_values(info) == frozenset((GuardrailEventHooks.pre_call.value,))
 
     @staticmethod
     def _get_guardrail_overhead_seconds(
