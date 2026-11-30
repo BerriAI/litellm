@@ -140,6 +140,10 @@ mod gate {
             .collect()
     }
 
+    fn crates() -> PathBuf {
+        workspace_root().join("crates")
+    }
+
     fn catalog() -> PathBuf {
         workspace_root().join(CATALOG)
     }
@@ -191,6 +195,7 @@ mod gate {
             terms: vec![("success", floor)],
             open: Vec::new(),
             pairs: Vec::new(),
+            unresolved: Vec::new(),
         }
     }
 
@@ -326,6 +331,7 @@ mod gate {
             terms,
             open,
             pairs: Vec::new(),
+            unresolved: Vec::new(),
         };
         assert_eq!(floor.floor(), None);
     }
@@ -337,6 +343,7 @@ mod gate {
             &design,
             &a1(),
             &catalog(),
+            &crates(),
             &empty_fixtures("replay_gate_nmin_design"),
         )
         .unwrap();
@@ -361,15 +368,12 @@ mod gate {
         .into_iter()
         .collect();
         for (provider, _, minimum) in &floor.pairs {
-            assert_eq!(
-                *minimum,
-                if samples.contains(provider.as_str()) {
-                    10
-                } else {
-                    3
-                },
-                "{provider}"
-            );
+            let base = if samples.contains(provider.as_str()) {
+                10
+            } else {
+                3
+            };
+            assert!(*minimum == base || *minimum == 2 * base, "{provider}");
         }
         let region: Vec<&str> = design
             .lines()
@@ -389,8 +393,9 @@ mod gate {
                 .1,
             0
         );
-        assert_eq!(floor.floor(), None);
-        assert_eq!(floor.open.len(), 4);
+        assert!(!floor.open.contains(&OpenInput::StreamModes));
+        assert!(!floor.open.contains(&OpenInput::TokenMeteredFamilies));
+        assert!(!floor.open.contains(&OpenInput::GatewayErrorRows));
     }
 
     #[test]
@@ -406,6 +411,7 @@ mod gate {
             &design(),
             &rows,
             &catalog(),
+            &crates(),
             &empty_fixtures("replay_gate_nmin_na"),
         )
         .unwrap();
@@ -445,7 +451,7 @@ mod gate {
             format!("{{\"model\":\"{model}\"}}"),
         )
         .unwrap();
-        let floor = n_min(&design(), &a1(), &catalog(), &fixtures).unwrap();
+        let floor = n_min(&design(), &a1(), &catalog(), &crates(), &fixtures).unwrap();
         let tiers = floor
             .terms
             .iter()
@@ -562,7 +568,7 @@ mod gate {
     fn empty_fixtures_directory_reports_every_cell_missing() {
         let fixtures = empty_fixtures("replay_gate_empty");
         let a1 = a1();
-        let floor = n_min(&design(), &a1, &catalog(), &fixtures).unwrap();
+        let floor = n_min(&design(), &a1, &catalog(), &crates(), &fixtures).unwrap();
         assert!(!floor.pairs.is_empty());
         let mut fixture = Fixture::new("replay_gate_empty_check");
         fixture.manifests = load_manifests(&fixtures).unwrap();
@@ -624,5 +630,276 @@ mod gate {
             "source_tip = \"a\"\nenvironment = \"e\"\ndate = \"2026-11-20\"\nsurprise = 1\n",
         );
         assert!(load_rehearsal(&unknown).is_err());
+    }
+}
+
+mod derivation {
+    use std::path::{Path, PathBuf};
+
+    use ::xtask::parity::rows::{Row, RowId, RowStatus, extract_a1_a2};
+    use ::xtask::replay_gate::{NMin, OpenInput, n_min};
+    use litellm_test_suite::{dist_dir, workspace_root};
+
+    const DESIGN: &str = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md";
+
+    fn design() -> String {
+        std::fs::read_to_string(workspace_root().join(DESIGN)).unwrap()
+    }
+
+    fn provider_row(provider: &str, endpoints: &[&str]) -> Row {
+        Row {
+            id: RowId(format!("A1:{provider}")),
+            status: (RowStatus::InProgress, None),
+            reason_cell: None,
+            enterprise: false,
+            credentials_ready: Some(false),
+            marker: false,
+            endpoints: endpoints.iter().map(|e| (*e).to_owned()).collect(),
+        }
+    }
+
+    fn workdir(case: &str) -> PathBuf {
+        dist_dir(case).unwrap().join("work")
+    }
+
+    fn write(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn term(floor: &NMin, name: &str) -> u64 {
+        floor.terms.iter().find(|(n, _)| *n == name).unwrap().1
+    }
+
+    /// Two priced chat meters (a batch variant, a tier and a zero price must not count) and one
+    /// embedding meter for provider `acme`.
+    const CATALOG: &str = r#"{
+        "acme-chat": {"litellm_provider":"acme","mode":"chat","input_cost_per_token":1e-6,
+            "output_cost_per_token":2e-6,"input_cost_per_token_batches":5e-7,
+            "input_cost_per_token_above_200k_tokens":3e-6,"cache_read_input_token_cost":0.0},
+        "acme-embed": {"litellm_provider":"acme","mode":"embedding","input_cost_per_token":1e-7}
+    }"#;
+
+    fn run_cells(case: &str, endpoints: &[&str], spec: Option<&str>) -> NMin {
+        let dir = workdir(case);
+        write(&dir.join("catalog.json"), CATALOG);
+        let crates = dir.join("crates");
+        std::fs::create_dir_all(&crates).unwrap();
+        if let Some(spec) = spec {
+            write(&crates.join("infra-providers-x/specs/acme.toml"), spec);
+        }
+        let fixtures = dir.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        n_min(
+            &design(),
+            &[provider_row("acme", endpoints)],
+            &dir.join("catalog.json"),
+            &crates,
+            &fixtures,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn family_facts_follow_design_table_a() {
+        let floor = run_cells("derive_families", &["chat", "emb", "ct"], None);
+        // chat has both modes at 3, emb and ct one mode each.
+        assert_eq!(term(&floor, "success"), 6 + 3 + 3);
+        assert_eq!(term(&floor, "stream_truncation"), 2);
+        // chat has the input and output meters, emb one, ct is not billed.
+        assert_eq!(term(&floor, "meter_coverage"), 2 + 1);
+        // chat and emb are token-metered, ct is not.
+        assert_eq!(term(&floor, "context_window_errors"), 2);
+        assert_eq!(term(&floor, "required_errors"), 9);
+        assert!(floor.open.is_empty(), "{:?}", floor.unresolved);
+        assert!(floor.floor().is_some());
+    }
+
+    #[test]
+    fn a_spec_that_declares_no_stream_removes_the_stream_mode() {
+        let spec = "id = \"acme\"\n[protocols.chat]\nstream = false\n";
+        let floor = run_cells("derive_spec_no_stream", &["chat"], Some(spec));
+        assert_eq!(term(&floor, "success"), 3);
+        assert_eq!(term(&floor, "stream_truncation"), 0);
+        let streaming = "id = \"acme\"\n[protocols.chat]\nstream = true\n";
+        let floor = run_cells("derive_spec_stream", &["chat"], Some(streaming));
+        assert_eq!(term(&floor, "success"), 6);
+        assert_eq!(term(&floor, "stream_truncation"), 2);
+    }
+
+    #[test]
+    fn a_family_without_catalog_prices_leaves_the_meter_input_unresolved() {
+        let floor = run_cells("derive_no_prices", &["rerank"], None);
+        assert_eq!(floor.floor(), None);
+        assert!(
+            floor
+                .unresolved
+                .iter()
+                .any(|u| u.starts_with("acme/rerank: priced meters"))
+        );
+    }
+
+    #[test]
+    fn gateway_error_rows_are_the_design_6_5_rows_a_call_can_hit() {
+        let design = design();
+        let table: Vec<&str> = design
+            .lines()
+            .skip_while(|line| !line.starts_with("### 6.5 "))
+            .skip_while(|line| !line.starts_with('|'))
+            .take_while(|line| line.starts_with('|'))
+            .skip(2)
+            .collect();
+        let excluded = table
+            .iter()
+            .filter(|line| {
+                let name = line.trim_start_matches('|').trim();
+                name.starts_with("IdempotencyMismatch") || name.starts_with("Upstream")
+            })
+            .count();
+        assert_eq!(excluded, 2);
+        let floor = run_cells("derive_error_rows", &["chat"], None);
+        assert_eq!(
+            term(&floor, "gateway_errors"),
+            2 * (table.len() - excluded) as u64
+        );
+    }
+
+    #[test]
+    fn the_real_repository_resolves_modes_token_metering_and_error_rows() {
+        let root = workspace_root();
+        let design = design();
+        let a1 = extract_a1_a2(&design).unwrap().rows;
+        let fixtures = dist_dir("derive_real").unwrap().join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let floor = n_min(
+            &design,
+            &a1,
+            &root.join("crates/infra-catalog/data/model_prices_and_context_window.json"),
+            &root.join("crates"),
+            &fixtures,
+        )
+        .unwrap();
+        assert!(!floor.open.contains(&OpenInput::StreamModes));
+        assert!(!floor.open.contains(&OpenInput::TokenMeteredFamilies));
+        assert!(!floor.open.contains(&OpenInput::GatewayErrorRows));
+        assert!(floor.pairs.iter().all(|(_, _, minimum)| *minimum >= 3));
+    }
+}
+
+mod rehearsal {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use ::xtask::parity::results::{Run, TestOutcome};
+    use ::xtask::parity::rows::{Row, RowId, RowStatus};
+    use ::xtask::replay_gate::{
+        Rehearsal, RehearsalFamily, ReplayRule, check_rehearsal, required_rehearsal_pairs,
+    };
+
+    fn row(provider: &str, endpoints: &[&str], status: RowStatus) -> Row {
+        Row {
+            id: RowId(format!("A1:{provider}")),
+            status: (status, None),
+            reason_cell: None,
+            enterprise: false,
+            credentials_ready: Some(false),
+            marker: false,
+            endpoints: endpoints.iter().map(|e| (*e).to_owned()).collect(),
+        }
+    }
+
+    fn pair(family: &str, provider: &str) -> BTreeSet<(String, String)> {
+        BTreeSet::from([(family.to_owned(), provider.to_owned())])
+    }
+
+    fn record(steps: &[&str], tests: &[&str]) -> Rehearsal {
+        Rehearsal {
+            source_tip: "abc".to_owned(),
+            environment: "staging".to_owned(),
+            date: jiff::civil::date(2026, 11, 20),
+            families: vec![RehearsalFamily {
+                family: "files".to_owned(),
+                provider: "openai".to_owned(),
+                lifecycle_steps: steps.iter().map(|s| (*s).to_owned()).collect(),
+                test_ids: tests.iter().map(|t| (*t).to_owned()).collect(),
+            }],
+        }
+    }
+
+    fn run(outcome: TestOutcome) -> Run {
+        Run {
+            listed: BTreeSet::new(),
+            outcomes: BTreeMap::from([("e2e::files".to_owned(), outcome)]),
+            skipped: Vec::new(),
+        }
+    }
+
+    const FULL: [&str; 7] = ["create", "use", "query", "poll", "cancel", "expire", "x"];
+
+    #[test]
+    fn required_pairs_are_the_stateful_native_endpoints_of_applicable_rows() {
+        let rows = vec![
+            row("openai", &["chat", "files", "batch"], RowStatus::InProgress),
+            row("gone", &["files"], RowStatus::NotApplicable),
+            row("acme", &["chat"], RowStatus::InProgress),
+        ];
+        let pairs = required_rehearsal_pairs(&rows);
+        assert_eq!(
+            pairs,
+            BTreeSet::from([
+                ("files".to_owned(), "openai".to_owned()),
+                ("batch".to_owned(), "openai".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn rehearsal_with_a_missing_lifecycle_step_fails() {
+        let complete = record(&FULL, &["e2e::files"]);
+        assert!(
+            check_rehearsal(
+                &complete,
+                &pair("files", "openai"),
+                Some(&run(TestOutcome::Ok))
+            )
+            .is_empty()
+        );
+        let no_cancel = record(
+            &["create", "use", "query", "poll", "expire"],
+            &["e2e::files"],
+        );
+        let findings = check_rehearsal(
+            &no_cancel,
+            &pair("files", "openai"),
+            Some(&run(TestOutcome::Ok)),
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, ReplayRule::RehearsalStepMissing);
+    }
+
+    #[test]
+    fn rehearsal_for_a_family_without_a_provider_pair_is_incomplete() {
+        let complete = record(&FULL, &["e2e::files"]);
+        let findings = check_rehearsal(
+            &complete,
+            &pair("files", "azure"),
+            Some(&run(TestOutcome::Ok)),
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, ReplayRule::RehearsalPairMissing);
+        assert_eq!(findings[0].subject, "files/azure");
+    }
+
+    #[test]
+    fn rehearsal_test_ids_must_be_ok_in_the_record_mode_run() {
+        let complete = record(&FULL, &["e2e::files"]);
+        for failing in [
+            Some(run(TestOutcome::Failed)),
+            Some(run(TestOutcome::Ignored)),
+            None,
+        ] {
+            let findings = check_rehearsal(&complete, &pair("files", "openai"), failing.as_ref());
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].rule, ReplayRule::RehearsalTestNotOk);
+        }
     }
 }

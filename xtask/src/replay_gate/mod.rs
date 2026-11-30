@@ -15,13 +15,6 @@ use crate::parity::rows::{Row, RowStatus};
 use crate::repo::{git_text, tip_valid};
 use manifest::Manifest;
 
-/// The appendix A.1 endpoint abbreviations of the Call-shape families that offline replay covers
-/// (adr_010 section 2).
-pub const CALL_SHAPE_ENDPOINTS: [&str; 17] = [
-    "chat", "msg", "resp", "tc", "emb", "img", "imgedit", "imgvar", "stt", "tts", "rerank", "ocr",
-    "search", "mod", "gc", "int", "ct",
-];
-
 const SAMPLE_PROVIDER_MIN: u64 = 10;
 const OTHER_PROVIDER_MIN: u64 = 3;
 const STREAM_TRUNCATIONS_PER_STREAM_CELL: u64 = 2;
@@ -91,6 +84,8 @@ pub struct NMin {
     pub terms: Vec<(&'static str, u64)>,
     pub open: Vec<OpenInput>,
     pub pairs: Vec<(String, String, u64)>,
+    /// `provider/family: input` for every cell whose input has no source.
+    pub unresolved: Vec<String>,
 }
 
 impl NMin {
@@ -102,11 +97,17 @@ impl NMin {
     }
 
     fn open_text(&self) -> String {
-        self.open
+        let cells = self.unresolved.len();
+        let inputs = self
+            .open
             .iter()
             .map(|input| input.describe())
             .collect::<Vec<_>>()
-            .join("; ")
+            .join("; ");
+        format!(
+            "{inputs} ({cells} unresolved cell inputs, first: {:?})",
+            self.unresolved.first()
+        )
     }
 }
 
@@ -349,7 +350,201 @@ fn tier_pairs(catalog: &Path, fixtures: &Path) -> Result<u64, XtaskError> {
     Ok(pairs.len() as u64)
 }
 
-fn cells_of(a1: &[Row], samples: &BTreeSet<String>) -> Vec<CellFacts> {
+/// What design section 8.18.3 table A says about a Call-shape family: whether it has a stream
+/// mode (column 流式), whether its primary metering unit is tokens (column 计量单位, which decides
+/// the `context_window` error class) and which catalog `mode` values carry its prices.
+struct FamilyDesign {
+    abbreviation: &'static str,
+    stream: bool,
+    token_metered: bool,
+    /// `None`: the family is not billed (countTokens), so it has no priced meter.
+    catalog_modes: Option<&'static [&'static str]>,
+    /// The `[protocols.*]` key of a provider spec that can switch the stream mode off.
+    spec_protocol: Option<&'static str>,
+}
+
+const FAMILIES: [FamilyDesign; 17] = [
+    family("chat", true, true, Some(&["chat"]), Some("chat")),
+    family("msg", true, true, Some(&["chat"]), Some("messages")),
+    family(
+        "resp",
+        true,
+        true,
+        Some(&["responses", "chat"]),
+        Some("responses"),
+    ),
+    family(
+        "tc",
+        true,
+        true,
+        Some(&["completion", "chat"]),
+        Some("text_completion"),
+    ),
+    family("emb", false, true, Some(&["embedding"]), None),
+    family("img", true, false, Some(&["image_generation"]), None),
+    family(
+        "imgedit",
+        true,
+        false,
+        Some(&["image_edit", "image_generation"]),
+        None,
+    ),
+    family("imgvar", false, false, Some(&["image_generation"]), None),
+    family("stt", true, false, Some(&["audio_transcription"]), None),
+    family("tts", true, false, Some(&["audio_speech"]), None),
+    family("rerank", false, false, Some(&["rerank"]), None),
+    family("ocr", false, false, Some(&["ocr"]), None),
+    family("search", false, false, Some(&["search"]), None),
+    family("mod", false, true, Some(&["moderation"]), None),
+    family("gc", true, true, Some(&["chat"]), None),
+    family("int", true, true, Some(&["chat"]), None),
+    family("ct", false, false, None, None),
+];
+
+const fn family(
+    abbreviation: &'static str,
+    stream: bool,
+    token_metered: bool,
+    catalog_modes: Option<&'static [&'static str]>,
+    spec_protocol: Option<&'static str>,
+) -> FamilyDesign {
+    FamilyDesign {
+        abbreviation,
+        stream,
+        token_metered,
+        catalog_modes,
+        spec_protocol,
+    }
+}
+
+/// Rows of the design 6.5 mapping table that a Call request cannot hit as a gateway-originated
+/// error: `IdempotencyMismatch` belongs to the admin API (design 8.11 idempotency keys) and
+/// `Upstream` is not gateway-originated (it is covered by the upstream error classes).
+const NON_CALL_ERROR_ROWS: [&str; 2] = ["IdempotencyMismatch", "Upstream"];
+
+/// Number of design 6.5 error-mapping rows a Call request can hit.
+fn gateway_error_rows(design: &str) -> Result<u64, XtaskError> {
+    let rows = table_rows_after(design, "### 6.5 ");
+    let hit = rows
+        .iter()
+        .filter(|cells| {
+            cells.first().is_some_and(|name| {
+                !NON_CALL_ERROR_ROWS
+                    .iter()
+                    .any(|skip| name.starts_with(skip))
+            })
+        })
+        .count();
+    if rows.is_empty() || hit == 0 {
+        return Err(design_error("section 6.5 has no error mapping table"));
+    }
+    Ok(hit as u64)
+}
+
+/// `(provider id, spec protocol)` pairs whose provider spec declares `stream = false`, read from
+/// every `crates/infra-providers-*/specs/*.toml`.
+fn spec_stream_flags(crates: &Path) -> Result<BTreeMap<(String, String), bool>, XtaskError> {
+    let mut flags = BTreeMap::new();
+    for crate_dir in subdirs(crates)? {
+        if !file_name(&crate_dir).starts_with("infra-providers-") {
+            continue;
+        }
+        let specs = crate_dir.join("specs");
+        if !specs.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&specs)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "toml") {
+                continue;
+            }
+            let spec: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)
+                .map_err(|err| XtaskError::Replay(format!("{}: {err}", path.display())))?;
+            let Some(id) = spec.get("id").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let Some(protocols) = spec.get("protocols").and_then(toml::Value::as_table) else {
+                continue;
+            };
+            for (name, protocol) in protocols {
+                if let Some(stream) = protocol.get("stream").and_then(toml::Value::as_bool) {
+                    flags.insert((id.to_owned(), name.clone()), stream);
+                }
+            }
+        }
+    }
+    Ok(flags)
+}
+
+/// The base of a catalog price field: tier, batch, flex, priority and balanced variants of a field
+/// are the same meter.
+fn meter_base(key: &str) -> String {
+    let cut = key.split("_above_").next().unwrap_or(key);
+    for suffix in ["_batches", "_priority", "_flex", "_balanced"] {
+        if let Some(base) = cut.strip_suffix(suffix) {
+            return base.to_owned();
+        }
+    }
+    cut.to_owned()
+}
+
+fn is_price_field(key: &str, value: &serde_json::Value) -> bool {
+    let priced = match value {
+        serde_json::Value::Number(number) => number.as_f64().is_some_and(|n| n > 0.0),
+        serde_json::Value::Object(map) => !map.is_empty(),
+        _ => false,
+    };
+    priced && (key.contains("cost") || key.contains("price"))
+}
+
+type MeterMap = BTreeMap<(String, String), BTreeSet<String>>;
+
+/// `(litellm_provider, catalog mode)` to the distinct priced meters of the pinned catalog.
+fn catalog_meters(catalog: &Path) -> Result<MeterMap, XtaskError> {
+    let document: serde_json::Value = serde_json::from_slice(&std::fs::read(catalog)?)?;
+    let entries = document
+        .as_object()
+        .ok_or_else(|| XtaskError::Replay("the pinned catalog is not a JSON object".to_owned()))?;
+    let mut meters: MeterMap = BTreeMap::new();
+    for entry in entries.values() {
+        let (Some(provider), Some(mode)) = (
+            entry
+                .get("litellm_provider")
+                .and_then(serde_json::Value::as_str),
+            entry.get("mode").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        for (key, value) in entry.as_object().into_iter().flatten() {
+            if is_price_field(key, value) {
+                meters
+                    .entry((provider.to_owned(), mode.to_owned()))
+                    .or_default()
+                    .insert(meter_base(key));
+            }
+        }
+    }
+    Ok(meters)
+}
+
+fn cell_meters(design: &FamilyDesign, provider: &str, meters: &MeterMap) -> Option<u64> {
+    let Some(modes) = design.catalog_modes else {
+        return Some(0);
+    };
+    let union: BTreeSet<&String> = modes
+        .iter()
+        .filter_map(|mode| meters.get(&(provider.to_owned(), (*mode).to_owned())))
+        .flatten()
+        .collect();
+    (!union.is_empty()).then_some(union.len() as u64)
+}
+
+fn cells_of(
+    a1: &[Row],
+    samples: &BTreeSet<String>,
+    streams: &BTreeMap<(String, String), bool>,
+    meters: &MeterMap,
+) -> Vec<CellFacts> {
     let mut cells = Vec::new();
     for row in a1 {
         let Some(provider) = row.id.0.strip_prefix("A1:") else {
@@ -359,34 +554,67 @@ fn cells_of(a1: &[Row], samples: &BTreeSet<String>) -> Vec<CellFacts> {
             continue;
         }
         for endpoint in &row.endpoints {
-            if CALL_SHAPE_ENDPOINTS.contains(&endpoint.as_str()) {
-                cells.push(CellFacts {
-                    provider: provider.to_owned(),
-                    family: endpoint.clone(),
-                    sample_provider: samples.contains(provider),
-                    modes: None,
-                    meters: None,
-                    token_metered: None,
-                });
-            }
+            let Some(design) = FAMILIES.iter().find(|f| f.abbreviation == endpoint) else {
+                continue;
+            };
+            let spec_stream = design
+                .spec_protocol
+                .and_then(|name| streams.get(&(provider.to_owned(), name.to_owned())))
+                .copied();
+            cells.push(CellFacts {
+                provider: provider.to_owned(),
+                family: endpoint.clone(),
+                sample_provider: samples.contains(provider),
+                modes: Some((true, design.stream && spec_stream.unwrap_or(true))),
+                meters: cell_meters(design, provider, meters),
+                token_metered: Some(design.token_metered),
+            });
         }
     }
     cells
 }
 
-/// Computes `N_min` from appendix A.1, the pinned catalog and the recordings directory. The design
-/// supplies the sample providers (7.3.8) and the bridge tables (7.5.3).
+fn unresolved_cells(cells: &[CellFacts]) -> Vec<String> {
+    let mut out = Vec::new();
+    for cell in cells {
+        if cell.modes.is_none() {
+            out.push(format!("{}/{}: modes", cell.provider, cell.family));
+        }
+        if cell.meters.is_none() {
+            out.push(format!(
+                "{}/{}: priced meters (no catalog entry for the provider and mode)",
+                cell.provider, cell.family
+            ));
+        }
+        if cell.token_metered.is_none() {
+            out.push(format!("{}/{}: token metering", cell.provider, cell.family));
+        }
+    }
+    out
+}
+
+/// Computes `N_min` from appendix A.1, the pinned catalog, the provider specs under `crates` and
+/// the recordings directory. The design supplies the sample providers (7.3.8), the family table
+/// (8.18.3 table A), the error table (6.5) and the bridge tables (7.5.3).
 pub fn n_min(
     design: &str,
     a1: &[Row],
     catalog: &Path,
+    crates: &Path,
     fixtures: &Path,
 ) -> Result<NMin, XtaskError> {
     let samples = sample_providers(design)?;
+    let cells = cells_of(
+        a1,
+        &samples,
+        &spec_stream_flags(crates)?,
+        &catalog_meters(catalog)?,
+    );
+    let unresolved = unresolved_cells(&cells);
     let scope = Scope {
-        cells: cells_of(a1, &samples),
+        cells,
         tiers: tier_pairs(catalog, fixtures)?,
-        gateway_error_rows: None,
+        gateway_error_rows: Some(gateway_error_rows(design)?),
         bridge_lossy_rows: bridge_lossy_rows(design)?,
     };
     let (terms, open) = evaluate_scope(&scope);
@@ -394,14 +622,22 @@ pub fn n_min(
         .cells
         .iter()
         .map(|cell| {
+            let modes = cell.modes.map_or(1, |(non_stream, stream)| {
+                (u64::from(non_stream) + u64::from(stream)).max(1)
+            });
             (
                 cell.provider.clone(),
                 cell.family.clone(),
-                success_minimum(cell),
+                modes * success_minimum(cell),
             )
         })
         .collect();
-    Ok(NMin { terms, open, pairs })
+    Ok(NMin {
+        terms,
+        open,
+        pairs,
+        unresolved,
+    })
 }
 
 /// One entry of `replay_results.json`.
@@ -470,6 +706,9 @@ pub enum ReplayRule {
     NMinUnresolved,
     BelowNMin,
     RehearsalTipInvalid,
+    RehearsalPairMissing,
+    RehearsalStepMissing,
+    RehearsalTestNotOk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -682,11 +921,15 @@ pub fn load_manifests(fixtures: &Path) -> Result<Vec<Manifest>, XtaskError> {
 }
 
 const DESIGN_PATH: &str = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md";
+const CRATES_PATH: &str = "crates";
 const CATALOG_PATH: &str = "crates/infra-catalog/data/model_prices_and_context_window.json";
 
 /// Arguments of `xtask replay-gate`; relative paths are taken as given.
 #[derive(Debug, Clone)]
 pub struct RunArgs {
+    /// Directory with `list.txt` and `run.txt` of the `record` mode run of the rehearsal; without it
+    /// no rehearsal test id counts as green.
+    pub record_run: Option<PathBuf>,
     pub fixtures: PathBuf,
     pub results: PathBuf,
     pub as_of: Timestamp,
@@ -702,7 +945,21 @@ pub fn run(args: &RunArgs) -> Result<(NMin, Vec<ReplayFinding>), XtaskError> {
     let manifests = load_manifests(&args.fixtures)?;
     let results = load_results(&args.results)?;
     let rehearsal = load_rehearsal(&args.rehearsal)?;
-    let floor = n_min(&design, &a1, &args.root.join(CATALOG_PATH), &args.fixtures)?;
+    let run = match &args.record_run {
+        Some(dir) => Some(crate::parity::results::load(
+            &dir.join("list.txt"),
+            &dir.join("run.txt"),
+            None,
+        )?),
+        None => None,
+    };
+    let floor = n_min(
+        &design,
+        &a1,
+        &args.root.join(CATALOG_PATH),
+        &args.root.join(CRATES_PATH),
+        &args.fixtures,
+    )?;
     let findings = check(&CheckInputs {
         manifests: &manifests,
         results: &results,
@@ -713,5 +970,99 @@ pub fn run(args: &RunArgs) -> Result<(NMin, Vec<ReplayFinding>), XtaskError> {
         rehearsal_source_tip: &rehearsal.source_tip,
         root: &args.root,
     });
+    let mut findings = findings;
+    findings.extend(check_rehearsal(
+        &rehearsal,
+        &required_rehearsal_pairs(&a1),
+        run.as_ref(),
+    ));
     Ok((floor, findings))
+}
+
+/// A1 endpoint abbreviations of the stateful families that appendix A.1 names (adr_010 section 2):
+/// `resp` stands for Responses continuation, background and WebSocket Responses. MCP sessions, RAG
+/// and passthrough sessions have no A.1 abbreviation, so their pairs cannot be derived from A.1.
+pub const STATEFUL_ENDPOINTS: [&str; 12] = [
+    "resp", "rt", "video", "batch", "files", "ft", "vs", "vsf", "cont", "asst", "evals", "skills",
+];
+
+/// The lifecycle of adr_010 section 8: each group needs at least one of its step names.
+const LIFECYCLE_GROUPS: [&[&str]; 6] = [
+    &["create"],
+    &["use"],
+    &["query"],
+    &["continue", "poll"],
+    &["cancel"],
+    &["delete", "expire"],
+];
+
+/// Every `(family, provider)` pair that appendix A.1 declares natively for a stateful family.
+pub fn required_rehearsal_pairs(a1: &[Row]) -> BTreeSet<(String, String)> {
+    let mut pairs = BTreeSet::new();
+    for row in a1 {
+        let Some(provider) = row.id.0.strip_prefix("A1:") else {
+            continue;
+        };
+        if row.status.0 == RowStatus::NotApplicable {
+            continue;
+        }
+        for endpoint in &row.endpoints {
+            if STATEFUL_ENDPOINTS.contains(&endpoint.as_str()) {
+                pairs.insert((endpoint.clone(), provider.to_owned()));
+            }
+        }
+    }
+    pairs
+}
+
+/// Completeness of a rehearsal record (adr_010 section 8): every required pair is present, lists
+/// every lifecycle group, and every test id was green in the `record` mode run.
+pub fn check_rehearsal(
+    rehearsal: &Rehearsal,
+    required: &BTreeSet<(String, String)>,
+    run: Option<&crate::parity::results::Run>,
+) -> Vec<ReplayFinding> {
+    use crate::parity::results::TestOutcome;
+    let mut findings = Vec::new();
+    for (family, provider) in required {
+        let subject = format!("{family}/{provider}");
+        let entry = rehearsal
+            .families
+            .iter()
+            .find(|entry| entry.family == *family && entry.provider == *provider);
+        let Some(entry) = entry else {
+            findings.push(finding(
+                ReplayRule::RehearsalPairMissing,
+                &subject,
+                "no rehearsal lifecycle is recorded for this pair",
+            ));
+            continue;
+        };
+        for group in LIFECYCLE_GROUPS {
+            if !entry
+                .lifecycle_steps
+                .iter()
+                .any(|step| group.contains(&step.as_str()))
+            {
+                findings.push(finding(
+                    ReplayRule::RehearsalStepMissing,
+                    &subject,
+                    format!("no lifecycle step of {group:?} ran"),
+                ));
+            }
+        }
+        for test_id in &entry.test_ids {
+            let green = run
+                .and_then(|run| run.outcomes.get(test_id))
+                .is_some_and(|outcome| *outcome == TestOutcome::Ok);
+            if !green {
+                findings.push(finding(
+                    ReplayRule::RehearsalTestNotOk,
+                    &subject,
+                    format!("`{test_id}` was not ok in the record mode run"),
+                ));
+            }
+        }
+    }
+    findings
 }

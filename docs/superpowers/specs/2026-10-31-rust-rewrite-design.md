@@ -9263,12 +9263,12 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | cache_control_check | 请求 `cache` 字段中的每个控制项须在 key 的 `allowed_cache_controls` 中，否则 403 | §8.5 缓存 + §8.2 授权 | 同语义，403 `cache_control_forbidden` | 未开始 |
 | prompt_cache_prediction | 成功响应后记录 Anthropic prompt cache 前缀观测（指纹、cached_tokens、过期时间），供 `/cost/predict-cache` | §8.3 亲和（`prompt_prefix`）+ §8.23 成本优化 | 观测记录写 Redis（与亲和映射同 slot），由结算后的异步步骤写入，不在请求路径 | 未开始 |
 | autorouter_baseline_cache | 为 auto-router 节省估算记录"基线 deployment 的缓存成本观测" | §8.24 智能路由 | 作为 auto_router 的节省估算组件，数据来自 UsageEvent（requested 与 served group） | 未开始 |
-| search_free_tier | 按 provider/组/周期在 Redis 计 grounding/web search 单元，免费额度内费用置零 | §8.8 成本（`server_tool_calls` 计费单元的免费额度规则） | 免费额度计数改为 PG 表 `free_quota_counters`（§6.4、§8.23.9，在结算事务中原子扣减），**差异**：旧无 Redis 时全价计费，新系统始终准确 | 未开始 |
+| search_free_tier | 按 provider/组/周期在 Redis 计 grounding/web search 单元，免费额度内费用置零 | §8.8 成本（`server_tool_calls` 计费单元的免费额度规则） | 免费额度计数改为 PG 表 `free_quota_counters`（§6.4、§8.23.9，在结算事务中原子扣减），**差异**：旧无 Redis 时全价计费，新系统始终准确 | 实现中（免费额度计数 `free_quota_counters` 在结算事务中扣减，`infra-postgres/src/billing/settle.rs`） |
 | proxy_track_cost_callback | 主 spend 管道：写 spend logs、DB 行、计数器与预算预留；失败写失败行 | §8.7 账本 | 同步 PG 结算（已有设计），矩阵记"由 §8.7 取代" **阶段回写（P2）**：由 §8.7 的同步 PG 结算取代：`infra_postgres::billing::*`、`app::billing::*`，以及准入编排的端到端准入/派发/结算（`app::admission::e2e::{call_shape_happy_path, attached_and_fan_out_ops_share_transactions}`，准入 5/1、dispatch 2、结算 5/2） | 已验收 |
 | key_management_event_hooks | key 生成/更新/轮换/删除后写审计、可选把 virtual key 存入外部 secret manager（`store_virtual_keys`）、发送 key 邮件 | §8.11 + outbox `KeyLifecycle` + §8.22 | 审计在同一事务（已有设计）；邮件由 §8.22 事件邮件订阅；**外部 secret manager 存储 virtual key 明文**：新系统 key 明文只在签发响应中返回一次（§8.11），**[设计方决定，经用户授权代决 2026-11-01]** 按对等保留，作为显式开启的能力：由 platform_admin 配置目标 secret manager 与路径模板、组织逐个开启；签发事务提交后、在同一请求内把明文写入目标（明文不进入日志、outbox、插件），写入失败不影响签发但发告警并记审计；网关永不从外部 secret manager 读回 key 用于认证 | 未开始 |
 | user_management_event_hooks | 用户创建后写审计、发邀请邮件 | 同上 | 同上 | 未开始 |
 | litellm_skills | pre_call 把 `litellm_skill_*` 展开为 tools + 代码执行工具；post_call 在 sandbox 执行并循环对话 | §8.23 skills + sandbox | 作为 pre_call/post_call 插件，sandbox 执行经 sandbox-runner（§8.10.13）；循环中的每次模型调用独立准入与计费 | 未开始 |
-| mcp_semantic_filter | 嵌入用户问题，按相似度保留 top-k MCP 工具，加响应头 | §8.10 语义工具过滤 | 同语义；embedding 调用作为附属 operation 计费（§8.18.8）；响应头保留 `x-litellm-semantic-filter(-tools)` | 未开始 |
+| mcp_semantic_filter | 嵌入用户问题，按相似度保留 top-k MCP 工具，加响应头 | §8.10 语义工具过滤 | 同语义；embedding 调用作为附属 operation 计费（§8.18.8）；响应头保留 `x-litellm-semantic-filter(-tools)` | 实现中（`app::mcp::settings` 的 semantic_filter 设置与 `app::inference::controls` 的请求头解析；过滤效果归 P7） |
 | managed_files [ENT] | 统一文件 id、归属校验、按 deployment 映射 provider 文件 id、Vertex base64 转换 | §8.18 托管资源 | `managed_resources`；核心（§8.17.2，不受控） **P4 用例**：app::resources::files、app::resources::service。 | 实现中（见 **P4 用例**） |
 | managed_vector_stores [ENT] | 跨 `target_model_names` 的统一 vector store id | §8.18 托管资源 | 同上，核心（§8.17.2，不受控） **P4 用例**：app::resources::vector_stores。 | 实现中（见 **P4 用例**） |
 
@@ -9469,7 +9469,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 
 #### A.3.8 告警
 
-共 42 项（旧系统告警类型 27 个，新系统新增的运维告警 `ops_*` 组 15 个，§8.22.2）。
+共 45 项（旧系统告警类型 27 个，新系统新增的运维告警 `ops_*` 组 18 个：§8.22.2 的 15 个，加 `ops_alert_channel_down`（§8.22.2 表与 §8.22.3，渠道熔断时产生）和 P6 授权类告警 `license_feature_skipped`、`license_usage_drift`，后两者由 P6 作为 outbox 事件产生，但 `AlertType` 尚无这两个类型，§8.22.2 表没有它们的类别与默认级别，并入归 P8，未臆造）。
 
 | 类型 | 类别 | 状态 |
 |---|---|---|
@@ -9515,6 +9515,9 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | `job_failed` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `kek_rotation_blocked` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
 | `uncertain_backlog` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType` 已定义该类型，路由与投递见 §8.22） |
+| `ops_alert_channel_down` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType::OpsAlertChannelDown` 已定义并由 `app::alerting::channels` 产生） |
+| `license_feature_skipped` | 运维告警（`ops_*` 组） | 未开始（P6 产生 outbox 事件，`AlertType` 无该类型，类别与默认级别待 §8.22.2 补行） |
+| `license_usage_drift` | 运维告警（`ops_*` 组） | 未开始（同上） |
 
 **授权与 SCIM 告警类型的状态（实现期回写，P6 Task 12 至 15、26、30，D33、E-T12-1、E-T13-1）**：授权类告警在业务事务或选主任务事务内作为 `event_outbox` 事件产生（`kind = license`，`metadata.alert_type` 为下列名字，`dedup_key` 见 §8.17.10 与 §8.17.12），SCIM 熔断告警 `scim_change_guard_tripped` 的 `kind = identity`；路由、静默与投递在 P8。P6 实际产生的授权类型为 `license_expiring`、`license_grace`、`license_over_limit`、`license_lapsed`、`license_clock_rollback`、`license_feature_blocked`，以及两个设计原清单之外的类型：`license_feature_skipped`（`skip_with_alert` 特性在运行时被跳过，与 `license_feature_blocked` 同样按 `(feature, scope)` 与 UTC 小时去重）与 `license_usage_drift`（每日对账发现 `license_usage` 与实际计数不一致，`dedup_key = license_usage_drift:<counter>:<UTC 日期>`），二者在 P8 并入 `AlertType` 的 `ops_*` 组。
 
@@ -9535,10 +9538,10 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | A2A 协议 | 实现中（`infra-a2a`） |
 | agent registry（kill switch、managed identity、Databricks OAuth） | 未开始 |
 | RAG | 未开始 |
-| search tools | 未开始 |
+| search tools | 实现中（admin API `api-http/src/admin/search_tools.rs` 与 `infra-postgres/src/search_tools.rs`） |
 | vector stores 与 vector store files | 实现中（见 A.3.3 managed_vector_stores） |
 | managed files 与 batches [ENT 部分] | 实现中（见 A.3.3 managed_files、batch_rate_limiter） |
-| 压缩（compression、native compaction） | 未开始 |
+| 压缩（compression、native compaction） | 实现中（`app::inference::compact` 的 compact 端点；compression 插件未见实现） |
 | response polling | 未开始 |
 | telemetry | 不适用（新系统不向厂商回传数据，见附录 A.4）**[设计方决定]** |
 | lens | 不适用（依赖第三方服务与外部 npm 包，没有公开契约，见附录 A.4）**[设计方决定]** |
@@ -9569,11 +9572,11 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | 2 | `SpendLogCleanup.cleanup_spend_logs_by_size`（`spend_log_cleanup.py:1431`，默认 1d） | 按总大小裁剪 spend logs | §8.16 "分区清理"的扩展：保留期之外，可选 `spend_events_max_bytes`。超出时按月 DETACH+DROP 最旧分区，直到不超出（**[设计方决定]** 粒度为分区，不做行级删除；跳过有未决 operation 的分区） | 未开始 | — |
 | 3 | `cleanup_old_spend_logs`（cron 或 1d） | 按保留期删除 spend logs 及其索引、健康检查、tag spend、autorouter rollup 等 | §8.16 "分区清理"（spend_events）加"导出产物清理"日任务（健康检查记录、autorouter baseline、telemetry 报告、smart router rollup 的保留期清理）。`spend_rollups` 与 `daily_*` 聚合永久保留（可配） | 未开始 | — |
 | 4 | `reset_budget`（约 600s） | 按 `budget_reset_at` 清零 key、user、team 等实体的 spend，并重置预算窗口 | **不适用**：预算周期是日历对齐的周期 ID（§6.1），新周期自动产生新的 `budget_accounts` 行，不需要重置。provider/deployment 的滚动窗口由 Redis 键的 TTL 自然过期（8.24.8） | 不适用（确认） | 新周期自动产生新的 `budget_accounts` 行（D4 的确定性 id 含 `period_start`），P2 没有任何重置任务；预算贷记经 `budget-adjustments`（§8.11.3） |
-| 5 | `_scheduled_fallback_stats`（每日 9:00 洛杉矶时间，查询 Prometheus） | 从 Prometheus 查询 fallback 指标并发到 Slack | §8.16 "告警报表"中的 fallback 日报。**[设计方决定]** 数据源改为 `spend_events` 中 `requested_group != served_group` 以及 `fallback_reason` 的统计（在只读副本上查询），不依赖外部 Prometheus。发送时间与时区可配，默认值对等 | 未开始 | — |
-| 6 | `_scheduled_monthly_spend_report`（每月 1 日；APScheduler 语义下会在当天每小时触发，靠锁去重） | 发送月度 spend 报告 | "告警报表"中的月报：每月 1 日 00:30 UTC（可配）执行一次，按 `job_runs` 记录去重，不再每小时触发 | 未开始 | — |
-| 7 | `_scheduled_weekly_spend_report`（默认 7d） | 发送周报 | "告警报表"中的周报，数据来自 `spend_rollups` | 未开始 | — |
+| 5 | `_scheduled_fallback_stats`（每日 9:00 洛杉矶时间，查询 Prometheus） | 从 Prometheus 查询 fallback 指标并发到 Slack | §8.16 "告警报表"中的 fallback 日报。**[设计方决定]** 数据源改为 `spend_events` 中 `requested_group != served_group` 以及 `fallback_reason` 的统计（在只读副本上查询），不依赖外部 Prometheus。发送时间与时区可配，默认值对等 | 实现中（`app::alerting::detectors_spend`） | — |
+| 6 | `_scheduled_monthly_spend_report`（每月 1 日；APScheduler 语义下会在当天每小时触发，靠锁去重） | 发送月度 spend 报告 | "告警报表"中的月报：每月 1 日 00:30 UTC（可配）执行一次，按 `job_runs` 记录去重，不再每小时触发 | 实现中（`app::alerting::detectors_spend`） | — |
+| 7 | `_scheduled_weekly_spend_report`（默认 7d） | 发送周报 | "告警报表"中的周报，数据来自 `spend_rollups` | 实现中（`app::alerting::detectors_spend`） | — |
 | 8 | `_scheduled_ptu_rollup`（每日 00:15 UTC） | 对配置了 `ptu_count × cost_per_ptu_per_hour` 的 deployment，按活跃小时数写入每日固定成本（DailyTeamSpend 中的哨兵行） | **新任务"PTU 固定成本分摊"**，每日 00:15 UTC：为每个 PTU deployment `accrue` 一笔（`UsageDetail::Service`、单位 `ProvisionedSeconds`、资源维度 `(model_group, id)`、`settlement_basis = ContractEstimated`、`origin = system`），归属 deployment owner 的 system team（全局计入 `platform-system`，私有计入 `org-system`），以 `(deployment, day)` 作为 operation 幂等键。失败时发出 `failed_tracking_spend` 告警（对等） | 已验收 | `app::jobs::ptu`（`Schedule::DailyAt(00:15 UTC)`，§8.16）；`app::jobs_p2::lifecycle_and_ptu::{ptu_accrues_once_per_deployment_day, ptu_partial_first_day_and_disabled, ptu_failed_day_is_retried_by_a_later_run, ptu_month_end_lands_in_its_own_period, ptu_anchor_outside_the_window_is_rejected, ptu_failure_emits_failed_tracking_spend, ptu_lookback_stays_inside_the_archive_horizon}`；服务端在所有角色注册、只由 admin/all 实例选主：`server::p2_wiring::{admin_role_registers_p2_jobs, data_plane_runs_recovery_not_admin_jobs}`（Task 23b） |
-| 9 | `_scheduled_user_spend_alerts`（默认 3600s） | 每个用户的日/月阈值告警与异常告警，每周期每用户一次 | "告警报表"中的用户 spend 告警（`user_spend_thresholds`、`user_spend_anomalies`），数据来自 `spend_rollups`，去重键为 `(user, period, threshold)`（outbox 去重，§8.22） | 未开始 | — |
+| 9 | `_scheduled_user_spend_alerts`（默认 3600s） | 每个用户的日/月阈值告警与异常告警，每周期每用户一次 | "告警报表"中的用户 spend 告警（`user_spend_thresholds`、`user_spend_anomalies`），数据来自 `spend_rollups`，去重键为 `(user, period, threshold)`（outbox 去重，§8.22） | 实现中（`app::alerting::detectors_spend`） | — |
 | 10 | `check_batch_cost`（ENT，3600s） | 轮询托管 batch，完成后计算成本并记账 | `async_job_poll`（§8.18.6.3，持续、按 kind 退避）。行为按规范实现，不复制企业代码 | 实现中（`async_job_poll`，P4 的批作业已有用例 `app::async_jobs::{batches, executed_batch}`） | — |
 | 11 | `check_responses_cost`（ENT，3600s） | 轮询 background Responses，到终态后记账 | **不适用**：上游原生 background 由网关执行的 background 取代（§8.18.4.1），结算在执行者的结算事务中完成 | 不适用（上游原生 background 由网关执行的 background 取代（§8.18.4.1），结算在执行者的结算事务中完成）**[设计方决定]** | — |
 | 12 | `cleanup_expired_keys`（`ExpiredUISessionKeyCleanupManager`，86400s） | 删除过期的 UI 会话 key | **不适用**：UI 会话是 Redis 中的服务端 session，带 TTL（§8.1），不签发 key | 不适用（UI 会话是 Redis 中的服务端 session，带 TTL（§8.1），不签发 key）**[设计方决定]** | — |
@@ -9581,12 +9584,12 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | 14 | `flush_gateway_requests`（约 10s） | 把内存与 Redis 中的网关请求计数刷入 `DailyGatewayRequests`、`DailyGatewayFailedRequests` | §8.26.3 请求日志写入器的 rollup 刷写（每实例 10s，加法 upsert 到 `request_rollups`，含鉴权失败、准入拒绝等不产生 operation 的请求） | 未开始 | — |
 | 15 | `update_spend`（约 10s） | 把队列中的 spend 增量提交到 key、user、team 等实体，以及 daily 聚合与 spend logs | **不适用**：§8.7 在结算事务中同步写入 `spend_events`、`spend_rollups` 与 `budget_accounts`，没有缓冲队列 | 不适用（确认） | 结算事务同步写 `spend_events`、`spend_rollups` 与 `budget_accounts`（§8.7、D22），P2 没有 spend 缓冲队列 |
 | 16 | `update_daily_tag_spend`（约 23s） | 提交 tag 日聚合 | **不适用**：tag 维度的 rollup 在结算事务中写入（scope_type=tag，§8.11） | 不适用（确认） | tag rollup 在结算事务中写入（`scope_type = tag`，`scope_id` 为 `TagId`，D22） |
-| 17 | `worker_heartbeat.beat`（60s） | upsert worker 心跳，清理过期行 | **每实例**写 `instance_heartbeats`（§8.13，周期 15s）加 §8.16 "实例心跳清理" | 未开始 | — |
+| 17 | `worker_heartbeat.beat`（60s） | upsert worker 心跳，清理过期行 | **每实例**写 `instance_heartbeats`（§8.13，周期 15s）加 §8.16 "实例心跳清理" | 实现中（`infra_postgres::instances` 写 `instance_heartbeats`；心跳清理未见） | — |
 | 18 | `add_deployment`（30s，仅 `store_model_in_db`） | 从 DB 全量重载模型、凭证、settings，以及 guardrail、policy、prompt、MCP、agent、search tools 等 | **不适用**：由 §8.12 的 LISTEN/NOTIFY 加 60s revision 校验取代。原先搭在它上面的 beta 头重载拆为独立任务（§8.16"Anthropic beta header 目录刷新"） | 不适用（由 §8.12 的 LISTEN/NOTIFY 加 60s revision 校验取代。原先搭在它上面的 beta 头重载拆为独立任务（§8.16"Anthropic beta header 目录刷新"））**[设计方决定]** | — |
-| 19 | `check_periodic_reloads`（30s） | 按调度重新拉取 model cost map | §8.16 "目录刷新"（§8.8） | 未开始 | — |
+| 19 | `check_periodic_reloads`（30s） | 按调度重新拉取 model cost map | §8.16 "目录刷新"（§8.8） | 实现中（`app::catalog::refresh`） | — |
 | 20 | `reload_mcp_servers_from_db`（30s，非 DB 模式） | 刷新 MCP 注册表，并**重试失败的 OAuth discovery** | 注册表部分**不适用**（配置快照）；OAuth discovery 重试拆为§8.16"MCP 上游发现重试" | 未开始 | — |
 | 21 | `reload_search_tools_from_db`（30s，非 DB 模式） | 刷新搜索工具 | **不适用**：配置快照（8.23.9） | 不适用（配置快照（8.23.9））**[设计方决定]** | — |
-| 22 | `check`（`spend_capture_rate_check_job`，每日 01:15 UTC；是 `_initialize_spend_capture_rate_check_job` 内定义的闭包，`spend_tracking/spend_capture_rate.py:260`） | 每个 provider 对比 LiteLLM 捕获的 spend 与 provider 账单 API（OpenAI 组织成本，`OPENAI_ADMIN_KEY`），发布 Prometheus gauge，差距过大时告警；未配置时清空 gauge | **新任务"spend 捕获率核对"**，每日 01:15 UTC：数据来自 `spend_rollups` 与 provider 账单适配器（凭证引用 `credentials`）。结果写入 `spend_capture_checks(day, provider, captured, billed, ratio)` 并更新指标；低于阈值时发出告警（`failed_tracking_spend` 类）。未配置时不运行，并清空指标（对等） | 未开始 | — |
+| 22 | `check`（`spend_capture_rate_check_job`，每日 01:15 UTC；是 `_initialize_spend_capture_rate_check_job` 内定义的闭包，`spend_tracking/spend_capture_rate.py:260`） | 每个 provider 对比 LiteLLM 捕获的 spend 与 provider 账单 API（OpenAI 组织成本，`OPENAI_ADMIN_KEY`），发布 Prometheus gauge，差距过大时告警；未配置时清空 gauge | **新任务"spend 捕获率核对"**，每日 01:15 UTC：数据来自 `spend_rollups` 与 provider 账单适配器（凭证引用 `credentials`）。结果写入 `spend_capture_checks(day, provider, captured, billed, ratio)` 并更新指标；低于阈值时发出告警（`failed_tracking_spend` 类）。未配置时不运行，并清空指标（对等） | 实现中（`app::alerting::capture`、`infra_alerting::openai_costs`） | — |
 
 **状态（实现期回写，P2，计划 Task 12、16、22、24，D27、D30、E-T22-1）**：已并入上表的 `状态` 与 `依据` 列（第 4、8、13、15、16 行，原样保留）。
 
