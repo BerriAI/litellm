@@ -78,13 +78,18 @@ _SCHEMA_KEYWORDS_COHERE_REJECTS: Final = frozenset(
         "maxProperties",
     }
 )
-_STRICT_TOOL_KEYWORDS_COHERE_REJECTS: Final = (_SCHEMA_KEYWORDS_COHERE_REJECTS - {"not"}) | {"$ref"}
+_STRICT_TOOL_KEYWORDS_COHERE_REJECTS: Final = (_SCHEMA_KEYWORDS_COHERE_REJECTS - {"not"}) | {"definitions"}
+_SCHEMA_KEYWORDS_HOLDING_NAMED_SCHEMAS: Final = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+)
+_SCHEMA_KEYWORDS_HOLDING_DATA: Final = frozenset({"const", "default", "enum", "examples"})
 _PATTERN_SYNTAX_COHERE_REJECTS: Final = ("(?=", "(?!", "(?<=", "(?<!")
 _EVERY_TOOL_STRICT: Final = frozenset({True})
 _SOME_TOOLS_STRICT: Final = frozenset({True, False})
 _COHERE_PROVIDERS: Final = ("cohere_chat", "cohere")
 _SCHEMA_DEPTH_CHECKED: Final = 64
 _REQUEST_BODY: Final = TypeAdapter(dict[str, object])
+_NOT_SET: Final = object()
 
 
 def _cohere_model_id(model: str) -> str:
@@ -132,24 +137,28 @@ def _strict_flag_rejection(tool: object) -> str | None:
 
 
 def _strict_tool_schema_rejection(tool: object) -> str | None:
+    parameters: Final = (_function_fields(tool) or _NOTHING).get("parameters")
     return _schema_rejection(
-        (_function_fields(tool) or _NOTHING).get("parameters"), "strict tool schema", _strict_tool_schema_node_rejection
-    )
+        parameters, "strict tool schema", _strict_tool_schema_node_rejection, _subschemas
+    ) or _schema_rejection(parameters, "strict tool schema", _ref_node_rejection, _every_subschema)
 
 
-def _strict_rejections(tools: Sequence[object], caller_sets_strict_tools: bool) -> Iterator[str | None]:
+def _sends_strict_tools(tools: Sequence[object], caller_strict_tools: object) -> bool:
+    if caller_strict_tools is _NOT_SET:
+        return _tool_strictness(tools) == _EVERY_TOOL_STRICT
+    return caller_strict_tools is True
+
+
+def _strict_rejections(tools: Sequence[object], caller_strict_tools: object) -> Iterator[str | None]:
     yield from (_strict_flag_rejection(tool) for tool in tools)
-    if caller_sets_strict_tools:
-        return
-    strictness: Final = _tool_strictness(tools)
-    if strictness == _SOME_TOOLS_STRICT:
+    if caller_strict_tools is _NOT_SET and _tool_strictness(tools) == _SOME_TOOLS_STRICT:
         yield "Cohere applies strict to every tool or to none, so it cannot take strict on only some tools."
-    if strictness == _EVERY_TOOL_STRICT:
+    if _sends_strict_tools(tools, caller_strict_tools):
         yield from (_strict_tool_schema_rejection(tool) for tool in tools)
 
 
-def _strict_rejection(tools: object, caller_sets_strict_tools: bool) -> str | None:
-    reasons: Final = _strict_rejections(as_object_list(tools) or (), caller_sets_strict_tools)
+def _strict_rejection(tools: object, caller_strict_tools: object) -> str | None:
+    reasons: Final = _strict_rejections(as_object_list(tools) or (), caller_strict_tools)
     return next((reason for reason in reasons if reason is not None), None)
 
 
@@ -282,6 +291,19 @@ def _subschemas(schema: Mapping[str, object]) -> Iterator[object]:
     yield schema.get("items")
 
 
+def _keyword_subschemas(keyword: str, value: object) -> Sequence[object]:
+    if keyword in _SCHEMA_KEYWORDS_HOLDING_DATA:
+        return ()
+    if keyword in _SCHEMA_KEYWORDS_HOLDING_NAMED_SCHEMAS:
+        return tuple((as_str_mapping(value) or _NOTHING).values())
+    return as_object_list(value) or (value,)
+
+
+def _every_subschema(schema: Mapping[str, object]) -> Iterator[object]:
+    for keyword, value in schema.items():
+        yield from _keyword_subschemas(keyword, value)
+
+
 def _is_anchored(pattern: object) -> bool:
     return isinstance(pattern, str) and (
         pattern.startswith("^") or (pattern.endswith("$") and not pattern.endswith("\\$"))
@@ -311,29 +333,40 @@ def _strict_tool_schema_node_rejection(fields: Mapping[str, object]) -> str | No
         return f"Cohere's strict tool schema does not support '{keyword}'."
     if _is_anchored(fields.get("pattern")):
         return "Cohere's strict tool schema does not support a pattern with ^ or $."
+    if "object" in (as_object_list(fields.get("type")) or ()):
+        return "Cohere's strict tool schema does not support a type list that holds 'object'."
     if fields.get("type") == "object" and not fields.get("required"):
         return "Cohere's strict tool schema needs at least one required field in every object."
     return None
 
 
-def _checked_schema_nodes(schema: object, depth: int = 0) -> Iterator[tuple[Mapping[str, object], int]]:
+def _ref_node_rejection(fields: Mapping[str, object]) -> str | None:
+    return "Cohere's strict tool schema does not support '$ref'." if "$ref" in fields else None
+
+
+def _checked_schema_nodes(
+    schema: object, subschemas: Callable[[Mapping[str, object]], Iterator[object]], depth: int = 0
+) -> Iterator[tuple[Mapping[str, object], int]]:
     fields: Final = as_str_mapping(schema)
     if fields is None:
         return
     yield fields, depth
-    deeper: Final = _subschemas(fields) if depth <= _SCHEMA_DEPTH_CHECKED else ()
+    deeper: Final = subschemas(fields) if depth <= _SCHEMA_DEPTH_CHECKED else ()
     for subschema in deeper:
-        yield from _checked_schema_nodes(subschema, depth + 1)
+        yield from _checked_schema_nodes(subschema, subschemas, depth + 1)
 
 
 def _schema_rejection(
-    schema: object, subject: str, node_rejection: Callable[[Mapping[str, object]], str | None]
+    schema: object,
+    subject: str,
+    node_rejection: Callable[[Mapping[str, object]], str | None],
+    subschemas: Callable[[Mapping[str, object]], Iterator[object]],
 ) -> str | None:
     reasons: Final = (
         f"LiteLLM does not check a Cohere {subject} nested more than {_SCHEMA_DEPTH_CHECKED} levels deep."
         if depth > _SCHEMA_DEPTH_CHECKED
         else node_rejection(fields)
-        for fields, depth in _checked_schema_nodes(schema)
+        for fields, depth in _checked_schema_nodes(schema, subschemas)
     )
     return next((reason for reason in reasons if reason is not None), None)
 
@@ -363,6 +396,7 @@ def _rejection(
                 (as_str_mapping(value) or _NOTHING).get("json_schema"),
                 "response_format schema",
                 _response_format_schema_node_rejection,
+                _subschemas,
             )
         ) is not None:
             return schema_rejection
@@ -391,14 +425,14 @@ def _params_cohere_takes(
 ) -> dict[str, object]:
     model_ids: Final = _cohere_model_ids(model, litellm_params.get("base_model"))
     allowed: Final = _allowed_openai_params(litellm_params)
-    caller_sets_strict_tools: Final = "strict_tools" in optional_params
+    caller_strict_tools: Final = optional_params.get("strict_tools", _NOT_SET)
     reasons: Final = {
         **{
             param: _rejection(param, value, optional_params, model_ids)
             for param, value in optional_params.items()
             if param not in allowed
         },
-        "strict": _strict_rejection(optional_params.get("tools"), caller_sets_strict_tools),
+        "strict": _strict_rejection(optional_params.get("tools"), caller_strict_tools),
     }
     rejected: Final = {param: reason for param, reason in reasons.items() if reason is not None}
     if rejected and not drops_unsupported_params(litellm_params.get("drop_params")):
@@ -417,12 +451,13 @@ def _params_cohere_takes(
             model_ids[0],
             reason,
         )
+    dropped: Final = frozenset((*rejected, "strict_tools")) if "strict" in rejected else frozenset(rejected)
     kept: Final = {
         param: value
         for param, value in optional_params.items()
-        if param not in rejected and not _translated_to_thinking(param, value)
+        if param not in dropped and not _translated_to_thinking(param, value)
     }
-    derives_strict_tools: Final = not caller_sets_strict_tools and "strict" not in rejected
+    derives_strict_tools: Final = caller_strict_tools is _NOT_SET and "strict" not in rejected
     return {**kept, **_cohere_tool_params(kept.get("tools"), derives_strict_tools)}
 
 
@@ -569,6 +604,19 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
             if param == "seed":
                 optional_params["seed"] = value
         return {**optional_params, **_cohere_v2_native_params(non_default_params)}
+
+    def with_extra_body_strict_tools(
+        self,
+        optional_params: dict[str, object],  # mutable-ok: returned as is so logging keeps the handler's pops
+    ) -> dict[str, object]:  # mutable-ok: http handler pops extra_body off the returned dict
+        extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+        if extra_body is None or "strict_tools" not in extra_body:
+            return optional_params
+        return {
+            **optional_params,
+            "strict_tools": extra_body["strict_tools"],
+            "extra_body": {key: value for key, value in extra_body.items() if key != "strict_tools"},
+        }
 
     def transform_request(
         self,
