@@ -550,7 +550,6 @@ async fn a_call_through_an_alias_reports_the_alias_as_its_model_group() {
     );
 }
 
-/// `litellm_settings.cost_discount_config` comes off the cost of a call the gateway serves.
 #[tokio::test]
 async fn a_configured_discount_comes_off_a_served_calls_cost() {
     let upstream = MockServer::start().await;

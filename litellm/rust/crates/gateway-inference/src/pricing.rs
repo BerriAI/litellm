@@ -558,8 +558,6 @@ mod tests {
         );
     }
 
-    /// `cost_discount_config` takes its fraction off the call's provider, and a call to another
-    /// provider pays the listed price.
     #[rstest]
     #[case::the_calls_provider("anthropic", 0.25)]
     #[case::another_provider("vertex_ai", 0.0)]
