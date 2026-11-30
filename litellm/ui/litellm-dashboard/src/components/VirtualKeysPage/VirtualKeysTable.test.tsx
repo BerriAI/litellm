@@ -59,6 +59,14 @@ vi.mock("@/app/(dashboard)/hooks/teams/useTeams", () => ({
 
 vi.mock("@/app/(dashboard)/hooks/keys/useKeys", () => ({
   useKeys: vi.fn(),
+  useAllKeysForRollup: vi.fn(() => ({
+    data: { keys: [], totalCount: 0, isTruncated: false },
+    isPending: false,
+    isPlaceholderData: false,
+    isFetching: false,
+    isError: false,
+    refetch: vi.fn(),
+  })),
   keyKeys: { lists: () => ["keys", "list"] },
 }));
 

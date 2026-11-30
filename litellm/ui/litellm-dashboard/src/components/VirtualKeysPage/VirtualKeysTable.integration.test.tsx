@@ -33,7 +33,7 @@ const updatedKeysResponse = (rows = keys.slice(0, 2)) =>
   });
 
 const installApi = (rows: readonly Partial<KeyResponse>[] = keys, role = "proxy_admin") => {
-  const list = vi.fn<() => Response | Promise<Response>>(() => keyPage(rows));
+  const list = vi.fn<(request?: Request) => Response | Promise<Response>>(() => keyPage(rows));
   const remove = vi.fn<() => Promise<Response>>(async () => Response.json({ deleted_keys: [] }));
   const update = vi.fn<(request: Request) => Promise<Response>>(async () => updatedKeysResponse());
   const responses: Record<string, unknown> = {
@@ -53,7 +53,7 @@ const installApi = (rows: readonly Partial<KeyResponse>[] = keys, role = "proxy_
     const request =
       input instanceof Request ? input : new Request(new URL(String(input), window.location.origin), init);
     const path = new URL(request.url).pathname;
-    if (path === "/key/list") return list();
+    if (path === "/key/list") return list(request);
     if (path === "/key/delete") return remove();
     if (path === "/key/bulk_update") return update(request);
     if (path in responses) return Response.json(responses[path]);
@@ -319,5 +319,101 @@ describe("Virtual Keys bulk actions", () => {
     await act(async () => pending.resolve(keyPage([nextRow], scope === "page" ? 51 : 1, scope === "page" ? 2 : 1)));
     await screen.findByRole("row", { name: /Keep key/ });
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  });
+});
+
+describe("Virtual Keys owner rollup", () => {
+  const multiOwnerKeys = [
+    {
+      token: "tok-maria-1",
+      key_alias: "claude-code-maria",
+      key_name: "sk-...x4Fa",
+      user_id: "user-maria",
+      user_email: "maria@example.com",
+      models: [],
+      spend: 212.4,
+      max_budget: 500,
+    },
+    {
+      token: "tok-maria-2",
+      key_alias: "maria-laptop",
+      key_name: "sk-...B7dR",
+      user_id: "user-maria",
+      user_email: "maria@example.com",
+      models: [],
+      spend: 88.1,
+      max_budget: null,
+    },
+    {
+      token: "tok-svc-1",
+      key_alias: "planner-prod",
+      key_name: "sk-...Qm2L",
+      user_id: "",
+      metadata: { service_account_id: "svc-planner" },
+      models: [],
+      spend: 410.2,
+      max_budget: null,
+    },
+    {
+      token: "tok-svc-2",
+      key_alias: "planner-diagrams",
+      key_name: "sk-...k3Wn",
+      user_id: "",
+      metadata: { service_account_id: "svc-planner" },
+      models: [],
+      spend: 96.8,
+      max_budget: null,
+    },
+  ] satisfies Partial<KeyResponse>[];
+
+  it("switches to By owner, rolls up spend and key counts, toggles expand/collapse, and filters by owner", async () => {
+    installApi(multiOwnerKeys);
+    const onUrlUpdate = vi.fn();
+    const user = userEvent.setup();
+    renderWithProviders(<VirtualKeysTable />, { onUrlUpdate });
+
+    await screen.findByRole("row", { name: /claude-code-maria/ });
+    await user.click(screen.getByRole("tab", { name: "By owner" }));
+
+    expect(await screen.findByText("svc-planner")).toBeInTheDocument();
+    expect(screen.getByText("$507.00")).toBeInTheDocument();
+    expect(screen.getByText("maria@example.com")).toBeInTheDocument();
+    expect(screen.getByText("$300.50")).toBeInTheDocument();
+    expect(screen.getAllByText("2 keys")).toHaveLength(2);
+    expect(screen.getByRole("button", { name: /claude-code-maria/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /maria-laptop/ })).toBeInTheDocument();
+
+    const toggleMaria = screen.getByRole("button", { name: "Toggle keys for maria@example.com" });
+    expect(toggleMaria).toHaveAttribute("aria-expanded", "true");
+    await user.click(toggleMaria);
+    expect(toggleMaria).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: /claude-code-maria/ })).not.toBeInTheDocument();
+
+    await user.click(toggleMaria);
+    expect(toggleMaria).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: /claude-code-maria/ })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId("datatable-search"), { target: { value: "maria@example.com" } });
+    await waitFor(() => expect(screen.queryByText("svc-planner")).not.toBeInTheDocument());
+    expect(screen.getByText("maria@example.com")).toBeInTheDocument();
+    expect(screen.getByText("$300.50")).toBeInTheDocument();
+    expect(onUrlUpdate).toHaveBeenCalledWith(expect.objectContaining({ queryString: expect.stringContaining("group_by=owner") }));
+  });
+
+  it("fetches all pages in By owner mode so one owner split across pages rolls up into one total", async () => {
+    const api = installApi();
+    const page1Payload = { keys: [multiOwnerKeys[0]], total_count: 2, current_page: 1, total_pages: 2 };
+    const page2Payload = { keys: [multiOwnerKeys[1]], total_count: 2, current_page: 2, total_pages: 2 };
+    api.list.mockImplementation((request) => {
+      const page = Number(new URL(request!.url).searchParams.get("page") ?? "1");
+      return Response.json(page === 1 ? page1Payload : page2Payload);
+    });
+
+    renderWithProviders(<VirtualKeysTable />, { searchParams: { group_by: "owner" } });
+
+    expect(await screen.findByText("maria@example.com")).toBeInTheDocument();
+    expect(screen.getByText("$300.50")).toBeInTheDocument();
+    expect(screen.getByText("2 keys")).toBeInTheDocument();
+    expect(api.list).toHaveBeenCalledTimes(2);
   });
 });
