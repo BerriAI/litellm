@@ -42,6 +42,13 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _LIVE_ENDPOINTS: Final = frozenset(("/v1/realtime", "/vertex_ai/live"))
 
 
+def confirm_live_setup_completed(first_message: str | bytes) -> Literal[True]:
+    message: Final = as_str_mapping(_DECODED_JSON.validate_json(first_message))
+    if message is not None and "setupComplete" in message:
+        return True
+    raise ValueError("Vertex AI Live answered the session setup without setupComplete")
+
+
 class VertexAIRealtimeConfig(GeminiRealtimeConfig):
     """
     Realtime config for Vertex AI (BidiGenerateContent).

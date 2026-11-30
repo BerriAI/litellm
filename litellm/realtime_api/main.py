@@ -79,7 +79,11 @@ from ..llms.openai.workload_identity import openai_static_api_key, resolve_opena
 from ..llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from ..llms.soniox.realtime.transformation import SonioxRealtimeOptions, soniox_realtime_health_check
 from ..llms.vertex_ai.audio_transcription.realtime_transformation import is_vertex_speech_to_text_model
-from ..llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig, vertex_realtime_config
+from ..llms.vertex_ai.realtime.transformation import (
+    VertexAIRealtimeConfig,
+    confirm_live_setup_completed,
+    vertex_realtime_config,
+)
 from ..llms.vertex_ai.vertex_llm_base import VertexBase
 from ..llms.xai.realtime.handler import XAIRealtime
 from ..utils import client as wrapper_client
@@ -1327,7 +1331,8 @@ async def realtime_health_check(
             without the OpenAI-Beta header is bridged to, with transcription-only models adding intent=transcription
 
     Returns:
-        bool - True once the connection is open, and on OpenAI's own hosts once the first server event is not an
+        bool - True once the connection is open, on Vertex AI once Live answers the session's setup frame with
+            setupComplete, and on OpenAI's own hosts once the first server event is not an
             error, since OpenAI accepts the websocket handshake with missing or invalid credentials and only reports
             the failure in its first server event. Behind any other OpenAI api_base the first event is read for
             `gateway_first_event_wait_seconds` only, and a gateway that stays silent that long counts as healthy.
@@ -1441,8 +1446,9 @@ async def realtime_health_check(
             additional_headers=headers,
             max_size=REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
             ssl=realtime_ssl_for_url(url),
-        ):
-            return True
+        ) as vertex_connection:
+            await vertex_connection.send(vertex_realtime_config.session_configuration_request(model))
+            return confirm_live_setup_completed(await vertex_connection.recv())
     else:
         raise ValueError(f"Unsupported model: {model}")
     async with websockets.connect(
