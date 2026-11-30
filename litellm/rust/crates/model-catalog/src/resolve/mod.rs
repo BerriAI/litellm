@@ -1,13 +1,8 @@
-mod bedrock;
 mod image;
 mod names;
 #[cfg(test)]
 mod tests;
 
-pub use bedrock::{
-    bedrock_base_model, bedrock_model_name_from_arn, is_bedrock_cross_region_profile_of,
-    split_bedrock_region_path, strip_bedrock_routing_prefix,
-};
 pub use image::*;
 
 use serde_json::Value;

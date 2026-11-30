@@ -1020,6 +1020,7 @@ mod tests {
             in_handler: true,
             timeout: Some(Duration::from_secs(5)),
             provider_headers: vec![("x-request-id".to_owned(), "x1".to_owned())],
+            ..ErrorResponse::default()
         },
         &[("x-litellm-response-cost", "0"), ("x-litellm-timeout", "5.0")]
     )]
@@ -1029,6 +1030,7 @@ mod tests {
             in_handler: true,
             timeout: Some(Duration::from_millis(2500)),
             provider_headers: vec![("x-request-id".to_owned(), "x1".to_owned())],
+            ..ErrorResponse::default()
         },
         &[
             ("x-litellm-response-cost", "0"),
