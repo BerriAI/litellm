@@ -234,7 +234,7 @@ def _parse_retry_after(value: str | None) -> float | None:
 
 
 def upstream_rate_limit(exc: BaseException) -> UpstreamRateLimit | None:
-    """The upstream 429 signal for the tools/list retry loop: an auth challenge wins over rate
+    """The upstream 429 signal for the rate-limit retry loop: an auth challenge wins over rate
     limiting so a 401/403 anywhere in the tree keeps its own channel, then the first 429 response
     in deliberate order carries its Retry-After hint. Anything else is not retryable here."""
     if upstream_auth_challenge(exc) is not None:
@@ -265,6 +265,7 @@ async def retry_upstream_rate_limit(
     fetch: Callable[[], Awaitable[T]],
     server_name: str,
     *,
+    operation: Literal["tools/list", "tools/call"],
     max_retries: int = MCP_UPSTREAM_RATE_LIMIT_MAX_RETRIES,
     base_delay: float = MCP_UPSTREAM_RATE_LIMIT_BASE_DELAY_SECONDS,
     max_delay: float = MCP_UPSTREAM_RATE_LIMIT_MAX_DELAY_SECONDS,
@@ -303,8 +304,9 @@ async def retry_upstream_rate_limit(
             if deadline is not None and clock() + delay >= deadline:
                 raise
             verbose_logger.warning(
-                "MCP server %s answered 429 to tools/list; retry %d/%d in %.2fs",
+                "MCP server %s answered 429 to %s; retry %d/%d in %.2fs",
                 server_name,
+                operation,
                 attempt + 1,
                 max_retries,
                 delay,

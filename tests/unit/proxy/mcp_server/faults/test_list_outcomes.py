@@ -435,6 +435,7 @@ async def test_retry_upstream_rate_limit_backs_off_then_reraises() -> None:
         await retry_upstream_rate_limit(
             always_limited,
             "srv",
+            operation="tools/list",
             max_retries=3,
             base_delay=0.5,
             max_delay=5.0,
@@ -463,6 +464,7 @@ async def test_retry_upstream_rate_limit_honors_retry_after_up_to_cap() -> None:
         await retry_upstream_rate_limit(
             always_limited,
             "srv",
+            operation="tools/list",
             max_retries=3,
             base_delay=0.5,
             max_delay=5.0,
@@ -496,6 +498,7 @@ async def test_retry_upstream_rate_limit_parses_http_date_retry_after() -> None:
         await retry_upstream_rate_limit(
             limited,
             "srv",
+            operation="tools/list",
             max_retries=3,
             base_delay=0.5,
             max_delay=5.0,
@@ -526,7 +529,14 @@ async def test_retry_upstream_rate_limit_passes_through_non_429() -> None:
     expected_error: Final = pytest.raises(ValueError, match="broken")
     with expected_error as exc_info:
         await retry_upstream_rate_limit(
-            broken, "srv", max_retries=3, base_delay=0.5, max_delay=5.0, sleep=record, jitter=lambda: 0.0
+            broken,
+            "srv",
+            operation="tools/list",
+            max_retries=3,
+            base_delay=0.5,
+            max_delay=5.0,
+            sleep=record,
+            jitter=lambda: 0.0,
         )
 
     assert exc_info.value is failure
@@ -555,6 +565,7 @@ async def test_retry_upstream_rate_limit_negative_max_retries_is_a_single_attemp
         await retry_upstream_rate_limit(
             always_limited,
             "srv",
+            operation="tools/list",
             max_retries=-1,
             base_delay=0.5,
             max_delay=5.0,
@@ -589,6 +600,7 @@ async def test_retry_deadline_skips_sleep_that_would_pass_deadline() -> None:
         await retry_upstream_rate_limit(
             always_limited,
             "srv",
+            operation="tools/list",
             max_retries=3,
             base_delay=2.0,
             max_delay=5.0,
@@ -623,7 +635,7 @@ async def test_retry_attempt_is_interrupted_at_deadline() -> None:
     with anyio.fail_after(5):
         with expected_error as exc_info:
             await retry_upstream_rate_limit(
-                fetch, "srv", max_retries=3, base_delay=0.0, max_delay=5.0, deadline_seconds=0.2
+                fetch, "srv", operation="tools/list", max_retries=3, base_delay=0.0, max_delay=5.0, deadline_seconds=0.2
             )
 
     assert exc_info.value is failure
@@ -640,7 +652,7 @@ async def test_retry_deadline_does_not_bound_first_attempt() -> None:
         return "tools"
 
     result: Final = await retry_upstream_rate_limit(
-        slow, "srv", max_retries=3, base_delay=0.5, max_delay=5.0, deadline_seconds=0.05
+        slow, "srv", operation="tools/list", max_retries=3, base_delay=0.5, max_delay=5.0, deadline_seconds=0.05
     )
 
     assert result == "tools"
@@ -665,7 +677,14 @@ async def test_retry_upstream_rate_limit_never_retries_cancellation() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await retry_upstream_rate_limit(
-            cancelled, "srv", max_retries=3, base_delay=0.5, max_delay=5.0, sleep=record, jitter=lambda: 0.0
+            cancelled,
+            "srv",
+            operation="tools/list",
+            max_retries=3,
+            base_delay=0.5,
+            max_delay=5.0,
+            sleep=record,
+            jitter=lambda: 0.0,
         )
 
     assert calls == 1

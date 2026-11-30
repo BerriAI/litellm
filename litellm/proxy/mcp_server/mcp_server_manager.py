@@ -4887,6 +4887,7 @@ class MCPServerManager:
             retry_upstream_rate_limit,
             partial(self._fetch_tools_page_with_timeout, client, server, params),
             server.name,
+            operation="tools/list",
             deadline_seconds=MCP_TOOL_LISTING_TIMEOUT,
         )
 
@@ -6005,6 +6006,7 @@ class MCPServerManager:
                 listing: Final = await retry_upstream_rate_limit(
                     lambda: client.list_tools_result(raise_on_error=True),
                     server_name,
+                    operation="tools/list",
                     deadline_seconds=MCP_TOOL_LISTING_TIMEOUT,
                 )
                 verbose_logger.debug("Tools from %s: %s", server_name, listing.tools)
@@ -7071,8 +7073,7 @@ class MCPServerManager:
             raw_headers=raw_headers,
             client_ip=client_ip,
         )
-        persistent_session: Final = await self._upstream_session_for(client, mcp_server, raw_headers)
-
+        _timeout: Final = mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
         call_tool_params: Final = MCPCallToolRequestParams(
             name=original_tool_name,
             arguments=arguments,
@@ -7097,7 +7098,7 @@ class MCPServerManager:
                 raw_headers=raw_headers,
                 client_ip=client_ip,
                 allow_input_required=allow_input_required,
-                persistent_session=persistent_session,
+                persistent_session=await self._upstream_session_for(client, mcp_server, raw_headers),
             )
         else:
             # Scoped to the two client-forwarded token modes this stack introduced; legacy
@@ -7107,71 +7108,54 @@ class MCPServerManager:
             managed_per_user: Final = mcp_server.is_gateway_managed_oauth2 and mcp_server.needs_user_oauth_token
             server_label: Final = mcp_server.name or mcp_server.server_name or mcp_server.alias or ""
 
-            async def _call_tool_via_client(client: MCPClient, params: MCPCallToolRequestParams):
+            async def _call_tool_once() -> CallToolResult | InputRequiredResult:
+                persistent_session: Final = await self._upstream_session_for(client, mcp_server, raw_headers)
                 async with self._outbound_limit(mcp_server, persistent_session):
-                    if not relays_upstream_auth and not managed_per_user:
-                        return await client.call_tool(
-                            params,
-                            host_progress_callback=host_progress_callback,
-                            allow_input_required=allow_input_required,
-                            persistent_session=persistent_session,
-                        )
-                    # The client-forwarded modes carry the caller's own upstream token, so an upstream
-                    # 401 (expired/invalid token) is the caller's to resolve: relay it as
-                    # MCPUpstreamAuthError so single-server REST callers turn it into a 401 +
-                    # WWW-Authenticate and re-run the upstream OAuth flow. Only 401 is a re-auth signal
-                    # (mirrors the list path and MCPUpstreamAuthError's contract); a 403 is a genuine
-                    # authorization failure that re-auth won't fix, so it takes the non-auth branch and
-                    # stays a visible warning. raise_on_error only re-raises transport failures
-                    # (tool-level isError results are still returned normally); a non-auth failure keeps
-                    # the same isError degradation the default path produces.
-                    try:
-                        return await client.call_tool(
-                            params,
-                            host_progress_callback=host_progress_callback,
-                            raise_on_error=True,
-                            allow_input_required=allow_input_required,
-                            persistent_session=persistent_session,
-                        )
-                    except Exception as e:
-                        if is_url_elicitation_required(e):
-                            raise
-                        required_scope: Final = upstream_insufficient_scope(e) if managed_per_user else None
-                        if required_scope is not None:
-                            await _note_scope_refusal(mcp_server, user_api_key_auth, e)
-                            raise MCPUpstreamAuthError(
-                                status_code=403,
-                                www_authenticate=None,
-                                server_name=mcp_server.alias or server_label,
-                                required_scope=required_scope,
-                                server_id=mcp_server.server_id,
-                            ) from e
-                        auth_info: Final = _extract_upstream_auth_failure(e)
-                        if not relays_upstream_auth or auth_info is None or auth_info[0] != 401:
-                            # A genuine (non-auth or 403-forbidden) upstream/transport failure.
-                            # raise_on_error demoted the client-layer log to debug, so surface it here at
-                            # warning level to keep the outage visible; the caller still gets the graceful
-                            # isError result the default masking path would have produced. Log the
-                            # exception type only, never str(e), which for an httpx error embeds the
-                            # upstream URL (a credential can hide in it).
-                            verbose_logger.warning(
-                                "Pass-through MCP tool call failed against %s (non-auth, %s)",
-                                server_label,
-                                type(e).__name__,
-                            )
-                            return client.error_tool_result(e)
+                    return await client.call_tool(
+                        call_tool_params,
+                        host_progress_callback=host_progress_callback,
+                        raise_on_error=True,
+                        allow_input_required=allow_input_required,
+                        persistent_session=persistent_session,
+                    )
+
+            async def _call_tool_via_client() -> CallToolResult | InputRequiredResult:
+                try:
+                    # A 429 means the upstream did not run the call, so retrying cannot run it twice.
+                    return await retry_upstream_rate_limit(
+                        _call_tool_once, server_label, operation="tools/call", deadline_seconds=_timeout
+                    )
+                except Exception as e:
+                    if is_url_elicitation_required(e):
+                        raise
+                    required_scope: Final = upstream_insufficient_scope(e) if managed_per_user else None
+                    if required_scope is not None:
+                        await _note_scope_refusal(mcp_server, user_api_key_auth, e)
+                        raise MCPUpstreamAuthError(
+                            status_code=403,
+                            www_authenticate=None,
+                            server_name=mcp_server.alias or server_label,
+                            required_scope=required_scope,
+                            server_id=mcp_server.server_id,
+                        ) from e
+                    auth_info: Final = _extract_upstream_auth_failure(e)
+                    if relays_upstream_auth and auth_info is not None and auth_info[0] == 401:
                         _, www_authenticate = auth_info
                         raise MCPUpstreamAuthError(
                             status_code=401,
                             www_authenticate=www_authenticate,
                             server_name=server_label,
                         ) from e
+                    log_failure: Final = (
+                        verbose_logger.warning if relays_upstream_auth or managed_per_user else verbose_logger.error
+                    )
+                    log_failure("MCP tool call failed against %s (%s)", server_label, type(e).__name__)
+                    return client.error_tool_result(e)
 
-            tool_call_coro = _call_tool_via_client(client, call_tool_params)
+            tool_call_coro = _call_tool_via_client()
 
         tasks.append(asyncio.create_task(tool_call_coro))
 
-        _timeout: Final = mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
         try:
             mcp_responses: Final = await asyncio.wait_for(
                 _gather_before_relaying_url_elicitation(tasks), timeout=_timeout

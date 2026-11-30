@@ -32,6 +32,9 @@ from mcp.types import (
     URL_ELICITATION_REQUIRED,
     CallToolResult,
     GetPromptResult,
+    InputRequiredResult,
+    JSONRPCNotification,
+    JSONRPCRequest,
     ListToolsResult,
     PaginatedRequestParams,
     Prompt,
@@ -2783,38 +2786,6 @@ class TestMCPServerManager:
 
         assert result.is_error is True
         assert result.content == [TextContent(type="text", text="MCPError: upstream refused")]
-
-    @pytest.mark.asyncio
-    async def test_call_non_passthrough_does_not_opt_into_raise_on_error(self):
-        """Non-client-forwarded auth types keep the default call_tool masking (raise_on_error stays
-        off), so this relay is scoped to the pass-through modes and cannot regress api_key/OBO calls."""
-        server = MCPServer(
-            server_id="ak-call",
-            name="ak-call-server",
-            url="https://up.example.com/mcp",
-            transport=MCPTransport.http,
-            auth_type=MCPAuth.api_key,
-            authentication_token="static-key",
-        )
-        manager = MCPServerManager()
-        mock_client = AsyncMock()
-        mock_client.call_tool = AsyncMock(return_value=CallToolResult(content=[], isError=False))
-        manager.create_mcp_client = AsyncMock(return_value=mock_client)
-
-        result = await manager._call_regular_mcp_tool(
-            mcp_server=server,
-            original_tool_name="tool",
-            arguments={},
-            tasks=[],
-            mcp_auth_header=None,
-            mcp_server_auth_headers=None,
-            oauth2_headers=None,
-            raw_headers=None,
-            proxy_logging_obj=None,
-        )
-
-        assert result.is_error is False
-        assert mock_client.call_tool.call_args.kwargs.get("raise_on_error") is not True
 
     def _token_exchange_server(self, server_id: str) -> "MCPServer":
         return MCPServer(
@@ -7862,6 +7833,7 @@ class TestMCPServerManager:
         async def mock_call_tool(
             params,
             host_progress_callback=None,
+            raise_on_error: bool = False,
             allow_input_required=False,
             persistent_session: PersistentMCPSession | None = None,
         ):
@@ -23262,6 +23234,192 @@ class TestMCPUpstreamRateLimitRetry:
 
         assert exc_info.value.fault == ServerListFault(tag="upstream_error", status_code=429)
         assert list_tools_page.await_count == 2
+
+
+_CLIENT_MESSAGE: Final = TypeAdapter[JSONRPCRequest | JSONRPCNotification](JSONRPCRequest | JSONRPCNotification)
+
+
+class _RateLimitingUpstream:
+    """A streamable-HTTP MCP upstream that answers each tools/call with the next scripted status."""
+
+    def __init__(self, tool_call_statuses: list[int], headers: dict[str, str] | None = None) -> None:
+        self._statuses: Final = iter(tool_call_statuses)
+        self._headers: Final = headers or {}
+        self.tool_calls = 0
+        self.initializes = 0
+
+    def respond(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(405 if request.method == "GET" else 200)
+        payload: Final = _CLIENT_MESSAGE.validate_json(request.content)
+        if not isinstance(payload, JSONRPCRequest):
+            return httpx2.Response(202)
+        if payload.method == "initialize":
+            self.initializes += 1
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload.id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "serverInfo": {"name": "upstream", "version": "1"},
+                        "capabilities": {"tools": {}},
+                    },
+                },
+            )
+        if payload.method == "tools/list":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload.id,
+                    "result": {"tools": [{"name": "tool", "inputSchema": {"type": "object"}}]},
+                },
+            )
+        assert payload.method == "tools/call"
+        self.tool_calls += 1
+        status: Final = next(self._statuses, 200)
+        if status != 200:
+            return httpx2.Response(status, headers=self._headers)
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": payload.id,
+                "result": {"content": [{"type": "text", "text": "done"}], "isError": False},
+            },
+        )
+
+
+async def _call_tool_through(
+    upstream: _RateLimitingUpstream,
+    *,
+    auth_type: MCPAuthType | None = None,
+    timeout: float | None = None,
+    raw_headers: dict[str, str] | None = None,
+    manager: MCPServerManager | None = None,
+) -> CallToolResult | InputRequiredResult:
+    server: Final = MCPServer(
+        server_id="rate-limited",
+        name="rate-limited",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=auth_type,
+        timeout=timeout,
+    )
+    with anyio.fail_after(10):
+        return await (
+            manager or MCPServerManager(upstream_transport=httpx2.MockTransport(upstream.respond))
+        )._call_regular_mcp_tool(
+            mcp_server=server,
+            original_tool_name="tool",
+            arguments={},
+            tasks=[],
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            oauth2_headers=None,
+            raw_headers=raw_headers,
+            proxy_logging_obj=None,
+        )
+
+
+def _text_of(result: CallToolResult | InputRequiredResult) -> str:
+    assert isinstance(result, CallToolResult)
+    return "".join(block.text for block in result.content if isinstance(block, TextContent))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_type", [None, MCPAuth.true_passthrough])
+async def test_tool_call_answered_429_is_retried_and_returns_the_result(auth_type: MCPAuthType | None) -> None:
+    upstream: Final = _RateLimitingUpstream([429, 429], {"Retry-After": "0"})
+
+    result: Final = await _call_tool_through(upstream, auth_type=auth_type)
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is False
+    assert _text_of(result) == "done"
+    assert upstream.tool_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_tool_call_429_on_a_stateful_gateway_session_retries_on_a_fresh_upstream_session(
+    _active_mcp_request_context: None,
+) -> None:
+    upstream: Final = _RateLimitingUpstream([429], {"Retry-After": "0"})
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream.respond))
+    manager.track_gateway_session("gw-rate-limited")
+    try:
+        result: Final = await _call_tool_through(
+            upstream, raw_headers={"mcp-session-id": "gw-rate-limited"}, manager=manager
+        )
+    finally:
+        manager.release_upstream_sessions("gw-rate-limited")
+
+    assert _text_of(result) == "done"
+    assert upstream.tool_calls == 2
+    assert upstream.initializes == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("retry_after", "tool_calls"), [("0", 2), ("60", 1)])
+async def test_tool_call_429_waits_for_retry_after_only_within_the_call_timeout(
+    retry_after: str, tool_calls: int
+) -> None:
+    upstream: Final = _RateLimitingUpstream([429], {"Retry-After": retry_after})
+
+    result: Final = await _call_tool_through(upstream, timeout=2.0)
+
+    assert upstream.tool_calls == tool_calls
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is (tool_calls == 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [500, 503])
+async def test_tool_call_failing_with_another_status_is_not_retried(status_code: int) -> None:
+    upstream: Final = _RateLimitingUpstream([status_code], {"Retry-After": "0"})
+
+    result: Final = await _call_tool_through(upstream)
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert str(status_code) in _text_of(result)
+    assert upstream.tool_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_call_still_rate_limited_after_every_retry_returns_the_429_error_result() -> None:
+    upstream: Final = _RateLimitingUpstream([429] * 10, {"Retry-After": "0"})
+
+    result: Final = await _call_tool_through(upstream)
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert "429" in _text_of(result)
+    assert upstream.tool_calls == 1 + MCP_UPSTREAM_RATE_LIMIT_MAX_RETRIES
+
+
+@pytest.mark.asyncio
+async def test_passthrough_tool_call_401_is_relayed_without_a_retry() -> None:
+    upstream: Final = _RateLimitingUpstream([401], {"WWW-Authenticate": 'Bearer realm="upstream"'})
+
+    with pytest.raises(MCPUpstreamAuthError) as raised:
+        await _call_tool_through(upstream, auth_type=MCPAuth.true_passthrough)
+
+    assert raised.value.status_code == 401
+    assert upstream.tool_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_call_401_on_a_server_with_its_own_credential_is_an_error_result_without_a_retry() -> None:
+    upstream: Final = _RateLimitingUpstream([401], {"WWW-Authenticate": 'Bearer realm="upstream"'})
+
+    result: Final = await _call_tool_through(upstream)
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert upstream.tool_calls == 1
 
 
 @pytest.mark.asyncio

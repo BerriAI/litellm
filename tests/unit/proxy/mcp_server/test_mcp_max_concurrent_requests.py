@@ -119,6 +119,7 @@ def _patch_client_with_tracker(manager: MCPServerManager, tracker: _ConcurrencyT
                 self,
                 params,
                 host_progress_callback=None,
+                raise_on_error: bool = False,
                 allow_input_required=False,
                 persistent_session: PersistentMCPSession | None = None,
             ):
