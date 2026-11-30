@@ -37,6 +37,11 @@ requests:
     body: {model: claude, max_tokens: 16, messages: [], additional_drop_params: [temperature]}
     expect: rust
 
+  - name: the request's stream cost header
+    headers: {authorization: Bearer gateway-key, x-litellm-include-cost-in-streaming-usage: "true"}
+    body: {model: claude, max_tokens: 16, messages: [], stream: true}
+    expect: rust
+
   - name: a deployment with no timeout at all
     headers: {authorization: Bearer gateway-key}
     body: {model: claude-no-timeout, max_tokens: 16, messages: []}

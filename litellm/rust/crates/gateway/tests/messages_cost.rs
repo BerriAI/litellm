@@ -37,15 +37,18 @@ async fn provider() -> Response<Body> {
         .unwrap()
 }
 
+const STREAM_COST: &str = "litellm_settings:\n  include_cost_in_streaming_usage: true\n";
+
 #[rstest]
-#[case::on(
-    "litellm_settings:\n  include_cost_in_streaming_usage: true\n",
-    Some(0.5)
-)]
-#[case::unset("", None)]
+#[case::the_setting(STREAM_COST, None, Some(0.5))]
+#[case::the_setting_beside_a_header_off(STREAM_COST, Some("false"), Some(0.5))]
+#[case::the_header("", Some("yes"), Some(0.5))]
+#[case::the_header_off("", Some("false"), None)]
+#[case::neither("", None, None)]
 #[tokio::test]
-async fn the_streaming_cost_setting_reaches_an_admitted_messages_stream(
+async fn the_setting_or_the_calls_header_puts_the_cost_on_an_admitted_messages_stream(
     #[case] litellm_settings: &str,
+    #[case] header: Option<&str>,
     #[case] cost: Option<f64>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -73,7 +76,11 @@ async fn the_streaming_cost_setting_reaches_an_admitted_messages_stream(
         )
         .unwrap(),
     );
-    let request = Request::post("/v1/messages")
+    let request = header
+        .into_iter()
+        .fold(Request::post("/v1/messages"), |request, value| {
+            request.header("x-litellm-include-cost-in-streaming-usage", value)
+        })
         .header("authorization", "Bearer sk-master")
         .header("content-type", "application/json")
         .body(Body::from(
