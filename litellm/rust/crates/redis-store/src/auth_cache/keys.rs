@@ -1,6 +1,6 @@
 use litellm_python_compat::{Value, json};
 
-/// One object the auth cache holds. `key` writes the bytes `main`'s Python writes for it. Some of
+/// One object the auth cache holds. `key` writes the bytes Python writes for it. Some of
 /// those spellings are ambiguous (a bare user id, `{team_id}_{user_id}`, a JWT claim value holding
 /// `:`), so a key is never parsed back: writers name the object, and evictions carry wire keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -16,7 +16,7 @@ pub enum AuthObject {
         team_id: String,
         user_id: String,
     },
-    /// The budget reservation's copy of the same row, under a key of its own on `main`.
+    /// The budget reservation's copy of the same row, under a key of its own in Python.
     TeamMembershipReservation {
         user_id: String,
         team_id: String,
