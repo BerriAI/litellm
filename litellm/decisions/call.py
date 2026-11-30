@@ -258,14 +258,8 @@ class OpenAIDecisionRequestFields:
                 "safety_identifier": safety_identifier,
                 "audio": self.audio,
                 "videos": self.videos,
-                "prompt_cache_key": (
-                    _valid_prompt_cache_key(self.prompt_cache_key) if drops_params else self.prompt_cache_key
-                ),
-                "prompt_cache_options": (
-                    _valid_prompt_cache_options(self.prompt_cache_options)
-                    if drops_params
-                    else self.prompt_cache_options
-                ),
+                "prompt_cache_key": _valid_prompt_cache_key(self.prompt_cache_key),
+                "prompt_cache_options": _valid_prompt_cache_options(self.prompt_cache_options),
             }
         )
 
@@ -422,12 +416,17 @@ def _fields_without_unsupported_breakpoints(
             return fields
 
 
-def _without_unsupported_breakpoints(
+def _without_unsupported_prompt_cache(
     ir_request: DecisionsIRRequest, provider_config: BaseDecisionsConfig
 ) -> DecisionsIRRequest:
     if provider_config.supports_prompt_cache:
         return ir_request
-    return replace(ir_request, input=without_prompt_cache_breakpoints(ir_request.input))
+    return replace(
+        ir_request,
+        input=without_prompt_cache_breakpoints(ir_request.input),
+        prompt_cache_key=None,
+        prompt_cache_options=None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,12 +472,6 @@ def _unsupported_params(
         _has_developer_or_system_message(ir_request.input)
         and not provider_config.supports_developer_and_system_messages
     )
-    refuses_prompt_cache_key: Final = (
-        ir_request.prompt_cache_key is not None and not provider_config.supports_prompt_cache
-    )
-    refuses_prompt_cache_options: Final = (
-        ir_request.prompt_cache_options is not None and not provider_config.supports_prompt_cache
-    )
     return (
         *(("safety_identifier",) if refuses_safety_identifier else ()),
         *(() if refused_image_param is None else (refused_image_param,)),
@@ -488,8 +481,6 @@ def _unsupported_params(
         *(("videos",) if refuses_videos else ()),
         *(("input_json",) if refuses_json_input else ()),
         *(("developer and system messages",) if refuses_developer_and_system_messages else ()),
-        *(("prompt_cache_key",) if refuses_prompt_cache_key else ()),
-        *(("prompt_cache_options",) if refuses_prompt_cache_options else ()),
     )
 
 
@@ -541,8 +532,6 @@ def _without_unsupported_params(
         ir_request,
         input=_supported_input(supported_input, provider_config, headers),
         safety_identifier=ir_request.safety_identifier if provider_config.supports_safety_identifier else None,
-        prompt_cache_key=ir_request.prompt_cache_key if provider_config.supports_prompt_cache else None,
-        prompt_cache_options=ir_request.prompt_cache_options if provider_config.supports_prompt_cache else None,
         assets=ir_request.assets if provider_config.supports_assets(headers) else MappingProxyType({}),
         questions=(
             ir_request.questions
@@ -721,7 +710,7 @@ def prepare_call(
         )
 
     caller_ir_request: Final = _without_malformed_images(
-        _without_unsupported_breakpoints(
+        _without_unsupported_prompt_cache(
             _ir_request(request, request_safety_identifier, _caller_drops_params(kwargs)), provider_config
         ),
         _drops_params(kwargs),

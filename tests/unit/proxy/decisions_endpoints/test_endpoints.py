@@ -1173,36 +1173,19 @@ def test_prompt_cache_controls_reach_an_openai_deployment_unchanged(
     }
 
 
-def test_prompt_cache_fields_are_refused_by_a_deployment_without_prompt_cache(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    _route_decider_to(monkeypatch, {"model": "perplexity/pplx-decider-v1-27b", "api_key": "test-key"})
-    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
-
-    response: Final = client.post(
-        "/v1/decisions",
-        json={
-            "model": "decider",
-            "input": [_CACHED_POLICY_USER_MESSAGE, _IMAGE_TEXT_MESSAGE],
-            "questions": [_PREDICATE],
-            "prompt_cache_key": "defect-review",
-            "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
-        },
-    )
-
-    assert response.status_code == 400, response.text
-    assert "['prompt_cache_key', 'prompt_cache_options']" in response.json()["error"]["message"]
-    assert not upstream.called
-
-
+@pytest.mark.parametrize("deployment_drops_params", (False, True), ids=("strict", "drop_params"))
 @pytest.mark.parametrize("ttl", ("30m", "1h"), ids=("known_ttl", "unknown_ttl"))
-def test_prompt_cache_controls_are_dropped_by_a_deployment_without_prompt_cache_that_drops_params(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, ttl: str
+def test_prompt_cache_controls_are_dropped_by_a_deployment_without_prompt_cache(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    ttl: str,
+    deployment_drops_params: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     _route_decider_to(
-        monkeypatch, {"model": "perplexity/pplx-decider-v1-27b", "api_key": "test-key", "drop_params": True}
+        monkeypatch,
+        {"model": "perplexity/pplx-decider-v1-27b", "api_key": "test-key", "drop_params": deployment_drops_params},
     )
     upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
 
@@ -1400,7 +1383,7 @@ _OPENAI_DECISION_RESPONSE: Final[Mapping[str, object]] = {
 @pytest.mark.parametrize(
     ("request_fields", "field_name", "wire_fields"), _MALFORMED_PROMPT_CACHE_REQUESTS, ids=_MALFORMED_PROMPT_CACHE_IDS
 )
-def test_malformed_prompt_cache_values_are_refused_unless_the_openai_deployment_drops_params(
+def test_malformed_prompt_cache_values_are_trimmed_and_malformed_breakpoints_refused_unless_dropped(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
@@ -1422,7 +1405,7 @@ def test_malformed_prompt_cache_values_are_refused_unless_the_openai_deployment_
         "/v1/decisions", json={"model": "decider", "questions": [_PREDICATE], **request_fields}
     )
 
-    if not deployment_drops_params:
+    if not deployment_drops_params and field_name == "prompt_cache_breakpoint":
         assert response.status_code == 400, response.text
         assert field_name in response.json()["error"]["message"]
         assert not upstream.called
@@ -1439,7 +1422,7 @@ def test_malformed_prompt_cache_values_are_refused_unless_the_openai_deployment_
 @pytest.mark.parametrize(
     ("request_fields", "drop_params_wire_fields"), _UNACCEPTED_PROMPT_CACHE_REQUESTS, ids=_UNACCEPTED_PROMPT_CACHE_IDS
 )
-def test_prompt_cache_values_openai_rejects_reach_it_as_written_unless_the_deployment_drops_params(
+def test_cache_values_openai_rejects_are_trimmed_and_breakpoints_reach_it_as_written_unless_dropped(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
@@ -1464,7 +1447,11 @@ def test_prompt_cache_values_openai_rejects_reach_it_as_written_unless_the_deplo
     assert json.loads(upstream.calls[0].request.content) == {
         "model": "gpt-6-luna",
         "questions": [_PREDICATE],
-        **(drop_params_wire_fields if deployment_drops_params else request_fields),
+        **(
+            drop_params_wire_fields
+            if deployment_drops_params
+            else {**drop_params_wire_fields, "input": request_fields["input"]}
+        ),
     }
 
 

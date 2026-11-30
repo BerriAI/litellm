@@ -581,7 +581,10 @@ async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_con
                     "type": "choice",
                     "name": "sentiment",
                     "choice": "positive",
-                    "probabilities": [{"value": "positive", "probability": 0.8}, {"value": "negative", "probability": 0.2}],
+                    "probabilities": [
+                        {"value": "positive", "probability": 0.8},
+                        {"value": "negative", "probability": 0.2},
+                    ],
                 }
             ],
         }
@@ -590,7 +593,11 @@ async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_con
         json={
             **_RESPONSE,
             "answers": {
-                "sentiment": {"type": "choice", "choice": "positive", "probabilities": {"positive": 0.8, "negative": 0.2}}
+                "sentiment": {
+                    "type": "choice",
+                    "choice": "positive",
+                    "probabilities": {"positive": 0.8, "negative": 0.2},
+                }
             },
         }
     )
@@ -687,7 +694,10 @@ async def test_a_provider_answer_without_confidence_is_still_a_server_error(
     [
         (
             "decisions",
-            {"input": "review", "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}]},
+            {
+                "input": "review",
+                "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            },
             _OPENAI_PREDICATE_RESPONSE,
         ),
         ("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE),
@@ -2669,27 +2679,9 @@ _SCREEN_MESSAGE_WITH_BREAKPOINT: Final[Mapping[str, object]] = {
 
 
 @pytest.mark.asyncio
-async def test_prompt_cache_fields_are_refused_by_a_provider_without_prompt_cache(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    route: Final = respx_mock.post(_PERPLEXITY_DECISIONS_URL).respond(json=_RESPONSE)
-
-    with pytest.raises(litellm.UnsupportedParamsError, match=r"\['prompt_cache_key', 'prompt_cache_options'\]"):
-        await litellm.adecisions(
-            model="perplexity/pplx-decider-v1-27b",
-            api_key="caller-key",
-            input=[_CACHED_POLICY_USER_MESSAGE, _SCREEN_MESSAGE_WITH_BREAKPOINT],
-            questions=_PREDICATE_QUESTIONS,
-            **_PROMPT_CACHE_KWARGS,
-        )
-
-    assert not route.called
-
-
-@pytest.mark.asyncio
-async def test_drop_params_drops_prompt_cache_controls_for_a_provider_without_prompt_cache(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("drop_params", (False, True), ids=("strict", "drop_params"))
+async def test_prompt_cache_controls_are_dropped_for_a_provider_without_prompt_cache(
+    drop_params: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     route: Final = respx_mock.post(_PERPLEXITY_DECISIONS_URL).respond(json=_RESPONSE)
@@ -2699,7 +2691,7 @@ async def test_drop_params_drops_prompt_cache_controls_for_a_provider_without_pr
         api_key="caller-key",
         input=[_CACHED_POLICY_USER_MESSAGE, _SCREEN_MESSAGE_WITH_BREAKPOINT],
         questions=_PREDICATE_QUESTIONS,
-        drop_params=True,
+        drop_params=drop_params,
         **_PROMPT_CACHE_KWARGS,
     )
 
@@ -2772,29 +2764,14 @@ _UNSENT_PROMPT_CACHE_VALUES: Final[tuple[Mapping[str, object], ...]] = (
 
 
 @pytest.mark.parametrize("prompt_cache_kwargs", _UNSENT_PROMPT_CACHE_VALUES, ids=("non_string_key", "unknown_ttl"))
-def test_prompt_cache_values_are_refused_by_a_provider_without_prompt_cache(
-    prompt_cache_kwargs: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("drop_params", (False, True), ids=("strict", "drop_params"))
+def test_prompt_cache_values_are_dropped_for_a_provider_without_prompt_cache(
+    drop_params: bool,
+    prompt_cache_kwargs: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    route: Final = respx_mock.post(_PERPLEXITY_DECISIONS_URL).respond(json=_RESPONSE)
-
-    with pytest.raises(litellm.BadRequestError, match=next(iter(prompt_cache_kwargs))):
-        litellm.decisions(
-            model="perplexity/pplx-decider-v1-27b",
-            api_key="caller-key",
-            input=_SCREEN_TEXT,
-            questions=_PREDICATE_QUESTIONS,
-            **prompt_cache_kwargs,
-        )
-
-    assert not route.called
-
-
-@pytest.mark.parametrize("prompt_cache_kwargs", _UNSENT_PROMPT_CACHE_VALUES, ids=("non_string_key", "unknown_ttl"))
-def test_drop_params_drops_prompt_cache_values_for_a_provider_without_prompt_cache(
-    prompt_cache_kwargs: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", True)
+    monkeypatch.setattr(litellm, "drop_params", drop_params)
     route: Final = respx_mock.post(_PERPLEXITY_DECISIONS_URL).respond(json=_RESPONSE)
 
     litellm.decisions(
