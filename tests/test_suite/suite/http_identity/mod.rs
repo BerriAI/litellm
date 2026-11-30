@@ -3,6 +3,7 @@
 //! and Redis, driven in process through `tower::ServiceExt::oneshot`.
 
 mod admin_agents;
+mod admin_budgets;
 mod admin_diagnostics;
 mod admin_identity;
 mod admin_invitations;

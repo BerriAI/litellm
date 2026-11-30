@@ -1315,9 +1315,10 @@ impl BillingRepo for LedgerDown {
         amount: Money,
         reason: String,
         actor: UserId,
-    ) -> Result<(), ledger::BillingError> {
+        idem: Option<&litellm_ports::idempotency::IdempotencyKey>,
+    ) -> Result<ledger::AdjustOutcome, ledger::BillingError> {
         self.inner
-            .adjust_budget(account, amount, reason, actor)
+            .adjust_budget(account, amount, reason, actor, idem)
             .await
     }
 
