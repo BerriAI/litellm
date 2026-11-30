@@ -43,8 +43,8 @@ config:
       - claude: [claude-backup]
   litellm_settings:
     drop_params: true
-    # Uncomment to send every request to Python, including non-streaming calls.
-    # include_cost_in_streaming_usage: true
+    # Rust includes usage.cost in the final message_delta for a priced stream.
+    include_cost_in_streaming_usage: true
     # List these built-ins under callbacks. Adding a custom Python hook here
     # sends every request to Python.
     callbacks: [dynamic_rate_limiter_v3, prometheus, s3_v2]
