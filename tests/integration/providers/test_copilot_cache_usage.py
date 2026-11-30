@@ -30,7 +30,12 @@ def _provider(request: Request) -> Reply:
     body: Final = _JSON.validate_json(request.body)
     (message,) = _MESSAGES.validate_python(body["messages"])
     shape: Final = message["content"]
-    if shape == "Native reply" or request.target == "/v1/messages":
+    if shape in ("Native reply", "Native reply with uncached total") or request.target == "/v1/messages":
+        usage: Final = (
+            {**_NATIVE_USAGE, "total_tokens": sum(_NATIVE_USAGE.values())}
+            if shape == "Native reply with uncached total"
+            else _NATIVE_USAGE
+        )
         return Reply(
             body=json.dumps(
                 {
@@ -40,7 +45,7 @@ def _provider(request: Request) -> Reply:
                     "model": _MODEL.split("/", 1)[1],
                     "content": [{"type": "text", "text": "OK"}],
                     "stop_reason": "end_turn",
-                    "usage": _NATIVE_USAGE,
+                    "usage": usage,
                     "copilot_usage": _CACHE,
                 }
             ).encode()
@@ -123,10 +128,19 @@ def copilot_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gatewa
         ("/v1/chat/completions", "Chat reply", True),
         ("/v1/chat/completions", "Usage with choice", True),
         ("/v1/chat/completions", "Native reply", False),
+        ("/v1/chat/completions", "Native reply with uncached total", False),
         ("/v1/messages", "Native reply", False),
         ("/v1/responses", "Chat reply", False),
     ],
-    ids=("chat", "chat-stream", "chat-stream-usage-with-choice", "chat-native-reply", "messages", "responses"),
+    ids=(
+        "chat",
+        "chat-stream",
+        "chat-stream-usage-with-choice",
+        "chat-native-reply",
+        "chat-native-uncached-total",
+        "messages",
+        "responses",
+    ),
 )
 def test_copilot_cache_token_details_are_included_in_usage(
     copilot_gateway: Gateway, endpoint: str, prompt: str, stream: bool

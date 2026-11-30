@@ -228,6 +228,8 @@ class GithubCopilotConfig(OpenAIConfig):
     @staticmethod
     def _normalize_anthropic_usage(usage: Mapping[str, object]) -> dict[str, object]:
         normalized: Final = dict(usage)
+        if "output_tokens" in usage and "completion_tokens" not in usage:
+            normalized["completion_tokens"] = usage["output_tokens"]
         if isinstance(input_tokens := usage.get("input_tokens"), int) and "prompt_tokens" not in usage:
             cache_tokens: Final = sum(
                 count
@@ -235,8 +237,13 @@ class GithubCopilotConfig(OpenAIConfig):
                 if isinstance(count := usage.get(key), int)
             )
             normalized["prompt_tokens"] = input_tokens + cache_tokens
-        if "output_tokens" in usage and "completion_tokens" not in usage:
-            normalized["completion_tokens"] = usage["output_tokens"]
+            completion_tokens: Final = normalized.get("completion_tokens")
+            if (
+                cache_tokens > 0
+                and isinstance(completion_tokens, int)
+                and usage.get("total_tokens") == input_tokens + completion_tokens
+            ):
+                normalized["total_tokens"] = input_tokens + cache_tokens + completion_tokens
         if "total_tokens" not in normalized:
             normalized["total_tokens"] = sum(
                 total_count
