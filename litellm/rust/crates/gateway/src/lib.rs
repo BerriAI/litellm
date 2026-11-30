@@ -52,6 +52,7 @@ use std::{path::Path, sync::Arc};
 use axum::Router;
 
 use litellm_config::{Config, Environment};
+use litellm_cost::adjust::{CostConfig, Discounts};
 use litellm_env::{Lookup, ProcessEnvironment};
 use litellm_gateway_inference::RoutingCache;
 use litellm_http::{
@@ -201,7 +202,10 @@ pub(crate) async fn inference_over(
     ))
     .with_use_x_forwarded_for(config.general_settings.use_x_forwarded_for)
     .with_max_base64_length_for_logging(variables.max_base64_length_for_logging)
-    .with_cost_discounts(config.litellm_settings.cost_discount_config.iter().cloned());
+    .with_cost_config(CostConfig {
+        discounts: Discounts::new(config.litellm_settings.cost_discount_config.iter().cloned()),
+        ..CostConfig::default()
+    });
     Ok(Inference {
         gateway: Arc::new(gateway),
         key_limiter,

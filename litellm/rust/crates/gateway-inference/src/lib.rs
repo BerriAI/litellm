@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use axum::{Router, routing::post};
-use litellm_cost::adjust::{CostConfig, Discounts};
+use litellm_cost::adjust::CostConfig;
 use litellm_http::{ClientVariant, HttpClientConfig, media::UrlPolicy};
 use litellm_inference::resources::CoreResources;
 use litellm_inference_messages::{MessagesRoute, MessagesSettings};
@@ -102,15 +102,9 @@ impl<H: Host> Gateway<H> {
         }
     }
 
-    /// `litellm_settings.cost_discount_config`, which every call priced from now on is discounted by.
-    pub fn with_cost_discounts(self, discounts: impl IntoIterator<Item = (String, f64)>) -> Self {
-        let pricing = Arc::new(pricing::CostMapPricing::new(
-            self.cost_map.clone(),
-            CostConfig {
-                discounts: Discounts::new(discounts),
-                ..CostConfig::default()
-            },
-        ));
+    /// The config's discounts and margins, which adjust every call priced from now on.
+    pub fn with_cost_config(self, config: CostConfig) -> Self {
+        let pricing = Arc::new(pricing::CostMapPricing::new(self.cost_map.clone(), config));
         Self {
             messages: self.messages.with_pricing(pricing.clone()),
             pricing,

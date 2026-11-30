@@ -348,6 +348,7 @@ mod tests {
     #[case::a_fraction_written_as_text(serde_json::json!({"anthropic": "0.25"}), &[("anthropic", 0.25)])]
     #[case::a_value_float_does_not_read(serde_json::json!({"anthropic": "x.xx", "openai": 0.1}), &[("openai", 0.1)])]
     #[case::no_mapping(serde_json::json!(["anthropic"]), &[])]
+    #[case::null(serde_json::Value::Null, &[])]
     fn cost_discount_config_is_read_as_python_prices_with_it(
         #[case] written: serde_json::Value,
         #[case] expected: &[(&str, f64)],
