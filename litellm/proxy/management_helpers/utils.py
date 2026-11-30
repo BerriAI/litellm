@@ -17,6 +17,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.litellm_core_utils.core_helpers import (
     KeywordArguments,
@@ -848,13 +849,18 @@ class _ObjectItems(Protocol):
     def __iter__(self) -> Iterator[object]: ...
 
 
-def _without_credential_fields(value: object) -> object:
+def _without_credential_fields(value: object, depth: int = 0) -> object:
     plain: Final[object] = dict(value) if isinstance(value, BaseModel) else value
     mapping: Final = _object_mapping(plain)
+    within_bound: Final = depth < DEFAULT_MAX_RECURSE_DEPTH
     if mapping is not None:
-        return {k: _without_credential_fields(v) for k, v in mapping.items() if k not in _CREDENTIAL_FIELDS}
+        return (
+            {k: _without_credential_fields(v, depth + 1) for k, v in mapping.items() if k not in _CREDENTIAL_FIELDS}
+            if within_bound
+            else None
+        )
     if not isinstance(value, (str, bytes)) and has_attributes(value, _ObjectItems, "__iter__", "index", "count"):
-        return [_without_credential_fields(item) for item in value]
+        return [_without_credential_fields(item, depth + 1) for item in value] if within_bound else None
     return value
 
 
