@@ -388,6 +388,30 @@ fn capabilities_name_the_native_protocols_of_each_shape() {
     assert!(!gpt.count_tokens_native);
 }
 
+/// Design ruling (UD-43): `count_tokens` on azure_ai is native for the Claude shape only, as the
+/// Anthropic token counting page lists Foundry as supported and free; every other model estimates.
+#[test]
+fn azure_ai_counts_tokens_natively_only_for_claude_models() {
+    let adapter = adapter();
+    let base = Url::parse("https://r.services.ai.azure.com").unwrap();
+    for (model, native) in [
+        (CLAUDE, true),
+        ("Claude-Opus-4", true),
+        (GPT, false),
+        ("Mistral-Large-2411", false),
+        ("DeepSeek-R1", false),
+    ] {
+        let row = deployment_row(
+            "azure_ai",
+            base.as_str(),
+            model,
+            DeploymentParams::default(),
+        );
+        let caps = adapter.capabilities(&deployment_view(&row, &base));
+        assert_eq!(caps.count_tokens_native, native, "{model}");
+    }
+}
+
 #[tokio::test]
 async fn claude_models_use_messages_shape() {
     let sent = sent_once(

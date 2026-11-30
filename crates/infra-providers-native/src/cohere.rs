@@ -111,7 +111,9 @@ const FORWARDED: [&str; 22] = [
     "truncate",
 ];
 /// Statuses that reject a request before it runs (the v2 reference's 4xx list less 498, a
-/// guardrail verdict that may follow generation).
+/// guardrail verdict that may follow generation). 498 is a `BadRequest` like any other 4xx, the
+/// class the Python reference gives it (`exception_mapping_utils.py`: 400 and 498 raise
+/// `BadRequestError`).
 const PROVEN_ZERO: [u16; 6] = [400, 401, 403, 404, 422, 429];
 
 /// What every adapter of one gateway shares.

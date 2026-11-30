@@ -2158,12 +2158,13 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 id = "strands_decider"
 family = "媒体与工具类"
 crate = "infra-providers-aws"
-mode = "deferred"
-task = "P9（decisions，P4 OD-3），P5 不实现"
-tier = "-"
-status = "n/a"
-deferred_to = "P9"
+mode = "cloud"
+task = "Task 15c（P9）"
+tier = "T2"
+status = "implemented"
+deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "streamlake"

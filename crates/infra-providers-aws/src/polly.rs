@@ -280,6 +280,7 @@ impl PollyAdapter {
             content_type: Some(JSON),
             accept: ANY,
             target: None,
+            extra_headers: Vec::new(),
         };
         let out = self
             .aws
