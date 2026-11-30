@@ -25,7 +25,7 @@ from starlette.types import Message
 
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.proxy import proxy_server
+from litellm.proxy import common_request_processing, proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import ProxyLogging
@@ -559,10 +559,10 @@ async def _already_gone() -> Message:
     return {"type": "http.disconnect"}
 
 
-async def test_a_queued_stream_the_client_abandons_bills_the_reply_it_already_streamed(
+async def test_a_queued_stream_the_client_abandons_bills_the_whole_reply_the_provider_generated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _queue_router(monkeypatch, default_priority=0, mock_response="queued partial reply")
+    _queue_router(monkeypatch, default_priority=0, mock_response="queued reply the client left early")
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
     logger: Final = _QueueSuccessLogger()
     monkeypatch.setattr(litellm, "callbacks", [logger])
@@ -583,13 +583,11 @@ async def test_a_queued_stream_the_client_abandons_bills_the_reply_it_already_st
     with pytest.raises(ClientDisconnect):
         await response(_QUEUED_STREAM_SCOPE, request.receive, send_until_the_client_hangs_up)
 
-    billed: Final = logger.responses.get_nowait()
+    await asyncio.gather(*common_request_processing._DETACHED_STREAM_DRAINS)
+    billed: Final = await asyncio.to_thread(logger.responses.get, timeout=5)
     assert isinstance(billed, litellm.ModelResponse)
-    billed_reply: Final = billed.choices[0].message.content
-    assert isinstance(billed_reply, str)
-    assert billed_reply
-    assert "queued partial reply".startswith(billed_reply)
-    assert billed_reply != "queued partial reply"
+    assert delivered.qsize() == 2
+    assert billed.choices[0].message.content == "queued reply the client left early"
 
 
 async def test_a_queued_stream_the_client_leaves_before_its_first_chunk_gives_back_its_budget_hold(
