@@ -38,7 +38,7 @@ pub struct CacheInvalidation {
 }
 
 impl CacheInvalidation {
-    /// `namespace` is `RedisCache.namespace`, which main prefixed the channel with even when empty.
+    /// `namespace` is `RedisCache.namespace`, which Python prefixed the channel with even when empty.
     /// The client's own namespace drops an empty one, as it does for keys.
     pub fn new(client: RedisClient, namespace: Option<&str>, runtime: Handle) -> Self {
         Self {
@@ -148,7 +148,7 @@ impl CacheInvalidation {
 
 /// What a message does to this worker's native caches: an eviction drops the auth cache's copy, and
 /// both kinds reach the spend counters, which own the `spend:*` keys and the `spend_db_floor:`
-/// marker a spend reset sets beside each, as main's subscriber writes both into
+/// marker a spend reset sets beside each, as Python's subscriber writes both into
 /// `spend_counter_cache`'s memory.
 pub fn apply(invalidation: &Invalidation, auth_cache: &AuthCache, spend_counters: &SpendCounters) {
     let cache_key = invalidation.cache_key();

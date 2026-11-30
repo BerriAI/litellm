@@ -17,7 +17,7 @@ impl Token {
         Self(value.into())
     }
 
-    /// The token main reports for a key a JWT mapped to, which is the hash the key stores.
+    /// The token Python reports for a key a JWT mapped to, which is the hash the key stores.
     pub(crate) fn from_stored(hash: &KeyHash) -> Self {
         Self::new(hash.as_str())
     }

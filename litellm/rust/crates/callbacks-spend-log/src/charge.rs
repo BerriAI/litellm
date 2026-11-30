@@ -162,7 +162,7 @@ fn enrich_row(row: &mut RowRequest, enriched: &EnrichedKeyIdentity) {
 }
 
 /// `_release_budget_reservation` settles the reservation dict the request's metadata holds before
-/// main builds the failure row, so the stored request body shows the settled `finalized` and
+/// Python builds the failure row, so the stored request body shows the settled `finalized` and
 /// `applied_adjustment` stamps, as `write_settled_budget_reservation` later writes them back.
 fn stamp_stored_reservation(row: &mut RowRequest, settled: &BudgetReservation) {
     for bucket in ["metadata", "litellm_metadata"] {
