@@ -1,6 +1,6 @@
 //! `bound`: what to hold against a budget before a call runs, a parity port of `estimate_request_max_cost`,
 //! `estimate_request_input_cost` and their helpers in `proxy/spend_tracking/budget_reservation.py`. Policy `Legacy`
-//! keeps main's heuristic exactly, including where it under-holds: uplifts, discount and margin never reach the hold,
+//! keeps Python's heuristic exactly, including where it under-holds: uplifts, discount and margin never reach the hold,
 //! and only a Gemini body that was counted reads the `_above_<n>_tokens` prices. A true worst case is a later,
 //! separate change
 //!
@@ -191,7 +191,7 @@ fn highest(estimates: impl Iterator<Item = f64>) -> Option<f64> {
 }
 
 impl<'a> Shape<'a> {
-    /// `None` where main's `_get_model_pricing` raises and holds nothing for the shape
+    /// `None` where Python's `_get_model_pricing` raises and holds nothing for the shape
     fn read<S: RowSource>(source: &'a S, shape: &'a CostShape) -> Option<Self> {
         let tiers = shape
             .tiers
@@ -508,7 +508,7 @@ fn image_cost(prices: &Prices) -> Option<f64> {
 
 #[cfg(test)]
 mod parity {
-    //! Parity with main's legacy budget hold. `fixtures/bound_parity.json` was captured once from main's Python
+    //! Parity with Python's legacy budget hold. `fixtures/bound_parity.json` was captured once from Python
     //! (f631dbd13213, `LITELLM_LOCAL_MODEL_COST_MAP=True`): `estimate_request_max_cost` and `estimate_request_input_cost`
     //! on catalog rows without a router, and `_max_cost_for_cost_info` and `_input_cost_for_cost_info` on the group rates
     //! a router reports

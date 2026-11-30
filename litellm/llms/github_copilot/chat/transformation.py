@@ -112,7 +112,7 @@ class GithubCopilotConfig(OpenAIConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
         optional_params: dict,
@@ -144,7 +144,7 @@ class GithubCopilotConfig(OpenAIConfig):
 
         return validated_headers
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get supported OpenAI parameters for GitHub Copilot.
 
@@ -226,7 +226,7 @@ class GithubCopilotConfig(OpenAIConfig):
         return text_content, tool_calls, thinking_blocks
 
     @staticmethod
-    def _normalize_anthropic_usage(usage: Mapping[str, object]) -> Mapping[str, object]:
+    def _normalize_anthropic_usage(usage: Mapping[str, object]) -> dict[str, object]:
         normalized: Final = dict(usage)
         if isinstance(input_tokens := usage.get("input_tokens"), int) and "prompt_tokens" not in usage:
             cache_tokens: Final = sum(
@@ -322,10 +322,10 @@ class GithubCopilotConfig(OpenAIConfig):
         raw_response: httpx.Response,
         model_response: "ModelResponse",
         logging_obj: "LiteLLMLoggingObj",
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Encoding | None",
         api_key: str | None = None,
         json_mode: bool | None = None,

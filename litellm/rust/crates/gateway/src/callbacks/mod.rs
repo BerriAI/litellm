@@ -3,15 +3,28 @@
 //! them, and the [`Call`] of one request runs each hook the route tells it over them in that
 //! order, reading and patching the call's record (`litellm_gateway_inference::record`) by contract field
 //! through [`fields`]. [`Point`] names each hook the gateway runs and how it ends, and a hook it does not run
-//! yet is never told.
+//! yet is never told. A hook a callback reading the call's `StandardLoggingPayload` subscribes
+//! to builds the payload once from the record, for every such callback on it ([`payloads`]).
 
+pub mod budget_check;
+pub(crate) mod budgets;
 mod fields;
+pub mod flushing;
+pub mod hosted;
+mod logged_fields;
 pub mod model_capacity;
 pub mod parallel_request_limiter;
+pub mod payloads;
+pub mod prometheus;
+pub mod registration;
+pub mod s3_log;
+pub mod spend_log;
+mod spend_log_input;
+pub mod standard_logging;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use litellm_callbacks::{
     Abort, Callback, CallbackError, ErasedCallback, Hook, ManifestError, RequestState,
     Subscription, Verdict, Violation,
@@ -19,12 +32,20 @@ use litellm_callbacks::{
 use litellm_error::{Report, Source};
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_inference::{
-    CallHooks, HookError, Refusal, ServedCall,
-    record::{self, Entries},
+    CallHooks, HookError, Refusal,
+    record::{self, CallState, Charged},
 };
+use litellm_router_core::Router;
+use litellm_standard_logging::StandardLoggingPayload;
 use serde_json::{Map, Value};
 use strum::VariantArray;
 
+use self::{
+    fields::FROM_THE_PAYLOAD,
+    flushing::Held,
+    hosted::Answers,
+    payloads::{Logged, LoggingPayloads},
+};
 use crate::host::NativeRows;
 
 /// A hook the gateway runs for a call.
@@ -103,9 +124,30 @@ pub struct Registered {
     /// For a callback that keeps something of each request's caller, as Python's hooks are
     /// handed the caller's `UserAPIKeyAuth`. `None` takes the callback's own `request_state`.
     from_caller: Option<FromCaller>,
+    /// What answers the callback's host calls, for a callback that makes them.
+    host: Option<Arc<dyn Answers>>,
+    /// The sink a batching callback logs to, held for as long as this config is served.
+    _held: Option<Arc<Held>>,
 }
 
 impl Registered {
+    pub fn hosted(callback: Arc<dyn ErasedCallback>, host: Arc<dyn Answers>) -> Self {
+        Self {
+            callback,
+            from_caller: None,
+            host: Some(host),
+            _held: None,
+        }
+    }
+
+    /// The callback of a sink the [`FlushSupervisor`] flushes.
+    pub fn batched(held: Arc<Held>) -> Self {
+        Self {
+            _held: Some(held.clone()),
+            ..Self::from(held.callback())
+        }
+    }
+
     /// `callback`, with its state for each request made from that request's caller.
     pub fn for_caller<C: Callback>(
         callback: Arc<C>,
@@ -114,6 +156,8 @@ impl Registered {
         Self {
             callback,
             from_caller: Some(Box::new(move |identity| Arc::new(state(identity)))),
+            host: None,
+            _held: None,
         }
     }
 }
@@ -123,6 +167,8 @@ impl From<Arc<dyn ErasedCallback>> for Registered {
         Self {
             callback,
             from_caller: None,
+            host: None,
+            _held: None,
         }
     }
 }
@@ -132,6 +178,8 @@ impl From<Arc<dyn ErasedCallback>> for Registered {
 #[derive(Default)]
 pub struct Callbacks {
     callbacks: Vec<Registered>,
+    /// What builds a call's `StandardLoggingPayload` for the callbacks that read it.
+    payloads: LoggingPayloads,
 }
 
 impl Callbacks {
@@ -158,11 +206,25 @@ impl Callbacks {
                 });
             }
         }
-        Ok(Self { callbacks })
+        Ok(Self {
+            callbacks,
+            payloads: LoggingPayloads::default(),
+        })
+    }
+
+    /// These callbacks, with the payload of a call that failed naming the deployment `router`
+    /// registers under the id it last ran on.
+    #[must_use]
+    pub fn logging_over(self, router: Router) -> Self {
+        Self {
+            payloads: LoggingPayloads::over(router),
+            ..self
+        }
     }
 
     pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<NativeRows>) -> Call {
         Call {
+            charged: fields::charged(identity),
             states: self
                 .callbacks
                 .iter()
@@ -180,16 +242,21 @@ impl Callbacks {
 /// its record, which one callback's patch changes for the callbacks after it.
 pub struct Call {
     callbacks: Arc<Callbacks>,
+    /// Who the call is charged to, written to its record with the body the pre-call hook holds.
+    charged: Charged,
     /// By each callback's place in `callbacks`.
     states: Vec<Option<RequestState>>,
 }
 
 /// The exception Python raises for `abort`: its `ProxyRateLimitError` for a limiter's refusal,
-/// with the headers in the order the limiter lists them, and the abort's own status and words
-/// for any other.
+/// with the headers in the order the limiter lists them, its budget error for an over-budget
+/// caller, and the abort's own status and words for any other.
 fn refusal(abort: Abort) -> Refusal {
     if let Some(limited) = parallel_request_limiter::rate_limited(&abort) {
         return limited.into();
+    }
+    if let Some(over_budget) = budget_check::refusal(&abort) {
+        return over_budget;
     }
     Refusal {
         headers: abort.headers.into_iter().collect(),
@@ -200,19 +267,20 @@ fn refusal(abort: Abort) -> Refusal {
     }
 }
 
-fn header(name: &str, value: &Value) -> Option<(HeaderName, HeaderValue)> {
-    let value = match value {
-        Value::String(text) => HeaderValue::try_from(text.as_str()),
-        other => HeaderValue::try_from(other.to_string()),
-    };
-    Some((HeaderName::try_from(name).ok()?, value.ok()?))
-}
-
 impl Call {
     /// Runs the hook of `point` over the callbacks subscribed to it, in order. On a hook that
-    /// decides, the first to abort or fail ends it and the call.
+    /// decides, the first to abort or fail ends it and the call. The time the hook took is added
+    /// to the call's callback time.
     async fn run(&self, point: Point) -> Result<(), HookError> {
+        let began = Instant::now();
+        let ran = self.run_turns(point).await;
+        record::write(|entries| entries.callback_time += began.elapsed());
+        ran
+    }
+
+    async fn run_turns(&self, point: Point) -> Result<(), HookError> {
         let hook = point.hook();
+        let mut logged: Option<Option<StandardLoggingPayload>> = None;
         for (registered, state) in self.callbacks.callbacks.iter().zip(&self.states) {
             let callback = &registered.callback;
             let manifest = callback.manifest();
@@ -220,7 +288,15 @@ impl Call {
                 continue;
             };
             let name = &manifest.selection.name;
-            let turn = self.turn(callback.as_ref(), name, subscription, state.as_ref());
+            let payload = match subscription.reads.intersection(FROM_THE_PAYLOAD).is_empty() {
+                true => None,
+                false => logged
+                    .get_or_insert_with(|| {
+                        record::read(|entries| self.callbacks.payloads.build(entries)).flatten()
+                    })
+                    .as_ref(),
+            };
+            let turn = self.turn(registered, name, subscription, state.as_ref(), payload);
             let ended = match turn.await {
                 Ok(None) => continue,
                 Ok(Some(abort)) => HookError::Refused(refusal(abort)),
@@ -241,19 +317,33 @@ impl Call {
     }
 
     /// One callback's turn on a hook. It is handed the fields its manifest reads as the
-    /// callbacks before it left them, what it returns is held to what its subscription declared,
-    /// its patch is written for the callbacks after it, and its abort is handed back.
+    /// callbacks before it left them, and the hook's `payload` of the call, what it returns is
+    /// held to what its subscription declared, its patch is written for the callbacks after it,
+    /// and its abort is handed back.
     async fn turn(
         &self,
-        callback: &dyn ErasedCallback,
+        registered: &Registered,
         name: &str,
         subscription: &Subscription,
         state: Option<&RequestState>,
+        payload: Option<&StandardLoggingPayload>,
     ) -> Result<Option<Abort>, Cause> {
         let hook = subscription.hook;
-        let input = record::read(|entries| fields::input(entries, hook, subscription.reads))
-            .ok_or(Cause::NoRecord)?;
-        let Some(verdict) = callback.handle(&input, state).await? else {
+        let logged = payload.map(|payload| Logged {
+            payload,
+            host: self.callbacks.payloads.host(),
+        });
+        let input =
+            record::read(|entries| fields::input(entries, hook, subscription.reads, logged))
+                .ok_or(Cause::NoRecord)?;
+        let output = match &registered.host {
+            Some(host) => {
+                let callback = registered.callback.clone();
+                hosted::turn(callback, input, state.cloned(), host.as_ref()).await
+            }
+            None => registered.callback.handle(&input, state).await,
+        };
+        let Some(verdict) = output? else {
             return Ok(None);
         };
         subscription.check(&verdict)?;
@@ -277,14 +367,18 @@ impl CallHooks for Call {
     async fn pre_call(&self, body: Map<String, Value>) -> Result<Map<String, Value>, HookError> {
         let mut unheld = Some(body);
         record::write(|entries| {
+            entries.charged = self.charged.clone();
             if let Some(body) = unheld.take() {
                 entries.hold(body);
             }
         });
         let ran = self.run(Point::PreCall).await;
-        let body = record::write(Entries::release)
+        let body = record::write(CallState::release)
             .or(unheld)
             .unwrap_or_default();
+        if ran.is_ok() {
+            record::write(|entries| entries.api_call_start = Some(std::time::SystemTime::now()));
+        }
         ran.map(|()| body)
     }
 
@@ -292,25 +386,20 @@ impl CallHooks for Call {
         self.run(Point::PostCallSuccess).await
     }
 
-    async fn response_headers(&self) -> HeaderMap {
+    async fn response_headers(&self) {
         let _ = self.run(Point::ResponseHeaders).await;
-        record::read(|entries| {
-            entries
-                .response_headers()
-                .iter()
-                .filter_map(|(name, value)| header(name, value))
-                .collect()
-        })
-        .unwrap_or_default()
     }
 
-    async fn succeeded(&self, served: ServedCall) {
-        record::write(|entries| entries.serve(served));
+    async fn succeeded(&self) {
         let _ = self.run(Point::AttemptEnded).await;
     }
 
     async fn failed(&self) {
-        record::write(Entries::fail);
+        record::write(|entries| {
+            if entries.charged == Charged::default() {
+                entries.charged = self.charged.clone();
+            }
+        });
         let _ = self.run(Point::PostCallFailure).await;
         let _ = self.run(Point::AttemptEnded).await;
     }
@@ -322,13 +411,15 @@ mod tests {
 
     use futures_util::future::BoxFuture;
     use litellm_callbacks::{
-        Callback, Field, FieldSet, HookInput, HookOutput, Manifest, Patch, Selection,
+        Callback, Field, FieldSet, HookInput, HookOutput, Manifest, Patch, RenderOptions,
+        Selection, typed,
     };
-    use parking_lot::Mutex;
+    use litellm_gateway_inference::{Charge, ServedCall};
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+    use parking_lot::Mutex;
 
     type Log = Arc<Mutex<Vec<String>>>;
 
@@ -460,7 +551,10 @@ mod tests {
     fn served() -> ServedCall {
         ServedCall {
             model_group: "claude".to_owned(),
-            usage: None,
+            deployment: litellm_gateway_inference::record::test_deployment("d1"),
+            response_id: None,
+            charge: Charge::default(),
+            first_event: None,
         }
     }
 
@@ -486,7 +580,8 @@ mod tests {
         .await;
         let admitted = in_call(async {
             let admitted = call.pre_call(body()).await;
-            call.succeeded(served()).await;
+            record::write(|entries| entries.serve(served()));
+            call.succeeded().await;
             admitted
         })
         .await;
@@ -602,7 +697,9 @@ mod tests {
         let seeded =
             Registered::for_caller(scripted("seeded", &log, &[ended()], silent), |identity| {
                 AtomicU32::new(
-                    u32::from(**identity == litellm_gateway_auth_core::Caller::MasterKey) * 6,
+                    u32::from(
+                        identity.credential == litellm_gateway_auth_core::Credential::MasterKey,
+                    ) * 6,
                 )
             });
         let callbacks = Arc::new(Callbacks::new(vec![seeded]).unwrap());
@@ -615,6 +712,132 @@ mod tests {
             log.lock().clone(),
             vec![format!("seeded:AttemptEnded:{started_at}:-")]
         );
+    }
+
+    /// A callback that writes the payload it is handed on `AttemptEnded`, rendered, and the log
+    /// id beside it to the log.
+    struct Rendering {
+        manifest: Manifest,
+        log: Log,
+    }
+
+    fn rendering(name: &str, log: &Log) -> Arc<Rendering> {
+        Arc::new(Rendering {
+            manifest: Manifest {
+                selection: Selection::named(name),
+                subscriptions: vec![Subscription {
+                    reads: FROM_THE_PAYLOAD,
+                    ..Subscription::on(Hook::AttemptEnded)
+                }],
+                has_request_state: false,
+            },
+            log: log.clone(),
+        })
+    }
+
+    impl Callback for Rendering {
+        type State = ();
+
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+
+        fn handle<'a>(
+            &'a self,
+            input: &'a HookInput,
+            _: Option<&'a ()>,
+        ) -> BoxFuture<'a, HookOutput> {
+            Box::pin(async move {
+                let rendered = match input.fields.payload()? {
+                    Some(payload) => payload
+                        .render(RenderOptions::default())
+                        .await
+                        .map_err(CallbackError::Failed)?,
+                    None => b"-".to_vec(),
+                };
+                let id = input.fields.get::<typed::LogId>()?.unwrap_or_default();
+                self.log
+                    .lock()
+                    .push(format!("{id} {}", String::from_utf8_lossy(&rendered)));
+                Ok(None)
+            })
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn the_callbacks_that_read_the_payload_on_a_hook_render_the_one_built_for_it() {
+        let log = Log::default();
+        let callbacks = Arc::new(
+            Callbacks::new(vec![
+                Registered::from(rendering("first", &log) as Arc<dyn ErasedCallback>),
+                Registered::from(rendering("second", &log) as Arc<dyn ErasedCallback>),
+            ])
+            .unwrap(),
+        );
+        let call = callbacks.begin(&crate::test_support::master());
+        in_call(async {
+            record::write(|entries| {
+                entries.call_type = Some(litellm_gateway_inference::CallType::AnthropicMessages);
+                entries.call_id = Some("call-1".to_owned());
+            });
+            call.pre_call(body()).await.unwrap();
+            record::write(|entries| {
+                entries.fail(
+                    litellm_gateway_inference::record::CallFailure::ClientDisconnected,
+                    None,
+                );
+            });
+            call.failed().await;
+        })
+        .await;
+
+        let logged = log.lock().clone();
+        let documents: Vec<Value> = logged
+            .iter()
+            .map(|line| serde_json::from_str(line.split_once(' ').unwrap().1).unwrap())
+            .collect();
+        assert_eq!(
+            (
+                logged
+                    .iter()
+                    .map(|line| line.split_once(' ').unwrap().0)
+                    .collect::<Vec<_>>(),
+                documents[0]["status"].clone(),
+                documents[0] == documents[1],
+                callbacks.payloads.host().held(),
+            ),
+            (vec!["call-1", "call-1"], json!("failure"), true, 0)
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_hook_of_a_call_that_has_not_ended_hands_no_payload() {
+        let log = Log::default();
+        let reading = Arc::new(Rendering {
+            manifest: Manifest {
+                selection: Selection::named("early"),
+                subscriptions: vec![Subscription {
+                    reads: FieldSet::of(&[Field::StandardLoggingPayloadRef, Field::LogId]),
+                    ..Subscription::on(Hook::PreCall)
+                }],
+                has_request_state: false,
+            },
+            log: log.clone(),
+        });
+        let callbacks = Arc::new(
+            Callbacks::new(vec![Registered::from(reading as Arc<dyn ErasedCallback>)]).unwrap(),
+        );
+        in_call(
+            callbacks
+                .begin(&crate::test_support::master())
+                .pre_call(body()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(log.lock().clone(), vec![" -".to_owned()]);
     }
 
     #[rstest]
@@ -658,22 +881,6 @@ mod tests {
                 name: "wrong".to_owned(),
                 hook: Hook::PostCallFailure
             })
-        );
-    }
-
-    #[rstest]
-    #[case::text("x-a", json!("one"), Some("one"))]
-    #[case::a_number_as_python_formats_it("x-a", json!(7), Some("7"))]
-    #[case::a_name_no_header_can_have("x a", json!("one"), None)]
-    fn a_header_a_callback_adds_goes_out_as_text(
-        #[case] name: &str,
-        #[case] value: Value,
-        #[case] sent: Option<&str>,
-    ) {
-        let header = header(name, &value);
-        assert_eq!(
-            header.as_ref().and_then(|(_, value)| value.to_str().ok()),
-            sent
         );
     }
 }
