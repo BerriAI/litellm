@@ -9798,6 +9798,36 @@ def test_completion_message_without_role_is_a_400(messages: list[dict[str, str |
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.parametrize(
+    ("messages", "param", "sent_type"),
+    [
+        (
+            [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "future_block", "value": "x"}]}],
+            "messages[0].content[1].type",
+            "'future_block'",
+        ),
+        (
+            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": [{"text": "hi"}]}],
+            "messages[1].content[0].type",
+            "None",
+        ),
+    ],
+)
+def test_completion_user_content_part_of_unknown_type_is_a_400(
+    messages: list[dict[str, object]], param: str, sent_type: str
+):
+    """An unknown user content part type is the caller's mistake, rejected with the field named, never a 500."""
+    with pytest.raises(litellm.MalformedRequestFieldError, match=re.escape(f"'{param}': {sent_type}")) as exc_info:
+        litellm.completion(model=MODEL, messages=messages, mock_response="Hello there!")
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.model == MODEL
+    assert exc_info.value.llm_provider == "anthropic"
+    assert exc_info.value.param == param
+    error_information: Final = StandardLoggingPayloadSetup.get_error_information(exc_info.value)
+    assert status_code_from_metadata({"error_information": error_information}) == 400
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.parametrize(
     "call_turn",
     [
         {
