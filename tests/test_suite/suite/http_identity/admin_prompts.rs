@@ -12,7 +12,7 @@ use litellm_api_http::admin::prompts;
 use litellm_app::UlidGen;
 use litellm_app::prompts::PromptService;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{OrgId, UserId};
+use litellm_domain::ids::{OrgId, TeamId, UserId};
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine};
@@ -523,6 +523,74 @@ async fn a_prompt_with_an_external_source_is_created_without_a_template() {
         assert_eq!(stranger.status(), StatusCode::FORBIDDEN, "an org admin does not create global prompts");
         let listed = body_json(Req::get("/admin/v1/prompts").send(&env.platform).await).await;
         assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_member_reads_the_templates_and_a_viewer_reads_only_the_metadata() {
+    bounded(async {
+        let env = env("prompt_http_member_viewer").await;
+        let created = Req::post("/admin/v1/prompts")
+            .json(&env.body("greet"))
+            .send(&env.admin)
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let id = body_json(created).await["prompt"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let team_router = |role| {
+            router(
+                env.ids.user,
+                RoleGrant {
+                    role,
+                    scope: RoleScope::Team(TeamId::new(env.ids.team)),
+                },
+                &env.pools,
+            )
+        };
+        let member = team_router(Role::Member);
+        let viewer = team_router(Role::Viewer);
+
+        for reader in [&member, &viewer] {
+            let listed = body_json(Req::get("/admin/v1/prompts").send(reader).await).await;
+            assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+            let read = Req::get(&format!("/admin/v1/prompts/{id}"))
+                .send(reader)
+                .await;
+            assert_eq!(read.status(), StatusCode::OK);
+        }
+        let seen = body_json(
+            Req::get(&format!("/admin/v1/prompts/{id}/versions"))
+                .send(&member)
+                .await,
+        )
+        .await;
+        assert_eq!(seen["items"][0]["template"]["metadata"]["model"], "m");
+        let seen = body_json(
+            Req::get(&format!("/admin/v1/prompts/{id}/versions"))
+                .send(&viewer)
+                .await,
+        )
+        .await;
+        assert_eq!(seen["items"].as_array().unwrap().len(), 1);
+        assert!(
+            seen["items"][0].get("template").is_none(),
+            "a viewer never receives the template text: {seen}"
+        );
+        assert_eq!(seen["items"][0]["content_hash"].as_str().unwrap().len(), 64);
+
+        for reader in [&member, &viewer] {
+            let denied = Req::post("/admin/v1/prompts")
+                .json(&env.body("other"))
+                .send(reader)
+                .await;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
         env.close().await;
     })
     .await;

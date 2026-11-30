@@ -2,13 +2,13 @@
 id = "a2a"
 family = "媒体与工具类"
 crate = "infra-providers-agents"
-mode = "media"
+mode = "native"
 task = "Task 40（G3）"
 tier = "T0"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "SendMessage versus message/send naming conflict held, P9 boundary, not ruled"
+live = "exception: live acceptance pending until an A2A agent endpoint is provided (Task 45)"
 
 [[row]]
 id = "abliteration"
