@@ -3,14 +3,11 @@
 //! providers of a `/v1/messages` call. Any call main would price another way is `Deferred`, so its pricing stays in
 //! Python. The table is reached only through `CandidateTable`, which a catalog implements
 
-pub mod bedrock;
 mod pricing;
 
 pub use pricing::*;
 
 use std::str::FromStr;
-
-use bedrock::is_bedrock_cross_region_profile_of;
 
 /// Model names main prices by another path: an Azure Model Router fee, Together AI categories, Replicate run time
 const OTHER_PATHS: [&str; 5] = [
@@ -141,6 +138,9 @@ pub trait CandidateTable {
     fn is_provider(&self, name: &str) -> bool;
     /// `get_model_info` renames `name` before its lookup
     fn is_renamed_model(&self, name: &str) -> bool;
+    /// `requested` is a cross-region profile, such as `us.anthropic.claude-x`, of `served`
+    /// (`_is_bedrock_cross_region_profile_of`, for a `bedrock` call)
+    fn is_cross_region_profile_of(&self, requested: &str, served: &str, provider: &str) -> bool;
 }
 
 /// Where a row came from. A `Registered` row is a deployment's row as the router registered it under its id
@@ -385,8 +385,9 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         if served == requested || served == requested_tail {
             return served;
         }
-        let profile_of_served = provider == "bedrock"
-            && is_bedrock_cross_region_profile_of(requested_model, served_model);
+        let profile_of_served =
+            self.table
+                .is_cross_region_profile_of(requested_model, served_model, provider);
         if profile_of_served && self.resolves_to_rates(&requested, provider) {
             return requested;
         }

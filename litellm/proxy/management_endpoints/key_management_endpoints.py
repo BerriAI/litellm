@@ -21,6 +21,7 @@ import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from itertools import chain, groupby
 from types import MappingProxyType, TracebackType
 from typing import (
     TYPE_CHECKING,
@@ -124,10 +125,11 @@ from litellm.proxy.common_utils.timezone_utils import (
     keeps_budget_reset,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
-from litellm.proxy.db.master_key_migration import reencrypt_stored_values
+from litellm.proxy.db.master_key_migration import reencrypt_auth_profile_secrets, reencrypt_stored_values
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.model_max_budget_limiter import build_model_max_budget_usage
+from litellm.proxy.hooks.rate_limiter_utils import io_limit_entries
 from litellm.proxy.management.teams.authz import TEAM_ADMIN_ONLY, TEAM_OR_ORG_ADMIN, is_team_admin
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
@@ -1130,16 +1132,37 @@ def _configured_default_allowed_routes() -> tuple[str, ...] | None:
     return string_routes if len(string_routes) == len(routes) else None
 
 
+_TEAM_SERVICE_ACCOUNT_DEFAULT_EXTRA_ROUTES: Final = frozenset(
+    {
+        "/key/spend/report",
+        "/key/info",
+        "/key/health",
+        "/model/info",
+        "/v1/model/info",
+        "/v2/model/info",
+        "/model_group/info",
+    }
+)
+
+
 def _default_allowed_routes_for(request: GenerateKeyRequest, key_routes: object) -> tuple[str, ...] | None:
     configured_routes: Final = _configured_default_allowed_routes()
-    if configured_routes is None or _creates_team_service_account(request):
+    if configured_routes is None:
         return None
     if "key_type" not in request.model_fields_set or request.key_type is None:
-        return None if key_routes else configured_routes
+        return None if key_routes or _creates_team_service_account(request) else configured_routes
     match request.key_type:
         case LiteLLMKeyType.LLM_API:
             llm_api_routes: Final = _KEY_TYPE_PRESET_ROUTES[LiteLLMKeyType.LLM_API]
-            return configured_routes if all(route in configured_routes for route in llm_api_routes) else None
+            if not all(route in configured_routes for route in llm_api_routes):
+                return None
+            if _creates_team_service_account(request):
+                return tuple(
+                    route
+                    for route in configured_routes
+                    if route in llm_api_routes or route in _TEAM_SERVICE_ACCOUNT_DEFAULT_EXTRA_ROUTES
+                )
+            return configured_routes
         case _:
             return None
 
@@ -2174,6 +2197,68 @@ def check_team_key_model_specific_limits(
         entity_model_tpm_limit_dict=entity_model_tpm_limit_dict,
         entity_type="team",
     )
+    _check_key_model_io_limits(
+        keys=keys,
+        data=data,
+        entity_metadata=team_table.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_TeamTable.metadata is a bare dict
+        entity_tpm_limit=team_table.tpm_limit,
+        entity_type="team",
+    )
+
+
+def _io_overallocation(
+    label: str, allocated: int, limit: int, entity_limits: Sequence[tuple[str, int | None]], entity_type: str
+) -> str | None:
+    return next(
+        (
+            f"Allocated {label} limit={allocated} + Key {label} limit={limit} is greater than {entity_type} {entity_label} limit={entity_limit}"
+            for entity_label, entity_limit in entity_limits
+            if entity_limit is not None and allocated + limit > entity_limit
+        ),
+        None,
+    )
+
+
+def _check_key_model_io_limits(
+    keys: Sequence[LiteLLM_VerificationToken],
+    data: GenerateKeyRequest | UpdateKeyRequest,
+    entity_metadata: object,
+    entity_tpm_limit: int | None,
+    entity_type: str,
+) -> None:
+    for name, label in (("model_itpm_limit", "ITPM"), ("model_otpm_limit", "OTPM")):
+        _check_key_model_io_limit(
+            label,
+            io_limit_entries(data.metadata, name),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
+            _summed_io_limits((key.metadata for key in keys), name),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_VerificationToken.metadata is a bare dict
+            io_limit_entries(entity_metadata, name),
+            entity_tpm_limit,
+            entity_type,
+        )
+
+
+def _check_key_model_io_limit(
+    label: str,
+    requested: Mapping[str, int],
+    allocated: Mapping[str, int],
+    entity_limits: Mapping[str, int],
+    entity_tpm_limit: int | None,
+    entity_type: str,
+) -> None:
+    for model, limit in requested.items():
+        if detail := _io_overallocation(
+            label,
+            allocated.get(model, 0),
+            limit,
+            ((label, entity_limits.get(model) or None), ("TPM", entity_tpm_limit)),
+            entity_type,
+        ):
+            raise HTTPException(status_code=400, detail=detail)
+
+
+def _summed_io_limits(metadatas: Iterable[object], name: str) -> Mapping[str, int]:
+    entries: Final = sorted(chain.from_iterable(io_limit_entries(metadata, name).items() for metadata in metadatas))
+    return {model: sum(limit for _, limit in group) for model, group in groupby(entries, key=lambda entry: entry[0])}
 
 
 def check_team_key_rpm_tpm_limits(
@@ -5657,7 +5742,7 @@ async def generate_key_helper_fn(
     key_alias: str | None = None,
     allowed_cache_controls: list | None = [],
     permissions: Mapping[str, object] | None = {},
-    model_max_budget: dict | None = {},
+    model_max_budget: dict[str, object] | None = {},
     budget_fallbacks: Mapping[str, object] | None = None,
     model_rpm_limit: Mapping[str, object] | None = None,
     model_tpm_limit: Mapping[str, object] | None = None,
@@ -6095,7 +6180,7 @@ async def delete_verification_tokens(
     """
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj
 
-    failed_tokens: list = []
+    failed_tokens: list[object] = []
     try:
         if prisma_client:
             hashed_tokens: Final[list[str]] = [hash_token_if_needed(token=key) for key in tokens]
@@ -6341,9 +6426,12 @@ async def reencrypt_credentials_for_aes_migration(
     from litellm.proxy.proxy_server import proxy_config
 
     encryption_key: Final = os.environ.get(SALT_KEY_ENV_VAR, new_master_key)
+    stored_key: Final = os.environ.get(SALT_KEY_ENV_VAR, current_master_key)
     try:
-        models: list | None = cast(  # cast-ok: find_many returns a real list, which TableActions widens to Sequence
-            "list[object]", await _prisma_table(ModelRepository(prisma_client)).find_many()
+        models: list[object] | None = (
+            cast(  # cast-ok: find_many returns a real list, which TableActions widens to Sequence
+                "list[object]", await _prisma_table(ModelRepository(prisma_client)).find_many()
+            )
         )
     except Exception:
         models = None
@@ -6420,6 +6508,17 @@ async def reencrypt_credentials_for_aes_migration(
         )
     except Exception as e:
         verbose_proxy_logger.warning("Failed to rotate MCP server credentials: %s", str(e))
+
+    try:
+        async with prisma_client.writer_db.tx(timeout=timedelta(minutes=2)) as tx:
+            rotation: Final = await reencrypt_auth_profile_secrets(tx, from_key=stored_key, to_key=encryption_key)
+        verbose_proxy_logger.info("Re-encrypted %s MCP auth profile secrets", rotation.rotated)
+        if rotation.conflicts:
+            verbose_proxy_logger.warning(
+                "Skipped %s MCP servers whose auth profiles were edited during re-encryption", rotation.conflicts
+            )
+    except Exception as e:  # noqa: BLE001  # one store's failure must not abort the re-encryption
+        verbose_proxy_logger.warning("Failed to rotate MCP auth profile credentials: %s", str(e))
 
     # 4b. process MCP user-scoped credentials table (BYOK + OAuth2 tokens)
     try:
@@ -8748,19 +8847,18 @@ async def _can_user_query_key_info(
     Helper to check if the user has access to the key's info
     """
     if (
-        (
-            user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
-            or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value
-        )
-        or (user_api_key_dict.impersonated_by is None and user_api_key_dict.api_key == key)
-        or (key_info.user_id and key_info.user_id == user_api_key_dict.user_id)
-        or await TeamMemberPermissionChecks.user_belongs_to_keys_team(
-            user_api_key_dict=user_api_key_dict,
-            existing_key_row=key_info,
-        )
-    ):
+        user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
+        or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value
+    ) or (user_api_key_dict.impersonated_by is None and user_api_key_dict.api_key == key):
         return True
-    return False
+    if user_api_key_dict.is_team_service_account:
+        return False
+    if key_info.user_id and key_info.user_id == user_api_key_dict.user_id:
+        return True
+    return await TeamMemberPermissionChecks.user_belongs_to_keys_team(
+        user_api_key_dict=user_api_key_dict,
+        existing_key_row=key_info,
+    )
 
 
 async def test_key_logging(
