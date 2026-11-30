@@ -3170,13 +3170,16 @@ async def ui_view_spend_logs(
         total_is_capped: Final = raw_total > SPEND_LOGS_PAGINATION_COUNT_CAP
         total_records: Final = SPEND_LOGS_PAGINATION_COUNT_CAP if total_is_capped else raw_total
 
-        session_order_expr: Final = "session_sort_spend" if order_column == "spend" else _order_expr
+        sorts_by_session_spend: Final = order_column == "spend"
+        session_order_expr: Final = "session_sort_spend" if sorts_by_session_spend else _order_expr
+        session_sort_column: Final = (
+            f", {_SESSION_SORT_SPEND_SQL} AS session_sort_spend" if sorts_by_session_spend else ""
+        )
         sql_query: Final = (
             f"""
                 SELECT {_SPEND_LOG_STORED_COLUMNS}, request_duration_ms FROM (
                     SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
-                        {_SPEND_LOG_LIST_COLUMNS},
-                        {_SESSION_SORT_SPEND_SQL} AS session_sort_spend
+                        {_SPEND_LOG_LIST_COLUMNS}{session_sort_column}
                     FROM "LiteLLM_SpendLogs"
                     WHERE {joined_conditions}
                     ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
