@@ -147,8 +147,8 @@ fn entities(identity: &Authenticated<NativeRows>, counter: &SpendCounter) -> Vec
             window: None,
         } => {
             let key = match &identity.credential {
-                Credential::Key { key } => Some(key),
-                Credential::MasterKey => None,
+                Credential::Key { key, .. } => Some(key),
+                Credential::MasterKey | Credential::Jwt { .. } => None,
             };
             vec![Entity::Key {
                 token,
@@ -350,6 +350,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::host::auth::UserRow;
     use crate::{callbacks::Callbacks, host::Key};
 
     /// A caller's budgets have no rows, so each counter starts from the spend its plan read.
@@ -445,11 +446,11 @@ mod tests {
     }
 
     fn caller_with(key: Key, holds: Holds) -> Authenticated<NativeRows> {
-        let stored_user = Named::Stored(UserRecord {
+        let stored_user = Named::Stored(UserRow::from(UserRecord {
             user_id: "u1".to_owned(),
             budget: holds.user.unwrap_or_default(),
             ..UserRecord::default()
-        });
+        }));
         let holder = match holds.user {
             Some(_) => Holder::User(stored_user),
             None => Holder::Member {
@@ -474,6 +475,7 @@ mod tests {
         Authenticated::from(Caller {
             credential: Credential::Key {
                 key: key.with_budget(holds.key.unwrap_or_default()),
+                via: litellm_gateway_auth_core::Via::OwnToken,
             },
             affiliation: Affiliation {
                 holder,
@@ -492,14 +494,12 @@ mod tests {
                     })
                 }),
             },
-            end_user: holds
-                .end_user
-                .map_or_else(EndUserRecord::default, |budget| EndUserRecord {
-                    end_user_id: Some("e1".to_owned()),
-                    found: true,
-                    budget,
-                    ..EndUserRecord::default()
-                }),
+            end_user: holds.end_user.map(|budget| EndUserRecord {
+                end_user_id: Some("e1".to_owned()),
+                found: true,
+                budget,
+                ..EndUserRecord::default()
+            }),
         })
     }
 

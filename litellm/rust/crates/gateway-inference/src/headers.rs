@@ -97,6 +97,11 @@ impl Routing {
         }
     }
 
+    /// The deployment the call's last attempt ran on.
+    pub fn deployment_id(&self) -> &str {
+        &self.deployment_id
+    }
+
     /// The model group that served the call, an alias resolved, `None` for a call that ended on
     /// a failed attempt.
     pub(crate) fn counted_group(&self) -> Option<&str> {
@@ -1015,6 +1020,7 @@ mod tests {
             in_handler: true,
             timeout: Some(Duration::from_secs(5)),
             provider_headers: vec![("x-request-id".to_owned(), "x1".to_owned())],
+            ..ErrorResponse::default()
         },
         &[("x-litellm-response-cost", "0"), ("x-litellm-timeout", "5.0")]
     )]
@@ -1024,6 +1030,7 @@ mod tests {
             in_handler: true,
             timeout: Some(Duration::from_millis(2500)),
             provider_headers: vec![("x-request-id".to_owned(), "x1".to_owned())],
+            ..ErrorResponse::default()
         },
         &[
             ("x-litellm-response-cost", "0"),

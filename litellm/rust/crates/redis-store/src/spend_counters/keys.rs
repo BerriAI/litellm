@@ -22,7 +22,7 @@ pub enum CustomerScope {
 
 const FLOOR_PREFIX: &str = "spend_db_floor:";
 
-/// One budget's spend counter. `parse` and `key` round-trip `main`'s `spend:*` keys exactly.
+/// One budget's spend counter. `parse` and `key` round-trip Python's `spend:*` keys exactly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SpendCounter {
     /// The charges-only twin of a key, team, user, org or end user lifetime counter, which budget

@@ -1,17 +1,23 @@
-//! Reads a caller's team, key owner and project from the auth cache into core records. Each entry
-//! is taken apart by name, so a field added to it does not compile here until it is copied onto the
-//! record, read for nothing or declined. A column that holds a structure no record field has a type
-//! for yet is declined here, naming the field, and [`unserved`], [`unserved_user`] and
+//! Reads a caller's team, user and their team membership, organization and project from the auth
+//! cache into core records. Each entry is taken apart by name, so a field added to it does not
+//! compile here until it is copied onto the record, read for nothing or declined. A column that
+//! holds a structure no record field has a type for yet is declined here, naming the field, and
+//! [`unserved`], [`unserved_user`], [`unserved_membership`], [`unserved_org`] and
 //! [`unserved_project`] name the first copied column the native app does not serve yet.
 
 use litellm_gateway_auth_core::{
+    AffiliationRead,
     authz::ModelList,
-    identity::jwt::{Team, User},
-    record::{Budget, MinuteLimits, ProjectRecord, TeamRecord, UserRecord},
+    identity::jwt::{Org, Team, User},
+    record::{
+        Budget, MembershipRecord, MinuteLimits, OrgRecord, ProjectRecord, TeamRecord, UserRecord,
+    },
     routes::passthrough::PassthroughGrants,
 };
 use litellm_python_compat::Value;
-use litellm_redis_store::auth_cache::{Bag, ProjectEntry, TeamEntry, UserEntry};
+use litellm_redis_store::auth_cache::{
+    Bag, BudgetEntry, OrganizationEntry, ProjectEntry, TeamEntry, TeamMembershipEntry, UserEntry,
+};
 
 use super::{
     carried::{Carried, carried, newer},
@@ -319,6 +325,246 @@ pub(crate) fn unserved_user(user: &UserRecord) -> Option<&'static str> {
     ]
 }
 
+/// The membership's record, or the first field it or its budget row holds that no record field has
+/// a type for yet. A JWT's read declines a membership with any budget of its own.
+pub(super) fn membership(
+    membership: &TeamMembershipEntry,
+    read: AffiliationRead,
+) -> Result<MembershipRecord, &'static str> {
+    let TeamMembershipEntry {
+        user_id,
+        team_id,
+        budget_id,
+        spend,
+        total_spend: _,
+        rollover_credit,
+        litellm_budget_table,
+        unread,
+    } = membership;
+    let unread = &newer(unread);
+    let rollover_credit = &rollover_credit.0;
+    let has_budget = &litellm_budget_table.is_some();
+    if read == AffiliationRead::Jwt
+        && let Some(field) = carried![budget_id, rollover_credit]
+            .or(has_budget.then_some("litellm_budget_table"))
+            .or_else(|| carried![unread])
+    {
+        return Err(field);
+    }
+    if let Some(field) = carried![unread] {
+        return Err(field);
+    }
+    let spend = spend.unwrap_or_default();
+    let BudgetRow {
+        limits,
+        budget,
+        soft_budget,
+        tpd_limit,
+        max_parallel_requests,
+        budget_duration,
+    } = match litellm_budget_table {
+        Some(row) => budget_row(&row.budget, spend)?,
+        None => BudgetRow {
+            budget: Budget { max: None, spend },
+            ..BudgetRow::default()
+        },
+    };
+    Ok(MembershipRecord {
+        user_id: user_id.clone(),
+        team_id: team_id.clone(),
+        limits,
+        budget,
+        rollover_credit: *rollover_credit,
+        soft_budget,
+        tpd_limit,
+        max_parallel_requests,
+        budget_duration,
+    })
+}
+
+/// The first column of `membership` that holds something nothing in the native app reads yet,
+/// which sends its caller to Python, taken apart by name as [`unserved`] takes a team.
+pub(crate) fn unserved_membership(membership: &MembershipRecord) -> Option<&'static str> {
+    let MembershipRecord {
+        user_id: _,
+        team_id: _,
+        limits: MinuteLimits {
+            rpm: rpm_limit,
+            tpm: tpm_limit,
+        },
+        budget: Budget {
+            max: max_budget,
+            spend: _,
+        },
+        rollover_credit,
+        soft_budget,
+        tpd_limit,
+        max_parallel_requests,
+        budget_duration,
+    } = membership;
+    carried![
+        rollover_credit,
+        max_budget,
+        soft_budget,
+        rpm_limit,
+        tpm_limit,
+        tpd_limit,
+        max_parallel_requests,
+        budget_duration
+    ]
+}
+
+/// The organization's record, or the first field it or its budget row holds that no record field
+/// has a type for yet.
+pub(super) fn org(org: &OrganizationEntry) -> Result<Org<OrgRecord>, &'static str> {
+    let OrganizationEntry {
+        organization_id,
+        organization_alias,
+        budget_id: _,
+        spend,
+        metadata,
+        models,
+        model_spend: _,
+        created_by: _,
+        updated_by: _,
+        users: _,
+        litellm_budget_table,
+        object_permission,
+        object_permission_id,
+        unread,
+    } = org;
+    let unread = &newer(unread);
+    if let Some(field) = carried![object_permission, object_permission_id, metadata, unread] {
+        return Err(field);
+    }
+    let organization_id = organization_id.as_ref().ok_or("organization_id")?;
+    let limits = litellm_budget_table
+        .as_ref()
+        .ok_or("litellm_budget_table")?;
+    let BudgetRow {
+        limits,
+        budget,
+        soft_budget,
+        tpd_limit,
+        max_parallel_requests,
+        budget_duration,
+    } = budget_row(limits, *spend)?;
+    Ok(Org {
+        organization_id: organization_id.clone(),
+        row: OrgRecord {
+            organization_id: organization_id.clone(),
+            organization_alias: organization_alias.clone(),
+            models: models.clone(),
+            limits,
+            budget,
+            soft_budget,
+            tpd_limit,
+            max_parallel_requests,
+            budget_duration,
+        },
+    })
+}
+
+/// A budget row's plain values, which the record of whatever the row budgets copies.
+#[derive(Default)]
+struct BudgetRow {
+    limits: MinuteLimits,
+    budget: Budget,
+    soft_budget: Option<f64>,
+    tpd_limit: Option<i64>,
+    max_parallel_requests: Option<i64>,
+    budget_duration: Option<String>,
+}
+
+/// The budget row's plain values with `spend` spent against it, or the first field it holds that
+/// no record field has a type for yet.
+fn budget_row(entry: &BudgetEntry, spend: f64) -> Result<BudgetRow, &'static str> {
+    let BudgetEntry {
+        budget_id: _,
+        soft_budget,
+        max_budget,
+        rollover_max_budget,
+        max_parallel_requests,
+        tpm_limit,
+        rpm_limit,
+        tpd_limit,
+        model_max_budget,
+        model_tpm_limit,
+        model_rpm_limit,
+        budget_duration,
+        allowed_models,
+        temp_budget_increase,
+        temp_budget_expiry,
+        unread,
+    } = entry;
+    let rollover_max_budget = &rollover_max_budget.0;
+    let model_tpm_limit = &model_tpm_limit
+        .as_ref()
+        .is_some_and(|map| !map.0.is_empty());
+    let model_rpm_limit = &model_rpm_limit
+        .as_ref()
+        .is_some_and(|map| !map.0.is_empty());
+    let unread = &newer(unread);
+    if let Some(field) = carried![
+        rollover_max_budget,
+        model_max_budget,
+        model_tpm_limit,
+        model_rpm_limit,
+        allowed_models,
+        temp_budget_increase,
+        temp_budget_expiry,
+        unread,
+    ] {
+        return Err(field);
+    }
+    Ok(BudgetRow {
+        budget: Budget {
+            max: *max_budget,
+            spend,
+        },
+        soft_budget: *soft_budget,
+        limits: MinuteLimits {
+            rpm: *rpm_limit,
+            tpm: *tpm_limit,
+        },
+        tpd_limit: *tpd_limit,
+        max_parallel_requests: *max_parallel_requests,
+        budget_duration: budget_duration.clone(),
+    })
+}
+
+/// The first column of `org` that holds something nothing in the native app reads yet, which
+/// sends its caller to Python, taken apart by name as [`unserved`] takes a team.
+pub(crate) fn unserved_org(org: &OrgRecord) -> Option<&'static str> {
+    let OrgRecord {
+        organization_id: _,
+        organization_alias: _,
+        models,
+        budget: Budget {
+            max: max_budget,
+            spend: _,
+        },
+        soft_budget,
+        limits: MinuteLimits {
+            rpm: rpm_limit,
+            tpm: tpm_limit,
+        },
+        tpd_limit,
+        max_parallel_requests,
+        budget_duration,
+    } = org;
+    carried![
+        models,
+        max_budget,
+        soft_budget,
+        rpm_limit,
+        tpm_limit,
+        tpd_limit,
+        max_parallel_requests,
+        budget_duration
+    ]
+}
+
 /// The project's record, or the first field it holds that no record field has a type for yet.
 pub(super) fn project(project: &ProjectEntry) -> Result<ProjectRecord, &'static str> {
     let ProjectEntry {
@@ -496,5 +742,50 @@ mod tests {
         #[case] declined: Option<&str>,
     ) {
         assert_eq!(team(&cached(entry)).err(), declined);
+    }
+
+    fn cached_membership(entry: &str) -> TeamMembershipEntry {
+        TeamMembershipEntry::from_value(&json::loads(entry).unwrap()).unwrap()
+    }
+
+    #[rstest]
+    #[case::budget_id(r#"{"budget_id": "budget"}"#, "budget_id")]
+    #[case::rollover_credit(r#"{"rollover_credit": 1.5}"#, "rollover_credit")]
+    #[case::litellm_budget_table(
+        r#"{"litellm_budget_table": {"max_budget": 5.0, "created_at": "2026-01-01T00:00:00"}}"#,
+        "litellm_budget_table"
+    )]
+    #[case::a_field_a_newer_pod_wrote(r#"{"token_budget": 5}"#, "unread")]
+    fn a_membership_holding_a_budget_of_its_own_is_declined_over_that_field(
+        #[case] held: &str,
+        #[case] field: &str,
+    ) {
+        let entry = format!(
+            r#"{{"user_id": "user-1", "team_id": "team", {}"#,
+            &held[1..]
+        );
+
+        assert_eq!(
+            membership(&cached_membership(&entry), AffiliationRead::Jwt),
+            Err(field)
+        );
+    }
+
+    #[test]
+    fn a_membership_is_read_as_the_user_and_the_team_it_joins() {
+        let entry = r#"{"user_id": "user-1", "team_id": "team", "spend": 2.0, "total_spend": 5.0}"#;
+
+        assert_eq!(
+            membership(&cached_membership(entry), AffiliationRead::Jwt),
+            Ok(MembershipRecord {
+                user_id: "user-1".to_owned(),
+                team_id: "team".to_owned(),
+                budget: Budget {
+                    max: None,
+                    spend: 2.0,
+                },
+                ..MembershipRecord::default()
+            })
+        );
     }
 }

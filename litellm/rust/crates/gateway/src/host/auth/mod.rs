@@ -11,53 +11,68 @@
 mod affiliation;
 mod carried;
 mod end_user;
+mod jwt_io;
 mod key;
 mod metadata;
 mod models;
+mod sign_in;
 mod store;
 
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
+use litellm_auth_store::AliasMatch;
 use litellm_config::{Config, LitellmRole};
-use litellm_gateway_auth::{Auth, BearerOrXApiKey, KeyAuthenticator, SystemClock};
+use litellm_env::Lookup;
+use litellm_gateway_auth::{Auth, BearerOrXApiKey, CoreAuthenticator, SystemClock};
 use litellm_gateway_auth_core::{
-    AgentIdentityFailure, AuthHost, Error, HostFacts, KeyHash, MasterKey, OperatorHooks, Refreshed,
-    RouteGroups, Rows, Settings, Token,
+    AffiliationRead, AgentIdentityFailure, AuthHost, Error, HostFacts, KeyHash, MasterKey,
+    OperatorHooks, Refreshed, RouteGroups, Rows, Settings, Token,
     authn::{
         jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
         key::Keyed,
     },
+    authz::{Layer, ModelList},
     body::Params,
     identity::{
         jwt::{
-            AliasRead, DelegatedTeam, FinishedJwt, IdentityRead, ManagedAgent, ModelAccess, Org,
+            AliasRead, DelegatedTeam, IdentityRead, ManagedAgent, ModelAccess, Org,
             RegisteredAgent, TeamRead, UserLookup, UserRead,
         },
-        key::Owner,
+        key::{KeyTeam, Owner},
     },
-    record::{EndUserRecord, MembershipRecord, OrgRecord, ProjectRecord, TeamRecord, UserRecord},
+    record::{EndUserRecord, MembershipRecord, OrgRecord, ProjectRecord, TeamRecord},
 };
+use litellm_gateway_inference::routing;
 use litellm_redis_store::auth_cache::KeyEntry;
+use litellm_repositories::SignIn;
+use litellm_router_core::{Router, resolve};
 use serde_json::Value;
 
-pub(crate) use affiliation::{unserved, unserved_project, unserved_user};
+pub(crate) use affiliation::{
+    unserved, unserved_membership, unserved_org, unserved_project, unserved_user,
+};
 pub(crate) use end_user::{end_user, unserved as unserved_end_user};
+pub use jwt_io::{JwtIo, client_config as jwt_client_config};
 pub use key::Key;
 pub(crate) use models::{allowed_models, layers};
+use sign_in::Owed;
+pub use sign_in::UserRow;
+pub(crate) use sign_in::owed;
 pub use store::AuthStore;
+use store::Found;
 
 /// The rows the native host hands the core: a key's, and a core record for each thing a caller
-/// belongs to. A key's team, owner and project are read, and a caller that holds one still goes
-/// to Python at admit. The steps that read the other records decline. `Infallible` is a row this
-/// host has no record for, so no identity that needs one exists. The end user's record is empty
-/// for a request that names none, and names the end user alone for one whose row holds nothing
-/// the native app would have to apply.
+/// belongs to. The host reads a key's team, owner, membership, organization and project, and a JWT's
+/// team, user and membership. The model can choose the JWT's team. A JWT's team or user can be
+/// served, while keys with these associations go to Python. The other record reads decline.
+/// A row this host cannot read is `Infallible`. An end user's record names only the end user
+/// when its row holds nothing the native app applies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeRows;
 
 impl Rows for NativeRows {
     type Key = Key;
-    type User = UserRecord;
+    type User = UserRow;
     type Team = TeamRecord;
     type EndUser = EndUserRecord;
     type ObjectPermission = Infallible;
@@ -77,6 +92,15 @@ pub struct NativeAuthHost {
     /// with a database, and `general_settings.disable_budget_reservation` is on, so no call holds
     /// against it.
     own_budget: bool,
+    /// HTTP and document-cache IO for JWT verification (JWKS, OIDC discovery). `None` on a host
+    /// that authenticates no request, as the credential store is.
+    jwt_io: Option<Arc<JwtIo>>,
+    /// The router the native app serves through, which says what a model's name resolves to when
+    /// a team's model list is judged. `None` on a host built with no router.
+    router: Option<Router>,
+    /// `LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER`, which lets a sign-in's email find a user another
+    /// sign-in is linked to.
+    links_any_user: bool,
 }
 
 impl NativeAuthHost {
@@ -86,6 +110,9 @@ impl NativeAuthHost {
             store: None,
             master: None,
             own_budget: false,
+            jwt_io: None,
+            router: None,
+            links_any_user: false,
         }
     }
 
@@ -93,6 +120,32 @@ impl NativeAuthHost {
     fn store(&self, step: &'static str) -> Result<&AuthStore, Error> {
         self.store.as_deref().map_or_else(|| declined(step), Ok)
     }
+
+    fn jwt_io(&self, step: &'static str) -> Result<&JwtIo, Error> {
+        match &self.jwt_io {
+            Some(io) => Ok(io),
+            None => declined(step),
+        }
+    }
+}
+
+fn is_entra_agent_candidate(claims: &Value) -> bool {
+    let Some(object) = claims.as_object() else {
+        return false;
+    };
+    ["iss", "tid", "azp"]
+        .into_iter()
+        .all(|field| object.get(field).is_some_and(Value::is_string))
+}
+
+/// Whether Python resolves `model` differently for `team_id` than for no team: a deployment the
+/// team owns, which it reaches by its internal name or which gives the model other access groups.
+/// These deployments still go to Python even when the native router knows the selected team.
+pub(crate) fn resolved_by_team(router: &Router, team_id: &str, model: &str) -> bool {
+    let registry = router.registry();
+    model.starts_with(&format!("model_name_{team_id}_"))
+        || resolve::model_access_groups(&registry, model, Some(team_id))
+            != resolve::model_access_groups(&registry, model, None)
 }
 
 /// The request needs `step`, which this host does not answer yet.
@@ -135,16 +188,34 @@ fn master_key(config: &Config) -> Option<&litellm_secret_value::SecretValue> {
         .filter(|key| !key.expose().trim().is_empty())
 }
 
-/// What the core reads of this host beside `general_settings`. `database` is whether this host reads keys from one, and without one the core refuses every
-/// token but the master key before it asks for a key. The gateway guards its inference routes
-/// alone, so it names no route group, and it serves no UI login. The proxy budget, the license
-/// and the environment only shape steps and text this host does not answer with.
-fn settings(config: &Config, database: bool) -> Settings {
+/// `read_email_verified`: some identity providers send the claim as the text `true` or `false`.
+fn email_verified(claim: &Value) -> Option<bool> {
+    match claim {
+        Value::Bool(verified) => Some(*verified),
+        Value::String(text) => litellm_python_compat::flags::str_to_bool(text),
+        _ => None,
+    }
+}
+
+/// `_email_fallback_links_any_user`, which reads the variable with `str_to_bool`.
+fn links_any_user(environment: &dyn Lookup) -> bool {
+    environment
+        .get("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")
+        .is_some_and(|flag| litellm_python_compat::flags::str_to_bool(&flag) == Some(true))
+}
+
+/// What the core reads of this host beside `general_settings`. `database` is whether this host
+/// reads keys from one, and without one the core refuses every token but the master key before it
+/// asks for a key. `premium` is whether the proxy's license grants enterprise features such as
+/// JWT authentication, and `environment` reads the process and config environment variables that
+/// JWT settings consult (such as `JWT_PUBLIC_KEY_URL` and `OIDC_ISSUER`). The gateway guards its
+/// inference routes alone, so it names no route group, and it serves no UI login.
+fn settings(config: &Config, database: bool, premium: bool, environment: &dyn Lookup) -> Settings {
     Settings::new(
         &config.general_settings,
         HostFacts {
             master_key: master_key(config).map(|key| MasterKey::new(key.clone())),
-            premium: false,
+            premium,
             has_db: database,
             db_configured: database,
             ui_login: false,
@@ -152,7 +223,7 @@ fn settings(config: &Config, database: bool) -> Settings {
             metrics_require_auth: true,
             route_groups: RouteGroups::default(),
         },
-        &|_| None,
+        &|name| environment.get(name),
     )
 }
 
@@ -165,13 +236,38 @@ pub fn auth(
     store: Option<Arc<AuthStore>>,
     budgets_checked: bool,
 ) -> Auth<NativeRows> {
-    let settings = settings(config, store.is_some());
+    auth_over(
+        config,
+        store,
+        budgets_checked,
+        None,
+        false,
+        &|_: &str| None,
+        None,
+    )
+}
+
+/// Like [`auth`], with the JWT verification IO, license entitlement, and environment lookup from
+/// `AppState`, and the router the native app built from `config`.
+pub fn auth_over(
+    config: &Config,
+    store: Option<Arc<AuthStore>>,
+    budgets_checked: bool,
+    jwt_io: Option<Arc<JwtIo>>,
+    premium: bool,
+    environment: &dyn Lookup,
+    router: Option<Router>,
+) -> Auth<NativeRows> {
+    let settings = settings(config, store.is_some(), premium, environment);
     let host = NativeAuthHost {
         store,
         master: master_key(config).map(|key| Token::new(key.clone()).hash()),
         own_budget: budgets_checked && config.general_settings.disable_budget_reservation,
+        jwt_io,
+        router,
+        links_any_user: links_any_user(environment),
     };
-    let keys = KeyAuthenticator::new(host, settings, Arc::new(SystemClock));
+    let keys = CoreAuthenticator::new(host, settings, Arc::new(SystemClock));
     Auth::new(Arc::new(keys)).with_extractor(Arc::new(BearerOrXApiKey))
 }
 
@@ -216,17 +312,46 @@ impl AuthHost for NativeAuthHost {
         }
     }
 
-    async fn key_by_hash(&self, _: &KeyHash) -> Result<Option<MappedKey<Key>>, Error> {
-        declined("key_by_hash")
+    async fn key_by_hash(&self, hash: &KeyHash) -> Result<Option<MappedKey<Key>>, Error> {
+        let store = self.store("key_by_hash")?;
+        let cached = match Box::pin(store.cached(hash)).await {
+            Some(key) => Some(key),
+            None => match Box::pin(store.loaded(hash)).await {
+                Ok(key) => key,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %litellm_error::Report::new(&error),
+                        "a mapped virtual key was not read from the database"
+                    );
+                    return Err(Error::HostFailed);
+                }
+            },
+        };
+        let Some(cached) = cached else {
+            return declined("key_by_hash");
+        };
+        Ok(keyed(&cached)?.map(|key| MappedKey {
+            key,
+            user_email: None,
+        }))
     }
 
     async fn key_mapping_hash(
         &self,
-        _: &str,
-        _: &str,
-        _: Option<&str>,
+        claim_field: &str,
+        claim_value: &str,
+        issuer: Option<&str>,
     ) -> Result<Option<KeyHash>, Error> {
-        declined("key_mapping_hash")
+        self.store("key_mapping_hash")?
+            .key_mapping_hash(claim_field, claim_value, issuer)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    error = %litellm_error::Report::new(&error),
+                    "a JWT key mapping was not read from the database"
+                );
+                Error::HostFailed
+            })
     }
 
     async fn reusable_key_hash(&self, _: &str, _: Option<&str>) -> Result<Option<KeyHash>, Error> {
@@ -242,35 +367,50 @@ impl AuthHost for NativeAuthHost {
         Ok(())
     }
 
-    async fn fetch_json(&self, _: &str) -> Result<Option<Value>, Error> {
-        declined("fetch_json")
+    async fn fetch_json(&self, url: &str) -> Result<Option<Value>, Error> {
+        self.jwt_io("fetch_json")?
+            .fetch_json(url)
+            .await
+            .or_else(|jwt_io::Unusable| declined("fetch_json"))
     }
 
+    /// The core reads UserInfo only for a token that is no JWT, and `plan` sends such a token down
+    /// the key path, so no request this host authenticates asks.
     async fn fetch_userinfo(&self, _: &str, _: &Token) -> Result<Option<Value>, Error> {
         declined("fetch_userinfo")
     }
 
-    async fn cached_document(&self, _: &str) -> Result<Option<Value>, Error> {
-        declined("cached_document")
+    async fn cached_document(&self, key: &str) -> Result<Option<Value>, Error> {
+        Ok(self.jwt_io("cached_document")?.cached_document(key).await)
     }
 
-    async fn cache_document(&self, _: &str, _: &Value, _: Duration) -> Result<(), Error> {
-        declined("cache_document")
+    async fn cache_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
+        self.jwt_io("cache_document")?
+            .cache_document(key, value, ttl)
+            .await;
+        Ok(())
     }
 
-    async fn cached_key_mapping(&self, _: MappedClaim<'_>) -> Result<Option<Value>, Error> {
-        declined("cached_key_mapping")
+    async fn cached_key_mapping(&self, claim: MappedClaim<'_>) -> Result<Option<Value>, Error> {
+        Ok(self
+            .store("cached_key_mapping")?
+            .cached_key_mapping(claim)
+            .await)
     }
 
     async fn cache_key_mapping(
         &self,
-        _: MappedClaim<'_>,
-        _: &Value,
-        _: Duration,
+        claim: MappedClaim<'_>,
+        value: &Value,
+        ttl: Duration,
     ) -> Result<(), Error> {
-        declined("cache_key_mapping")
+        self.store("cache_key_mapping")?
+            .cache_key_mapping(claim, value, ttl)
+            .await;
+        Ok(())
     }
 
+    /// The core forgets a mapping only before it registers one, a write this host declines.
     async fn forget_key_mapping(&self, _: MappedClaim<'_>) -> Result<(), Error> {
         declined("forget_key_mapping")
     }
@@ -279,7 +419,13 @@ impl AuthHost for NativeAuthHost {
         None::<&NoOperatorCode>
     }
 
-    async fn managed_agent(&self, _: &Value) -> Result<Option<ManagedAgent<Infallible>>, Error> {
+    async fn managed_agent(
+        &self,
+        claims: &Value,
+    ) -> Result<Option<ManagedAgent<Infallible>>, Error> {
+        if !is_entra_agent_candidate(claims) {
+            return Ok(None);
+        }
         declined("managed_agent")
     }
 
@@ -293,13 +439,18 @@ impl AuthHost for NativeAuthHost {
 
     /// A user id with no row is no owner, like the key path's `get_user_object`, which swallows
     /// `UserNotFoundError`.
-    async fn key_owner(&self, user_id: &str) -> Result<Option<Owner<UserRecord>>, Error> {
-        let read = self.store("key_owner")?.user(user_id).await;
-        let Some(user) = unless_failed(read, "key_owner")? else {
-            return Ok(None);
+    async fn key_owner(&self, user_id: &str) -> Result<Option<Owner<UserRow>>, Error> {
+        let read = self
+            .store("key_owner")?
+            .found(&SignIn::by_id(user_id))
+            .await;
+        let user = match unless_failed(read, "key_owner")? {
+            Found::Settled(user) | Found::Owing(user) => user,
+            Found::Absent => return Ok(None),
         };
         affiliation::user(&user)
             .map(|user| {
+                let user = sign_in::carrying(user, None);
                 Some(Owner {
                     deactivated: user.deactivated,
                     row: user.row,
@@ -308,16 +459,57 @@ impl AuthHost for NativeAuthHost {
             .or_else(declined)
     }
 
-    async fn user(&self, _: &UserLookup<'_>) -> Result<UserRead<UserRecord>, Error> {
-        declined("user")
+    /// `get_user_object`, read only: the user a sign-in resolves to, or under `upsert` the one it
+    /// would create. Nothing is written here. A sign-in that links, fills an email or creates
+    /// the user is owed on the row it hands back, and `admit` makes it once the request is
+    /// served natively, so a row that holds what the native app does not honor declines with
+    /// nothing written.
+    async fn user(&self, lookup: &UserLookup<'_>) -> Result<UserRead<UserRow>, Error> {
+        let Some(store) = &self.store else {
+            return declined("user");
+        };
+        let sign_in = SignIn {
+            user_id: lookup.user_id.to_owned(),
+            sso_user_id: lookup.sso_user_id.map(str::to_owned),
+            user_email: lookup.user_email.map(str::to_owned),
+            email_verified: lookup.email_verified.and_then(email_verified),
+            links_any_user: self.links_any_user,
+        };
+        let read = store.found(&sign_in).await;
+        let (user, owes) = match unless_failed(read, "user")? {
+            Found::Settled(user) => (affiliation::user(&user).or_else(declined)?, false),
+            Found::Owing(user) => (affiliation::user(&user).or_else(declined)?, true),
+            Found::Absent if lookup.upsert => (sign_in::created(&sign_in), true),
+            Found::Absent => return Ok(UserRead::Absent),
+        };
+        let owed = owes.then(|| Owed::new(store.clone(), sign_in, lookup.upsert, &user.user_id));
+        Ok(UserRead::Found(sign_in::carrying(user, owed)))
     }
 
+    /// `GrantResolver.resolve_identity`: the user, then its membership of the team asked about,
+    /// under the id its row holds. A user that is not found ends it with no membership read.
     async fn resolve_user_identity(
         &self,
-        _: &UserLookup<'_>,
-        _: Option<&str>,
+        lookup: &UserLookup<'_>,
+        team_id: Option<&str>,
     ) -> Result<IdentityRead<NativeRows>, Error> {
-        declined("resolve_user_identity")
+        let UserRead::Found(user) = self.user(lookup).await? else {
+            return Ok(IdentityRead {
+                user: UserRead::Absent,
+                membership: None,
+            });
+        };
+        let membership = match team_id {
+            Some(team_id) => {
+                self.load_team_membership(&user.user_id, team_id, AffiliationRead::Jwt)
+                    .await?
+            }
+            None => None,
+        };
+        Ok(IdentityRead {
+            user: UserRead::Found(user),
+            membership,
+        })
     }
 
     /// The core asks for the cached team only to bring a key's own copy of the team's values up
@@ -329,38 +521,72 @@ impl AuthHost for NativeAuthHost {
 
     /// A team with no row declines, since the key is then judged by its own copy of the team's
     /// values, which this host does not read.
-    async fn key_team(&self, team_id: &str) -> Result<Option<TeamRecord>, Error> {
+    async fn key_team(&self, team_id: &str) -> Result<Option<KeyTeam<TeamRecord>>, Error> {
         let read = self.store("key_team")?.team(team_id).await;
         match unless_failed(read, "key_team")? {
             Some(team) => affiliation::team(&team)
-                .map(|team| Some(team.row))
+                .map(|team| {
+                    Some(KeyTeam {
+                        organization_id: team.row.organization_id.clone(),
+                        row: team.row,
+                    })
+                })
                 .or_else(declined),
             None => declined("team_id"),
         }
     }
 
-    async fn team(&self, _: &str, _: bool) -> Result<TeamRead<TeamRecord>, Error> {
-        declined("team")
+    /// This host creates no team, so a missing team the request would create declines.
+    async fn team(&self, team_id: &str, upsert: bool) -> Result<TeamRead<TeamRecord>, Error> {
+        let read = self.store("team")?.team(team_id).await;
+        match unless_failed(read, "team")? {
+            Some(team) => affiliation::team(&team)
+                .map(TeamRead::Found)
+                .or_else(declined),
+            None if upsert => declined("team_id_upsert"),
+            None => Ok(TeamRead::Absent),
+        }
     }
 
     async fn granting_team(&self, _: &str) -> Result<TeamRead<TeamRecord>, Error> {
         declined("granting_team")
     }
 
-    async fn team_by_alias(&self, _: &str) -> Result<AliasRead<TeamRecord>, Error> {
-        declined("team_by_alias")
+    async fn team_by_alias(&self, alias: &str) -> Result<AliasRead<TeamRecord>, Error> {
+        let read = self.store("team_by_alias")?.team_by_alias(alias).await;
+        match unless_failed(read, "team_by_alias")? {
+            AliasMatch::Found(team) => affiliation::team(&team)
+                .map(AliasRead::Found)
+                .or_else(declined),
+            AliasMatch::Absent => Ok(AliasRead::Absent),
+            AliasMatch::Ambiguous => Ok(AliasRead::Ambiguous),
+        }
     }
 
     async fn load_team_membership(
         &self,
-        _: &str,
-        _: &str,
+        user_id: &str,
+        team_id: &str,
+        read: AffiliationRead,
     ) -> Result<Option<MembershipRecord>, Error> {
-        declined("load_team_membership")
+        let store = self.store("load_team_membership")?;
+        let membership = store.team_membership(user_id, team_id).await;
+        match unless_failed(membership, "load_team_membership")? {
+            Some(membership) => affiliation::membership(&membership, read)
+                .map(Some)
+                .or_else(declined),
+            None => Ok(None),
+        }
     }
 
-    async fn org(&self, _: &str) -> Result<Option<Org<OrgRecord>>, Error> {
-        declined("org")
+    async fn org(&self, id: &str, read: AffiliationRead) -> Result<Option<Org<OrgRecord>>, Error> {
+        if read == AffiliationRead::Jwt {
+            return declined("org");
+        }
+        let read = Box::pin(self.store("org")?.org(id)).await;
+        unless_failed(read, "org")?
+            .map(|row| affiliation::org(&row).or_else(declined))
+            .transpose()
     }
 
     async fn org_by_alias(&self, _: &str) -> Result<Option<Org<OrgRecord>>, Error> {
@@ -408,16 +634,16 @@ impl AuthHost for NativeAuthHost {
         Ok(())
     }
 
-    async fn set_user_role(&self, _: &UserRecord, _: LitellmRole) -> Result<UserRecord, Error> {
+    async fn set_user_role(&self, _: &UserRow, _: LitellmRole) -> Result<UserRow, Error> {
         declined("set_user_role")
     }
 
     async fn patch_team_membership(
         &self,
-        _: &UserRecord,
+        _: &UserRow,
         _: &[String],
         _: &[String],
-    ) -> Result<UserRecord, Error> {
+    ) -> Result<UserRow, Error> {
         declined("patch_team_membership")
     }
 
@@ -439,24 +665,37 @@ impl AuthHost for NativeAuthHost {
         Ok(false)
     }
 
-    async fn team_model_access(&self, _: &TeamRecord, _: &str) -> Result<ModelAccess, Error> {
-        declined("team_model_access")
+    /// `can_team_access_model`, by the rule a caller's own model lists are judged by after
+    /// authentication. A team with model aliases or access group ids was declined when it was
+    /// read, so its `models` is all Python reads of it here.
+    async fn team_model_access(
+        &self,
+        team: &TeamRecord,
+        model: &str,
+    ) -> Result<ModelAccess, Error> {
+        let Some(router) = &self.router else {
+            return declined("team_model_access");
+        };
+        if resolved_by_team(router, &team.team_id, model) {
+            return declined("team_owned_deployment");
+        }
+        let team_layer = [Layer::Team(ModelList::read(&team.models))];
+        let access = routing::reaches(router, team_layer, model, Some(&team.team_id));
+        Ok(match access {
+            Ok(()) => ModelAccess::Allowed,
+            Err(_) => ModelAccess::Denied,
+        })
     }
 
-    /// Only an owner in the key's team has a membership that budgets it, which this host does not
-    /// read.
-    async fn team_member_budget(&self, key: &Key, owner: Option<&UserRecord>) -> Result<(), Error> {
-        match (&key.record.team_id, owner) {
-            (Some(_), Some(_)) => declined("team_member_budget"),
-            (None, _) | (_, None) => Ok(()),
-        }
+    async fn team_member_budget(&self, _: &Key, _: Option<&UserRow>) -> Result<(), Error> {
+        Ok(())
     }
 
     /// A key's own budget is enforced by `BudgetCheck` at read time, so it is served while the
     /// check is registered and the budget reservation is disabled.
     // TODO(#54354): serve it with the reservation on too once the gateway reserves against a budget
     // before the call, as Python does with it on
-    async fn key_budgets(&self, key: &Key, _: Option<&UserRecord>, _: bool) -> Result<(), Error> {
+    async fn key_budgets(&self, key: &Key, _: Option<&UserRow>, _: bool) -> Result<(), Error> {
         match key
             .budget
             .or(key.checked_budget.filter(|_| !self.own_budget))
@@ -464,6 +703,17 @@ impl AuthHost for NativeAuthHost {
             Some(column) => declined(column),
             None => Ok(()),
         }
+    }
+
+    /// A user this host found holds no per-model budget, since `affiliation::user` declines a row
+    /// with a `model_max_budget`, and Python's check reads nothing else.
+    async fn jwt_user_model_budget(
+        &self,
+        _: &UserRow,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<(), Error> {
+        Ok(())
     }
 
     async fn proxy_budget_alert(&self, _: &Key) -> Result<(), Error> {
@@ -485,10 +735,6 @@ impl AuthHost for NativeAuthHost {
         declined("create_key_mapping")
     }
 
-    async fn finish_jwt(&self, _: FinishedJwt<'_, NativeRows>) -> Result<Key, Error> {
-        declined("finish_jwt")
-    }
-
     async fn with_team(&self, _: &Key, _: &TeamRecord) -> Result<Key, Error> {
         declined("with_team")
     }
@@ -505,6 +751,10 @@ impl AuthHost for NativeAuthHost {
 pub(crate) mod keys;
 
 #[cfg(test)]
+#[path = "../../../tests/jwt/mod.rs"]
+mod jwt;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
@@ -518,11 +768,14 @@ mod tests {
     use jiff::Timestamp;
     use litellm_gateway_auth::{Authenticated, Error as Rejected, RequireMasterKey};
     use litellm_gateway_auth_core::{
-        Credential, Holder, Named, Team,
+        Credential, Holder, JwtActor, JwtStamp, Model, Named, Team, Via,
         authz::{Layer, ModelList},
+        identity::jwt::User,
     };
+    use litellm_python_compat::Value as PyValue;
     use litellm_redis_store::{
-        auth_cache::AuthObject, cache_invalidation::CacheInvalidation,
+        auth_cache::{AuthCache, AuthObject},
+        cache_invalidation::CacheInvalidation,
         spend_counters::SpendCounters,
     };
     use litellm_redis_testing::{RedisServer, eventually};
@@ -537,12 +790,15 @@ mod tests {
     const MASTER_KEY: &str = "sk-master-credential";
     const VIRTUAL_KEY: &str = "sk-test-credential";
     const FAR_FUTURE: &str = "2100-01-01T00:00:00";
+    /// [`FAR_FUTURE`] as the NumericDate a JWT's `exp` holds.
+    const FAR_FUTURE_SECONDS: i64 = 4_102_444_800;
 
     /// The rows a key's column may point at.
     const PARENTS: &str = r#"
         INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by) VALUES ('budget', 'test', 'test');
         INSERT INTO "LiteLLM_OrganizationTable" (organization_id, organization_alias, budget_id, created_by, updated_by)
-            VALUES ('org', 'Org', 'budget', 'test', 'test');
+            VALUES ('org', 'Org', 'budget', 'test', 'test'),
+                   ('other', 'Other Org', 'budget', 'test', 'test');
         INSERT INTO "LiteLLM_TeamTable" (team_id) VALUES ('team');
         INSERT INTO "LiteLLM_ProjectTable" (project_id, project_alias, team_id, models, created_by, updated_by)
             VALUES ('project', 'Project', 'team', ARRAY[]::text[], 'test', 'test');
@@ -583,7 +839,7 @@ mod tests {
         header: (&str, &str),
     ) -> Result<Authenticated<NativeRows>, Rejected> {
         auth(config, keys.map(memory_only), true)
-            .authenticate_parts(&parts(header))
+            .authenticate_parts(&parts(header), Model::Unread)
             .await
     }
 
@@ -593,7 +849,7 @@ mod tests {
         token: &str,
     ) -> Result<Authenticated<NativeRows>, Rejected> {
         let bearer = format!("Bearer {token}");
-        auth.authenticate_parts(&parts(("authorization", &bearer)))
+        auth.authenticate_parts(&parts(("authorization", &bearer)), Model::Unread)
             .await
     }
 
@@ -777,7 +1033,7 @@ mod tests {
     ) {
         let caller = authenticate_holding(columns).await.unwrap();
 
-        let Credential::Key { key } = &caller.credential else {
+        let Credential::Key { key, .. } = &caller.credential else {
             panic!("the key authenticated as the master key");
         };
         assert_eq!(
@@ -808,7 +1064,6 @@ mod tests {
     #[case::a_team_with_no_row(json!({"team_id": "gone"}))]
     #[case::the_ui_team(json!({"team_id": "litellm-dashboard"}))]
     #[case::agent_id(json!({"agent_id": "agent"}))]
-    #[case::org_id(json!({"organization_id": "org"}))]
     #[case::permissions(json!({"permissions": {"a": true}}))]
     #[case::metadata(json!({"metadata": {"guardrails": ["pii"]}}))]
     #[case::metadata_beside_a_model_limit(json!({"metadata": {"model_rpm_limit": {"claude": 2}, "tags": ["a"]}}))]
@@ -876,8 +1131,10 @@ mod tests {
 
         let budget = match authenticated {
             Ok(caller) => match &caller.credential {
-                Credential::Key { key } => Some(key.budget().max),
-                Credential::MasterKey => panic!("the key authenticated as the master key"),
+                Credential::Key { key, .. } => Some(key.budget().max),
+                Credential::MasterKey | Credential::Jwt { .. } => {
+                    panic!("the key authenticated as something else")
+                }
             },
             Err(Rejected::NotNative) => None,
             Err(other) => panic!("{other:?}"),
@@ -909,6 +1166,30 @@ mod tests {
     }
 
     #[rstest]
+    #[case::org_id(json!({"organization_id": "org"}), json!({}))]
+    #[case::organization_id(json!({}), json!({"organization_id": "org"}))]
+    #[case::key_org_wins(json!({"organization_id": "org"}), json!({"organization_id": "other"}))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keys_organization_reaches_its_caller(#[case] key: Columns, #[case] team: Columns) {
+        let held = in_team(key, team).await;
+
+        let caller = presenting(held.database(), VIRTUAL_KEY).await.unwrap();
+
+        assert_eq!(
+            caller
+                .affiliation
+                .org
+                .as_ref()
+                .and_then(Named::stored)
+                .map(|record| (
+                    record.organization_id.as_str(),
+                    record.organization_alias.as_deref()
+                )),
+            Some(("org", Some("Org"))),
+        );
+    }
+
+    #[rstest]
     #[case::rpm(json!({"rpm_limit": 2}), KeyLimits { rpm: Some(2), ..KeyLimits::default() })]
     #[case::tpm(json!({"tpm_limit": 100}), KeyLimits { tpm: Some(100), ..KeyLimits::default() })]
     #[case::parallel(
@@ -929,7 +1210,7 @@ mod tests {
     async fn a_keys_limits_reach_its_caller(#[case] columns: Columns, #[case] limits: KeyLimits) {
         let caller = authenticate_holding(columns).await.unwrap();
 
-        let Credential::Key { key } = &caller.credential else {
+        let Credential::Key { key, .. } = &caller.credential else {
             panic!("the key authenticated as the master key");
         };
         assert_eq!(key.limits(), &limits);
@@ -941,7 +1222,7 @@ mod tests {
             .await
             .unwrap();
 
-        let Credential::Key { key } = &caller.credential else {
+        let Credential::Key { key, .. } = &caller.credential else {
             panic!("the key authenticated as the master key");
         };
         assert_eq!(key.priority().map(|class| &**class), Some("prod"));
@@ -982,7 +1263,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::organization_id(json!({"organization_id": "org"}))]
     #[case::object_permission_id(json!({"object_permission_id": "permission"}))]
     #[case::model_aliases(json!({"model_id": 7}))]
     #[case::metadata(json!({"metadata": {"guardrails": ["pii"]}}))]
@@ -1089,7 +1369,7 @@ mod tests {
         let Some(Named::Stored(owner)) = caller.affiliation.holder.user() else {
             panic!("the key holds no owner row");
         };
-        assert_eq!(unserved_user(owner), Some(column));
+        assert_eq!(unserved_user(&owner.record), Some(column));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1108,10 +1388,10 @@ mod tests {
         };
         assert_eq!(
             (
-                owner.user_email.as_deref(),
-                owner.user_role.as_deref(),
-                owner.teams.as_slice(),
-                unserved_user(owner),
+                owner.record.user_email.as_deref(),
+                owner.record.user_role.as_deref(),
+                owner.record.teams.as_slice(),
+                unserved_user(&owner.record),
             ),
             (
                 Some("ada@example.com"),
@@ -1616,5 +1896,1052 @@ mod tests {
         let reads = (read_at("sk-third", 2).await, read_at("sk-first", 2).await);
 
         assert_eq!(reads, expected);
+    }
+
+    /// A gateway with an enterprise license that verifies a JWT against the JWKS at `jwks_url`,
+    /// with `jwtauth` as its `litellm_jwtauth` and its keys read through `store`.
+    fn verifying_with(
+        jwks_url: &str,
+        jwtauth: &str,
+        store: Option<Arc<AuthStore>>,
+    ) -> Auth<NativeRows> {
+        let config = config(&format!(
+            "  master_key: sk-master\n  enable_jwt_auth: true\n  litellm_jwtauth:\n{jwtauth}"
+        ));
+        let jwks_url = jwks_url.to_owned();
+        let environment =
+            move |name: &str| (name == "JWT_PUBLIC_KEY_URL").then(|| jwks_url.clone());
+        let jwt_io = Arc::new(JwtIo::new(litellm_http::Client::for_test()));
+        auth_over(
+            &config,
+            store,
+            false,
+            Some(jwt_io),
+            true,
+            &environment,
+            None,
+        )
+    }
+
+    /// A gateway that verifies a JWT as [`verifying_with`] does, reads no key and lets a proxy
+    /// admin call the inference route.
+    fn verifying(jwks_url: &str) -> Auth<NativeRows> {
+        verifying_with(jwks_url, "    admin_allowed_routes: [/v1/messages]\n", None)
+    }
+
+    #[rstest]
+    #[case::a_proxy_admin(json!({"scope": "litellm_proxy_admin"}), LitellmRole::ProxyAdmin)]
+    #[case::a_user(json!({"sub": "user-123"}), LitellmRole::InternalUser)]
+    #[tokio::test]
+    async fn a_verified_jwt_is_the_caller_its_claims_name(
+        #[case] claims: Value,
+        #[case] role: LitellmRole,
+    ) {
+        let jwks = jwt::serve_jwks().await;
+        let claims = claims
+            .as_object()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .chain([("exp".to_owned(), json!(FAR_FUTURE_SECONDS))])
+            .collect::<serde_json::Map<_, _>>();
+        let token = jwt::sign(&Value::Object(claims.clone()));
+
+        let caller = bearing(&verifying(&jwks.url), &token).await.unwrap();
+
+        assert_eq!(
+            (&caller.credential, caller.role()),
+            (
+                &Credential::Jwt {
+                    jwt: JwtStamp {
+                        claims,
+                        user_email: None,
+                    },
+                    actor: JwtActor::User { role },
+                },
+                role
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_signing_keys_are_fetched_once_for_every_jwt_they_verify() {
+        let jwks = jwt::serve_jwks().await;
+        let gateway = verifying(&jwks.url);
+        let token = jwt::issue(json!({"sub": "user-123"}).as_object().unwrap(), 3600);
+
+        let verified = (
+            bearing(&gateway, &token).await.is_ok(),
+            bearing(&gateway, &token).await.is_ok(),
+        );
+
+        assert_eq!((verified, jwks.fetches()), ((true, true), 1));
+    }
+
+    #[rstest]
+    #[case::an_issuer_a_tenant_and_a_client(
+        json!({"iss": "https://login.microsoftonline.com/tenant-1/v2.0", "tid": "tenant-1", "azp": "app-1"}),
+        true
+    )]
+    #[case::no_issuer(json!({"tid": "tenant-1", "azp": "app-1"}), false)]
+    #[case::no_tenant(json!({"iss": "https://idp.example", "azp": "app-1"}), false)]
+    #[case::no_client(json!({"iss": "https://idp.example", "tid": "tenant-1"}), false)]
+    #[case::a_tenant_that_is_no_text(
+        json!({"iss": "https://idp.example", "tid": 7, "azp": "app-1"}),
+        false
+    )]
+    fn only_a_token_naming_an_issuer_a_tenant_and_a_client_may_be_an_entra_agent(
+        #[case] claims: Value,
+        #[case] candidate: bool,
+    ) {
+        assert_eq!(is_entra_agent_candidate(&claims), candidate);
+    }
+
+    /// The claim the mapping tests map to [`VIRTUAL_KEY`], for every issuer.
+    const MAPPED: MappedClaim<'static> = MappedClaim {
+        field: "client_id",
+        value: "svc-a",
+        issuer: None,
+    };
+
+    const IDP_A: &str = "https://idp-a.example";
+    const IDP_B: &str = "https://idp-b.example";
+
+    /// The store a gateway with no coordination Redis reads the keys and key mappings of `held`
+    /// through.
+    fn mapped_store(held: &Held) -> Arc<AuthStore> {
+        Arc::new(AuthStore::new(keys::memory_cache(), held.database()))
+    }
+
+    /// A gateway that maps a JWT's `client_id` claim to a virtual key read through `store`, with
+    /// `jwtauth` beside that setting. One provider signs for every issuer, and a JWT whose `iss`
+    /// is [`IDP_A`] or [`IDP_B`] is that issuer's.
+    async fn mapping_through(store: Arc<AuthStore>, jwtauth: &str) -> Auth<NativeRows> {
+        let jwks = jwt::serve_jwks().await;
+        let issuers = [IDP_A, IDP_B]
+            .map(|issuer| {
+                format!(
+                    "      - issuer: {issuer}\n        jwks_url: {}\n        disable_audience_validation: true\n",
+                    jwks.url
+                )
+            })
+            .concat();
+        let jwtauth =
+            format!("    virtual_key_claim_field: client_id\n    issuers:\n{issuers}{jwtauth}");
+        verifying_with(&jwks.url, &jwtauth, Some(store))
+    }
+
+    /// What a JWT carrying `claims` gets from `gateway`.
+    async fn presenting_jwt(
+        gateway: &Auth<NativeRows>,
+        claims: Value,
+    ) -> Result<Authenticated<NativeRows>, Rejected> {
+        bearing(gateway, &jwt::issue(claims.as_object().unwrap(), 3600)).await
+    }
+
+    /// Whether `caller` is [`VIRTUAL_KEY`], reached through a JWT mapped to it.
+    fn is_the_mapped_key(caller: &Authenticated<NativeRows>) -> bool {
+        let through_a_jwt = matches!(
+            &caller.credential,
+            Credential::Key {
+                via: Via::MappedJwt(_),
+                ..
+            }
+        );
+        through_a_jwt && caller.hash() == Some(&Token::new(VIRTUAL_KEY).hash())
+    }
+
+    #[rstest]
+    #[case::for_every_issuer("", json!({"client_id": "svc-a"}), json!({"client_id": "svc-b"}))]
+    #[case::for_one_issuer(
+        IDP_A,
+        json!({"client_id": "svc-a", "iss": IDP_A}),
+        json!({"client_id": "svc-a", "iss": IDP_B})
+    )]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_jwt_is_the_key_the_database_maps_its_claim_to(
+        #[case] issuer: &str,
+        #[case] mapped: Value,
+        #[case] unmapped: Value,
+    ) {
+        let held = Held::holding(VIRTUAL_KEY, json!({})).await;
+        held.mapping(issuer, "client_id", "svc-a", VIRTUAL_KEY)
+            .await;
+        let gateway = mapping_through(mapped_store(&held), "").await;
+
+        let as_its_key = presenting_jwt(&gateway, mapped).await.unwrap();
+        let as_itself = presenting_jwt(&gateway, unmapped).await.unwrap();
+
+        assert!(
+            is_the_mapped_key(&as_its_key),
+            "{:?}",
+            as_its_key.credential
+        );
+        assert!(
+            matches!(as_itself.credential, Credential::Jwt { .. }),
+            "{:?}",
+            as_itself.credential
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mapped_jwt_is_served_again_from_the_cache_without_the_database() {
+        let held = Held::holding(VIRTUAL_KEY, json!({})).await;
+        held.mapping("", "client_id", "svc-a", VIRTUAL_KEY).await;
+        let gateway = mapping_through(mapped_store(&held), "").await;
+        let first = presenting_jwt(&gateway, json!({"client_id": "svc-a"})).await;
+
+        held.execute(
+            r#"DELETE FROM "LiteLLM_JWTKeyMapping"; DELETE FROM "LiteLLM_VerificationToken""#,
+        )
+        .await;
+        let again = presenting_jwt(&gateway, json!({"client_id": "svc-a"})).await;
+
+        assert_eq!(
+            [first, again].map(|caller| caller.is_ok_and(|caller| is_the_mapped_key(&caller))),
+            [true, true]
+        );
+    }
+
+    #[rstest]
+    #[case::gone(None, None)]
+    #[case::with_a_budget(Some(json!({"max_budget": 5.0})), None)]
+    #[case::with_an_owner(
+        Some(json!({"user_id": "user"})),
+        Some(json!({"user_id": "user", "metadata": {"guardrails": ["pii"]}}))
+    )]
+    #[case::with_a_soft_budget_cooldown(Some(json!({"soft_budget_cooldown": true})), None)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mapped_key_the_host_cannot_serve_goes_to_python(
+        #[case] key: Option<Columns>,
+        #[case] owner: Option<Columns>,
+    ) {
+        let held = Held::start().await;
+        if let Some(owner) = owner {
+            held.insert_named("LiteLLM_UserTable", &owner).await;
+        }
+        if let Some(columns) = key {
+            held.key(VIRTUAL_KEY, columns).await;
+        }
+        let store = mapped_store(&held);
+        store
+            .cache_key_mapping(
+                MAPPED,
+                &Value::String(stored_hash()),
+                Duration::from_secs(60),
+            )
+            .await;
+        let gateway = mapping_through(store, "").await;
+
+        let answered = presenting_jwt(&gateway, json!({"client_id": "svc-a"})).await;
+
+        assert!(
+            matches!(answered, Err(Rejected::NotNative)),
+            "{:?}",
+            answered.map(|caller| caller.credential.clone())
+        );
+    }
+
+    #[rstest]
+    #[case::of_the_mapping(false)]
+    #[case::of_the_key_a_cached_mapping_names(true)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mapping_read_that_fails_is_unavailable_and_never_a_denial(
+        #[case] mapping_cached: bool,
+    ) {
+        let store = Arc::new(AuthStore::new(keys::memory_cache(), keys::unreachable()));
+        if mapping_cached {
+            store
+                .cache_key_mapping(
+                    MAPPED,
+                    &Value::String(stored_hash()),
+                    Duration::from_secs(60),
+                )
+                .await;
+        }
+        let gateway = mapping_through(store, "").await;
+
+        let answered = presenting_jwt(&gateway, json!({"client_id": "svc-a"})).await;
+
+        assert!(
+            matches!(answered, Err(Rejected::Unavailable(_))),
+            "{:?}",
+            answered.map(|caller| caller.credential.clone())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mapping_is_read_from_the_database_again_once_its_own_ttl_passes() {
+        let held = Held::holding(VIRTUAL_KEY, json!({})).await;
+        held.mapping("", "client_id", "svc-a", VIRTUAL_KEY).await;
+        let (now, elapsed) = frozen();
+        let cache =
+            crate::state::auth_cache(&with_master_key(), &crate::RedisClients::default(), now);
+        let store = Arc::new(AuthStore::new(Arc::new(cache), held.database()));
+        let gateway = mapping_through(store, "    virtual_key_mapping_cache_ttl: 600\n").await;
+        let mapped_at = async |seconds: u64| {
+            elapsed.store(seconds, std::sync::atomic::Ordering::SeqCst);
+            let caller = presenting_jwt(&gateway, json!({"client_id": "svc-a"})).await;
+            is_the_mapped_key(&caller.unwrap())
+        };
+
+        let read = mapped_at(0).await;
+        held.execute(r#"DELETE FROM "LiteLLM_JWTKeyMapping""#).await;
+
+        assert_eq!(
+            (read, mapped_at(599).await, mapped_at(601).await),
+            (true, true, false)
+        );
+    }
+
+    /// One model group, `claude`, whose deployment is in the access group `fast` and which the
+    /// router also serves as `sonnet`, and one, `gpt`, in no access group.
+    const ROUTED: &str = "model_list:
+  - model_name: claude
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: provider-key}
+    model_info: {access_groups: [fast]}
+  - model_name: gpt
+    litellm_params: {model: openai/gpt-5.5, api_key: provider-key}
+router_settings:
+  model_group_alias: {sonnet: claude}
+general_settings:
+  master_key: sk-master
+  enable_jwt_auth: true
+  litellm_jwtauth:
+    team_ids_jwt_field: groups
+";
+
+    /// The team the core picks for a JWT that lists every one of `teams`, an object of each
+    /// team's id and model list, on a request for `model` to a gateway serving `config`.
+    async fn team_chosen_for(
+        config: &str,
+        teams: Columns,
+        model: &'static str,
+    ) -> Result<Option<String>, Rejected> {
+        let held = Held::start().await;
+        let teams = teams.as_object().unwrap();
+        let rows = teams.iter().map(async |(team_id, models)| {
+            let row = json!({"team_id": team_id, "models": models});
+            held.insert_named("LiteLLM_TeamTable", &row).await;
+        });
+        futures_util::future::join_all(rows).await;
+        let config = Config::from_yaml(config).unwrap();
+        let jwks = jwt::serve_jwks().await;
+        let jwks_url = jwks.url.clone();
+        let environment =
+            move |name: &str| (name == "JWT_PUBLIC_KEY_URL").then(|| jwks_url.clone());
+        let store = AuthStore::new(keys::memory_cache(), held.database());
+        let gateway = auth_over(
+            &config,
+            Some(Arc::new(store)),
+            false,
+            Some(Arc::new(JwtIo::new(litellm_http::Client::for_test()))),
+            true,
+            &environment,
+            Some(crate::boot::unhosted(&config)),
+        );
+        let listed: Vec<&String> = teams.keys().collect();
+        let token = jwt::issue(json!({"groups": listed}).as_object().unwrap(), 3600);
+        let bearer = format!("Bearer {token}");
+
+        let caller = gateway
+            .authenticate_parts(
+                &parts(("authorization", &bearer)),
+                Model::Named(Some(model)),
+            )
+            .await?;
+
+        Ok(match caller.affiliation.holder.team() {
+            Some(litellm_gateway_auth_core::Team::Row(team)) => Some(team.team_id.clone()),
+            _ => None,
+        })
+    }
+
+    #[rstest]
+    #[case::the_team_whose_list_names_the_model(
+        json!({"team-a": ["gpt"], "team-b": ["claude"]}),
+        "claude",
+        "team-b"
+    )]
+    #[case::the_first_listed_team_that_reaches_it(
+        json!({"team-a": ["claude"], "team-b": ["claude"]}),
+        "claude",
+        "team-a"
+    )]
+    #[case::a_team_with_an_empty_list(json!({"team-a": ["gpt"], "team-b": []}), "claude", "team-b")]
+    #[case::a_team_that_reaches_every_proxy_model(
+        json!({"team-a": ["gpt"], "team-b": ["all-proxy-models"]}),
+        "claude",
+        "team-b"
+    )]
+    #[case::a_team_whose_list_holds_a_star(
+        json!({"team-a": ["gpt"], "team-b": ["*"]}),
+        "claude",
+        "team-b"
+    )]
+    #[case::a_team_that_names_an_access_group_of_the_model(
+        json!({"team-a": ["gpt"], "team-b": ["fast"]}),
+        "claude",
+        "team-b"
+    )]
+    #[case::a_team_that_names_the_group_a_router_alias_stands_for(
+        json!({"team-a": ["gpt"], "team-b": ["claude"]}),
+        "sonnet",
+        "team-b"
+    )]
+    #[case::a_team_that_names_only_the_alias_does_not_reach_its_group(
+        json!({"team-a": ["sonnet"], "team-b": ["claude"]}),
+        "claude",
+        "team-b"
+    )]
+    #[case::the_first_team_when_none_reaches_the_model(
+        json!({"team-a": ["gpt"], "team-b": ["slow"]}),
+        "claude",
+        "team-a"
+    )]
+    #[tokio::test]
+    async fn a_jwt_listing_teams_acts_in_the_one_whose_models_reach_the_model_it_names(
+        #[case] teams: Columns,
+        #[case] model: &'static str,
+        #[case] chosen: &str,
+    ) {
+        let team = team_chosen_for(ROUTED, teams, model).await;
+
+        assert_eq!(team.ok().flatten().as_deref(), Some(chosen));
+    }
+
+    /// [`ROUTED`] with a deployment `team-a` owns, which that team alone calls as `shared` and
+    /// which is in the access group `fast`.
+    fn with_a_deployment_team_a_owns() -> String {
+        ROUTED.replacen(
+            "router_settings:",
+            "  - model_name: model_name_team-a_1234
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: provider-key}
+    model_info: {team_id: team-a, team_public_model_name: shared, access_groups: [fast]}
+router_settings:",
+            1,
+        )
+    }
+
+    #[rstest]
+    #[case::by_its_internal_name("model_name_team-a_1234")]
+    #[case::by_the_name_only_that_team_calls_it("shared")]
+    #[tokio::test]
+    async fn a_model_python_resolves_by_the_team_that_owns_it_is_not_native(
+        #[case] model: &'static str,
+    ) {
+        let config = with_a_deployment_team_a_owns();
+
+        let team = team_chosen_for(&config, json!({"team-a": ["fast"]}), model).await;
+
+        assert!(matches!(team, Err(Rejected::NotNative)), "{team:?}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_host_built_with_no_router_declines_to_pick_a_team_by_model() {
+        let held = Held::start().await;
+        held.insert_named("LiteLLM_TeamTable", &json!({"team_id": "team"}))
+            .await;
+        let host = affiliated(&keys::memory_cache(), &held);
+        let team = host.team("team", false).await.unwrap().found().unwrap();
+
+        let answer = host.team_model_access(&team.row, "claude").await;
+
+        assert_eq!(answer, Err(Error::HostDeclined));
+    }
+
+    /// A host that reads a JWT's team, membership and user from `held` behind `cache`.
+    fn affiliated(cache: &Arc<AuthCache>, held: &Held) -> NativeAuthHost {
+        NativeAuthHost {
+            store: Some(Arc::new(AuthStore::new(cache.clone(), held.database()))),
+            master: None,
+            own_budget: false,
+            jwt_io: None,
+            router: None,
+            links_any_user: false,
+        }
+    }
+
+    const EMAIL: &str = "user@example.com";
+
+    /// What a token that names `user-1` asks the host for, as a sign-in for `sso_user_id`
+    /// carrying `user_email`.
+    fn looking_up(
+        sso_user_id: Option<&'static str>,
+        user_email: Option<&'static str>,
+    ) -> UserLookup<'static> {
+        UserLookup {
+            user_id: "user-1",
+            user_email,
+            sso_user_id,
+            upsert: false,
+            email_verified: None,
+        }
+    }
+
+    /// A token whose `email_verified` claim says its email is not verified.
+    static UNVERIFIED: Value = Value::Bool(false);
+
+    /// The id, SSO id and email of a user, as its row or its cache entry holds them.
+    type Identified = (Option<String>, Option<String>, Option<String>);
+
+    fn identified(user: &Columns) -> Identified {
+        let text = |field: &str| user[field].as_str().map(str::to_owned);
+        (text("user_id"), text("sso_user_id"), text("user_email"))
+    }
+
+    /// What `cache` holds under `user-1`, the id every lookup here names.
+    async fn cached_user(cache: &AuthCache) -> Option<Identified> {
+        let entry = cache.get(None, &user_object()).await.unwrap()?;
+        let dumped = litellm_python_compat::json::dumps(&entry).unwrap();
+        Some(identified(&serde_json::from_str(&dumped).unwrap()))
+    }
+
+    fn ids(user_id: &str, sso_user_id: Option<&str>, user_email: Option<&str>) -> Identified {
+        (
+            Some(user_id.to_owned()),
+            sso_user_id.map(str::to_owned),
+            user_email.map(str::to_owned),
+        )
+    }
+
+    /// The user `host` finds for `lookup`, with the sign-in its row owes made when `settle`.
+    async fn signing_in(
+        host: &NativeAuthHost,
+        lookup: &UserLookup<'_>,
+        settle: bool,
+    ) -> Result<Option<User<UserRow>>, Error> {
+        let found = host.user(lookup).await?.found();
+        if let (true, Some(owed)) = (settle, found.as_ref().and_then(|user| user.row.owed())) {
+            assert!(owed.settle().await, "the sign-in was not made");
+        }
+        Ok(found)
+    }
+
+    #[rstest]
+    #[case::a_linked_user_with_its_email_owes_nothing(
+        Some(json!({"user_id": "user-1", "sso_user_id": "user-1", "user_email": EMAIL})),
+        looking_up(Some("user-1"), Some(EMAIL)),
+        Ok(Some(("user-1", false))),
+        Some(ids("user-1", Some("user-1"), Some(EMAIL))),
+        Some(ids("user-1", Some("user-1"), Some(EMAIL)))
+    )]
+    #[case::a_user_with_no_sso_id_is_linked_and_cached_as_it_was_read(
+        Some(json!({"user_id": "user-1", "user_email": EMAIL})),
+        looking_up(Some("user-1"), Some(EMAIL)),
+        Ok(Some(("user-1", true))),
+        Some(ids("user-1", Some("user-1"), Some(EMAIL))),
+        Some(ids("user-1", None, Some(EMAIL)))
+    )]
+    #[case::a_user_with_no_email_is_given_the_tokens(
+        Some(json!({"user_id": "user-1", "sso_user_id": "user-1"})),
+        looking_up(Some("user-1"), Some(EMAIL)),
+        Ok(Some(("user-1", true))),
+        Some(ids("user-1", Some("user-1"), Some(EMAIL))),
+        Some(ids("user-1", Some("user-1"), Some(EMAIL)))
+    )]
+    #[case::a_token_that_is_no_sign_in_owes_no_link(
+        Some(json!({"user_id": "user-1", "user_email": EMAIL})),
+        looking_up(None, Some(EMAIL)),
+        Ok(Some(("user-1", false))),
+        Some(ids("user-1", None, Some(EMAIL))),
+        Some(ids("user-1", None, Some(EMAIL)))
+    )]
+    #[case::a_user_linked_to_another_sign_in_owes_no_link(
+        Some(json!({"user_id": "user-1", "sso_user_id": "another-sign-in"})),
+        looking_up(Some("user-1"), None),
+        Ok(Some(("user-1", false))),
+        Some(ids("user-1", Some("another-sign-in"), None)),
+        Some(ids("user-1", Some("another-sign-in"), None))
+    )]
+    #[case::a_user_the_database_lacks_is_created_under_upsert(
+        None,
+        UserLookup { upsert: true, ..looking_up(Some("user-1"), Some(EMAIL)) },
+        Ok(Some(("user-1", true))),
+        Some(ids("user-1", Some("user-1"), Some(EMAIL))),
+        Some(ids("user-1", Some("user-1"), Some(EMAIL)))
+    )]
+    #[case::a_user_the_database_lacks_is_absent_without_upsert(
+        None,
+        looking_up(Some("user-1"), Some(EMAIL)),
+        Ok(None),
+        None,
+        None
+    )]
+    #[case::a_user_found_by_its_sso_id_is_cached_under_the_id_asked_for(
+        Some(json!({"user_id": "other", "sso_user_id": "user-1"})),
+        looking_up(Some("user-1"), None),
+        Ok(Some(("other", false))),
+        Some(ids("other", Some("user-1"), None)),
+        Some(ids("other", Some("user-1"), None))
+    )]
+    #[case::a_user_found_by_its_email_is_linked_and_cached_with_the_link(
+        Some(json!({"user_id": "other", "user_email": EMAIL})),
+        looking_up(Some("user-1"), Some(EMAIL)),
+        Ok(Some(("other", true))),
+        Some(ids("other", Some("user-1"), Some(EMAIL))),
+        Some(ids("other", Some("user-1"), Some(EMAIL)))
+    )]
+    #[case::an_unverified_email_finds_no_user(
+        Some(json!({"user_id": "other", "user_email": EMAIL})),
+        UserLookup { email_verified: Some(&UNVERIFIED), ..looking_up(Some("user-1"), Some(EMAIL)) },
+        Ok(None),
+        Some(ids("other", None, Some(EMAIL))),
+        None
+    )]
+    #[case::a_user_with_other_metadata_is_not_native_and_is_left_unlinked(
+        Some(json!({"user_id": "user-1", "metadata": {"department": "eng"}})),
+        looking_up(Some("user-1"), None),
+        Err(Error::HostDeclined),
+        Some(ids("user-1", None, None)),
+        None
+    )]
+    #[tokio::test]
+    async fn a_user_is_only_read_until_its_sign_in_is_made_as_python_makes_it(
+        #[case] row: Option<Columns>,
+        #[case] lookup: UserLookup<'static>,
+        #[case] found: Result<Option<(&str, bool)>, Error>,
+        #[case] stored: Option<Identified>,
+        #[case] cached: Option<Identified>,
+    ) {
+        let held = Held::start().await;
+        if let Some(row) = &row {
+            held.insert_named("LiteLLM_UserTable", row).await;
+        }
+        let seeded = held.users().await;
+        let cache = keys::memory_cache();
+        let host = affiliated(&cache, &held);
+
+        let signs_in_as = found
+            .as_ref()
+            .ok()
+            .map(|user| user.map(|(user_id, _)| user_id.to_owned()));
+
+        let read = signing_in(&host, &lookup, false).await;
+        let untouched = held.users().await == seeded;
+        let settled = signing_in(&host, &lookup, true).await;
+
+        let read = read.map(|user| user.map(|user| (user.user_id, user.row.owed().is_some())));
+        assert_eq!(
+            (
+                read,
+                untouched,
+                settled.map(|user| user.map(|user| user.user_id)).ok(),
+                held.users().await.first().map(identified),
+                cached_user(&cache).await
+            ),
+            (
+                found.map(|user| user.map(|(user_id, owes)| (user_id.to_owned(), owes))),
+                true,
+                signs_in_as,
+                stored,
+                cached
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cached_user_with_no_email_is_given_the_tokens_and_cached_again() {
+        let held = Held::start().await;
+        let row = json!({"user_id": "user-1", "sso_user_id": "user-1"});
+        held.insert_named("LiteLLM_UserTable", &row).await;
+        let cache = keys::memory_cache();
+        let entry = litellm_python_compat::json::loads(&row.to_string()).unwrap();
+        cache.set(None, &user_object(), entry, None).await.unwrap();
+        let host = affiliated(&cache, &held);
+        let lookup = looking_up(Some("user-1"), Some(EMAIL));
+
+        let read = signing_in(&host, &lookup, true).await;
+
+        let user = ids("user-1", Some("user-1"), Some(EMAIL));
+        assert_eq!(
+            (
+                read.map(|user| user.is_some()),
+                held.users().await.first().map(identified),
+                cached_user(&cache).await
+            ),
+            (Ok(true), Some(user.clone()), Some(user))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_email_another_user_holds_is_not_asked_for_again_within_pythons_interval() {
+        let held = Held::start().await;
+        held.insert_named(
+            "LiteLLM_UserTable",
+            &json!({"user_id": "holder", "user_email": EMAIL}),
+        )
+        .await;
+        held.insert_named(
+            "LiteLLM_UserTable",
+            &json!({"user_id": "user-1", "sso_user_id": "user-1"}),
+        )
+        .await;
+        let host = affiliated(&keys::memory_cache(), &held);
+        let lookup = looking_up(Some("user-1"), Some(EMAIL));
+        let owes = async || {
+            let read = signing_in(&host, &lookup, true).await;
+            read.map(|user| user.is_some_and(|user| user.row.owed().is_some()))
+        };
+
+        let refused = owes().await;
+        held.execute(r#"DELETE FROM "LiteLLM_UserTable" WHERE user_id = 'holder'"#)
+            .await;
+        let again = owes().await;
+
+        let email = held.users().await.first().map(identified);
+        assert_eq!(
+            (refused, again, email),
+            (
+                Ok(true),
+                Ok(false),
+                Some(ids("user-1", Some("user-1"), None))
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::only_an_unlinked_user_by_default(false, Ok(false))]
+    #[case::any_user_when_the_email_fallback_links_any_user(true, Ok(true))]
+    #[tokio::test]
+    async fn an_email_finds_a_user_another_sign_in_is_linked_to_only_when_the_operator_allows_it(
+        #[case] links_any_user: bool,
+        #[case] found: Result<bool, Error>,
+    ) {
+        let held = Held::start().await;
+        held.insert_named(
+            "LiteLLM_UserTable",
+            &json!({"user_id": "other", "sso_user_id": "another-sign-in", "user_email": EMAIL}),
+        )
+        .await;
+        let host = NativeAuthHost {
+            links_any_user,
+            ..affiliated(&keys::memory_cache(), &held)
+        };
+
+        let read = host.user(&looking_up(Some("user-1"), Some(EMAIL))).await;
+
+        assert_eq!(read.map(|read| read.found().is_some()), found);
+    }
+
+    #[rstest]
+    #[case::the_word_true(Some("true"), true)]
+    #[case::the_word_in_another_case_with_spaces(Some(" True "), true)]
+    #[case::the_word_false(Some("false"), false)]
+    #[case::a_word_python_reads_as_no_flag(Some("1"), false)]
+    #[case::unset(None, false)]
+    fn the_email_fallback_links_any_user_only_when_its_variable_says_true(
+        #[case] variable: Option<&'static str>,
+        #[case] links: bool,
+    ) {
+        let environment = move |name: &str| {
+            (name == "LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")
+                .then(|| variable.map(str::to_owned))
+                .flatten()
+        };
+
+        assert_eq!(links_any_user(&environment), links);
+    }
+
+    #[tokio::test]
+    async fn a_membership_is_read_under_the_id_the_users_row_holds() {
+        let held = Held::start().await;
+        held.execute(PARENTS).await;
+        held.insert_named(
+            "LiteLLM_UserTable",
+            &json!({"user_id": "other", "sso_user_id": "user-1"}),
+        )
+        .await;
+        held.insert_named(
+            "LiteLLM_TeamMembership",
+            &json!({"user_id": "other", "team_id": "team"}),
+        )
+        .await;
+
+        let read = affiliated(&keys::memory_cache(), &held)
+            .resolve_user_identity(&looking_up(Some("user-1"), None), Some("team"))
+            .await;
+
+        assert_eq!(
+            read.map(|read| read.membership.map(|membership| membership.user_id)),
+            Ok(Some("other".to_owned()))
+        );
+    }
+
+    #[rstest]
+    #[case::a_member_of_the_team_asked_about(
+        Some(json!({})),
+        looking_up(Some("user-1"), None),
+        Some("team"),
+        Ok((true, true)),
+        true
+    )]
+    #[case::a_user_who_is_no_member_of_another_team(
+        Some(json!({})),
+        looking_up(Some("user-1"), None),
+        Some("team-2"),
+        Ok((true, false)),
+        false
+    )]
+    #[case::no_team_asked_about(
+        Some(json!({})),
+        looking_up(Some("user-1"), None),
+        None,
+        Ok((true, false)),
+        false
+    )]
+    #[case::a_user_with_other_metadata(
+        Some(json!({"metadata": {"department": "eng"}})),
+        looking_up(Some("user-1"), None),
+        Some("team"),
+        Err(Error::HostDeclined),
+        false
+    )]
+    #[case::no_user(None, looking_up(None, None), Some("team"), Ok((false, false)), false)]
+    #[tokio::test]
+    async fn a_jwts_user_is_answered_with_its_membership_of_the_team_asked_about(
+        #[case] row: Option<Columns>,
+        #[case] lookup: UserLookup<'static>,
+        #[case] team_id: Option<&str>,
+        #[case] answered: Result<(bool, bool), Error>,
+        #[case] membership_read: bool,
+    ) {
+        let held = Held::start().await;
+        held.execute(PARENTS).await;
+        if let Some(columns) = row {
+            let row = json!({"user_id": "user-1", "sso_user_id": "user-1"})
+                .as_object()
+                .unwrap()
+                .clone()
+                .into_iter()
+                .chain(columns.as_object().unwrap().clone())
+                .collect();
+            held.insert_named("LiteLLM_UserTable", &Columns::Object(row))
+                .await;
+            held.insert_named(
+                "LiteLLM_TeamMembership",
+                &json!({"user_id": "user-1", "team_id": "team"}),
+            )
+            .await;
+        }
+        let cache = keys::memory_cache();
+
+        let read = affiliated(&cache, &held)
+            .resolve_user_identity(&lookup, team_id)
+            .await;
+
+        let cached = cache.get(None, &membership_object()).await.unwrap();
+        assert_eq!(
+            (
+                read.map(|read| (read.user.found().is_some(), read.membership.is_some())),
+                cached.is_some()
+            ),
+            (answered, membership_read)
+        );
+    }
+
+    /// `NO_TEAM_MEMBERSHIP_SENTINEL` in `litellm/proxy/common_utils/user_api_key_cache.py`.
+    const PYTHONS_WORD_FOR_NO_MEMBERSHIP: &str = "__no_team_membership__";
+
+    #[tokio::test]
+    async fn a_user_who_is_no_member_is_cached_as_the_word_python_caches_for_one() {
+        let held = Held::start().await;
+        held.execute(PARENTS).await;
+        let cache = keys::memory_cache();
+        let host = affiliated(&cache, &held);
+
+        let first = host
+            .load_team_membership("user-1", "team", AffiliationRead::Jwt)
+            .await;
+        let cached = cache.get(None, &membership_object()).await.unwrap();
+        held.insert_named("LiteLLM_UserTable", &json!({"user_id": "user-1"}))
+            .await;
+        held.insert_named(
+            "LiteLLM_TeamMembership",
+            &json!({"user_id": "user-1", "team_id": "team"}),
+        )
+        .await;
+        let second = host
+            .load_team_membership("user-1", "team", AffiliationRead::Jwt)
+            .await;
+
+        assert_eq!(
+            (first, cached, second),
+            (
+                Ok(None),
+                Some(PyValue::Str(PYTHONS_WORD_FOR_NO_MEMBERSHIP.to_owned())),
+                Ok(None)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cached_word_that_is_not_pythons_for_no_membership_is_read_past() {
+        let held = Held::start().await;
+        held.execute(PARENTS).await;
+        held.insert_named("LiteLLM_UserTable", &json!({"user_id": "user-1"}))
+            .await;
+        held.insert_named(
+            "LiteLLM_TeamMembership",
+            &json!({"user_id": "user-1", "team_id": "team"}),
+        )
+        .await;
+        let cache = keys::memory_cache();
+        cache
+            .set(
+                None,
+                &membership_object(),
+                PyValue::Str("another word".to_owned()),
+                Some(Duration::from_secs(60)),
+            )
+            .await
+            .unwrap();
+
+        let read = affiliated(&cache, &held)
+            .load_team_membership("user-1", "team", AffiliationRead::Jwt)
+            .await;
+
+        assert_eq!(read.map(|membership| membership.is_some()), Ok(true));
+    }
+
+    /// One of the reads a JWT's caller needs: the team `team` by its id or by its alias `alpha`,
+    /// the membership of `user-1` in it, or the user `user-1`.
+    #[derive(Clone, Copy)]
+    enum Read {
+        Team,
+        TeamByAlias,
+        Membership,
+        User,
+    }
+
+    /// Whether `host` found the row `read` names.
+    async fn found(host: &NativeAuthHost, read: Read) -> Result<bool, Error> {
+        match read {
+            Read::Team => host
+                .team("team", false)
+                .await
+                .map(|read| read.found().is_some()),
+            Read::TeamByAlias => host
+                .team_by_alias("alpha")
+                .await
+                .map(|read| matches!(read, AliasRead::Found(_))),
+            Read::Membership => host
+                .load_team_membership("user-1", "team", AffiliationRead::Jwt)
+                .await
+                .map(|membership| membership.is_some()),
+            Read::User => host
+                .user(&looking_up(Some("user-1"), None))
+                .await
+                .map(|read| read.found().is_some()),
+        }
+    }
+
+    fn team_object() -> AuthObject {
+        AuthObject::Team("team".to_owned())
+    }
+
+    fn alias_object() -> AuthObject {
+        AuthObject::TeamAlias("alpha".to_owned())
+    }
+
+    fn membership_object() -> AuthObject {
+        AuthObject::TeamMembershipReservation {
+            user_id: "user-1".to_owned(),
+            team_id: "team".to_owned(),
+        }
+    }
+
+    fn user_object() -> AuthObject {
+        AuthObject::User("user-1".to_owned())
+    }
+
+    /// Whether a cached entry carries a read time no earlier than `since`, as `cache_team_object`
+    /// stamps a team.
+    fn is_stamped_since(entry: &PyValue, since: f64) -> bool {
+        let PyValue::Dict(fields) = entry else {
+            return false;
+        };
+        fields.iter().any(|field| {
+            matches!(
+                field,
+                (PyValue::Str(name), PyValue::Float(at)) if name == "last_refreshed_at" && *at >= since
+            )
+        })
+    }
+
+    #[rstest]
+    #[case::a_team_under_its_id_with_the_time_it_was_read(Read::Team, team_object(), true)]
+    #[case::a_team_read_by_alias_under_the_alias(Read::TeamByAlias, alias_object(), false)]
+    #[case::a_team_read_by_alias_under_its_id(Read::TeamByAlias, team_object(), false)]
+    #[case::a_membership(Read::Membership, membership_object(), false)]
+    #[case::a_user(Read::User, user_object(), false)]
+    #[tokio::test]
+    async fn a_row_read_from_the_database_is_cached_where_python_reads_it(
+        #[case] read: Read,
+        #[case] object: AuthObject,
+        #[case] stamped: bool,
+    ) {
+        let held = Held::start().await;
+        held.insert_named(
+            "LiteLLM_TeamTable",
+            &json!({"team_id": "team", "team_alias": "alpha"}),
+        )
+        .await;
+        held.insert_named(
+            "LiteLLM_UserTable",
+            &json!({"user_id": "user-1", "sso_user_id": "user-1"}),
+        )
+        .await;
+        held.insert_named(
+            "LiteLLM_TeamMembership",
+            &json!({"user_id": "user-1", "team_id": "team"}),
+        )
+        .await;
+        let cache = keys::memory_cache();
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+
+        let found = found(&affiliated(&cache, &held), read).await;
+
+        let cached = cache.get(None, &object).await.unwrap();
+        assert_eq!(
+            (
+                found,
+                cached.as_ref().map(|entry| is_stamped_since(entry, before))
+            ),
+            (Ok(true), Some(stamped))
+        );
+    }
+
+    #[rstest]
+    #[case::a_team(Read::Team, team_object(), json!({"team_id": "team"}))]
+    #[case::a_team_by_alias(
+        Read::TeamByAlias,
+        alias_object(),
+        json!({"team_id": "team", "team_alias": "alpha"})
+    )]
+    #[case::a_membership(
+        Read::Membership,
+        membership_object(),
+        json!({"user_id": "user-1", "team_id": "team"})
+    )]
+    #[case::a_user(Read::User, user_object(), json!({"user_id": "user-1", "sso_user_id": "user-1"}))]
+    #[tokio::test]
+    async fn a_cached_row_is_found_though_the_database_holds_none(
+        #[case] read: Read,
+        #[case] object: AuthObject,
+        #[case] entry: Columns,
+    ) {
+        let held = Held::start().await;
+        let cache = keys::memory_cache();
+        let entry = litellm_python_compat::json::loads(&entry.to_string()).unwrap();
+        cache.set(None, &object, entry, None).await.unwrap();
+
+        let found = found(&affiliated(&cache, &held), read).await;
+
+        assert_eq!(found, Ok(true));
     }
 }

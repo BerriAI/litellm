@@ -1,5 +1,5 @@
 //! Pricing a finished Messages call in Rust. The route reads the usage off the provider's answer (a message body, or
-//! a stream's `message_start` and final `message_delta`), resolves the billable service tier as main's
+//! a stream's `message_start` and final `message_delta`), resolves the billable service tier as Python's
 //! `completion_cost` does, and hands the quantities with the deployment's pricing identity to a [`Pricing`]. A call
 //! the route cannot price settles `Deferred`, and the host prices it the old way
 
@@ -22,8 +22,8 @@ use crate::Error;
 use crate::interrupted::{Output, OutputCount, Recount};
 use crate::usage::{Metered, UsageContext, metered};
 
-/// The deployment facts main's `Logging.response_cost_calculator` prices a call with, sent by the host with the call.
-/// A host sends none for a call main prices another way (custom pricing, a pricing provider override), and the route
+/// The deployment facts Python's `Logging.response_cost_calculator` prices a call with, sent by the host with the call.
+/// A host sends none for a call Python prices another way (custom pricing, a pricing provider override), and the route
 /// then leaves it `Deferred`
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PricingIdentity {
@@ -68,7 +68,7 @@ pub trait Pricing: Send + Sync {
 }
 
 impl PricedCall {
-    /// The facts `completion_cost` reads off a native `/v1/messages` result on main: the route's provider and model,
+    /// The facts `completion_cost` reads off a native `/v1/messages` result in Python: the route's provider and model,
     /// the model the response names and the deployment facts the proxy sent, discount and margin applied, no row of its
     /// own
     pub fn token_call(&self, at: jiff::Timestamp) -> TokenCall {
@@ -233,7 +233,7 @@ pub(crate) struct RequestedPricing {
     pub(crate) inject_stream_cost: bool,
 }
 
-/// The service tier a call bills (main's `_resolve_billable_service_tier`, which Python now calls): a served tier
+/// The service tier a call bills (`_resolve_billable_service_tier`, which Python calls): a served tier
 /// that names a priced tier wins, one that names base pricing means standard, and otherwise the request decides, `auto`
 /// meaning standard
 pub fn billable_tier(requested: Option<&str>, served: Option<&str>) -> Option<String> {
@@ -336,13 +336,13 @@ struct StreamWatch {
     codec: SseCodec,
     usage: Map<String, Value>,
     response_model: Option<String>,
-    /// The last event of the stream's terminal region was a `message_delta`. Main re-tokenizes a stream that ended
+    /// The last event of the stream's terminal region was a `message_delta`. Python re-tokenizes a stream that ended
     /// anywhere else (`_stream_was_interrupted`), which is priced here only when the pricing counts its output
     delta_last: bool,
     recounting: Recounting,
-    /// Any byte of the stream arrived. Main bills nothing for a stream it read nothing of
+    /// Any byte of the stream arrived. Python bills nothing for a stream it read nothing of
     read: bool,
-    /// The stream broke or carried the provider's error, which main logs as a failure rather than prices
+    /// The stream broke or carried the provider's error, which Python logs as a failure rather than prices
     failed: bool,
 }
 
@@ -434,7 +434,7 @@ impl StreamWatch {
     }
 
     /// Prices the stream's merged usage at its `message_stop`, which a caller may stop reading at, or else where the
-    /// stream ends. Main's assembled stream response drops the usage's `service_tier`, so the served tier never reaches
+    /// stream ends. Python's assembled stream response drops the usage's `service_tier`, so the served tier never reaches
     /// its price and the request alone decides it
     fn settle(&mut self) {
         if !self.delta_last || self.meter.settled().is_some() {
@@ -445,7 +445,7 @@ impl StreamWatch {
         }
     }
 
-    /// Prices a stream that ended, read to its end or dropped, before its final usage, as main prices what it read of
+    /// Prices a stream that ended, read to its end or dropped, before its final usage, as Python prices what it read of
     /// it: `message_start`'s input and cache tokens, with the output it generated counted the way `Output::tokens` says.
     /// One whose `message_delta` already came, and was followed by more content, keeps that reported output
     fn settle_interrupted(&mut self) {
@@ -533,7 +533,7 @@ impl StreamWatch {
         Bytes::from(joined.join("\n"))
     }
 
-    /// The event with its usage's cost, for a `message_delta` whose own usage prices. Main reads that usage alone,
+    /// The event with its usage's cost, for a `message_delta` whose own usage prices. Python reads that usage alone,
     /// without the request's speed, and names the requested model as the response's
     fn priced_event(&self, event: &Value) -> Option<String> {
         let Value::Object(fields) = event else {
@@ -598,8 +598,8 @@ mod tests {
 
     use super::*;
 
-    /// Captured once from main's Python with `LITELLM_LOCAL_MODEL_COST_MAP=True`: each provider's message body or SSE
-    /// stream, and the billed usage, served tier and response model main priced it with (`null` where main does not
+    /// Captured once from Python with `LITELLM_LOCAL_MODEL_COST_MAP=True`: each provider's message body or SSE
+    /// stream, and the billed usage, served tier and response model Python priced it with (`null` where Python does not
     /// take the token path the route ports)
     const PARITY: &str = include_str!("../fixtures/usage_parity.json");
 
@@ -851,9 +851,9 @@ mod tests {
         .collect()
     }
 
-    /// `python` is what main charged for the same answer on 2026-11-28 with the bundled cost map's
+    /// `python` is what Python charged for the same answer on 2026-11-28 with the bundled cost map's
     /// `claude-opus-5-5` row: `litellm.completion_cost(completion_response=<the body>, model=MODEL,
-    /// custom_llm_provider="anthropic", call_type="anthropic_messages")`. Main bills thinking as output
+    /// custom_llm_provider="anthropic", call_type="anthropic_messages")`. Python bills thinking as output
     /// whatever share of it it estimates as reasoning, and a search only where the usage counts it
     #[rstest]
     #[case::thinking_without_counts(thinking(), json!({"output_tokens": 100}), 0.006)]
@@ -887,7 +887,7 @@ mod tests {
         );
     }
 
-    /// `python` is what main charged for the same stream on 2026-11-28 with the bundled cost map's
+    /// `python` is what Python charged for the same stream on 2026-11-28 with the bundled cost map's
     /// `claude-opus-5-5` row: the stream assembled by `AnthropicPassthroughLoggingHandler.
     /// _build_streaming_response_for_logging` and priced by its `_compute_response_cost`
     #[rstest]
@@ -928,7 +928,7 @@ mod tests {
         );
     }
 
-    /// `python` is the `usage.cost` main's `ProxyBaseLLMRequestProcessing._inject_cost_into_sse_frame_str`
+    /// `python` is the `usage.cost` Python's `ProxyBaseLLMRequestProcessing._inject_cost_into_sse_frame_str`
     /// wrote into the same `message_delta` frame on 2026-11-28, pricing its usage alone over the bundled
     /// cost map's `claude-opus-5-5` row
     #[rstest]
@@ -1197,7 +1197,7 @@ mod tests {
         frames.iter().copied().map(Ok).collect()
     }
 
-    /// Main prices a stream that ended before its final `message_delta` on `message_start`'s input and the output
+    /// Python prices a stream that ended before its final `message_delta` on `message_start`'s input and the output
     /// it read, counted, in place of `message_start`'s placeholder of 2
     #[rstest]
     #[case::dropped_after_content(frames(&WHOLE), 4, Some((1_022e-6, Some(11))))]

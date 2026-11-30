@@ -60,8 +60,8 @@ pub(crate) fn counters(
         end_user,
     } = &**identity;
     let key = match credential {
-        Credential::MasterKey => None,
-        Credential::Key { key } => Some(key),
+        Credential::MasterKey | Credential::Jwt { .. } => None,
+        Credential::Key { key, .. } => Some(key),
     };
     let token = identity.hash().map(ToString::to_string);
     let team = match holder.team() {
@@ -69,30 +69,31 @@ pub(crate) fn counters(
         Some(Team::Unstored(_) | Team::KeyCopy(_)) | None => None,
     };
     let is_team_key = holder.team().is_some();
-    let user = holder
-        .user()
-        .and_then(Named::stored)
-        .filter(|_| !is_team_key || settings.apply_user_budget_to_team_keys);
-    let member = team
-        .zip(holder.user().and_then(Named::stored))
-        .and_then(|(team, user)| {
-            let membership = holder.membership();
-            let budget = Budget {
-                max: membership
-                    .and_then(|membership| membership.budget.max)
-                    .or(team.member_max_budget),
-                spend: membership.map_or(0.0, |membership| membership.budget.spend),
-            };
-            planned(
-                SpendCounter::TeamMember {
-                    user_id: user.user_id.clone(),
-                    team_id: team.team_id.clone(),
-                },
-                "TeamMember",
-                format!("{}:{}", user.user_id, team.team_id),
-                budget,
-            )
-        });
+    let stored_user = || {
+        holder
+            .user()
+            .and_then(Named::stored)
+            .map(|user| &user.record)
+    };
+    let user = stored_user().filter(|_| !is_team_key || settings.apply_user_budget_to_team_keys);
+    let member = team.zip(stored_user()).and_then(|(team, user)| {
+        let membership = holder.membership();
+        let budget = Budget {
+            max: membership
+                .and_then(|membership| membership.budget.max)
+                .or(team.member_max_budget),
+            spend: membership.map_or(0.0, |membership| membership.budget.spend),
+        };
+        planned(
+            SpendCounter::TeamMember {
+                user_id: user.user_id.clone(),
+                team_id: team.team_id.clone(),
+            },
+            "TeamMember",
+            format!("{}:{}", user.user_id, team.team_id),
+            budget,
+        )
+    });
     [
         key.zip(token).and_then(|(key, token)| {
             planned(
@@ -124,7 +125,8 @@ pub(crate) fn counters(
                 user.budget,
             )
         }),
-        end_user.end_user_id.as_ref().and_then(|end_user_id| {
+        end_user.as_ref().and_then(|end_user| {
+            let end_user_id = end_user.end_user_id.as_ref()?;
             planned(
                 SpendCounter::EndUser(end_user_id.clone()),
                 "EndUser",
@@ -172,17 +174,18 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::host::auth::UserRow;
     use crate::{host::Key, test_support::master};
 
-    fn user(max_budget: Option<f64>) -> UserRecord {
-        UserRecord {
+    fn user(max_budget: Option<f64>) -> UserRow {
+        UserRow::from(UserRecord {
             user_id: "u1".to_owned(),
             budget: Budget {
                 max: max_budget,
                 spend: 1.0,
             },
             ..UserRecord::default()
-        }
+        })
     }
 
     fn team(member_max_budget: Option<f64>) -> TeamRecord {
@@ -216,6 +219,7 @@ mod tests {
                     max: Some(10.0),
                     spend: 0.5,
                 }),
+                via: litellm_gateway_auth_core::Via::OwnToken,
             },
             affiliation: Affiliation {
                 holder,
@@ -236,7 +240,7 @@ mod tests {
                     ..ProjectRecord::default()
                 })),
             },
-            end_user,
+            end_user: Some(end_user),
         })
     }
 
@@ -290,7 +294,7 @@ mod tests {
     fn the_master_key_reserves_against_the_end_user_its_request_names() {
         assert_eq!(
             planned(
-                &Authenticated::from(Caller::master_key(end_user())),
+                &Authenticated::from(Caller::master_key(Some(end_user()))),
                 Settings::default()
             ),
             [row("spend:end_user:e1", "EndUser", "e1", 40.0, 4.0)]

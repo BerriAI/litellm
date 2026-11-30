@@ -10,10 +10,11 @@ use axum::{
     http::{HeaderMap, header::USER_AGENT, request::Parts},
     response::Response,
 };
+use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::Authenticated;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_python_compat::unicode::decode_latin1;
-use litellm_router_core::Op;
+use litellm_router_core::{Op, parse_model_name};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -22,7 +23,7 @@ use crate::{
     headers::Routing,
     hooks::{self, CallType, HeldStream, ServedBy},
     model_restamp::ReportedModel,
-    record::{self, ErrorResponse},
+    record::{self, CallFailure, ErrorResponse},
     request,
     routing::{self, Host, RouteAttempt},
     stream_event::Counts,
@@ -77,6 +78,12 @@ pub(crate) trait Endpoint: RouteAttempt {
     /// The provider's id for a complete output's response.
     fn response_id(output: &Self::Output) -> Option<String>;
 
+    /// Keeps in the call's record what its logging payload's `response` is built from of the
+    /// complete output that served it. A route whose payload logs no response keeps nothing.
+    fn keep_output(output: &Self::Output) {
+        let _ = output;
+    }
+
     /// Whether a call of this route with `body` runs under a deployment's stream timeout.
     fn streamed(body: &Map<String, Value>) -> bool {
         routing::streamed(body)
@@ -94,7 +101,7 @@ pub(crate) trait Endpoint: RouteAttempt {
 }
 
 /// Serves `body` as one call of the route `build` makes of it. A body that could not be read is
-/// answered here too, so it is told in the route's error format.
+/// answered here too, so it is told in the route's error format and ends as any other failure.
 pub(crate) async fn run<H, E, B>(
     call: &Call<H>,
     body: Result<Map<String, Value>, Error>,
@@ -151,16 +158,22 @@ where
             .get(USER_AGENT)
             .map(|agent| decode_latin1(agent.as_bytes()));
     });
-    let served = match body {
-        Ok(body) => hooks::around(gateway, identity, body, serve).await,
-        Err(error) => Err(Ended::from(error)),
-    };
-    served.unwrap_or_else(|mut ended| {
-        let routing = ended.routing.take();
-        let error = error_response::<H, E>(gateway, ended.raised_on.as_deref(), &ended.error);
-        record::write(|entries| entries.respond_with_error(routing, error));
-        ended.response(E::ERRORS, call.request_id.as_deref())
-    })
+    let raised = |ended: &mut Ended| raised::<H, E>(gateway, ended);
+    hooks::around(gateway, identity, body, serve, raised)
+        .await
+        .unwrap_or_else(|ended| ended.response(E::ERRORS, call.request_id.as_deref()))
+}
+
+/// How the call of route `E` that `ended` failed, as the exception Python raises for it. How it
+/// is responded to goes into the call's record here, since only the response reads that.
+fn raised<H: Host, E: Endpoint>(gateway: &Gateway<H>, ended: &mut Ended) -> CallFailure {
+    let routing = ended.routing.take();
+    let raised_on = ended.raised_on.as_deref();
+    let error = error_response::<H, E>(gateway, raised_on, &ended.error);
+    let provider = failed_provider(gateway, raised_on);
+    let failure = CallFailure::raised(&ended.error, provider.as_deref(), error.timeout);
+    record::write(|entries| entries.respond_with_error(routing, error));
+    failure
 }
 
 /// Charges a call dropped while `routing::call` holds its stream, or before `hooks::post_call`
@@ -218,8 +231,71 @@ fn error_response<H: Host, E: Endpoint>(
             .timeout
         });
     ErrorResponse {
+        status: error.status().as_u16(),
         in_handler: error.in_handler(),
         timeout,
         provider_headers: error.provider_headers(),
+    }
+}
+
+/// The provider the exception a failed call raised names: the provider of the deployment whose
+/// attempt raised it, else the one the call's model resolves to as [`rate_limited_provider`]
+/// resolves it.
+fn failed_provider<H: Host>(gateway: &Gateway<H>, raised_on: Option<&str>) -> Option<String> {
+    let registry = gateway.router.registry();
+    if let Some(deployment) = raised_on.and_then(|id| registry.deployment(id)) {
+        return Some(deployment.provider().to_owned());
+    }
+    let model = record::read(|entries| entries.model().map(str::to_owned)).flatten()?;
+    let cost_map = gateway.cost_map();
+    let is_provider = |name: &str| {
+        name.parse::<LlmProviders>().is_ok()
+            || cost_map.catalog().served().any(|(_, fields)| {
+                fields.get("litellm_provider").and_then(Value::as_str) == Some(name)
+            })
+    };
+    rate_limited_provider(&model, is_provider, |group| {
+        let group = registry.group(group)?;
+        group
+            .first()
+            .map(|deployment| deployment.provider().to_owned())
+    })
+}
+
+/// The provider `resolve_llm_provider_for_rate_limit` resolves `model` to for a limiter's
+/// refusal: the model's prefix when `get_llm_provider` knows it as a provider, else the provider
+/// of the first deployment of the model group it names.
+fn rate_limited_provider(
+    model: &str,
+    is_provider: impl Fn(&str) -> bool,
+    group_provider: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    match parse_model_name(model, is_provider) {
+        (Some(provider), _) => Some(provider.to_owned()),
+        (None, group) => group_provider(group),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::a_provider_prefix("anthropic/claude-sonnet-4-5", Some("anthropic"))]
+    #[case::a_group_whose_prefix_is_no_provider("team/claude", Some("bedrock"))]
+    #[case::a_bare_group("claude", Some("bedrock"))]
+    #[case::an_unknown_model("team/unknown", None)]
+    fn a_refused_model_names_its_prefix_only_when_it_is_a_provider(
+        #[case] model: &str,
+        #[case] provider: Option<&str>,
+    ) {
+        let resolved = rate_limited_provider(
+            model,
+            |name| name == "anthropic" || name == "bedrock",
+            |group| matches!(group, "team/claude" | "claude").then(|| "bedrock".to_owned()),
+        );
+        assert_eq!(resolved.as_deref(), provider);
     }
 }
