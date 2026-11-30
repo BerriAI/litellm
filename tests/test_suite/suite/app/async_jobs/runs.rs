@@ -2156,16 +2156,15 @@ async fn streamed_run_is_never_hedged() {
 /// The row of a run whose stream was cut, once the hand-over has committed and the client's
 /// request to stop it has been recorded.
 async fn cut_run_row(r: &Runs, id: &str) -> AsyncJobRow {
-    let mut row = r.row(id).await;
-    for _ in 0..100 {
-        if row.cancel_requested_at.is_some() {
-            break;
+    let job = ManagedId::parse(id).unwrap();
+    for _ in 0..200 {
+        let row = r.w.rig.jobs_repo.get(&job).await.unwrap();
+        if let Some(row) = row.filter(|row| row.cancel_requested_at.is_some()) {
+            return row;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        row = r.row(id).await;
     }
-    assert!(row.cancel_requested_at.is_some(), "the stop is requested");
-    row
+    panic!("the cut run was not handed over with its stop requested");
 }
 
 #[tokio::test]
