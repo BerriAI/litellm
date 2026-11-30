@@ -20,6 +20,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.workload_identity import _workload_identity_auth
+from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.models.credentials import CredentialItem
 from litellm.realtime_api import main as realtime_main
 from litellm.realtime_api.main import _with_resolved_session_model
@@ -1001,7 +1002,9 @@ async def _serve_vertex_live(setup_reply: str | None) -> tuple[object, list[obje
     return await websockets.serve(handler, "127.0.0.1", 0), received
 
 
-async def _vertex_live_health_check(port: int) -> bool:
+async def _vertex_live_health_check(
+    port: int, setup_reply_wait_seconds: float = realtime_main._VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS
+) -> bool:
     return await realtime_main.realtime_health_check(
         model="gemini-3.5-transcribe-live",
         custom_llm_provider="vertex_ai",
@@ -1012,6 +1015,7 @@ async def _vertex_live_health_check(port: int) -> bool:
             "vertex_credentials": "fake-credentials",
             "vertex_location": "us-central1",
         },
+        vertex_setup_reply_wait_seconds=setup_reply_wait_seconds,
     )
 
 
@@ -1042,6 +1046,30 @@ async def test_vertex_health_check_fails_when_live_closes_the_session_setup(monk
     async with server:
         with pytest.raises(ConnectionClosedError, match="not found"):
             await _vertex_live_health_check(port)
+
+
+@pytest.mark.asyncio
+async def test_vertex_health_check_fails_when_live_never_answers_the_session_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import websockets
+
+    _use_fake_vertex_access_token(monkeypatch)
+    setup_received: Final = asyncio.Event()
+
+    async def handler(connection) -> None:
+        await connection.recv()
+        setup_received.set()
+        await connection.wait_closed()
+
+    server: Final = await websockets.serve(handler, "127.0.0.1", 0)
+    port: Final = next(iter(server.sockets)).getsockname()[1]
+    async with server:
+        with pytest.raises(VertexAIError, match="did not answer the session setup") as raised:
+            await asyncio.wait_for(_vertex_live_health_check(port, setup_reply_wait_seconds=0.05), timeout=5)
+
+    assert raised.value.status_code == 504
+    assert setup_received.is_set()
 
 
 BLOCKED_PHRASE = "XSECRETBLOCKTESTPHRASEX"

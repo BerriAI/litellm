@@ -48,6 +48,7 @@ from ..llms.openai.realtime.handler import OpenAIRealtime
 from ..llms.openai.workload_identity import openai_static_api_key, resolve_openai_bearer_token_async
 from ..llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from ..llms.vertex_ai.audio_transcription.realtime_transformation import is_vertex_speech_to_text_model
+from ..llms.vertex_ai.common_utils import VertexAIError
 from ..llms.vertex_ai.realtime.transformation import (
     VertexAIRealtimeConfig,
     confirm_live_setup_completed,
@@ -72,6 +73,7 @@ base_llm_http_handler = BaseLLMHTTPHandler()
 _EMPTY_MODEL_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 _EMPTY_AUTH_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 _DEPLOYMENT_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS: Final = 10.0
 
 
 def _model_params_with_stored_credentials(model_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -788,6 +790,7 @@ async def realtime_health_check(
     api_version: str | None = None,
     realtime_protocol: str | None = None,
     model_params: Mapping[str, object] | None = None,
+    vertex_setup_reply_wait_seconds: float = _VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS,
 ) -> bool:
     """
     Health check for realtime API - tries connection to the realtime API websocket
@@ -902,7 +905,14 @@ async def realtime_health_check(
             ssl=realtime_ssl_for_url(url),
         ) as vertex_connection:
             await vertex_connection.send(vertex_realtime_config.session_configuration_request(model))
-            return confirm_live_setup_completed(await vertex_connection.recv())
+            try:
+                setup_reply: Final = await asyncio.wait_for(vertex_connection.recv(), vertex_setup_reply_wait_seconds)
+            except asyncio.TimeoutError:
+                raise VertexAIError(
+                    status_code=504,
+                    message=f"Vertex AI Live did not answer the session setup within {vertex_setup_reply_wait_seconds}s",
+                ) from None
+            return confirm_live_setup_completed(setup_reply)
     else:
         raise ValueError(f"Unsupported model: {model}")
     async with websockets.connect(
