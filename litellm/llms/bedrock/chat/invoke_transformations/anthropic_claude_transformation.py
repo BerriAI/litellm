@@ -68,7 +68,6 @@ else:
 _NON_DEFAULT_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
-_MODELS_NEEDING_CONTEXT_WINDOW_CLAMP_BETA: Final = frozenset({"anthropic.claude-opus-4-1-20250805-v1:0"})
 
 
 def _anthropic_config_max_tokens() -> int | None:
@@ -279,8 +278,11 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
 
         self._convert_document_url_sources_to_base64(_anthropic_request)
         needs_context_window_clamp: Final = "max_tokens" not in optional_params and (
-            _bedrock_capability_base_model(model, _LITELLM_PARAMS.validate_python(litellm_params))
-            in _MODELS_NEEDING_CONTEXT_WINDOW_CLAMP_BETA
+            AnthropicModelInfo.supports_model_capability(
+                _bedrock_capability_base_model(model, _LITELLM_PARAMS.validate_python(litellm_params)),
+                "supports_model_context_window_exceeded",
+                "bedrock",
+            )
         )
         beta_list: Final = self._compute_bedrock_invoke_beta_headers(
             model=model,
@@ -480,10 +482,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             (ANTHROPIC_MODEL_CONTEXT_WINDOW_EXCEEDED_BETA_HEADER,) if needs_context_window_clamp else ()
         )
         auto_beta_list: Final = filter_and_transform_beta_headers(
-            beta_headers=[*(beta_set - user_beta_set), *clamp_betas],
+            beta_headers=list(beta_set - user_beta_set),
             provider="bedrock",
         )
-        return sorted(user_beta_set.union(set(auto_beta_list)))
+        return sorted(user_beta_set.union(auto_beta_list, clamp_betas))
 
     def _convert_document_url_sources_to_base64(self, anthropic_request: Mapping[str, object]) -> None:
         """

@@ -2524,27 +2524,39 @@ def test_bedrock_invoke_claude_asks_opus_4_1_to_clamp_the_max_tokens_litellm_fil
     assert body.get("anthropic_beta") == expected_betas, f"got {body.get('anthropic_beta')}"
 
 
-def test_bedrock_invoke_claude_context_window_clamp_beta_follows_the_beta_map(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm import anthropic_beta_headers_manager
-
-    bundled: Final = anthropic_beta_headers_manager.GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
-    monkeypatch.setattr(
-        anthropic_beta_headers_manager,
-        "_BETA_HEADERS_CONFIG",
-        {**bundled, "bedrock": {**bundled["bedrock"], CONTEXT_WINDOW_CLAMP_BETA: None}},
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("base_model", "flag", "expected_betas"),
+    [
+        pytest.param(BEDROCK_OPUS_41_BASE_ID, False, None, id="flag_off_on_opus_4_1"),
+        pytest.param(
+            "anthropic.claude-sonnet-4-20250514-v1:0", True, [CONTEXT_WINDOW_CLAMP_BETA], id="flag_on_sonnet_4"
+        ),
+    ],
+)
+def test_bedrock_invoke_claude_context_window_clamp_beta_follows_the_cost_map_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    local_model_cost_map: None,
+    base_model: str,
+    flag: bool,
+    expected_betas: list[str] | None,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        base_model,
+        {**litellm.model_cost[base_model], "supports_model_context_window_exceeded": flag},
     )
+    litellm.get_model_info.cache_clear()
 
     body: Final = AmazonAnthropicClaudeConfig().transform_request(
-        model=f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}",
+        model=f"invoke/us.{base_model}",
         messages=[{"role": "user", "content": "hi"}],
         optional_params={},
         litellm_params={},
         headers={},
     )
 
-    assert "anthropic_beta" not in body, (
-        f"a null bedrock row must switch the beta off, got {body.get('anthropic_beta')}"
-    )
+    assert body.get("anthropic_beta") == expected_betas, f"got {body.get('anthropic_beta')}"
 
 
 @pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
