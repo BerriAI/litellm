@@ -14,7 +14,7 @@ use super::live::LiveDict;
 /// Lowerings kept at once. Past it the cache starts over, so rows no table holds any more are not kept forever
 const LOWERED_ROWS: usize = 4096;
 
-/// What a snapshot's table and rules are valid for: main's `ModelCostVersion` and the version of the host's
+/// What a snapshot's table and rules are valid for: Python's `ModelCostVersion` and the version of the host's
 /// `fallback_generalizations` rules, which moves each time the host installs a rule list
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Generation {
@@ -57,7 +57,7 @@ pub(crate) struct Snapshots {
 }
 
 impl Snapshots {
-    /// The snapshot for `generation` and `config`, built from `read` only when either moved. Main reads the discount
+    /// The snapshot for `generation` and `config`, built from `read` only when either moved. Python reads the discount
     /// and margin dicts live on every call, so `config` is what the host read on this call and is compared by value,
     /// whether the dicts were replaced or edited in place. `read` runs with no lock held
     pub(crate) fn at<E>(
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(reads, 2);
     }
 
-    /// Main reads the config dicts live on every call, so a snapshot answers with the config the host read on this
+    /// Python reads the config dicts live on every call, so a snapshot answers with the config the host read on this
     /// call however the dict changed: replaced (even by a new dict at the old one's address) or edited in place
     #[rstest]
     fn a_snapshot_prices_with_the_config_read_on_this_call() {
