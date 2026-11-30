@@ -48,8 +48,17 @@ export const formatRate = (rate: number | null): string => (rate === null ? "-" 
 export const formatUsd = (value: number): string =>
   `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-/** Signed dollars, e.g. `+$12.00` when the provider billed more than LiteLLM tracked. */
-export const formatSignedUsd = (value: number): string => `${value < 0 ? "-" : "+"}${formatUsd(Math.abs(value))}`;
+/** Which side of a billed-minus-tracked gap is larger, once it is rounded to the cent that is displayed. */
+export const gapDirection = (difference: number): "billedMore" | "trackedMore" | "none" => {
+  if (Math.abs(difference) < 0.005) return "none";
+  return difference > 0 ? "billedMore" : "trackedMore";
+};
+
+const GAP_SIGNS = { billedMore: "+", trackedMore: "-", none: "" } as const;
+
+/** Signed dollars, e.g. `+$12.00` when the provider billed more than LiteLLM tracked; a matched bill has no sign. */
+export const formatSignedUsd = (value: number): string =>
+  `${GAP_SIGNS[gapDirection(value)]}${formatUsd(Math.abs(value))}`;
 
 export interface ProviderOutcome {
   provider: CaptureRateProvider;

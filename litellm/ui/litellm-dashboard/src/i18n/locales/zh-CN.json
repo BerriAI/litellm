@@ -16838,6 +16838,7 @@
       "difference": "差额",
       "gapOver": "LiteLLM 记录高于账单",
       "gapUnder": "账单高于 LiteLLM 记录",
+      "gapNone": "账单与 LiteLLM 记录一致",
       "notConnected": "未连接",
       "through": "截至 {{day}}"
     },

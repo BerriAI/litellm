@@ -16841,6 +16841,7 @@
       "difference": "Difference",
       "gapOver": "LiteLLM tracked more than was billed",
       "gapUnder": "Billed more than LiteLLM tracked",
+      "gapNone": "Billed matches LiteLLM tracked",
       "notConnected": "not connected",
       "through": "Through {{day}}"
     },

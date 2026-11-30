@@ -35,6 +35,7 @@ import {
   formatRate,
   formatSignedUsd,
   formatUsd,
+  gapDirection,
   lastFinalDay,
   overallTotals,
   pendingDays,
@@ -64,10 +65,14 @@ const STATUS_LABELS: Record<CaptureRateStatus, ParseKeys> = {
 };
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-const differenceClass = (difference: number): string => {
-  if (difference > 0) return "text-destructive";
-  return difference < 0 ? "text-success" : "";
-};
+const GAP_CLASSES = { billedMore: "text-destructive", trackedMore: "text-success", none: "" } as const;
+const GAP_NOTES = {
+  billedMore: "spendCaptureRate.summary.gapUnder",
+  trackedMore: "spendCaptureRate.summary.gapOver",
+  none: "spendCaptureRate.summary.gapNone",
+} as const;
+
+const differenceClass = (difference: number): string => GAP_CLASSES[gapDirection(difference)];
 
 interface ProviderState extends ProviderOutcome {
   error: string | null;
@@ -359,9 +364,7 @@ export default function ProviderCostReconciliation() {
             <SummaryCard
               label={t("spendCaptureRate.summary.difference")}
               total={formatSignedUsd(overall.difference)}
-              note={t(
-                overall.difference < 0 ? "spendCaptureRate.summary.gapOver" : "spendCaptureRate.summary.gapUnder",
-              )}
+              note={t(GAP_NOTES[gapDirection(overall.difference)])}
               tone={differenceClass(overall.difference)}
               states={states}
               value={(totals) => ({

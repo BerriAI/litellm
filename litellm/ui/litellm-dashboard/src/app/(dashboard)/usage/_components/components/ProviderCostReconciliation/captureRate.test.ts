@@ -10,6 +10,7 @@ import {
   overallTotals,
   pendingDays,
   formatSignedUsd,
+  gapDirection,
   type CaptureRateReport,
   toCaptureRateQuery,
 } from "./captureRate";
@@ -130,9 +131,22 @@ describe("settled-day totals", () => {
   });
 });
 
+describe("gapDirection", () => {
+  it.each([
+    [25, "billedMore"],
+    [-5, "trackedMore"],
+    [0, "none"],
+    [0.004, "none"],
+  ] as const)("reads a difference of %s as %s", (difference, direction) => {
+    expect(gapDirection(difference)).toBe(direction);
+  });
+});
+
 describe("formatSignedUsd", () => {
   it("signs the amount", () => {
     expect(formatSignedUsd(65)).toBe("+$65.00");
     expect(formatSignedUsd(-75)).toBe("-$75.00");
+    expect(formatSignedUsd(0)).toBe("$0.00");
+    expect(formatSignedUsd(-0.004)).toBe("$0.00");
   });
 });
