@@ -32,6 +32,10 @@ export interface EditServerFormValues {
   readonly delegate_auth_to_upstream?: boolean;
   readonly oauth_passthrough?: boolean;
   readonly dcr_bridge?: boolean;
+  readonly forward_authorized_token?: boolean;
+  readonly accepted_audiences?: readonly string[];
+  readonly required_scopes?: readonly string[];
+  readonly scopes_jwt_field?: string;
   readonly token_validation_json?: string;
   readonly mcp_access_groups?: readonly MCPAccessGroupValue[];
   readonly transport?: string;
@@ -60,6 +64,10 @@ export interface EditServerPayload {
   readonly delegate_auth_to_upstream: boolean;
   readonly oauth_passthrough: boolean;
   readonly dcr_bridge: boolean;
+  readonly forward_authorized_token?: boolean;
+  readonly accepted_audiences?: readonly string[];
+  readonly required_scopes?: readonly string[];
+  readonly scopes_jwt_field?: string;
   readonly stdio_config: undefined;
   readonly env_json: undefined;
   readonly command?: string;
@@ -299,6 +307,10 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     delegate_auth_to_upstream: delegateAuthToUpstreamRaw,
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
+    forward_authorized_token: forwardAuthorizedTokenRaw,
+    accepted_audiences: acceptedAudiencesRaw,
+    required_scopes: requiredScopesRaw,
+    scopes_jwt_field: scopesJwtFieldRaw,
     token_validation_json: rawTokenValidationJson,
     ...rawRestValues
   } = values;
@@ -367,6 +379,30 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
   };
   const credentialsEntry = resolveCredentialsEntry(credentialsEntryInput);
 
+  const forwardAuthorizedTokenFields: Partial<EditServerPayload> = (() => {
+    if (restValues.auth_type === AUTH_TYPE.OAUTH_DELEGATE) {
+      return {
+        forward_authorized_token: Boolean(forwardAuthorizedTokenRaw ?? mcpServer.forward_authorized_token),
+        accepted_audiences: Array.isArray(acceptedAudiencesRaw ?? mcpServer.accepted_audiences)
+          ? (acceptedAudiencesRaw ?? mcpServer.accepted_audiences ?? [])
+              .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+              .map((item) => item.trim())
+          : [],
+        required_scopes: Array.isArray(requiredScopesRaw ?? mcpServer.required_scopes)
+          ? (requiredScopesRaw ?? mcpServer.required_scopes ?? [])
+              .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+              .map((item) => item.trim())
+          : [],
+        scopes_jwt_field:
+          typeof (scopesJwtFieldRaw ?? mcpServer.scopes_jwt_field) === "string" &&
+          String(scopesJwtFieldRaw ?? mcpServer.scopes_jwt_field).trim() !== ""
+            ? String(scopesJwtFieldRaw ?? mcpServer.scopes_jwt_field).trim()
+            : "scp",
+      };
+    }
+    return mcpServer.forward_authorized_token ? { forward_authorized_token: false } : {};
+  })();
+
   const payload: EditServerPayload = {
     ...restValues,
     ...stdio.fields,
@@ -418,6 +454,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     dcr_bridge: isClientForwardedTokenMode(restValues.auth_type)
       ? Boolean(dcrBridgeRaw ?? mcpServer.dcr_bridge)
       : false,
+    ...forwardAuthorizedTokenFields,
     ...(restValues.auth_type === AUTH_TYPE.OAUTH2 && restValues.oauth_flow_type
       ? {
           oauth2_flow:

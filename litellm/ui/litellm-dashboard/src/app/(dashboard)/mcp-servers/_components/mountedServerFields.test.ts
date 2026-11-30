@@ -462,11 +462,23 @@ describe("create root: exact mounted set per configuration", () => {
     );
   });
 
-  it("http + oauth_delegate mounts dcr_bridge and the declared app", () => {
+  it("http + oauth_delegate mounts dcr_bridge, forward_authorized_token fields, and the declared app", () => {
     expectCreateSets(
       { transport: "http", auth_type: "oauth_delegate" },
       {
-        root: [...ALWAYS, "source_url", "url", "auth_type", "dcr_bridge", "env_vars", ...PERMS],
+        root: [
+          ...ALWAYS,
+          "source_url",
+          "url",
+          "auth_type",
+          "dcr_bridge",
+          "forward_authorized_token",
+          "accepted_audiences",
+          "required_scopes",
+          "scopes_jwt_field",
+          "env_vars",
+          ...PERMS,
+        ],
         credentials: ["client_id", "client_secret"],
       },
     );
