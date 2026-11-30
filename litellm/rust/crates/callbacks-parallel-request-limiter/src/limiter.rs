@@ -534,7 +534,7 @@ pub struct ParallelRequestLimiter {
     cap: CapSettings,
 }
 
-fn truthy(value: &Option<String>) -> Option<&str> {
+fn non_empty_str(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|value| !value.is_empty())
 }
 
@@ -1830,7 +1830,7 @@ impl ParallelRequestLimiter {
             ));
             return operations;
         }
-        let team = truthy(&facts.targets.user_api_key_team_id);
+        let team = non_empty_str(&facts.targets.user_api_key_team_id);
         let ptu = match (&stash.ptu_ceiling, team, reconcile) {
             (Some(ceiling), Some(team), Some(_)) => Some((
                 format!("{team}:{}", ceiling.model_group),
@@ -2283,14 +2283,14 @@ fn collect_targets(
     model_groups: &[String],
     tags: &BTreeSet<String>,
 ) -> Vec<(String, String)> {
-    let key = truthy(&facts.user_api_key_hash);
-    let user = truthy(&facts.user_api_key_user_id);
-    let team = truthy(&facts.user_api_key_team_id);
-    let organization = truthy(&facts.user_api_key_org_id);
-    let project = truthy(&facts.user_api_key_project_id);
-    let end_user = truthy(&facts.end_user_id);
-    let agent = truthy(&facts.agent_id);
-    let session = truthy(&facts.session_id);
+    let key = non_empty_str(&facts.user_api_key_hash);
+    let user = non_empty_str(&facts.user_api_key_user_id);
+    let team = non_empty_str(&facts.user_api_key_team_id);
+    let organization = non_empty_str(&facts.user_api_key_org_id);
+    let project = non_empty_str(&facts.user_api_key_project_id);
+    let end_user = non_empty_str(&facts.end_user_id);
+    let agent = non_empty_str(&facts.agent_id);
+    let session = non_empty_str(&facts.session_id);
     let mut targets: Vec<(String, String)> = Vec::new();
     let mut push = |key: &str, value: String| targets.push((key.to_owned(), value));
     if let Some(key) = key {
@@ -2311,23 +2311,23 @@ fn collect_targets(
     if let Some(organization) = organization {
         push("organization", organization.to_owned());
     }
-    let app_org = truthy(&facts.app_id)
-        .zip(truthy(&facts.customer_org_id))
+    let app_org = non_empty_str(&facts.app_id)
+        .zip(non_empty_str(&facts.customer_org_id))
         .map(|(app, customer)| format!("{app}:{customer}"));
-    let app_member = truthy(&facts.app_id)
-        .zip(truthy(&facts.customer_member_id))
+    let app_member = non_empty_str(&facts.app_id)
+        .zip(non_empty_str(&facts.customer_member_id))
         .map(|(app, customer)| format!("{app}:{customer}"));
-    let group_org = truthy(&facts.app_group_id)
-        .zip(truthy(&facts.customer_org_id))
+    let group_org = non_empty_str(&facts.app_group_id)
+        .zip(non_empty_str(&facts.customer_org_id))
         .map(|(group, customer)| format!("{group}:{customer}"));
     let customers = [
-        ("customer_org", truthy(&facts.customer_org_id)),
-        ("customer_team", truthy(&facts.customer_team_id)),
-        ("customer_member", truthy(&facts.customer_member_id)),
-        ("app", truthy(&facts.app_id)),
+        ("customer_org", non_empty_str(&facts.customer_org_id)),
+        ("customer_team", non_empty_str(&facts.customer_team_id)),
+        ("customer_member", non_empty_str(&facts.customer_member_id)),
+        ("app", non_empty_str(&facts.app_id)),
         ("app_customer_org", app_org.as_deref()),
         ("app_customer_member", app_member.as_deref()),
-        ("app_group", truthy(&facts.app_group_id)),
+        ("app_group", non_empty_str(&facts.app_group_id)),
         ("app_group_customer_org", group_org.as_deref()),
     ];
     for (scope, owner) in customers {

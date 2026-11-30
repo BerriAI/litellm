@@ -1,26 +1,10 @@
+use litellm_python_compat::scalar::{value_str, value_truthy};
 use serde_json::Value;
 
 pub fn raw_scalar(value: &Value) -> Option<&str> {
     match value {
         Value::String(text) => litellm_host::raw_json::decode(text),
         _ => None,
-    }
-}
-
-pub fn type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "NoneType",
-        Value::Bool(_) => "bool",
-        Value::Number(number) if number.is_i64() || number.is_u64() => "int",
-        Value::Number(_) => "float",
-        Value::String(_) => match raw_scalar(value) {
-            Some(raw) if raw.starts_with('"') => "str",
-            Some(raw) if raw.contains(['.', 'e', 'E', 'N', 'I']) => "float",
-            Some(_) => "int",
-            None => "str",
-        },
-        Value::Array(_) => "list",
-        Value::Object(_) => "dict",
     }
 }
 
@@ -120,6 +104,14 @@ pub fn scalar_member(value: Value) -> Value {
         )])),
         (false, _, _) => Value::Object(members),
     }
+}
+
+pub fn truthy(value: &Value) -> bool {
+    stringified(value).map_or_else(|| value_truthy(value), |found| found.truthy)
+}
+
+pub fn python_str(value: &Value) -> String {
+    stringified(value).map_or_else(|| value_str(value), |found| found.text.to_owned())
 }
 
 pub fn hash_error(value: &Value) -> Option<String> {
