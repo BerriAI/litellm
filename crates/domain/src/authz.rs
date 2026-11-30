@@ -648,7 +648,11 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::ServiceAccounts
         | AdminResource::AccessGroups
         | AdminResource::Grants
-        | AdminResource::TenantDefaults => true,
+        | AdminResource::TenantDefaults
+        | AdminResource::Health
+        | AdminResource::Pricing
+        | AdminResource::Routing
+        | AdminResource::Passthrough => true,
         AdminResource::EmailDomains
         | AdminResource::AuthPolicy
         | AdminResource::Sessions
@@ -671,12 +675,8 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::UiPlugins
         | AdminResource::Analytics
         | AdminResource::UiSettings
-        | AdminResource::Health
         | AdminResource::System
         | AdminResource::Catalog
-        | AdminResource::Routing
-        | AdminResource::Pricing
-        | AdminResource::Passthrough
         | AdminResource::ProviderSpecs
         | AdminResource::Cache
         | AdminResource::JobRuns
@@ -812,6 +812,8 @@ fn org_admin_allows(action: &Action) -> bool {
         Action::ClaimKey => org_manages(AdminResource::Keys),
         Action::RotateKey
         | Action::AdjustBudget
+        | Action::EraseRequestLogs
+        | Action::RunHealthCheck
         | Action::McpPin
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
@@ -832,8 +834,6 @@ fn org_admin_allows(action: &Action) -> bool {
         | Action::MakePublic(_)
         | Action::McpSubmit
         | Action::ImportBilling
-        | Action::EraseRequestLogs
-        | Action::RunHealthCheck
         | Action::ManageOwnMcpCredential => false,
     }
 }
@@ -848,12 +848,16 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Spend
                 | AdminResource::Limits
                 | AdminResource::Projects
+                | AdminResource::ServiceAccounts
+                | AdminResource::RequestLogs
+                | AdminResource::Analytics
                 | AdminResource::Invitations
                 | AdminResource::Integrations
         ),
         Action::Write(r) => matches!(
             r,
             AdminResource::Projects
+                | AdminResource::ServiceAccounts
                 | AdminResource::Memberships
                 | AdminResource::Keys
                 | AdminResource::Invitations
@@ -923,7 +927,10 @@ fn member_allows(action: &Action) -> bool {
     match action {
         Action::Read(r) => matches!(
             r,
-            AdminResource::Keys | AdminResource::Spend | AdminResource::ProviderConnections
+            AdminResource::Keys
+                | AdminResource::Spend
+                | AdminResource::RequestLogs
+                | AdminResource::ProviderConnections
         ),
         Action::Write(r) => matches!(r, AdminResource::Keys | AdminResource::ProviderConnections),
         // Only on the member's own keys (`role_allows` checks the owner): the owner claims (D27-a).
