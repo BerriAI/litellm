@@ -146,6 +146,7 @@ pub struct RigOptions {
     pub allow_unenforced_egress: bool,
     pub environment: &'static str,
     pub backend: &'static str,
+    pub extra: String,
 }
 
 impl Default for RigOptions {
@@ -158,6 +159,7 @@ impl Default for RigOptions {
             allow_unenforced_egress: false,
             environment: "development",
             backend: "local",
+            extra: String::new(),
         }
     }
 }
@@ -214,6 +216,7 @@ work_root = "{dir}/work"
 command_dirs = ["{fixture_dir}"]
 helper_path = "{fixture}"
 allow_unenforced_egress = {unenforced}
+{extra}
 "#,
         env = opts.environment,
         backend = opts.backend,
@@ -229,6 +232,7 @@ allow_unenforced_egress = {unenforced}
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
         unenforced = opts.allow_unenforced_egress,
+        extra = opts.extra,
     )
 }
 
@@ -513,4 +517,44 @@ pub fn with_json(
     request
         .header("content-type", "application/json")
         .body(serde_json::to_vec(body).unwrap())
+}
+
+#[derive(Clone, Default)]
+pub struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+
+    fn make_writer(&'a self) -> LogCapture {
+        self.clone()
+    }
+}
+
+/// Captures every log line of the current thread until the guard drops. Use it in a
+/// current-thread test, where spawned tasks run on the same thread.
+pub fn capture_logs() -> (LogCapture, tracing::subscriber::DefaultGuard) {
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
+    (capture, tracing::subscriber::set_default(subscriber))
 }

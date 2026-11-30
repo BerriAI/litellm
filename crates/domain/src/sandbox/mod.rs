@@ -3,6 +3,7 @@
 
 pub mod egress;
 pub mod harness;
+pub mod harness_wire;
 pub mod instance;
 pub mod profile;
 pub mod quota;

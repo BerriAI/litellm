@@ -6,8 +6,10 @@
 pub mod api;
 pub mod backend;
 pub mod bridge;
+pub mod code_exec;
 pub mod config;
 pub mod egress;
+pub mod harness;
 pub mod lifecycle;
 pub mod registry;
 pub mod server;
