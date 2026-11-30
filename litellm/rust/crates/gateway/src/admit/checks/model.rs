@@ -7,8 +7,9 @@
 use axum::http::Uri;
 use litellm_config::{LitellmParams, Model, Spelled};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
+use litellm_inference::provider::resolve_llm_provider;
 use litellm_model_catalog::Catalog;
-use litellm_router_core::Reached;
+use litellm_router_core::{Reached, registry::DeploymentFilter};
 use serde_json::{Map, Value};
 
 use super::{
@@ -19,7 +20,13 @@ use super::{
 /// The providers the Python proxy itself serves `/v1/messages` through the Rust route for, as
 /// `RULES` in `litellm/rust_bridge/catalog.py` lists them. Python answers any other provider
 /// through an adapter the gateway has not been compared with.
-const MESSAGES_PROVIDERS: [LlmProviders; 2] = [LlmProviders::Anthropic, LlmProviders::AzureAi];
+const MESSAGES_PROVIDERS: [LlmProviders; 5] = [
+    LlmProviders::Anthropic,
+    LlmProviders::AzureAi,
+    LlmProviders::Bedrock,
+    LlmProviders::BedrockMantle,
+    LlmProviders::VertexAi,
+];
 
 /// The `litellm_params` beyond the typed ones that the router or the messages call reads as
 /// Python's does.
@@ -60,9 +67,13 @@ const SECRET_REFERENCE_PREFIXES: [&str; 5] = [
     "google_secret_manager/",
 ];
 
-pub(super) fn model(admit: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
+pub(in crate::admit) fn model(
+    admit: &Admit,
+    fields: &Map<String, Value>,
+    team_id: Option<&str>,
+) -> Option<Reason> {
     let model = fields.get("model").and_then(Value::as_str)?;
-    let Some(reached) = admit.router.reach(model) else {
+    let Some(reached) = admit.router.reach_for_team(model, team_id) else {
         return Some(Reason::new(Refused::Model, "unknown_model"));
     };
     reached
@@ -107,17 +118,52 @@ fn unserved(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
         })
         .or_else(|| {
             admit
-                .aliased
+                .router
+                .registry()
+                .deployments(&DeploymentFilter {
+                    model_name: Some(group),
+                    ..DeploymentFilter::default()
+                })
                 .iter()
-                .find(|(aliased, _)| aliased == group)
-                .map(|(_, alias)| format!("model_list.litellm_params.model alias {alias}").into())
+                .find(|deployment| {
+                    !litellm_inference_messages::serves(
+                        &deployment.params.model,
+                        deployment.params.custom_llm_provider.as_deref(),
+                    )
+                })
+                .map(|deployment| {
+                    format!(
+                        "model_list.litellm_params.model {} is bridged to chat completions",
+                        deployment.params.model
+                    )
+                    .into()
+                })
+        })
+        .or_else(|| {
+            let cost_map = admit.inference.as_ref()?.cost_map();
+            admit
+                .router
+                .registry()
+                .deployments(&DeploymentFilter {
+                    model_name: Some(group),
+                    ..DeploymentFilter::default()
+                })
+                .iter()
+                .find_map(|deployment| {
+                    alias(
+                        cost_map.catalog(),
+                        deployment.provider(),
+                        &deployment.params.model,
+                    )
+                })
+                .map(|alias| format!("model_list.litellm_params.model alias {alias}").into())
         })
 }
 
 /// The name `catalog` holds `model` of `provider` under as another model's alias, as it holds
 /// `claude-haiku-latest`. Python sends the model the alias stands for
 /// (`resolve_model_latest_alias`), and the native app sends the name as written.
-pub(in crate::admit) fn alias(catalog: &Catalog, provider: &str, model: &str) -> Option<Box<str>> {
+fn alias(catalog: &Catalog, provider: &str, model: &str) -> Option<Box<str>> {
     let name = model
         .strip_prefix(provider)
         .and_then(|rest| rest.strip_prefix('/'))
@@ -158,10 +204,30 @@ fn is_no_seconds(request_timeout: Option<&Value>) -> bool {
     })
 }
 
-/// `rpm` and `tpm` are honored as the shuffle's weights. A deployment with no `api_key` gets its
-/// credential from a flow the proxy can host and the gateway may not, as Entra and workload
-/// identity are, and so does one whose `api_key` is a secret pointer.
+/// The providers whose native route signs or logs in from the deployment's own `aws_*` or
+/// `vertex_*` params and the environment, with no host, so they need no `api_key`.
+const CLOUD_CREDENTIAL_PROVIDERS: [LlmProviders; 3] = [
+    LlmProviders::Bedrock,
+    LlmProviders::BedrockMantle,
+    LlmProviders::VertexAi,
+];
+
+fn signs_itself(params: &LitellmParams) -> bool {
+    resolve_llm_provider(
+        &params.model,
+        params.custom_llm_provider.as_deref(),
+        "messages",
+    )
+    .is_ok_and(|resolved| CLOUD_CREDENTIAL_PROVIDERS.contains(&resolved.provider))
+}
+
+/// `rpm` and `tpm` are honored as the shuffle's weights, and `tags` as the tags a served call is
+/// logged and charged under. A deployment with no `api_key` outside
+/// the cloud credential providers gets its credential from a flow the proxy can host and the
+/// gateway may not, as Entra and workload identity are, and so does one whose `api_key` is a
+/// secret pointer.
 fn params(params: &LitellmParams) -> Vec<Box<str>> {
+    let needs_api_key = !signs_itself(params);
     let LitellmParams {
         model: _,
         api_version: _,
@@ -185,7 +251,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         otpm,
         max_parallel_requests,
         organization,
-        tags,
+        tags: _,
         tag_regex,
         max_budget,
         budget_duration,
@@ -198,7 +264,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         extra,
     } = params;
     let unsent = [
-        ("api_key unset", api_key.is_none()),
+        ("api_key unset", needs_api_key && api_key.is_none()),
         (
             "api_key secret reference",
             api_key.as_ref().is_some_and(|key| {
@@ -229,7 +295,6 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
             otpm,
             max_parallel_requests,
             organization,
-            tags,
             tag_regex,
             max_budget,
             budget_duration,
@@ -290,13 +355,13 @@ mod tests {
     use super::*;
     use crate::admit::Deployed;
 
-    const TAGS: &str = "model_list.litellm_params.tags";
+    const TAG_REGEX: &str = "model_list.litellm_params.tag_regex";
     const GROUPS: [&str; 4] = ["claude", "backup", "last", "other"];
     const DEPLOYMENT: &str = "    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\n";
 
     fn asking(admit: &Admit, name: &str) -> Option<String> {
         let fields = json!({"model": name, "messages": []});
-        model(admit, fields.as_object().unwrap()).map(|reason| reason.over.into())
+        model(admit, fields.as_object().unwrap(), None).map(|reason| reason.over.into())
     }
 
     fn anthropic(groups: &[&str]) -> Vec<Deployed> {
@@ -312,12 +377,12 @@ mod tests {
         let models: String = GROUPS
             .iter()
             .map(|group| {
-                let tags = if *group == "backup" {
-                    "      tags: [paid]\n"
+                let unhonored = if *group == "backup" {
+                    "      tag_regex: ['^paid']\n"
                 } else {
                     ""
                 };
-                format!("  - model_name: {group}\n{DEPLOYMENT}{tags}")
+                format!("  - model_name: {group}\n{DEPLOYMENT}{unhonored}")
             })
             .collect();
         let config = Config::from_yaml(&format!(
@@ -339,7 +404,7 @@ mod tests {
 
         assert_eq!(
             GROUPS.map(|group| asking(&admit, group)),
-            [None, Some(TAGS.to_owned()), None, None]
+            [None, Some(TAG_REGEX.to_owned()), None, None]
         );
     }
 
@@ -370,7 +435,7 @@ mod tests {
     ) {
         assert_eq!(
             asking(&backup_tagged(router_settings), asked),
-            Some(format!("router_settings fallback to backup: {TAGS}"))
+            Some(format!("router_settings fallback to backup: {TAG_REGEX}"))
         );
     }
 
@@ -439,7 +504,7 @@ mod tests {
         "  model_group_alias:\n    sonnet: {model: claude, hidden: true}\n",
         None
     )]
-    #[case::of_a_named_group("  model_group_alias:\n    sonnet: backup\n", Some(TAGS))]
+    #[case::of_a_named_group("  model_group_alias:\n    sonnet: backup\n", Some(TAG_REGEX))]
     fn an_alias_is_judged_as_the_group_it_names(
         #[case] router_settings: &str,
         #[case] over: Option<&str>,
@@ -512,7 +577,7 @@ mod tests {
 
     #[rstest]
     fn a_deployment_honoring_every_param_keeps_its_group() {
-        let written = "      api_base: https://api.anthropic.com\n      rpm: 300\n      weight: 2\n      timeout: 30\n      request_timeout: 2.5\n      additional_drop_params: [metadata.user_id]\n    model_info:\n      id: claude-a\n      access_groups: [haiku]\n";
+        let written = "      api_base: https://api.anthropic.com\n      rpm: 300\n      weight: 2\n      timeout: 30\n      request_timeout: 2.5\n      additional_drop_params: [metadata.user_id]\n      tags: [paid]\n    model_info:\n      id: claude-a\n      access_groups: [haiku]\n";
 
         assert_eq!(
             one_deployment(&format!("{DEPLOYMENT}{written}"), anthropic(&["claude"])),
@@ -538,6 +603,23 @@ mod tests {
             one_deployment(written, anthropic(&["claude"])).as_deref(),
             Some("model_list.litellm_params.api_key secret reference")
         );
+    }
+
+    #[rstest]
+    #[case::vertex_ai(
+        "    litellm_params:\n      model: vertex_ai/claude-opus-5-5\n      vertex_project: project\n      vertex_location: us-east5\n"
+    )]
+    #[case::bedrock(
+        "    litellm_params:\n      model: bedrock/us.anthropic.claude-opus-5-5-v1:0\n      aws_region_name: us-west-2\n"
+    )]
+    #[case::bedrock_mantle(
+        "    litellm_params:\n      model: bedrock_mantle/anthropic.claude-opus-5-5\n      aws_role_name: arn:aws:iam::000000000000:role/mantle\n"
+    )]
+    #[case::provider_named_apart(
+        "    litellm_params:\n      model: claude-opus-5-5\n      custom_llm_provider: vertex_ai\n"
+    )]
+    fn a_cloud_deployment_signs_without_a_key(#[case] written: &str) {
+        assert_eq!(one_deployment(written, anthropic(&["claude"])), None);
     }
 
     #[rstest]

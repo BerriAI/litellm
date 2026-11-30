@@ -15,6 +15,7 @@ use litellm_callbacks::{
     Abort, Callback, CallbackError, ErasedCallback, Field, FieldSet, Hook, HookInput, HookOutput,
     Manifest, Patch, Selection, Subscription, Verdict,
 };
+use litellm_gateway_inference::{RateLimited, refused_before_body};
 use parking_lot::Mutex;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
@@ -43,7 +44,12 @@ struct Recording {
     answer: Answer,
 }
 
-const ENDED: [Field; 3] = [Field::Outcome, Field::Usage, Field::LoggedModelGroup];
+const ENDED: [Field; 4] = [
+    Field::Outcome,
+    Field::Usage,
+    Field::LoggedModelGroup,
+    Field::Cost,
+];
 
 impl Recording {
     fn answering(answer: Answer) -> Arc<Self> {
@@ -112,6 +118,14 @@ impl Callback for Recording {
                 Some((format!("{field:?}"), value))
             })
             .collect();
+        let mut read = read;
+        let failed_with = litellm_gateway_inference::record::read(|entries| {
+            let failure = entries.failure.as_ref()?;
+            failure.error_information(str::to_owned).error_class
+        });
+        if let Some(Some(class)) = failed_with {
+            read.insert("FailedWith".to_owned(), Value::from(class));
+        }
         self.seen.lock().push((input.hook, Value::Object(read)));
         Box::pin(async move { (self.answer)(input.hook) })
     }
@@ -227,9 +241,88 @@ async fn a_stream_is_logged_when_its_body_ends_and_never_reaches_post_call_succe
     );
 }
 
+/// `test-model` at rates this test sets, so the price follows from the counts the answer reports.
+fn pricing_test_model() -> Value {
+    json!({"test-model": {"litellm_provider": "anthropic", "mode": "chat",
+        "input_cost_per_token": 0.001, "output_cost_per_token": 0.01,
+        "cache_read_input_token_cost": 0.0001}})
+}
+
+#[rstest]
+#[case::a_complete_answer(false, pricing_test_model(), Some(8.0 * 0.001 + 100.0 * 0.0001 + 14.0 * 0.01))]
+#[case::a_stream_read_to_its_end(true, pricing_test_model(), Some(3.0 * 0.001 + 5.0 * 0.01))]
+#[case::a_model_the_cost_map_does_not_price(
+    false,
+    json!({"other-model": {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.01}}),
+    None
+)]
+#[tokio::test]
+async fn the_success_log_reads_the_price_of_what_the_call_used(
+    #[case] stream: bool,
+    #[case] rows: Value,
+    #[case] expected: Option<f64>,
+) {
+    let upstream = answering(match stream {
+        true => ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream"),
+        false => message(),
+    })
+    .await;
+    let recording = Recording::silent();
+    let callback: Arc<dyn ErasedCallback> = recording.clone();
+    let (app, gateway) = support::app_and_gateway_with_callbacks(
+        "anthropic/test-model",
+        &upstream.uri(),
+        vec![callback],
+    );
+    gateway.install(support::cost_map(rows));
+
+    let response = ask(app, stream).await;
+    to_bytes(response.into_body(), 4096).await.unwrap();
+
+    let seen = recording.seen(if stream { 3 } else { 4 }).await;
+    let (hook, read) = seen.last().unwrap();
+    let nanodollars = |cost: f64| (cost * 1e9).round();
+    let cost = read
+        .get("Cost")
+        .and_then(|cost| cost["response_cost"].as_f64());
+    assert_eq!(
+        (*hook, cost.map(nanodollars)),
+        (Hook::AttemptEnded, expected.map(nanodollars))
+    );
+}
+
 #[rstest]
 #[tokio::test]
-async fn a_stream_the_client_drops_before_its_end_tells_neither_log() {
+async fn a_stream_the_client_drops_after_its_first_event_is_logged_once_with_what_it_counted() {
+    let upstream =
+        answering(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream")).await;
+    let recording = Recording::silent();
+
+    let mut body = ask(app(&upstream, &recording), true)
+        .await
+        .into_body()
+        .into_data_stream();
+    futures_util::StreamExt::next(&mut body)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(body);
+
+    let seen = recording.seen(4).await;
+    let mut disconnected = ended("success", 3, 1, 0);
+    disconnected["FailedWith"] = Value::from("ClientDisconnected");
+    assert_eq!(
+        (hooks(&seen), seen.last().map(|(_, read)| read.clone())),
+        (
+            vec![Hook::PreCall, Hook::ResponseHeaders, Hook::AttemptEnded],
+            Some(disconnected)
+        )
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_stream_the_client_drops_before_its_first_event_tells_neither_log() {
     let upstream =
         answering(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream")).await;
     let recording = Recording::silent();
@@ -329,40 +422,150 @@ async fn a_call_a_pre_call_hook_ends_is_answered_for_it_and_never_reaches_the_pr
     );
 }
 
+/// How the provider fails a call in [`a_call_that_fails_tells_the_failure_hooks_how_it_failed`].
+#[derive(Clone, Copy, Debug)]
+enum Fails {
+    Refusing,
+    BreakingItsStream,
+    SendingAnErrorEvent,
+}
+
+const ERROR_EVENT_STREAM: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+    "event: error\n",
+    "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+);
+
 #[rstest]
-#[case::the_provider_refuses_it(false, 3)]
-#[case::its_stream_breaks(true, 4)]
+#[case::the_provider_refuses_it(Fails::Refusing, 3, "BadRequestError")]
+#[case::its_stream_breaks(Fails::BreakingItsStream, 4, "APIConnectionError")]
+#[case::its_stream_sends_an_error_event(Fails::SendingAnErrorEvent, 4, "InternalServerError")]
 #[tokio::test]
-async fn a_call_that_fails_tells_the_failure_hooks(#[case] stream: bool, #[case] told: usize) {
+async fn a_call_that_fails_tells_the_failure_hooks_how_it_failed(
+    #[case] fails: Fails,
+    #[case] told: usize,
+    #[case] class: &str,
+) {
     let recording = Recording::silent();
-    let response = match stream {
-        false => {
+    let response = match fails {
+        Fails::Refusing => {
             let upstream = answering(ResponseTemplate::new(400).set_body_json(
                 json!({"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}),
             ))
             .await;
             ask(app(&upstream, &recording), false).await
         }
-        true => {
+        Fails::BreakingItsStream => {
             let base = support::truncating_upstream("event: message_start\ndata: {}\n\n").await;
             let callback: Arc<dyn ErasedCallback> = recording.clone();
             let app = support::app_with_callbacks("anthropic/test-model", &base, vec![callback]);
             ask(app, true).await
         }
+        Fails::SendingAnErrorEvent => {
+            let upstream = answering(
+                ResponseTemplate::new(200).set_body_raw(ERROR_EVENT_STREAM, "text/event-stream"),
+            )
+            .await;
+            ask(app(&upstream, &recording), true).await
+        }
     };
     let _ = to_bytes(response.into_body(), 4096).await;
 
     let seen = recording.seen(told).await;
-    let after_the_call: Vec<(Hook, Value)> = seen
+    let after_the_call: Vec<(Hook, Value, Value)> = seen
         .into_iter()
         .filter(|(hook, _)| !matches!(hook, Hook::PreCall | Hook::ResponseHeaders))
-        .map(|(hook, read)| (hook, read["Outcome"].clone()))
+        .map(|(hook, read)| (hook, read["Outcome"].clone(), read["FailedWith"].clone()))
         .collect();
     assert_eq!(
         after_the_call,
         vec![
-            (Hook::PostCallFailure, json!("failure")),
-            (Hook::AttemptEnded, json!("failure"))
+            (Hook::PostCallFailure, json!("failure"), json!(class)),
+            (Hook::AttemptEnded, json!("failure"), json!(class))
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_body_that_cannot_be_read_tells_the_failure_hooks() {
+    let upstream = answering(message()).await;
+    let recording = Recording::silent();
+
+    let response = app(&upstream, &recording)
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from("{not json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let seen = recording.seen(2).await;
+    assert_eq!(
+        (
+            response.status().is_client_error(),
+            hooks(&seen),
+            seen.iter()
+                .map(|(_, read)| read["Outcome"].clone())
+                .collect::<Vec<_>>(),
+            upstream.received_requests().await.unwrap().len()
+        ),
+        (
+            true,
+            vec![Hook::PostCallFailure, Hook::AttemptEnded],
+            vec![json!("failure"), json!("failure")],
+            0
+        )
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_call_a_limit_refuses_before_its_body_tells_the_failure_hooks_of_the_refusal() {
+    let recording = Recording::silent();
+    let callback: Arc<dyn ErasedCallback> = recording.clone();
+    let (_, gateway) = support::app_and_gateway_with_callbacks(
+        "anthropic/test-model",
+        "http://127.0.0.1:9",
+        vec![callback],
+    );
+    let limited = RateLimited {
+        message: "over".to_owned(),
+        headers: Vec::new(),
+    };
+
+    refused_before_body(
+        &gateway,
+        &support::master_key(),
+        "/v1/messages",
+        limited.into(),
+    )
+    .await;
+
+    let told: Vec<(Hook, Value, Value)> = recording
+        .seen(2)
+        .await
+        .into_iter()
+        .map(|(hook, read)| (hook, read["Outcome"].clone(), read["FailedWith"].clone()))
+        .collect();
+    assert_eq!(
+        told,
+        vec![
+            (
+                Hook::PostCallFailure,
+                json!("failure"),
+                json!("ProxyRateLimitError")
+            ),
+            (
+                Hook::AttemptEnded,
+                json!("failure"),
+                json!("ProxyRateLimitError")
+            )
         ]
     );
 }
@@ -396,12 +599,13 @@ async fn every_route_asks_the_pre_call_hook_before_it_reaches_a_provider(#[case]
     );
 }
 
-const FACTS: [Field; 5] = [
+const FACTS: [Field; 6] = [
     Field::KeyIdentity,
     Field::LoggedKeyIdentity,
     Field::Deployment,
     Field::AttemptTiming,
     Field::SpendLogId,
+    Field::SpendLogInput,
 ];
 
 /// A callback that keeps what the success log hands it of the call: the facts of `FACTS` and the
@@ -520,6 +724,45 @@ async fn the_success_log_is_told_who_called_which_deployment_answered_when_and_u
             json!("msg_1"),
             true,
         )
+    );
+}
+
+/// Python tags a call's spend log row with the client its `user-agent` names and then the header
+/// whole, read as Starlette decodes a header, so bytes that are UTF-8 on the wire are logged as
+/// the Latin-1 characters they decode to.
+#[rstest]
+#[tokio::test]
+async fn a_served_calls_spend_log_is_tagged_with_the_requests_user_agent() {
+    let upstream = answering(
+        ResponseTemplate::new(200).set_body_json(json!({"type": "message",
+        "role": "assistant", "model": "test-model", "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn", "usage": {"input_tokens": 8, "output_tokens": 14}})),
+    )
+    .await;
+    let facts = Arc::new(Facts::default());
+    let callback: Arc<dyn ErasedCallback> = facts.clone();
+    let app = support::app_with_callbacks("anthropic/test-model", &upstream.uri(), vec![callback]);
+    let body = json!({"model": "public/model", "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 16});
+    let request = Request::post("/v1/messages")
+        .header("content-type", "application/json")
+        .header(
+            "user-agent",
+            axum::http::HeaderValue::from_bytes("probe/1.0 (café)".as_bytes()).unwrap(),
+        )
+        .body(Body::from(body.to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    to_bytes(response.into_body(), 4096).await.unwrap();
+    let (read, _) = facts.seen().await;
+
+    assert_eq!(
+        read["SpendLogInput"]["row"]["row"]["metadata"]["tags"],
+        json!([
+            "User-Agent: probe",
+            "User-Agent: probe/1.0 (caf\u{c3}\u{a9})"
+        ])
     );
 }
 
