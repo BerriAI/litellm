@@ -41,7 +41,7 @@ from litellm.integrations.custom_logger_v2.legacy import (
 )
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.outcomes import Patch
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, set_item
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs, set_item
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.router_strategy.base_routing_strategy import BaseRoutingStrategy
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
@@ -631,9 +631,11 @@ def _deployment_id_of(deployment: Mapping[str, object]) -> str | None:
 def _note_declined_session_pin(request_kwargs: Mapping[str, object], declined_id: str | None) -> None:
     """Record, in the request's own metadata, the session pin this pick declined, for the repin after its
     success; a pick that keeps the pin clears an earlier attempt's record."""
-    for bucket in _metadata_buckets(request_kwargs):
-        if declined_id is not None or bucket.get(SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY) is not None:
-            set_item(bucket, SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY, declined_id)
+    bucket: Final = as_str_mapping(request_kwargs.get(get_metadata_variable_name_from_kwargs(request_kwargs)))
+    if bucket is not None and (
+        declined_id is not None or bucket.get(SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY) is not None
+    ):
+        set_item(bucket, SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY, declined_id)
 
 
 def _declined_session_pin(litellm_params: Mapping[str, object]) -> frozenset[str]:

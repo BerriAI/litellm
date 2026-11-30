@@ -11807,6 +11807,19 @@ def test_add_openai_metadata():
     }
 
 
+@pytest.mark.parametrize("customer_count", [0, 1, 16, 17])
+def test_affinity_bookkeeping_does_not_replace_provider_metadata(customer_count: int) -> None:
+    from litellm.constants import SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
+    from litellm.utils import add_openai_metadata
+
+    customer_metadata: Final = {f"_customer_{index}": str(index) for index in range(customer_count)}
+    metadata: Final = {SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY: "deployment-A", **customer_metadata}
+    original: Final = dict(metadata)
+
+    assert add_openai_metadata(metadata) == add_openai_metadata(customer_metadata)
+    assert metadata == original
+
+
 def test_message_object():
     from litellm.types.utils import Message
 

@@ -1408,11 +1408,11 @@ async def _session_turn(
     router: litellm.Router, successes: _SuccessSeen, model: str, request_settings: Mapping[str, object]
 ) -> str:
     try:
+        request: Final = {"metadata": {"session_id": "capped-session"}, **request_settings}
         response: Final = await router.acompletion(
             model=model,
             messages=[{"role": "user", "content": "hi"}],
-            metadata={"session_id": "capped-session"},
-            **request_settings,
+            **request,
         )
         await asyncio.wait_for(successes.logged.get(), timeout=10)
         return response._hidden_params["model_id"]
@@ -1494,17 +1494,26 @@ async def test_a_session_moves_off_its_pin_only_when_latency_routing_finds_the_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("repin", [True, False], ids=["repin-on-failover", "default"])
+@pytest.mark.parametrize("separate_metadata", [True, False], ids=["separate-metadata", "legacy-metadata"])
 async def test_a_capacity_failover_moves_the_session_pin_only_with_repinning_enabled(
-    router_successes: _SuccessSeen, latency_clock: _LatencyClock, repin: bool
+    router_successes: _SuccessSeen, latency_clock: _LatencyClock, repin: bool, separate_metadata: bool
 ) -> None:
     router: Final = _capped_session_router({**LATENCY_SESSION, "session_affinity_repin_on_failover": repin})
-    first: Final = await _session_turn(router, router_successes, SESSION_GROUP, {})
-    second: Final = await _session_turn(router, router_successes, SESSION_GROUP, {})
+    provider_metadata: Final = {"customer_id": "customer-123"}
+    request: Final = (
+        {"metadata": provider_metadata, "litellm_metadata": {"session_id": "capped-session"}}
+        if separate_metadata
+        else {}
+    )
+    first: Final = await _session_turn(router, router_successes, SESSION_GROUP, request)
+    second: Final = await _session_turn(router, router_successes, SESSION_GROUP, request)
     assert {first, second} == {"A", "B"}
+    assert provider_metadata == {"customer_id": "customer-123"}
 
     latency_clock.advance(timedelta(minutes=1))
 
-    assert await _session_turn(router, router_successes, SESSION_GROUP, {}) == (second if repin else first)
+    assert await _session_turn(router, router_successes, SESSION_GROUP, request) == (second if repin else first)
+    assert provider_metadata == {"customer_id": "customer-123"}
 
 
 @pytest.mark.asyncio
