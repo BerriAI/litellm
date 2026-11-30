@@ -53,6 +53,11 @@ pub(super) const HEAD: &[fn(&Admit, &Parts) -> Option<Reason>] = &[
     head::forwarded_for,
     head::headers,
 ];
+/// A scrape of `/metrics` reads no caller and no body here, since the metrics app checks its
+/// allowlists and credential itself: in front of Python it goes to Python, and standalone it is
+/// put to the config and to the address its allowlist reads.
+pub(super) const SCRAPE: &[fn(&Admit, &Parts) -> Option<Reason>] =
+    &[head::scrape, config::settings, head::scrape_forwarded_for];
 pub(super) const CALLER: &[CallerCheck] = &[caller::caller, |admit, _, authentication| {
     caller::budgets(admit, authentication)
 }];

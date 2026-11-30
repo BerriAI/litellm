@@ -67,6 +67,8 @@ struct ResponseHeaders {
 /// What the response to a call that ended on an error tells of how it ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ErrorResponse {
+    /// The status the call is answered with.
+    pub status: u16,
     /// The error was raised inside the route's handler, past the checks the proxy makes before
     /// it, so its response carries the proxy's error headers.
     pub in_handler: bool,

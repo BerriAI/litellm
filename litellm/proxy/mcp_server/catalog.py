@@ -1012,7 +1012,6 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
         {key: dict(value) for key, value in (context.mcp_server_auth_headers or {}).items()},
         dict(context.oauth2_headers or {}),
         {key.lower(): value for key, value in headers.items() if key.lower() in credential_names},
-        context.client_ip,
         context.protocol_version,
         context.mcp_proxy_mode,
     )
