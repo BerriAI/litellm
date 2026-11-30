@@ -24,12 +24,13 @@ describe("request run rate", () => {
   it("uses all 90 days if activity predates the window even when its first days are idle", () => {
     const rows = [{ date: "2024-04-09", successful_requests: 80, failed_requests: 10 }];
 
-    expect(projectRunRate(rows, window, true)).toEqual({
+    const expected = {
       days: 90,
       total: 90,
       dailyAverage: 1,
       annualRequests: 365,
-    });
+    };
+    expect(projectRunRate(rows, window, true)).toEqual(expected);
   });
 
   it("counts missing dates after the first record as zero and projects from the shorter period", () => {
@@ -47,11 +48,12 @@ describe("request run rate", () => {
   });
 
   it("projects zero when the full window was idle but earlier requests exist", () => {
-    expect(projectRunRate([], window, true)).toEqual({
+    const expected = {
       days: 90,
       total: 0,
       dailyAverage: 0,
       annualRequests: 0,
-    });
+    };
+    expect(projectRunRate([], window, true)).toEqual(expected);
   });
 });
