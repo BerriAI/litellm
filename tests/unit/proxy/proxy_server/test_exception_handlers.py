@@ -826,6 +826,18 @@ async def test_otel_unhandled_exception_handler_answers_a_timed_out_db_call_with
     assert json.loads(response.body) == _DB_OUTAGE_503_BODY
 
 
+@pytest.mark.asyncio
+async def test_otel_unhandled_exception_handler_answers_a_stalled_db_lookup_with_503_no_db_connection():
+    from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+
+    response = await otel_unhandled_exception_handler(
+        request=_make_request(path="/v2/team/list"), exc=DBLookupDeadlineExceeded("team", 5.0)
+    )
+
+    assert response.status_code == 503
+    assert json.loads(response.body) == _DB_OUTAGE_503_BODY
+
+
 async def _raised_by_provider_http(error: Exception) -> Exception:
     def fail(request: httpx.Request) -> httpx.Response:
         raise error

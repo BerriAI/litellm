@@ -22,7 +22,7 @@ from litellm.secret_managers.main import str_to_bool
 # Real exception chains are a few links deep; the cap also makes the walk cycle-safe.
 _MAX_EXCEPTION_CHAIN_DEPTH: Final = 20
 
-_DATABASE_CLIENT_MODULE_PREFIXES: Final = ("prisma.", "asyncpg.")
+_DATABASE_CLIENT_MODULE_PREFIXES: Final = ("prisma.", "asyncpg.", "litellm.repositories.")
 _TRANSPORT_ERROR_TYPES_SHARED_WITH_OTHER_HOSTS: Final = (OSError, asyncio.TimeoutError, *DB_CONNECTION_ERROR_TYPES)
 
 _TRANSIENT_DB_UNAVAILABLE_MESSAGE: Final = (
@@ -93,7 +93,7 @@ def _raised_by_database_client(e: BaseException) -> bool:
 def _is_database_outage(e: Exception) -> bool:
     if not PrismaDBExceptionHandler.is_database_service_unavailable_error(e):
         return False
-    if not isinstance(e, _TRANSPORT_ERROR_TYPES_SHARED_WITH_OTHER_HOSTS):
+    if isinstance(e, DBLookupDeadlineExceeded) or not isinstance(e, _TRANSPORT_ERROR_TYPES_SHARED_WITH_OTHER_HOSTS):
         return True
     return any(
         _raised_by_database_client(link)
