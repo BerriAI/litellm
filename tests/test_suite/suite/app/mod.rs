@@ -24,7 +24,7 @@ mod kek_rotation;
 mod key_storage;
 mod keys;
 mod license;
-mod mcp;
+pub(crate) mod mcp;
 mod models;
 mod p4_ports;
 mod retention;

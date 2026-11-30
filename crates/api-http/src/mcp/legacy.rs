@@ -1,0 +1,274 @@
+//! The 2024-11-05 HTTP+SSE transport (design §8.10.5): `GET /mcp/sse` opens a stream whose first
+//! event names the message endpoint, `POST /mcp/sse/messages?session_id=` feeds the session, and
+//! the answers arrive on the stream.
+//!
+//! The protocol service of a session runs on the instance that holds its SSE connection, so a
+//! message that reaches another instance finds no session and is answered 404: the client has to
+//! reconnect. That is inherent to the transport (appendix A). The endpoint a client is told to
+//! post to is a path on the origin that served the stream, never an absolute URL.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{RawQuery, State};
+use axum::response::Response;
+use axum::routing::{get, post};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use http::{HeaderValue, Request, StatusCode};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
+use litellm_app::mcp::session::{McpFlows, session_origin};
+use litellm_domain::mcp::session::{DEFAULT_PER_OWNER_SESSIONS, OwnerFp, RouteScope};
+use rand::RngCore;
+use rmcp::model::{ClientJsonRpcMessage, GetExtensions, ServerJsonRpcMessage};
+use rmcp::service::{RoleServer, serve_server_with_ct};
+use rmcp::transport::Transport;
+use tokio::sync::mpsc;
+
+use super::handler::GatewayHandler;
+use super::routes::{McpHttp, admit, refusal};
+use crate::session::{form_pairs, only};
+
+const ENDPOINT_PATH: &str = "/mcp/sse/messages";
+const STREAM_BUFFER: usize = 64;
+const SESSION_BUFFER: usize = 64;
+const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+const REMOVED_VERSION: &str = "2026-07-28";
+
+struct LegacySession {
+    owner: OwnerFp,
+    to_service: mpsc::Sender<ClientJsonRpcMessage>,
+}
+
+/// The SSE sessions this instance holds.
+#[derive(Default)]
+pub struct LegacySessions {
+    sessions: Mutex<HashMap<String, LegacySession>>,
+}
+
+impl LegacySessions {
+    fn insert(&self, id: String, session: LegacySession) -> bool {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = sessions
+            .values()
+            .filter(|held| held.owner == session.owner)
+            .count();
+        let cap = usize::try_from(DEFAULT_PER_OWNER_SESSIONS).unwrap_or(usize::MAX);
+        if held >= cap {
+            return false;
+        }
+        sessions.insert(id, session);
+        true
+    }
+
+    fn remove(&self, id: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+    }
+
+    /// The channel of a session the caller owns; a session of someone else is as absent as an
+    /// unknown one.
+    fn sender_of(&self, id: &str, owner: &OwnerFp) -> Option<mpsc::Sender<ClientJsonRpcMessage>> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions
+            .get(id)
+            .filter(|session| &session.owner == owner)
+            .map(|session| session.to_service.clone())
+    }
+}
+
+pub fn routes<F: McpFlows>(state: Arc<McpHttp<F>>) -> Router {
+    Router::new()
+        .route("/mcp/sse", get(open::<F>))
+        .route("/mcp/sse/", get(open::<F>))
+        .route("/mcp/sse/messages", post(message::<F>))
+        .route("/mcp/sse/messages/", post(message::<F>))
+        .with_state(state)
+}
+
+/// The server half of a session as an rmcp transport.
+struct ChannelTransport {
+    out: mpsc::Sender<ServerJsonRpcMessage>,
+    inbound: mpsc::Receiver<ClientJsonRpcMessage>,
+}
+
+impl Transport<RoleServer> for ChannelTransport {
+    type Error = io::Error;
+
+    fn send(
+        &mut self,
+        item: ServerJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), io::Error>> + Send + 'static {
+        let out = self.out.clone();
+        async move {
+            out.send(item)
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    fn receive(&mut self) -> impl Future<Output = Option<ClientJsonRpcMessage>> + Send {
+        self.inbound.recv()
+    }
+
+    async fn close(&mut self) -> Result<(), io::Error> {
+        self.inbound.close();
+        Ok(())
+    }
+}
+
+fn session_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex_encode(&bytes)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn removed_version(parts: &http::request::Parts) -> bool {
+    parts
+        .headers
+        .get(PROTOCOL_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        == Some(REMOVED_VERSION)
+}
+
+fn frame(event: &str, data: &str) -> Bytes {
+    Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
+}
+
+async fn open<F: McpFlows>(State(st): State<Arc<McpHttp<F>>>, request: Request<Body>) -> Response {
+    let (mut parts, _) = request.into_parts();
+    if removed_version(&parts) {
+        return refusal(StatusCode::BAD_REQUEST, "unsupported_protocol_version");
+    }
+    let (authenticated, client_ip) = match admit(&st, &mut parts, &RouteScope::Aggregate).await {
+        Ok(admitted) => admitted,
+        Err(response) => return *response,
+    };
+    let Some(origin) = session_origin(
+        &authenticated.principal,
+        &authenticated.scope,
+        client_ip,
+        None,
+    ) else {
+        return refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    };
+    let id = session_id();
+    let (to_service, inbound) = mpsc::channel(SESSION_BUFFER);
+    let (out, outbound) = mpsc::channel(STREAM_BUFFER);
+    let cancel = st.config.shutdown.child_token();
+    let session = LegacySession {
+        owner: origin.owner_fp,
+        to_service,
+    };
+    if !st.legacy.insert(id.clone(), session) {
+        return refusal(StatusCode::TOO_MANY_REQUESTS, "session_cap");
+    }
+    let handler = GatewayHandler::new(st.flows.clone(), st.config.protocol.clone());
+    let sessions = st.clone();
+    let session_cancel = cancel.clone();
+    let sid = id.clone();
+    tokio::spawn(async move {
+        let transport = ChannelTransport { out, inbound };
+        match serve_server_with_ct(handler, transport, session_cancel).await {
+            Ok(running) => {
+                if let Err(error) = running.waiting().await {
+                    tracing::warn!(%error, "mcp_legacy_session_ended_abnormally");
+                }
+            }
+            Err(error) => tracing::debug!(%error, "mcp_legacy_session_not_initialized"),
+        }
+        sessions.legacy.remove(&sid);
+    });
+    let guard = cancel.drop_guard();
+    let endpoint = format!("{ENDPOINT_PATH}?session_id={id}");
+    let stream = futures_util::stream::once(async move { frame("endpoint", &endpoint) })
+        .chain(
+            futures_util::stream::unfold(outbound, |mut outbound| async move {
+                outbound.recv().await.map(|message| (message, outbound))
+            })
+            .filter_map(|message| async move {
+                serde_json::to_string(&message)
+                    .ok()
+                    .map(|data| frame("message", &data))
+            }),
+        )
+        .map(move |bytes| {
+            let _held = &guard;
+            Ok::<Bytes, Infallible>(bytes)
+        });
+    let mut response = Response::new(Body::from_stream(stream));
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+async fn message<F: McpFlows>(
+    State(st): State<Arc<McpHttp<F>>>,
+    RawQuery(query): RawQuery,
+    request: Request<Body>,
+) -> Response {
+    let (mut parts, body) = request.into_parts();
+    if removed_version(&parts) {
+        return refusal(StatusCode::BAD_REQUEST, "unsupported_protocol_version");
+    }
+    let (authenticated, client_ip) = match admit(&st, &mut parts, &RouteScope::Aggregate).await {
+        Ok(admitted) => admitted,
+        Err(response) => return *response,
+    };
+    let Some(origin) = session_origin(
+        &authenticated.principal,
+        &authenticated.scope,
+        client_ip,
+        None,
+    ) else {
+        return refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    };
+    let pairs = form_pairs(query.as_deref().unwrap_or("").as_bytes());
+    let Some(sender) =
+        only(&pairs, "session_id").and_then(|id| st.legacy.sender_of(id, &origin.owner_fp))
+    else {
+        return refusal(StatusCode::NOT_FOUND, "session_not_found");
+    };
+    let bytes = match Limited::new(body, st.config.limits.max_message_bytes)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => {
+            return refusal(StatusCode::PAYLOAD_TOO_LARGE, "message_too_large");
+        }
+        Err(_) => return refusal(StatusCode::BAD_REQUEST, "unreadable_body"),
+    };
+    let Ok(mut message) = serde_json::from_slice::<ClientJsonRpcMessage>(&bytes) else {
+        return refusal(StatusCode::BAD_REQUEST, "invalid_message");
+    };
+    parts.extensions.insert(origin);
+    parts.extensions.insert(authenticated);
+    match &mut message {
+        ClientJsonRpcMessage::Request(request) => {
+            request.request.extensions_mut().insert(parts);
+        }
+        ClientJsonRpcMessage::Notification(notification) => {
+            notification.notification.extensions_mut().insert(parts);
+        }
+        _ => {}
+    }
+    if sender.send(message).await.is_err() {
+        return refusal(StatusCode::NOT_FOUND, "session_not_found");
+    }
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::ACCEPTED;
+    response
+}

@@ -448,6 +448,26 @@ async fn start(
         pdf_worker_cpu_seconds = cfg.rag.pdf_worker_cpu_seconds,
         "pdf_extraction_configured"
     );
+    tracing::info!(
+        allowed_hosts = cfg.mcp.allowed_hosts.len(),
+        allowed_origins = cfg.mcp.allowed_origins.len(),
+        protocol_versions = cfg.mcp.protocol_versions.len(),
+        session_idle_timeout_secs = cfg.mcp.session_idle_timeout.as_secs(),
+        per_owner_session_cap = cfg.mcp.per_owner_session_cap,
+        replay_window_secs = cfg.mcp.replay_window_secs,
+        replay_max_events = cfg.mcp.replay_max_events,
+        internal_cidrs = cfg.mcp.internal_cidrs.len(),
+        allowed_clients = cfg.mcp.allowed_clients.len(),
+        user_management_mode = cfg.mcp.user_management_mode,
+        public_registry = cfg.mcp.public_registry.enabled,
+        tool_prefix_separator = cfg.mcp.tool_prefix_separator,
+        use_short_prefix = cfg.mcp.use_short_prefix,
+        max_message_bytes = cfg.mcp.max_message_bytes,
+        max_sse_event_bytes = cfg.mcp.max_sse_event_bytes,
+        page_cap = cfg.mcp.page_cap,
+        bridge_max_rounds = cfg.mcp.bridge_max_rounds,
+        "mcp_configured"
+    );
     report_legacy_otel_variables();
     life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;
@@ -722,10 +742,7 @@ async fn start(
             readiness.handle.clone(),
             serving,
             search_routes,
-            identity
-                .surfaces()
-                .merge(p8.surfaces())
-                .merge(admin_routes),
+            identity.surfaces().merge(p8.surfaces()).merge(admin_routes),
         )
         .await?,
     );

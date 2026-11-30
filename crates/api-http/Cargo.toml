@@ -36,3 +36,5 @@ cookie.workspace = true
 tungstenite.workspace = true
 multer.workspace = true
 sha2.workspace = true
+rmcp.workspace = true
+rand.workspace = true

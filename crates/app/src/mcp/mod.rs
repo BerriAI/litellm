@@ -11,6 +11,7 @@ pub mod sandbox_instances;
 pub mod settings;
 pub mod round;
 pub mod server_credentials;
+pub mod session;
 pub mod stdio_specs;
 
 use std::collections::{BTreeMap, HashSet};
