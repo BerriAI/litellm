@@ -2,7 +2,7 @@ mod common_utils;
 mod constants;
 mod encoding;
 mod handler;
-mod host_answer;
+mod host_responder;
 mod host_services;
 mod interrupted;
 mod pre_request;
@@ -30,7 +30,7 @@ use crate::common_utils::messages_provider;
 
 pub use common_utils::merge_messages_header_sources;
 pub use encoding::DecodingError;
-pub use host_answer::HostAnswer;
+pub use host_responder::HostResponder;
 pub use host_services::{
     CacheCall, MessagesHostCall, MessagesHostServices, SafeguardsCall, Sent, SentBody,
     TransportCall,
@@ -61,7 +61,7 @@ pub struct MessagesRoute {
     transport: Option<Arc<dyn Transport>>,
     pre_request_hooks: Option<Arc<dyn PreRequestHooks>>,
     safeguards: Option<Arc<dyn Safeguards>>,
-    host_answer: Option<Arc<dyn HostAnswer>>,
+    host_responder: Option<Arc<dyn HostResponder>>,
     pricing: Option<Arc<dyn Pricing>>,
     host_services: MessagesHostServices,
 }
@@ -82,7 +82,7 @@ impl MessagesRoute {
             transport: None,
             pre_request_hooks: None,
             safeguards: None,
-            host_answer: None,
+            host_responder: None,
             pricing: None,
             host_services: MessagesHostServices::default(),
         }
@@ -132,9 +132,9 @@ impl MessagesRoute {
     }
 
     #[must_use]
-    pub fn with_host_answer(self, host_answer: Arc<dyn HostAnswer>) -> Self {
+    pub fn with_host_responder(self, host_responder: Arc<dyn HostResponder>) -> Self {
         Self {
-            host_answer: Some(host_answer),
+            host_responder: Some(host_responder),
             ..self
         }
     }
@@ -209,13 +209,13 @@ impl MessagesRoute {
             {
                 return Ok(output);
             }
-            if let Some(host_answer) = self
-                .host_answer
+            if let Some(host_responder) = self
+                .host_responder
                 .as_deref()
                 .filter(|_| call.shaping.settings.intercepted)
-                && host_answer.intercept(requested_stream).await?
+                && host_responder.intercept(requested_stream).await?
             {
-                return handler::deliver_answer(self, config, model, requested_stream, &context)
+                return handler::deliver_response(self, config, model, requested_stream, &context)
                     .await;
             }
             if let Some(mock) = call.shaping.settings.mock_response {
@@ -223,13 +223,21 @@ impl MessagesRoute {
                     handler::mocked(self, config, model, &context, mock, requested_stream).await,
                 );
             }
-            if let Some(host_answer) = self
-                .host_answer
+            if let Some(host_responder) = self
+                .host_responder
                 .as_deref()
                 .filter(|_| call.shaping.settings.mcp_gateway)
             {
                 let stream = call.body.params.streams();
-                return handler::answered(self, host_answer, config, model, stream, &context).await;
+                return handler::respond_through_host(
+                    self,
+                    host_responder,
+                    config,
+                    model,
+                    stream,
+                    &context,
+                )
+                .await;
             }
             let secrets = self.secrets.resolve(config.config().secret_names()).await?;
             handler::execute(self, config, model, call, secrets, client_streams, &context)

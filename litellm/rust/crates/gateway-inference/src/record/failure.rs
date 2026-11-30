@@ -93,13 +93,13 @@ impl CallFailure {
     }
 
     /// The exception `anthropic_error_frame_exception` makes of a stream's `error` event, whose
-    /// `data` is `answer` and whose type answers with `status`: what `exception_type` maps an
+    /// data is `data` and whose type answers with `status`: what `exception_type` maps an
     /// Anthropic answer of that status to, its body the frame `json.dumps` writes again, raised
     /// with no traceback.
-    pub(crate) fn error_event(status: u16, answer: &str) -> Self {
+    pub(crate) fn error_event(status: u16, data: &str) -> Self {
         let original = OriginalException::Http {
             status,
-            body: error_frame_body(answer),
+            body: error_frame_body(data),
             headers: Vec::new(),
         };
         let raised = Raised {
@@ -194,14 +194,14 @@ impl Raised {
 }
 
 /// `json.dumps({"type": "error", "error": {"type": error_type, "message": message}})` of the
-/// event `parse_anthropic_error_event` reads `answer` as, its message the type when it has none.
-fn error_frame_body(answer: &str) -> String {
-    let event: serde_json::Value = serde_json::from_str(answer).unwrap_or_default();
+/// event `parse_anthropic_error_event` reads `data` as, its message the type when it has none.
+fn error_frame_body(data: &str) -> String {
+    let event: serde_json::Value = serde_json::from_str(data).unwrap_or_default();
     let Some(error_type) = event
         .pointer("/error/type")
         .and_then(serde_json::Value::as_str)
     else {
-        return answer.to_owned();
+        return data.to_owned();
     };
     let message = event
         .pointer("/error/message")
@@ -218,7 +218,7 @@ fn error_frame_body(answer: &str) -> String {
             ]),
         ),
     ]);
-    litellm_python_compat::json::dumps(&frame).unwrap_or_else(|_| answer.to_owned())
+    litellm_python_compat::json::dumps(&frame).unwrap_or_else(|_| data.to_owned())
 }
 
 /// `ProxyErrorTypes.get_model_access_error_type_for_object` for the list that refused.

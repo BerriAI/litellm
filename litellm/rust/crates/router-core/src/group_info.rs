@@ -144,8 +144,8 @@ fn first_set(
     Ok(None)
 }
 
-fn object(answer: Value, kind: &str) -> Result<Map<String, Value>, Error> {
-    match answer {
+fn object(looked_up: Value, kind: &str) -> Result<Map<String, Value>, Error> {
+    match looked_up {
         Value::Object(map) => Ok(map),
         _ => Err(malformed(kind)),
     }

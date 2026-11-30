@@ -1415,7 +1415,7 @@ impl PythonHostCalls<Messages> for MessagesPythonHost {
             }
             MessagesHostCall::PreRequest(reply) => self.begin_pre_request(py, reply).map(Some),
             MessagesHostCall::Safeguards(op) => self.safeguards.begin(py, op).map(Some),
-            MessagesHostCall::Answer { stream, reply } => self.begin_answer(py, stream, reply),
+            MessagesHostCall::Respond { stream, reply } => self.begin_answer(py, stream, reply),
             MessagesHostCall::Intercept { stream, reply } => {
                 self.begin_intercept(py, stream, reply)
             }

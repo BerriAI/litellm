@@ -65,7 +65,7 @@ impl<A: RouteAttempt> RouterHost for NativeRouterHost<'_, A> {
         _ctx: &RoutingContext<'_>,
         _candidates: Vec<Arc<Deployment>>,
     ) -> Result<Vec<Arc<Deployment>>, litellm_router_core::Error> {
-        Err(ConfigError::Unanswered {
+        Err(ConfigError::NoResponse {
             step: "a selection stage",
         }
         .into())

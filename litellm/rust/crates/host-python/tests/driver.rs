@@ -41,7 +41,7 @@ fn observed(capacity: usize) -> (CallOptions, impl FnMut() -> Vec<CallEvent>) {
 }
 
 #[rstest]
-#[case::success(OpScript::AwaitAnswer)]
+#[case::success(OpScript::AwaitResponse)]
 #[case::failure(OpScript::AwaitFailure)]
 fn asynchronous_host_operations_resume_the_same_machine(
     #[from(interpreter)] _python: Interpreter,
@@ -55,7 +55,7 @@ fn asynchronous_host_operations_resume_the_same_machine(
         });
         let (result, log) = run_scripted(py, machine, op, HookScript::Plain, true);
         match op {
-            OpScript::AwaitAnswer => {
+            OpScript::AwaitResponse => {
                 assert_eq!(result.unwrap().extract::<String>(py).unwrap(), "awaited")
             }
             OpScript::AwaitFailure => {
@@ -89,7 +89,7 @@ fn composed_hooks_share_prepared_arguments_and_one_execution(
             run_call(
                 py,
                 move |_, _, request| Ok(success_machine()(request)),
-                binding(&log, OpScript::Answer),
+                binding(&log, OpScript::Respond),
                 chain,
                 PyDict::new(py).unbind(),
                 call_options(asynchronous),
@@ -136,7 +136,7 @@ fn observation_delivery_preserves_callback_order_and_response(
         let (expected, expected_log) = run_scripted(
             py,
             success_machine(),
-            OpScript::Answer,
+            OpScript::Respond,
             HookScript::ReplaceResponse,
             asynchronous,
         );
@@ -148,7 +148,7 @@ fn observation_delivery_preserves_callback_order_and_response(
         let (actual, actual_log) = run_composed(
             py,
             success_machine(),
-            binding(&log, OpScript::Answer),
+            binding(&log, OpScript::Respond),
             hooks(&log, HookScript::ReplaceResponse),
             std::convert::identity,
             CallOptions {
@@ -198,7 +198,7 @@ fn a_terminal_hook_failure_is_reported_once_and_never_replays_callbacks(
         let (result, log) = run_composed(
             py,
             success_machine(),
-            binding(&log, OpScript::Answer),
+            binding(&log, OpScript::Respond),
             hooks(&log, script),
             std::convert::identity,
             CallOptions {
@@ -247,7 +247,7 @@ fn a_terminal_hook_failure_is_reported_once_and_never_replays_callbacks(
 }
 
 #[rstest]
-#[case::preparation(HookScript::FailBegin, OpScript::Answer)]
+#[case::preparation(HookScript::FailBegin, OpScript::Respond)]
 #[case::native_decode(HookScript::Plain, OpScript::RejectRequestNatively)]
 #[case::python_decode(HookScript::Plain, OpScript::RaiseRequestPython)]
 fn startup_failures_release_the_factory_without_constructing_a_machine(
@@ -299,7 +299,7 @@ fn success_runs_every_step_in_order_and_returns_the_public_response(
         let (result, log) = run_scripted(
             py,
             success_machine(),
-            OpScript::Answer,
+            OpScript::Respond,
             HookScript::Plain,
             asynchronous,
         );
@@ -563,7 +563,7 @@ struct Classification {
 #[rstest]
 #[case::provider_failure(Classification {
     provider_fails: true,
-    op: OpScript::Answer,
+    op: OpScript::Respond,
     classifier_fails: false,
     message: "classified: provider exploded",
     native_context: None,
@@ -587,7 +587,7 @@ struct Classification {
 })]
 #[case::failing_classifier(Classification {
     provider_fails: true,
-    op: OpScript::Answer,
+    op: OpScript::Respond,
     classifier_fails: true,
     message: "classifier failed",
     native_context: Some("provider exploded"),
@@ -659,7 +659,7 @@ fn begin_failures_are_host_failures_without_provider_mapping(
         let (result, log) = run_scripted(
             py,
             success_machine(),
-            OpScript::Answer,
+            OpScript::Respond,
             HookScript::FailBegin,
             false,
         );
@@ -728,7 +728,7 @@ fn resource_setup_uses_prepared_arguments_and_failures_are_terminal(
                     }
                     Ok(success_machine()(request))
                 },
-                binding(&log, OpScript::Answer),
+                binding(&log, OpScript::Respond),
                 HookChain::new()
                     .with(hooks(&log, HookScript::RewriteArguments))
                     .with(ArgumentPolicy::Inherit),
@@ -794,7 +794,7 @@ fn closing_an_unstarted_call_never_initializes_resources(
                     setup_log.push("setup");
                     Ok(success_machine()(request))
                 },
-                binding(&log, OpScript::Answer),
+                binding(&log, OpScript::Respond),
                 hooks(&log, HookScript::Plain),
                 PyDict::new(py).unbind(),
                 call_options(true),
@@ -820,7 +820,7 @@ fn an_argument_policy_rejection_is_the_callers_error_and_the_machine_never_start
         let (result, log) = run_composed(
             py,
             success_machine(),
-            binding(&log, OpScript::Answer),
+            binding(&log, OpScript::Respond),
             hooks(&log, HookScript::Plain),
             |hooks| {
                 HookChain::new()
@@ -853,7 +853,7 @@ fn the_host_projects_from_the_keyword_view_the_argument_policy_rewrote(
         let (result, _) = run_composed(
             py,
             success_machine(),
-            binding(&log, OpScript::Answer),
+            binding(&log, OpScript::Respond),
             hooks(&log, HookScript::Plain),
             |hooks| HookChain::new().with(hooks).with(ArgumentPolicy::Inherit),
             call_options(asynchronous),
@@ -874,7 +874,7 @@ fn a_failure_while_finalizing_fails_the_call_instead_of_succeeding(
         let (result, log) = run_scripted(
             py,
             success_machine(),
-            OpScript::Answer,
+            OpScript::Respond,
             HookScript::FailAfterSuccess,
             asynchronous,
         );

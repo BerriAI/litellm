@@ -175,7 +175,7 @@ impl NativeSpendCounters {
         let lost = if increment_if_lost {
             LostSeed::Increment
         } else {
-            LostSeed::Answer
+            LostSeed::ReturnSeed
         };
         redis_async(py, "async_set_cache", kind_error, async move {
             store.seed(&counter.0, spend.0, lost).await.map(PyNumber)

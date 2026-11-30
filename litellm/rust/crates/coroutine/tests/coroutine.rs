@@ -119,7 +119,7 @@ async fn resuming_before_the_reply_is_settled_is_refused_and_keeps_the_yield_wai
 
     assert_eq!(
         coroutine.resume().await.unwrap_err(),
-        ResumeError::Unanswered
+        ResumeError::NoResponse
     );
 
     reply.send("real");
@@ -245,12 +245,12 @@ async fn a_co_that_escaped_the_body_is_abandoned_once_the_coroutine_ends(#[case]
 #[case::dropped(false)]
 #[tokio::test]
 async fn a_detached_reply_settles_its_answer(#[case] send: bool) {
-    let (reply, answer) = reply::<u32>();
+    let (reply, pending) = reply::<u32>();
     if send {
         reply.send(5);
     } else {
         drop(reply);
     }
 
-    assert_eq!(answer.await, if send { Ok(5) } else { Err(Abandoned) });
+    assert_eq!(pending.await, if send { Ok(5) } else { Err(Abandoned) });
 }

@@ -120,7 +120,7 @@ async fn cost_entry(
     .await?
     {
         Value::Null => Ok(None),
-        Value::Object(mut answer) => Ok(Some(answer.remove("entry").unwrap_or(Value::Null))),
+        Value::Object(mut looked_up) => Ok(Some(looked_up.remove("entry").unwrap_or(Value::Null))),
         _ => Err(malformed("cost_entry")),
     }
 }
@@ -153,7 +153,7 @@ async fn exact_base_model_max_input_tokens(
     host: &impl RegistryHost,
     base_model: &str,
 ) -> Result<Option<Value>, Error> {
-    let answer = lookup(
+    let looked_up = lookup(
         host,
         ModelInfoLookup::ModelInfo {
             model: Value::String(base_model.to_owned()),
@@ -162,15 +162,15 @@ async fn exact_base_model_max_input_tokens(
         },
     )
     .await?;
-    let Value::Object(mut answer) = answer else {
+    let Value::Object(mut looked_up) = looked_up else {
         return Ok(None);
     };
-    if answer.get("failed") == Some(&Value::Bool(true))
-        || answer.get("generalized") == Some(&Value::Bool(true))
+    if looked_up.get("failed") == Some(&Value::Bool(true))
+        || looked_up.get("generalized") == Some(&Value::Bool(true))
     {
         return Ok(None);
     }
-    let Some(Value::Object(row)) = answer.remove("row") else {
+    let Some(Value::Object(row)) = looked_up.remove("row") else {
         return Ok(None);
     };
     Ok(row
