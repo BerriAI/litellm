@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     drops_unsupported_params,
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import defs_unpacked
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.cohere import CohereV2ChatResponse
@@ -83,9 +84,8 @@ _SCHEMA_KEYWORDS_HOLDING_NAMED_SCHEMAS: Final = frozenset(
     {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
 )
 _SCHEMA_KEYWORDS_HOLDING_DATA: Final = frozenset({"const", "default", "enum", "examples"})
+_DEFINITION_KEYWORDS: Final = frozenset({"$defs", "definitions"})
 _PATTERN_SYNTAX_COHERE_REJECTS: Final = ("(?=", "(?!", "(?<=", "(?<!")
-_EVERY_TOOL_STRICT: Final = frozenset({True})
-_SOME_TOOLS_STRICT: Final = frozenset({True, False})
 _COHERE_PROVIDERS: Final = ("cohere_chat", "cohere")
 _SCHEMA_DEPTH_CHECKED: Final = 64
 _REQUEST_BODY: Final = TypeAdapter(dict[str, object])
@@ -125,8 +125,8 @@ def _is_strict(tool: object) -> bool:
     return _strict_flag(tool) is True
 
 
-def _tool_strictness(tools: object) -> frozenset[bool]:
-    return frozenset(_is_strict(tool) for tool in as_object_list(tools) or ())
+def _any_tool_strict(tools: object) -> bool:
+    return any(_is_strict(tool) for tool in as_object_list(tools) or ())
 
 
 def _strict_flag_rejection(tool: object) -> str | None:
@@ -145,21 +145,56 @@ def _strict_tool_schema_rejection(tool: object) -> str | None:
 
 def _sends_strict_tools(tools: Sequence[object], caller_strict_tools: object) -> bool:
     if caller_strict_tools is _NOT_SET:
-        return _tool_strictness(tools) == _EVERY_TOOL_STRICT
+        return _any_tool_strict(tools)
     return caller_strict_tools is True
 
 
-def _strict_rejections(tools: Sequence[object], caller_strict_tools: object) -> Iterator[str | None]:
-    yield from (_strict_flag_rejection(tool) for tool in tools)
-    if caller_strict_tools is _NOT_SET and _tool_strictness(tools) == _SOME_TOOLS_STRICT:
-        yield "Cohere applies strict to every tool or to none, so it cannot take strict on only some tools."
-    if _sends_strict_tools(tools, caller_strict_tools):
-        yield from (_strict_tool_schema_rejection(tool) for tool in tools)
+def _with_definitions_inlined(tool: object) -> object:
+    fields: Final = as_str_mapping(tool)
+    function: Final = _function_fields(tool)
+    parameters: Final = as_str_mapping((function or _NOTHING).get("parameters"))
+    if fields is None or function is None or parameters is None:
+        return tool
+    if not parameters.keys() & _DEFINITION_KEYWORDS:
+        return tool
+    try:
+        inlined: Final = defs_unpacked(parameters, keep_ref_siblings=True)
+    except ValueError:
+        return tool
+    return {**fields, "function": {**function, "parameters": inlined}}
 
 
-def _strict_rejection(tools: object, caller_strict_tools: object) -> str | None:
-    reasons: Final = _strict_rejections(as_object_list(tools) or (), caller_strict_tools)
-    return next((reason for reason in reasons if reason is not None), None)
+def _strict_tools_rejection(strict_tools: object) -> str | None:
+    if strict_tools is _NOT_SET or strict_tools is None or isinstance(strict_tools, bool):
+        return None
+    return f"Cohere's strict_tools takes true or false, got {reprlib.repr(strict_tools)}."
+
+
+def _strict_schema_param(caller_strict_tools: object) -> str:
+    return "strict" if caller_strict_tools is _NOT_SET else "strict_tools"
+
+
+def _checked_tool_rejection(tool: object, caller_strict_tools: object) -> str | None:
+    reason: Final = _strict_tool_schema_rejection(tool)
+    if reason is None or caller_strict_tools is not _NOT_SET or _is_strict(tool):
+        return reason
+    return f"Cohere applies strict to every tool or to none, so a tool without strict is held to it too. {reason}"
+
+
+def _strict_reasons(
+    tools: Sequence[object], checked_tools: Sequence[object], strict_tools: object, caller_strict_tools: object
+) -> Iterator[tuple[str, str | None]]:
+    yield "strict_tools", _strict_tools_rejection(strict_tools)
+    yield from (("strict", _strict_flag_rejection(tool)) for tool in tools)
+    schema_param: Final = _strict_schema_param(caller_strict_tools)
+    yield from ((schema_param, _checked_tool_rejection(tool, caller_strict_tools)) for tool in checked_tools)
+
+
+def _strict_rejections(
+    tools: Sequence[object], checked_tools: Sequence[object], strict_tools: object, caller_strict_tools: object
+) -> Mapping[str, str]:
+    reasons: Final = tuple(_strict_reasons(tools, checked_tools, strict_tools, caller_strict_tools))
+    return {param: reason for param, reason in reversed(reasons) if reason is not None}
 
 
 def _without_strict(tool: object) -> object:
@@ -174,7 +209,7 @@ def _cohere_tool_params(tools: object, derives_strict_tools: bool) -> Mapping[st
     listed: Final = as_object_list(tools)
     if listed is None:
         return _NOTHING
-    sends_strict_tools: Final = derives_strict_tools and _tool_strictness(listed) == _EVERY_TOOL_STRICT
+    sends_strict_tools: Final = derives_strict_tools and _any_tool_strict(listed)
     strict_tools: Final = {"strict_tools": True} if sends_strict_tools else _NOTHING
     return {"tools": [_without_strict(tool) for tool in listed], **strict_tools}
 
@@ -331,8 +366,8 @@ def _strict_tool_schema_node_rejection(fields: Mapping[str, object]) -> str | No
     keyword: Final = next((key for key in fields if key in _STRICT_TOOL_KEYWORDS_COHERE_REJECTS), None)
     if keyword is not None:
         return f"Cohere's strict tool schema does not support '{keyword}'."
-    if _is_anchored(fields.get("pattern")):
-        return "Cohere's strict tool schema does not support a pattern with ^ or $."
+    if _pattern_cohere_rejects(fields.get("pattern")):
+        return "Cohere's strict tool schema does not support a pattern with ^, $, or a lookaround."
     if "object" in (as_object_list(fields.get("type")) or ()):
         return "Cohere's strict tool schema does not support a type list that holds 'object'."
     if fields.get("type") == "object" and not fields.get("required"):
@@ -425,16 +460,23 @@ def _params_cohere_takes(
 ) -> dict[str, object]:
     model_ids: Final = _cohere_model_ids(model, litellm_params.get("base_model"))
     allowed: Final = _allowed_openai_params(litellm_params)
-    caller_strict_tools: Final = optional_params.get("strict_tools", _NOT_SET)
+    strict_tools: Final = optional_params.get("strict_tools", _NOT_SET)
+    caller_strict_tools: Final = strict_tools if isinstance(strict_tools, bool) else _NOT_SET
+    tools: Final = as_object_list(optional_params.get("tools"))
+    inlined_tools: Final = (
+        [_with_definitions_inlined(tool) for tool in tools]
+        if tools is not None and _sends_strict_tools(tools, caller_strict_tools)
+        else None
+    )
     reasons: Final = {
-        **{
-            param: _rejection(param, value, optional_params, model_ids)
-            for param, value in optional_params.items()
-            if param not in allowed
-        },
-        "strict": _strict_rejection(optional_params.get("tools"), caller_strict_tools),
+        param: _rejection(param, value, optional_params, model_ids)
+        for param, value in optional_params.items()
+        if param not in allowed
     }
-    rejected: Final = {param: reason for param, reason in reasons.items() if reason is not None}
+    rejected: Final = {
+        **{param: reason for param, reason in reasons.items() if reason is not None},
+        **_strict_rejections(tools or (), inlined_tools or (), strict_tools, caller_strict_tools),
+    }
     if rejected and not drops_unsupported_params(litellm_params.get("drop_params")):
         raise UnsupportedParamsError(
             message=(
@@ -451,14 +493,16 @@ def _params_cohere_takes(
             model_ids[0],
             reason,
         )
-    dropped: Final = frozenset((*rejected, "strict_tools")) if "strict" in rejected else frozenset(rejected)
+    dropped: Final = frozenset((*rejected, "strict_tools")) if strict_tools is None else frozenset(rejected)
     kept: Final = {
         param: value
         for param, value in optional_params.items()
         if param not in dropped and not _translated_to_thinking(param, value)
     }
+    sends_inlined_tools: Final = inlined_tools is not None and _strict_schema_param(caller_strict_tools) not in rejected
     derives_strict_tools: Final = caller_strict_tools is _NOT_SET and "strict" not in rejected
-    return {**kept, **_cohere_tool_params(kept.get("tools"), derives_strict_tools)}
+    sent_tools: Final = inlined_tools if sends_inlined_tools else kept.get("tools")
+    return {**kept, **_cohere_tool_params(sent_tools, derives_strict_tools)}
 
 
 class CohereV2ChatConfig(OpenAIGPTConfig):

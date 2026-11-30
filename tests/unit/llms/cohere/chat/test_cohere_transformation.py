@@ -877,7 +877,15 @@ def _city_tool(name: str, **strict: bool) -> Mapping[str, object]:
     return {"type": "function", "function": {"name": name, "parameters": CITY_PARAMETERS, **strict}}
 
 
-SOME_TOOLS_STRICT: Final = {"tools": [_city_tool("get_weather", strict=True), _city_tool("get_time")]}
+SOME_TOOLS_STRICT_WITH_A_SCHEMA_COHERE_REFUSES: Final = {
+    "tools": [
+        _city_tool("get_weather", strict=True),
+        {
+            "type": "function",
+            "function": {"name": "get_time", "parameters": _object_schema({"days": {"type": "integer", "minimum": 1}})},
+        },
+    ]
+}
 
 
 UNSUPPORTED_COHERE_V2_PARAMS: Final = [
@@ -994,7 +1002,30 @@ def test_cohere_v2_unsupported_param_is_dropped_with_drop_params(
     [
         pytest.param(NO_TOOL_CHOICE_MODEL, {"tools": [WEATHER_TOOL], "tool_choice": "none"}, "tool_choice", id="tool"),
         pytest.param(REASONING_MODEL, {"reasoning_effort": "extreme"}, "reasoning_effort", id="effort"),
-        pytest.param(TOOL_CHOICE_MODEL, SOME_TOOLS_STRICT, "strict", id="strict"),
+        pytest.param(TOOL_CHOICE_MODEL, SOME_TOOLS_STRICT_WITH_A_SCHEMA_COHERE_REFUSES, "strict", id="strict"),
+        pytest.param(
+            TOOL_CHOICE_MODEL,
+            {
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_time",
+                            "parameters": _object_schema({"days": {"type": "integer", "minimum": 1}}),
+                        },
+                    }
+                ],
+                "strict_tools": True,
+            },
+            "strict_tools",
+            id="callers-strict-tools-with-a-schema-cohere-refuses",
+        ),
+        pytest.param(
+            TOOL_CHOICE_MODEL,
+            {"tools": [WEATHER_TOOL], "strict_tools": "true"},
+            "strict_tools",
+            id="non-boolean-strict-tools",
+        ),
     ],
 )
 def test_cohere_v2_drop_params_warns_about_the_dropped_param(
@@ -1052,13 +1083,30 @@ def test_cohere_v2_tool_strict_becomes_strict_tools(
     assert body == _cohere_v2_body(TOOL_CHOICE_MODEL, cohere_fields)
 
 
-def test_cohere_v2_strict_on_only_some_tools_is_a_400_without_drop_params() -> None:
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("other_tool_strict", [{}, {"strict": False}], ids=["strict-omitted", "strict-false"])
+def test_cohere_v2_strict_on_only_some_tools_turns_strict_tools_on(
+    respx_mock: respx.MockRouter, other_tool_strict: Mapping[str, bool]
+) -> None:
+    body: Final = _cohere_v2_request_body(
+        respx_mock,
+        TOOL_CHOICE_MODEL,
+        {"tools": [_city_tool("get_weather", strict=True), _city_tool("get_time", **other_tool_strict)]},
+    )
+
+    assert body == _cohere_v2_body(
+        TOOL_CHOICE_MODEL, {"tools": [_city_tool("get_weather"), _city_tool("get_time")], "strict_tools": True}
+    )
+
+
+def test_cohere_v2_strict_on_only_some_tools_with_a_schema_cohere_refuses_is_a_400_without_drop_params() -> None:
     with pytest.raises(litellm.UnsupportedParamsError) as error:
         litellm.completion(
             model=f"cohere_chat/{TOOL_CHOICE_MODEL}",
             messages=[WEATHER_QUESTION],
             api_key="cohere-test-key",
-            **SOME_TOOLS_STRICT,
+            **SOME_TOOLS_STRICT_WITH_A_SCHEMA_COHERE_REFUSES,
         )
 
     assert error.value.status_code == 400
@@ -1067,15 +1115,16 @@ def test_cohere_v2_strict_on_only_some_tools_is_a_400_without_drop_params() -> N
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize("drop_via", ["request", "global"])
-def test_cohere_v2_strict_on_only_some_tools_is_dropped_with_drop_params(
+def test_cohere_v2_strict_on_only_some_tools_with_a_schema_cohere_refuses_is_dropped_with_drop_params(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, drop_via: str
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", drop_via == "global")
-    request_params: Final = {**SOME_TOOLS_STRICT, "drop_params": True} if drop_via == "request" else SOME_TOOLS_STRICT
+    params: Final = SOME_TOOLS_STRICT_WITH_A_SCHEMA_COHERE_REFUSES
+    request_params: Final = {**params, "drop_params": True} if drop_via == "request" else params
 
     body: Final = _cohere_v2_request_body(respx_mock, TOOL_CHOICE_MODEL, request_params)
 
-    assert body == _cohere_v2_body(TOOL_CHOICE_MODEL, {"tools": [_city_tool("get_weather"), _city_tool("get_time")]})
+    assert body == _cohere_v2_body(TOOL_CHOICE_MODEL, {"tools": [_city_tool("get_weather"), params["tools"][1]]})
 
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
@@ -1085,23 +1134,34 @@ def test_cohere_v2_strict_on_only_some_tools_is_dropped_with_drop_params(
     [({}, None), ({"strict": False}, None), ({"strict": True}, True)],
     ids=["strict-omitted", "strict-false", "strict-true"],
 )
+@pytest.mark.parametrize("other_tools", [(), ({},)], ids=["one-tool", "with-a-tool-without-strict"])
 def test_cohere_v2_responses_function_tool_reaches_cohere_without_strict(
-    respx_mock: respx.MockRouter, strict: Mapping[str, bool], strict_tools: bool | None
+    respx_mock: respx.MockRouter,
+    strict: Mapping[str, bool],
+    strict_tools: bool | None,
+    other_tools: tuple[Mapping[str, bool], ...],
 ) -> None:
     route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
         return_value=httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "ok"}]}))
     )
+    names: Final = ("get_weather", *(f"get_time_{index}" for index, _ in enumerate(other_tools)))
+    flags: Final = (strict, *other_tools)
 
     litellm.responses(
         model=f"cohere_chat/{TOOL_CHOICE_MODEL}",
         input="What is the weather in Paris?",
-        tools=[{"type": "function", "name": "get_weather", "parameters": CITY_PARAMETERS, **strict}],
+        tools=[
+            {"type": "function", "name": name, "parameters": CITY_PARAMETERS, **flag} for name, flag in zip(names, flags)
+        ],
         api_key="cohere-test-key",
     )
 
     sent: Final = _sent_body(route)
     assert (sent["tools"], sent.get("strict_tools")) == (
-        [{"type": "function", "function": {"name": "get_weather", "description": "", "parameters": CITY_PARAMETERS}}],
+        [
+            {"type": "function", "function": {"name": name, "description": "", "parameters": CITY_PARAMETERS}}
+            for name in names
+        ],
         strict_tools,
     )
 
@@ -1133,24 +1193,34 @@ STRICT_TOOL_SCHEMAS_COHERE_REFUSES: Final = [
         _object_schema({"tags": {"type": "array", "items": {"type": "string"}, "maxItems": 3}}), id="max-items"
     ),
     pytest.param(_object_schema({"zone": {"type": "string", "pattern": "^[A-Z]+"}}), id="anchored-pattern"),
+    pytest.param(_object_schema({"zone": {"type": "string", "pattern": "(?=.*a)[A-Za-z]+"}}), id="lookahead"),
+    pytest.param(_object_schema({"zone": {"type": "string", "pattern": "(?<=x)y"}}), id="lookbehind"),
     pytest.param(
         _object_schema({"place": {"type": "object", "properties": {"zone": {"type": "string"}}}}),
         id="nested-optional-only-object",
     ),
     pytest.param(_nested_schema(65, {"type": "string"}), id="nested-past-the-check"),
-    pytest.param(_place_schema({"$ref": "#/$defs/Place"}), id="ref"),
+    pytest.param(_object_schema({"place": {"$ref": "https://example.com/place.json"}}), id="remote-ref"),
+    pytest.param(_place_schema({"$ref": "#/$defs/Region"}), id="ref-to-a-missing-definition"),
     pytest.param(
-        _place_schema(_object_schema(CITY_ONLY, additionalProperties={"$ref": "#/$defs/Place"})),
-        id="ref-under-additional-properties",
+        {
+            **_object_schema({"node": {"$ref": "#/$defs/Node"}}),
+            "$defs": {"Node": _object_schema({"next": {"$ref": "#/$defs/Node"}})},
+        },
+        id="recursive-ref",
     ),
     pytest.param(
-        _place_schema({"type": "array", "prefixItems": [{"$ref": "#/$defs/Place"}]}), id="ref-under-prefix-items"
+        _place_schema(_object_schema(CITY_ONLY, additionalProperties={"$ref": "#/$defs/Region"})),
+        id="missing-ref-under-additional-properties",
     ),
     pytest.param(
         _object_schema({"place": {**_object_schema(CITY_ONLY), "type": ["object", "null"]}}),
         id="nested-type-list-with-object",
     ),
-    pytest.param(_object_schema(CITY_ONLY, definitions={"Place": CITY_PARAMETERS}), id="definitions"),
+    pytest.param(
+        _object_schema({"place": {**CITY_PARAMETERS, "definitions": {"Place": CITY_PARAMETERS}}}),
+        id="nested-definitions",
+    ),
 ]
 
 
@@ -1191,7 +1261,6 @@ def test_cohere_v2_strict_tool_schema_cohere_refuses_drops_strict_with_drop_para
         pytest.param(_object_schema({"zone": {"type": "string", "pattern": "[A-Z]+"}}), id="unanchored-pattern"),
         pytest.param(_object_schema({"price": {"type": "string", "pattern": "\\$[0-9]+"}}), id="escaped-dollar"),
         pytest.param(_object_schema({"place": _object_schema({"zone": {"type": "string"}})}), id="nested-object"),
-        pytest.param(_place_schema(CITY_PARAMETERS), id="defs-without-ref"),
         pytest.param(
             _object_schema(CITY_ONLY, additionalProperties={"type": "integer", "minimum": 1}),
             id="minimum-under-additional-properties",
@@ -1216,7 +1285,67 @@ def test_cohere_v2_strict_tool_schema_cohere_accepts_keeps_strict_tools(
     assert body == _cohere_v2_body(TOOL_CHOICE_MODEL, {"tools": _tools_without_strict(schema), "strict_tools": True})
 
 
-def _callers_strict_tools(via: str, strict_tools: bool) -> Mapping[str, object]:
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    "strict_via",
+    [{"strict": True}, {"strict_tools": True}],
+    ids=["tool-strict", "callers-strict-tools"],
+)
+@pytest.mark.parametrize(
+    ("schema", "inlined"),
+    [
+        pytest.param(_place_schema({"$ref": "#/$defs/Place"}), _object_schema({"place": CITY_PARAMETERS}), id="ref"),
+        pytest.param(
+            _place_schema({"$ref": "#/$defs/Place", "description": "Where to look"}),
+            _object_schema({"place": {**CITY_PARAMETERS, "description": "Where to look"}}),
+            id="ref-with-description",
+        ),
+        pytest.param(
+            _place_schema(_object_schema(CITY_ONLY, additionalProperties={"$ref": "#/$defs/Place"})),
+            _object_schema({"place": _object_schema(CITY_ONLY, additionalProperties=CITY_PARAMETERS)}),
+            id="ref-under-additional-properties",
+        ),
+        pytest.param(
+            _place_schema({"type": "array", "prefixItems": [{"$ref": "#/$defs/Place"}]}),
+            _object_schema({"place": {"type": "array", "prefixItems": [CITY_PARAMETERS]}}),
+            id="ref-under-prefix-items",
+        ),
+        pytest.param(
+            {**_object_schema({"place": {"$ref": "#/definitions/Place"}}), "definitions": {"Place": CITY_PARAMETERS}},
+            _object_schema({"place": CITY_PARAMETERS}),
+            id="definitions-ref",
+        ),
+        pytest.param(_place_schema(CITY_PARAMETERS), _object_schema({"place": CITY_PARAMETERS}), id="unused-defs"),
+        pytest.param(
+            _object_schema(CITY_ONLY, definitions={"Place": CITY_PARAMETERS}),
+            _object_schema(CITY_ONLY),
+            id="unused-definitions",
+        ),
+    ],
+)
+def test_cohere_v2_strict_tool_schema_with_local_refs_reaches_cohere_inlined(
+    respx_mock: respx.MockRouter,
+    strict_via: Mapping[str, bool],
+    schema: Mapping[str, object],
+    inlined: Mapping[str, object],
+) -> None:
+    tool_strict: Final = {key: value for key, value in strict_via.items() if key == "strict"}
+    callers_strict_tools: Final = {key: value for key, value in strict_via.items() if key == "strict_tools"}
+
+    body: Final = _cohere_v2_request_body(
+        respx_mock,
+        TOOL_CHOICE_MODEL,
+        {
+            "tools": [_tool("get_weather", CITY_PARAMETERS, **tool_strict), _tool("get_time", schema, **tool_strict)],
+            **callers_strict_tools,
+        },
+    )
+
+    assert body == _cohere_v2_body(TOOL_CHOICE_MODEL, {"tools": _tools_without_strict(inlined), "strict_tools": True})
+
+
+def _callers_strict_tools(via: str, strict_tools: object) -> Mapping[str, object]:
     return {"strict_tools": strict_tools} if via == "kwarg" else {"extra_body": {"strict_tools": strict_tools}}
 
 
@@ -1281,6 +1410,61 @@ def test_cohere_v2_callers_strict_tools_with_a_schema_cohere_refuses_is_dropped_
     )
 
     assert body == _cohere_v2_body(TOOL_CHOICE_MODEL, {"tools": _tools_without_strict(MINIMUM_SCHEMA)})
+
+
+@STRICT_TOOLS_VIA
+@pytest.mark.parametrize("strict_tools", ["true", 1])
+def test_cohere_v2_callers_non_boolean_strict_tools_is_a_400_without_drop_params(
+    via: str, strict_tools: object
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as error:
+        litellm.completion(
+            model=f"cohere_chat/{TOOL_CHOICE_MODEL}",
+            messages=[WEATHER_QUESTION],
+            api_key="cohere-test-key",
+            tools=_tools_without_strict(CITY_PARAMETERS),
+            **_callers_strict_tools(via, strict_tools),
+        )
+
+    assert error.value.status_code == 400
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@STRICT_TOOLS_VIA
+@pytest.mark.parametrize(
+    ("strict_tools", "drop_params"),
+    [("true", True), (None, False)],
+    ids=["string-dropped", "null-means-not-set"],
+)
+@pytest.mark.parametrize(
+    ("tools", "cohere_fields"),
+    [
+        pytest.param(
+            _tools_without_strict(CITY_PARAMETERS), {"tools": _tools_without_strict(CITY_PARAMETERS)}, id="no-tool-strict"
+        ),
+        pytest.param(
+            _strict_tools(CITY_PARAMETERS),
+            {"tools": _tools_without_strict(CITY_PARAMETERS), "strict_tools": True},
+            id="every-tool-strict",
+        ),
+    ],
+)
+def test_cohere_v2_callers_strict_tools_cohere_cannot_take_leaves_strict_to_the_tools(
+    respx_mock: respx.MockRouter,
+    via: str,
+    strict_tools: object,
+    drop_params: bool,
+    tools: list[Mapping[str, object]],
+    cohere_fields: Mapping[str, object],
+) -> None:
+    body: Final = _cohere_v2_request_body(
+        respx_mock,
+        TOOL_CHOICE_MODEL,
+        {"tools": tools, **_callers_strict_tools(via, strict_tools), **({"drop_params": True} if drop_params else {})},
+    )
+
+    assert body == _cohere_v2_body(TOOL_CHOICE_MODEL, cohere_fields)
 
 
 @pytest.mark.parametrize("flag", ["true", 1, "false"])
