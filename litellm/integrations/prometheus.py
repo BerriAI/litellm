@@ -1730,12 +1730,17 @@ class PrometheusLogger(CustomLogger):
         return bool(mode_values) and mode_values <= PrometheusLogger._ADDITIVE_GUARDRAIL_MODES
 
     @staticmethod
+    def _guardrail_started_at(info: Mapping[str, object]) -> float | None:
+        started_at: Final = info.get("start_time")
+        return started_at if isinstance(started_at, (int, float)) else None
+
+    @staticmethod
     def _guardrail_ran_before_llm_call(
         info: StandardLoggingGuardrailInformation, llm_call_started_at: float | None
     ) -> bool:
         """A guardrail configured for both pre_call and post_call logs both modes on
         each run, so its start time decides which side of the LLM call it ran on."""
-        started_at: Final = info["start_time"] if "start_time" in info else None
+        started_at: Final = PrometheusLogger._guardrail_started_at(info)
         if started_at is not None and llm_call_started_at is not None:
             return started_at < llm_call_started_at
         return PrometheusLogger._guardrail_mode_values(info) == frozenset((GuardrailEventHooks.pre_call.value,))
