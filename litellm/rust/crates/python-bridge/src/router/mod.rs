@@ -1187,8 +1187,8 @@ fn host_call_response(
                     )),
                 };
             }
-            if let Ok(answer) = outcome.cast::<PyTuple>() {
-                return Ok(HostCallResponse::Filtered(Ok(answer.extract()?)));
+            if let Ok(filtered) = outcome.cast::<PyTuple>() {
+                return Ok(HostCallResponse::Filtered(Ok(filtered.extract()?)));
             }
             Ok(HostCallResponse::Filtered(Ok((outcome.extract()?, None))))
         }

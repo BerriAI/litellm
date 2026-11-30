@@ -39,11 +39,11 @@ async fn call(app: &Router, token: &str, model: &str) -> Response {
 }
 
 async fn statuses<const N: usize>(app: &Router, tokens: [&str; N]) -> Vec<StatusCode> {
-    let mut answered = Vec::with_capacity(N);
+    let mut seen = Vec::with_capacity(N);
     for token in tokens {
-        answered.push(call(app, token, "claude").await.status());
+        seen.push(call(app, token, "claude").await.status());
     }
-    answered
+    seen
 }
 
 #[rstest]
@@ -56,13 +56,13 @@ async fn a_complete_answer_names_the_priority_it_was_counted_under(
 ) {
     let Served { app, .. } = served(RESERVED).await;
 
-    let answer = call(&app, token, "claude").await;
+    let response = call(&app, token, "claude").await;
 
     assert_eq!(
         (
-            answer.status(),
-            answer.headers()["x-litellm-priority"].to_str().unwrap(),
-            answer.headers()["x-litellm-rate-limiter-version"]
+            response.status(),
+            response.headers()["x-litellm-priority"].to_str().unwrap(),
+            response.headers()["x-litellm-rate-limiter-version"]
                 .to_str()
                 .unwrap(),
         ),
@@ -74,7 +74,7 @@ async fn a_complete_answer_names_the_priority_it_was_counted_under(
 async fn once_its_group_is_saturated_a_priority_is_held_to_what_it_reserves() {
     let Served { app, .. } = served(RESERVED).await;
 
-    let answered = statuses(
+    let seen = statuses(
         &app,
         [
             "sk-dev-1", "sk-dev-1", "sk-dev-1", "sk-dev-1", "sk-prod", "sk-dev-1", "sk-prod",
@@ -84,7 +84,7 @@ async fn once_its_group_is_saturated_a_priority_is_held_to_what_it_reserves() {
 
     let ok = StatusCode::OK;
     assert_eq!(
-        answered,
+        seen,
         [ok, ok, ok, ok, ok, StatusCode::TOO_MANY_REQUESTS, ok]
     );
 }
@@ -159,12 +159,12 @@ async fn the_tokens_a_call_used_are_added_to_its_groups_saturation() {
 async fn a_model_group_that_sets_no_limit_is_answered_uncounted() {
     let Served { app, limiter, .. } = served(RESERVED).await;
 
-    let answer = call(&app, "sk-prod", "gpt").await;
+    let response = call(&app, "sk-prod", "gpt").await;
 
     assert_eq!(
         (
-            answer.status(),
-            answer.headers()["x-litellm-priority"].to_str().unwrap(),
+            response.status(),
+            response.headers()["x-litellm-priority"].to_str().unwrap(),
             limiter.counted("requests", "model_saturation_check", "gpt")
         ),
         (StatusCode::OK, "prod", None)
@@ -177,11 +177,11 @@ async fn a_model_group_that_sets_no_limit_is_answered_uncounted() {
 async fn a_caller_over_its_own_limit_is_refused_before_its_model_group_counts_the_call() {
     let Served { app, limiter, .. } = served(RESERVED).await;
 
-    let answered = statuses(&app, ["sk-limited-dev", "sk-limited-dev"]).await;
+    let seen = statuses(&app, ["sk-limited-dev", "sk-limited-dev"]).await;
 
     assert_eq!(
         (
-            answered,
+            seen,
             limiter.counted("requests", "model_saturation_check", "claude")
         ),
         (
