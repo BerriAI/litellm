@@ -1,0 +1,128 @@
+# Local trial stack. PostgreSQL runs as a single node with postgres.durability = "single_node_dev",
+# so it does not give the synchronous durability guarantee of the design (adr_013). Do not use it
+# for anything you cannot lose.
+
+name: litellm
+
+x-hardened: &hardened
+  read_only: true
+  tmpfs:
+    - /tmp
+  user: "65532:65532"
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
+x-gateway-env: &gateway-env
+  LITELLM_PG_URL: postgres://litellm:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/litellm
+  LITELLM_PG_LISTEN_URL: postgres://litellm:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/litellm
+  LITELLM_REDIS_URL: redis://redis:6379
+  LITELLM_KEK_K1: ${LITELLM_KEK_K1:?set LITELLM_KEK_K1 in .env}
+  LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+  LITELLM_DRAIN_TOKEN: ${LITELLM_DRAIN_TOKEN:?set LITELLM_DRAIN_TOKEN in .env}
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_DB: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  db-init:
+    <<: *hardened
+    image: ${LITELLM_IMAGE:?set LITELLM_IMAGE in .env to a digest-pinned litellm-server image}
+    command: ["db", "init", "--config", "/etc/litellm/litellm.toml"]
+    restart: "no"
+    environment: *gateway-env
+    configs:
+      - source: litellm.toml
+        target: /etc/litellm/litellm.toml
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  server:
+    <<: *hardened
+    image: ${LITELLM_IMAGE:?set LITELLM_IMAGE in .env to a digest-pinned litellm-server image}
+    command: ["--config", "/etc/litellm/litellm.toml"]
+    restart: unless-stopped
+    stop_grace_period: 150s
+    environment: *gateway-env
+    configs:
+      - source: litellm.toml
+        target: /etc/litellm/litellm.toml
+    ports:
+      - "127.0.0.1:4000:4000"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/litellm-server", "--config", "/etc/litellm/litellm.toml", "healthcheck", "--ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+
+  otel-collector:
+    profiles:
+      - observability
+    image: ${OTEL_COLLECTOR_IMAGE:-otel/opentelemetry-collector:0.114.0}
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    configs:
+      - source: otel-collector.yaml
+        target: /etc/otelcol/config.yaml
+
+configs:
+  litellm.toml:
+    content: |
+      [server]
+      listen = "0.0.0.0:4000"
+      shutdown_grace = "30s"
+      drain_token = "secret://env/LITELLM_DRAIN_TOKEN"
+      drain_timeout = "30s"
+
+      [postgres]
+      durability = "single_node_dev"
+      url = "secret://env/LITELLM_PG_URL"
+      listen_url = "secret://env/LITELLM_PG_LISTEN_URL"
+
+      [postgres.pools]
+      close_timeout = "30s"
+
+      [redis]
+      mode = "single"
+      url = "secret://env/LITELLM_REDIS_URL"
+
+      [[kek]]
+      id = "k1"
+      source = "secret://env/LITELLM_KEK_K1"
+
+      [auth]
+      master_key = "secret://env/LITELLM_MASTER_KEY"
+  otel-collector.yaml:
+    file: ./otel-collector.yaml
+
+volumes:
+  pgdata:

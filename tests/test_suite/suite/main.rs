@@ -21,6 +21,10 @@ mod util;
 
 mod domain;
 
+mod deploy;
+
+mod client;
+
 mod infra_postgres;
 
 mod api_http;

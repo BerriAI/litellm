@@ -1,0 +1,70 @@
+{
+  "name": "litellm-vscode",
+  "displayName": "LiteLLM",
+  "description": "Chat with every model behind your LiteLLM gateway in VS Code, with live pricing and reasoning effort in the model picker",
+  "version": "0.1.0",
+  "publisher": "litellm",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BerriAI/litellm.git",
+    "directory": "clients/vscode"
+  },
+  "engines": {
+    "vscode": "^1.115.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "main": "./dist/src/extension.js",
+  "activationEvents": [],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "The gateway URL is only read from user settings, never from the workspace.",
+      "restrictedConfigurations": ["litellm.baseUrl"]
+    }
+  },
+  "contributes": {
+    "languageModelChatProviders": [
+      {
+        "vendor": "litellm",
+        "displayName": "LiteLLM"
+      }
+    ],
+    "configuration": {
+      "title": "LiteLLM",
+      "properties": {
+        "litellm.baseUrl": {
+          "type": "string",
+          "scope": "application",
+          "default": "http://localhost:4000",
+          "markdownDescription": "Base URL of the LiteLLM gateway. Plain http is accepted only for loopback hosts."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "litellm.setApiKey",
+        "title": "Set API Key",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.refreshModels",
+        "title": "Refresh Models",
+        "category": "LiteLLM"
+      }
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit false --outDir dist",
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.3",
+    "@types/vscode": "1.115.0",
+    "typescript": "5.9.3"
+  }
+}
