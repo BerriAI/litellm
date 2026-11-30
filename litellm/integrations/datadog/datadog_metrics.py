@@ -133,7 +133,7 @@ class DatadogMetricsLogger(CustomBatchLogger):
         received_at: Final = get_litellm_metadata_from_kwargs(dict(kwargs)).get("litellm_received_at")
         start_time_dt: Final = received_at if isinstance(received_at, datetime) else kwargs.get("start_time")
         if start_time_dt and end_time_dt:
-            total_duration: Final = (end_time_dt - start_time_dt).total_seconds()
+            total_duration: Final = end_time_dt.timestamp() - start_time_dt.timestamp()
             series_total_latency: Final[DatadogMetricSeries] = {
                 "metric": "litellm.request.total_latency",
                 "type": 3,  # gauge

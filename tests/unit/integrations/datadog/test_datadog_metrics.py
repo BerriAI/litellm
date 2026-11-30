@@ -1,5 +1,5 @@
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -155,7 +155,7 @@ async def test_total_latency_covers_overhead_measured_from_proxy_receive_time(cl
     logger = DatadogMetricsLogger(batch_size=100, start_periodic_flush=False)
 
     now = datetime.now()
-    received_at = now - timedelta(milliseconds=500)
+    received_at = (now - timedelta(milliseconds=500)).astimezone(timezone.utc)
     overhead_ms = 305.0
 
     payload = StandardLoggingPayload(
