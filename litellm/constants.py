@@ -1169,6 +1169,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "https://gigachat.devices.sberbank.ru/api/v1",
     "https://api.openinfer.ai/v1",
     "https://vanchin.streamlake.ai/api/gateway/v1/endpoints",
+    "https://api.powerspring.eu/v1",
 ]
 
 
@@ -1258,9 +1259,13 @@ openai_compatible_providers: Final[list[str]] = [
     "streamlake",
     "wally",
     "huawei_maas",
+    "powerspring",
 ]
 
 OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS: Final = frozenset({"openai"} | frozenset(openai_compatible_providers))
+
+# These providers must not get OpenAI's key, organization or project, which would send OpenAI tenant credentials to them.
+PROVIDERS_WITHOUT_OPENAI_CREDENTIAL_FALLBACK: Final = frozenset({"bigmodel", "powerspring"})
 
 openai_text_completion_compatible_providers: Final[list[str]] = [  # providers that support `/v1/completions`
     "together_ai",
