@@ -2234,15 +2234,26 @@ def _unpaired_mcp_tool_use_ids(blocks: Sequence[_AnthropicToolInvokeItem]) -> fr
     )
 
 
+def _last_id_among(blocks: Sequence[_AnthropicToolInvokeItem], ids: frozenset[object]) -> object:
+    return next(block_id for block in reversed(blocks) if (block_id := message_field(block, "id")) in ids)
+
+
 def _mcp_replayed_tool_invokes(
-    tool_invokes: Sequence[_AnthropicToolInvokeItem], mcp_replay: McpReplayPlan, message_index: int
+    tool_invokes: Sequence[_AnthropicToolInvokeItem],
+    mcp_replay: McpReplayPlan,
+    message_index: int,
+    *,
+    is_final_message: bool,
 ) -> tuple[_AnthropicToolInvokeItem, ...]:
     dropped_ids: Final = mcp_replay.dropped_ids_at(message_index)
     kept: Final = tuple(block for block in tool_invokes if not _is_or_answers(block, dropped_ids))
     if any(message_field(block, "type") == "tool_use" for block in kept):
         return kept
     unpaired_ids: Final = _unpaired_mcp_tool_use_ids(kept) - mcp_replay.answered_later_ids
-    return tuple(block for block in kept if message_field(block, "id") not in unpaired_ids)
+    resumed_ids: Final[frozenset[object]] = (
+        frozenset((_last_id_among(kept, unpaired_ids),)) if is_final_message and unpaired_ids else frozenset()
+    )
+    return tuple(block for block in kept if message_field(block, "id") not in unpaired_ids - resumed_ids)
 
 
 def convert_to_anthropic_tool_invoke(
@@ -3202,6 +3213,7 @@ def anthropic_messages_pt(
                     ),
                     mcp_replay,
                     msg_i,
+                    is_final_message=msg_i == len(messages) - 1,
                 )
 
                 # Group tool invoke results into (server_tool_use, result) pairs
@@ -3392,6 +3404,7 @@ def anthropic_messages_pt(
                     ),
                     mcp_replay,
                     msg_i,
+                    is_final_message=msg_i == len(messages) - 1,
                 )
 
                 # Prevent "tool_use ids must be unique" errors by filtering duplicates

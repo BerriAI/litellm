@@ -4131,6 +4131,40 @@ def test_a_paused_mcp_call_and_the_result_its_resumed_turn_returns_are_both_sent
     assert replayed[1]["content"] == [call, result, answer]
 
 
+def test_a_paused_mcp_call_resent_as_the_last_message_goes_back_for_claude_to_run() -> None:
+    answered_call: Final = {
+        "type": "mcp_tool_use",
+        "id": "mcptoolu_01Structure",
+        "name": "read_wiki_structure",
+        "server_name": "wiki",
+        "input": {"repo": "example/project"},
+    }
+    answered_result: Final = {
+        "type": "mcp_tool_result",
+        "tool_use_id": answered_call["id"],
+        "is_error": False,
+        "content": [{"type": "text", "text": "Repository overview"}],
+    }
+    paused_call: Final = {
+        "type": "mcp_tool_use",
+        "id": "mcptoolu_02Contents",
+        "name": "read_wiki_contents",
+        "server_name": "wiki",
+        "input": {"repo": "example/project"},
+    }
+    paused_turn: Final = _parsed_assistant_message(
+        [answered_call, answered_result, paused_call], "pause_turn"
+    ).model_dump()
+
+    resumed: Final = _replayed({"role": "user", "content": "Read the repository"}, paused_turn)
+    answered_by_a_new_message: Final = _replayed(
+        {"role": "user", "content": "Read the repository"}, paused_turn, {"role": "user", "content": "Go on"}
+    )
+
+    assert resumed[-1]["content"] == [answered_call, answered_result, paused_call]
+    assert answered_by_a_new_message[1]["content"] == [answered_call, answered_result]
+
+
 def test_a_streamed_deferred_mcp_result_reaches_the_client_in_a_chunk(respx_mock: respx.MockRouter) -> None:
     respx_mock.post("https://api.anthropic.com/v1/messages").mock(
         return_value=_anthropic_reply(TURN_TWO_MESSAGE, TURN_TWO_STREAM_EVENTS)
