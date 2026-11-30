@@ -182,13 +182,11 @@ async fn scope_me_lists_only_the_callers_own_accounts_and_resource_kind_filters(
     assert_eq!(items[0]["scope_id"], mine);
     // Another user sees none of it.
     let bob = rig.browser_with("bob@example.test", None, false).await;
-    let theirs = body_json(
-        bob.get("/admin/v1/budget-balances?scope=me")
-            .send(&rig.app)
-            .await,
-    )
-    .await;
-    assert!(theirs["items"].as_array().unwrap().is_empty());
+    let theirs = bob
+        .get("/admin/v1/budget-balances?scope=me")
+        .send(&rig.app)
+        .await;
+    assert_eq!(theirs.status(), StatusCode::FORBIDDEN, "no role, no self-read");
     // resource_kind: "-" keeps the owner's own budget, another kind keeps none of these.
     let own_budget = body_json(
         alice
