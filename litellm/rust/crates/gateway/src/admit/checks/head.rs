@@ -6,6 +6,7 @@ use axum::http::{
     request::Parts,
 };
 use litellm_config::LiteLlmSettings;
+use litellm_gateway_inference::messages::INCLUDE_COST_HEADER;
 
 use super::{Admit, Reason, Refused, config::messages_only};
 use crate::callbacks::{
@@ -17,6 +18,8 @@ const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
 /// The one proxy header the auth core reads, so the caller check decides on it.
 pub(super) const TEAM_HEADER: &str = "x-litellm-team-id";
+/// The proxy headers the native call reads as Python does.
+const SERVED_PROXY_HEADERS: [&str; 3] = [CALL_ID, TEAM_HEADER, INCLUDE_COST_HEADER];
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 
@@ -83,7 +86,7 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
         (
             "proxy_header",
             headers.keys().map(|name| name.as_str()).any(|name| {
-                name.starts_with("x-litellm-") && name != CALL_ID && name != TEAM_HEADER
+                name.starts_with("x-litellm-") && !SERVED_PROXY_HEADERS.contains(&name)
             }),
         ),
         (
@@ -197,6 +200,7 @@ mod tests {
     #[rstest]
     #[case::json_with_a_charset(&[("content-type", "Application/JSON; charset=utf-8")])]
     #[case::the_call_id(&[("x-litellm-call-id", "abc")])]
+    #[case::the_stream_cost_header(&[("x-litellm-include-cost-in-streaming-usage", "true")])]
     #[case::a_session_of_another_client(&[("x-claude-code-session-id", "0af404e1")])]
     fn a_header_only_the_client_reads_is_not_named(#[case] sent: &[(&str, &str)]) {
         assert_eq!(messages(DROP_PARAMS, "/v1/messages", sent), None);

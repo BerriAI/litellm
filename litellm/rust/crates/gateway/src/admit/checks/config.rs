@@ -419,9 +419,10 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 }
 
 /// `drop_params` and `reasoning_auto_summary` are honored whichever of the config and its
-/// variable set them, `request_timeout` unless it is [`unkept`], and
-/// `use_chat_completions_url_for_anthropic_messages` is [`messages_only`]. The three callback
-/// lists are left to [`registration::unserved`]. The dynamic rate limiter reads
+/// variable set them, `include_cost_in_streaming_usage` as the config sets it, `request_timeout`
+/// unless it is [`unkept`], and `use_chat_completions_url_for_anthropic_messages` is
+/// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
+/// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
 /// unless [`s3_log::python_hosted`] names them. The others the native app does not read only shape
 /// another route or the UI.
@@ -437,6 +438,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         disable_aiohttp_trust_env: _,
         disable_aiohttp_transport: _,
         drop_params: _,
+        include_cost_in_streaming_usage: _,
         reasoning_auto_summary: _,
         json_logs: _,
         set_verbose: _,
