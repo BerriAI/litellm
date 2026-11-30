@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.exceptions import UnknownPreviousResponseError, UnresolvablePreviousResponseError
+from litellm.integrations.anthropic_cache_control_hook import configured_injection_points, counted_from_the_end
 from litellm.litellm_core_utils.allowed_tools_tool_choice import unenforced_allowed_tools_tool_choice
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -57,6 +58,20 @@ def _without_bridge_transform_keywords(request_kwargs: Mapping[str, object]) -> 
     return MappingProxyType(
         {key: value for key, value in request_kwargs.items() if key not in _BRIDGE_TRANSFORM_KEYWORDS}
     )
+
+
+def _with_cache_points_the_next_replay_reads(
+    completion_kwargs: Mapping[str, object], request_input: str | ResponseInputParam
+) -> Mapping[str, object]:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import kept_whole_in_spend_logs
+
+    points: Final = configured_injection_points(completion_kwargs.get("cache_control_injection_points"))
+    if not any(map(counted_from_the_end, points)) or kept_whole_in_spend_logs(request_input):
+        return completion_kwargs
+    return {
+        **completion_kwargs,
+        "cache_control_injection_points": [point for point in points if not counted_from_the_end(point)],
+    }
 
 
 def _chat_verbosity(responses_api_request: Mapping[str, object]) -> Mapping[str, object]:
@@ -385,9 +400,13 @@ class LiteLLMCompletionTransformationHandler:
             }
         )
 
+        sent_kwargs: Final[Mapping[str, object]] = {**request_kwargs, **completion_request}
         completion_kwargs: Final[Mapping[str, object]] = {
-            **request_kwargs,
-            **completion_request,
+            **(
+                _with_cache_points_the_next_replay_reads(sent_kwargs, request_input)
+                if previous_response_id
+                else sent_kwargs
+            ),
             "_skip_responses_api_bridge": True,
         }
         _log_full_tool_names(_REQUEST_KWARGS_ADAPTER.validate_python(kwargs), responses_api_request, request_input)

@@ -9183,6 +9183,54 @@ def test_transform_request_tool_result_cache_point_matches_with_and_without_tool
     assert cache_points({}) == with_tools
 
 
+@pytest.mark.parametrize(
+    "assistant_message",
+    [
+        pytest.param(
+            {
+                "role": "assistant",
+                "content": "checking",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+                "cache_control": {"type": "ephemeral"},
+            },
+            id="message-mark",
+        ),
+        pytest.param(
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "checking", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+            id="part-mark",
+        ),
+    ],
+)
+def test_transform_request_assistant_tool_call_cache_point_matches_with_and_without_tools(
+    monkeypatch, assistant_message: Mapping[str, object]
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+    tools: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+
+    def cache_points_by_message(optional_params: Mapping[str, object]) -> list[list[object]]:
+        result: Final = AmazonConverseConfig()._transform_request(
+            model="us.anthropic.claude-sonnet-5-5",
+            messages=[
+                {"role": "user", "content": "look it up"},
+                dict(assistant_message),
+                {"role": "tool", "tool_call_id": "c1", "content": "lookup result"},
+                {"role": "user", "content": "go on"},
+            ],
+            optional_params=dict(optional_params),
+            litellm_params={},
+            headers={},
+        )
+        return [[block for block in message["content"] if "cachePoint" in block] for message in result["messages"]]
+
+    with_tools: Final = cache_points_by_message({"tools": tools})
+    assert [len(points) for points in with_tools] == [0, 1, 0]
+    assert cache_points_by_message({}) == with_tools
+
+
 @pytest.mark.asyncio
 async def test_async_transform_request_no_tools_with_tool_history(monkeypatch):
     """Async is a separate request assembler; it must neutralize identically."""

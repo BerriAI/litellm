@@ -876,6 +876,51 @@ async def test_bridged_follow_up_replays_the_stored_previous_turn():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous_response_id", "follow_up_length", "marks_the_follow_up"),
+    [
+        pytest.param(_TURN_ONE_ID, 64, True, id="replay-kept-whole"),
+        pytest.param(_TURN_ONE_ID, 65, False, id="replay-cut-by-the-spend-log"),
+        pytest.param(None, 65, True, id="first-turn"),
+    ],
+)
+async def test_a_point_counted_from_the_end_skips_input_the_next_replay_cannot_read_back(
+    monkeypatch: pytest.MonkeyPatch, previous_response_id: str | None, follow_up_length: int, marks_the_follow_up: bool
+):
+    monkeypatch.setenv("MAX_STRING_LENGTH_PROMPT_IN_DB", "64")
+    provider: Final = _RecordingAnthropicHandler(_ANTHROPIC_MESSAGE_PAYLOAD)
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+
+    with patch(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=_StoredTurns((_stored_mcp_turn(_TURN_ONE_ID),)))
+    ):
+        await litellm.aresponses(
+            model="anthropic/claude-sonnet-5-5",
+            api_base="https://fake-anthropic.test",
+            api_key="fake-api-key",
+            instructions="You are a documentation assistant.",
+            tools=[{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}],
+            cache_control_injection_points=[
+                {"location": "tool_config"},
+                {"location": "message", "role": "system"},
+                {"location": "message", "index": -1},
+            ],
+            input="x" * follow_up_length,
+            previous_response_id=previous_response_id,
+            client=client,
+        )
+
+    assert provider.request_body is not None, "the bridged turn never reached the provider"
+    messages: Final = provider.request_body["messages"]
+    assert "cache_control" in json.dumps(provider.request_body["tools"][-1])
+    assert "cache_control" in json.dumps(provider.request_body["system"])
+    assert [i for i, message in enumerate(messages) if "cache_control" in json.dumps(message)] == (
+        [len(messages) - 1] if marks_the_follow_up else []
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stored_under", ["litellm_encoded_id", "proxy_issued_id"])
 async def test_bridged_next_turn_replays_a_turn_stored_under_the_id_the_client_holds(stored_under: str):
     litellm_encoded_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(

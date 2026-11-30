@@ -1031,6 +1031,10 @@ def _sanitize_request_body_for_spend_logs_payload(
     return {k: _stored_value(k, v) for k, v in request_body.items() if k not in _SENSITIVE_REQUEST_BODY_KEYS}
 
 
+def kept_whole_in_spend_logs(request_input: object) -> bool:
+    return _sanitize_request_body_for_spend_logs_payload({"input": request_input}).get("input") == request_input
+
+
 # Quoted-key form: ``"input"`` / ``'messages'`` / ``"prompt"`` followed by
 # ``:``. Covers JSON bodies and Python dict-reprs in provider error strings.
 # ``prompt`` is included for ``/v1/completions``-style payloads where the user
