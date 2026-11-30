@@ -297,6 +297,7 @@ impl AdminRig {
         let settings = Arc::new(litellm_app::admin::settings::SettingsAdmin::new(
             litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
             UlidGen,
+            gate(),
         ));
         let settings_routes = litellm_api_http::admin::settings::router(
             admin_auth.clone(),
