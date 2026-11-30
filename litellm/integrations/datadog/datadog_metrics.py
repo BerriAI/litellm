@@ -16,7 +16,6 @@ from litellm.integrations.datadog.datadog_handler import (
     get_datadog_service,
     normalize_datadog_tag_value,
 )
-from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -31,6 +30,23 @@ from litellm.types.integrations.datadog_metrics import (
 from litellm.types.utils import StandardLoggingPayload
 
 
+class _RequestMetadata(TypedDict, total=False, extra_items=object):
+    litellm_received_at: ReadOnly[object]
+
+
+class _LitellmParams(TypedDict, total=False, extra_items=object):
+    metadata: ReadOnly[_RequestMetadata | None]
+    litellm_metadata: ReadOnly[_RequestMetadata | None]
+
+
+def _proxy_received_at(litellm_params: _LitellmParams) -> datetime | None:
+    in_litellm_metadata: Final = (litellm_params.get("litellm_metadata") or {}).get("litellm_received_at")
+    if isinstance(in_litellm_metadata, datetime):
+        return in_litellm_metadata
+    in_metadata: Final = (litellm_params.get("metadata") or {}).get("litellm_received_at")
+    return in_metadata if isinstance(in_metadata, datetime) else None
+
+
 class _DatadogMetricsLoggingKwargs(TypedDict, total=False, extra_items=object):
     """The logging kwargs this logger reads its timings and standard logging payload from."""
 
@@ -38,6 +54,7 @@ class _DatadogMetricsLoggingKwargs(TypedDict, total=False, extra_items=object):
     start_time: ReadOnly[datetime | None]
     end_time: ReadOnly[datetime | None]
     api_call_start_time: ReadOnly[datetime | None]
+    litellm_params: ReadOnly[_LitellmParams | None]
 
 
 class DatadogMetricsLogger(CustomBatchLogger):
@@ -130,8 +147,7 @@ class DatadogMetricsLogger(CustomBatchLogger):
         timestamp: Final = int(end_time_dt.timestamp())
 
         # 1. Total Request Latency Metric (End to End)
-        received_at: Final = get_litellm_metadata_from_kwargs(dict(kwargs)).get("litellm_received_at")
-        start_time_dt: Final = received_at if isinstance(received_at, datetime) else kwargs.get("start_time")
+        start_time_dt: Final = _proxy_received_at(kwargs.get("litellm_params") or {}) or kwargs.get("start_time")
         if start_time_dt and end_time_dt:
             total_duration: Final = end_time_dt.timestamp() - start_time_dt.timestamp()
             series_total_latency: Final[DatadogMetricSeries] = {
