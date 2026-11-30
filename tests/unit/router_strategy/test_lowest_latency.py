@@ -9,11 +9,14 @@ import json
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Final, NoReturn
+from typing import Final
 from unittest.mock import Mock
 
 import httpx
 import pytest
+from fakeredis import FakeRedis as FakeSyncRedis
+from fakeredis import FakeServer
+from fakeredis.aioredis import FakeRedis as FakeAsyncRedis
 from pydantic import ValidationError
 
 import litellm
@@ -1762,29 +1765,16 @@ class _MinuteClock:
         return self.now
 
 
-def _unreadable_counts(key_list: Sequence[str]) -> NoReturn:
-    raise ConnectionError("scripted read outage")
-
-
-async def _async_unreadable_counts(key_list: Sequence[str]) -> NoReturn:
-    raise ConnectionError("scripted read outage")
-
-
-def _unwritable_increment(key: str, value: int, ttl: float | None = None) -> NoReturn:
-    raise ConnectionError("scripted write outage")
-
-
-async def _async_unwritable_increments(increment_list: Sequence[object]) -> NoReturn:
-    raise ConnectionError("scripted write outage")
-
-
-OUTAGE_OPERATIONS: Final = {
-    "read-outage": (("batch_get_counts", _unreadable_counts), ("async_batch_get_counts", _async_unreadable_counts)),
-    "write-outage": (
-        ("increment_cache", _unwritable_increment),
-        ("async_increment_pipeline", _async_unwritable_increments),
-    ),
-}
+@pytest.fixture
+def outage_redis() -> tuple[RedisCache, FakeServer]:
+    server: Final = FakeServer()
+    redis_cache: Final = RedisCache(
+        host="latency-outage-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    litellm.in_memory_llm_clients_cache.set_cache(
+        key=redis_cache._get_async_client_cache_key(), value=FakeAsyncRedis(server=server)
+    )
+    return redis_cache, server
 
 
 def _capped_deployments(limits: Mapping[str, int]) -> tuple[Mapping[str, object], ...]:
@@ -1933,16 +1923,23 @@ async def test_shared_counts_start_over_when_the_minute_rolls(router_redis: tupl
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
-@pytest.mark.parametrize("outage", sorted(OUTAGE_OPERATIONS))
+@pytest.mark.parametrize(
+    ("connected_while_counting", "connected_while_routing"),
+    [(True, False), (False, True)],
+    ids=["read-outage", "write-outage"],
+)
 async def test_a_redis_outage_keeps_enforcing_this_workers_own_counts(
-    router_redis: tuple[RedisCache, object], monkeypatch: pytest.MonkeyPatch, sync_mode: bool, outage: str
+    outage_redis: tuple[RedisCache, FakeServer],
+    sync_mode: bool,
+    connected_while_counting: bool,
+    connected_while_routing: bool,
 ) -> None:
-    redis_cache: Final = router_redis[0]
-    for operation, failing in OUTAGE_OPERATIONS[outage]:
-        monkeypatch.setattr(redis_cache, operation, failing)
+    redis_cache, server = outage_redis
     handler: Final = _worker(redis_cache, _MinuteClock(CAPPED_MINUTE))
+    server.connected = connected_while_counting
     await _log_successes(handler, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
     await _log_successes(handler, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    server.connected = connected_while_routing
 
     assert await _picked(handler, _capped_deployments({"rpm": 3}), sync_mode) == SLOW_SPARE_ID
 
