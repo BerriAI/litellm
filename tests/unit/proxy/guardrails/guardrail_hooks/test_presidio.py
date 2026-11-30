@@ -4137,6 +4137,16 @@ async def test_pii_in_a_tool_call_in_the_request_history_is_blocked(endpoint: st
             await _HISTORY_TOOL_ARGUMENTS[endpoint](guardrail, {"number": _PHONE})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entities", [None, {}], ids=["unset", "empty"])
+@pytest.mark.parametrize("endpoint", _HISTORY_TOOL_ARGUMENTS)
+async def test_a_tool_call_in_the_request_history_is_sent_as_is_where_the_config_lists_no_entities(
+    endpoint: str, entities: dict[str, str] | None
+):
+    async with _initialized_output_guardrail("pre_call", None, entities) as guardrail:
+        assert await _HISTORY_TOOL_ARGUMENTS[endpoint](guardrail, {"number": _PHONE}) == {"number": _PHONE}
+
+
 def _anthropic_sse_chunks_led_by_a_non_object_data_line(*, line_in_its_own_chunk: bool) -> tuple[bytes, ...]:
     non_object_line: Final = b"data: 5\n\n"
     message_start: Final = _anthropic_sse(
