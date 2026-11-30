@@ -15,7 +15,7 @@ from InquirerPy.base.control import Choice
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
-from litellm.proxy.common_utils.model_listing_utils import claude_code_picker_accepts
+from litellm.rust_bridge._native import claude_code_picker_accepts
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from .agents import codex_config_path
