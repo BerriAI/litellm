@@ -1,6 +1,8 @@
 //! Management use cases (design §8.11).
 
 pub mod cascade;
+pub mod failure;
+pub mod idempotent;
 pub mod key_storage;
 pub mod keys;
 pub mod me;

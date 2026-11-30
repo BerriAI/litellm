@@ -38,7 +38,7 @@ use litellm_domain::platform::prompt::template::valid_name as valid_prompt_name;
 use litellm_domain::platform::search::valid_name as valid_search_tool_name;
 use litellm_domain::state::api_key::BlockReason;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
-use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, principal_id};
+use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, RequiredPolicy};
 use litellm_ports::keys::{
     Issued, IssuedSecret, KeyError, KeyIssue, KeyIssuedHook, KeyKind, KeyNetworkUse, KeyOrigin,
     KeyOwner, KeyRepo, KeyWrite, NewKey, StoredKey,
@@ -46,22 +46,18 @@ use litellm_ports::keys::{
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::tenancy::{Actor, LimitTarget, TenancyError, TenancyRepo};
 use litellm_util::secret::SecretValue;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::idempotent::{principal_id, request_digest, resolve};
 use super::tenancy::{audit_entry, hide_missing};
 use crate::auth::KeyNetwork;
 use crate::license::{Gate, GatedConfigEntry, GatedConfigSource, GatedObject, LicenseError};
 
-/// Request members never part of the idempotency digest (D28: secrets are not digested).
-const SECRET_FIELDS: [&str; 5] = ["key", "api_key", "secret", "token", "password"];
 /// Random bytes drawn per key part; rejection sampling keeps 31 of every 32 bytes on average.
 const PREFIX_BYTES: usize = 32;
 const SECRET_BYTES: usize = 96;
 /// Draws before giving up on rendering (each draw fails with negligible probability).
 const RENDER_ATTEMPTS: usize = 4;
-/// `idempotency_keys.key` length bounds (DDL CHECK).
-const IDEMPOTENCY_KEY_MAX: usize = 255;
 /// How long a playground key lives (§8.11.3): the console re-requests one when it runs out.
 const PLAYGROUND_TTL: Duration = Duration::from_secs(3600);
 /// The name every playground key carries.
@@ -870,61 +866,15 @@ fn idempotency_key(
     key: &str,
     request: &serde_json::Value,
 ) -> Result<IdempotencyKey, KeyError> {
-    if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX {
-        return Err(KeyError::Validation(format!(
-            "`Idempotency-Key` must be 1 to {IDEMPOTENCY_KEY_MAX} bytes"
-        )));
-    }
-    let principal_id = principal_id(actor);
-    // The digest covers the operation and its target key, so one idempotency key reused for
-    // another operation or key is a mismatch even with an identical body.
-    let envelope = serde_json::json!({
-        "op": op,
-        "target": target.map(|t| t.to_string()),
-        "body": request,
-    });
-    let mut canonical = String::new();
-    canonical_json(&envelope, &mut canonical).map_err(|e| KeyError::Validation(e.to_string()))?;
+    let key = resolve(RequiredPolicy::Required, Some(key))
+        .map_err(|e| KeyError::Validation(e.to_string()))?
+        .ok_or_else(|| KeyError::Validation("`Idempotency-Key` is required".to_owned()))?;
+    let target = target.map(|t| t.to_string());
     Ok(IdempotencyKey {
-        principal_id,
-        key: key.to_owned(),
-        request_sha256: Sha256::digest(canonical.as_bytes()).into(),
+        principal_id: principal_id(actor),
+        key,
+        request_sha256: request_digest(op, target.as_deref(), request),
     })
-}
-
-/// Canonical JSON (D28): object members sorted by name, secret members dropped, no whitespace.
-fn canonical_json(v: &serde_json::Value, out: &mut String) -> Result<(), serde_json::Error> {
-    match v {
-        serde_json::Value::Object(map) => {
-            let mut members: Vec<_> = map
-                .iter()
-                .filter(|(name, _)| !SECRET_FIELDS.contains(&name.as_str()))
-                .collect();
-            members.sort_by(|a, b| a.0.cmp(b.0));
-            out.push('{');
-            for (i, (name, value)) in members.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(name)?);
-                out.push(':');
-                canonical_json(value, out)?;
-            }
-            out.push('}');
-        }
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canonical_json(item, out)?;
-            }
-            out.push(']');
-        }
-        scalar => out.push_str(&serde_json::to_string(scalar)?),
-    }
-    Ok(())
 }
 
 impl<R, I, T, S, C, G, L> GatedConfigSource for Keys<R, I, T, S, C, G, L>

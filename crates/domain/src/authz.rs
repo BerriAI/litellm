@@ -248,13 +248,13 @@ pub enum Action {
     Test(AdminResource),
     /// Publishes a global resource (an agent's `make-public`, §8.23.7): platform_admin only.
     MakePublic(AdminResource),
-    /// Imports billing records (`billing:import`): platform_admin only.
+    /// Imports billing records (`billing:import`): platform_admin only (design §8.11.8).
     ImportBilling,
     /// Credits a budget account (`billing:adjust`).
     AdjustBudget,
-    /// Erases request logs (`request_logs:erase`): platform_admin only.
+    /// Erases request logs (`request_logs:erase`): P and O, design §8.11.8.
     EraseRequestLogs,
-    /// Runs a health check on demand (`health:run`): platform_admin only.
+    /// Runs a health check on demand (`health:run`): P and O, design §8.11.4.
     RunHealthCheck,
 }
 
@@ -360,6 +360,29 @@ pub fn authorize(subject: &Subject, action: &Action, target: &Target) -> Decisio
             .iter()
             .any(|grant| grant_allows(grant, me, action, target))
     {
+        Decision::Allow
+    } else {
+        Decision::Deny(DenyReason::NotPermitted)
+    }
+}
+
+/// Writing a service account (design §8.11.2: `service_accounts:write`, P;O;T): `granted` is the role
+/// the service account is given at `at`. The role ceiling applies to everyone, and a team admin
+/// is only allowed through here, never through [`authorize`]: for a target in its own team (no
+/// project level), a team-scoped role no higher than `TeamAdmin`.
+pub fn authorize_service_account_write(subject: &Subject, granted: Role, at: &Target) -> Decision {
+    let action = Action::Write(AdminResource::ServiceAccounts);
+    if let Some(denied @ Decision::Deny(_)) = caller_gate(&subject.caller, &action, at) {
+        return denied;
+    }
+    let me = caller_user(&subject.caller);
+    let team_level = at.team.is_some() && at.project.is_none();
+    let permitted = subject.grants.iter().any(|grant| {
+        grant_reaches(grant, at)
+            && (role_allows(grant.role, me, &action, at)
+                || (grant.role == Role::TeamAdmin && team_level))
+    });
+    if permitted && role_ceiling_allows(&subject.grants, granted, at) {
         Decision::Allow
     } else {
         Decision::Deny(DenyReason::NotPermitted)
@@ -857,7 +880,6 @@ fn team_admin_allows(action: &Action) -> bool {
         Action::Write(r) => matches!(
             r,
             AdminResource::Projects
-                | AdminResource::ServiceAccounts
                 | AdminResource::Memberships
                 | AdminResource::Keys
                 | AdminResource::Invitations
