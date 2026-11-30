@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scop
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.latest_alias_model_group import (
     LATEST_ALIAS_REQUESTED_MODEL_GROUP_METADATA_KEY,
+    is_latest_alias_reroutable,
     latest_alias_versioned_model_group,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -903,9 +904,6 @@ def _is_request_metadata(
     return isinstance(value, dict)
 
 
-_ROUTE_TYPES_ADMITTING_EVERY_TURN_ON_ONE_DEPLOYMENT: Final = frozenset({"_aresponses_websocket"})
-
-
 async def _serve_latest_alias_from_versioned_model_group(
     data: dict[str, object],  # mutable-ok: request body is the proxy-wide mutable dict shared with route_request
     llm_router: LitellmRouter | None,
@@ -917,9 +915,7 @@ async def _serve_latest_alias_from_versioned_model_group(
     for value in metadata:
         value.pop(LATEST_ALIAS_REQUESTED_MODEL_GROUP_METADATA_KEY, None)
         value.pop(LATEST_ALIAS_REQUESTED_DEPLOYMENT_METADATA_KEY, None)
-    served_by_shared_router: Final = (
-        data.get("user_config") is None and route_type not in _ROUTE_TYPES_ADMITTING_EVERY_TURN_ON_ONE_DEPLOYMENT
-    )
+    served_by_shared_router: Final = is_latest_alias_reroutable(data, route_type)
     if llm_router is None or not isinstance(requested, str) or not served_by_shared_router:
         return None
     target: Final = latest_alias_versioned_model_group(requested, llm_router)

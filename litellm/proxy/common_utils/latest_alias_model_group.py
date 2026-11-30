@@ -79,14 +79,21 @@ def latest_alias_versioned_model_group(model: str, llm_router: RegistryReader) -
     return selected[1] if selected is not None and selected[0] == model and selected[1] in groups else None
 
 
+_ROUTE_TYPES_ADMITTING_EVERY_TURN_ON_ONE_DEPLOYMENT: Final = frozenset({"_aresponses_websocket"})
+
+
+def is_latest_alias_reroutable(data: Mapping[str, object], route_type: str | None) -> bool:
+    return data.get("user_config") is None and route_type not in _ROUTE_TYPES_ADMITTING_EVERY_TURN_ON_ONE_DEPLOYMENT
+
+
 async def select_caller_allowed_model_group(
-    model: str, llm_router: RegistryReader, is_allowed: Callable[[str], Awaitable[bool]]
+    model: str, llm_router: RegistryReader, is_allowed: Callable[[str], Awaitable[bool]], *, reroutable: bool = True
 ) -> str | None:
     """The group chosen among several serving the versioned model. Auth ran before this choice, so the caller
     still owes that group's model budgets."""
     groups: Final = latest_alias_versioned_model_groups(model, llm_router)
     _ = _caller_allowed_model_group.set(None)
-    if len(groups) <= 1:
+    if len(groups) <= 1 or not reroutable:
         return None
     for group in groups:
         if await is_allowed(group):

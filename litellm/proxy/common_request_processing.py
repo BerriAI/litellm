@@ -156,7 +156,10 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     get_tags_from_request_body,
     resolve_inference_model,
 )
-from litellm.proxy.common_utils.latest_alias_model_group import select_caller_allowed_model_group
+from litellm.proxy.common_utils.latest_alias_model_group import (
+    is_latest_alias_reroutable,
+    select_caller_allowed_model_group,
+)
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     OverloadedProxyException,
@@ -3515,6 +3518,7 @@ class ProxyBaseLLMRequestProcessing:
                     prefetch_model,
                     llm_router,
                     lambda group: _may_call_model_group(group, user_api_key_dict, llm_router),
+                    reroutable=is_latest_alias_reroutable(self.data, route_type),
                 ),
                 user_api_key_dict,
                 llm_router,

@@ -4072,8 +4072,9 @@ async def test_a_latest_alias_request_keeps_its_own_deployment_when_no_caller_ch
     async def allowed_only(group: str) -> bool:
         return group == "allowed"
 
-    await select_caller_allowed_model_group("latest", router, allowed_only)
-    await select_caller_allowed_model_group("unrelated", router, allowed_only)
+    assert await select_caller_allowed_model_group("latest", router, allowed_only) == "allowed"
+    assert await select_caller_allowed_model_group("latest", router, allowed_only, reroutable=False) is None
+    assert await select_caller_allowed_model_group("unrelated", router, allowed_only) is None
     data: Final = {"model": "latest", "metadata": {}}
     await _serve_latest_alias_from_versioned_model_group(data, router)
     assert data == {"model": "latest", "metadata": {}}
@@ -4118,3 +4119,19 @@ async def test_a_caller_over_its_model_budget_on_the_chosen_model_group_is_refus
     else:
         await _raise_if_over_model_budget("allowed", caller, router)
     await _raise_if_over_model_budget(None, caller, router)
+
+
+@pytest.mark.parametrize(
+    ("data", "route_type", "reroutable"),
+    [
+        ({"model": "latest"}, "acompletion", True),
+        ({"model": "latest", "user_config": {"model_list": []}}, "acompletion", False),
+        ({"model": "latest"}, "_aresponses_websocket", False),
+    ],
+)
+def test_a_request_its_own_router_or_a_websocket_serves_owes_nothing_to_another_model_group(
+    data: dict[str, object], route_type: str, reroutable: bool
+) -> None:
+    from litellm.proxy.common_utils.latest_alias_model_group import is_latest_alias_reroutable
+
+    assert is_latest_alias_reroutable(data, route_type) is reroutable
