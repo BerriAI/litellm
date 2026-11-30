@@ -21,7 +21,7 @@ from litellm.constants import (
     AWS_COST_EXPLORER_SIGNING_REGION,
     PROVIDER_BILLING_TIMEOUT_SECONDS,
 )
-from litellm.llms.custom_httpx.provider_billing import provider_billing_client
+from litellm.llms.custom_httpx.provider_billing import PROVIDER_BILLING_TRANSPORT_ERRORS, provider_billing_client
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -75,20 +75,28 @@ class _CostPage(LiteLLMBaseModel):
     next_page_token: str | None = Field(None, alias="NextPageToken")
 
 
+def signing_region(url: str) -> str:
+    """The region in a ``ce.<region>.amazonaws.com[.cn]`` host, so an endpoint in another partition signs for it."""
+    labels: Final = (httpx.URL(url).host or "").split(".")
+    is_regional: Final = len(labels) >= 4 and labels[0] == "ce" and labels[2] == "amazonaws"
+    return labels[1] if is_regional else AWS_COST_EXPLORER_SIGNING_REGION
+
+
 def _sign_with_proxy_credentials(url: str, body: bytes, headers: Mapping[str, str]) -> Mapping[str, str]:
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
 
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
+    region: Final = signing_region(url)
     role_arn: Final = get_secret_str(AWS_COST_EXPLORER_ROLE_ARN_ENV_VAR)
     credentials: Final = BaseAWSLLM().get_credentials(
-        aws_region_name=AWS_COST_EXPLORER_SIGNING_REGION,
+        aws_region_name=region,
         aws_role_name=role_arn,
         aws_session_name=None if role_arn is None else _ROLE_SESSION_NAME,
     )
     request: Final = AWSRequest(method="POST", url=url, data=body, headers=dict(headers))
-    SigV4Auth(credentials, "ce", AWS_COST_EXPLORER_SIGNING_REGION).add_auth(request)
+    SigV4Auth(credentials, "ce", region).add_auth(request)
     return dict(request.headers.items())
 
 
@@ -149,7 +157,7 @@ async def fetch_bedrock_daily_costs(
             response: Final = await http_post(url, body, signed)
         except httpx.HTTPStatusError as exc:
             return _http_failure(exc.response)
-        except httpx.HTTPError as exc:
+        except PROVIDER_BILLING_TRANSPORT_ERRORS as exc:
             return AwsCostExplorerRequestFailed(f"request failed: could not reach {url} ({type(exc).__name__})")
         if response.status_code != 200:
             return _http_failure(response)

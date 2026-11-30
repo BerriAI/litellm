@@ -5,8 +5,13 @@ from datetime import date
 import httpx
 import pytest
 
+import litellm
 from litellm.constants import AWS_COST_EXPLORER_DEFAULT_ENDPOINT
-from litellm.llms.bedrock.cost_explorer import AwsCostExplorerRequestFailed, fetch_bedrock_daily_costs
+from litellm.llms.bedrock.cost_explorer import (
+    AwsCostExplorerRequestFailed,
+    fetch_bedrock_daily_costs,
+    signing_region,
+)
 
 
 class _FakeCostExplorer:
@@ -102,6 +107,7 @@ _DENIED = httpx.Response(400, json={"__type": "AccessDeniedException"}, request=
         (_DENIED, "HTTP 400"),
         (httpx.HTTPStatusError("denied", request=_DENIED.request, response=_DENIED), "AccessDeniedException"),
         (httpx.ConnectError("refused"), "could not reach"),
+        (litellm.Timeout(message="timed out", model="", llm_provider=""), "could not reach"),
         ({"unexpected": []}, "unexpected response shape"),
         ({"ResultsByTime": [{"TimePeriod": {"Start": "2026-09-20"}, "Total": {}}]}, "UnblendedCost"),
         ({"ResultsByTime": [_day("2026-09-20", "NaN")]}, "unexpected response shape"),
@@ -114,6 +120,19 @@ async def test_an_unreadable_bedrock_bill_is_a_failure_and_never_a_zero_bill(pag
 
     assert isinstance(billed, AwsCostExplorerRequestFailed)
     assert detail in billed.detail
+
+
+@pytest.mark.parametrize(
+    ("url", "region"),
+    [
+        ("https://ce.us-east-1.amazonaws.com", "us-east-1"),
+        ("https://ce.cn-northwest-1.amazonaws.com.cn", "cn-northwest-1"),
+        ("https://ce.us-gov-west-1.amazonaws.com", "us-gov-west-1"),
+        ("https://billing-proxy.internal:8443", "us-east-1"),
+    ],
+)
+def test_the_request_is_signed_for_the_region_of_the_cost_explorer_endpoint(url, region):
+    assert signing_region(url) == region
 
 
 @pytest.mark.asyncio
