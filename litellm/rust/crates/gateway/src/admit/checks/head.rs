@@ -8,7 +8,10 @@ use axum::http::{
 use litellm_config::LiteLlmSettings;
 
 use super::{Admit, Reason, Refused, config::messages_only};
-use crate::callbacks::registration::{self, HostFact};
+use crate::callbacks::{
+    prometheus,
+    registration::{self, HostFact},
+};
 
 const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
@@ -32,19 +35,45 @@ pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
 /// anything: the address `allowed_ips` checks, or the one a callback that reads
 /// `HostFact::TrustedClientAddress` logs.
 pub(super) fn forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
-    if admit.config.general_settings.use_x_forwarded_for
-        || !request.headers.contains_key(FORWARDED_FOR)
-    {
+    if !is_forwarded_untrusted(admit, request) {
         return None;
     }
     if admit.allowlists.client_addresses.reads_address() {
-        return Some(Reason::new(
-            Refused::Headers,
-            "general_settings.allowed_ips",
-        ));
+        return Some(addressed());
     }
     registration::reads(&admit.config, HostFact::TrustedClientAddress)
         .then(|| Reason::new(Refused::Headers, "litellm_settings.callbacks"))
+}
+
+/// Whether `request` sends `x-forwarded-for` while `use_x_forwarded_for` is off, so the address
+/// Python reads is one its server resolved from a peer the gateway does not know it trusts.
+fn is_forwarded_untrusted(admit: &Admit, request: &Parts) -> bool {
+    !admit.config.general_settings.use_x_forwarded_for
+        && request.headers.contains_key(FORWARDED_FOR)
+}
+
+fn addressed() -> Reason {
+    Reason::new(Refused::Headers, "general_settings.allowed_ips")
+}
+
+/// In front of Python a scrape of `/metrics` goes to Python, which merges what every process,
+/// this one included, wrote to `PROMETHEUS_MULTIPROC_DIR`.
+pub(super) fn scrape(admit: &Admit, _request: &Parts) -> Option<Reason> {
+    admit
+        .environment
+        .is_in_front_of_python()
+        .then(|| Reason::new(Refused::Route, "/metrics"))
+}
+
+/// `PrometheusAuthMiddleware` checks a scrape it authenticates against `allowed_ips` first, so one
+/// whose address Python would resolve from `x-forwarded-for` is left to Python while that
+/// allowlist reads the address, as [`forwarded_for`] leaves a call. A scrape the config opens to
+/// everyone is checked against no allowlist.
+pub(super) fn scrape_forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
+    (!prometheus::is_open(&admit.config)
+        && is_forwarded_untrusted(admit, request)
+        && admit.allowlists.client_addresses.reads_address())
+    .then(addressed)
 }
 
 pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
