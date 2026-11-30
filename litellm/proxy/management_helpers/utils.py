@@ -844,17 +844,17 @@ _CREDENTIAL_FIELDS: Final = frozenset(
 )
 
 
-def _object_sequence(value: object) -> Sequence[object] | None:
-    return value if isinstance(value, (list, tuple)) else None
+class _ObjectItems(Protocol):
+    def __iter__(self) -> Iterator[object]: ...
 
 
 def _without_credential_fields(value: object) -> object:
-    mapping: Final = _object_mapping(dict(value) if isinstance(value, BaseModel) else value)
+    plain: Final[object] = dict(value) if isinstance(value, BaseModel) else value
+    mapping: Final = _object_mapping(plain)
     if mapping is not None:
         return {k: _without_credential_fields(v) for k, v in mapping.items() if k not in _CREDENTIAL_FIELDS}
-    items: Final = _object_sequence(value)
-    if items is not None:
-        return [_without_credential_fields(item) for item in items]
+    if not isinstance(value, (str, bytes)) and has_attributes(value, _ObjectItems, "__iter__", "index", "count"):
+        return [_without_credential_fields(item) for item in value]
     return value
 
 
