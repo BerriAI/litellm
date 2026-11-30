@@ -7753,6 +7753,14 @@ async def _user_multi_budget_check(user_object: LiteLLM_UserTable | None) -> Non
             raise native.error()
 
 
+def _enforced_team_window(window: dict[str, object]) -> tuple[datetime | None, str] | None:
+    window_start: Final = get_budget_window_start(window)
+    duration: Final = str(window["budget_duration"])
+    if window_start is None and is_scheduled_duration(duration):
+        return None
+    return window_start, window_counter_name(duration, window_start)
+
+
 async def _team_multi_budget_check(
     team_object: LiteLLM_TeamTable | None,
 ):
@@ -7770,11 +7778,9 @@ async def _team_multi_budget_check(
 
     for window in team_object.budget_limits:
         w: dict = window if isinstance(window, dict) else window.model_dump()
-        window_start = get_budget_window_start(w)
-        duration = str(w["budget_duration"])
-        if window_start is None and is_scheduled_duration(duration):
+        if (active := _enforced_team_window(w)) is None:
             continue
-        window_name = window_counter_name(duration, window_start)
+        window_start, window_name = active
         window_spend = await get_current_spend(
             counter_key=team_window_counter(team_object.team_id, window_name),
             fallback_spend=0.0,

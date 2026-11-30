@@ -407,10 +407,11 @@ class SpendCounterReseed:
         yet, so its spend belongs to a previous window.
 
         Returns None for a missing, stale or unreadable row so the caller falls
-        back to the spend-logs aggregate. A scheduled period with no row has no
-        spend, because the aggregate groups by model start time and would count
-        a request the previous period was charged for. ``entity_type`` is the counter-facing
-        label ("Key"/"Team"); anything else has no row and returns None.
+        back to the spend-logs aggregate. ``entity_type`` is the counter-facing
+        label ("Key"/"Team"); anything else has no row and returns None. A
+        scheduled period with no row has no spend, and an unreadable one stays
+        unknown, because the aggregate groups by model start time and would
+        count a request the previous period was charged for.
         """
         if prisma_client is None:
             return None
@@ -466,7 +467,7 @@ class SpendCounterReseed:
                 window_duration=window_duration,
                 expected_window_start=window_start,
             )
-            if from_table is not None:
+            if from_table is not None or is_scheduled_duration(window_duration):
                 return from_table
         return await SpendCounterReseed.window_from_spend_logs(
             prisma_client=prisma_client,

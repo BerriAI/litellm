@@ -68,7 +68,8 @@ async def test_a_scheduled_period_without_a_row_does_not_reseed_from_spend_logs(
     assert await SpendCounterReseed.window_from_db(prisma, "Team", "t", period, period_start) == 0.0
     assert await SpendCounterReseed.window_from_db(prisma, "Team", "t", "1d", period_start) == 100.0
     failing: Final = _FakePrismaClient(error=RuntimeError("connection reset"), spend_logs_total=100.0)
-    assert await SpendCounterReseed.window_from_db(failing, "Team", "t", period, period_start) == 100.0
+    assert await SpendCounterReseed.window_from_db(failing, "Team", "t", period, period_start) is None
+    assert failing.db.litellm_spendlogs.call_count == 0
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
