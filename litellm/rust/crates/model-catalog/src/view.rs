@@ -9,6 +9,7 @@ use litellm_cost::adjust::CostConfig;
 use litellm_cost::candidates::{self, CandidateTable, NameForms, Registration, RowRef};
 use litellm_cost::price::Adjustments;
 use litellm_cost::row::RowFacts;
+use litellm_llms_types::providers::bedrock::is_bedrock_cross_region_profile_of;
 use serde_json::Value;
 
 use crate::fallback::CapabilityRules;
@@ -122,8 +123,8 @@ impl<'a, V: CatalogView + ?Sized> CostLookup<'a, V> {
     }
 }
 
-/// The catalog's answers to litellm-cost's candidate walk. Only row facts cross: which key a name finds, whether a row
-/// declares a rate and what `register_model` wrote. Which rows to try, and in which order, is litellm-cost's
+/// The catalog's answers to litellm-cost's candidate walk. Row facts cross (which key a name finds, whether a row
+/// declares a rate, what `register_model` wrote) and how a name is spelled. Which rows to try, and in which order, is litellm-cost's
 impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
     fn contains(&self, key: &str) -> bool {
         self.table.contains(key)
@@ -182,6 +183,10 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
 
     fn is_renamed_model(&self, name: &str) -> bool {
         self.context.names.renamed_models.contains(name)
+    }
+
+    fn is_cross_region_profile_of(&self, requested: &str, served: &str, provider: &str) -> bool {
+        provider == "bedrock" && is_bedrock_cross_region_profile_of(requested, served)
     }
 }
 
