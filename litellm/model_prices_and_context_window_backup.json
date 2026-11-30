@@ -127812,8 +127812,9 @@
     },
     "fal_ai/bria/upscale/image/exact": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"per request for an output image up to 24 MP, which covers the default output of about 16.8 MP; outputs above 24 MP and up to 48 MP are $0.16 and outputs above 48 MP and up to 72 MP are $0.24 per request and have no catalog field"},
+        "metadata": {"comment":"fal bills this endpoint per request by output size, $0.08 up to 24 MP, $0.16 above 24 MP and up to 48 MP and $0.24 above 48 MP and up to 72 MP, and reports the charge in the x-fal-billable-units response header as 1, 2 or 3 units, priced at output_cost_per_billable_unit dollars per unit. A 16.8 MP output was 1 unit and a 39.2 MP output was 2 units, measured 2026-11-30. The per-image price covers the default output of about 16.8 MP and is used when the header is absent"},
         "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.08,
         "output_cost_per_image": 0.08,
         "source": "https://fal.ai/models/bria/upscale/image/exact",
         "supported_endpoints": [
