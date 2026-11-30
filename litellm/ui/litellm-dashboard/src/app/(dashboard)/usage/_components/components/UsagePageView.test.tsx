@@ -808,6 +808,7 @@ describe("UsagePage", () => {
       typeof start === "string"
         ? {
             ...mockGatewayActivity,
+            has_prior_activity: false,
             by_date: [{ date: yesterday, successful_requests: 70, failed_requests: 3 }],
           }
         : mockGatewayActivity,
@@ -819,6 +820,24 @@ describe("UsagePage", () => {
     expect(overview().getByText(/Based on 1 of 90 days of history/)).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("pick-a-different-range"));
     expect(overview().getByText("26,645")).toBeInTheDocument();
+  });
+
+  it("includes idle days in the projection when the deployment has older request history", async () => {
+    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    mockGatewayDailyActivityCall.mockImplementation(async (_token, _start, _end, includePriorActivity) =>
+      includePriorActivity
+        ? {
+            ...mockGatewayActivity,
+            has_prior_activity: true,
+            by_date: [{ date: yesterday, successful_requests: 80, failed_requests: 10 }],
+          }
+        : mockGatewayActivity,
+    );
+
+    renderWithProviders(<UsagePage {...defaultProps} />);
+
+    expect(await overview().findByText("365")).toBeInTheDocument();
+    expect(overview().queryByText(/days of history/)).not.toBeInTheDocument();
   });
 
   it("keeps failure analytics off the cost overview and on the Errors tab", async () => {

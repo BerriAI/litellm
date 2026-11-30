@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING, Annotated, Final
 
 from pydantic import Field, TypeAdapter
+from typing_extensions import TypedDict
 
 from litellm.models.gateway_activity import GatewayActivity
 
@@ -30,6 +31,13 @@ _ACTIVITY_SQL: Final = """
 _ACTIVITY_ROWS_ADAPTER: Final = TypeAdapter(tuple[Annotated[GatewayActivity, Field(discriminator="kind")], ...])
 
 
+class _PriorActivityRow(TypedDict):
+    has_prior_activity: bool
+
+
+_PRIOR_ACTIVITY_ROW: Final = TypeAdapter(tuple[_PriorActivityRow])
+
+
 class GatewayActivityRepository:
     def __init__(self, prisma_client: "PrismaClient") -> None:
         self._prisma_client = prisma_client
@@ -39,3 +47,16 @@ class GatewayActivityRepository:
             _ACTIVITY_SQL, start_date, end_date
         )
         return _ACTIVITY_ROWS_ADAPTER.validate_python(raw_rows or ())
+
+    async def has_activity_before(self, date: str) -> bool:
+        raw_rows: Final = await self._prisma_client.db.query_raw(  # pyright: ignore[reportAny]  # untyped Prisma client
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM "LiteLLM_DailyGatewayRequests"
+                WHERE date < $1 AND (successful_requests > 0 OR failed_requests > 0)
+            ) AS has_prior_activity
+            """,
+            date,
+        )
+        (row,) = _PRIOR_ACTIVITY_ROW.validate_python(raw_rows)
+        return row["has_prior_activity"]

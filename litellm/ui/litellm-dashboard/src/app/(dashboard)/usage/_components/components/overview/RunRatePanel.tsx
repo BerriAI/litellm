@@ -13,10 +13,12 @@ export default function RunRatePanel({ accessToken }: { accessToken: string }) {
   const { start, end } = runRateWindow(new Date());
   const activity = useQuery({
     queryKey: ["usageRunRate", getRequestBaseUrl(), accessToken, start, end],
-    queryFn: (): Promise<GatewayActivity> => gatewayDailyActivityCall(accessToken, start, end),
+    queryFn: (): Promise<GatewayActivity> => gatewayDailyActivityCall(accessToken, start, end, true),
     retry: false,
   });
-  const projection = activity.isSuccess ? projectRunRate(activity.data.by_date, { start, end }) : null;
+  const projection = activity.isSuccess
+    ? projectRunRate(activity.data.by_date, { start, end }, activity.data.has_prior_activity)
+    : null;
 
   return (
     <Panel icon={Activity} title={t("usage.runRate.title")}>

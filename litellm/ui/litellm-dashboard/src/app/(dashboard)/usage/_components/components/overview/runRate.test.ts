@@ -18,7 +18,18 @@ describe("request run rate", () => {
     ];
 
     const expected = { days: 90, total: 900, dailyAverage: 10, annualRequests: 3650 };
-    expect(projectRunRate(rows, window)).toEqual(expected);
+    expect(projectRunRate(rows, window, true)).toEqual(expected);
+  });
+
+  it("uses all 90 days if activity predates the window even when its first days are idle", () => {
+    const rows = [{ date: "2024-04-09", successful_requests: 80, failed_requests: 10 }];
+
+    expect(projectRunRate(rows, window, true)).toEqual({
+      days: 90,
+      total: 90,
+      dailyAverage: 1,
+      annualRequests: 365,
+    });
   });
 
   it("counts missing dates after the first record as zero and projects from the shorter period", () => {
@@ -28,10 +39,19 @@ describe("request run rate", () => {
     ];
 
     const expected = { days: 5, total: 7, dailyAverage: 1.4, annualRequests: 511 };
-    expect(projectRunRate(rows, window)).toEqual(expected);
+    expect(projectRunRate(rows, window, false)).toEqual(expected);
   });
 
   it("does not estimate annual volume without any records in the window", () => {
-    expect(projectRunRate([{ date: "2024-01-12", successful_requests: 1, failed_requests: 0 }], window)).toBeNull();
+    expect(projectRunRate([], window, false)).toBeNull();
+  });
+
+  it("projects zero when the full window was idle but earlier requests exist", () => {
+    expect(projectRunRate([], window, true)).toEqual({
+      days: 90,
+      total: 0,
+      dailyAverage: 0,
+      annualRequests: 0,
+    });
   });
 });

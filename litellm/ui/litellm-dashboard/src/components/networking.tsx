@@ -2289,6 +2289,7 @@ export const gatewayDailyActivityCall = async (
   accessToken: string,
   startTime: Date | string,
   endTime: Date | string,
+  includePriorActivity?: boolean,
 ) => {
   /**
    * Get gateway request counts (SGR) recorded by the proxy middleware.
@@ -2307,6 +2308,7 @@ export const gatewayDailyActivityCall = async (
       query: {
         start_date: formatDate(startTime),
         end_date: formatDate(endTime),
+        include_prior_activity: includePriorActivity,
       },
     });
   } catch (error) {

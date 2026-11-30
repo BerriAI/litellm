@@ -87,6 +87,9 @@ async def get_gateway_daily_activity(
     activity: GatewayActivityRepositoryDep,
     start_date: str | None = Query(default=None, description="Start date in YYYY-MM-DD format"),
     end_date: str | None = Query(default=None, description="End date in YYYY-MM-DD format"),
+    include_prior_activity: Annotated[
+        bool, Query(description="Check for recorded requests before the start date")
+    ] = False,
 ) -> GatewayRequestActivityResponse:
     """
     Successful and failed gateway requests, counted at the ASGI edge.
@@ -110,6 +113,7 @@ async def get_gateway_daily_activity(
     selected_start: Final = start_date or default_start
     selected_end: Final = end_date or default_end
     activity_rows: Final = await activity.get_activity(selected_start, selected_end)
+    has_prior_activity: Final = await activity.has_activity_before(selected_start) if include_prior_activity else None
     rows: Final = tuple(row for row in activity_rows if isinstance(row, GatewayRouteActivity))
     status_code_rows: Final = tuple(row for row in activity_rows if isinstance(row, GatewayStatusCodeActivity))
     verbose_proxy_logger.debug("/gateway/daily/activity - aggregated %d rows", len(rows))
@@ -120,4 +124,5 @@ async def get_gateway_daily_activity(
         by_date=_fold_by_date(rows),
         by_route=_fold_by_route(rows),
         by_status_code=_fold_by_status_code(status_code_rows),
+        has_prior_activity=has_prior_activity,
     )

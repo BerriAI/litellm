@@ -21,11 +21,15 @@ export const runRateWindow = (now: Date) => {
 export const projectRunRate = (
   rows: readonly GatewayRequestDay[],
   { start, end }: ReturnType<typeof runRateWindow>,
+  hasPriorActivity: boolean | null | undefined,
 ) => {
   const windowRows = rows.filter(({ date }) => date >= start && date <= end);
-  if (windowRows.length === 0) return null;
+  if (windowRows.length === 0 && hasPriorActivity !== true) return null;
 
-  const firstDay = windowRows.reduce((earliest, { date }) => (date < earliest ? date : earliest), end);
+  const firstDay =
+    hasPriorActivity === false
+      ? windowRows.reduce((earliest, { date }) => (date < earliest ? date : earliest), end)
+      : start;
   const days = (Date.parse(end) - Date.parse(firstDay)) / MILLISECONDS_PER_DAY + 1;
   const total = windowRows.reduce((requests, row) => requests + row.successful_requests + row.failed_requests, 0);
   const dailyAverage = total / days;
