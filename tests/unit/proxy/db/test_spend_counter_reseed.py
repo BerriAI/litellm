@@ -58,6 +58,18 @@ async def test_a_scheduled_team_window_never_reseeds_from_the_team_row() -> None
     counter: Final = "spend:team:t:window:sched:UTC:mon:08:00-13:00@2026-11-23T08:00:00+00:00"
     assert await SpendCounterReseed.from_db(prisma, counter) is None
 
+
+@pytest.mark.asyncio
+async def test_a_scheduled_period_without_a_row_does_not_reseed_from_spend_logs() -> None:
+    """Spend logs are grouped by model start time, so they would count a request the previous period was charged for."""
+    prisma: Final = _FakePrismaClient(row=None, spend_logs_total=100.0)
+    period: Final = "sched:UTC:mon:13:00-18:00@2026-11-23T13:00:00+00:00"
+    period_start: Final = datetime(2026, 11, 23, 13, tzinfo=timezone.utc)
+    assert await SpendCounterReseed.window_from_db(prisma, "Team", "t", period, period_start) == 0.0
+    assert await SpendCounterReseed.window_from_db(prisma, "Team", "t", "1d", period_start) == 100.0
+    failing: Final = _FakePrismaClient(error=RuntimeError("connection reset"), spend_logs_total=100.0)
+    assert await SpendCounterReseed.window_from_db(failing, "Team", "t", period, period_start) == 100.0
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "family,table_name,id_field",

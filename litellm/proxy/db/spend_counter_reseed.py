@@ -407,7 +407,9 @@ class SpendCounterReseed:
         yet, so its spend belongs to a previous window.
 
         Returns None for a missing, stale or unreadable row so the caller falls
-        back to the spend-logs aggregate. ``entity_type`` is the counter-facing
+        back to the spend-logs aggregate. A scheduled period with no row has no
+        spend, because the aggregate groups by model start time and would count
+        a request the previous period was charged for. ``entity_type`` is the counter-facing
         label ("Key"/"Team"); anything else has no row and returns None.
         """
         if prisma_client is None:
@@ -435,7 +437,10 @@ class SpendCounterReseed:
             )
             return None
 
-        return recorded_window_spend(row, entity_type, expected_window_start)
+        recorded: Final = recorded_window_spend(row, entity_type, expected_window_start)
+        if recorded is None and is_scheduled_duration(window_duration):
+            return 0.0
+        return recorded
 
     @staticmethod
     async def window_from_db(
