@@ -14,7 +14,9 @@ use litellm_host::{
     lifecycle::{CallEvent, ExecutionEvent, FailureOrigin, Timing, epoch_seconds},
     machine::{HostFailure, Machine, MachineStep},
     observation::ObservationSender,
-    protocol::{HostRequest, InterceptRequest, Protocol, Reply, StreamDelivery, UnobservedTail},
+    protocol::{
+        HostRequest, InterceptRequest, Offered, Protocol, Reply, StreamDelivery, UnobservedTail,
+    },
 };
 
 use crate::PythonHostCalls;
@@ -28,11 +30,8 @@ type ProtocolOf<H> = <H as PythonBinding>::Protocol;
 type ErrorOf<H> = <ProtocolOf<H> as Protocol>::Error;
 type ResponseOf<H> = <ProtocolOf<H> as Protocol>::Response;
 type Interruption<H> = Option<HostFailure<ErrorOf<H>>>;
-type StartMachine<P, M> = Box<
-    dyn FnOnce(Python<'_>, &Bound<'_, PyDict>, <P as Protocol>::Request) -> PyResult<M>
-        + Send
-        + Sync,
->;
+type StartMachine<D, M> =
+    Box<dyn FnOnce(Python<'_>, &Bound<'_, PyDict>, D) -> PyResult<M> + Send + Sync>;
 type Body = Coroutine<Yielded, PyResult<Py<PyAny>>>;
 
 pub struct CallOptions {
@@ -131,7 +130,7 @@ where
     caller: PythonCaller,
     parts: SharedParts<H, L>,
     native: NativeMachine<M>,
-    start: Option<StartMachine<ProtocolOf<H>, M>>,
+    start: Option<StartMachine<<H as PythonBinding>::Decoded, M>>,
     streaming: bool,
     detached: bool,
     drains: bool,
@@ -336,6 +335,10 @@ where
                 reply.send(Ok(()));
                 Ok(())
             }
+            HostRequest::Stream(StreamDelivery::Offer(head, chunks, reply)) => {
+                reply.send(Offered::Declined(head, chunks));
+                Ok(())
+            }
             HostRequest::Stream(StreamDelivery::Open(head, reply)) => {
                 self.streaming = true;
                 self.drains = ProtocolOf::<H>::detached_drain(&head).is_some();
@@ -414,7 +417,9 @@ where
         self.parts().observation.ended_at = Some(epoch_seconds());
         let response = match completion {
             HostedCompletion::Complete(response) => response,
-            HostedCompletion::StreamEnded | HostedCompletion::Detached => {
+            HostedCompletion::StreamEnded
+            | HostedCompletion::Detached
+            | HostedCompletion::HandedOver => {
                 let none = Python::attach(|py| py.None());
                 let succeeded = self.succeeded(none).await;
                 let cancelled = self.parts().interrupted.take();
@@ -661,11 +666,7 @@ where
 
 pub fn run_call<H, M, L>(
     py: Python<'_>,
-    start: impl FnOnce(
-        Python<'_>,
-        &Bound<'_, PyDict>,
-        <H::Protocol as Protocol>::Request,
-    ) -> PyResult<M>
+    start: impl FnOnce(Python<'_>, &Bound<'_, PyDict>, H::Decoded) -> PyResult<M>
     + Send
     + Sync
     + 'static,
