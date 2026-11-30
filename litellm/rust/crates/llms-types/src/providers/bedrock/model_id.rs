@@ -136,18 +136,38 @@ mod tests {
     }
 
     #[rstest]
-    #[case::cross_region("us.anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
-    #[case::canada_cross_region("ca.anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
+    #[case::plain_id("anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
+    #[case::bedrock_route("bedrock/anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
     #[case::converse_route("bedrock/converse/anthropic.claude-x", "anthropic.claude-x")]
     #[case::mantle_route(
         "bedrock/mantle/anthropic.claude-sonnet-5",
         "anthropic.claude-sonnet-5"
     )]
+    #[case::cross_region("us.anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
+    #[case::canada_cross_region("ca.anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
+    #[case::gov_cross_region("us-gov.anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
+    #[case::routed_cross_region(
+        "bedrock/converse/us.anthropic.claude-x-v1:0",
+        "anthropic.claude-x-v1:0"
+    )]
     #[case::invoke_route_cross_region("invoke/global.anthropic.claude-x", "anthropic.claude-x")]
+    #[case::not_a_geo("usa.anthropic.claude-x", "usa.anthropic.claude-x")]
     #[case::throughput_suffix("anthropic.claude-x-v2:0:51k", "anthropic.claude-x-v2:0")]
+    #[case::cross_region_throughput_suffix(
+        "us.anthropic.claude-x-v2:0:51k",
+        "anthropic.claude-x-v2:0"
+    )]
     #[case::version_pair_without_throughput("anthropic.claude-x:1:2", "anthropic.claude-x:1:2")]
     #[case::context_tag("anthropic.claude-x[1m]", "anthropic.claude-x")]
+    #[case::context_tag_after_throughput(
+        "anthropic.claude-x-v2:0:51k[1m]",
+        "anthropic.claude-x-v2:0:51k"
+    )]
     #[case::region_path("us-east-1/anthropic.claude-x", "anthropic.claude-x")]
+    #[case::routed_region_path(
+        "bedrock/us-gov-west-1/openai.gpt-oss-20b-1:0",
+        "openai.gpt-oss-20b-1:0"
+    )]
     #[case::region_path_keeps_cross_region(
         "bedrock/us-east-1/us.anthropic.claude-x",
         "us.anthropic.claude-x"
@@ -156,12 +176,29 @@ mod tests {
         "arn:aws:bedrock:us-east-1:123:application-inference-profile/us.anthropic.claude-x",
         "anthropic.claude-x"
     )]
+    #[case::routed_opaque_arn(
+        "bedrock/converse/arn:aws:bedrock:us-east-1:123:provisioned-model/abc123",
+        "abc123"
+    )]
+    #[case::foundation_model_arn(
+        "arn:aws:bedrock:us-east-1:123:foundation-model/anthropic.claude-x-v1:0",
+        "anthropic.claude-x-v1:0"
+    )]
     #[case::nova_2_custom(
         "bedrock/nova-2/arn:aws:bedrock:us-east-1:1:custom-model/x",
         "amazon.nova-2-custom"
     )]
     #[case::nova_custom("bedrock/nova/arn:aws:x", "amazon.nova-custom")]
+    #[case::unrouted_nova_custom("nova/arn:aws:x", "amazon.nova-custom")]
+    #[case::a_nova_foundation_model("us.amazon.nova-pro-v1:0", "amazon.nova-pro-v1:0")]
     fn base_model_matches_the_python_resolution(#[case] model: &str, #[case] expected: &str) {
         assert_eq!(bedrock_base_model(model), expected);
+    }
+
+    #[rstest]
+    #[case::us("us")]
+    #[case::global("global")]
+    fn a_bare_geo_word_is_its_own_base_model_where_python_raises(#[case] model: &str) {
+        assert_eq!(bedrock_base_model(model), model);
     }
 }
