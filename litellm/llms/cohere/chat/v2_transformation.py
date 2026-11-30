@@ -1,4 +1,5 @@
 import itertools
+import re
 import reprlib
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
@@ -27,7 +28,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
-from litellm.types.llms.cohere import CohereV2ChatResponse
+from litellm.types.llms.cohere import CohereV2ChatResponse, CohereV2Usage
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAnnotation,
@@ -36,7 +37,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import ModelResponse, Usage
 
-from ..common_utils import CohereError, CohereV2ModelResponseIterator
+from ..common_utils import CohereError, CohereV2ModelResponseIterator, cohere_v2_usage
 from ..common_utils import validate_environment as cohere_validate_environment
 
 if TYPE_CHECKING:
@@ -80,6 +81,7 @@ _SCHEMA_KEYWORDS_COHERE_REJECTS: Final = frozenset(
 )
 _PATTERN_SYNTAX_COHERE_REJECTS: Final = ("(?=", "(?!", "(?<=", "(?<!")
 _COHERE_PROVIDERS: Final = ("cohere_chat", "cohere")
+_DATED_VERSION_SUFFIX: Final = re.compile(r"-\d{2}-\d{4}")
 _REASONING_FIELDS: Final = frozenset({"reasoning_content", "thinking_blocks"})
 _COHERE_TOOL_CALL_FIELDS: Final = frozenset({"id", "type", "function"})
 _HISTORY: Final = TypeAdapter(list[object])
@@ -168,15 +170,30 @@ def _declared_reasoning(model_id: str, provider: str) -> object:
         return None
 
 
-def _listed_without_reasoning(model_ids: tuple[str, ...]) -> bool:
-    listed: Final = any(
-        litellm.utils.get_model_cost_key(model_id.rpartition("/")[2]) is not None for model_id in model_ids
+def _dated_versions(model_names: frozenset[str]) -> tuple[str, ...]:
+    return tuple(
+        name for name in litellm.model_cost if _DATED_VERSION_SUFFIX.fullmatch(name[-8:]) and name[:-8] in model_names
     )
-    declared_without: Final = any(
+
+
+def _declares_no_reasoning(model_ids: tuple[str, ...]) -> bool:
+    return any(
         _declared_reasoning(model_id, provider) is False
         for model_id, provider in itertools.product(model_ids, _COHERE_PROVIDERS)
     )
-    return (listed or declared_without) and not _any_model_supports(litellm.supports_reasoning, model_ids)
+
+
+def _listed_without_reasoning(model: str, base_model: object) -> bool:
+    if _declares_no_reasoning(_cohere_model_ids(model, None)):
+        return True
+    model_ids: Final = _cohere_model_ids(model, base_model)
+    known_ids: Final = model_ids + _dated_versions(frozenset(model_id.rpartition("/")[2] for model_id in model_ids))
+    listed: Final = any(
+        litellm.utils.get_model_cost_key(model_id.rpartition("/")[2]) is not None for model_id in known_ids
+    )
+    return (listed or _declares_no_reasoning(known_ids)) and not _any_model_supports(
+        litellm.supports_reasoning, known_ids
+    )
 
 
 def _carries_reasoning(message: object) -> bool:
@@ -552,8 +569,7 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
         )
         history: Final = _HISTORY.validate_python(data["messages"])
         resends_thinking: Final = not (
-            any(map(_carries_reasoning, history))
-            and _listed_without_reasoning(_cohere_model_ids(model, litellm_params.get("base_model")))
+            any(map(_carries_reasoning, history)) and _listed_without_reasoning(model, litellm_params.get("base_model"))
         )
         return {**data, "messages": [_cohere_history_message(message, resends_thinking) for message in history]}
 
@@ -623,18 +639,10 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
             if reasoning_content:
                 current_message.reasoning_content = reasoning_content
 
-        ## CALCULATING USAGE - use cohere `billed_units` for returning usage
-        token_usage: Final = cohere_v2_chat_response["usage"].get("tokens", {})
-        prompt_tokens: Final = token_usage.get("input_tokens", 0)
-        completion_tokens: Final = token_usage.get("output_tokens", 0)
-
         model_response.created = int(time.time())
         model_response.model = model
-        usage: Final = Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-            reasoning_tokens=token_usage.get("reasoning_tokens"),
+        usage: Final = cohere_v2_usage(CohereV2Usage.model_validate(cohere_v2_chat_response["usage"])) or Usage(
+            prompt_tokens=0, completion_tokens=0, total_tokens=0
         )
         setattr(model_response, "usage", usage)
         return model_response

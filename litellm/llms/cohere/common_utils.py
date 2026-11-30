@@ -3,7 +3,12 @@ from typing import Final, Literal
 
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.types.llms.cohere import CohereV2StreamedContent, CohereV2StreamedMessageEnd, CohereV2StreamedToolCall
+from litellm.types.llms.cohere import (
+    CohereV2StreamedContent,
+    CohereV2StreamedMessageEnd,
+    CohereV2StreamedToolCall,
+    CohereV2Usage,
+)
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
     ChatCompletionToolCallChunk,
@@ -219,6 +224,18 @@ class ModelResponseIterator:
             raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
 
 
+def cohere_v2_usage(usage: CohereV2Usage) -> Usage | None:
+    counted: Final = usage.billed_units or usage.tokens
+    if counted is None:
+        return None
+    return Usage(
+        prompt_tokens=counted.input_tokens,
+        completion_tokens=counted.output_tokens,
+        total_tokens=counted.input_tokens + counted.output_tokens,
+        reasoning_tokens=None if usage.tokens is None else usage.tokens.reasoning_tokens,
+    )
+
+
 class CohereV2ModelResponseIterator:
     """V2-specific response iterator for Cohere streaming"""
 
@@ -285,15 +302,7 @@ class CohereV2ModelResponseIterator:
         """Parse message-end events to extract finish info and usage."""
         message_end: Final = CohereV2StreamedMessageEnd.model_validate(chunk)
         finish_reason: Final = message_end.finish_reason or "COMPLETE"
-        tokens: Final = message_end.tokens
-        if tokens is None:
-            return finish_reason, None
-        return finish_reason, Usage(
-            prompt_tokens=tokens.input_tokens,
-            completion_tokens=tokens.output_tokens,
-            total_tokens=tokens.input_tokens + tokens.output_tokens,
-            reasoning_tokens=tokens.reasoning_tokens,
-        )
+        return finish_reason, None if message_end.usage is None else cohere_v2_usage(message_end.usage)
 
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
         """
