@@ -23,12 +23,12 @@ from datetime import datetime as dt_object
 from enum import Enum
 from functools import lru_cache
 from types import FunctionType, MappingProxyType, MethodType, TracebackType
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
 
 from httpx import Response, Timeout
 from openai import AsyncStream as OpenAIAsyncStream
 from openai import Stream as OpenAIStream
-from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
+from pydantic import AllowInfNan, BaseModel, JsonValue, NonNegativeFloat, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
@@ -70,6 +70,7 @@ from litellm.cost_calculator import (
     BaseTokenUsageProcessor,
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
+    billed_flat_cost,
     declared_cost_map_pricing,
     get_response_cost_from_hidden_params,
     get_usage_object,
@@ -112,6 +113,7 @@ from litellm.integrations.deepeval.deepeval import DeepEvalLogger
 from litellm.integrations.langtrace import langtrace_trace_endpoint
 from litellm.integrations.mlflow import MlflowLogger
 from litellm.integrations.sqs import SQSLogger
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.agentic_followup_failure import ServedRound
 from litellm.litellm_core_utils.batch_utils import (
@@ -135,6 +137,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     is_expected_client_error,
     native_messages_reported_cost,
+    prompt_management_callback_names,
     provider_reported_usage_cost,
     proxy_stamped_kubernetes_pod_routing,
     proxy_stamped_used_client_oauth_token,
@@ -187,6 +190,8 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    logged_content_fingerprint,
+    logs_without_prompt_fields_once_masked,
     redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
@@ -605,6 +610,14 @@ def _published_direction(
     )
 
 
+def registered_model_info(model_id: str) -> ModelInfo:
+    """``get_model_info`` for a cost-map key, under the provider its own cost-map row names. A deployment id can also
+    read as another provider's model name, and the lookup would otherwise infer that provider and miss the row."""
+    registered: Final = as_str_mapping(model_cost_table.published().get(model_id))
+    provider: Final = registered.get("litellm_provider") if registered is not None else None
+    return litellm.get_model_info(model=model_id, custom_llm_provider=provider if isinstance(provider, str) else None)
+
+
 def deployment_pricing_model_info(model_id: str | None, deployment_model: str | None) -> ModelInfo | None:
     """Pricing the router registered under this deployment's model_info.id.
 
@@ -630,7 +643,7 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
     if not isinstance(registered, dict) or not any(registered.get(key) is not None for key in _DEPLOYMENT_PRICING_KEYS):
         return None
     try:
-        merged: Final = litellm.get_model_info(model=model_id).copy()
+        merged: Final = registered_model_info(model_id).copy()
     except Exception:  # noqa: BLE001  # get_model_info raises for ids it cannot resolve a provider for
         return None
     published: Final = _published_pricing(deployment_model)
@@ -721,9 +734,18 @@ _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 _SERVED_ANTHROPIC_BODY: Final = TypeAdapter(dict[str, object])
 _GOOGLE_USAGE_FIELDS: Final = frozenset(UsageMetadata.__annotations__)
 _REDACTED_RESULT: Final = TypeAdapter(object)
+_AGENT_PRICE: Final[TypeAdapter[float]] = TypeAdapter(Annotated[NonNegativeFloat, AllowInfNan(False)])
 _DECODED_BODY: Final = TypeAdapter(object)
 _LoggedResponse = TypeVar("_LoggedResponse")
 _LoggedMessages = TypeVar("_LoggedMessages")
+
+
+@dataclass(frozen=True, slots=True)
+class A2AAgentBilling:
+    agent_id: str | None
+    cost_per_query: object
+
+
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
 
 
@@ -1014,6 +1036,14 @@ class _FailureRun:
     for_async_request: bool
 
 
+class _Copyable(Protocol):
+    def copy(self) -> object: ...
+
+
+def _is_dict(value: object) -> bool:
+    return isinstance(value, dict)
+
+
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
@@ -1066,6 +1096,9 @@ class Logging(LiteLLMLoggingBaseClass):
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None
     custom_model_info: ModelInfo | None = None
+    a2a_agent_billing: A2AAgentBilling | None = None
+    a2a_agent_cost_per_query: object = None
+    a2a_agent_id: str | None = None
     replaced_global_callback_keys: frozenset[str] = frozenset()
     stream_options = None
     litellm_request_debug: bool = False
@@ -1324,6 +1357,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._failure_logged_cost_owed_on_success: float = 0.0
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
+        self.logging_only_guardrail_masked: bool = False
 
     def copy_for_new_call(self, litellm_call_id: str, start_time: datetime.datetime) -> "Logging":
         """One turn of a long-lived connection: the connection's deployment, key and metadata under its own call id,
@@ -1680,6 +1714,27 @@ class Logging(LiteLLMLoggingBaseClass):
         if logged_params is not self.litellm_params:
             self.model_call_details["litellm_params"] = {**logged_params, "custom_llm_provider": provider}
 
+    def bill_as_a2a_agent(self, agent_id: str | None, cost_per_query: object) -> None:
+        self.a2a_agent_billing = A2AAgentBilling(agent_id=agent_id, cost_per_query=cost_per_query)
+        self.resume_billing_as_a2a_agent()
+
+    def resume_billing_as_a2a_agent(self) -> None:
+        billing: Final = self.a2a_agent_billing
+        if billing is None:
+            return
+        self.a2a_agent_cost_per_query = billing.cost_per_query
+        self.a2a_agent_id = billing.agent_id
+        if billing.agent_id is not None:
+            self.model_call_details["agent_id"] = billing.agent_id
+
+    def stop_billing_as_a2a_agent(self) -> None:
+        if self.a2a_agent_id is not None:
+            self.model_call_details.pop("agent_id", None)
+        self.a2a_agent_cost_per_query = None
+
+    def stop_attributing_to_a2a_agent(self) -> None:
+        self.a2a_agent_id = None
+
     def record_agentic_loop_params(self, params: AgenticLoopParams) -> None:
         self.model_call_details["agentic_loop_params"] = params
 
@@ -1706,11 +1761,11 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def update_from_kwargs(
         self,
-        kwargs: dict,
-        litellm_params: dict | None = None,
-        optional_params: dict | None = None,
+        kwargs: Mapping[str, object],
+        litellm_params: dict[str, object] | None = None,  # mutable-ok: "metadata" is popped from it below
+        optional_params: dict[str, object] | None = None,  # mutable-ok: kept as the logging object's own dict
         model: str | None = None,
-        user: str | None = None,
+        user: object = None,
         **additional_params: object,
     ):
         """
@@ -1720,12 +1775,14 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         base_litellm_params: Final[dict[str, object]] = {}
 
-        if isinstance(kwargs.get("metadata"), dict):
-            base_litellm_params["metadata"] = kwargs["metadata"].copy()
-        if "litellm_metadata" in kwargs and isinstance(kwargs["litellm_metadata"], dict):
-            base_litellm_params["litellm_metadata"] = kwargs["litellm_metadata"]
+        metadata: Final = kwargs.get("metadata")
+        if _is_dict(metadata):
+            base_litellm_params["metadata"] = require_attributes(metadata, _Copyable, "copy").copy()
+        litellm_metadata: Final = kwargs.get("litellm_metadata")
+        if _is_dict(litellm_metadata):
+            base_litellm_params["litellm_metadata"] = litellm_metadata
             if "metadata" not in base_litellm_params:
-                base_litellm_params["metadata"] = kwargs["litellm_metadata"].copy()
+                base_litellm_params["metadata"] = require_attributes(litellm_metadata, _Copyable, "copy").copy()
 
         if litellm_params:
             # Merge metadata carefully — don't overwrite the merged metadata
@@ -2040,7 +2097,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> CustomLogger | None:
         # First check if model starts with a known custom logger compatible callback
         # This takes precedence for backward compatibility
-        for callback_name in litellm._known_custom_logger_compatible_callbacks:
+        for callback_name in prompt_management_callback_names(litellm._known_custom_logger_compatible_callbacks):
             if model.startswith(callback_name):
                 custom_logger = _init_custom_logger_compatible_class(
                     logging_integration=callback_name,
@@ -2739,6 +2796,9 @@ class Logging(LiteLLMLoggingBaseClass):
             else response_result
         )
 
+        if self.a2a_agent_cost_per_query is not None:
+            return self._a2a_agent_response_cost(self.a2a_agent_cost_per_query)
+
         result_hidden_params: Final = getattr(priced_result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})
         if isinstance(priced_result, (BaseModel, HttpxBinaryResponseContent, litellm.CustomStreamWrapper)) and hasattr(
             priced_result, "_hidden_params"
@@ -2885,6 +2945,31 @@ class Logging(LiteLLMLoggingBaseClass):
         return None
 
     _response_cost_calculator = response_cost_calculator
+
+    def _a2a_agent_response_cost(self, cost_per_query: object) -> float | None:
+        provider: Final[object] = self.model_call_details.get("custom_llm_provider")
+        try:
+            billed_cost: Final = billed_flat_cost(
+                base_cost=_AGENT_PRICE.validate_python(cost_per_query),
+                custom_llm_provider=provider if isinstance(provider, str) else None,
+                model=self.model,
+                litellm_logging_obj=self,
+            )
+        except Exception as e:  # noqa: BLE001  # any pricing error leaves the cost unset instead of failing logging
+            self.model_call_details["response_cost_failure_debug_information"] = (
+                StandardLoggingModelCostFailureDebugInformation(
+                    error_str=str(e),
+                    traceback_str=_get_traceback_str_for_error(str(e)),
+                    model=self.model,
+                )
+            )
+            return None
+        additional_response_cost: Final[object] = self.model_call_details.get("additional_response_cost")
+        return self._recorded_response_cost(
+            billed_cost + additional_response_cost
+            if isinstance(additional_response_cost, (int, float)) and additional_response_cost > 0
+            else billed_cost
+        )
 
     def _recorded_response_cost(self, cost: float | None) -> float | None:
         if cost is None or finite_cost(cost) is not None:
@@ -4742,10 +4827,19 @@ class Logging(LiteLLMLoggingBaseClass):
                 return None
 
             self.shadow_eval_request_snapshot = None
-            prepared.details, prepared.result = callback.logging_hook(  # pyright: ignore[reportUnknownMemberType]  # logging_hook is typed with a bare dict
+            content_before_hook: Final = logged_content_fingerprint(before, prepared.result)
+            hooked_details, hooked_result = callback.logging_hook(
                 kwargs=before,
                 result=prepared.result,
                 call_type=self.call_type,
+            )
+            self.logging_only_guardrail_masked, prepared.details, prepared.result = (
+                logs_without_prompt_fields_once_masked(
+                    self.logging_only_guardrail_masked,
+                    content_before_hook,
+                    hooked_details,
+                    hooked_result,
+                )
             )
         elif isinstance(callback, CustomLogger):
             prepared.details, prepared.result = callback.logging_hook(  # pyright: ignore[reportUnknownMemberType]  # logging_hook is typed with a bare dict
@@ -5399,10 +5493,19 @@ class Logging(LiteLLMLoggingBaseClass):
                     return None
 
                 self.shadow_eval_request_snapshot = None
-                self.model_call_details, prepared.result = await callback.async_logging_hook(
+                content_before_hook: Final = logged_content_fingerprint(self.model_call_details, prepared.result)
+                hooked_details, hooked_result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook is typed with a bare dict
                     kwargs=self.model_call_details,
                     result=prepared.result,
                     call_type=self.call_type,
+                )
+                self.logging_only_guardrail_masked, self.model_call_details, prepared.result = (
+                    logs_without_prompt_fields_once_masked(
+                        self.logging_only_guardrail_masked,
+                        content_before_hook,
+                        hooked_details,
+                        hooked_result,
+                    )
                 )
             else:
                 prepared.result = redact_message_input_output_from_custom_logger(
@@ -6001,14 +6104,14 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             if callback == "logfire" and logfireLogger is not None:
                 verbose_logger.debug("reaches logfire for failure logging!")
-                kwargs = {}  # rebind-ok: each integration branch binds its own
-                for k, v in self._model_call_details_view.items():
-                    if k != "original_response":  # copy.deepcopy raises errors as this could be a coroutine
-                        kwargs[k] = v
-                kwargs["exception"] = exception
+                logfire_kwargs: Final[Mapping[str, object]] = {
+                    # copy.deepcopy raises errors on original_response as this could be a coroutine
+                    **{k: v for k, v in self._model_call_details_view.items() if k != "original_response"},
+                    "exception": exception,
+                }
 
                 logfireLogger.log_event(
-                    kwargs=kwargs,
+                    kwargs=logfire_kwargs,
                     response_obj=result,
                     start_time=start_time,
                     end_time=end_time,
@@ -7210,6 +7313,18 @@ def build_custom_logger_compatible_class(
         _levo_otel_logger: Final = LevoLogger(config=otel_config, callback_name="levo")
         _in_memory_loggers.append(_levo_otel_logger)
         return _levo_otel_logger
+    elif logging_integration == "lens":
+        from litellm.integrations.lens.sdk_callback import LensLogger, build_lens_logger
+
+        for callback in _in_memory_loggers:
+            if isinstance(callback, LensLogger):
+                return callback
+        lens_logger: Final = build_lens_logger(
+            _get_custom_logger_settings_from_proxy_server(callback_name=logging_integration),  # pyright: ignore[reportUnknownArgumentType]  # legacy config reader leaves dict parameters untyped
+        )
+        if lens_logger is not None:
+            _in_memory_loggers.append(lens_logger)
+        return lens_logger
     elif logging_integration == "otel":
         # Gate the new typed V2 adapter behind LITELLM_OTEL_V2. When off,
         # the legacy 3,227-line god-class is used unchanged. The two are
@@ -7949,6 +8064,12 @@ def get_custom_logger_compatible_class(
         elif logging_integration == "langfuse":
             for callback in _in_memory_loggers:
                 if isinstance(callback, LangfusePromptManagement):
+                    return callback
+        elif logging_integration == "lens":
+            from litellm.integrations.lens.sdk_callback import LensLogger
+
+            for callback in _in_memory_loggers:
+                if isinstance(callback, LensLogger):
                     return callback
         elif logging_integration == "otel":
             from litellm.integrations.opentelemetry import OpenTelemetry

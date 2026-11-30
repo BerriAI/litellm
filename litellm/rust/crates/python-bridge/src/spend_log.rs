@@ -1,4 +1,4 @@
-//! Python binding for the Rust spend log callback (`litellm-callbacks-spend-logger`). The proxy
+//! Python binding for the Rust spend log callback (`litellm-callbacks-spend-log`). The proxy
 //! builds one [`RustSpendLog`] over the installed Rust spend log writer, the shared spend counters
 //! and the process's token redactor, and registers its `.callback()` as a Rust `CustomLoggerV2`.
 
@@ -7,14 +7,17 @@ use std::sync::Arc;
 use litellm_callbacks::{Callback, ErasedCallback};
 use litellm_callbacks_budgets::Budgets;
 use litellm_callbacks_python::{RustCallback, hook_input, run_hosted_hook};
-use litellm_callbacks_spend_logger::{SpendLogCallback, SpendLogParts};
+use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
 use litellm_host_python::Execution;
 use litellm_spend_log_writer::PgLedgerStore;
 use pyo3::{prelude::*, types::PyDict};
 
 use crate::{
     redaction::NativeTokenRedactor,
-    redis::store::{request::NativeRequestRedis, spend_counters::NativeSpendCounters},
+    redis::{
+        events::RedisCall,
+        store::{request::NativeRequestRedis, spend_counters::NativeSpendCounters},
+    },
     spend_log_writer::RustSpendLogWriter,
 };
 
@@ -60,11 +63,14 @@ impl RustSpendLog {
         request: Option<PyRef<'py, NativeRequestRedis>>,
     ) -> PyResult<Execution> {
         let input = hook_input(Callback::manifest(&*self.0), hook, fields, call)?;
+        let redis_call = RedisCall::caller(fields.py(), None)?;
         let callback = Arc::clone(&self.0);
         let redis = request.map(|request| request.0.clone());
         Ok(run_hosted_hook(
             move |host| async move {
-                Box::pin(callback.handle_with(&input, host, redis.as_ref())).await
+                redis_call
+                    .scope(Box::pin(callback.handle_with(&input, host, redis.as_ref())))
+                    .await
             },
             host,
         ))
