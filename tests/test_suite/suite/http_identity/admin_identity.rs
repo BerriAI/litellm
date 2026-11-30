@@ -294,6 +294,24 @@ impl AdminRig {
             RotationPolicy::default(),
             gate(),
         ));
+        let budgets = Arc::new(litellm_app::admin::budgets::BudgetAdmin::new(
+            litellm_infra_postgres::billing::PgBillingRepo::new(
+                &base.pools,
+                litellm_infra_postgres::billing::BillingConfig {
+                    lease_ttl: Duration::from_secs(600),
+                    accrual_lookback_days: 7,
+                },
+                Arc::new(UlidGen),
+            ),
+            litellm_infra_postgres::budgets::PgBudgetReadRepo::new(&base.pools),
+            PgTenancyRepo::new(&base.pools),
+            SystemClock,
+        ));
+        let budget_routes = litellm_api_http::admin::budgets::router(
+            admin_auth.clone(),
+            budgets,
+            public_edge.clone(),
+        );
         let settings = Arc::new(litellm_app::admin::settings::SettingsAdmin::new(
             litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
             UlidGen,
@@ -317,6 +335,7 @@ impl AdminRig {
                 public_edge.clone(),
             ))
             .merge(settings_routes)
+            .merge(budget_routes)
             .merge(public);
         AdminRig {
             base,

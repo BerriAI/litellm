@@ -8,6 +8,7 @@ pub mod async_jobs;
 pub mod audit;
 pub mod auth;
 pub mod billing;
+pub mod budgets;
 pub mod blob;
 pub mod cache;
 pub mod catalog;

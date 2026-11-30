@@ -11,6 +11,7 @@
 
 pub mod agents;
 pub mod bootstrap;
+pub mod budgets;
 pub mod diagnostics;
 pub mod error;
 pub mod extract;

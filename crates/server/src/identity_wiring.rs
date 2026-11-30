@@ -13,6 +13,7 @@ use litellm_api_http::inference::AuthHeaderNames;
 use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
+use litellm_app::admin::budgets::BudgetAdmin;
 use litellm_app::admin::keys::{KeyStores, Keys};
 use litellm_app::admin::settings::SettingsAdmin;
 use litellm_app::auth::bootstrap::Bootstrapper;
@@ -44,6 +45,8 @@ use litellm_infra_identity::{
 };
 use litellm_infra_license::{Ed25519Verifier, TrustedKeys};
 use litellm_infra_postgres::auth::PgPrincipalRepo;
+use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::budgets::PgBudgetReadRepo;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::identity::{PgDomainRepo, PgIdentityRepo, PgUserIdentityRepo};
@@ -402,6 +405,13 @@ pub(crate) async fn build(
                 playground,
                 edge.clone(),
             ));
+    let budgets = Arc::new(BudgetAdmin::new(
+        PgBillingRepo::new(parts.pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
+        PgBudgetReadRepo::new(parts.pools),
+        PgTenancyRepo::new(parts.pools),
+        SystemClock,
+    ));
+    let budget_routes = admin::budgets::router(admin_auth.clone(), budgets, edge.clone());
     let settings = Arc::new(SettingsAdmin::new(
         PgSettingsRepo::new(parts.pools),
         UlidGen,
@@ -429,7 +439,8 @@ pub(crate) async fn build(
     }))
     .merge(admin::router(admin))
     .merge(playground_routes)
-    .merge(settings_routes);
+    .merge(settings_routes)
+    .merge(budget_routes);
     Ok(Identity {
         api,
         gate,

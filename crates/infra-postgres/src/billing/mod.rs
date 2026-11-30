@@ -40,11 +40,13 @@ use litellm_domain::money::Money;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::async_jobs::{NewAsyncJob, StreamedRun};
 use litellm_ports::billing::{
+    AdjustOutcome,
     Accrual, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, ArmedTurn, BacklogSnapshot,
     BillingError, BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope,
     SettleEffect, SettleOutcome, Settled, SettlementBatch, Suspension,
 };
 use litellm_ports::clock::IdGen;
+use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey};
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::responses::SealedBytes;
 use litellm_ports::telemetry::{NoopPlatformMetrics, PlatformMetrics};
@@ -56,6 +58,7 @@ use uuid::Uuid;
 
 use self::settle::{Item, Metered, Payload, Resolution};
 use crate::error::DbError;
+use crate::idempotency::{claim, finish};
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
 use crate::pools::PgPools;
 use crate::tenancy::{Audited, write_audit, write_audit_details};
@@ -522,11 +525,12 @@ impl BillingRepo for PgBillingRepo {
         amount: Money,
         reason: String,
         actor: UserId,
-    ) -> Result<(), BillingError> {
+        idem: Option<&IdempotencyKey>,
+    ) -> Result<AdjustOutcome, BillingError> {
         let span = txn_span!("billing.adjust_txn");
         let mut n = Statements::default();
         let result = adjust_budget(
-            &self.pool, &*self.ids, &account, amount, &reason, actor, &mut n,
+            &self.pool, &*self.ids, &account, amount, &reason, actor, idem, &mut n,
         )
         .instrument(span.clone())
         .await;
@@ -959,8 +963,9 @@ async fn adjust_budget(
     amount: Money,
     reason: &str,
     actor: UserId,
+    idem: Option<&IdempotencyKey>,
     n: &mut Statements,
-) -> Result<(), BillingError> {
+) -> Result<AdjustOutcome, BillingError> {
     if amount.is_negative() || amount == Money::ZERO {
         return Err(BillingError::InvalidBatch("an adjustment must be positive"));
     }
@@ -971,8 +976,24 @@ async fn adjust_budget(
     }
     let scope_id = owner_entity_id(account)?;
     let id = Uuid::from_bytes(account_id(account));
+    let adjustment_ulid = ids.ulid();
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
+    if let Some(key) = idem {
+        match claim(&mut tx, key).await.map_err(persistence)? {
+            IdemOutcome::Fresh => {}
+            IdemOutcome::Mismatch => {
+                tx.rollback().await.map_err(persistence)?;
+                return Err(BillingError::IdempotencyMismatch);
+            }
+            IdemOutcome::Replay { resource_id, .. } => {
+                tx.rollback().await.map_err(persistence)?;
+                return Ok(AdjustOutcome::Replayed {
+                    adjustment_id: resource_id,
+                });
+            }
+        }
+    }
     n.sent_lock();
     let locked = sqlx::query_scalar!(
         "SELECT id FROM budget_accounts WHERE id = $1 FOR UPDATE",
@@ -1011,7 +1032,7 @@ async fn adjust_budget(
                   END AS "team_id?""#,
         id,
         amount.amount(),
-        to_uuid(ids.ulid()),
+        to_uuid(adjustment_ulid),
         reason,
         to_uuid(actor.ulid()),
         account.scope.kind.as_str(),
@@ -1046,7 +1067,20 @@ async fn adjust_budget(
     )
     .await
     .map_err(persistence)?;
-    tx.commit().await.map_err(persistence)
+    let adjustment_id = adjustment_ulid.to_string();
+    if let Some(key) = idem {
+        finish(
+            &mut tx,
+            key,
+            Some(&adjustment_id),
+            201,
+            Some(&serde_json::json!({"adjustment_id": adjustment_id})),
+        )
+        .await
+        .map_err(persistence)?;
+    }
+    tx.commit().await.map_err(persistence)?;
+    Ok(AdjustOutcome::Applied { adjustment_id })
 }
 
 /// The entity id of an account whose owner is an org, team, project, key, membership or end
