@@ -3515,8 +3515,15 @@ def _complete_cohere_chat(ctx: CompletionDispatchContext) -> _CompletionDispatch
     messages: Final = ctx.messages
     model = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
     provider_config: Final = ctx.provider_config
+    dispatched_params: Final = cast(  # cast-ok: CompletionDispatchContext declares optional_params as a bare dict
+        "dict[str, object]", ctx.optional_params
+    )
+    optional_params: Final = (
+        provider_config.with_extra_body_strict_tools(dispatched_params)
+        if isinstance(provider_config, litellm.CohereV2ChatConfig)
+        else dispatched_params
+    )
     shared_session: Final = ctx.shared_session
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
