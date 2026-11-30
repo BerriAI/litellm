@@ -198,3 +198,41 @@ def test_a_reused_model_list_sends_each_call_its_own_request(
         (second_request["messages"], 0.7),
     ]
     assert model_list == unchanged_model_list
+
+
+def test_a_deployment_without_an_api_key_does_not_borrow_another_deployments_key(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    first: Final = respx_mock.post("https://first.deployment.test/v1/chat/completions").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "unavailable"}})
+    )
+    second: Final = respx_mock.post("https://second.deployment.test/v1/chat/completions").mock(
+        return_value=_chat_reply("from the second deployment")
+    )
+    model_list: Final = [
+        {
+            "model_name": "mistral-7b-instruct",
+            "litellm_params": {
+                "model": "openai/first-model",
+                "api_base": "https://first.deployment.test/v1",
+                "api_key": "first-key",
+            },
+        },
+        {
+            "model_name": "mistral-7b-instruct",
+            "litellm_params": {"model": "openai/second-model", "api_base": "https://second.deployment.test/v1"},
+        },
+    ]
+
+    litellm.completion(
+        model="mistral-7b-instruct",
+        messages=[{"role": "user", "content": "Hey, how's it going?"}],
+        model_list=model_list,
+        max_retries=0,
+    )
+
+    assert first.calls[0].request.headers["authorization"] == "Bearer first-key"
+    assert second.calls[0].request.headers["authorization"] == "Bearer env-key"
