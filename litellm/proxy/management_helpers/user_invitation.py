@@ -5,8 +5,6 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.proxy._types import CommonProxyErrors, InvitationNew, UserAPIKeyAuth
-from litellm.repositories.table_repositories import InvitationLinkRepository
-from litellm.repositories.user_repository import UserRepository
 
 _FOREIGN_KEY_FAILURE: Final = "Foreign key constraint failed on the field"
 _INVITER_FOREIGN_KEYS: Final = ("LiteLLM_InvitationLink_created_by_fkey", "LiteLLM_InvitationLink_updated_by_fkey")
@@ -32,19 +30,21 @@ async def create_invitation_for_user(
     expires_at: Final = current_time + timedelta(days=7)
 
     try:
-        if inviter == litellm_proxy_admin_name:
-            await UserRepository(prisma_client).upsert_user({"user_id": inviter})
-        response: Final = await InvitationLinkRepository(prisma_client).table.create(
-            data={
-                "user_id": data.user_id,
-                "created_at": current_time,
-                "expires_at": expires_at,
-                "created_by": inviter,
-                "updated_at": current_time,
-                "updated_by": inviter,
-            }
-        )
-        return response
+        async with prisma_client.db.tx() as transaction:
+            if inviter == litellm_proxy_admin_name:
+                await transaction.litellm_usertable.upsert(
+                    where={"user_id": inviter}, data={"create": {"user_id": inviter}, "update": {}}
+                )
+            return await transaction.litellm_invitationlink.create(
+                data={
+                    "user_id": data.user_id,
+                    "created_at": current_time,
+                    "expires_at": expires_at,
+                    "created_by": inviter,
+                    "updated_at": current_time,
+                    "updated_by": inviter,
+                }
+            )
     except Exception as e:
         message: Final = str(e)
         if _FOREIGN_KEY_FAILURE in message and any(key in message for key in _INVITER_FOREIGN_KEYS):

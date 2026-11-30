@@ -9,13 +9,15 @@ Routes covered:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import AbstractContextManager, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi.testclient import TestClient
 from prisma.errors import ForeignKeyViolationError
 
 from .conftest import VOLATILE_KEYS, normalize
@@ -73,24 +75,36 @@ def _foreign_key_violation(constraint: str) -> ForeignKeyViolationError:
     )
 
 
-def _store_users_with_invitation_foreign_keys(mock_prisma: MagicMock, users: dict[str, dict[str, object]]) -> None:
-    """Back the user upsert and invitation insert with ``users``, refusing an invitation whose ids it lacks."""
+def _transactional_invitation_database(
+    starting_users: Mapping[str, Mapping[str, object]],
+) -> tuple[MagicMock, Mapping[str, Mapping[str, object]]]:
+    committed: Final[dict[str, dict[str, object]]] = {user_id: dict(row) for user_id, row in starting_users.items()}
 
-    async def upsert(where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> SimpleNamespace:
-        user_id: Final = where["user_id"]
-        users[user_id] = {**users[user_id], **data["update"]} if user_id in users else dict(data["create"])
-        return SimpleNamespace(**users[user_id])
+    @asynccontextmanager
+    async def transaction() -> AsyncIterator[SimpleNamespace]:
+        staged: Final = {user_id: dict(row) for user_id, row in committed.items()}
 
-    async def create(data: Mapping[str, object]) -> SimpleNamespace:
-        missing: Final = next(
-            (constraint for field, constraint in _INVITATION_FOREIGN_KEYS if data[field] not in users), None
+        async def upsert(where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> SimpleNamespace:
+            user_id: Final = where["user_id"]
+            staged[user_id] = {**staged[user_id], **data["update"]} if user_id in staged else dict(data["create"])
+            return SimpleNamespace(**staged[user_id])
+
+        async def create(data: Mapping[str, object]) -> SimpleNamespace:
+            missing: Final = next(
+                (constraint for field, constraint in _INVITATION_FOREIGN_KEYS if data[field] not in staged), None
+            )
+            if missing is not None:
+                raise _foreign_key_violation(missing)
+            return SimpleNamespace(id="inv-new", is_accepted=False, accepted_at=None, **data)
+
+        yield SimpleNamespace(
+            litellm_usertable=SimpleNamespace(upsert=upsert),
+            litellm_invitationlink=SimpleNamespace(create=create),
         )
-        if missing is not None:
-            raise _foreign_key_violation(missing)
-        return SimpleNamespace(id="inv-new", is_accepted=False, accepted_at=None, **data)
+        committed.clear()
+        committed.update(staged)
 
-    mock_prisma.db.litellm_usertable.upsert = AsyncMock(side_effect=upsert)
-    mock_prisma.db.litellm_invitationlink.create = AsyncMock(side_effect=create)
+    return MagicMock(db=SimpleNamespace(tx=transaction)), committed
 
 
 # ---------------------------------------------------------------------------
@@ -111,10 +125,9 @@ def _store_users_with_invitation_foreign_keys(mock_prisma: MagicMock, users: dic
     ids=["never-logged-in", "logged-in-before"],
 )
 def test_invitation_new_with_master_key_invites_an_existing_user(
-    client,
-    auth_as,
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[object]],
     monkeypatch: pytest.MonkeyPatch,
-    mock_prisma: MagicMock,
     master_key_user_id: str | None,
     admin_row_before: dict[str, object] | None,
     admin_row_after: dict[str, object],
@@ -123,11 +136,9 @@ def test_invitation_new_with_master_key_invites_an_existing_user(
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
-    users: Final[dict[str, dict[str, object]]] = {"user-target": {"user_id": "user-target"}}
-    if admin_row_before is not None:
-        users["default_user_id"] = dict(admin_row_before)
-    _store_users_with_invitation_foreign_keys(mock_prisma, users)
-    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    admin_rows: Final = {} if admin_row_before is None else {"default_user_id": admin_row_before}
+    prisma, users = _transactional_invitation_database({"user-target": {"user_id": "user-target"}, **admin_rows})
+    monkeypatch.setattr(ps, "prisma_client", prisma)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN, user_id=master_key_user_id):
         response: Final = client.post("/invitation/new", json={"user_id": "user-target"})
@@ -167,10 +178,9 @@ def test_invitation_new_with_master_key_invites_an_existing_user(
     ids=["invited-user-missing", "inviter-missing"],
 )
 def test_invitation_new_names_the_user_that_does_not_exist(
-    client,
-    auth_as,
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[object]],
     monkeypatch: pytest.MonkeyPatch,
-    mock_prisma: MagicMock,
     inviter_user_id: str,
     users: dict[str, dict[str, object]],
     error: str,
@@ -178,15 +188,16 @@ def test_invitation_new_names_the_user_that_does_not_exist(
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
-    _store_users_with_invitation_foreign_keys(mock_prisma, dict(users))
-    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    prisma, users_after = _transactional_invitation_database(users)
+    monkeypatch.setattr(ps, "prisma_client", prisma)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN, user_id=inviter_user_id):
         response: Final = client.post("/invitation/new", json={"user_id": "user-target"})
 
-    assert (response.status_code, response.json()) == (
+    assert (response.status_code, response.json(), users_after) == (
         400,
         {"error": {"message": str({"error": error}), "type": "invalid_request_error", "param": None, "code": "400"}},
+        users,
     )
 
 
