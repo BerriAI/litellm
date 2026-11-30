@@ -114,8 +114,6 @@ pub fn router(assets: Arc<dyn AssetSource>, cfg: ConsoleConfig) -> Router {
         .route("/ui", get(index).options(allow))
         .route("/ui/", get(index).options(allow))
         .route("/ui/v1/config", get(config).options(allow))
-        .route("/ui/v1/logo", get(not_found))
-        .route("/ui/v1/favicon", get(not_found))
         .route("/ui/{*path}", get(asset).options(allow))
         .route("/", get(move || async move { found(&redirect) }))
         .route("/swagger", get(|| async { found(API_REFERENCE) }))
@@ -141,10 +139,6 @@ fn error(status: StatusCode, code: &str, message: &str) -> Response {
         body.to_string(),
     )
         .into_response()
-}
-
-async fn not_found() -> Response {
-    error(StatusCode::NOT_FOUND, "not_found", "not found")
 }
 
 async fn allow() -> Response {

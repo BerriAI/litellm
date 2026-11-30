@@ -6,6 +6,7 @@ pub mod idempotent;
 pub mod key_storage;
 pub mod keys;
 pub mod scope;
+pub mod settings;
 pub mod me;
 pub mod tenancy;
 

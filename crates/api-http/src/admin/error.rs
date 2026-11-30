@@ -451,6 +451,11 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
                 "payload_too_large",
                 "the request body is too large",
             ),
+            F::UnsupportedMediaType => AdminError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "the body is not a supported media type",
+            ),
             F::RateLimited { retry_after } => AdminError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",

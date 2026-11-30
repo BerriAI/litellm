@@ -14,6 +14,7 @@ use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
 use litellm_app::admin::keys::{KeyStores, Keys};
+use litellm_app::admin::settings::SettingsAdmin;
 use litellm_app::auth::bootstrap::Bootstrapper;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::identity::api_auth::{ApiAuthenticator, IdentityAuth, ProviderSecrets};
@@ -53,6 +54,7 @@ use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::scim::PgScimRepo;
+use litellm_infra_postgres::settings::PgSettingsRepo;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisFlowStore, RedisLimiter, RedisLoginThrottle, RedisSessionStore,
@@ -395,6 +397,13 @@ pub(crate) async fn build(
     ));
     let playground_routes =
         admin::me::playground_router(admin_auth.clone(), playground, edge.clone());
+    let settings = Arc::new(SettingsAdmin::new(
+        PgSettingsRepo::new(parts.pools),
+        UlidGen,
+    ));
+    let settings_routes =
+        admin::settings::router(admin_auth.clone(), Arc::clone(&settings), edge.clone())
+            .merge(admin::settings::public_router(settings));
     let public_edge = edge.clone();
     let surfaces = auth_v1::router(AuthV1State {
         sso: Arc::new(sso),
@@ -413,7 +422,8 @@ pub(crate) async fn build(
         edge,
     }))
     .merge(admin::router(admin))
-    .merge(playground_routes);
+    .merge(playground_routes)
+    .merge(settings_routes);
     Ok(Identity {
         api,
         gate,
