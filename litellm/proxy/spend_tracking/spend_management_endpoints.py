@@ -113,7 +113,7 @@ _SPAN_TYPE_SQL_CONDITIONS: Final[Mapping[str, str]] = MappingProxyType(
         ),
     }
 )
-_SPEND_LOG_STORED_COLUMNS: Final = """
+_SPEND_LOG_LIST_COLUMNS: Final = """
                 request_id, call_type, api_key, spend, total_tokens,
                 prompt_tokens, completion_tokens, "startTime", "endTime",
                 "completionStartTime", model, model_id, model_group,
@@ -121,12 +121,10 @@ _SPEND_LOG_STORED_COLUMNS: Final = """
                 cache_hit, cache_key, request_tags, team_id,
                 organization_id, end_user, requester_ip_address,
                 session_id, status, mcp_namespaced_tool_name, agent_id,
-                litellm_call_id"""
-_SPEND_LOG_LIST_COLUMNS: Final = f"""{_SPEND_LOG_STORED_COLUMNS},
+                litellm_call_id,
                 COALESCE(request_duration_ms,
                     (EXTRACT(EPOCH FROM ("endTime" - "startTime")) * 1000)::INTEGER) AS request_duration_ms
 """
-_SESSION_SORT_SPEND_SQL: Final = f"SUM(spend) OVER (PARTITION BY {SESSION_KEY_EXPR}, api_key)"
 
 _INTERNAL_HEALTH_CHECK_API_KEYS: Final = (
     LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
@@ -3170,20 +3168,31 @@ async def ui_view_spend_logs(
         total_is_capped: Final = raw_total > SPEND_LOGS_PAGINATION_COUNT_CAP
         total_records: Final = SPEND_LOGS_PAGINATION_COUNT_CAP if total_is_capped else raw_total
 
-        sorts_by_session_spend: Final = order_column == "spend"
-        session_order_expr: Final = "session_sort_spend" if sorts_by_session_spend else _order_expr
-        session_sort_column: Final = (
-            f", {_SESSION_SORT_SPEND_SQL} AS session_sort_spend" if sorts_by_session_spend else ""
+        session_total_join: Final = (
+            f"""
+                LEFT JOIN LATERAL (
+                    SELECT SUM(spend) AS session_sort_spend
+                    FROM "LiteLLM_SpendLogs" AS session_calls
+                    WHERE session_calls.session_id = session_representatives.session_id
+                      AND session_calls.api_key = session_representatives.api_key
+                      {"AND session_calls.organization_id = ANY($1::text[])" if organization_ids is not None else ""}
+                ) AS session_totals ON session_representatives.session_id <> ''
+            """
+            if order_column == "spend"
+            else ""
+        )
+        session_order_expr: Final = (
+            "COALESCE(session_sort_spend, session_representatives.spend)" if session_total_join else _order_expr
         )
         sql_query: Final = (
             f"""
-                SELECT {_SPEND_LOG_STORED_COLUMNS}, request_duration_ms FROM (
+                SELECT session_representatives.* FROM (
                     SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
-                        {_SPEND_LOG_LIST_COLUMNS}{session_sort_column}
+                        {_SPEND_LOG_LIST_COLUMNS}
                     FROM "LiteLLM_SpendLogs"
                     WHERE {joined_conditions}
                     ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
-                ) AS session_representatives
+                ) AS session_representatives{session_total_join}
                 ORDER BY {exact_request_id_first}{session_order_expr} {_sql_dir}{_nulls_clause}, request_id
                 LIMIT ${p} OFFSET ${p + 1}
             """

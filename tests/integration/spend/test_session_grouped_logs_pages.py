@@ -50,7 +50,7 @@ _ROWS: Final = (
     _Row("g2", "g", "key-3", 15, status="failure", spend=0.01),
     *(_Row(f"h{second - 69}", "h", "key-1", second, spend=0.03) for second in range(70, 76)),
     _Row("i1", "i", "key-3", 35, status="failure", spend=0.06),
-    _Row("i2", "i", "key-3", _WINDOW_SECONDS + 1),
+    _Row("i2", "i", "key-3", _WINDOW_SECONDS + 1, spend=0.10),
 )
 _NEWEST_FIRST: Final = (
     ("h", "key-1"),
@@ -66,10 +66,10 @@ _NEWEST_FIRST: Final = (
 _COSTLIEST_FIRST: Final = (
     (("a", "key-1"), 0.20),
     (("h", "key-1"), 0.18),
+    (("i", "key-3"), 0.16),
     (("b", "key-1"), 0.15),
     (("c", "key-2"), 0.12),
     (("e1", "key-1"), 0.11),
-    (("i", "key-3"), 0.06),
     (("b", "key-2"), 0.04),
     (("f1", "key-1"), 0.035),
     (("g", "key-3"), 0.02),
