@@ -124,6 +124,7 @@ pub struct TurnReport {
     pub turn: u32,
     pub seconds: u64,
     pub runner_instance: String,
+    pub interrupted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,14 +535,22 @@ impl<B: BillingRepo, C: Clock> SessionBilling for SandboxBilling<B, C> {
             );
         }
         let first = u64::from(report.turn == 0);
+        let (basis, evidence) = if report.interrupted {
+            let evidence = serde_json::json!({
+                "reason": "client_disconnected",
+                "turn": report.turn,
+                "turn_started_at": session.turn_started_at.map(|at| at.to_string()),
+            });
+            (SettlementBasis::PartialEvidence, Some(evidence))
+        } else {
+            (SettlementBasis::Authoritative, None)
+        };
         let item = self.item(
             terms,
             state,
-            BillingEvent::Settle {
-                basis: SettlementBasis::Authoritative,
-            },
+            BillingEvent::Settle { basis },
             units(charged, first),
-            None,
+            evidence,
         )?;
         let left = remaining - charged;
         let next_part = report

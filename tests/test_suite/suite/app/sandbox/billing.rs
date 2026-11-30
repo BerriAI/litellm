@@ -161,6 +161,7 @@ fn report(turn: u32, seconds: u64) -> TurnReport {
         turn,
         seconds,
         runner_instance: "runner-1".to_owned(),
+        interrupted: false,
     }
 }
 

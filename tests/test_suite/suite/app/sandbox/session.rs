@@ -23,7 +23,7 @@ use litellm_domain::ids::{
 };
 use litellm_domain::limits::{LimitScope, ScopeKind};
 use litellm_domain::sandbox::harness::{Harness, Permission, SessionRequest};
-use litellm_domain::sandbox::harness_wire::HarnessSessionReply;
+use litellm_domain::sandbox::harness_wire::{HarnessEventWire, HarnessSessionReply};
 use litellm_domain::sandbox::profile::{
     Backend, EgressPolicy, ImageDigest, SandboxPrice, SandboxProfile,
 };
@@ -53,15 +53,35 @@ use crate::server::p3_wiring::test_key;
 use crate::support::bounded;
 
 #[derive(Default)]
-struct FakeRunner {
+pub(super) struct FakeRunner {
     down: AtomicBool,
     keys: Mutex<Vec<String>>,
     deleted: Mutex<Vec<HarnessSessionId>>,
     created: Mutex<Vec<HarnessCreate>>,
+    pub(super) script: Mutex<Option<Script>>,
+    pub(super) interrupts: Mutex<Vec<Ulid>>,
+    pub(super) stream_dropped: Arc<AtomicBool>,
+    pub(super) alive_state: Mutex<Option<String>>,
+    pub(super) approvals: Mutex<Vec<(String, bool)>>,
+    pub(super) files: Mutex<Vec<String>>,
+}
+
+/// What the next turn on the runner does: the events it emits, then it ends or stays silent.
+pub(super) struct Script {
+    pub(super) events: Vec<HarnessEventWire>,
+    pub(super) hang: bool,
+}
+
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone)]
-struct Runner(Arc<FakeRunner>);
+pub(super) struct Runner(pub(super) Arc<FakeRunner>);
 
 impl HarnessRunner for Runner {
     async fn create_session(
@@ -94,31 +114,76 @@ impl HarnessRunner for Runner {
     async fn get_session(
         &self,
         _org: OrgId,
-        _session: Ulid,
+        session: Ulid,
     ) -> Result<HarnessSessionReply, RunnerError> {
-        Err(RunnerError::Unavailable)
+        let state = self
+            .0
+            .alive_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(RunnerError::Unavailable)?;
+        Ok(HarnessSessionReply {
+            session_id: session.to_string(),
+            state,
+            harness: "claude_code".to_owned(),
+            model: "claude".to_owned(),
+            native_session_id: None,
+            turns: 0,
+        })
     }
 
     async fn run_turn(
         &self,
         _request: &HarnessTurnRequest,
     ) -> Result<HarnessEventStream, RunnerError> {
-        Err(RunnerError::Unavailable)
+        let script = self
+            .0
+            .script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or(RunnerError::Unavailable)?;
+        let state = (
+            std::collections::VecDeque::from(script.events),
+            script.hang,
+            DropFlag(Arc::clone(&self.0.stream_dropped)),
+        );
+        Ok(Box::pin(futures_util::stream::unfold(
+            state,
+            |(mut queue, hang, flag)| async move {
+                match queue.pop_front() {
+                    Some(event) => Some((Ok(event), (queue, hang, flag))),
+                    None if hang => std::future::pending().await,
+                    None => None,
+                }
+            },
+        )))
     }
 
     async fn answer_approval(
         &self,
         _org: OrgId,
         _session: Ulid,
-        _approval_id: &str,
-        _allow: bool,
+        approval_id: &str,
+        allow: bool,
         _reason: Option<String>,
     ) -> Result<(), RunnerError> {
-        Err(RunnerError::Unavailable)
+        self.0
+            .approvals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((approval_id.to_owned(), allow));
+        Ok(())
     }
 
-    async fn interrupt(&self, _org: OrgId, _session: Ulid) -> Result<(), RunnerError> {
-        Err(RunnerError::Unavailable)
+    async fn interrupt(&self, _org: OrgId, session: Ulid) -> Result<(), RunnerError> {
+        self.0
+            .interrupts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session);
+        Ok(())
     }
 
     async fn delete_session(&self, _org: OrgId, session: Ulid) -> Result<(), RunnerError> {
@@ -134,25 +199,30 @@ impl HarnessRunner for Runner {
         &self,
         _org: OrgId,
         _session: Ulid,
-        _path: &str,
+        path: &str,
     ) -> Result<Vec<u8>, RunnerError> {
-        Err(RunnerError::Unavailable)
+        self.0
+            .files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(path.to_owned());
+        Ok(path.as_bytes().to_vec())
     }
 }
 
 #[derive(Default)]
-struct FakeBilling {
+pub(super) struct FakeBilling {
     reserved: Mutex<Vec<HarnessSessionId>>,
     released: Mutex<Vec<HarnessSessionId>>,
     ended: Mutex<Vec<(HarnessSessionId, SessionEnd)>>,
     turn: Mutex<Option<TurnSettlement>>,
-    reports: Mutex<Vec<TurnReport>>,
+    pub(super) reports: Mutex<Vec<TurnReport>>,
     fail_end: AtomicBool,
     fail_for: Mutex<Vec<HarnessSessionId>>,
 }
 
 #[derive(Clone)]
-struct Billing(Arc<FakeBilling>);
+pub(super) struct Billing(pub(super) Arc<FakeBilling>);
 
 impl SessionBilling for Billing {
     async fn reserve(
@@ -239,7 +309,7 @@ impl SessionBilling for Billing {
     }
 }
 
-type Svc = SessionService<
+pub(super) type Svc = SessionService<
     PgHarnessSessionRepo,
     PgSandboxProfileRepo,
     Runner,
@@ -249,16 +319,16 @@ type Svc = SessionService<
     Billing,
 >;
 
-struct Env {
+pub(super) struct Env {
     _db: TestDb,
-    pool: PgPool,
-    pools: PgPools,
-    svc: Svc,
-    runner: Arc<FakeRunner>,
-    billing: Arc<FakeBilling>,
-    ids: FixtureIds,
-    profile: SandboxProfileId,
-    caller: SessionCaller,
+    pub(super) pool: PgPool,
+    pub(super) pools: PgPools,
+    pub(super) svc: Svc,
+    pub(super) runner: Arc<FakeRunner>,
+    pub(super) billing: Arc<FakeBilling>,
+    pub(super) ids: FixtureIds,
+    pub(super) profile: SandboxProfileId,
+    pub(super) caller: SessionCaller,
 }
 
 fn profile_value() -> SandboxProfile {
@@ -280,11 +350,11 @@ fn profile_value() -> SandboxProfile {
     }
 }
 
-fn session_config() -> SessionConfig {
+pub(super) fn session_config() -> SessionConfig {
     SessionConfig::new(url::Url::parse("https://gateway.test/harness/v1").unwrap())
 }
 
-fn session_service(
+pub(super) fn session_service(
     pools: &PgPools,
     runner: &Arc<FakeRunner>,
     billing: &Arc<FakeBilling>,
@@ -324,7 +394,7 @@ pub(super) fn caller_facts(ids: &FixtureIds) -> PrincipalFacts {
     }
 }
 
-fn caller_of(ids: &FixtureIds, key: Ulid, team_admin: bool) -> SessionCaller {
+pub(super) fn caller_of(ids: &FixtureIds, key: Ulid, team_admin: bool) -> SessionCaller {
     SessionCaller {
         org: OrgId::new(ids.org),
         team: TeamId::new(ids.team),
@@ -338,7 +408,7 @@ fn caller_of(ids: &FixtureIds, key: Ulid, team_admin: bool) -> SessionCaller {
     }
 }
 
-async fn env(case: &str, cfg: SessionConfig) -> Env {
+pub(super) async fn env(case: &str, cfg: SessionConfig) -> Env {
     let db = TestDb::fresh(case).unwrap();
     let pool = db.pool().await.unwrap();
     let pools = PgPools::connect(&PoolsConfig {
@@ -407,12 +477,12 @@ async fn env(case: &str, cfg: SessionConfig) -> Env {
 }
 
 impl Env {
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.pool.close().await;
         self.pools.close().await.unwrap();
     }
 
-    fn request(&self, harness: Harness, models: &[&str]) -> CreateSession {
+    pub(super) fn request(&self, harness: Harness, models: &[&str]) -> CreateSession {
         CreateSession {
             request: SessionRequest {
                 harness,
@@ -469,7 +539,7 @@ impl Env {
         .unwrap();
     }
 
-    async fn backdate(&self, session: HarnessSessionId, expires: &str, heartbeat: &str) {
+    pub(super) async fn backdate(&self, session: HarnessSessionId, expires: &str, heartbeat: &str) {
         sqlx::query!(
             "UPDATE harness_sessions
                 SET expires_at = now() + ($2::text)::interval,
@@ -794,10 +864,20 @@ async fn a_silent_runner_marks_the_session_lost_and_an_overdue_one_expired() {
         env.backdate(silent.id, "1 hour", "-5 minutes").await;
         env.backdate(overdue.id, "-1 minute", "0 seconds").await;
         let reaper = HarnessReaper {
-            service: session_service(&env.pools, &env.runner, &env.billing, session_config()),
+            service: Arc::new(session_service(
+                &env.pools,
+                &env.runner,
+                &env.billing,
+                session_config(),
+            )),
         };
         let other = HarnessReaper {
-            service: session_service(&env.pools, &env.runner, &env.billing, session_config()),
+            service: Arc::new(session_service(
+                &env.pools,
+                &env.runner,
+                &env.billing,
+                session_config(),
+            )),
         };
         let (a, b) = tokio::join!(reaper.service.reap(), other.service.reap());
         assert_eq!(a.unwrap() + b.unwrap(), 2);
@@ -862,6 +942,7 @@ fn report(turn: u32, seconds: u64) -> TurnReport {
         turn,
         seconds,
         runner_instance: "runner".to_owned(),
+        interrupted: false,
     }
 }
 
@@ -1315,6 +1396,54 @@ async fn a_session_that_names_no_model_and_inherits_none_is_refused() {
             env.billing.reserved.lock().unwrap().len(),
             env.billing.released.lock().unwrap().len()
         );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_silent_session_is_lost_only_when_the_runner_no_longer_holds_it() {
+    bounded(async {
+        let env = env("harness_reaper_probe", session_config()).await;
+        let create = || {
+            env.svc
+                .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+        };
+        let held = create().await.unwrap();
+        let finished = create().await.unwrap();
+        let unreachable = create().await.unwrap();
+        let answers = |state: Option<&str>| {
+            *env.runner
+                .alive_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = state.map(str::to_owned);
+        };
+
+        env.backdate(held.id, "1 hour", "-5 minutes").await;
+        answers(Some("idle"));
+        assert_eq!(env.svc.reap().await.unwrap(), 0);
+        let kept = env.svc.get(&env.caller, held.id).await.unwrap();
+        assert_eq!(kept.status, HarnessSessionState::Ready);
+        let renewed = kept.heartbeat_at.unwrap();
+        assert!(renewed > jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60));
+
+        answers(Some("terminated"));
+        env.backdate(finished.id, "1 hour", "-5 minutes").await;
+        assert_eq!(env.svc.reap().await.unwrap(), 1);
+        answers(None);
+        env.backdate(unreachable.id, "1 hour", "-5 minutes").await;
+        assert_eq!(env.svc.reap().await.unwrap(), 1);
+        for (session, status) in [
+            (&held, HarnessSessionState::Ready),
+            (&finished, HarnessSessionState::Lost),
+            (&unreachable, HarnessSessionState::Lost),
+        ] {
+            assert_eq!(
+                env.svc.get(&env.caller, session.id).await.unwrap().status,
+                status
+            );
+        }
         env.close().await;
     })
     .await;

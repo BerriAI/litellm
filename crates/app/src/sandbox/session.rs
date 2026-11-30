@@ -6,6 +6,7 @@
 //! the caller cannot see is `NotFound`, exactly like one that does not exist.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use litellm_domain::admission::scopes::PrincipalFacts;
@@ -13,7 +14,7 @@ use litellm_domain::authz::{KeyScope, Role, RoleScope};
 use litellm_domain::ids::{
     ApiKeyId, EventId, HarnessSessionId, MembershipId, ModelGroupId, OrgId, SandboxProfileId,
 };
-use litellm_domain::sandbox::harness::{PrecheckError, SessionRequest, precheck};
+use litellm_domain::sandbox::harness::{Harness, PrecheckError, SessionRequest, precheck};
 use litellm_domain::sandbox::profile::{EgressPolicy, EgressRule, SandboxProfile};
 use litellm_domain::sandbox::session::{
     HarnessSessionState, NoModelInCommon, SessionEvent, harness_permitted, session_models,
@@ -86,7 +87,7 @@ fn repo_error(error: HarnessRepoError) -> SessionError {
     }
 }
 
-fn runner_error(error: RunnerError) -> SessionError {
+pub(super) fn runner_error(error: RunnerError) -> SessionError {
     match error {
         RunnerError::QuotaExceeded { retry_after } => SessionError::QuotaExceeded { retry_after },
         RunnerError::Unavailable => SessionError::SandboxUnavailable,
@@ -534,6 +535,26 @@ where
         self.visible_session(principal, id).await
     }
 
+    /// The harnesses the caller's key and team allow it to start.
+    pub async fn harnesses(&self, principal: &SessionCaller) -> Result<Vec<Harness>, SessionError> {
+        let parent = principal.key.ok_or(SessionError::Forbidden)?;
+        let grants = self
+            .sessions
+            .parent_grants(parent, principal.team)
+            .await
+            .map_err(repo_error)?;
+        if grants.session_key {
+            return Err(SessionError::Forbidden);
+        }
+        Ok(Harness::ALL
+            .iter()
+            .copied()
+            .filter(|harness| {
+                harness_permitted(&grants.key_harnesses, &grants.team_harnesses, *harness)
+            })
+            .collect())
+    }
+
     pub async fn list(
         &self,
         principal: &SessionCaller,
@@ -877,6 +898,11 @@ where
             .map_err(repo_error)?;
         let mut ended = 0;
         for session in due {
+            if matches!(session.event, SessionEvent::HeartbeatTimeout)
+                && self.runner_confirms(session.id).await
+            {
+                continue;
+            }
             if self.end(session.id, session.event).await? {
                 tracing::warn!(
                     event = "harness_session_reaped",
@@ -888,6 +914,35 @@ where
         }
         Ok(ended)
     }
+
+    /// Whether the runner still holds the live session. The runner has no way to report to the
+    /// gateway, so a session silent past the heartbeat timeout is asked about before it is ended;
+    /// a runner that does not answer, or answers with a final state, no longer holds it.
+    async fn runner_confirms(&self, id: HarnessSessionId) -> bool {
+        let session = match self.sessions.get(id).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::error!(event = "harness_probe_lookup_failed", session = %id, %error);
+                return false;
+            }
+        };
+        let alive = match self.runner.get_session(session.org, id.ulid()).await {
+            Ok(reply) => reply
+                .state
+                .parse::<HarnessSessionState>()
+                .is_ok_and(|state| !state.is_final()),
+            Err(_) => false,
+        };
+        if alive && let Err(error) = self.sessions.heartbeat(id, self.clock.now()).await {
+            tracing::error!(event = "harness_heartbeat_failed", session = %id, %error);
+        }
+        alive
+    }
+
+    pub(super) fn runner(&self) -> &R {
+        &self.runner
+    }
 }
 
 fn unavailable() -> SessionError {
@@ -896,7 +951,7 @@ fn unavailable() -> SessionError {
 
 /// Runs the reaper every minute on the elected instance.
 pub struct HarnessReaper<S, P, R, G, C, K, L> {
-    pub service: SessionService<S, P, R, G, C, K, L>,
+    pub service: Arc<SessionService<S, P, R, G, C, K, L>>,
 }
 
 impl<S, P, R, G, C, K, L> Job for HarnessReaper<S, P, R, G, C, K, L>
