@@ -2434,6 +2434,35 @@ async def test_enrich_failure_metadata_with_full_key_lookup():
 
 
 @pytest.mark.asyncio
+async def test_enrich_remembers_a_key_missing_from_the_db_for_the_auth_cache_ttl():
+    """
+    A custom_auth identity is not a stored virtual key. Its lookup miss must not reach the database again on every
+    request, and the database is asked again once the auth cache TTL has passed so a key created later is picked up.
+    """
+    stored_key: Final = UserAPIKeyAuth(token="custom-auth-hash-not-stored", key_alias="created-later")
+    load_key: Final = AsyncMock(return_value=None)
+
+    def unresolved_metadata() -> dict[str, object]:
+        return {"user_api_key": "custom-auth-hash-not-stored", "user_api_key_team_alias": "team-alias"}
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache(default_in_memory_ttl=0.2)),
+        patch("litellm.proxy.auth.auth_checks.load_key_object", load_key),
+    ):
+        for _ in range(5):
+            result = await ProxyDBLogger._enrich_failure_metadata_with_key_info(unresolved_metadata())
+            assert result.get("user_api_key_alias") is None
+        assert load_key.await_count == 1
+
+        load_key.return_value = stored_key
+        await asyncio.sleep(0.25)
+        result = await ProxyDBLogger._enrich_failure_metadata_with_key_info(unresolved_metadata())
+        assert result["user_api_key_alias"] == "created-later"
+        assert load_key.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_enrich_failure_metadata_skips_when_team_alias_present():
     """
     When team_alias is already populated, _enrich_failure_metadata_with_key_info
