@@ -4958,6 +4958,7 @@ class LlmProviders(str, Enum):
     REKA = "reka"
     STREAMLAKE = "streamlake"
     WALLY = "wally"
+    RIFTEN_AI = "riften_ai"
     HUAWEI_MAAS = "huawei_maas"
     SARVAM = "sarvam"
     LITELLM_AGENT = "litellm_agent"
