@@ -3,15 +3,17 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain, pairwise
-from typing import Final, Literal, TypeAlias
+from typing import Annotated, Final, Literal, TypeAlias
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import ConfigDict, field_serializer, field_validator
+from pydantic import ConfigDict, WithJsonSchema, field_serializer, field_validator
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 
 Weekday: TypeAlias = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+LocalTime: TypeAlias = Annotated[time, WithJsonSchema({"type": "string", "format": "time"})]
 
 WEEKDAYS: Final[tuple[Weekday, ...]] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 SCHEDULE_PREFIX: Final = "sched:"
@@ -51,8 +53,8 @@ class BudgetSchedule(LiteLLMPydanticObjectBase):
 
     timezone: str
     days: tuple[Weekday, ...] = WEEKDAYS
-    start: time
-    end: time
+    start: LocalTime
+    end: LocalTime
 
     @field_validator("timezone")
     @classmethod

@@ -369,3 +369,12 @@ def test_a_skipped_start_time_still_leaves_the_period_active_after_the_jump() ->
 def test_a_start_one_minute_before_the_skipped_hour_ends_maps_to_the_jump() -> None:
     late: Final = BudgetSchedule(timezone=BERLIN, start="02:59", end="03:30")
     assert late.period_at(_utc("2026-03-29T01:10:00")) == (_utc("2026-03-29T01:00:00"), _utc("2026-03-29T01:30:00"))
+
+
+def test_a_scheduled_window_documents_the_same_shape_for_requests_and_responses() -> None:
+    """A model whose request and response schemas differ is split in two in the OpenAPI document."""
+    limit: Final = TypeAdapter(BudgetLimit)
+    assert limit.json_schema(mode="validation") == limit.json_schema(mode="serialization")
+    assert limit.dump_python(limit.validate_python({"max_budget": 1, "schedule": WORKDAY_MORNING}), mode="json")[
+        "schedule"
+    ] == {"timezone": BERLIN, "days": list(WEEKDAYS), "start": "08:00", "end": "13:00"}
