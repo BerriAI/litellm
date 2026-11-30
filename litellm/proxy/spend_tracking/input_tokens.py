@@ -266,7 +266,11 @@ def _unread_input(request_body: Mapping[str, object]) -> tuple[object, ...]:
     present: Final = tuple(fields for fields in _PROMPT_FIELDS if not request_body.keys().isdisjoint(fields))
     beside: Final = chain.from_iterable(_UNREAD_INPUT_FIELDS.get(fields[0], ()) for fields in present)
     unread: Final = (*beside, *chain.from_iterable(present[1:]))
-    return tuple(request_body[field] for field in unread if field in request_body)
+    return tuple(_billed_value(field, request_body[field]) for field in unread if field in request_body)
+
+
+def _billed_value(field: str, value: object) -> object:
+    return billable_input_since_newest_compaction(value) if field == "input" else value
 
 
 def models_counted_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:

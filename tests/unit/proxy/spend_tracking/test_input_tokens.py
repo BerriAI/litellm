@@ -15,8 +15,10 @@ import pytest
 import litellm
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
+    count_input_token_bounds,
     count_input_tokens,
     count_input_tokens_for_model,
+    count_unread_input_tokens,
     models_counted_for,
 )
 from litellm.router import Router
@@ -265,6 +267,26 @@ async def test_history_before_a_compaction_item_is_not_counted(model: str, earli
 
     assert full_counts[model] == compacted_counts[model]
     assert count_input_tokens_for_model(request_body=full_body, model=model) == compacted_counts[model]
+
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_history_before_a_compaction_item_beside_a_prompt_template_is_not_held(model: str) -> None:
+    compacted_body: Final = {
+        "model": model,
+        "prompt": {"id": "pmpt_template"},
+        "input": [_COMPACTION_ITEM, _TURN_AFTER_COMPACTION],
+    }
+    full_body: Final = compacted_body | {
+        "input": [{"role": "user", "content": "Plan a Tokyo trip. " * 500}, _COMPACTION_ITEM, _TURN_AFTER_COMPACTION]
+    }
+
+    assert await count_unread_input_tokens(full_body, (model,)) == await count_unread_input_tokens(
+        compacted_body, (model,)
+    )
+    assert await count_input_token_bounds(full_body, (model,)) == await count_input_token_bounds(
+        compacted_body, (model,)
+    )
 
 
 def _compaction_item_carrying(extra_block_fields: dict[str, str]) -> dict[str, str]:
