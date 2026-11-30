@@ -12,7 +12,11 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.caching.caching import responses_input_message_count, with_caller_message_count
-from litellm.exceptions import MissingMessageRoleError, UnknownPreviousResponseError, UnresolvablePreviousResponseError
+from litellm.exceptions import (
+    MissingResponsesMessageRoleError,
+    UnknownPreviousResponseError,
+    UnresolvablePreviousResponseError,
+)
 from litellm.litellm_core_utils.allowed_tools_tool_choice import unenforced_allowed_tools_tool_choice
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -100,7 +104,7 @@ def _sync_follow_up_refusal(
 
 def _missing_message_role(
     input: str | ResponseInputParam, model: str, provider: str | None
-) -> MissingMessageRoleError | None:
+) -> MissingResponsesMessageRoleError | None:
     if not isinstance(input, list):
         return None
     for index, item in enumerate(input):
@@ -110,7 +114,7 @@ def _missing_message_role(
             continue
         param: Final = f"input[{index}].role"
         message: Final = f"Missing required parameter: '{param}'."
-        return MissingMessageRoleError(
+        return MissingResponsesMessageRoleError(
             message=message,
             model=model,
             llm_provider=provider,

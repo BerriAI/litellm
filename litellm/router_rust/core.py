@@ -37,7 +37,7 @@ from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, SEMANTIC_CACHE_POLICY_KEY
-from litellm.exceptions import UnknownPreviousResponseError
+from litellm.exceptions import MissingResponsesMessageRoleError, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -5380,6 +5380,8 @@ class _Driver:
         call: "AttemptCall | None",
         error: BaseException,
     ) -> Mapping[str, object]:
+        if isinstance(error, MissingResponsesMessageRoleError):
+            raise error
         # What litellm's failure logging read, before the attempt helper's `except` wrote on it.
         detail: Final = str(error)
         if call is not None:

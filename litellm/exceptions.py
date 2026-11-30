@@ -408,6 +408,10 @@ class MissingMessageRoleError(MalformedRequestFieldError):
     pass
 
 
+class MissingResponsesMessageRoleError(MissingMessageRoleError):
+    pass
+
+
 class UnresolvablePreviousResponseError(MalformedRequestFieldError):
     pass
 
