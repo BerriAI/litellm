@@ -6,11 +6,12 @@
 
 use std::sync::LazyLock;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use litellm_python_compat::{BigInt, Value, datetime::IsoDateTime, truthy::truthy, unicode};
+use litellm_standard_logging::reconstruct_model_name;
 use num_traits::ToPrimitive;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::consts::{
     BATCH_COST_REQUEST_ID_SUFFIX, BATCH_TRACE_CALL_TYPES, CUSTOMER_IDENTITY_FIELDS,
@@ -104,7 +105,7 @@ pub fn strip_bearer(value: &str) -> &str {
 
 /// `hash_token`: the key's SHA-256 as lowercase hex.
 pub fn hash_token(token: &str) -> String {
-    format!("{:x}", Sha256::digest(token.as_bytes()))
+    hex::encode(digest(&SHA256, token.as_bytes()))
 }
 
 /// The value is a SHA-256 hex digest, so it is already the logged form of a key.
@@ -150,23 +151,6 @@ fn looks_like_model_name(model: &str) -> bool {
         .unwrap_or(model);
     candidate.chars().count() <= MAX_SPEND_LOG_MODEL_NAME_LENGTH
         && !candidate.chars().any(unicode::isspace)
-}
-
-fn reconstruct_model_name(
-    model_name: &str,
-    custom_llm_provider: Option<&str>,
-    deployment: Option<&str>,
-) -> String {
-    if let Some(deployment) = deployment
-        && deployment.contains('/')
-    {
-        return deployment.to_owned();
-    }
-    if !model_name.is_empty() && !model_name.contains('/') && custom_llm_provider == Some("bedrock")
-    {
-        return format!("bedrock/{model_name}");
-    }
-    model_name.to_owned()
 }
 
 fn scrub_raw_model_from_error_information(information: &Value, raw_model: &str) -> Value {
@@ -270,7 +254,10 @@ fn stored_user_email(auth: &RowAuthFacts) -> Value {
 /// are aware.
 fn duration_ms(start: &Timestamp, end: &Timestamp) -> Option<i64> {
     match (start.raw, end.raw) {
-        (Some(IsoDateTime::Aware(start)), Some(IsoDateTime::Aware(end)))
+        (
+            Some(IsoDateTime::Aware { utc: start, .. }),
+            Some(IsoDateTime::Aware { utc: end, .. }),
+        )
         | (Some(IsoDateTime::Naive(start)), Some(IsoDateTime::Naive(end))) => {
             Some(((end - start) as f64 / 1e6 * 1000.0) as i64)
         }

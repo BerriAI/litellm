@@ -10,11 +10,12 @@
 //! Values the host cannot spell as JSON travel as opaque tokens ([`is_opaque`]): the merge moves
 //! them between layers without reading them, and the host restores them.
 
+use litellm_llms_types::providers::bedrock::bedrock_base_model;
 use serde_json::{Map, Number, Value};
 
 use crate::{
     error::Error,
-    host::{LogLevel, ModelInfoLookup, RegistryHost},
+    host::{ModelInfoLookup, RegistryHost},
 };
 
 /// The key the host wraps a value it cannot spell as JSON in.
@@ -146,26 +147,14 @@ pub(crate) async fn discovered(
     }
 }
 
-async fn log(host: &impl RegistryHost, level: LogLevel, message: String) -> Result<(), Error> {
-    lookup(host, ModelInfoLookup::Log { level, message })
-        .await
-        .map(|_| ())
-}
-
 /// `_provider_model_id`: the model id a cost-map key or base model names, bedrock base model ids
 /// normalized.
-async fn provider_model_id(
-    host: &impl RegistryHost,
-    name: &str,
-    provider: &str,
-) -> Result<String, Error> {
-    let model_id = name.rsplit('/').next().unwrap_or(name).to_owned();
-    if !provider.starts_with("bedrock") {
-        return Ok(model_id);
-    }
-    match lookup(host, ModelInfoLookup::BedrockBase { model_id }).await? {
-        Value::String(base) => Ok(base),
-        _ => Err(malformed("bedrock_base")),
+pub(crate) fn provider_model_id<'a>(name: &'a str, provider: &str) -> &'a str {
+    let model_id = name.rsplit('/').next().unwrap_or(name);
+    if provider.starts_with("bedrock") {
+        bedrock_base_model(model_id)
+    } else {
+        model_id
     }
 }
 
@@ -223,11 +212,9 @@ async fn base_model_widened_window(
         Some(_) => return Err(raised("AttributeError", "key")),
         None => return Err(raised("KeyError", "key")),
     };
-    let route_id = provider_model_id(host, &route_key, provider).await?;
-    let base_id = provider_model_id(host, base_model, provider).await?;
-    let unversioned = base_id
-        .split_once('@')
-        .map_or(base_id.as_str(), |(id, _)| id);
+    let route_id = provider_model_id(&route_key, provider);
+    let base_id = provider_model_id(base_model, provider);
+    let unversioned = base_id.split_once('@').map_or(base_id, |(id, _)| id);
     if route_id != base_id && route_id != unversioned {
         return Ok(None);
     }
@@ -297,23 +284,13 @@ pub async fn router_model_info(
             _ => false,
         };
         if resolves {
-            log(
-                host,
-                LogLevel::Debug,
-                format!(
-                    "Azure deployment '{resolved_model}' has no base_model set; using '{fallback_key}' from the model cost map for max tokens, cost tracking, etc."
-                ),
-            )
-            .await?;
+            tracing::debug!(
+                "Azure deployment '{resolved_model}' has no base_model set; using '{fallback_key}' from the model cost map for max tokens, cost tracking, etc."
+            );
         } else {
-            log(
-                host,
-                LogLevel::Error,
-                format!(
-                    "Could not identify azure model '{resolved_model}'. Set azure 'base_model' for accurate max tokens, cost tracking, etc.- https://docs.litellm.ai/docs/proxy/cost_tracking#spend-tracking-for-azure-openai-models"
-                ),
-            )
-            .await?;
+            tracing::error!(
+                "Could not identify azure model '{resolved_model}'. Set azure 'base_model' for accurate max tokens, cost tracking, etc.- https://docs.litellm.ai/docs/proxy/cost_tracking#spend-tracking-for-azure-openai-models"
+            );
         }
     } else if provider != "azure" {
         model = Value::String(resolved_model.clone());

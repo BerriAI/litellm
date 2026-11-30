@@ -105,21 +105,23 @@ def _get_spend_logs_metadata(request: Request) -> Mapping[str, object] | None:
 
 
 def _with_client_context(
-    request_data: dict[str, object], requester_ip: str | None, user_agent: str | None
+    request_data: dict[str, object], route: str, requester_ip: str | None, user_agent: str | None
 ) -> dict[str, object]:
     """Auth gate rejections are raised before `add_litellm_data_to_request` records the
-    caller IP and User-Agent, so their failure logs would otherwise carry neither."""
-    key: Final = "litellm_metadata" if "litellm_metadata" in request_data else "metadata"
-    metadata: Final = request_data.get(key)
-    base: Final[Mapping[str, object]] = metadata if isinstance(metadata, Mapping) else EMPTY_MAPPING
-    stamped: Final = {
-        name: value
-        for name, value in (("requester_ip_address", requester_ip), ("user_agent", user_agent))
-        if value and not base.get(name)
-    }
-    if not stamped:
-        return request_data
-    return {**request_data, key: {**base, **stamped}}
+    caller IP and User-Agent, so their failure logs would otherwise carry neither. Any value
+    already there came from the client's body, so the request's own replaces it. The bucket
+    follows the route, since the spend-logs header later creates `litellm_metadata` on the
+    routes whose callbacks read it."""
+    from litellm.proxy.litellm_pre_call_utils import metadata_variable_name_for_request
+
+    key: Final = (
+        "litellm_metadata"
+        if "litellm_metadata" in request_data
+        else metadata_variable_name_for_request(route, request_data)
+    )
+    known: Final = {"requester_ip_address": requester_ip, "user_agent": user_agent}
+    kept: Final = {name: value for name, value in _metadata_bucket(request_data, key).items() if name not in known}
+    return {**request_data, key: {**kept, **{name: value for name, value in known.items() if value}}}
 
 
 def _metadata_bucket(request_data: Mapping[str, object], key: str) -> Mapping[str, object]:
@@ -309,7 +311,10 @@ class UserAPIKeyAuthExceptionHandler:
                 request_data=_with_spend_logs_metadata(
                     dict(
                         _with_redaction_headers(
-                            _with_client_context(request_context, requester_ip, user_agent), request
+                            _with_client_context(
+                                request_context, normalize_request_route(route), requester_ip, user_agent
+                            ),
+                            request,
                         )
                     ),
                     normalize_request_route(route),
