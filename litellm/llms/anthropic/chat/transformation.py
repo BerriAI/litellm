@@ -619,11 +619,58 @@ class _AnthropicCacheCreation(TypedDict, total=False):
 class _AnthropicUsageIteration(TypedDict, total=False):
     """One entry of the ``usage.iterations`` array on an Anthropic response."""
 
+    type: ReadOnly[str]
     input_tokens: ReadOnly[int | None]
     output_tokens: ReadOnly[int | None]
     cache_creation_input_tokens: ReadOnly[int | None]
     cache_read_input_tokens: ReadOnly[int | None]
     cache_creation: ReadOnly[_AnthropicCacheCreation]
+
+
+class _RefusalProbe(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    category: str | None = None
+
+
+class _ContentBlockProbe(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str | None = None
+    name: str | None = None
+    trigger: _RefusalProbe | None = None
+
+
+class _ResponseProbe(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    content: tuple[_ContentBlockProbe, ...] = ()
+    stop_reason: str | None = None
+    stop_details: _RefusalProbe | None = None
+
+
+class _FallbackChainUsageFields(TypedDict, total=False):
+    fallback_refusal_categories: ReadOnly[tuple[str | None, ...]]
+
+
+def _refusal_category(refusal: _RefusalProbe | None) -> str | None:
+    return None if refusal is None else refusal.category
+
+
+def _response_probe(completion_response: Mapping[str, object] | None) -> _ResponseProbe:
+    try:
+        return _ResponseProbe.model_validate(completion_response or {})
+    except ValidationError:
+        return _ResponseProbe()
+
+
+def _fallback_refusal_categories(response: _ResponseProbe) -> tuple[str | None, ...]:
+    """The refusal category of each declined attempt in a server-side fallback chain, in attempt order. Every
+    ``fallback`` content block marks one declined attempt, and a final refusal means the last model declined too."""
+    handoffs: Final = tuple(_refusal_category(block.trigger) for block in response.content if block.type == "fallback")
+    if response.stop_reason != "refusal":
+        return handoffs
+    return (*handoffs, _refusal_category(response.stop_details))
 
 
 class _AnthropicToolResultBlock(TypedDict, total=False):
@@ -3316,6 +3363,16 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         )
 
     @staticmethod
+    def _summable_iterations(
+        iterations: Sequence[_AnthropicUsageIteration] | None,
+    ) -> Sequence[_AnthropicUsageIteration] | None:
+        """``iterations`` when every entry ran on the response's model. A server-side fallback chain spans models,
+        and its top-level usage already is the attempt that served the turn, so it is never summed."""
+        if not iterations or any(iteration.get("type") == "fallback_message" for iteration in iterations):
+            return None
+        return iterations
+
+    @staticmethod
     def _resolve_cache_creation_token_details(
         iterations: Sequence[_AnthropicUsageIteration] | None,
         cache_creation: _AnthropicCacheCreation | None,
@@ -3335,7 +3392,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         self,
         usage_object: Mapping[str, Any],
         reasoning_content: str | None,
-        completion_response: dict | None = None,
+        completion_response: Mapping[str, object] | None = None,
         speed: str | None = None,
     ) -> Usage:
         # NOTE: Sometimes the usage object has None set explicitly for token counts, meaning .get() & key access returns None, and we need to account for this
@@ -3346,7 +3403,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         _usage: Final = usage_object
         cache_creation_input_tokens: int = 0
         cache_read_input_tokens: int = 0
-        iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
+        reported_iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
+        iterations: Final = self._summable_iterations(reported_iterations)
         usage_cache_creation: Final[_AnthropicCacheCreation | None] = _usage.get("cache_creation")
         cache_creation_token_details: Final = self._resolve_cache_creation_token_details(
             iterations, usage_cache_creation
@@ -3388,15 +3446,15 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             ):
                 tool_search_requests = cast(int, _usage["server_tool_use"]["tool_search_requests"])
 
+        response_probe: Final = _response_probe(completion_response)
         # Count tool_search_requests from content blocks if not in usage
         # Anthropic doesn't always include tool_search_requests in the usage object
-        if tool_search_requests is None and completion_response is not None:
-            tool_search_count = 0
-            for content in completion_response.get("content", []):
-                if content.get("type") == "server_tool_use":
-                    tool_name = content.get("name", "")
-                    if "tool_search" in tool_name:
-                        tool_search_count += 1
+        if tool_search_requests is None:
+            tool_search_count: Final = sum(
+                1
+                for block in response_probe.content
+                if block.type == "server_tool_use" and "tool_search" in (block.name or "")
+            )
             if tool_search_count > 0:
                 tool_search_requests = tool_search_count
 
@@ -3415,6 +3473,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             completion_response=completion_response,
         )
         total_tokens: Final = prompt_tokens + completion_tokens
+        fallback_chain_fields: Final = (
+            _FallbackChainUsageFields(fallback_refusal_categories=_fallback_refusal_categories(response_probe))
+            if reported_iterations and iterations is None
+            else _FallbackChainUsageFields()
+        )
 
         usage: Final = Usage(
             prompt_tokens=prompt_tokens,
@@ -3424,7 +3487,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
             completion_tokens_details=completion_token_details,
-            iterations=iterations,
+            iterations=reported_iterations,
+            **fallback_chain_fields,
             server_tool_use=(
                 ServerToolUse(
                     web_search_requests=web_search_requests,

@@ -2024,13 +2024,17 @@ def rust_priced_cost(
     reported_cost_applies: bool,
 ) -> float | None:
     """``completion_cost`` of a Claude token call on the /v1/messages providers, priced in Rust. ``None`` where
-    ``completion_cost`` prices the call the old way: another provider or call kind, built-in tools other than a
-    reported web search, a provider-stated cost, or a call the Rust core leaves to Python."""
+    ``completion_cost`` prices the call the old way: another provider or call kind, an Anthropic server-side fallback
+    chain, built-in tools other than a reported web search, a provider-stated cost, or a call the Rust core leaves to
+    Python."""
+    from litellm.llms.anthropic.cost_calculation import has_server_side_fallback
     from litellm.llms.azure_ai.cost_calculator import is_azure_model_router as azure_ai_is_model_router_name
 
     if call_type not in _RUST_PRICED_CALL_TYPES or model is None or usage is None:
         return None
     if not isinstance(custom_llm_provider, str) or custom_llm_provider not in _RUST_PRICED_PROVIDERS:
+        return None
+    if custom_llm_provider == "anthropic" and has_server_side_fallback(usage):
         return None
     response: Final = (
         completion_response if isinstance(completion_response, ModelResponse) else as_str_mapping(completion_response)
