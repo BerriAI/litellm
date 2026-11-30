@@ -944,7 +944,7 @@ def logging_payload(
             else None
         ),
         model_map_information=(
-            standard_logging_payload["model_map_information"] if standard_logging_payload is not None else None
+            standard_logging_payload.get("model_map_information") if standard_logging_payload is not None else None
         ),
         guardrail_information=(
             standard_logging_payload.get("guardrail_information", None)
