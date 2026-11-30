@@ -397,5 +397,11 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "assetfeed": {
+    "base_url": "https://api.assetfeed.com/api/v1/models",
+    "api_key_env": "ASSETFEED_API_KEY",
+    "api_base_env": "ASSETFEED_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   }
 }
