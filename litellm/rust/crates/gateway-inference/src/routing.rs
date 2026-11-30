@@ -8,13 +8,15 @@
 
 use std::{collections::BTreeSet, future::Future, time::Duration};
 
-use futures_util::{StreamExt, stream};
+use futures_util::StreamExt;
 use litellm_config::LitellmRole;
+use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
     AuthzDenial, Rows, StoredKey,
     authz::{self, Layer, ModelAsk},
     body::Credentials,
+    record::Record,
 };
 use litellm_inference::Error as InferenceError;
 use litellm_router_core::{
@@ -28,15 +30,16 @@ use crate::{
     Error, Gateway,
     error::{Ended, NoDeployments},
     headers::Routing,
-    hooks::CallHooks,
+    hooks::{CallHooks, HeldStream},
+    observed_stream::{BlockWatcher, ObservedStream},
     record::{self, AttemptRecord, ServedDeployment},
-    stream_event::{Counts, Read},
-    stream_hold::{self, Cause, Chunks, Held},
+    stream_event::Counts,
+    stream_hold::{self, Cause, Held},
     stream_outcome,
 };
 
 /// The chunks of a route's stream.
-pub type RouteChunks = Chunks<litellm_host_http::Error<InferenceError>>;
+pub type RouteChunks = ObservedStream<litellm_host_http::Error<InferenceError>>;
 
 /// The host the routes are served through. It answers router-core's hostcalls and the callback
 /// hooks for one call, and the gateway crate attaches the native one.
@@ -48,7 +51,7 @@ pub trait Host: Send + Sync + Sized + 'static {
     type Hooks: CallHooks;
 
     /// The rows of the callers this host authenticates.
-    type Rows: Rows<Key: StoredKey>;
+    type Rows: Rows<Key: StoredKey, Team: Record>;
 
     /// The model lists this host read for `identity`, which the auth core decides access on. A
     /// list the host did not read belongs to a key it declined when it authenticated it.
@@ -56,6 +59,11 @@ pub trait Host: Send + Sync + Sized + 'static {
         &self,
         identity: &'a Authenticated<Self::Rows>,
     ) -> impl Iterator<Item = Layer<'a>>;
+
+    /// Every entry of the model lists this host read for `identity`, as their rows hold them.
+    /// The router narrows a caller that reaches a model only through an access group by these,
+    /// as Python's does by a key's `models`, special values included.
+    fn allowed_models(&self, identity: &Authenticated<Self::Rows>) -> Vec<String>;
 
     /// The stored credentials a request body names, read through the host's auth store, which
     /// the request body check reads before it decides.
@@ -101,9 +109,21 @@ pub trait RouteAttempt: Send + Sync {
     /// The stream of an outcome and the reader of its format: its outcome is reported to the
     /// router as it is read, and another attempt may answer in its place while it has sent no
     /// content. `None` for a complete answer.
-    fn held(output: &mut Self::Output) -> Option<(&mut RouteChunks, Read)> {
+    fn held(output: &mut Self::Output) -> Option<&mut RouteChunks> {
         let _ = output;
         None
+    }
+
+    /// The provider's id for a stream's answer, when the event whose `data` this is names it.
+    fn stream_response_id(data: &str) -> Option<String> {
+        let _ = data;
+        None
+    }
+
+    /// Keeps in the call's record what its logging payload's `response` is built from of one
+    /// event of the stream that served it, the event's `data` as sent.
+    fn keep_event(data: &str) {
+        let _ = data;
     }
 }
 
@@ -126,14 +146,22 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
     route: &A,
     attempt: &Attempt,
 ) -> Result<Served<Attempted<A::Output>>, AttemptFailure<Error>> {
-    let (output, recorded) = record::attempt(route.run(attempt)).await;
+    let (output, recorded) = record::attempt(&attempt.deployment, route.run(attempt)).await;
     let mut output = output.map_err(|error| attempt_failure(attempt, error))?;
-    let Some((chunks, read)) = A::held(&mut output) else {
+    let Some(chunks) = A::held(&mut output) else {
         let total_tokens = A::counts(&output).map_or(0, Counts::total);
         return Ok(Served::new((output, recorded), total_tokens));
     };
-    let unreported = std::mem::replace(chunks, stream::empty().boxed());
-    *chunks = stream_outcome::reporting_outcome(gateway, &attempt.deployment, unreported, read);
+    chunks.push_stage(BlockWatcher::new(|block| {
+        if let Some(event) = &block.event {
+            A::keep_event(&event.data);
+        }
+    }));
+    chunks.push_stage(stream_outcome::reporting_outcome(
+        gateway,
+        &attempt.deployment,
+        recorded.cost.clone(),
+    ));
     Ok(Served {
         deferred: true,
         ..Served::new((output, recorded), 0)
@@ -152,24 +180,40 @@ fn known<H: Host>(gateway: &Gateway<H>, request: &RouterRequest) -> bool {
     !routable.is_empty()
 }
 
-/// Whether the model lists the host read for `identity` reach `name`, which the auth core
-/// decides. The route only says what the router resolves the name to: its model group and the
-/// access groups of that group's deployments, as `can_key_call_model` reads them.
+/// Whether the model lists the host read for `identity` reach `name`.
 fn authorize<H: Host>(
     gateway: &Gateway<H>,
     identity: &Authenticated<H::Rows>,
-    name: &str,
+    request: &RouterRequest,
 ) -> Result<(), AuthzDenial> {
-    let registry = gateway.router.registry();
-    let access_groups: Vec<String> = resolve::model_access_groups(&registry, name, None)
+    reaches(
+        &gateway.router,
+        gateway.host.layers(identity),
+        &request.model,
+        request.team_id.as_deref(),
+    )
+}
+
+/// Whether the model lists `layers` reach `name`, which the auth core decides. This only says
+/// what `router` resolves the name to: the model group its alias names and the access groups of
+/// the name's deployments, as `can_key_call_model` reads them. Every model list a host judges
+/// goes through here, a caller's after authentication and a team's while one is picked.
+pub fn reaches<'a>(
+    router: &Router,
+    layers: impl IntoIterator<Item = Layer<'a>>,
+    name: &str,
+    team_id: Option<&str>,
+) -> Result<(), AuthzDenial> {
+    let registry = router.registry();
+    let access_groups: Vec<String> = resolve::model_access_groups(&registry, name, team_id)
         .into_iter()
         .collect();
     let ask = ModelAsk {
         name,
-        group: registry.alias_of(name).unwrap_or(name),
+        candidates: &authz::candidates(name, registry.alias_of(name)),
         access_groups: &access_groups,
     };
-    authz::authorize(gateway.host.layers(identity), &ask)
+    authz::authorize(layers, &ask)
 }
 
 fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
@@ -239,26 +283,27 @@ pub fn allows<H: Host>(
     identity: &Authenticated<H::Rows>,
     target: &str,
 ) -> bool {
-    let request = caller_request(identity, gateway.host.layers(identity), target);
-    !known(gateway, &request) || authorize(gateway, identity, target).is_ok()
+    let request = caller_request(identity, gateway.host.allowed_models(identity), target);
+    !known(gateway, &request) || authorize(gateway, identity, &request).is_ok()
 }
 
 /// A request for `model` by `identity`: an admin by the role the auth core gives it, never by
-/// the kind of credential it presented, with the names its `layers` hold, which the router
-/// narrows access groups by as Python's reads the key's `models`.
-fn caller_request<'a, R: Rows<Key: StoredKey>>(
+/// the kind of credential it presented, with the `allowed_models` its host read, which the
+/// router narrows access groups by as Python's reads the key's `models`.
+fn caller_request<R: Rows<Key: StoredKey, Team: Record>>(
     identity: &Authenticated<R>,
-    layers: impl Iterator<Item = Layer<'a>>,
+    allowed_models: Vec<String>,
     model: &str,
 ) -> RouterRequest {
     RouterRequest {
         model: model.to_owned(),
+        team_id: identity
+            .affiliation
+            .holder
+            .team()
+            .map(|team| team.id().to_owned()),
         proxy_admin: identity.role() == LitellmRole::ProxyAdmin,
-        allowed_models: layers
-            .flat_map(|layer| match layer {
-                Layer::Key(models) => models.iter().cloned(),
-            })
-            .collect(),
+        allowed_models,
         ..RouterRequest::default()
     }
 }
@@ -273,7 +318,7 @@ pub(crate) async fn call<H: Host, A: RouteAttempt>(
     model: &str,
     route: &A,
 ) -> Result<RouterResponse<Attempted<A::Output>>, Ended> {
-    let request = caller_request(identity, gateway.host.layers(identity), model);
+    let request = caller_request(identity, gateway.host.allowed_models(identity), model);
     if !known(gateway, &request) {
         return Err(Error::UnknownModel {
             route: path,
@@ -281,7 +326,7 @@ pub(crate) async fn call<H: Host, A: RouteAttempt>(
         }
         .into());
     }
-    authorize(gateway, identity, model).map_err(Error::from)?;
+    authorize(gateway, identity, &request).map_err(Error::from)?;
     let host = gateway.host.router_host(gateway, identity, route);
     let ended = gateway
         .router
@@ -357,32 +402,50 @@ where
 {
     let mut routed = routed;
     loop {
-        let Some((chunks, read)) = A::held(&mut routed.output.response.0) else {
-            return Ok(routed);
-        };
-        if !router.may_take_over(request, &routed.origin) {
+        if A::held(&mut routed.output.response.0).is_none()
+            || !router.may_take_over(request, &routed.origin)
+        {
             return Ok(routed);
         }
-        let unsent = std::mem::replace(chunks, stream::empty().boxed());
-        let failed = match stream_hold::hold(unsent, read, stream_hold::HELD).await {
+        let (alive, held) = HeldStream::of(&routed);
+        let Some(chunks) = A::held(&mut routed.output.response.0) else {
+            return Ok(routed);
+        };
+        let read = chunks.read();
+        let unsent = HeldStream::kept_alive(chunks.take().boxed(), alive);
+        record::write(|entries| entries.held = Some(held));
+        let mut seen = |block: &SseBlock| {
+            record::write(|entries| {
+                if let Some(held) = &mut entries.held {
+                    held.see(block, read, A::stream_response_id);
+                }
+            });
+        };
+        let failed = match stream_hold::hold(unsent, read, stream_hold::HELD, &mut seen).await {
             Held::Committed(sent, first_event) => {
                 if let Some(at) = first_event {
                     record::write(|entries| entries.first_event = Some(at));
                 }
-                *chunks = sent;
+                *chunks = ObservedStream::new(sent, read);
                 return Ok(routed);
             }
-            Held::Failed(failed) => failed,
+            Held::Failed(failed) => {
+                record::write(|entries| entries.held = None);
+                failed
+            }
         };
         let take_over = router.take_over_stream(request, &routed.origin, &failure(&failed.cause));
         if take_over.is_none() && matches!(failed.cause, Cause::ErrorEvent { .. }) {
-            *chunks = failed.replayed();
+            *chunks = ObservedStream::new(failed.replayed(), read);
             return Ok(routed);
         }
         // Python closes the attempt a take-over supersedes before the take-over runs.
         let own = ended_on(failed.closed());
-        let closed = std::mem::take(&mut routed.output.response.1);
-        record::write(|entries| entries.failed_attempts.push(closed));
+        let closed = routed.output.response.1.clone();
+        record::write(|entries| {
+            entries.served_message = None;
+            entries.failed_attempts.push(closed);
+        });
         let routing = Some(Routing::served(&routed));
         let answered = match take_over {
             Some(take_over) => take_over.run(host, op.clone()).await,
@@ -502,25 +565,24 @@ pub(crate) fn timeout(
         .or(configured.or(router))
 }
 
-/// The deployment `deployment_id` names in the router's registry, with the timeout its attempt
-/// ran under, `configured` being the process `request_timeout` its route reads.
+/// `deployment` with the timeout its attempt ran under, `configured` being the process
+/// `request_timeout` its route reads.
 pub(crate) fn served_deployment<H: Host>(
     gateway: &Gateway<H>,
-    deployment_id: &str,
+    deployment: &Deployment,
     streamed: bool,
     configured: Option<Duration>,
-) -> Option<ServedDeployment> {
-    let deployment = gateway.router.registry().deployment(deployment_id)?;
-    Some(ServedDeployment {
+) -> ServedDeployment {
+    ServedDeployment {
         model: deployment.params.model.clone(),
         api_base: deployment.params.api_base.clone(),
         timeout: timeout(
-            &deployment,
+            deployment,
             gateway.router.settings().timeout,
             streamed,
             configured,
         ),
-    })
+    }
 }
 
 pub(crate) fn api_key(deployment: &Deployment) -> Option<String> {
@@ -533,6 +595,7 @@ pub(crate) fn api_key(deployment: &Deployment) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::stream;
     use std::sync::Arc;
 
     use litellm_gateway_auth_core::Caller;
@@ -544,26 +607,16 @@ mod tests {
     use crate::test_support::{Held, key};
 
     #[rstest]
-    #[case::the_master_key(Caller::master_key(()), true)]
+    #[case::the_master_key(Caller::master_key(None), true)]
     #[case::a_key_its_row_calls_an_admin(key("stored", true), true)]
     #[case::any_other_key(key("stored", false), false)]
     fn only_a_caller_with_the_admin_role_is_routed_as_a_proxy_admin(
         #[case] caller: Caller<Held>,
         #[case] proxy_admin: bool,
     ) {
-        let request = caller_request(&Authenticated::from(caller), [].into_iter(), "public/model");
+        let request = caller_request(&Authenticated::from(caller), Vec::new(), "public/model");
 
         assert_eq!(request.proxy_admin, proxy_admin);
-    }
-
-    #[rstest]
-    fn the_router_narrows_access_groups_by_the_names_the_key_layer_holds() {
-        let models = ["claude".to_owned(), "fast".to_owned()];
-        let caller = Authenticated::from(key("stored", false));
-
-        let request = caller_request(&caller, [Layer::Key(&models)].into_iter(), "claude");
-
-        assert_eq!(request.allowed_models, models);
     }
 
     fn attempt(params: Value, router_timeout: Option<u64>) -> Attempt {
@@ -695,7 +748,10 @@ mod tests {
                 let _open = &open;
                 event.map(|event| bytes::Bytes::from_static(event.as_bytes()))
             });
-            Ok(litellm_framer::sse::blocks(sent).boxed())
+            Ok(ObservedStream::new(
+                litellm_framer::sse::blocks(sent).boxed(),
+                crate::messages::read_event,
+            ))
         }
 
         /// Only ever a stream, whose counts are read from its events.
@@ -707,8 +763,8 @@ mod tests {
             None
         }
 
-        fn held(outcome: &mut RouteChunks) -> Option<(&mut RouteChunks, Read)> {
-            Some((outcome, crate::messages::read_event))
+        fn held(outcome: &mut RouteChunks) -> Option<&mut RouteChunks> {
+            Some(outcome)
         }
     }
 
@@ -726,7 +782,8 @@ mod tests {
             &self,
             attempt: &Attempt,
         ) -> Result<Served<Attempted<A::Output>>, AttemptFailure<Error>> {
-            let (sent, recorded) = record::attempt(self.route.run(attempt)).await;
+            let (sent, recorded) =
+                record::attempt(&attempt.deployment, self.route.run(attempt)).await;
             let sent = (
                 sent.map_err(|error| attempt_failure(attempt, error))?,
                 recorded,
@@ -761,10 +818,14 @@ mod tests {
 
     /// A router of one deployment of `primary`, under `retry_policy` and `num_retries`.
     fn lone_primary(retry_policy: Value, num_retries: u32) -> Router {
+        lone_primary_tagged(json!(null), retry_policy, num_retries)
+    }
+
+    fn lone_primary_tagged(tags: Value, retry_policy: Value, num_retries: u32) -> Router {
         let config = json!({
             "model_list": [{
                 "model_name": "primary",
-                "litellm_params": {"model": "anthropic/test-model"},
+                "litellm_params": {"model": "anthropic/test-model", "tags": tags},
                 "model_info": {"id": "d1"},
             }],
             "retry_policy": retry_policy,
@@ -922,7 +983,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::retried(lone_primary(json!(null), 1))]
+    #[case::retried(lone_primary_tagged(json!(["paid"]), json!(null), 1))]
     #[tokio::test]
     async fn the_served_attempt_and_each_failed_one_reach_the_record(#[case] router: Router) {
         let route = FailsOnce::default();
@@ -948,6 +1009,7 @@ mod tests {
                 (
                     state.attempt.as_ref().and_then(url),
                     state.failed_attempts.iter().map(url).collect::<Vec<_>>(),
+                    state.deployment_tags(),
                 )
             })
         })
@@ -959,6 +1021,7 @@ mod tests {
                 Some((
                     Some("https://provider.test/2".to_owned()),
                     vec![Some("https://provider.test/1".to_owned())],
+                    vec!["paid".to_owned()],
                 )),
                 2
             )
