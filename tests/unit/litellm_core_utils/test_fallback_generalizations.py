@@ -609,7 +609,8 @@ def test_shipped_claude_rows_that_declare_xhigh_agree_with_the_xhigh_rule(cost_m
         rule for rule in document["fallback_generalizations"]["rules"] if rule["name"] == "claude-xhigh-effort"
     )
     pattern: Final = re.compile(rule["pattern"], re.IGNORECASE)
-    ((flag, granted),) = rule["model_info"].items()
+    flag: Final = "supports_xhigh_reasoning_effort"
+    granted: Final = rule["model_info"][flag]
     declared: Final = {
         key: row[flag] for key, row in document.items() if isinstance(row, dict) and flag in row and pattern.search(key)
     }
