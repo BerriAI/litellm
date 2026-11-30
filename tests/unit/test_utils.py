@@ -9433,6 +9433,44 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
 
 
 @pytest.mark.parametrize(
+    "registered_prices, warns",
+    [
+        pytest.param({"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06}, True, id="input-priced"),
+        pytest.param({"output_cost_per_token": 5e-06}, False, id="output-only"),
+        pytest.param(
+            {
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 5e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 1.25e-06,
+            },
+            False,
+            id="cache-priced",
+        ),
+    ],
+)
+def test_register_model_warns_about_unpriced_cache_only_when_cache_bills_from_the_input_price(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    registered_prices: dict[str, float],
+    warns: bool,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import publish
+
+    key: Final = "unpriced-cache-warning-test-model"
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            litellm.register_model({key: registered_prices}, persist_across_reloads=False)
+        assert (
+            any(key in record.getMessage() and "input_cost_per_token" in record.getMessage() for record in caplog.records)
+            is warns
+        )
+    finally:
+        publish(litellm.model_cost)
+
+
+@pytest.mark.parametrize(
     "model, litellm_params, expects_native_config",
     [
         ("gemini-2.5-flash", None, True),
