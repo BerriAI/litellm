@@ -12,7 +12,9 @@ use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_app::guardrails::plugin::{BLOCKED_CODE, GuardrailPlugin, GuardrailPluginSpec};
 use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
-use litellm_app::plugins::{PluginChain, PluginChainError, PluginRejection, PreCallEffect};
+use litellm_app::plugins::{
+    PluginBinding, PluginChain, PluginChainError, PluginRejection, PreCallEffect,
+};
 use litellm_app::policy::pipeline::{
     PIPELINE_ERROR_CODE, PipelineExecutor, PipelinePlugin, PipelineVerdict, StepRun, StepRunner,
 };

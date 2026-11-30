@@ -12,6 +12,6 @@ pub use flows::PromptFlows;
 pub use litellm_ports::platform::{CreatedPrompt, PatchedVersion, Prompt, PromptVersion};
 pub use service::{
     AllowedPrompts, CreatePrompt, CreateSourcedPrompt, IdempotencyRequest, PromptError,
-    PromptService, TestPrompt, TestRequest,
+    PromptService, PromptVersions, TestPrompt, TestRequest,
 };
 pub use sources::{ON_DEMAND_LIMITS, PromptSourceError, PromptSources, SyncReport};
