@@ -10,10 +10,10 @@ requests so callback draining can subtract the preceding connection drain.
 
 A fixed ``preStop`` sleep can not solve this: it has to be sized for the
 *worst-case* request, so it either wastes time on every routine shutdown or is
-too short for a long-running request. This manager instead drains based on the
-*actual* in-flight request counter (already tracked by
-``InFlightRequestsMiddleware``), so a pod terminates as soon as its real
-in-flight work is done — and never waits longer than ``GRACEFUL_SHUTDOWN_TIMEOUT``.
+too short for a long-running request. This manager instead waits until every
+request the worker received is answered, as ``DrainConnectionCloseMiddleware``
+counts them outside every other middleware layer, so a pod terminates as soon
+as its real work is done, and never waits longer than ``GRACEFUL_SHUTDOWN_TIMEOUT``.
 
 During the drain each HTTP/1.x response that starts carries ``Connection: close``,
 so clients open their next connection to another pod. With
@@ -22,8 +22,8 @@ long after the drain starts and after the last response sent without that header
 ended. The lifespan teardown's wait at ``SIGTERM`` does not hold it, because
 uvicorn starts that teardown only after it closed every connection.
 
-The state is process-scoped (class-level), matching the per-uvicorn-worker
-granularity of ``InFlightRequestsMiddleware``.
+The state is process-scoped (class-level), so each uvicorn worker drains its
+own requests.
 """
 
 import asyncio
@@ -53,6 +53,7 @@ _DRAIN_LOG_INTERVAL: Final = 5.0
 _CONNECTION: Final = b"connection"
 _CONNECTION_CLOSE: Final = (_CONNECTION, b"close")
 _HTTP1_VERSIONS: Final = frozenset(("1.0", "1.1"))
+_HANDSHAKE_ANSWERS: Final = frozenset(("websocket.accept", "websocket.close", "websocket.http.response.start"))
 
 
 def _parse_float(raw: str) -> float | None:
@@ -75,6 +76,7 @@ class GracefulShutdownManager:
     _sigterm_handler: Callable[[int, FrameType | None], None] | None = None
     _open_kept_alive_responses: int = 0
     _last_kept_alive_response_ended_at: float | None = None
+    _open_requests: int = 0
 
     @classmethod
     def is_shutting_down(cls) -> bool:
@@ -140,6 +142,19 @@ class GracefulShutdownManager:
         cls._last_kept_alive_response_ended_at = ended_at
 
     @classmethod
+    def open_requests(cls) -> int:
+        """HTTP requests and websocket handshakes that DrainConnectionCloseMiddleware received and not yet answered."""
+        return cls._open_requests
+
+    @classmethod
+    def request_started(cls) -> None:
+        cls._open_requests += 1
+
+    @classmethod
+    def request_ended(cls) -> None:
+        cls._open_requests -= 1
+
+    @classmethod
     def start_shutdown(cls, clock: Callable[[], float] = time.monotonic) -> None:
         """
         Mark the worker as draining. Idempotent — repeated calls (e.g. SIGTERM
@@ -198,7 +213,7 @@ class GracefulShutdownManager:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> int:
         """
-        Poll the in-flight request counter until it reaches the drain target and
+        Poll the count of open requests until it reaches the drain target and
         ``min_seconds`` no longer holds the drain, or until ``timeout`` seconds
         elapse. A second ``exclude_self`` call while the drain is running waits
         for that drain and returns the same count. Any later call, and a call
@@ -207,13 +222,13 @@ class GracefulShutdownManager:
 
         Args:
             timeout: Max seconds to wait. Defaults to the remaining shutdown budget.
-            exclude_self: When the caller is itself an in-flight HTTP request
+            exclude_self: When the caller is itself an open HTTP request
                 (the /health/drain endpoint), set this so waiting drain calls
-                are excluded from the in-flight target and join an in-progress
+                are excluded from the open-request target and join an in-progress
                 drain instead of returning 0.
-            count_fn: Source of the current in-flight count. Defaults to the
-                live ``InFlightRequestsMiddleware`` counter; injectable for tests.
-            poll_interval: Seconds between counter polls.
+            count_fn: Source of the current open-request count. Defaults to
+                ``open_requests()``; injectable for tests.
+            poll_interval: Seconds between count polls.
             log_interval: Minimum seconds between ``drain_waiting`` log lines.
             min_seconds: Hold the drain until this many seconds passed since the
                 shutdown started and since the last kept-alive response ended,
@@ -234,7 +249,7 @@ class GracefulShutdownManager:
             drain: Final = existing or asyncio.create_task(
                 cls._run_drain(
                     timeout=cls.remaining(clock=clock) if timeout is None else timeout,
-                    count_fn=get_in_flight_requests if count_fn is None else count_fn,
+                    count_fn=cls.open_requests if count_fn is None else count_fn,
                     poll_interval=poll_interval,
                     log_interval=log_interval,
                     min_seconds=min_seconds,
@@ -325,6 +340,7 @@ class GracefulShutdownManager:
         cls._waiting_drain_callers = 0
         cls._open_kept_alive_responses = 0
         cls._last_kept_alive_response_ended_at = None
+        cls._open_requests = 0
 
 
 def _closes_connection(headers: Iterable[tuple[bytes, bytes]]) -> bool:
@@ -371,11 +387,33 @@ class _DrainAwareSend:
         GracefulShutdownManager.kept_alive_response_ended(self._clock())
 
 
+class _HandshakeAwareSend:
+    """Counts a websocket as an open request from its creation until the app answers the handshake or end() runs."""
+
+    def __init__(self, send: Send) -> None:
+        self._send = send
+        self._pending = True
+        GracefulShutdownManager.request_started()
+
+    async def __call__(self, message: Message) -> None:
+        if message["type"] in _HANDSHAKE_ANSWERS:
+            self.end()
+        await self._send(message)
+
+    def end(self) -> None:
+        if not self._pending:
+            return
+        self._pending = False
+        GracefulShutdownManager.request_ended()
+
+
 class DrainConnectionCloseMiddleware:
     """
-    ASGI middleware that adds ``Connection: close`` to each HTTP/1.x response
-    that starts during the drain, and tracks how long the responses sent
-    without that header stay open.
+    ASGI middleware that counts each HTTP request as open until the app returns
+    or raises, and each websocket until the app answers its handshake, returns
+    or raises. It adds ``Connection: close`` to each HTTP/1.x response that
+    starts during the drain, and tracks how long the responses sent without that
+    header stay open.
     """
 
     def __init__(self, app: ASGIApp, clock: Callable[[], float] = time.monotonic) -> None:
@@ -383,14 +421,28 @@ class DrainConnectionCloseMiddleware:
         self._clock = clock
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
+        if scope["type"] == "http":
+            await self._http(scope, receive, send)
+        elif scope["type"] == "websocket":
+            await self._websocket(scope, receive, send)
+        else:
             await self.app(scope, receive, send)
-            return
+
+    async def _http(self, scope: Scope, receive: Receive, send: Send) -> None:
         response_send: Final = _DrainAwareSend(send, scope.get("http_version", "1.1") in _HTTP1_VERSIONS, self._clock)
+        GracefulShutdownManager.request_started()
         try:
             await self.app(scope, receive, response_send)
         finally:
             response_send.end()
+            GracefulShutdownManager.request_ended()
+
+    async def _websocket(self, scope: Scope, receive: Receive, send: Send) -> None:
+        handshake_send: Final = _HandshakeAwareSend(send)
+        try:
+            await self.app(scope, receive, handshake_send)
+        finally:
+            handshake_send.end()
 
 
 class DrainingFastAPI(FastAPI):

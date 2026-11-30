@@ -3,17 +3,18 @@ Behaviour tests for the graceful-shutdown health probes.
 
 Most tests build a minimal FastAPI app from the health router plus
 InFlightRequestsMiddleware so the probe responses can be asserted without
-standing up the full proxy. The connection-close tests drive the full proxy
-app, in process and over a real uvicorn socket.
+standing up the full proxy. The connection-close and open-request tests drive
+the full proxy app, in process and over a real uvicorn socket.
 """
 
 import asyncio
 import os
 import socket
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -35,6 +36,12 @@ from tests._wait_helpers import await_until
 
 _ANSWERED_BY_MIDDLEWARE_PATH: Final = "/graceful-drain-test/answered-by-middleware"
 _ANSWERED_BY_MIDDLEWARE_BODY: Final = b"answered by middleware"
+_FIRST_HELD_PATH: Final = "/graceful-drain-test/echo/first"
+_SECOND_HELD_PATH: Final = "/graceful-drain-test/echo/second"
+_ADMISSION_CONTROL_ON: Final = MappingProxyType(
+    {"max_in_flight_requests_per_worker": 1, "max_queued_requests_per_worker": 1, "admission_queue_timeout_seconds": 30}
+)
+_DRAIN_POLL_WINDOW_S: Final = 1.0
 
 
 @pytest.fixture(autouse=True)
@@ -128,6 +135,10 @@ def gate() -> Iterator[_Gate]:
         gate.entered.set()
         await gate.release.wait()
         return {"held": True}
+
+    @test_router.get("/graceful-drain-test/echo/{name}")
+    async def echo(name: str) -> Mapping[str, str]:
+        return {"name": name}
 
     @test_router.get("/graceful-drain-test/ok")
     async def ok() -> dict[str, bool]:
@@ -552,6 +563,112 @@ async def test_response_from_a_middleware_added_outermost_follows_the_drain(
         response: Final = await proxy.get(_ANSWERED_BY_MIDDLEWARE_PATH)
     assert response.content == _ANSWERED_BY_MIDDLEWARE_BODY
     assert response.headers.get("connection") == connection
+
+
+class _HoldsPathsMiddleware:
+    def __init__(self, app: ASGIApp, gates: Mapping[str, _Gate]) -> None:
+        self.app = app
+        self.gates = gates
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        gate: Final = self.gates.get(scope["path"]) if scope["type"] == "http" else None
+        if gate is not None:
+            gate.entered.set()
+            await gate.release.wait()
+        await self.app(scope, receive, send)
+
+
+def _enable_drain_and_hold_inside_admission_control(
+    monkeypatch: pytest.MonkeyPatch, admission_settings: Mapping[str, int], gates: Mapping[str, _Gate]
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.middleware.admission_control_middleware import AdmissionControlMiddleware
+
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"enable_drain_endpoint": True, "drain_endpoint_token": "tok", **admission_settings},
+    )
+    app: Final = proxy_server.app
+    stack: Final = app.user_middleware
+    inside: Final = 1 + next(index for index, entry in enumerate(stack) if entry.cls is AdmissionControlMiddleware)
+    monkeypatch.setattr(
+        app, "user_middleware", [*stack[:inside], Middleware(_HoldsPathsMiddleware, gates=gates), *stack[inside:]]
+    )
+    monkeypatch.setattr(app, "middleware_stack", None)
+
+
+def _start_drain(proxy: httpx.AsyncClient) -> asyncio.Task[httpx.Response]:
+    return asyncio.create_task(proxy.get("/health/drain", headers={"X-Drain-Token": "tok"}))
+
+
+async def _still_waiting(drain: asyncio.Task[httpx.Response]) -> bool:
+    await asyncio.wait((drain,), timeout=_DRAIN_POLL_WINDOW_S)
+    return not drain.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("gate")
+@pytest.mark.parametrize(
+    "admission_settings",
+    [pytest.param(_ADMISSION_CONTROL_ON, id="admission-control-on"), pytest.param({}, id="admission-control-off")],
+)
+async def test_drain_waits_for_a_request_held_in_a_layer_outside_the_in_flight_counter(
+    admission_settings: Mapping[str, int], monkeypatch
+):
+    held: Final = _Gate()
+    _enable_drain_and_hold_inside_admission_control(monkeypatch, admission_settings, {_FIRST_HELD_PATH: held})
+    async with _proxy_client() as proxy:
+        request: Final = asyncio.create_task(proxy.get(_FIRST_HELD_PATH))
+        try:
+            await asyncio.wait_for(held.entered.wait(), timeout=5)
+            drain: Final = _start_drain(proxy)
+            waiting_while_held: Final = await _still_waiting(drain)
+        finally:
+            held.release.set()
+        response: Final = await request
+        drained: Final = await asyncio.wait_for(drain, timeout=5)
+    assert waiting_while_held
+    assert response.json() == {"name": "first"}
+    assert drained.status_code == 200, drained.text
+    assert drained.json() == {"status": "drained", "drained_requests": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("gate")
+async def test_drain_waits_for_a_queued_request_until_it_is_admitted_and_answered(monkeypatch):
+    from litellm.proxy.middleware.admission_control_middleware import get_admission_control_stats
+
+    first: Final = _Gate()
+    second: Final = _Gate()
+    _enable_drain_and_hold_inside_admission_control(
+        monkeypatch, _ADMISSION_CONTROL_ON, {_FIRST_HELD_PATH: first, _SECOND_HELD_PATH: second}
+    )
+    async with _proxy_client() as proxy:
+        first_request: Final = asyncio.create_task(proxy.get(_FIRST_HELD_PATH))
+        try:
+            await asyncio.wait_for(first.entered.wait(), timeout=5)
+            second_request: Final = asyncio.create_task(proxy.get(_SECOND_HELD_PATH))
+            await await_until(
+                lambda: get_admission_control_stats().queued == 1, message="the second request was not queued"
+            )
+            drain: Final = _start_drain(proxy)
+            waiting_while_queued: Final = await _still_waiting(drain)
+            first.release.set()
+            await asyncio.wait_for(second.entered.wait(), timeout=5)
+            waiting_while_admitted: Final = await _still_waiting(drain)
+        finally:
+            first.release.set()
+            second.release.set()
+        first_response: Final = await first_request
+        second_response: Final = await second_request
+        drained: Final = await asyncio.wait_for(drain, timeout=5)
+    assert waiting_while_queued
+    assert waiting_while_admitted
+    assert first_response.json() == {"name": "first"}
+    assert second_response.json() == {"name": "second"}
+    assert drained.status_code == 200, drained.text
+    assert drained.json() == {"status": "drained", "drained_requests": 2}
 
 
 @pytest.mark.asyncio

@@ -383,17 +383,17 @@ async def test_without_exclude_self_one_inflight_blocks_until_timeout():
 
 
 @pytest.mark.asyncio
-async def test_defaults_to_get_timeout_and_live_counter(monkeypatch):
-    """With no timeout/count_fn passed, it falls back to get_timeout() and the
-    live InFlightRequestsMiddleware counter."""
-    from litellm.proxy.middleware.in_flight_requests_middleware import (
-        InFlightRequestsMiddleware,
-    )
-
+async def test_drain_by_default_waits_for_a_request_open_inside_the_drain_middleware(monkeypatch):
     monkeypatch.delenv("GRACEFUL_SHUTDOWN_TIMEOUT", raising=False)
-    InFlightRequestsMiddleware._in_flight = 0
-    drained = await GracefulShutdownManager.wait_for_drain()
-    assert drained == 0
+    clock: Final = _Clock()
+    response: Final = _HeldResponse(clock)
+    await response.open()
+    clock.at(3.0, response.finish)
+    drained: Final = await asyncio.wait_for(
+        GracefulShutdownManager.wait_for_drain(poll_interval=_POLL, clock=clock, sleep=clock.sleep), timeout=5
+    )
+    assert drained == 1
+    assert 3.0 <= clock.now < 3.0 + _POLL
 
 
 @pytest.mark.asyncio
@@ -901,24 +901,89 @@ async def test_response_that_closes_its_own_connection_is_not_counted_as_kept_al
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope_type", ["websocket", "lifespan"])
+@pytest.mark.parametrize(
+    "request_scope",
+    [pytest.param(_http_scope(), id="http"), pytest.param({"type": "websocket"}, id="websocket-never-answered")],
+)
+@pytest.mark.parametrize("raises", [False, True], ids=["app-returns", "app-raises"])
+async def test_request_is_open_while_its_app_runs_and_stops_counting_once_the_app_ends(request_scope, raises):
+    from litellm.proxy.shutdown.graceful_shutdown_manager import DrainConnectionCloseMiddleware
+
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        entered.set()
+        await release.wait()
+        if raises:
+            raise RuntimeError("app failed")
+
+    request: Final = asyncio.create_task(DrainConnectionCloseMiddleware(app)(request_scope, _receive, _discard))
+    await entered.wait()
+    open_while_running: Final = GracefulShutdownManager.open_requests()
+    release.set()
+    await asyncio.gather(request, return_exceptions=True)
+    assert open_while_running == 1
+    assert GracefulShutdownManager.open_requests() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["websocket.accept", "websocket.close", "websocket.http.response.start"])
+async def test_websocket_stops_counting_once_its_app_answers_the_handshake_while_the_app_keeps_running(answer):
+    from litellm.proxy.shutdown.graceful_shutdown_manager import DrainConnectionCloseMiddleware
+
+    entered: Final = asyncio.Event()
+    send_answer: Final = asyncio.Event()
+    answered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    message: Final[Message] = {"type": answer}
+    sent, record = _recording_send()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        entered.set()
+        await send_answer.wait()
+        await send(message)
+        answered.set()
+        await release.wait()
+
+    connection: Final = asyncio.create_task(
+        DrainConnectionCloseMiddleware(app)({"type": "websocket"}, _receive, record)
+    )
+    await entered.wait()
+    open_while_pending: Final = GracefulShutdownManager.open_requests()
+    send_answer.set()
+    await answered.wait()
+    open_after_answer: Final = GracefulShutdownManager.open_requests()
+    app_still_running: Final = not connection.done()
+    release.set()
+    await connection
+    assert open_while_pending == 1
+    assert open_after_answer == 0
+    assert app_still_running
+    assert GracefulShutdownManager.open_requests() == 0
+    assert len(sent) == 1
+    assert sent[0] is message
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("draining", [False, True])
-async def test_non_http_scopes_pass_through_with_the_same_objects(scope_type, draining):
+async def test_lifespan_scope_passes_through_with_the_same_objects_and_is_not_counted(draining):
     from litellm.proxy.shutdown.graceful_shutdown_manager import DrainConnectionCloseMiddleware
 
     if draining:
         GracefulShutdownManager.start_shutdown()
-    non_http_scope: Scope = {"type": scope_type}
-    seen: list[tuple[Scope, Receive, Send]] = []
+    lifespan_scope: Scope = {"type": "lifespan"}
+    seen: list[tuple[Scope, Receive, Send, int]] = []
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        seen.append((scope, receive, send))
+        seen.append((scope, receive, send, GracefulShutdownManager.open_requests()))
 
-    await DrainConnectionCloseMiddleware(app)(non_http_scope, _receive, _discard)
+    await DrainConnectionCloseMiddleware(app)(lifespan_scope, _receive, _discard)
     assert len(seen) == 1
-    assert seen[0][0] is non_http_scope
+    assert seen[0][0] is lifespan_scope
     assert seen[0][1] is _receive
     assert seen[0][2] is _discard
+    assert seen[0][3] == 0
 
 
 @pytest.mark.asyncio
