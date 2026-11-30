@@ -68,6 +68,8 @@ pub struct KeyRecord {
     pub allowed_cidrs: Option<Vec<IpNet>>,
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
+    /// The key was issued with a harness session (`api_keys.kind = 'sandbox_session'`).
+    pub session_key: bool,
 }
 
 /// A membership of the owner user in the key's organization.

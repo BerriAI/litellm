@@ -102,8 +102,9 @@ mod network_session_tokens {
         ALLOWED_ALGS, CLOCK_SKEW_S, JwtRejection, claims_acceptable, header_acceptable,
     };
     use litellm_domain::identity::network::{
-        CidrLayers, DeniedLayer, admin_route_permitted, allowed, allowlist_entry_valid,
-        cidrs_within, route_allowed, route_pattern_valid, route_pattern_within,
+        CidrLayers, DeniedLayer, HARNESS_INFERENCE_ROUTES, admin_route_permitted, allowed,
+        allowlist_entry_valid, cidrs_within, harness_route_permitted, route_allowed,
+        route_pattern_valid, route_pattern_within,
     };
     use litellm_domain::identity::password::{
         PasswordPolicy, PasswordRejection, check_password, validate_policy,
@@ -315,6 +316,39 @@ mod network_session_tokens {
             assert!(admin_route_permitted(route, &admin, true), "{route}");
         }
         assert!(admin_route_permitted("/v1/x/../y", &[], false));
+    }
+
+    #[test]
+    fn harness_routes_belong_to_session_keys_and_session_keys_to_them_alone() {
+        for route in HARNESS_INFERENCE_ROUTES {
+            assert!(harness_route_permitted(route, true), "{route}");
+            assert!(!harness_route_permitted(route, false), "{route}");
+        }
+        for route in [
+            "/harness/v1",
+            "/harness/v1/",
+            "/harness/v1/anything",
+            "/harness/v1/models/{id}/..",
+            "/v1/chat/completions",
+            "/v1/harness/sessions",
+            "/admin/v1/keys",
+            "/harness/v2/chat/completions",
+            "",
+        ] {
+            assert!(!harness_route_permitted(route, true), "{route}");
+        }
+        for route in [
+            "/v1/chat/completions",
+            "/v1/harness/sessions",
+            "/harness/v2/chat/completions",
+            "/harnessed/v1",
+            "",
+        ] {
+            assert!(harness_route_permitted(route, false), "{route}");
+        }
+        for route in ["/harness/v1", "/harness/v1/", "/harness/v1/anything"] {
+            assert!(!harness_route_permitted(route, false), "{route}");
+        }
     }
 
     #[test]

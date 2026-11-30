@@ -20,6 +20,7 @@ use litellm_app::{OsSecretRng, UlidGen};
 use litellm_domain::authz::{Caller, KeyScope, Role, Subject};
 use litellm_domain::identity::AuthSettings;
 use litellm_domain::identity::mapping::RoleSync;
+use litellm_domain::identity::network::HARNESS_INFERENCE_ROUTES;
 use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::ids::{ApiKeyId, EventId, IdentityProviderId, LicenseId, UserId};
 use litellm_domain::keys::RotationPolicy;
@@ -1266,6 +1267,74 @@ async fn empty_key_allowlist_denies_everything() {
             rig.inference(&routes, &from("10.1.2.9")).await,
             Err(AuthError::Forbidden)
         );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_harness_session_key_reaches_only_the_harness_inference_routes_on_every_entry() {
+    bounded(async {
+        let cfg = AuthConfig {
+            fail_threshold: 1_000,
+            ..AuthConfig::default()
+        };
+        let rig = Rig::with_config("net_harness_keys", cfg).await;
+        let session = rig.create("session", None, None).await.unwrap();
+        sqlx::query!(
+            "UPDATE api_keys SET kind = 'sandbox_session' WHERE id = $1",
+            to_uuid(session.key.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        let plain = rig.create("plain", None, None).await.unwrap();
+
+        for path in HARNESS_INFERENCE_ROUTES {
+            assert_eq!(
+                rig.inference(&session, &route(path)).await,
+                Ok(()),
+                "{path}"
+            );
+            assert_eq!(
+                rig.inference(&plain, &route(path)).await,
+                Err(AuthError::Forbidden),
+                "a standard key on {path}"
+            );
+        }
+        for path in [
+            "/v1/chat/completions",
+            "/v1/models",
+            "/v1/harness/sessions",
+            "/v1/harness/sessions/{id}/turns",
+            "/harness/v1/unknown",
+            "/harness/v1",
+            "/v1/search",
+            "/a2a/{agent}",
+        ] {
+            assert_eq!(
+                rig.inference(&session, &route(path)).await,
+                Err(AuthError::Forbidden),
+                "a session key on {path}"
+            );
+        }
+        for path in ["/v1/chat/completions", "/v1/harness/sessions"] {
+            assert_eq!(rig.inference(&plain, &route(path)).await, Ok(()), "{path}");
+        }
+
+        for path in [
+            "/admin/v1/keys",
+            "/admin/v1/sandbox-profiles",
+            "/key/generate",
+        ] {
+            assert_eq!(
+                rig.admin(&session, &route(path)).await,
+                Err(AuthError::Forbidden),
+                "a session key on {path}"
+            );
+            assert_eq!(rig.admin(&plain, &route(path)).await, Ok(()), "{path}");
+        }
         rig.stop().await;
     })
     .await;

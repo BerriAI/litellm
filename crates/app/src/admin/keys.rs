@@ -210,6 +210,7 @@ where
         let KeyNetwork {
             cidrs: allowed_cidrs,
             routes: allowed_routes,
+            ..
         } = confine(
             &caller,
             req.allowed_cidrs.clone(),
@@ -485,6 +486,7 @@ where
         Ok(KeyNetwork {
             cidrs: caller.allowed_cidrs,
             routes: caller.allowed_routes,
+            ..KeyNetwork::default()
         })
     }
 
@@ -496,7 +498,7 @@ where
         stored: &StoredKey,
     ) -> Result<(), KeyError> {
         let caller = self.caller_network(actor).await?;
-        let KeyNetwork { cidrs, routes } = confine(
+        let KeyNetwork { cidrs, routes, .. } = confine(
             &caller,
             stored.allowed_cidrs.clone(),
             stored.allowed_routes.clone(),
@@ -627,7 +629,11 @@ fn confine(
         }
         (Some(_), Some(_)) => return Err(KeyError::NetworkExceedsCaller),
     };
-    Ok(KeyNetwork { cidrs, routes })
+    Ok(KeyNetwork {
+        cidrs,
+        routes,
+        ..KeyNetwork::default()
+    })
 }
 
 fn gate_error(e: LicenseError) -> KeyError {
