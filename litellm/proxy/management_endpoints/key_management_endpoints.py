@@ -407,6 +407,15 @@ def _writer_project_table(
     )
 
 
+def _writer_verification_token_table(
+    prisma_client: PrismaClient,
+) -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
+    return cast(  # cast-ok: writer_db exposes generated Prisma tables through a dynamic wrapper
+        "TableActions[prisma_models.LiteLLM_VerificationToken]",
+        prisma_client.writer_db.litellm_verificationtoken,
+    )
+
+
 class KeyProjectBindingError(HTTPException):
     pass
 
@@ -5153,7 +5162,7 @@ async def bulk_generate_team_keys(
 
     now: Final = datetime.now(timezone.utc)
     active_keys: Final = await find_many_in(
-        _prisma_table(VerificationTokenRepository(prisma_client)),
+        _writer_verification_token_table(prisma_client),
         "user_id",
         (user_id for user_id in requested_ids if user_id not in non_members),
         where={
