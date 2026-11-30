@@ -4043,3 +4043,34 @@ async def test_a_skipped_validation_passes_the_upstreams_result_through_unchange
 
     assert isinstance(result, CallToolResult)
     assert result.structured_content == {"n": "not-an-integer"}
+
+
+@pytest.mark.asyncio
+async def test_mcp_http_headers_preserve_explicit_trace_context_and_skip_baggage() -> None:
+    from opentelemetry import baggage, context
+    from opentelemetry.context import Context as OtelContext
+    from opentelemetry.sdk.trace import TracerProvider
+
+    url = "http://mcp.test/sse"
+    client = MCPClient(url)
+    factory = client._create_httpx_client_factory(transport=httpx2.MockTransport(lambda _: httpx2.Response(200)))
+    tracer = TracerProvider().get_tracer("mcp-test")
+    foreign = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+    token = context.attach(baggage.set_baggage("private-key", "private-value", context=OtelContext()))
+    try:
+        async with factory() as http:
+            empty = (await http.get(url)).request.headers
+            assert "traceparent" not in empty
+            with tracer.start_as_current_span("sse opener") as span:
+                generated = (await http.get(url)).request.headers
+                current = span.get_span_context()
+                parent = f"00-{current.trace_id:032x}-{current.span_id:016x}-{current.trace_flags:02x}"
+                assert generated["traceparent"] == parent
+                assert "baggage" not in generated
+                headers = [("TraceParent", foreign), ("TraceState", "vendor=opaque"), ("X-Tag", "a"), ("X-Tag", "b")]
+                explicit = (await http.get(url, headers=headers)).request.headers
+                assert explicit.get_list("traceparent") == [foreign]
+                assert explicit["tracestate"] == "vendor=opaque"
+                assert explicit.get_list("x-tag") == ["a", "b"]
+    finally:
+        context.detach(token)
