@@ -3,6 +3,7 @@
 pub mod billing;
 pub mod profiles;
 pub mod session;
+pub mod turns;
 
 pub use billing::{
     BillingScope, PriceVersionSource, SandboxBilling, SandboxBillingError, SandboxTerms,
@@ -10,7 +11,8 @@ pub use billing::{
 };
 pub use litellm_ports::config::Grantee;
 pub use litellm_ports::platform::{
-    AdmittedSandboxPrice, SandboxProfileGrant, StoredSandboxProfile, StoredSandboxTool,
+    AdmittedSandboxPrice, SandboxProfileGrant, StoredHarnessSession, StoredSandboxProfile,
+    StoredSandboxTool,
 };
 pub use profiles::{
     CreateTool, DeriveProfile, RegisterProfile, SandboxError, SandboxProfileFlows,
@@ -20,3 +22,4 @@ pub use session::{
     CreateSession, HarnessReaper, SessionCaller, SessionConfig, SessionError, SessionParts,
     SessionService,
 };
+pub use turns::{HarnessFlows, HarnessTurns, TurnEvents, TurnInput};

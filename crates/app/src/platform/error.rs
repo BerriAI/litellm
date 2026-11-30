@@ -44,6 +44,10 @@ pub enum PlatformError {
     SandboxUnavailable,
     #[error("the harness is not installed in the sandbox image")]
     HarnessInstallFailed,
+    #[error("a turn is already running in the session")]
+    TurnInProgress,
+    #[error("the sandbox budget cannot hold the session")]
+    SandboxBudgetExceeded,
     #[error("streaming is not supported for this request")]
     StreamingNotSupported,
     #[error("the document is too large for inline extraction")]
@@ -63,12 +67,13 @@ impl PlatformError {
             | PlatformError::StreamingNotSupported
             | PlatformError::NoDeploymentsWithTagRouting => 400,
             PlatformError::PromptSourceUnavailable => 502,
+            PlatformError::SandboxBudgetExceeded => 402,
             PlatformError::PolicyUnresolvable
             | PlatformError::SandboxUnavailable
             | PlatformError::HarnessInstallFailed
             | PlatformError::NoDeploymentsWithProviderBudgetRouting { .. } => 503,
             PlatformError::SmartRouteTargetForbidden => 403,
-            PlatformError::SessionStateLost => 409,
+            PlatformError::SessionStateLost | PlatformError::TurnInProgress => 409,
             PlatformError::PdfTooLargeForInlineExtraction => 413,
             PlatformError::QueueFull { .. } => 429,
         }
@@ -83,6 +88,8 @@ impl PlatformError {
             PlatformError::SessionStateLost => "session_state_lost",
             PlatformError::SandboxUnavailable => "sandbox_unavailable",
             PlatformError::HarnessInstallFailed => "harness_install_failed",
+            PlatformError::TurnInProgress => "turn_in_progress",
+            PlatformError::SandboxBudgetExceeded => "sandbox_budget_exceeded",
             PlatformError::StreamingNotSupported => "streaming_not_supported",
             PlatformError::PdfTooLargeForInlineExtraction => "pdf_too_large_for_inline_extraction",
             PlatformError::QueueFull { .. } => "queue_full",
@@ -105,6 +112,8 @@ impl PlatformError {
             | PlatformError::SessionStateLost
             | PlatformError::SandboxUnavailable
             | PlatformError::HarnessInstallFailed
+            | PlatformError::TurnInProgress
+            | PlatformError::SandboxBudgetExceeded
             | PlatformError::StreamingNotSupported
             | PlatformError::PdfTooLargeForInlineExtraction
             | PlatformError::NoDeploymentsWithTagRouting => None,
