@@ -19,7 +19,6 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
-from litellm.llms.vertex_ai.common_utils import get_vertex_location_from_url
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -716,11 +715,15 @@ class PassThroughStreamingHandler:
                     start_time=start_time,
                     end_time=end_time,
                     custom_llm_provider=interactions_provider,
-                    vertex_location=get_vertex_location_from_url(url_route),
+                    url_route=url_route,
                 )
             )
-            standard_logging_response_object = interactions_logging_result["result"]
-            kwargs = interactions_logging_result["kwargs"]
+            standard_logging_response_object = (  # rebind-ok: branch bind in shared if/elif dispatch
+                interactions_logging_result[0]
+            )
+            kwargs = (  # rebind-ok: branch bind in shared if/elif dispatch
+                interactions_logging_result[1]
+            )
 
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(

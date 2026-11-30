@@ -12,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 import litellm
-from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.litellm_logging import Logging, resolve_vertex_location_for_cost
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
@@ -692,3 +692,5 @@ def test_streamed_interaction_is_billed_from_the_usage_on_its_completed_event(ur
         12 * rates["input_cost_per_token"] + 29 * rates["output_cost_per_token"]
     )
     assert kwargs["response_cost"] > 0
+    if provider == "vertex_ai":
+        assert resolve_vertex_location_for_cost(provider, {}, logging_obj.optional_params, model) == "global"
