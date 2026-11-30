@@ -2,7 +2,7 @@ import traceback
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 
 import httpx
 from pydantic import TypeAdapter
@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
+from litellm.llms.vertex_ai.common_utils import get_vertex_location_from_url
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -84,6 +85,16 @@ def _custom_llm_provider_of(litellm_logging_obj: LiteLLMLoggingObj) -> str | Non
     call_details: Final = as_str_mapping(litellm_logging_obj.model_call_details) or {}
     custom_llm_provider: Final = call_details.get("custom_llm_provider")
     return custom_llm_provider if isinstance(custom_llm_provider, str) else None
+
+
+def _interactions_provider(
+    url_route: str, litellm_logging_obj: LiteLLMLoggingObj
+) -> Literal["vertex_ai", "gemini"] | None:
+    if not VertexPassthroughLoggingHandler.is_interactions_route(url_route):
+        return None
+    if _custom_llm_provider_of(litellm_logging_obj) == "gemini":
+        return "gemini"
+    return "vertex_ai" if VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route) else None
 
 
 class PassThroughStreamingHandler:
@@ -695,6 +706,21 @@ class PassThroughStreamingHandler:
             )
             standard_logging_response_object = openai_passthrough_logging_handler_result["result"]
             kwargs = openai_passthrough_logging_handler_result["kwargs"]
+
+        elif (interactions_provider := _interactions_provider(url_route, litellm_logging_obj)) is not None:
+            interactions_logging_result: Final = (
+                VertexPassthroughLoggingHandler.interactions_stream_passthrough_handler(
+                    all_chunks=all_chunks,
+                    request_body=request_body,
+                    logging_obj=litellm_logging_obj,
+                    start_time=start_time,
+                    end_time=end_time,
+                    custom_llm_provider=interactions_provider,
+                    vertex_location=get_vertex_location_from_url(url_route),
+                )
+            )
+            standard_logging_response_object = interactions_logging_result["result"]
+            kwargs = interactions_logging_result["kwargs"]
 
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(
