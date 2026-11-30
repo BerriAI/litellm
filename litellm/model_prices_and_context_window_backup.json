@@ -127828,5 +127828,75 @@
         "supported_output_modalities": [
             "video"
         ]
+    },
+    "paramhub/kimi-k3.1-pro": {
+        "cache_read_input_token_cost": 1.7e-07,
+        "input_cost_per_token": 1.7e-06,
+        "litellm_provider": "paramhub",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 8.5e-06,
+        "source": "https://paramhub.com/pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "paramhub/GLM-5.3": {
+        "cache_read_input_token_cost": 1.7e-07,
+        "input_cost_per_token": 9.1e-07,
+        "litellm_provider": "paramhub",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 2.86e-06,
+        "source": "https://paramhub.com/pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "paramhub/GLM-5.2": {
+        "cache_read_input_token_cost": 1.6e-07,
+        "input_cost_per_token": 8.4e-07,
+        "litellm_provider": "paramhub",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 2.64e-06,
+        "source": "https://paramhub.com/pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "high",
+            "max"
+        ]
+    },
+    "paramhub/candid": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "paramhub",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 6e-07,
+        "source": "https://paramhub.com/pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": false,
+        "supports_vision": false
     }
 }
