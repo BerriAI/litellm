@@ -103,6 +103,8 @@ _DENIED = httpx.Response(400, json={"__type": "AccessDeniedException"}, request=
         (httpx.HTTPStatusError("denied", request=_DENIED.request, response=_DENIED), "AccessDeniedException"),
         (httpx.ConnectError("refused"), "could not reach"),
         ({"unexpected": []}, "unexpected response shape"),
+        ({"ResultsByTime": [{"TimePeriod": {"Start": "2026-09-20"}, "Total": {}}]}, "UnblendedCost"),
+        ({"ResultsByTime": [_day("2026-09-20", "NaN")]}, "unexpected response shape"),
         ({"ResultsByTime": [_day("2026-09-20", "5", "EUR")]}, "EUR"),
     ],
 )
