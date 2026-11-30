@@ -1311,32 +1311,24 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         }
                     )
             elif role == "tool":
-                # Convert tool message to function call output format
-                # The Responses API expects 'output' to be a list with input_text/input_image types
-                # Using list format for consistency across text and multimodal content
-                tool_output: list[dict[str, object]]
+                tool_output: str | list[dict[str, object]]
                 if content is None:
-                    tool_output = []
-                elif isinstance(content, str):
-                    # Convert string to list with input_text
-                    tool_output = [{"type": "input_text", "text": content}]
+                    tool_output = ""
                 elif isinstance(content, list):
-                    # Transform list content to Responses API format
                     tool_output = self._convert_content_to_responses_format(
                         content,
-                        "user",  # Use "user" role to get input_* types
+                        "user",
                         drop_params=drop_params,
                         target_trims_breakpoints=target_trims_breakpoints,
                     )
                 else:
-                    # Fallback: convert unexpected types to input_text
-                    tool_output = [{"type": "input_text", "text": str(content)}]
+                    tool_output = content if isinstance(content, str) else str(content)
                 if tool_call_id in custom_tool_call_ids:
                     input_items.append(
                         ResponseCustomToolCallOutputParam(
                             type="custom_tool_call_output",
                             call_id=tool_call_id,
-                            output=content if isinstance(content, str) else tool_output,
+                            output=tool_output,
                         )
                     )
                 else:
@@ -2422,9 +2414,6 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         if isinstance(str_line, BaseModel):
             return self.chunk_parser(str_line.model_dump())
 
-        if not str_line or str_line.startswith("event:"):
-            # ignore.
-            return GenericStreamingChunk(text="", tool_use=None, is_finished=False, finish_reason="", usage=None)
         index: Final = str_line.find("data:")
         if index != -1:
             str_line = str_line[index + 5 :]
@@ -2488,6 +2477,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
 
         if isinstance(parsed_chunk, BaseModel):
             parsed_chunk = _DECODED_JSON.validate_python(parsed_chunk.model_dump())
+        stream_event: Final = parsed_chunk
         if not isinstance(parsed_chunk, dict):
             raise ValueError(f"Chat provider: Invalid chunk type {type(parsed_chunk)}")
 
@@ -2648,6 +2638,21 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 )
             else:
                 raise ValueError(f"Chat provider: Invalid text delta {parsed_chunk}")
+        elif (
+            event_type == ResponsesAPIStreamEvents.REFUSAL_DELTA.value
+            and isinstance(refusal := require_attributes(stream_event, _StreamEvent, "get").get("delta"), str)
+            and refusal
+        ):
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(content=refusal),
+                        finish_reason=None,
+                    )
+                ],
+                provider_specific_fields={PHASE_FIELD: item_phase} if item_phase is not None else None,
+            )
         elif event_type == "response.reasoning_summary_part.added" and reasoning_summary_streamed:
             return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=" "))])
         elif event_type == "response.reasoning_summary_text.delta":
@@ -2793,7 +2798,8 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         return (
             self._structured_output
             and self._first_message_item_done
-            and _responses_event_type(chunk) == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA.value
+            and _responses_event_type(chunk)
+            in (ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA.value, ResponsesAPIStreamEvents.REFUSAL_DELTA.value)
         )
 
     @staticmethod

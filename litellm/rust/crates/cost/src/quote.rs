@@ -168,7 +168,7 @@ impl Quote<'_> {
             .or_else(|| self.borrowed(&Meter::CACHE_READ))
     }
 
-    /// A long-lived write reads a band only when its own tier prices it there. Main falls back to
+    /// A long-lived write reads a band only when its own tier prices it there. Python falls back to
     /// the standard tier at the base band but not inside a band
     fn long_lived_write(&self, meter: &Meter) -> Option<UnitPrice> {
         self.highest(meter, |when| {

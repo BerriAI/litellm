@@ -508,20 +508,21 @@ fn agentic_followup() -> AttemptError {
 
 fn follow_up_to_a_provider_held_response() -> AttemptError {
     let mut failed = failure(FailureKind::Declined, 400);
-    failed.classes = vec![
+    failed.classes = [
         "UnresolvablePreviousResponseError".into(),
         "MalformedRequestFieldError".into(),
         "BadRequestError".into(),
-    ];
+    ]
+    .into();
     failed.names_provider = true;
     failed
 }
 
 fn follow_up_to_an_unknown_response() -> AttemptError {
     let mut failed = follow_up_to_a_provider_held_response();
-    failed
-        .classes
-        .insert(0, "UnknownPreviousResponseError".into());
+    failed.classes = std::iter::once("UnknownPreviousResponseError".into())
+        .chain(failed.classes.iter().cloned())
+        .collect();
     failed
 }
 
@@ -533,10 +534,11 @@ fn create_may_exist() -> AttemptError {
 
 fn over_every_tpm_limit() -> AttemptError {
     let mut failed = failure(FailureKind::RateLimit, 429);
-    failed.classes = vec![
+    failed.classes = [
         "RequestOverDeploymentTpmError".into(),
         "RateLimitError".into(),
-    ];
+    ]
+    .into();
     failed
 }
 
@@ -1474,6 +1476,29 @@ async fn a_failed_attempt_counts_its_request_only_when_its_callback_ran(
 }
 
 #[rstest]
+#[case::an_async_call(false)]
+#[case::a_sync_call(true)]
+#[tokio::test]
+async fn a_failed_attempt_on_a_billed_answer_counts_its_tokens_with_its_request(
+    #[case] uncounted_request: bool,
+) {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "gemini/a", "tpm": 1000}, "model_info": {"id": "a1"}},
+        ]
+    }))
+    .unwrap();
+    let mut failure = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
+    failure.uncounted_request = uncounted_request;
+    failure.answered_tokens = 1110;
+    let host = Arc::new(ScriptedHost::failing("primary", vec![failure]));
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+    let _ = router.call(Op::from("aimage_generation"), request()).await;
+    let deployment = router.registry().deployment("a1").unwrap();
+    assert_eq!(router.health().usage(&deployment).await.unwrap(), (1110, 1));
+}
+
+#[rstest]
 #[case::counted(true, 2)]
 #[case::uncounted(false, 1)]
 #[tokio::test]
@@ -2156,6 +2181,38 @@ async fn a_context_window_error_skips_every_deployment_serving_the_refused_model
     assert_eq!(selected.len(), 2);
     assert_ne!(serves_a(&selected[0]), serves_a(&selected[1]));
     assert_eq!(response.deployment_id, selected[1]);
+}
+
+#[rstest]
+#[case::a_bedrock_cross_region_profile_of_it("bedrock/us.anthropic.claude-a:0", 1)]
+#[case::a_bedrock_throughput_tier_of_it("bedrock/anthropic.claude-a:0:51k", 1)]
+#[case::another_providers_model_spelled_like_a_profile("openai/us.anthropic.claude-a:0", 2)]
+#[tokio::test]
+async fn a_context_window_error_reads_the_refused_model_by_its_bedrock_base_model(
+    #[case] second: &str,
+    #[case] tried: usize,
+) {
+    let first = second
+        .split_once('/')
+        .map_or("bedrock", |(provider, _)| provider);
+    let config = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": format!("{first}/anthropic.claude-a:0")}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": second}, "model_info": {"id": "a2"}},
+        ]
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost {
+        first_failure: Mutex::new(Some(context_window())),
+        ..ScriptedHost::default()
+    });
+    let router = router(
+        pre_call_checked(config),
+        json!({"num_retries": 3}),
+        host.clone(),
+    );
+    let _ = router.call(Op::from("acompletion"), request()).await;
+    assert_eq!(host.selected().len(), tried);
 }
 
 #[rstest]
@@ -3697,7 +3754,10 @@ async fn a_take_over_that_serves_nothing_says_which_error_it_ends_on(
         .await;
 
     let raised = match taken {
-        Some(Err(Unanswered { raised })) => raised.map(|Raised(deployment)| deployment),
+        Some(Err(Unanswered { raised })) => raised.map(|raised| {
+            assert_eq!(raised.deployment_id.as_ref(), Some(&raised.failure.0));
+            raised.failure.0
+        }),
         other => panic!("the take-over did not serve nothing: {other:?}"),
     };
     assert_eq!(raised.as_deref(), raised_on);
@@ -3814,7 +3874,10 @@ async fn a_retry_the_host_refuses_ends_the_take_over_before_any_fallback() {
 
     let ended = taken.map(|taken| taken.map(|answer| answer.output.response));
     let refused = Unanswered {
-        raised: Some(Raised("p1".to_owned())),
+        raised: Some(litellm_router_core::Raised {
+            failure: Raised("p1".to_owned()),
+            deployment_id: Some("p1".to_owned()),
+        }),
     };
     assert_eq!(
         (ended, host.selected()),
@@ -5449,10 +5512,11 @@ async fn every_event_of_a_retried_and_fallen_back_call_serializes_tagged_by_its_
 
 fn queue_rejected() -> AttemptError {
     let mut rejected = AttemptError::new(FailureKind::QueueRejected, Some(503));
-    rejected.classes = vec![
+    rejected.classes = [
         "DynamicQueueFullError".into(),
         "ServiceUnavailableError".into(),
-    ];
+    ]
+    .into();
     rejected
 }
 

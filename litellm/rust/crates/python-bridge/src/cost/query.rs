@@ -80,7 +80,7 @@ pub(crate) struct NativeRateCard {
 }
 
 /// `cost_discount_config` and `cost_margin_config` read the way `_apply_cost_discount` and `_apply_cost_margin` read
-/// them. A discount main could not multiply is left out
+/// them. A discount Python could not multiply is left out
 pub(crate) fn adjustment_config(
     discount: &Bound<'_, PyAny>,
     margin: &Bound<'_, PyAny>,
@@ -135,7 +135,7 @@ pub(crate) fn price<V: CatalogView + ?Sized>(
 
 /// The Messages route's pricing over the snapshot taken when the call was set up. Each call reads that snapshot
 /// through one `CostLookup`, and `litellm_inference_messages::price_call` reads the call the way `completion_cost`
-/// reads a native `/v1/messages` result on main
+/// reads a native `/v1/messages` result in Python
 pub(crate) struct RoutePricing {
     snapshot: Arc<CostSnapshot>,
 }
@@ -155,7 +155,7 @@ impl litellm_inference_messages::Pricing for RoutePricing {
 }
 
 /// The legacy budget hold and input floor, `(None, None)` when no shape prices. `rows` are the model info mappings
-/// the shapes read, as main read them, so they are priced for this call alone
+/// the shapes read, as Python read them, so they are priced for this call alone
 pub(crate) fn bound<V: CatalogView + ?Sized>(
     lookup: &CostLookup<'_, V>,
     document: &Bound<'_, PyAny>,
