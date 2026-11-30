@@ -1,8 +1,14 @@
+import asyncio
+from collections.abc import Coroutine, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from types import MappingProxyType
 from typing import Final
 
 import litellm
 from litellm._logging import print_verbose
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.types.router import DeploymentTypedDict
+from litellm.types.utils import ModelResponse
 from litellm.utils import get_optional_params
 
 from ..llms.vllm.completion import handler as vllm_handler
@@ -123,6 +129,54 @@ def batch_completion(
 
 
 # send one request to multiple models
+def deployments_for(model_list: Sequence[DeploymentTypedDict], model: str) -> tuple[Mapping[str, object], ...]:
+    deployments: Final = tuple(
+        MappingProxyType(dict(entry["litellm_params"])) for entry in model_list if entry["model_name"] == model
+    )
+    if not deployments:
+        raise litellm.BadRequestError(
+            message=f"model_list has no deployment named {model}", model=model, llm_provider=None
+        )
+    if any("model" not in deployment for deployment in deployments):
+        raise litellm.BadRequestError(
+            message=f"every model_list deployment named {model} needs a model in its litellm_params",
+            model=model,
+            llm_provider=None,
+        )
+    return deployments
+
+
+async def _response_or_error(
+    call: Coroutine[object, object, ModelResponse | CustomStreamWrapper],
+) -> ModelResponse | CustomStreamWrapper | Exception:
+    try:
+        return await call
+    except Exception as error:  # noqa: BLE001  # a failed deployment leaves the answer to the others
+        return error
+
+
+async def async_batch_completion_models(
+    deployments: Sequence[Mapping[str, object]],
+    request: Mapping[str, object],
+    nested_kwargs: Mapping[str, object],
+) -> ModelResponse | CustomStreamWrapper:
+    attempts: Final = tuple(
+        asyncio.ensure_future(_response_or_error(litellm.acompletion(**{**request, **deployment, **nested_kwargs})))
+        for deployment in deployments
+    )
+    try:
+        for finished in asyncio.as_completed(attempts):
+            if not isinstance(outcome := await finished, Exception):
+                return outcome
+        last_outcome: Final = attempts[-1].result()
+        if isinstance(last_outcome, Exception):
+            raise last_outcome
+        return last_outcome
+    finally:
+        for attempt in attempts:
+            attempt.cancel()
+
+
 # return as soon as one of the llms responds
 def batch_completion_models(*args, **kwargs):
     """

@@ -216,6 +216,7 @@ from litellm.utils import (
 )
 
 from ._logging import verbose_logger
+from .batch_completion.main import async_batch_completion_models, deployments_for
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -698,6 +699,15 @@ async def acompletion(
         "shared_session": shared_session,
         "enable_json_schema_validation": enable_json_schema_validation,
     }
+    fallbacks = fallbacks or litellm.model_fallbacks
+    if model_list is not None and fallbacks is None:
+        batch_request: Final = cast("Mapping[str, object]", completion_kwargs)  # cast-ok: messages is an untyped list
+        batch_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: kwargs values are request-scoped objects
+        return await async_batch_completion_models(
+            deployments=deployments_for(model_list, model),  # pyright: ignore[reportUnknownArgumentType]  # 1.108's acompletion() takes a bare list model_list
+            request={key: value for key, value in batch_request.items() if key not in ("model_list", "acompletion")},
+            nested_kwargs={key: value for key, value in batch_kwargs.items() if key != "acompletion"},
+        )
     if custom_llm_provider is None:
         _supplemental: Final = cast(  # cast-ok: kwargs values are request-scoped objects
             "dict[str, object]", {k: kwargs[k] for k in OPTIONAL_KWARGS_KEYS if k in kwargs}
@@ -712,7 +722,6 @@ async def acompletion(
             litellm_params=(GenericLiteLLMParams.model_validate(_supplemental) if _supplemental else None),
         )
 
-    fallbacks = fallbacks or litellm.model_fallbacks
     if fallbacks is not None:
         response = await async_completion_with_fallbacks(**completion_kwargs, kwargs={"fallbacks": fallbacks, **kwargs})
         if response is None:
@@ -5760,9 +5769,9 @@ def completion(
                 **args
             )
         if model_list is not None:
-            deployments: Final = [m["litellm_params"] for m in model_list if m["model_name"] == model]
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType]  # batch path returns a list of responses, outside completion()'s single-response return type
-                deployments=deployments, **args
+                deployments=deployments_for(model_list, model),  # pyright: ignore[reportUnknownArgumentType]  # 1.108's completion() takes a bare list model_list
+                **args,
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[

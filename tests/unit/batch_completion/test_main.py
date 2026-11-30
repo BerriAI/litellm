@@ -1,5 +1,7 @@
+import asyncio
 import copy
 import json
+from collections.abc import Mapping
 from typing import Final, cast
 
 import httpx
@@ -210,6 +212,7 @@ def test_deployments_of_the_same_model_each_count_toward_the_answer(
     assert response.choices[0].message.content == "from region a"
     assert (region_a.call_count, region_b.call_count) == (1, 1)
 
+
 def test_a_reused_model_list_sends_each_call_its_own_request(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
@@ -279,3 +282,101 @@ def test_a_deployment_without_an_api_key_does_not_borrow_another_deployments_key
 
     assert first.calls[0].request.headers["authorization"] == "Bearer first-key"
     assert second.calls[0].request.headers["authorization"] == "Bearer env-key"
+
+
+def _deployment(name: str, host: str) -> dict[str, object]:
+    return {
+        "model_name": name,
+        "litellm_params": {"model": "openai/shared-model", "api_base": f"https://{host}/v1", "api_key": f"{host}-key"},
+    }
+
+
+async def test_async_model_list_answers_from_a_same_model_deployment_after_another_fails(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    revoked: Final = respx_mock.post("https://revoked.deployment.test/v1/chat/completions").mock(
+        return_value=httpx.Response(401, json={"error": {"message": "Incorrect API key provided"}})
+    )
+
+    async def slow_reply(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.2)
+        return _chat_reply("from the healthy deployment")
+
+    healthy: Final = respx_mock.post("https://healthy.deployment.test/v1/chat/completions").mock(side_effect=slow_reply)
+
+    response: Final = await litellm.acompletion(
+        model="openai/chat",
+        messages=[{"role": "user", "content": "Hey, how's it going?"}],
+        model_list=[
+            _deployment("openai/chat", "revoked.deployment.test"),
+            _deployment("openai/chat", "healthy.deployment.test"),
+        ],
+        max_retries=0,
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "from the healthy deployment"
+    assert (revoked.call_count, healthy.call_count) == (1, 1)
+
+
+async def test_async_model_list_accepts_a_model_name_without_a_provider(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://healthy.deployment.test/v1/chat/completions").mock(return_value=_chat_reply("ok"))
+
+    response: Final = await litellm.acompletion(
+        model="chat",
+        messages=[{"role": "user", "content": "Hey, how's it going?"}],
+        model_list=[_deployment("chat", "healthy.deployment.test")],
+        max_retries=0,
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "ok"
+
+
+async def test_async_model_list_raises_the_last_deployments_error_when_every_deployment_fails(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://revoked.deployment.test/v1/chat/completions").mock(
+        return_value=httpx.Response(401, json={"error": {"message": "Incorrect API key provided"}})
+    )
+    respx_mock.post("https://limited.deployment.test/v1/chat/completions").mock(
+        return_value=httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+    )
+
+    with pytest.raises(litellm.RateLimitError):
+        await litellm.acompletion(
+            model="chat",
+            messages=[{"role": "user", "content": "Hey, how's it going?"}],
+            model_list=[_deployment("chat", "revoked.deployment.test"), _deployment("chat", "limited.deployment.test")],
+            max_retries=0,
+        )
+
+
+async def _complete(acompletion: bool, request: Mapping[str, object]) -> object:
+    return await litellm.acompletion(**request) if acompletion else litellm.completion(**request)
+
+
+@pytest.mark.parametrize("acompletion", [False, True])
+@pytest.mark.parametrize(
+    "model_list",
+    [
+        [{"model_name": "other", "litellm_params": {"model": "openai/shared-model"}}],
+        [{"model_name": "chat", "litellm_params": {"modle": "openai/shared-model"}}],
+    ],
+    ids=["no deployment of the model", "deployment without a model"],
+)
+async def test_model_list_without_a_usable_deployment_is_a_bad_request(
+    acompletion: bool, model_list: list[dict[str, object]]
+) -> None:
+    request: Final = {"model": "chat", "messages": [{"role": "user", "content": "hi"}], "model_list": model_list}
+
+    with pytest.raises(litellm.BadRequestError):
+        await _complete(acompletion, request)
