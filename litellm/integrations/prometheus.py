@@ -3756,7 +3756,7 @@ class PrometheusLogger(CustomLogger):
     ) -> None:
         """Read router usage for dimensions with no remaining count attached to the response."""
         try:
-            hidden_params: Final[Mapping[str, object]] = standard_logging_payload.get("hidden_params") or {}
+            hidden_params: Final = _logged_fields(standard_logging_payload.get("hidden_params"))
             additional_headers: Final = _ADDITIONAL_HEADERS.validate_python(
                 hidden_params.get("additional_headers") or {}
             )
