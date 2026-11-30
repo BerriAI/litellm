@@ -372,6 +372,14 @@
     },
     "supported_endpoints": ["/v1/chat/completions"]
   },
+  "atlara": {
+    "base_url": "https://api.atlara.ai/v1",
+    "api_key_env": "ATLARA_API_KEY",
+    "api_base_env": "ATLARA_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    }
+  },
   "huawei_maas": {
     "base_url": "https://api-ap-southeast-1.modelarts-maas.com/openai/v1",
     "api_key_env": "HUAWEI_MAAS_API_KEY",
