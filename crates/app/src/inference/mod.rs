@@ -158,12 +158,16 @@ pub fn pre_dispatch_bound(
     cache_lookup_timeout.saturating_add(admission_statement_timeout.saturating_mul(2))
 }
 
+/// A merge that cannot go on (a part ran too far ahead, a part is unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartMergeFailed;
+
 /// Merges the chunks of the streams of a call's parts, in part order.
 pub trait PartMerge<C>: Send {
     /// A chunk of `part` arrived: the chunks to send now. `Err` when the merge cannot go on.
-    fn push(&mut self, part: u32, chunk: C) -> Result<Vec<C>, ()>;
+    fn push(&mut self, part: u32, chunk: C) -> Result<Vec<C>, PartMergeFailed>;
     /// The stream of `part` ended: the chunks that are now due.
-    fn end(&mut self, part: u32) -> Result<Vec<C>, ()>;
+    fn end(&mut self, part: u32) -> Result<Vec<C>, PartMergeFailed>;
     /// Every part has ended: the closing chunk, when there is one.
     fn finish(&mut self) -> Option<C>;
 }

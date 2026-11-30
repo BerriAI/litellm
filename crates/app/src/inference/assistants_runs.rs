@@ -203,8 +203,13 @@ impl RunShown {
                     .pointer("/message_creation/message_id")
                     .and_then(Value::as_str)
                 {
-                    shown["message_creation"] =
-                        json!({ "message_id": self.opaque(message, "msg") });
+                    let opaque = self.opaque(message, "msg");
+                    if let Some(map) = shown.as_object_mut() {
+                        map.insert(
+                            "message_creation".to_owned(),
+                            json!({ "message_id": opaque }),
+                        );
+                    }
                 }
                 shown
             }
