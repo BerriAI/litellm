@@ -662,7 +662,7 @@ def arm_disconnect_drain(response: object) -> None:
     if (
         CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS > 0
         and isinstance(stream, CustomStreamWrapper)
-        and not CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS.isdisjoint(("*", stream.custom_llm_provider))
+        and stream.custom_llm_provider in CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS
     ):
         stream.arm_disconnect_drain()
 

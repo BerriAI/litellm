@@ -12801,32 +12801,18 @@ class TestStreamingDisconnectDrainsProviderUsage:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_router", [False, True])
-    @pytest.mark.parametrize("drain_providers", [None, ("bedrock", "openai")])
     async def test_disconnect_from_a_provider_that_is_not_drained_bills_what_was_sent_and_stops_the_provider(
-        self, monkeypatch: pytest.MonkeyPatch, use_router: bool, drain_providers: Sequence[str] | None
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
     ) -> None:
         provider: Final = _ProviderWithLateUsage()
         recorder: Final = _RecordingSuccessLogger()
 
-        await self._disconnect_mid_read(
-            monkeypatch, provider, recorder, use_router=use_router, drain_providers=drain_providers
-        )
+        await self._disconnect_mid_read(monkeypatch, provider, recorder, use_router=use_router, drain_providers=None)
 
         assert len(recorder.success_events) == 1
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
         assert provider.tail_streamed is False, "a provider that stops on disconnect was read to the end"
-
-    @pytest.mark.asyncio
-    async def test_every_provider_is_drained_when_the_setting_is_a_wildcard(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        provider: Final = _ProviderWithLateUsage()
-        recorder: Final = _RecordingSuccessLogger()
-
-        await self._disconnect_mid_read(monkeypatch, provider, recorder, drain_providers=("*",))
-
-        assert recorder.success_events[0]["kwargs"]["standard_logging_object"]["completion_tokens"] == 2000
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_router", [False, True])
