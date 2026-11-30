@@ -2536,7 +2536,9 @@ def test_developer_message_content_uses_input_text():
         ),
     ],
 )
-def test_tool_message_output_stays_a_string_unless_it_is_content_parts(tool_content, expected_output):
+def test_tool_message_output_stays_a_string_unless_it_is_content_parts(
+    tool_content: str | int | list[dict[str, str]] | None, expected_output: str | list[dict[str, str]]
+) -> None:
     handler = LiteLLMResponsesTransformationHandler()
 
     messages = [
