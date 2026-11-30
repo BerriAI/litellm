@@ -15859,7 +15859,8 @@
         "userActivity": "用户活动",
         "mcpServerActivity": "MCP 服务器活动",
         "endpointActivity": "端点活动",
-        "errors": "错误"
+        "errors": "错误",
+        "providerCostReconciliation": "提供商成本对账"
       },
       "exportData": "导出数据",
       "gatewayByEndpoint": {
@@ -15994,10 +15995,6 @@
         "userAgentActivity": {
           "label": "用户代理活动",
           "description": "查看详细用户代理活动日志"
-        },
-        "providerCostReconciliation": {
-          "label": "提供商成本对账",
-          "description": "对比提供商账单与 LiteLLM 记录的支出"
         }
       }
     },

@@ -9,9 +9,10 @@ import { USAGE_OPTIONS, type UsageOption } from "./components/UsageViewSelect/Us
 import { UsageClient } from "./components/overview/agentCatalog";
 
 export const DEFAULT_USAGE_VIEW: UsageOption = "global";
-export const USAGE_TABS = ["cost", "models", "keys", "users", "mcp", "endpoints", "errors"] as const;
+export const USAGE_TABS = ["cost", "models", "keys", "users", "mcp", "endpoints", "errors", "reconciliation"] as const;
 export type UsageTab = (typeof USAGE_TABS)[number];
 export const DEFAULT_USAGE_TAB: UsageTab = "cost";
+const ADMIN_ONLY_TABS: readonly string[] = ["errors", "reconciliation"];
 
 const entityIds = parseAsNativeArrayOf(parseAsString);
 
@@ -59,7 +60,6 @@ const VIEW_ENTITY_KEYS: Readonly<Record<UsageOption, readonly EntityKey[]>> = {
   agent: ["agent"],
   user: ["user"],
   "user-agent-activity": ["tag"],
-  "provider-cost-reconciliation": [],
 };
 
 export const CLIENT_USAGE_VIEWS: readonly UsageOption[] = ["global", "my-usage", "team"];
@@ -94,7 +94,7 @@ export const usageViewFromParams = (params: UsageUrlParams): UsageOption =>
   isUsageOption(params.view) ? params.view : DEFAULT_USAGE_VIEW;
 
 export const usageTabFromParams = (params: UsageUrlParams, isAdmin = true): UsageTab => {
-  return isUsageTab(params.tab) && (params.tab !== "errors" || isAdmin) ? params.tab : DEFAULT_USAGE_TAB;
+  return isUsageTab(params.tab) && (isAdmin || !ADMIN_ONLY_TABS.includes(params.tab)) ? params.tab : DEFAULT_USAGE_TAB;
 };
 
 export const usageViewPatch = (view: UsageOption): UsageUrlPatch => ({
@@ -221,7 +221,9 @@ export const cleanUsageUrl = (params: UsageUrlParams, access: UsageUrlAccess): U
   );
   const invalidTab =
     params.tab !== null &&
-    (!TABBED_VIEWS.includes(view) || !isUsageTab(params.tab) || (!access.isAdmin && params.tab === "errors"));
+    (!TABBED_VIEWS.includes(view) ||
+      !isUsageTab(params.tab) ||
+      (!access.isAdmin && ADMIN_ONLY_TABS.includes(params.tab)));
   const panelOpen = CLIENT_USAGE_VIEWS.includes(view) && params.client !== null;
   const canFilterClientUser = access.isAdmin || Boolean(access.canViewTeamClients && params.client_team);
   const panelDates = clientDateParams(params);

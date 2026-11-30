@@ -15859,7 +15859,8 @@
         "userActivity": "User Activity",
         "mcpServerActivity": "MCP Server Activity",
         "endpointActivity": "Endpoint Activity",
-        "errors": "Errors"
+        "errors": "Errors",
+        "providerCostReconciliation": "Provider Cost Reconciliation"
       },
       "exportData": "Export Data",
       "gatewayByEndpoint": {
@@ -15994,10 +15995,6 @@
         "userAgentActivity": {
           "label": "User Agent Activity",
           "description": "View detailed user agent activity logs"
-        },
-        "providerCostReconciliation": {
-          "label": "Provider Cost Reconciliation",
-          "description": "Compare provider bills with what LiteLLM tracked"
         }
       }
     },
