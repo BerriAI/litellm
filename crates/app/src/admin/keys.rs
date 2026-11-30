@@ -953,3 +953,101 @@ pub fn render_issued(rng: &impl SecretRng) -> Result<(SecretValue, IssuedSecret)
         KeyFormatError::NotEnoughEntropy.to_string(),
     ))
 }
+
+/// What the HTTP layer needs from key management (design §8.11.3; plan P10 Task 13).
+pub trait KeyFlows: Send + Sync + 'static {
+    fn create(
+        &self,
+        actor: &Actor,
+        req: KeyRequest,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<Issued, KeyError>> + Send;
+
+    fn rotate(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<Issued, KeyError>> + Send;
+
+    fn claim(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<Issued, KeyError>> + Send;
+
+    fn revoke(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+    ) -> impl std::future::Future<Output = Result<(), KeyError>> + Send;
+
+    fn block(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+    ) -> impl std::future::Future<Output = Result<(), KeyError>> + Send;
+
+    fn unblock(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+    ) -> impl std::future::Future<Output = Result<(), KeyError>> + Send;
+}
+
+impl<R, I, T, S, C, G, L> KeyFlows for Keys<R, I, T, S, C, G, L>
+where
+    R: KeyRepo + 'static,
+    I: IdempotencyRepo + 'static,
+    T: TenancyRepo + 'static,
+    S: SecretRng + 'static,
+    C: Clock + 'static,
+    G: IdGen + 'static,
+    L: LicenseRepo + 'static,
+{
+    async fn create(
+        &self,
+        actor: &Actor,
+        req: KeyRequest,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        Keys::create(self, actor, req, idem_key, request).await
+    }
+
+    async fn rotate(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        Keys::rotate(self, actor, key, idem_key, request).await
+    }
+
+    async fn claim(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        Keys::claim(self, actor, key, idem_key, request).await
+    }
+
+    async fn revoke(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+        Keys::revoke(self, actor, key).await
+    }
+
+    async fn block(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+        Keys::block(self, actor, key).await
+    }
+
+    async fn unblock(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+        Keys::unblock(self, actor, key).await
+    }
+}

@@ -396,7 +396,12 @@ pub(crate) async fn build(
         gate.clone(),
     ));
     let playground_routes =
-        admin::me::playground_router(admin_auth.clone(), playground, edge.clone());
+        admin::me::playground_router(admin_auth.clone(), Arc::clone(&playground), edge.clone())
+            .merge(admin::keys::router(
+                admin_auth.clone(),
+                playground,
+                edge.clone(),
+            ));
     let settings = Arc::new(SettingsAdmin::new(
         PgSettingsRepo::new(parts.pools),
         UlidGen,

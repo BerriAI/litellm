@@ -281,7 +281,8 @@ impl AdminRig {
             sessions: Arc::clone(&base.sessions),
             edge: public_edge.clone(),
         });
-        let playground = Arc::new(Keys::new(
+        let admin_auth_for_keys = admin_auth.clone();
+        let playground_keys = Arc::new(Keys::new(
             KeyStores {
                 repo: PgKeyRepo::new(&base.pools),
                 idempotency: PgIdempotencyRepo::new(&base.pools),
@@ -306,7 +307,12 @@ impl AdminRig {
         let app = admin_router(state)
             .merge(playground_router(
                 admin_auth,
-                playground,
+                Arc::clone(&playground_keys),
+                public_edge.clone(),
+            ))
+            .merge(litellm_api_http::admin::keys::router(
+                admin_auth_for_keys,
+                Arc::clone(&playground_keys),
                 public_edge.clone(),
             ))
             .merge(settings_routes)
