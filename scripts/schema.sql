@@ -1545,4 +1545,24 @@ BEGIN
 END
 $$;
 
+
+-- P10 管理面（plan P10 Task 2 的一部分，D18、§8.11.9）：类型化设置与控制台品牌资源。
+-- `settings` 的键为 (namespace, owner_org, owner_team)，全局行两者皆空；`owner_team` 非空时 `owner_org` 必非空。
+CREATE TABLE settings (
+  namespace text NOT NULL CHECK (namespace IN ('pricing', 'routing-defaults', 'request-logging', 'websearch-interception',
+    'observability', 'release-check', 'ui-settings', 'hub', 'tenant-defaults.team', 'tenant-defaults.user')),
+  owner_org uuid REFERENCES organizations (id), owner_team uuid REFERENCES teams (id),
+  value jsonb NOT NULL, version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (owner_team IS NULL OR owner_org IS NOT NULL),
+  UNIQUE NULLS NOT DISTINCT (namespace, owner_org, owner_team)
+);
+-- 控制台 logo 与 favicon 的唯一存储（SSOT）：`/ui/v1/logo`、`/ui/v1/favicon` 与 `ui-settings` 都读这里，只存位图。
+CREATE TABLE ui_assets (
+  kind text PRIMARY KEY CHECK (kind IN ('logo', 'favicon')),
+  content_type text NOT NULL CHECK (content_type IN ('image/png', 'image/jpeg', 'image/webp', 'image/x-icon')),
+  bytes bytea NOT NULL CHECK (octet_length(bytes) BETWEEN 1 AND 524288),
+  etag text NOT NULL, updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
+);
+
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');

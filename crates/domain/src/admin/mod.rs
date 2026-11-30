@@ -1,5 +1,7 @@
 //! Management-API rules that are pure functions of who is asking (design §8.11; plan P10 Task 8).
 
+pub mod settings;
+
 use std::collections::BTreeSet;
 
 use crate::authz::grant_allows;
@@ -16,13 +18,17 @@ pub enum VisibleScope {
     Orgs(BTreeSet<OrgId>),
     /// The rows of these teams.
     Teams(BTreeSet<TeamId>),
-    /// Only the caller's own objects.
-    SelfOnly(UserId),
+    /// Only the caller's own objects, and only in the teams whose grants allow it: the rows with
+    /// `owner_user = user AND team_id IN teams`.
+    Own {
+        user: UserId,
+        teams: BTreeSet<TeamId>,
+    },
     /// A mix of the above (an organization admin who is also a plain member elsewhere).
     Scoped {
         orgs: BTreeSet<OrgId>,
         teams: BTreeSet<TeamId>,
-        own: Option<UserId>,
+        own: Option<(UserId, BTreeSet<TeamId>)>,
     },
     /// Nothing: the caller holds no role that reads this resource.
     Nothing,
@@ -53,7 +59,7 @@ pub fn visible_scope(subject: &Subject, resource: AdminResource) -> VisibleScope
     };
     let mut orgs = BTreeSet::new();
     let mut teams = BTreeSet::new();
-    let mut own = None;
+    let mut own_teams = BTreeSet::new();
     for grant in &subject.grants {
         let RoleGrant { scope, .. } = *grant;
         match scope {
@@ -84,18 +90,21 @@ pub fn visible_scope(subject: &Subject, resource: AdminResource) -> VisibleScope
                         ..at
                     };
                     if grant_allows(grant, me, &action, &own_at) {
-                        own = Some(user);
+                        own_teams.insert(team);
                     }
                 }
             }
             RoleScope::Project(_) => {}
         }
     }
+    let own = me
+        .filter(|_| !own_teams.is_empty())
+        .map(|user| (user, own_teams));
     match (orgs.is_empty(), teams.is_empty(), own) {
         (true, true, None) => VisibleScope::Nothing,
         (false, true, None) => VisibleScope::Orgs(orgs),
         (true, false, None) => VisibleScope::Teams(teams),
-        (true, true, Some(user)) => VisibleScope::SelfOnly(user),
-        _ => VisibleScope::Scoped { orgs, teams, own },
+        (true, true, Some((user, teams))) => VisibleScope::Own { user, teams },
+        (_, _, own) => VisibleScope::Scoped { orgs, teams, own },
     }
 }
