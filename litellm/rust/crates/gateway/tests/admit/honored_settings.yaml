@@ -30,6 +30,7 @@ config:
       - claude-down: [claude]
   litellm_settings:
     drop_params: true
+    cost_discount_config: {anthropic: 0.1, vertex_ai/claude-*: 0.2}
   general_settings:
     master_key: gateway-key
     max_request_size_mb: 1
@@ -40,6 +41,7 @@ config:
     supported_db_objects: [models]
     require_key_mcp_access_defined: false
     token_rate_limit_type: output
+    disable_budget_reservation: true
   environment_variables:
     SOME_KEY: value
   credential_list:

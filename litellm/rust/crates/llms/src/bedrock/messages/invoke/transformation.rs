@@ -20,6 +20,7 @@ use litellm_auth_aws::{
     resolve_bedrock_region,
 };
 use litellm_llms_types::formats::messages::{MessagesOptionalParams, MessagesRequest};
+use litellm_llms_types::providers::bedrock::split_bedrock_region_path;
 use litellm_llms_types::providers::bedrock::{INVOKE_PATH, INVOKE_STREAM_PATH};
 use litellm_router_types::LitellmParams;
 use serde_json::Value;
@@ -43,7 +44,6 @@ use crate::bedrock::{
         GUARDRAIL_CONFIG_PARAM, bedrock_invoke_guardrail_headers,
     },
     common_utils::{
-        split_bedrock_region_path,
         structured_output::{
             NATIVE_OUTPUT_UNSUPPORTED, bedrock_native_output_format,
             bedrock_native_output_retry_requested, is_bedrock_native_output_rejection,

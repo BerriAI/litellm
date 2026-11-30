@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+import gc as _gc
+import threading as _threading
+from typing import Final as _Final
+
+_gc_paused: _Final = _gc.isenabled() and _threading.active_count() == 1
+_gc_thresholds: _Final = _gc.get_threshold()
+if _gc_paused:
+    _gc.set_threshold(1_000_000, *_gc_thresholds[1:])
+
 from litellm._process_defaults import apply_process_defaults as _apply_process_defaults
 
 _apply_process_defaults()
@@ -42,6 +51,7 @@ from litellm._logging import (
     log_level,
 )
 from litellm._logging import suppress_startup_output as suppress_startup_output
+from litellm.integrations.agent_tracing import trace_agent as trace_agent
 import re
 from litellm.constants import (
     DEFAULT_BATCH_SIZE,
@@ -111,6 +121,7 @@ _custom_logger_compatible_callbacks_literal = Literal[
     "langsmith",
     "prometheus",
     "otel",
+    "lens",
     "datadog",
     "datadog_metrics",
     "datadog_llm_observability",
@@ -1618,7 +1629,6 @@ from .tool_loop import ToolLoopMaxRoundsExceeded, arun_tool_loop, run_tool_loop
 from .search.main import *
 from .responses.main import _aresponses_websocket
 
-from .fine_tuning.main import *
 from .files.main import *
 from .vector_store_files.main import (
     acreate as avector_store_file_create,
@@ -1698,7 +1708,25 @@ def set_global_gitlab_config(config: Mapping[str, object]) -> None:
 
 
 if TYPE_CHECKING:
+    from . import fine_tuning as fine_tuning
     from . import guardrails as guardrails
+    from .fine_tuning.main import (
+        acancel_fine_tuning_job as acancel_fine_tuning_job,
+        acreate_fine_tuning_job as acreate_fine_tuning_job,
+        alist_fine_tuning_jobs as alist_fine_tuning_jobs,
+        aretrieve_fine_tuning_job as aretrieve_fine_tuning_job,
+        cancel_fine_tuning_job as cancel_fine_tuning_job,
+        create_fine_tuning_job as create_fine_tuning_job,
+        list_fine_tuning_jobs as list_fine_tuning_jobs,
+        retrieve_fine_tuning_job as retrieve_fine_tuning_job,
+        azure_fine_tuning_apis_instance as azure_fine_tuning_apis_instance,
+        openai_fine_tuning_apis_instance as openai_fine_tuning_apis_instance,
+        vertex_fine_tuning_apis_instance as vertex_fine_tuning_apis_instance,
+        AzureOpenAIFineTuningAPI as AzureOpenAIFineTuningAPI,
+        OpenAIFineTuningAPI as OpenAIFineTuningAPI,
+        VertexFineTuningAPI as VertexFineTuningAPI,
+        LiteLLMFineTuningJob as LiteLLMFineTuningJob,
+    )
     from .realtime_api.main import (
         _arealtime as _arealtime,
         acreate_realtime_client_secret as acreate_realtime_client_secret,
@@ -2543,3 +2571,6 @@ if os.getenv("LITELLM_DISABLE_LAZY_LOADING", "").lower() in ("1", "true", "yes",
 
 
 mark_litellm_import_complete()
+
+if _gc_paused:
+    _gc.set_threshold(*_gc_thresholds)

@@ -231,15 +231,15 @@ pub fn app_with_models(model_list: Value, router_settings: Value) -> Router {
     )))
 }
 
+pub fn master_key() -> Authenticated<NativeRows> {
+    Authenticated::from(Caller::master_key(None))
+}
+
 async fn as_the_master_key(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    request
-        .extensions_mut()
-        .insert(Authenticated::<NativeRows>::from(Caller::master_key(
-            Default::default(),
-        )));
+    request.extensions_mut().insert(master_key());
     next.run(request).await
 }
 
