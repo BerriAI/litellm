@@ -155,6 +155,28 @@ async def _response_or_error(
         return error
 
 
+async def _first_answer(
+    attempts: Sequence[asyncio.Future[ModelResponse | CustomStreamWrapper | Exception]],
+) -> ModelResponse | CustomStreamWrapper:
+    for finished in asyncio.as_completed(attempts):
+        if not isinstance(outcome := await finished, Exception):
+            return outcome
+    last_outcome: Final = attempts[-1].result()
+    if isinstance(last_outcome, Exception):
+        raise last_outcome
+    return last_outcome
+
+
+async def _close_streams_besides(
+    attempts: Sequence[asyncio.Future[ModelResponse | CustomStreamWrapper | Exception]],
+    answer: ModelResponse | CustomStreamWrapper,
+) -> None:
+    outcomes: Final = await asyncio.gather(*attempts, return_exceptions=True)
+    for outcome in outcomes:
+        if isinstance(outcome, CustomStreamWrapper) and outcome is not answer:
+            await outcome.aclose()
+
+
 async def async_batch_completion_models(
     deployments: Sequence[Mapping[str, object]],
     request: Mapping[str, object],
@@ -165,16 +187,12 @@ async def async_batch_completion_models(
         for deployment in deployments
     )
     try:
-        for finished in asyncio.as_completed(attempts):
-            if not isinstance(outcome := await finished, Exception):
-                return outcome
-        last_outcome: Final = attempts[-1].result()
-        if isinstance(last_outcome, Exception):
-            raise last_outcome
-        return last_outcome
+        answer: Final = await _first_answer(attempts)
     finally:
         for attempt in attempts:
             attempt.cancel()
+    await _close_streams_besides(attempts, answer)
+    return answer
 
 
 # return as soon as one of the llms responds

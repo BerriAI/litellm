@@ -1,7 +1,7 @@
 import asyncio
 import copy
 import json
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Final, cast
 
 import httpx
@@ -358,6 +358,55 @@ async def test_async_model_list_raises_the_last_deployments_error_when_every_dep
             model_list=[_deployment("chat", "revoked.deployment.test"), _deployment("chat", "limited.deployment.test")],
             max_retries=0,
         )
+
+
+class _ClosableStream(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed: Final = asyncio.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        chunk: Final = {
+            "id": "chatcmpl-deployment",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gpt-4o-mini",
+            "choices": [{"index": 0, "delta": {"content": "streamed"}, "finish_reason": "stop"}],
+        }
+        yield f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+async def test_async_streaming_model_list_closes_every_stream_it_does_not_return(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    hosts: Final = ("first.deployment.test", "second.deployment.test")
+    streams: Final = {host: _ClosableStream() for host in hosts}
+    both_called: Final = asyncio.Barrier(len(hosts))
+
+    def answer_with(stream: _ClosableStream) -> Callable[[httpx.Request], Awaitable[httpx.Response]]:
+        async def reply(request: httpx.Request) -> httpx.Response:
+            await both_called.wait()
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+
+        return reply
+
+    for host in hosts:
+        respx_mock.post(f"https://{host}/v1/chat/completions").mock(side_effect=answer_with(streams[host]))
+
+    response: Final = await litellm.acompletion(
+        model="chat",
+        messages=[{"role": "user", "content": "Hey, how's it going?"}],
+        model_list=[_deployment("chat", host) for host in hosts],
+        stream=True,
+        max_retries=0,
+    )
+
+    assert [stream.closed.is_set() for stream in streams.values()].count(False) == 1
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in response]) == "streamed"
 
 
 async def _complete(acompletion: bool, request: Mapping[str, object]) -> object:
