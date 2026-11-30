@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NuqsTestingAdapter } from "nuqs/adapters/testing";
-import { fireEvent, jsonResponse, render, screen, waitFor, within } from "../../../../../tests/test-utils";
-import SpendCaptureRatePage from "./SpendCaptureRatePage";
+import { fireEvent, jsonResponse, render, screen, waitFor, within } from "../../../../../../../tests/test-utils";
+import ProviderCostReconciliation from "./ProviderCostReconciliation";
 
 vi.mock("./ReconciliationChart", () => ({
   ReconciliationChart: ({ rows, providers }: { rows: { date: string }[]; providers: string[] }) => (
@@ -45,7 +45,7 @@ const renderPage = (searchParams = "?start=2026-03-01&end=2026-03-02&upper=1.1")
   render(
     <QueryClientProvider client={new QueryClient()}>
       <NuqsTestingAdapter searchParams={searchParams} hasMemory>
-        <SpendCaptureRatePage />
+        <ProviderCostReconciliation />
       </NuqsTestingAdapter>
     </QueryClientProvider>,
   );
@@ -62,7 +62,7 @@ const mockProviders = () =>
     return Promise.resolve(jsonResponse(provider === "azure" ? AZURE_REPORT : REPORT));
   });
 
-describe("SpendCaptureRatePage", () => {
+describe("ProviderCostReconciliation", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
@@ -169,7 +169,7 @@ describe("SpendCaptureRatePage", () => {
     const fetchSpy = mockProviders();
     renderPage();
 
-    expect(screen.getByText("Cost reconciliation is available to proxy admins only")).toBeVisible();
+    expect(screen.getByText("Provider cost reconciliation is available to proxy admins only")).toBeVisible();
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

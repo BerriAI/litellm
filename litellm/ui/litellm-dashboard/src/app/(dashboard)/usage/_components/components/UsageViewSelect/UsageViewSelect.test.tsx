@@ -67,6 +67,19 @@ describe("UsageViewSelect", () => {
     expect(offers(container, optionName)).toBe(true);
   });
 
+  it.each([
+    ["proxy_admin", true],
+    ["proxy_admin_viewer", true],
+    ["org_admin", false],
+    ["Internal User", false],
+  ])("offers Provider Cost Reconciliation to %s: %s", async (userRole, offered) => {
+    const user = userEvent.setup();
+    const { container } = render(<UsageViewSelect value="global" onChange={mockOnChange} userRole={userRole} />);
+
+    await openMenu(user);
+    expect(offers(container, "Provider Cost Reconciliation")).toBe(offered);
+  });
+
   it.each(["Organization Usage", "Agent Usage (A2A)"])("should hide %s from an internal user", async (optionName) => {
     const user = userEvent.setup();
     const { container } = render(

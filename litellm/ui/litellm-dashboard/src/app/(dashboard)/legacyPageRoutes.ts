@@ -26,7 +26,6 @@ const LEGACY_PAGE_ROUTES: ReadonlyMap<string, string> = new Map(
     "claude-code-plugins": "skills",
     caching: "caching",
     "cost-tracking": "cost-tracking",
-    "spend-capture-rate": "spend-capture-rate",
     "transform-request": "transform-request",
     "ui-theme": "ui-theme",
     telemetry: "telemetry",

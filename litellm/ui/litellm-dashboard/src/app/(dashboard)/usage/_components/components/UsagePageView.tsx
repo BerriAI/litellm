@@ -76,6 +76,7 @@ import ModelViewToggle, { ModelViewType } from "./ModelViewToggle";
 import TopKeyView, { type TopKeyItem } from "@/components/UsagePage/components/EntityUsage/TopKeyView";
 import { getGlobalTopKeys } from "./EntityUsage/entityUsageAggregations";
 import { AriaUsageTrigger } from "@/components/liteadmin/LiteAdmin";
+import ProviderCostReconciliation from "./ProviderCostReconciliation/ProviderCostReconciliation";
 import { allowedUsageOptions, UsageViewSelect } from "./UsageViewSelect/UsageViewSelect";
 import UserRecordLink from "./UserRecordLink";
 import {
@@ -272,7 +273,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     reload: reloadAggregated,
   } = useAggregatedDailyActivity({
     fetch: () => ENTITY_API.user.aggregated(dailyActivityRequest as DailyActivityRequest),
-    enabled: dailyActivityRequest !== null,
+    enabled: dailyActivityRequest !== null && usageView !== "provider-cost-reconciliation",
     deps: [accessToken, startTime, endTime, effectiveUserId],
   });
   // Tag data is deployment-wide with no per-user dimension, so Top agents only appears where the
@@ -488,12 +489,14 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
               <ClientUsageSelect value={selectedClient} onChange={openClientPanel} />
             </div>
           )}
-          <AdvancedDatePicker
-            value={dateValue}
-            onValueChange={handleDateChange}
-            presetShortLabel={presetShortLabel}
-            className="max-w-full flex-wrap"
-          />
+          {usageView !== "provider-cost-reconciliation" && (
+            <AdvancedDatePicker
+              value={dateValue}
+              onValueChange={handleDateChange}
+              presetShortLabel={presetShortLabel}
+              className="max-w-full flex-wrap"
+            />
+          )}
           <Button
             variant="outline"
             onClick={() => void copyToClipboard(window.location.href, t("usage.pageView.linkCopied"))}
@@ -816,6 +819,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                 dateValue={dateValue}
               />
             )}
+            {usageView === "provider-cost-reconciliation" && <ProviderCostReconciliation />}
             {/* User Agent Activity Panel */}
             {usageView === "user-agent-activity" && (
               <UserAgentActivity

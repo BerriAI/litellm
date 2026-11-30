@@ -1,11 +1,10 @@
 "use client";
 
 import type { ParseKeys } from "i18next";
-import { ChevronDown, ChevronRight, Clock, Scale } from "lucide-react";
+import { ChevronDown, ChevronRight, Clock } from "lucide-react";
 import { parseAsFloat, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { Fragment, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -201,7 +200,7 @@ function ProviderRows({
   );
 }
 
-export default function SpendCaptureRatePage() {
+export default function ProviderCostReconciliation() {
   const { t } = useTranslation();
   const { userRole } = useAuthorized();
   const now = useMemo(() => new Date(), []);
@@ -245,14 +244,8 @@ export default function SpendCaptureRatePage() {
   const through = t("spendCaptureRate.summary.through", { day: end < finalDay ? end : finalDay });
 
   return (
-    <div className="contents text-sm">
-      <PageHeader>
-        <PageHeaderTitle>
-          <Scale />
-          {t("spendCaptureRate.page.title")}
-        </PageHeaderTitle>
-        <PageHeaderDescription>{t("spendCaptureRate.page.description")}</PageHeaderDescription>
-      </PageHeader>
+    <div className="space-y-4 text-sm">
+      <p className="text-muted-foreground">{t("spendCaptureRate.page.description")}</p>
       <div className="flex flex-wrap items-end gap-4">
         <div className="space-y-1">
           <Label htmlFor="capture-rate-window">{t("spendCaptureRate.filters.window")}</Label>

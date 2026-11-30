@@ -34,7 +34,6 @@ import {
   Activity,
   Aperture,
   BarChart3,
-  Scale,
   Bell,
   Blocks,
   Bot,
@@ -532,13 +531,6 @@ const menuGroups: MenuGroup[] = [
             page: "cost-tracking",
             label: "shell.nav.items.costTracking",
             icon: <BarChart3 {...ICON} />,
-            roles: all_admin_roles,
-          },
-          {
-            key: "spend-capture-rate",
-            page: "spend-capture-rate",
-            label: "shell.nav.items.spendCaptureRate",
-            icon: <Scale {...ICON} />,
             roles: all_admin_roles,
           },
           {

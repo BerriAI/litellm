@@ -8777,7 +8777,6 @@
         "loggingAndAlerts": "Logging & Alerts",
         "adminSettings": "Admin Settings",
         "costTracking": "Cost Tracking",
-        "spendCaptureRate": "Cost Reconciliation",
         "uiTheme": "UI Theme",
         "telemetry": "Telemetry",
         "customers": "$t(customerPortal.entities.organizations)"
@@ -8815,7 +8814,6 @@
       "caching": "Configure response caching and coordination Redis settings",
       "transformRequest": "Set up request transformation rules",
       "costTracking": "Track and analyze API costs",
-      "spendCaptureRate": "Compare the spend LiteLLM tracked against the provider's own bill",
       "uiTheme": "Customize dashboard appearance",
       "tagManagement": "Organize resources with tags",
       "prompts": "Manage and version prompt templates",
@@ -15996,6 +15994,10 @@
         "userAgentActivity": {
           "label": "User Agent Activity",
           "description": "View detailed user agent activity logs"
+        },
+        "providerCostReconciliation": {
+          "label": "Provider Cost Reconciliation",
+          "description": "Compare provider bills with what LiteLLM tracked"
         }
       }
     },
@@ -16820,11 +16822,10 @@
       "settle": "Settle days"
     },
     "page": {
-      "adminOnly": "Cost reconciliation is available to proxy admins only",
+      "adminOnly": "Provider cost reconciliation is available to proxy admins only",
       "description": "Every provider's bill against what LiteLLM tracked, by UTC day",
       "invalidFilters": "Pick a start day on or before the end day, a lower bound between 0 and 1, and an upper bound above 1",
       "loading": "Reading the provider bills...",
-      "title": "Cost Reconciliation",
       "pendingNote_one": "Provider bills take about {{count}} day to finalize, so the cards, the difference and the provider totals cover days through {{day}}",
       "pendingNote_other": "Provider bills take about {{count}} days to finalize, so the cards, the difference and the provider totals cover days through {{day}}",
       "pendingTitle_one": "{{first}} is not included yet.",

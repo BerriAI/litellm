@@ -1,13 +1,13 @@
 import { useTerminology } from "@/contexts/TerminologyContext";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
-import { BarChart3, Bot, Building2, Globe, LineChart, ShoppingCart, Tags, User, Users } from "lucide-react";
+import { BarChart3, Bot, Building2, Globe, LineChart, Scale, ShoppingCart, Tags, User, Users } from "lucide-react";
 import React from "react";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import i18n from "@/i18n/i18n";
 import { hasCapability, type Capability } from "@/utils/capabilities";
-import { all_admin_roles } from "@/utils/roles";
+import { all_admin_roles, proxyAdminTierRoles } from "@/utils/roles";
 export type UsageOption =
   | "global"
   | "my-usage"
@@ -17,7 +17,8 @@ export type UsageOption =
   | "tag"
   | "agent"
   | "user"
-  | "user-agent-activity";
+  | "user-agent-activity"
+  | "provider-cost-reconciliation";
 export interface UsageViewSelectProps {
   value: UsageOption;
   onChange: (value: UsageOption) => void;
@@ -35,6 +36,8 @@ interface OptionConfig {
   icon: React.ReactNode;
   capability?: Capability;
   adminOnly?: boolean;
+  /** Shown to these roles only. */
+  roles?: readonly string[];
   showForAdmin?: ParseKeys;
   showForNonAdmin?: ParseKeys;
   descriptionForAdmin?: ParseKeys;
@@ -107,10 +110,20 @@ const OPTIONS: OptionConfig[] = [
     icon: <LineChart className="size-4" />,
     adminOnly: true,
   },
+  {
+    value: "provider-cost-reconciliation",
+    label: "usage.viewSelect.options.providerCostReconciliation.label",
+    description: "usage.viewSelect.options.providerCostReconciliation.description",
+    icon: <Scale className="size-4" />,
+    roles: proxyAdminTierRoles,
+  },
 ];
 const visibleOptions = (userRole: string | null, canViewTagUsage: boolean, isOrgAdmin: boolean): OptionConfig[] => {
   const isAdmin = all_admin_roles.includes(userRole ?? "");
   return OPTIONS.filter((option) => {
+    if (option.roles) {
+      return option.roles.includes(userRole ?? "");
+    }
     if (option.capability) {
       return hasCapability(userRole, option.capability, isOrgAdmin);
     }
@@ -177,7 +190,7 @@ export const UsageViewSelect: React.FC<UsageViewSelectProps> = ({
           if (next) onChange(next);
         }}
       >
-        <SelectTrigger aria-label={description} className="h-8 w-52">
+        <SelectTrigger aria-label={description} className="h-8 w-64">
           <SelectValue>
             {selectedOption && (
               <span className="flex items-center gap-2">

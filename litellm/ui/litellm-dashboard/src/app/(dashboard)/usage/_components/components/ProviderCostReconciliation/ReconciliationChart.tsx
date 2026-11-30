@@ -58,7 +58,7 @@ export function ReconciliationChart({
           formatter={(value, name) => (
             <div className="flex w-full items-center justify-between gap-3">
               <span className="text-muted-foreground">{config[name as keyof typeof config]?.label ?? name}</span>
-              <span className="font-medium tabular-nums">{formatUsd(Number(value))}</span>
+              <span className="font-medium tabular-nums">{`${Number(value) < 0 ? "-" : ""}${formatUsd(Math.abs(Number(value)))}`}</span>
             </div>
           )}
         />

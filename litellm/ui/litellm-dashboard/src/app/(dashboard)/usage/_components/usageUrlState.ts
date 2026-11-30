@@ -59,6 +59,7 @@ const VIEW_ENTITY_KEYS: Readonly<Record<UsageOption, readonly EntityKey[]>> = {
   agent: ["agent"],
   user: ["user"],
   "user-agent-activity": ["tag"],
+  "provider-cost-reconciliation": [],
 };
 
 export const CLIENT_USAGE_VIEWS: readonly UsageOption[] = ["global", "my-usage", "team"];

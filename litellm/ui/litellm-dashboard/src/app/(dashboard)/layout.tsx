@@ -137,7 +137,6 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["caching", "default"],
   ["cost-optimization", "default"],
   ["cost-tracking", "default"],
-  ["spend-capture-rate", "default"],
   ["customers", "default"],
   ["guardrails", "default"],
   ["guardrails-monitor", "default"],

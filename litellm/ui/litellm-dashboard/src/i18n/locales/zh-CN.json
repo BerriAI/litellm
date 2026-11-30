@@ -8777,7 +8777,6 @@
         "loggingAndAlerts": "日志与告警",
         "adminSettings": "管理设置",
         "costTracking": "成本追踪",
-        "spendCaptureRate": "成本对账",
         "uiTheme": "UI 主题",
         "telemetry": "遥测",
         "customers": "$t(customerPortal.entities.organizations)"
@@ -8815,7 +8814,6 @@
       "caching": "配置响应缓存和协同 Redis",
       "transformRequest": "设置请求转换规则",
       "costTracking": "跟踪和分析 API 成本",
-      "spendCaptureRate": "将 LiteLLM 记录的支出与提供商的账单进行比较",
       "uiTheme": "自定义管理后台外观",
       "tagManagement": "通过标签组织资源",
       "prompts": "管理提示词模板及其版本",
@@ -15996,6 +15994,10 @@
         "userAgentActivity": {
           "label": "用户代理活动",
           "description": "查看详细用户代理活动日志"
+        },
+        "providerCostReconciliation": {
+          "label": "提供商成本对账",
+          "description": "对比提供商账单与 LiteLLM 记录的支出"
         }
       }
     },
@@ -16819,11 +16821,10 @@
       "settle": "结算天数"
     },
     "page": {
-      "adminOnly": "成本对账仅对代理管理员开放",
+      "adminOnly": "提供商成本对账仅对代理管理员开放",
       "description": "按 UTC 日对比每个提供商的账单与 LiteLLM 记录的支出",
       "invalidFilters": "请选择不晚于结束日的开始日、介于 0 和 1 之间的下限，以及大于 1 的上限",
       "loading": "正在读取提供商账单...",
-      "title": "成本对账",
       "pendingNote_other": "提供商账单大约需要 {{count}} 天才能最终确定，因此卡片、差额和提供商合计仅涵盖截至 {{day}} 的日期",
       "pendingTitle_other": "{{first}} 至 {{last}} 尚未计入。"
     },
