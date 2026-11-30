@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_events\n           (event_at, event_id, operation_id, request_id, attempt_index, part_index, slot, role, origin,\n            org_id, team_id, user_id, resource_kind, resource_id, charge_policy, status,\n            catalog_version_id, overrides_revision, cost, price_missing, detail, cost_breakdown,\n            requested_group_id, served_group_id)\n         VALUES ($1::text::timestamptz, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 0, 0, 0,\n                 'primary', 'user', $2, $3, $4, 'model_group', gen_random_uuid(), 'billable', 'settled',\n                 gen_random_uuid(), 0, $5, $6, '{}', '{}', $7, $8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Numeric",
+        "Bool",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9c119f594e1349f515f240ac77dc3eecde2a04e3dd6d1854e1ce93f3b443f35a"
+}

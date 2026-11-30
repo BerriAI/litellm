@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.alert_type, d.dedup_key, d.channel_id, d.template, d.result,\n                          (extract(epoch FROM d.attempted_at) * 1000000)::bigint AS \"at!\",\n                          COALESCE(s.count, 0) AS \"count!\"\n                     FROM alert_deliveries d\n                     LEFT JOIN alert_channels c ON c.id = d.channel_id\n                     LEFT JOIN alert_state s\n                       ON s.alert_type = d.alert_type AND s.dedup_key = d.dedup_key\n                    WHERE ($1::uuid IS NULL OR c.owner_org = $1)\n                    ORDER BY d.attempted_at DESC, d.id\n                    LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "alert_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "dedup_key",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "channel_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "template",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "result",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "at!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "879d1ed5f2bf4f82444d91b7dc570257bd36f4a7779dbc582179d8a21723f5e5"
+}

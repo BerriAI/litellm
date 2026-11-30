@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE billing_operations SET dispatched_at = clock_timestamp() - interval '1 hour'\n              WHERE id = ANY($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "022c96f3ebb5060f6ce674f08634cf6eaf09738934b9281d3127a22e6fa918bf"
+}

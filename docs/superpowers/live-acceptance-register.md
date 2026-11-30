@@ -748,6 +748,48 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 入站头、end_user 与 email 的来源 | 真实厂商往返用上面各行的变量 | 流水线已把入站头与 end_user 经 `BindCtx.caller` 交给绑定器（E-T45-10）：实例声明 `headers` 或 `identity` 且组织同意（组织自有实例视为同意）才进 `RequestFacts`，凭证类头名一律剔除。真实厂商是否收到 `request_headers`、`end_user_id` 需在上面各行的往返用例里补断言。`email` 在调用路径上仍没有来源（`Principal` 不带邮箱），恒为空 |
 | mTLS 客户端证书 | 无 | `EgressFactory` 没有客户端证书支持，V1 未实现（E-T45-8） |
 
+## 62. P8 阶段收尾登记（Task 72，2026-11-25）
+
+P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip，验收行保持"实现中"。各驱动的具体请求形态登记见第 8 节起各 P8 任务行，本节只列收尾时核对出的欠账与它们的依赖。
+
+| 项 | 依赖 | 说明 |
+|---|---|---|
+| Task 71：Azure Key Vault 与 GCP Secret Manager 的令牌路径 | 一个可写的 Azure Key Vault 与客户端密钥，一个可写的 GCP 项目与 service-account JSON | `writers` 四个后端的请求形态由 `FakeDestination` 验证，Azure 的 Entra 令牌与 GCP 的 service-account 访问令牌需对真实端点各取一次，结果是可用的写入而不是 401 |
+| GCP service-account 令牌铸造 | 真实 service-account JSON | JWT 断言的 `aud`、`scope` 与签名算法需被 Google 令牌端点接受 |
+| Entra 客户端密钥令牌铸造 | 真实租户与客户端密钥 | 令牌请求的 `scope` 形态需被 Entra 接受 |
+| conduct guardrail 的实机抓包 | 一个 conduct 账号与抓包 | 契约测试仍为"实现中"（OD-8），请求与响应形态取自公开文档，未经真实端点验证 |
+| 厂商请求形态验收 | 各厂商的测试账号 | 所有 SaaS、云与 local guardrail 驱动（Task 45 至 60）与 REST、OTLP、FinOps 集成驱动（Task 21 至 31）的请求形态取自旧实现与厂商公开文档，未经真实厂商接收验证；没有公开文档的厂商记为 `not_implemented` 与 deferred，不在此列 |
+| Task 44：`apply` 与管理 API 的真实厂商往返 | 任一有价格的驱动账号（如 Bedrock） | `apply` 对有价格驱动的计费用例由类型化驱动验证，真实厂商返回的单元数与价格目录行的对账需 live |
+| G6 正式测量 | 符合 `adr_007` §2 的环境 | 本机测量按 `non_conforming` 只作冒烟（见 `adr_042`），正式环境测量登记为欠账 |
+| 覆盖率 | `cargo llvm-cov` 版本裁定 | 版本未裁定，本阶段未安装未运行，记 deferred（见 `adr_042` 与路线图 P8 节） |
+| `decision_model` 与 `semantic_guard` 的真实模型往返 | 一个带 decisions 与 embeddings 部署的网关 | 类型化桩验证了子操作记账与回答对齐，真实 decisions 模型返回的 `answers[].name` 是否回显、`probability` 的取值范围，以及真实 embeddings 模型的向量长度需 live |
+| `GuardrailMcpHooks` 的 MCP 端到端 | P7 的服务端 MCP 装配与一个真实上游 MCP 服务器 | 钩子的三个模式与描述扫描由真实快照与解析器验证，经 `ToolCallPipeline` 的 `-32001` 与 REST 403 映射、during 阻断对有副作用工具的 `aborted_by_plugin` 记录，需要服务端装配落地后验证（本分支没有） |
+
+## 63. P8 Python 参考驱动登记（2026-11-25，B 轨）
+
+这批驱动的线格式取自本仓库 Python 实现（文件路径见各驱动模块头），没有厂商公开文档，用例只对本地假厂商运行，真实厂商往返全部是 live 欠账。安全规则优先于 Python：未知或缺失的判定一律 fail closed，凭证只用实例绑定凭证，客户端头与请求体不上送。
+
+| 驱动 | 参考文件 | live 欠账 |
+|---|---|---|
+| `onyx` | `guardrail_hooks/onyx/onyx.py` | 真实 Onyx 接受只含 `messages` 的 `payload`（Python 发整个 `proxy_server_request`），key 在 URL 路径，日志与错误不含路径 |
+| `airia` | `guardrail_hooks/airia/airia.py` | 网关接受空的 `images`、`tools`、`tool_calls` 与 null `model` |
+| `ovalix` | `guardrail_hooks/ovalix/ovalix.py` | 端点（`/tracking/custom_application/checkpoint` 对 `/beta/checkpoint`）与鉴权头（Bearer 对 `x-api-key`）以实例配置为准，需对真实 Tracker 各验一次 |
+| `noma_v2` | `guardrail_hooks/noma/noma_v2.py` | 服务接受只含 `inputs.texts` 的精简请求体 |
+| `zscaler_ai_guard` | `guardrail_hooks/zscaler_ai_guard/zscaler_ai_guard.py` | 默认主机的区域、`policyId` 必填（不实现 Python 的按头解析策略） |
+| `singulr` | `guardrail_hooks/singulr/singulr.py` | 响应方向不带原始 messages 时服务仍判定 |
+| `alice` | `guardrail_hooks/alice/alice.py` | 不带 `request_data`（应用定位）时服务的判定行为 |
+| `xecguard` | `guardrail_hooks/xecguard/xecguard.py` | `SAFE` 与 `UNSAFE` 之外的 `decision` 取值，grounding 与 logging_only 未实现 |
+| `vigil_guard` | `guardrail_hooks/vigil_guard/vigil_guard.py` | 字段大小写（`sanitizedText`、`outputText`、`decision`）与 429、5xx 的单次重试未实现 |
+| `prompt_security` | `guardrail_hooks/prompt_security/prompt_security.py` | `action` 的全部取值，只认 `allow`、`block`、`modify` |
+| `pillar` | `guardrail_hooks/pillar/pillar.py` | 服务是否需要 model 与 provider 名，`plr_async` 与 `plr_persist` 未发送 |
+| `lasso` | `guardrail_hooks/lasso/lasso.py` | finding 的 `action` 全集（只认 `BLOCK`、`AUTO_MASKING`、`WARN`），tool 块未发送 |
+| `hiddenlayer` | `guardrail_hooks/hiddenlayer/hiddenlayer.py` | 头 `hl-runtime-action` 的 `allow`、`alert`、`redact` 取值，SaaS 令牌换取（另一 origin）未实现，v1 未实现 |
+| `rubrik` | `integrations/rubrik.py` | 阻断由"应答与请求文本不同"推断，真实 webhook 的行为需 live；工具调用审核未实现 |
+| `straiker` | `guardrail_hooks/straiker/straiker.py` | v1 信封接受精简内容（无 identity、无 tools）；v3 key（`sk_agt_`）被拒 |
+| `aim`、`cato_networks` | `guardrail_hooks/aim/aim.py`、`cato_networks/cato_networks.py` | 仍为 `not_implemented`：守卫出口没有 WebSocket 能力 |
+| `llm_shield_proxy` | `guardrail_hooks/llm_shield_proxy/` | 仍为 `not_implemented`：请求级 vault 与流式还原已存在（presidio 可逆脱敏用它），但没有厂商线格式文档 |
+| realtime 输入转写护栏 | `guardrail_hooks`（realtime 钩子） | 真实 OpenAI realtime 会话里关闭自动回复后，转写完成事件带文本的时序与 `response.create` 推迟的行为；会话必须开启 `input_audio_transcription`；无 `on_violation`、`end_session_after_n_fails` |
+| presidio `output_parse_pii` | `guardrail_hooks/presidio.py` | 真实 analyzer 上的多块文本 token 编号、客户端对还原后响应的处理；工具调用参数不还原，无截断 token 回退 |
 ## 52. P5 Task 23 登记（anthropic 的 batch，E-P5T23-1，用户裁定 2026-11-13，方案 B）
 
 下列事实取自 Anthropic 文档（2026-11-12 与 2026-11-13，创建批次参考页、批量处理页、Files API 页，文档示例，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，读不到的用量按准入上界结算（ContractEstimated），未知形状失败关闭。

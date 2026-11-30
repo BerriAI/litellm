@@ -1,10 +1,12 @@
 use crate::support::bounded;
 
 pub(crate) mod billing;
+mod alerting;
+mod spend_alerts;
 mod blobs;
 mod catalog;
 mod credentials;
-mod event_log;
+pub(crate) mod event_log;
 mod export_runs;
 mod guardrails;
 mod identity;

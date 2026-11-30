@@ -9,8 +9,8 @@ use litellm_domain::guardrails::failure::{
     GuardrailUnavailable, OnFail, fold_failure,
 };
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, OnOversize, OversizeOutcome, ScanScope, TextPath, TextRef,
-    apply_oversize,
+    Direction, GuardrailInput, Message, OnOversize, OversizeOutcome, ScanScope, TextPath, TextRef,
+    Role, apply_oversize,
 };
 use litellm_domain::guardrails::mounts::{
     MountCandidate, MountCandidates, MountSource, RequestGuardrailFields, ResolveOptions,
@@ -368,6 +368,71 @@ fn guardrail_status_names_match_the_design() {
 }
 
 #[test]
+fn stream_policy_is_read_from_the_column_and_the_parameters() {
+    use litellm_domain::guardrails::stream::StreamPolicyParseError;
+    use serde_json::json;
+
+    let none = json!({});
+    assert_eq!(
+        StreamPolicy::from_config(None, &none),
+        Ok(StreamPolicy::Sampled { every: 5 })
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("sampled"), &json!({ "sampling_rate": 3 })),
+        Ok(StreamPolicy::Sampled { every: 3 })
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("sampled"), &none),
+        Ok(StreamPolicy::Sampled { every: 5 })
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("holdback"), &json!({ "stream_holdback_chars": 40 })),
+        Ok(StreamPolicy::Holdback { chars: 40 })
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("reversible"), &json!({ "stream_holdback_chars": 8 })),
+        Ok(StreamPolicy::Reversible { holdback_chars: 8 })
+    );
+    for (name, policy) in [
+        ("buffer_until_moderated", StreamPolicy::BufferUntilModerated),
+        ("end_of_stream_only", StreamPolicy::EndOfStreamOnly),
+        ("incremental_diff", StreamPolicy::IncrementalDiff),
+    ] {
+        assert_eq!(StreamPolicy::from_config(Some(name), &none), Ok(policy));
+    }
+    assert_eq!(
+        StreamPolicy::from_config(Some("holdback"), &none),
+        Err(StreamPolicyParseError::Param("stream_holdback_chars")),
+        "a holdback has no default length"
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("holdback"), &json!({ "stream_holdback_chars": 0 })),
+        Err(StreamPolicyParseError::Invalid(
+            StreamPolicyError::ZeroHoldback
+        ))
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("sampled"), &json!({ "sampling_rate": 0 })),
+        Err(StreamPolicyParseError::Invalid(
+            StreamPolicyError::ZeroSampling
+        ))
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("sampled"), &json!({ "sampling_rate": "often" })),
+        Err(StreamPolicyParseError::Param("sampling_rate"))
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("sampled"), &json!({ "sampling_rate": 4294967296u64 })),
+        Err(StreamPolicyParseError::Param("sampling_rate")),
+        "a count that does not fit is refused, not truncated"
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("hold_back"), &none),
+        Err(StreamPolicyParseError::Unknown)
+    );
+}
+
+#[test]
 fn stream_policy_zero_holdback_is_rejected() {
     assert_eq!(
         StreamPolicy::Holdback { chars: 0 }.validate(),
@@ -652,6 +717,51 @@ fn padding_beyond_max_input_chars_is_not_waved_through() {
     assert_eq!(input.text_chars(), 100);
     assert_eq!(input.texts.len(), 1);
     assert_eq!(prefix.status_floor(), Some(GuardrailStatus::Flagged));
+
+    let structured = GuardrailInput {
+        structured_messages: Some(vec![
+            Message {
+                role: Role::User,
+                text: format!("ok{}", "a".repeat(98)),
+            },
+            Message {
+                role: Role::Assistant,
+                text: "tail".to_owned(),
+            },
+        ]),
+        ..padded.clone()
+    };
+    let OversizeOutcome::Prefix { input: cut, .. } =
+        apply_oversize(structured, &scope(100, OnOversize::EvaluatePrefix))
+    else {
+        panic!("expected a prefix");
+    };
+    let kept = cut.structured_messages.unwrap();
+    assert_eq!(
+        kept.iter().map(|m| m.text.chars().count()).sum::<usize>(),
+        100
+    );
+    assert_eq!(
+        kept.len(),
+        1,
+        "the structured messages are cut with the texts"
+    );
+    let edge = GuardrailInput {
+        structured_messages: Some(vec![Message {
+            role: Role::User,
+            text: "b".repeat(101),
+        }]),
+        ..padded.clone()
+    };
+    let OversizeOutcome::Prefix { input: cut, .. } =
+        apply_oversize(edge, &scope(100, OnOversize::EvaluatePrefix))
+    else {
+        panic!("expected a prefix");
+    };
+    assert_eq!(
+        cut.structured_messages.unwrap()[0].text.chars().count(),
+        100
+    );
 
     let skipped = apply_oversize(padded.clone(), &scope(100, OnOversize::Skip));
     assert_eq!(skipped, OversizeOutcome::Skipped { unscanned_chars: 4 });

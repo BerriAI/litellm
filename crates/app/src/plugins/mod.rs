@@ -250,7 +250,7 @@ struct DuringRun {
 pub struct SettlementLog(Arc<Mutex<BTreeMap<(String, Hook), PluginSettlement>>>);
 
 impl SettlementLog {
-    fn put(&self, plugin: &str, hook: Hook, settlement: PluginSettlement) {
+    pub(crate) fn put(&self, plugin: &str, hook: Hook, settlement: PluginSettlement) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -305,6 +305,12 @@ impl PluginChain {
 
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
+    }
+
+    /// Whether a plugin that can reject the call subscribes to `hook`.
+    pub fn has_blocking(&self, hook: Hook) -> bool {
+        self.subscribed(hook)
+            .any(|binding| binding.mode == PluginMode::Blocking)
     }
 
     fn subscribed(&self, hook: Hook) -> impl Iterator<Item = &PluginBinding> {

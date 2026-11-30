@@ -3,6 +3,7 @@
 //! differences (`limiter_diff`), shared deployment health (`health`), and sessions, one-time flow
 //! state, SAML replay protection and login throttling (`sessions`).
 
+mod alert_windows;
 mod background_wake;
 mod client;
 mod health;

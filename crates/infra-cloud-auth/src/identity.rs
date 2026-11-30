@@ -14,16 +14,18 @@ use sha2::{Digest, Sha256};
 use crate::CloudAuthError;
 use crate::aws::{AwsAuth, AwsAuthConfig};
 use crate::azure::AzureAuth;
+use crate::gcp::GcpAuth;
 
 const CAPACITY: u64 = 1024;
 const IDLE: Duration = Duration::from_secs(3600);
 const NO_OWN_AWS_IDENTITY: &str = "an organization's aws credential carries no keys of its own";
 
-/// The AWS and Azure identities of the stored credentials in use.
+/// The AWS, Azure and GCP identities of the stored credentials in use.
 #[derive(Clone)]
 pub struct CloudIdentities {
     aws: Cache<[u8; 32], Arc<AwsAuth>>,
     azure: Cache<[u8; 32], Arc<AzureAuth>>,
+    gcp: Cache<[u8; 32], Arc<GcpAuth>>,
 }
 
 impl Default for CloudIdentities {
@@ -79,7 +81,23 @@ impl CloudIdentities {
         Self {
             aws: cache(),
             azure: cache(),
+            gcp: cache(),
         }
+    }
+
+    /// The identity of a service account key (its JSON) for `scopes`. Only the key the
+    /// caller holds is used, never application default credentials.
+    pub fn gcp_service_account(
+        &self,
+        json: &SecretValue,
+        scopes: &[&str],
+    ) -> Result<Arc<GcpAuth>, CloudAuthError> {
+        let key = digest(&[json.expose(), &scopes.join(" ")]);
+        self.gcp
+            .try_get_with(key, || {
+                GcpAuth::from_service_account_json(json, scopes).map(Arc::new)
+            })
+            .map_err(|error| (*error).clone())
     }
 
     /// The AWS identity of `config`. An organization's credential must carry its own access

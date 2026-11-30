@@ -490,7 +490,7 @@ async fn admin_surfaces_absent_on_data_plane() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
-async fn invitation_creation_is_not_exposed_before_the_mail_channel() {
+async fn invitation_creation_is_mounted_now_that_a_mail_channel_delivers() {
     let fx = Fixture::new("server_p6_invitations");
     let server = fx.spawn("server_p6_invitations", &with_master_key(&fx), &[]);
     server.wait_ready(STARTUP).await.unwrap();
@@ -508,9 +508,9 @@ async fn invitation_creation_is_not_exposed_before_the_mail_channel() {
             .to_string(),
     )
     .await;
-    assert_eq!(
+    assert_ne!(
         status, 405,
-        "no route answers an invitation create, whatever the credentials: {body}"
+        "the invitation create route is mounted once the platform mail channel delivers: {body}"
     );
     let (status, _) = http(
         &server,

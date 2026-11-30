@@ -28,7 +28,7 @@ use super::stream::StreamSuccess;
 use crate::catalog::lookup;
 use crate::config::Snapshot;
 use crate::identity::api_auth::ApiAuthentication;
-use crate::plugins::PluginMode;
+use crate::plugins::Hook;
 use crate::router::group_deployments;
 use tracing::Instrument;
 
@@ -351,16 +351,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         cut: &Cutoff<'_>,
         emitted: &Emitted,
     ) -> Result<(), NotContinued> {
-        let blocking_post_call = self.svc.plugins.iter().any(|binding| {
-            binding.mode == PluginMode::Blocking && binding.plugin.hooks().post_call
-        });
         let cx = ContinuationContext {
             enabled: f.policy.mid_stream_continuation,
             continuations: cut.continuations,
             error_class: cut.class,
             constrained: E::constrains_output(&f.req)
                 || f.controls.response.merge_reasoning == Some(true),
-            blocking_post_call,
+            blocking_post_call: f.chain.has_blocking(Hook::PostCall),
             remaining_output_cap: self
                 .output_cap_for(f, cut.target)
                 .ok()

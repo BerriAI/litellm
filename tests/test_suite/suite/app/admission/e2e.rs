@@ -576,7 +576,7 @@ impl Stack {
         )
     }
 
-    pub(in crate::app) async fn principal(&self) -> Arc<Principal> {
+    pub(crate) async fn principal(&self) -> Arc<Principal> {
         self.running.auth(&self.key.secret).await.unwrap()
     }
 
@@ -916,6 +916,25 @@ impl Stack {
             to_uuid(self.org().ulid()),
             cap,
             auto_create
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        bump(&mut tx, &ConfigScope::Org(self.org())).await.unwrap();
+        tx.commit().await.unwrap();
+        self.running.caught_up(&self.fx).await;
+    }
+
+    /// Lists `ids` as the organization's blocked end users, bumps its revision and waits until
+    /// the snapshot carries the change.
+    pub(in crate::app) async fn block_end_users(&mut self, ids: &[&str]) {
+        let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+        let mut tx = self.fx.h.pool.begin().await.unwrap();
+        sqlx::query!(
+            "UPDATE organizations SET blocked_end_users = $2, version = version + 1
+              WHERE id = $1",
+            to_uuid(self.org().ulid()),
+            &ids
         )
         .execute(&mut *tx)
         .await
@@ -1675,6 +1694,45 @@ async fn inference_scope_is_authorized_again() {
 
 /// E-T20-1 through the pipeline: the cap, auto-creation disabled and a deleted organization
 /// reach their own failures; none of them counts anything in Redis.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_end_user_on_the_organization_blocked_list_is_refused_at_admission() {
+    bounded(async {
+        let mut s = Stack::open(
+            "adm_end_user_blocked_list",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        s.block_end_users(&["u-1"]).await;
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-1")))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::Blocked(scope) = failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!(scope.kind, ScopeKind::EndUser);
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        assert_eq!(s.operations().await, 0);
+        s.service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-2")))
+            .await
+            .unwrap();
+        s.block_end_users(&[]).await;
+        s.service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-1")))
+            .await
+            .unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn end_user_failures_map_explicitly_through_admission() {
@@ -3810,6 +3868,98 @@ async fn refused_settlement_finishes_the_ticket_without_a_retry() {
         }
         assert_eq!(s.state(op).await, "dispatched");
         permits_become(&s, &s.team_scope(), 0).await;
+        s.close().await;
+    })
+    .await;
+}
+
+#[derive(Default)]
+struct CountingObserver {
+    succeeded: std::sync::atomic::AtomicU32,
+    failed: std::sync::atomic::AtomicU32,
+}
+
+impl litellm_ports::alerting::SettlementObserver for CountingObserver {
+    fn succeeded(&self) {
+        self.succeeded
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn failed(&self) {
+        self.failed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The settlement observer sees an unconfirmed write as a failure and the retry that commits as a
+/// success, so the sidecar can count consecutive failures (design §8.22.2, D37).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn settlement_observer_sees_failures_and_the_success_that_ends_them() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_settle_observer",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let quick = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(s.fx.h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(1),
+            analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
+            application_name: s.app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+            Arc::new(UlidGen),
+        );
+        let observer = Arc::new(CountingObserver::default());
+        let service = service_over(
+            &repo,
+            &s.limiter,
+            &s.end_users,
+            &s.backlog,
+            &s.running,
+            &s.fx,
+            &s.gate,
+            s.cfg,
+        )
+        .with_settlement_observer(observer.clone());
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
+        let retry = match service.settle(t, vec![s.item(op, "0.01")], 700).await {
+            Err(SettleError::Retry(retry)) => retry,
+            other => panic!("{other:?}"),
+        };
+        closed.reopen().await.unwrap();
+        let counts = |o: &CountingObserver| {
+            (
+                o.failed.load(std::sync::atomic::Ordering::SeqCst),
+                o.succeeded.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        };
+        assert_eq!(counts(&observer), (1, 0));
+        let SettleRetry { ticket, items, .. } = *retry;
+        service.settle(ticket, items, 700).await.unwrap();
+        assert_eq!(counts(&observer), (1, 1));
+        quick.close().await.unwrap();
         s.close().await;
     })
     .await;

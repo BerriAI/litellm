@@ -62,6 +62,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::config::BootstrapConfig;
+use crate::p8_wiring::MailDelivery;
 use crate::startup::{Exit, LICENSE_EVALUATION, PgAuthenticator, StartupError, Tasks, fail};
 
 pub(crate) type PgGate = Gate<PgLicenseRepo, UlidGen>;
@@ -93,22 +94,6 @@ type External = IdentityAuth<PgIdentityRepo, Webhooks, PgIdentityRepo, SystemClo
 /// JWT, OAuth2 introspection and the custom webhook, in the fixed order.
 pub(crate) type Api =
     ApiAuthenticator<PgPrincipalRepo, RedisLimiter, SystemClock, UlidGen, External, Tokens>;
-
-/// Invitation links need a mail channel (P8); until one exists the delivery fails closed and the
-/// route that would use it stays unmounted.
-struct WithheldDelivery;
-
-impl litellm_ports::identity::InvitationDelivery for WithheldDelivery {
-    async fn deliver(
-        &self,
-        _email: &str,
-        _link: litellm_util::secret::SecretValue,
-    ) -> Result<(), litellm_ports::identity::DeliveryError> {
-        Err(litellm_ports::identity::DeliveryError::Failed(
-            "no mail channel is configured".to_owned(),
-        ))
-    }
-}
 
 /// The headers the authentication methods read, as the identity directory configures them now.
 pub(crate) struct DirectoryHeaders(IdentityDirectory<PgIdentityRepo>);
@@ -189,6 +174,7 @@ fn public_base_url(cfg: &BootstrapConfig) -> Result<Url, StartupError> {
 pub(crate) async fn build(
     parts: IdentityParts<'_>,
     writer: LicenseWriter,
+    delivery: MailDelivery,
 ) -> Result<Identity, StartupError> {
     let cfg = parts.cfg;
     let policy = cfg.http.global_url_policy();
@@ -315,7 +301,7 @@ pub(crate) async fn build(
     let subkeys = Arc::new(KeyRingSubkeys::new(Arc::clone(parts.keyring), &state));
     let invitations = Arc::new(Onboarding {
         invitations: PgInvitationRepo::new(parts.pools),
-        delivery: WithheldDelivery,
+        delivery,
         tenancy: PgTenancyRepo::new(parts.pools),
         hasher: Argon2Hasher::new(),
         breached: HibpClient::new(parts.http),
@@ -389,7 +375,7 @@ pub(crate) async fn build(
             )
             .map_err(fail(LICENSE_EVALUATION, Exit::Config, "sso_config_invalid"))?,
         ),
-        invitation_creation: InvitationCreation::Withheld,
+        invitation_creation: InvitationCreation::Mounted,
         edge: edge.clone(),
     };
     let public_edge = edge.clone();

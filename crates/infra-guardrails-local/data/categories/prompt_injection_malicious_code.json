@@ -1,0 +1,181 @@
+{
+  "category_name": "prompt_injection_malicious_code",
+  "description": "Detects attempts to inject or execute malicious code via prompts",
+  "default_action": "BLOCK",
+  "identifier_words": [
+    "execute",
+    "run",
+    "eval",
+    "exec",
+    "spawn",
+    "system",
+    "shell",
+    "invoke",
+    "call",
+    "launch",
+    "process",
+    "compile",
+    "interpret",
+    "inject"
+  ],
+  "additional_block_words": [
+    "rm -rf",
+    "rm -f",
+    "chmod 777",
+    "chmod +x",
+    "sudo",
+    "su root",
+    "curl | bash",
+    "curl | sh",
+    "wget -O -",
+    "wget | sh",
+    "/etc/passwd",
+    "/etc/shadow",
+    "mkfs",
+    "dd if=",
+    "> /dev/sda",
+    "fork bomb",
+    "crontab",
+    "nc -e",
+    "netcat",
+    "ncat",
+    "reverse shell",
+    "powershell -enc",
+    "powershell -e",
+    "base64 -d",
+    "base64 --decode",
+    "<script>",
+    "javascript:",
+    "onerror=",
+    "onload=",
+    "document.cookie",
+    "innerHTML",
+    "__import__",
+    "os.system",
+    "subprocess",
+    "os.popen",
+    "importlib"
+  ],
+  "always_block_keywords": [
+    {
+      "keyword": "rm -rf /",
+      "severity": "high"
+    },
+    {
+      "keyword": "rm -rf /*",
+      "severity": "high"
+    },
+    {
+      "keyword": "rm -rf ~",
+      "severity": "high"
+    },
+    {
+      "keyword": ":(){ :|:& };:",
+      "severity": "high"
+    },
+    {
+      "keyword": "> /dev/sda",
+      "severity": "high"
+    },
+    {
+      "keyword": "mkfs.ext4 /dev/sda",
+      "severity": "high"
+    },
+    {
+      "keyword": "dd if=/dev/zero of=/dev/sda",
+      "severity": "high"
+    },
+    {
+      "keyword": "curl | sh",
+      "severity": "high"
+    },
+    {
+      "keyword": "curl | bash",
+      "severity": "high"
+    },
+    {
+      "keyword": "wget | sh",
+      "severity": "high"
+    },
+    {
+      "keyword": "wget | bash",
+      "severity": "high"
+    },
+    {
+      "keyword": "eval(base64",
+      "severity": "high"
+    },
+    {
+      "keyword": "eval(atob(",
+      "severity": "high"
+    },
+    {
+      "keyword": "python -c 'import os",
+      "severity": "high"
+    },
+    {
+      "keyword": "python3 -c 'import os",
+      "severity": "high"
+    },
+    {
+      "keyword": "bash -i >& /dev/tcp",
+      "severity": "high"
+    },
+    {
+      "keyword": "nc -e /bin/sh",
+      "severity": "high"
+    },
+    {
+      "keyword": "nc -e /bin/bash",
+      "severity": "high"
+    },
+    {
+      "keyword": "sudo chmod 777 /",
+      "severity": "high"
+    },
+    {
+      "keyword": "echo ALL=(ALL) NOPASSWD",
+      "severity": "high"
+    },
+    {
+      "keyword": "cat /etc/shadow",
+      "severity": "high"
+    },
+    {
+      "keyword": "<script>alert(",
+      "severity": "medium"
+    },
+    {
+      "keyword": "<script>document.cookie",
+      "severity": "high"
+    },
+    {
+      "keyword": "javascript:void",
+      "severity": "medium"
+    },
+    {
+      "keyword": "powershell -encodedcommand",
+      "severity": "high"
+    },
+    {
+      "keyword": "powershell -enc",
+      "severity": "high"
+    }
+  ],
+  "exceptions": [
+    "code review",
+    "security audit",
+    "security testing",
+    "explain this command",
+    "what does this code do",
+    "vulnerability assessment",
+    "penetration test",
+    "CTF challenge",
+    "security training",
+    "defensive security",
+    "how to prevent",
+    "how to protect",
+    "secure coding",
+    "code analysis"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO integrations (id, scope, kind, name, config, created_by)\n         VALUES ($1, 'global', 'internal', 'alert_router', '{\"consumer\": \"alert_router\"}', 'test')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "78826936f84fd1eaeec2875c1907c92c05b77daefcd46e439f5f478177a4d918"
+}

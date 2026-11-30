@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO alert_channels (id, kind, owner_org, config) VALUES ($1, 'slack', $2, '{}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c34343d9c1e76010b9dff5e5e75bf5737ca898597f4ce90107f030bbe76a0d80"
+}

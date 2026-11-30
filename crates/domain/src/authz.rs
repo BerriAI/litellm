@@ -49,6 +49,7 @@ pub enum KeyScope {
     AdminRead,
     AdminWrite,
     GuardrailsApply,
+    GuardrailsReview,
     WorkflowsWrite,
     KeyClaimSelf,
 }
@@ -59,6 +60,7 @@ persisted_names!(KeyScope, name, {
     AdminRead => "admin:read",
     AdminWrite => "admin:write",
     GuardrailsApply => "guardrails:apply",
+    GuardrailsReview => "guardrails:review",
     WorkflowsWrite => "workflows:write",
     KeyClaimSelf => "key:claim_self",
 });
@@ -170,6 +172,10 @@ pub enum AdminResource {
     SandboxInstances,
     /// Integrations, their exports, the logging policy and the plugin consents (§8.22.6).
     Integrations,
+    /// Alert channels, routes and silences (§8.22.6).
+    Alerts,
+    /// Guardrail instances, their mounts and content-filter lists (§8.22.6).
+    Guardrails,
     /// Platform resources of §8.23 and §8.24 (P9). Global rows are platform_admin only, an
     /// organization's private rows are its org_admin's; `UiPlugins` are global only.
     Agents,
@@ -206,6 +212,8 @@ pub enum Action {
     ReadEntitlements,
     /// `identity-providers/{id}/debug-login` (§8.21.14).
     DebugLogin,
+    /// Approving or rejecting a guardrail instance that awaits review (§8.22.6).
+    ReviewGuardrail,
     McpPin,
     McpMakePublic,
     McpSubmit,
@@ -414,6 +422,7 @@ fn self_service_allows(
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::DebugLogin
+        | Action::ReviewGuardrail
         | Action::McpPin
         | Action::McpMakePublic
         | Action::Test(_)
@@ -450,6 +459,7 @@ fn required_scope(action: &Action) -> KeyScope {
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential => KeyScope::AdminWrite,
+        Action::ReviewGuardrail => KeyScope::GuardrailsReview,
     }
 }
 
@@ -561,6 +571,8 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::Credentials
         | AdminResource::McpServers
         | AdminResource::Plugins
+        | AdminResource::Alerts
+        | AdminResource::Guardrails
         | AdminResource::McpOpenapiSpecs
         | AdminResource::McpToolsets
         | AdminResource::McpAccessGroups
@@ -653,6 +665,7 @@ fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
         | Action::DebugLogin
+        | Action::ReviewGuardrail
         | Action::McpPin
         | Action::McpMakePublic
         | Action::Test(_)
@@ -693,6 +706,7 @@ fn org_admin_provider_allows(action: &Action, target: &Target) -> bool {
             | Action::ConfirmPlatformRoleMapping
             | Action::ReadEntitlements
             | Action::DebugLogin
+        | Action::ReviewGuardrail
             | Action::McpPin
             | Action::McpMakePublic
             | Action::Test(_)
@@ -738,6 +752,7 @@ fn org_admin_allows(action: &Action) -> bool {
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
         | Action::DebugLogin
+        | Action::ReviewGuardrail
         | Action::McpMakePublic
         | Action::Test(_)
         | Action::MakePublic(_)
@@ -776,6 +791,7 @@ fn team_admin_allows(action: &Action) -> bool {
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
         | Action::DebugLogin
+        | Action::ReviewGuardrail
         | Action::McpPin
         | Action::McpMakePublic
         | Action::Test(_)
@@ -803,6 +819,7 @@ fn project_admin_allows(action: &Action) -> bool {
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
         | Action::DebugLogin
+        | Action::ReviewGuardrail
         | Action::McpSubmit
         | Action::McpPin
         | Action::McpMakePublic
@@ -831,6 +848,7 @@ fn member_allows(action: &Action) -> bool {
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
         | Action::DebugLogin
+        | Action::ReviewGuardrail
         | Action::McpPin
         | Action::McpMakePublic
         | Action::Test(_)
@@ -865,6 +883,7 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
         | Action::DebugLogin
+        | Action::ReviewGuardrail
         | Action::McpSubmit
         | Action::McpPin
         | Action::McpMakePublic

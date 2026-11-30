@@ -113,13 +113,13 @@ pub fn silenced(
     silences: &[Silence],
     a: &Alert,
     now: Timestamp,
-    filter_ok: &dyn Fn(&str) -> bool,
+    filter_ok: &dyn Fn(&str, &Alert) -> bool,
 ) -> bool {
     silences.iter().any(|s| {
         s.starts_at <= now
             && now < s.ends_at
             && s.pattern.covers(a.alert_type)
             && s.scope.covers(a)
-            && s.filter.as_deref().is_none_or(filter_ok)
+            && s.filter.as_deref().is_none_or(|f| filter_ok(f, a))
     })
 }

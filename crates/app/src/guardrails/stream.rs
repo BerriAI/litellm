@@ -16,6 +16,7 @@ use litellm_domain::guardrails::input::{Direction, OnOversize, ScanScope};
 use litellm_domain::guardrails::mounts::FrozenGuardrailSet;
 use litellm_domain::guardrails::stream::{StreamPolicy, StreamPolicyError};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
+use litellm_ports::guardrail::{MAX_TOKEN_CHARS, PiiVault};
 use litellm_ports::plugin::PluginSettlement;
 use litellm_ports::provider::Protocol;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +26,7 @@ use super::chunk::{
 };
 use super::plugin::settlement_of;
 use super::runner::{GuardrailInstance, GuardrailResult, GuardrailRunner};
-pub use super::stage::{AbortCause, LATE_EDIT_REASON, TOOL_EDIT_REASON, TokenMap};
+pub use super::stage::{AbortCause, LATE_EDIT_REASON, TOOL_EDIT_REASON};
 use super::stage::{Checker, Edge, Plan, Results, Stage, refused};
 use super::view::{
     AssembledToolCall, ChunkText, GuardrailProtocolUnsupported, GuardrailView, require_view,
@@ -48,11 +49,12 @@ pub enum StageSpec {
         requires_full_response: bool,
         full_buffer_limit: Option<usize>,
     },
-    /// Puts back the text a request was masked with, holding back `holdback_chars` so a token
-    /// split across chunks is still found.
+    /// Puts back the text the request was masked with, holding back `holdback_chars` so a token
+    /// split across chunks is still found. The request's checks fill the vault before the first
+    /// chunk, and no token is longer than [`MAX_TOKEN_CHARS`].
     Reversible {
         holdback_chars: u32,
-        tokens: TokenMap,
+        vault: PiiVault,
     },
 }
 
@@ -88,8 +90,8 @@ pub enum StreamGuardError {
     HoldbackAboveLimit { holdback: usize, limit: usize },
     #[error("holdback of {holdback} characters cannot cover a token of {longest} characters")]
     HoldbackShorterThanToken { holdback: usize, longest: usize },
-    #[error("reversible masking needs a non-empty token map without empty tokens")]
-    InvalidTokens,
+    #[error("a reversible policy is a vault stage, not a stage of guardrail checks")]
+    ReversibleNeedsVault,
 }
 
 impl StreamGuardError {
@@ -104,6 +106,9 @@ impl StreamGuardError {
 pub struct StreamAbort {
     pub cause: AbortCause,
     pub emitted: bool,
+    /// The guardrail whose check stopped the stream; `None` when the stream itself could not be
+    /// carried or scanned.
+    pub guardrail: Option<GuardrailId>,
 }
 
 struct Lane {
@@ -248,24 +253,17 @@ impl Env {
         match spec {
             StageSpec::Reversible {
                 holdback_chars,
-                tokens,
+                vault,
             } => {
                 StreamPolicy::Reversible { holdback_chars }.validate()?;
-                if tokens.is_empty() || tokens.keys().any(String::is_empty) {
-                    return Err(StreamGuardError::InvalidTokens);
-                }
-                let longest = tokens.keys().map(|t| t.chars().count()).max().unwrap_or(0);
                 let keep = self.holdback(holdback_chars)?;
-                if keep < longest {
+                if keep < MAX_TOKEN_CHARS {
                     return Err(StreamGuardError::HoldbackShorterThanToken {
                         holdback: keep,
-                        longest,
+                        longest: MAX_TOKEN_CHARS,
                     });
                 }
-                Ok(Plan::Restore {
-                    keep,
-                    tokens: Arc::new(tokens),
-                })
+                Ok(Plan::Restore { keep, vault })
             }
             StageSpec::Checked {
                 set,
@@ -295,7 +293,7 @@ impl Env {
                     }),
                     StreamPolicy::EndOfStreamOnly => Ok(Plan::EndOnly { checker, cap }),
                     StreamPolicy::IncrementalDiff => Ok(Plan::Incremental { checker }),
-                    StreamPolicy::Reversible { .. } => Err(StreamGuardError::InvalidTokens),
+                    StreamPolicy::Reversible { .. } => Err(StreamGuardError::ReversibleNeedsVault),
                 }
             }
         }
@@ -356,10 +354,20 @@ impl StreamGuard {
         self.results.all()
     }
 
-    /// What the checks so far cost, whether the stream finished or a guardrail or the client
-    /// stopped it: the units of every check that ended, for the settlement of a streamed check.
-    pub fn settlement(&self) -> PluginSettlement {
-        settlement_of(&self.results.all())
+    /// What the checks of each guardrail cost so far, whether the stream finished or a guardrail
+    /// or the client stopped it: the units of every check that ended, for the settlement of a
+    /// streamed check. A guardrail that was never checked has no entry.
+    pub fn settlements(&self) -> Vec<(GuardrailId, PluginSettlement)> {
+        self.results
+            .all()
+            .iter()
+            .map(|result| {
+                (
+                    result.guardrail,
+                    settlement_of(std::slice::from_ref(result)),
+                )
+            })
+            .collect()
     }
 
     /// The frames that may be sent for one chunk, none while text or a tool call is held.
@@ -396,9 +404,14 @@ impl StreamGuard {
                 self.ended = true;
                 self.upstream.cancel();
                 tracing::warn!(emitted = self.emitted, "a guardrail stopped the stream");
+                let guardrail = match &cause {
+                    AbortCause::Unavailable(refusal) => Some(refusal.guardrail),
+                    AbortCause::Blocked(_) => self.results.stopper(),
+                };
                 Err(StreamAbort {
                     cause,
                     emitted: self.emitted,
+                    guardrail,
                 })
             }
         }

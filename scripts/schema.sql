@@ -9,6 +9,7 @@ CREATE TABLE organizations (
   allowed_models text[] NOT NULL DEFAULT '{}', is_system boolean NOT NULL DEFAULT false,
   end_user_auto_create boolean NOT NULL DEFAULT true, end_user_cap integer NOT NULL DEFAULT 100000 CHECK (end_user_cap >= 0),
   end_user_default_policy jsonb,
+  blocked_end_users text[] NOT NULL DEFAULT '{}',   -- P8：这些外部 end_user id 在准入时按 blocked 处理（设计 §8.20.11 blocked_user_list）
   allowed_cidrs cidr[], auth_policy jsonb NOT NULL DEFAULT '{}',   -- P6：allowed_cidrs 为 NULL = 未配置该层
   logging_policy jsonb,   -- P8：NULL = 不覆盖上层的日志策略（§8.19.8）
   public_skills_index boolean NOT NULL DEFAULT false, skill_search_embedding_model text,   -- P9（§8.23.4、§8.23.7）
@@ -690,6 +691,7 @@ CREATE TABLE billing_operations (
     'router_classifier','router_embedding','cache_embedding','tool_filter_embedding','compaction','rag_embedding','rag_rerank','rag_vector_search')),
   parent_operation_id uuid,                  -- 逻辑引用，不建外键：父子可能在不同批次归档（Task 12）
   captured_model text,                       -- P8 D13：租约恢复事件按该模型补价
+  event_controls jsonb,                      -- P8 Task 16b：请求的 no-log、禁用目的地与脱敏旗标，准入时写入，NULL 表示请求没有提出；读不出按 no-log 处理（fail closed）
   charge_policy text NOT NULL CHECK (charge_policy IN ('billable','metered_only')),
   origin text NOT NULL CHECK (origin IN ('user','router_classifier','router_embedding','compaction','shadow_eval','judge',
     'harness','rag_subcall','estimator','probe','policy_template_assist','system')),
@@ -712,6 +714,7 @@ CREATE TABLE billing_operations (
   dispatched_at timestamptz, terminal_at timestamptz,
   settled_amount numeric CHECK (settled_amount >= 0), evidence jsonb, response_saved boolean NOT NULL DEFAULT false,
   async_job_id uuid, session_id text,
+  realtime boolean NOT NULL DEFAULT false,   -- P8 Task 66：realtime 会话的 operation 由会话边界结算，挂起检测（llm_requests_hanging）排除；写入点随 realtime 会话准入
   response_id text,                          -- P4：background 租约恢复据此定位 responses 行（Task 9）
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (request_id, attempt_index, part_index, slot),
@@ -802,6 +805,7 @@ CREATE TABLE spend_events (
   cost numeric NOT NULL CHECK (cost >= 0), price_missing boolean NOT NULL,
   detail jsonb NOT NULL, cost_breakdown jsonb NOT NULL, evidence jsonb,
   credential_source text, controls_used jsonb NOT NULL DEFAULT '[]',
+  event_controls jsonb,   -- 随 operation 复制，补价事件沿用
   -- P3 D26：补价事件（§8.4.2.3）、requested/served group（§6.3）、缓存命中与 mock（§8.5、A.3.13.6）、路由决策（§8.14.1）
   kind text NOT NULL DEFAULT 'usage' CHECK (kind IN ('usage','spend_adjustment')), adjusts_event_id uuid,
   requested_group_id uuid, served_group_id uuid, cache_hit boolean NOT NULL DEFAULT false,
@@ -923,6 +927,10 @@ CREATE TABLE export_runs (
   started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
   PRIMARY KEY (integration_id, window_start)
 );
+CREATE TABLE export_requests (
+  integration_id uuid PRIMARY KEY REFERENCES integrations (id) ON DELETE CASCADE,
+  requested_at timestamptz NOT NULL DEFAULT now()
+);
 
 CREATE TABLE plugins (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), kind text NOT NULL, enabled boolean NOT NULL DEFAULT true,
@@ -963,6 +971,7 @@ CREATE TABLE guardrail_results (
   org_id uuid NOT NULL, team_id uuid,
   PRIMARY KEY (created_at, request_id, guardrail_id, mode)
 ) PARTITION BY RANGE (created_at);
+-- 按月分区由 partition_maintenance 预建，整个已结束的分区按 [guardrails] results_retention_days 丢弃（H-T43-2 方案 B）；guardrail_rollups 永久保留
 CREATE TABLE guardrail_results_default PARTITION OF guardrail_results DEFAULT;
 CREATE INDEX guardrail_results_request ON guardrail_results (request_id);
 CREATE TABLE guardrail_rollups (
@@ -1005,10 +1014,22 @@ CREATE TABLE alert_deliveries (
 CREATE TABLE alert_detector_state (
   detector text PRIMARY KEY, high_water jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
 );
+-- P8 Task 69：检测器的阈值设置，org_id 为空是平台默认；组织只能设置自己的预算类阈值（§8.22.6）
+CREATE TABLE alert_detector_settings (
+  detector text NOT NULL, org_id uuid REFERENCES organizations (id), settings jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX alert_detector_settings_key ON alert_detector_settings (detector, org_id) NULLS NOT DISTINCT;
 CREATE TABLE email_event_settings (
   org_id uuid REFERENCES organizations (id), event text NOT NULL, enabled boolean NOT NULL DEFAULT true, template text
 );
 CREATE UNIQUE INDEX email_event_settings_key ON email_event_settings (org_id, event) NULLS NOT DISTINCT;
+CREATE TABLE alert_recipients (
+  scope_kind text NOT NULL CHECK (scope_kind IN ('key','project','team','membership','org','end_user','tag','model_group',
+    'agent_session','mcp_server','shadow_eval_job')),
+  scope_id text NOT NULL, email text NOT NULL CHECK (email <> ''),
+  PRIMARY KEY (scope_kind, scope_id, email)
+);
 CREATE TABLE spend_capture_checks (
   day date NOT NULL, provider text NOT NULL, captured numeric NOT NULL, billed numeric NOT NULL, ratio numeric,
   PRIMARY KEY (day, provider)
@@ -1356,6 +1377,25 @@ CREATE TABLE passthrough_endpoints (
 );
 CREATE UNIQUE INDEX passthrough_endpoints_path_live ON passthrough_endpoints (org_id, path) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 
+-- virtual key 明文的外部 secret manager 存储（P8 Task 71，§16.1 #7）。目标由 platform_admin 配置，凭证是 integration_secret 凭证（只属平台）；
+-- settings 只经 domain BackendSettings 读写，path_template 只经 domain PathTemplate 读写；网关不读回
+CREATE TABLE key_storage_targets (
+  id uuid PRIMARY KEY, name text NOT NULL CHECK (name <> ''),
+  backend text NOT NULL CHECK (backend IN ('vault','aws_sm','azure_kv','gcp_sm')),
+  settings jsonb NOT NULL, endpoint text NOT NULL CHECK (endpoint ~ '^https://[^\s]+$'),
+  credential_id uuid NOT NULL REFERENCES credentials (id), path_template text NOT NULL CHECK (path_template <> ''),
+  enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  CHECK (settings ->> 'backend' = backend)
+);
+CREATE UNIQUE INDEX key_storage_targets_name ON key_storage_targets (name);
+-- 组织逐个开启：一个组织至多一个目标，没有行就是没有开启
+CREATE TABLE key_storage_orgs (
+  org_id uuid PRIMARY KEY REFERENCES organizations (id), target_id uuid NOT NULL REFERENCES key_storage_targets (id),
+  enabled_by text NOT NULL, enabled_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX key_storage_orgs_target ON key_storage_orgs (target_id);
 -- MCP 与 OAuth 授权服务器（§8.10；P7）
 CREATE TABLE mcp_server_health (
   server_id uuid PRIMARY KEY REFERENCES mcp_servers (id) ON DELETE CASCADE,

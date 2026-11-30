@@ -62,6 +62,19 @@ pub(super) async fn admit_effects(
                 .map_err(|e| AdmitError::Persistence(e.to_string()))?;
                 AdmitEffectResult::Bound
             }
+            AdmitEffect::StoreEventControls { controls } => {
+                let ops: Vec<_> = admitted.iter().map(|op| to_uuid(op.id.ulid())).collect();
+                sqlx::query!(
+                    "UPDATE billing_operations SET event_controls = $2 WHERE id = ANY($1)",
+                    &ops,
+                    serde_json::to_value(controls)
+                        .map_err(|e| AdmitError::Persistence(e.to_string()))?
+                )
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| AdmitError::Persistence(e.to_string()))?;
+                AdmitEffectResult::EventControlsStored
+            }
             AdmitEffect::VerifyBatchBounds { file, expected } => {
                 enqueued::verify_bounds(tx, file, expected, n).await?;
                 AdmitEffectResult::BoundsVerified

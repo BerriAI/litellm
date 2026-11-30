@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT metadata->>'summary' AS \"summary!\" FROM event_outbox\n            WHERE kind = 'ops' AND metadata->>'alert_type' = $1 ORDER BY created_seq",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "summary!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "644bb47fcaffc2d9899cb1506015e736743cfa8953a782b2f5e5041a61807d3a"
+}

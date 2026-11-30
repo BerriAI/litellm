@@ -5,11 +5,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
+use litellm_app::guardrails::binder::NoModelCalls;
 use litellm_app::guardrails::chunk::{ChunkClass, ToolFragment, classify_chunk};
 use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use litellm_app::guardrails::stream::{
     AbortCause, LATE_EDIT_REASON, StageSpec, StreamGuard, StreamGuardConfig, StreamGuardError,
-    StreamLimits, TOOL_EDIT_REASON, TokenMap, UNKNOWN_CHUNK_REASON,
+    StreamLimits, TOOL_EDIT_REASON, UNKNOWN_CHUNK_REASON,
 };
 use litellm_app::guardrails::view::view_for;
 use litellm_domain::detect::{mask, secrets};
@@ -27,23 +28,29 @@ use litellm_domain::guardrails::verdict::{
 };
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
 use litellm_domain::integrations::IntegrationScope;
+use litellm_domain::state::response::ResponseState;
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ModelCallError, ModelCallReply,
-    ModelCallRequest, ModelCaller, ResolvedGuardrail,
+    Capabilities, GuardrailCx, GuardrailDriver, MAX_TOKEN_CHARS, ModeSet, ModelCallError,
+    ModelCallReply, ModelCallRequest, ModelCaller, PiiVault, ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::plugin::VendorCall;
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::NoopServiceMetrics;
 use litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider;
+use litellm_test_suite::tenant::{GuardrailFixture, InstanceSpec};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
+
+use super::binder::{publish_all, wire};
+use crate::app::responses;
+use crate::support::bounded;
 
 const BILLED_UNIT: &str = "contentPolicyUnits";
 const SECRET: &str = "sk-ABCDEFGHIJKLMNOPQRSTUV12";
@@ -254,6 +261,7 @@ fn instance(id: GuardrailId, scan: ScanScope) -> GuardrailInstance {
         scan,
         models: RequestModels(Arc::new(NoModels)),
         request: RequestFacts::default(),
+        vault: PiiVault::default(),
     }
 }
 
@@ -550,25 +558,28 @@ fn rig_mask() -> Rig {
 #[tokio::test]
 async fn reversible_restores_tokens_across_chunk_boundaries() {
     let rig = rig(Probe::Observe);
-    let tokens: TokenMap = BTreeMap::from([
-        ("[EMAIL_1]".to_owned(), "ann@example.com".to_owned()),
-        ("[PHONE_22]".to_owned(), "555-0100".to_owned()),
-    ]);
+    let vault = PiiVault::default();
+    let email = vault.token_for("EMAIL_ADDRESS", "ann@example.com").unwrap();
+    let phone = vault.token_for("PHONE_NUMBER", "555-0100").unwrap();
     let Built { mut guard, .. } = build(
         &rig,
         Protocol::Chat,
         vec![StageSpec::Reversible {
-            holdback_chars: 12,
-            tokens,
+            holdback_chars: u32::try_from(MAX_TOKEN_CHARS).unwrap(),
+            vault,
         }],
         ScanScope::default(),
         4096,
     )
     .unwrap();
+    let (email_head, email_tail) = email.split_at(8);
+    let (phone_head, phone_tail) = phone.split_at(9);
     let chunks = [
-        chat_text("Mail me at [EMA"),
-        chat_text("IL_1] or call [PHONE"),
-        chat_text("_22] now, thanks a lot for your time and care"),
+        chat_text(&format!("Mail me at {email_head}")),
+        chat_text(&format!("{email_tail} or call {phone_head}")),
+        chat_text(&format!(
+            "{phone_tail} now, thanks a lot for your time and care"
+        )),
         chat_end(),
     ];
     let mut frames = push_all(&mut guard, &chunks).await;
@@ -579,10 +590,54 @@ async fn reversible_restores_tokens_across_chunk_boundaries() {
     );
     let wire = joined(&frames);
     assert!(
-        !wire.contains("[EMA") && !wire.contains("IL_1]") && !wire.contains("[PHONE"),
+        !wire.contains("<EMAIL") && !wire.contains("_1>") && !wire.contains("<PHONE"),
         "{wire}"
     );
     assert!(rig.seen().is_empty(), "restoring needs no guardrail call");
+}
+
+#[tokio::test]
+async fn reversible_never_restores_a_token_of_another_requests_vault() {
+    let rig = rig(Probe::Observe);
+    let other_request = PiiVault::default();
+    let foreign = other_request
+        .token_for("EMAIL_ADDRESS", "bob@example.com")
+        .unwrap();
+    let Built { mut guard, .. } = build(
+        &rig,
+        Protocol::Chat,
+        vec![StageSpec::Reversible {
+            holdback_chars: u32::try_from(MAX_TOKEN_CHARS).unwrap(),
+            vault: PiiVault::default(),
+        }],
+        ScanScope::default(),
+        4096,
+    )
+    .unwrap();
+    let chunks = [chat_text(&format!("write to {foreign} today")), chat_end()];
+    let mut frames = push_all(&mut guard, &chunks).await;
+    frames.extend(guard.finish().await.unwrap());
+    let text = delta_text(Protocol::Chat, &frames);
+    assert_eq!(text, format!("write to {foreign} today"));
+    assert!(!joined(&frames).contains("bob@example.com"));
+}
+
+#[tokio::test]
+async fn reversible_sends_text_at_once_while_the_vault_is_empty() {
+    let rig = rig(Probe::Observe);
+    let Built { mut guard, .. } = build(
+        &rig,
+        Protocol::Chat,
+        vec![StageSpec::Reversible {
+            holdback_chars: u32::try_from(MAX_TOKEN_CHARS).unwrap(),
+            vault: PiiVault::default(),
+        }],
+        ScanScope::default(),
+        4096,
+    )
+    .unwrap();
+    let frames = guard.push(chat_text("plain words")).await.unwrap();
+    assert_eq!(delta_text(Protocol::Chat, &frames), "plain words");
 }
 
 #[tokio::test]
@@ -590,12 +645,13 @@ async fn reversible_holdback_shorter_than_longest_token_is_rejected_at_config() 
     let rig = rig(Probe::Observe);
     let stage = |holdback_chars| StageSpec::Reversible {
         holdback_chars,
-        tokens: BTreeMap::from([("[EMAIL_1]".to_owned(), "ann@example.com".to_owned())]),
+        vault: PiiVault::default(),
     };
+    let short = u32::try_from(MAX_TOKEN_CHARS).unwrap() - 1;
     let rejected = build(
         &rig,
         Protocol::Chat,
-        vec![stage(5)],
+        vec![stage(short)],
         ScanScope::default(),
         4096,
     )
@@ -603,15 +659,15 @@ async fn reversible_holdback_shorter_than_longest_token_is_rejected_at_config() 
     assert_eq!(
         rejected,
         Some(StreamGuardError::HoldbackShorterThanToken {
-            holdback: 5,
-            longest: 9
+            holdback: MAX_TOKEN_CHARS - 1,
+            longest: MAX_TOKEN_CHARS
         })
     );
     assert!(
         build(
             &rig,
             Protocol::Chat,
-            vec![stage(9)],
+            vec![stage(short + 1)],
             ScanScope::default(),
             4096
         )
@@ -1390,13 +1446,10 @@ async fn invalid_stream_configuration_is_rejected() {
     );
     assert_eq!(
         with(
-            vec![StageSpec::Reversible {
-                holdback_chars: 12,
-                tokens: BTreeMap::new()
-            }],
+            vec![checked(StreamPolicy::Reversible { holdback_chars: 12 })],
             4096
         ),
-        Some(StreamGuardError::InvalidTokens)
+        Some(StreamGuardError::ReversibleNeedsVault)
     );
     let unsupported = build(
         &rig,
@@ -1539,11 +1592,17 @@ async fn a_stream_stopped_by_a_guardrail_reports_the_units_of_every_check_that_r
     let Built { mut guard, .. } =
         guard_for(&rig, Protocol::Chat, StreamPolicy::BufferUntilModerated);
     guard.push(chat_text("fine so far")).await.unwrap();
-    guard
+    let abort = guard
         .push(chat_text(&format!("then {SECRET}")))
         .await
         .unwrap_err();
-    let settlement = guard.settlement();
+    assert_eq!(
+        abort.guardrail,
+        Some(gid(1)),
+        "the check that blocked is named"
+    );
+    let [(stopped, settlement)] = guard.settlements().try_into().unwrap();
+    assert_eq!(stopped, gid(1));
     assert_eq!(
         settlement.units,
         BTreeMap::from([(GuardrailUnitName::new(BILLED_UNIT), 2)]),
@@ -1556,7 +1615,207 @@ async fn a_stream_stopped_by_a_guardrail_reports_the_units_of_every_check_that_r
 async fn a_stream_that_was_never_checked_reports_no_vendor_call() {
     let rig = rig(Probe::BilledBlockSecret(BlockStatus::Forbidden));
     let Built { guard, .. } = guard_for(&rig, Protocol::Chat, StreamPolicy::BufferUntilModerated);
-    let settlement = guard.settlement();
-    assert!(settlement.units.is_empty());
-    assert_eq!(settlement.vendor, VendorCall::NotCalled);
+    assert!(
+        guard.settlements().is_empty(),
+        "a guardrail that never checked states nothing"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stored_stream_keeps_the_text_the_guardrail_masked() {
+    bounded(async {
+        let mut w = responses::world("gr_stream_store_masked").await;
+        let registry = StaticGuardrailRegistry::new()
+            .register(
+                &["stream_probe"],
+                Arc::new(ProbeDriver {
+                    probe: Probe::Mask,
+                    seen: Arc::default(),
+                }),
+            )
+            .unwrap();
+        let guardrail = GuardrailFixture::instance(
+            w.rig.pg(),
+            &InstanceSpec {
+                name: "stream_probe".to_owned(),
+                driver: "stream_probe".to_owned(),
+                owner_org: Some(w.rig.stack.fx.org),
+                group_name: None,
+                default_on: false,
+                enforced: false,
+                priority: 0,
+                weight: 1,
+                status: "active".to_owned(),
+                modes: vec!["post_call".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+        GuardrailFixture::mount(w.rig.pg(), "org", w.rig.stack.fx.org.ulid(), guardrail)
+            .await
+            .unwrap();
+        GuardrailFixture::set_stream_policy(w.rig.pg(), guardrail, "buffer_until_moderated")
+            .await
+            .unwrap();
+        publish_all(&mut w.rig).await;
+        wire(&w.rig, registry, Arc::new(NoModelCalls));
+        w.rig.stub_responses.script(responses::stream_of(
+            &format!("the key is {SECRET} ok"),
+            &w.rig.stub_responses.usage,
+        ));
+        let mut body = responses::streamed(
+            responses::create(
+                &w.rig,
+                json!({"model": responses::MODEL, "input": "hi", "stream": true}),
+            )
+            .await
+            .unwrap(),
+        );
+        let created = responses::next_frame(&mut body).await.unwrap();
+        let id = responses::id_of_event(&created);
+        let mut sent = vec![created];
+        while let Some(frame) = responses::next_frame(&mut body).await {
+            sent.push(frame);
+        }
+        assert!(
+            sent.iter().all(|frame| !frame.contains(SECRET)),
+            "the client never sees the secret: {sent:?}"
+        );
+        let delivered = sent
+            .iter()
+            .find(|frame| frame.contains("event: response.output_item.done"))
+            .map(|frame| responses::data_of(frame)["item"].clone())
+            .expect("the finished item reaches the client");
+        let stored = responses::row(&w.rig, &id)
+            .await
+            .expect("the response is stored");
+        assert_eq!(stored.status, ResponseState::Completed);
+        let items = responses::items(&w.rig, &stored, true).await;
+        assert_eq!(
+            items,
+            vec![delivered],
+            "the store holds what the client was sent"
+        );
+        let envelope = responses::envelope(&w.rig, &stored).await.to_string();
+        assert!(
+            !envelope.contains(SECRET) && !items[0].to_string().contains(SECRET),
+            "no stored form of the response carries the masked secret"
+        );
+        w.rig.close().await;
+    })
+    .await;
+}
+
+fn content_filter_guard(config: Value, policy: StreamPolicy) -> Built {
+    guard_over(
+        Arc::new(litellm_infra_guardrails_local::content_filter::ContentFilterDriver::new()),
+        config,
+        policy,
+    )
+}
+
+fn guard_over(driver: Arc<dyn GuardrailDriver>, config: Value, policy: StreamPolicy) -> Built {
+    let registry = StaticGuardrailRegistry::new()
+        .register(&["stream_probe"], driver)
+        .unwrap();
+    let runner = GuardrailRunner::new(
+        Arc::new(registry),
+        Arc::new(LoopbackEgressProvider::new()),
+        Arc::new(NoAlerts),
+        Arc::new(NoopServiceMetrics),
+        Arc::new(FixedClock),
+    );
+    let mut instance = instance(gid(1), ScanScope::default());
+    instance.cfg.config = config;
+    let upstream = CancellationToken::new();
+    let guard = StreamGuard::new(StreamGuardConfig {
+        protocol: Protocol::Chat,
+        runner: Arc::new(runner),
+        instances: Arc::new(BTreeMap::from([(gid(1), instance)])),
+        stages: vec![checked(policy)],
+        model: model(),
+        limits: StreamLimits { max_buffer: 4096 },
+        upstream: upstream.clone(),
+    })
+    .unwrap();
+    Built { guard, upstream }
+}
+
+#[tokio::test]
+async fn content_filter_mask_is_applied_across_stream_chunk_boundaries_with_holdback() {
+    let config = json!({
+        "patterns": [{"pattern_type": "prebuilt", "pattern_name": "email", "action": "MASK"}],
+        "stream_holdback_chars": 40
+    });
+    let Built { mut guard, .. } =
+        content_filter_guard(config, StreamPolicy::Holdback { chars: 40 });
+    let chunks = [
+        chat_text("write to bob@exa"),
+        chat_text("mple.com today and the answer goes on for a good while"),
+        chat_text(" and on and on until the very end of it"),
+    ];
+    let mut frames = push_all(&mut guard, &chunks).await;
+    frames.extend(guard.push(chat_end()).await.unwrap());
+    frames.extend(guard.finish().await.unwrap());
+
+    let wire = joined(&frames);
+    assert!(
+        !wire.contains("bob@") && !wire.contains("mple.com"),
+        "{wire}"
+    );
+    assert_eq!(
+        delta_text(Protocol::Chat, &frames),
+        "write to [EMAIL_REDACTED] today and the answer goes on for a good while and on and on until the very end of it"
+    );
+}
+
+#[tokio::test]
+async fn content_filter_block_split_across_chunks_stops_the_stream_without_leaking() {
+    let config = json!({
+        "patterns": [{"pattern_type": "prebuilt", "pattern_name": "us_ssn", "action": "BLOCK"}],
+        "stream_holdback_chars": 40
+    });
+    let Built {
+        mut guard,
+        upstream,
+    } = content_filter_guard(config, StreamPolicy::Holdback { chars: 40 });
+    let mut wire = guard.push(chat_text("the number is 123-")).await.unwrap();
+    let refused = guard
+        .push(chat_text(
+            "45-6789 and then a long tail to flush the holdback window",
+        ))
+        .await;
+    assert!(refused.is_err());
+    wire.extend(guard.finish().await.unwrap());
+    let wire = joined(&wire);
+    assert!(
+        !wire.contains("45-6789") && !wire.contains("123-45"),
+        "{wire}"
+    );
+    assert!(upstream.is_cancelled());
+    assert_eq!(statuses(&guard), vec![GuardrailStatus::Intervened]);
+}
+
+#[tokio::test]
+async fn banned_keyword_split_across_chunks_stops_the_stream_without_leaking_it() {
+    let driver =
+        Arc::new(litellm_infra_guardrails_local::content_filter::BannedKeywordsDriver::new());
+    let config = json!({"keywords": ["forbidden"], "stream_holdback_chars": 40});
+    let Built {
+        mut guard,
+        upstream,
+    } = guard_over(driver, config, StreamPolicy::Holdback { chars: 40 });
+    let mut wire = guard.push(chat_text("this is forbi")).await.unwrap();
+    let refused = guard
+        .push(chat_text(
+            "dden and then a long tail to flush the holdback window",
+        ))
+        .await;
+    assert!(refused.is_err());
+    wire.extend(guard.finish().await.unwrap());
+    let wire = joined(&wire);
+    assert!(!wire.contains("dden") && !wire.contains("forbi"), "{wire}");
+    assert!(upstream.is_cancelled());
+    assert_eq!(statuses(&guard), vec![GuardrailStatus::Intervened]);
 }

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM guardrail_mounts WHERE guardrail_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "10f7ab7128d038f906d77a66bf25933d92ffd145682e65d52200e1d9fc38e811"
+}

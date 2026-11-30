@@ -104,6 +104,11 @@ pub async fn default_rows(conn: &mut PgConnection, t: PartitionedTable) -> Resul
                 .fetch_one(conn)
                 .await?
         }
+        PartitionedTable::GuardrailResults => {
+            sqlx::query_scalar!(r#"SELECT count(*) AS "rows!" FROM guardrail_results_default"#)
+                .fetch_one(conn)
+                .await?
+        }
     };
     Ok(rows)
 }

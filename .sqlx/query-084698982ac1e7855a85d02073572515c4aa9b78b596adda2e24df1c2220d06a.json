@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE TABLE guardrail_results_p202603 PARTITION OF guardrail_results\n               FOR VALUES FROM ('2026-03-01 00:00:00+00') TO ('2026-04-01 00:00:00+00')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "084698982ac1e7855a85d02073572515c4aa9b78b596adda2e24df1c2220d06a"
+}

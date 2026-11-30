@@ -74,7 +74,7 @@ pub struct GuardrailPlugin {
     streaming: bool,
     pre_attached: bool,
     metered: bool,
-    results: Mutex<Vec<GuardrailResult>>,
+    results: Mutex<Vec<(Mode, GuardrailResult)>>,
     route: Mutex<Option<ModelGroupId>>,
 }
 
@@ -212,6 +212,14 @@ impl GuardrailPlugin {
 
     /// One result per run so far, for the usage event.
     pub fn results(&self) -> Vec<GuardrailResult> {
+        self.recorded()
+            .into_iter()
+            .map(|(_, result)| result)
+            .collect()
+    }
+
+    /// One result per run so far with the mode it ran in.
+    pub fn recorded(&self) -> Vec<(Mode, GuardrailResult)> {
         self.results
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -227,8 +235,22 @@ impl GuardrailPlugin {
         self.guardrail
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn set(&self) -> &FrozenGuardrailSet {
+        &self.set
+    }
+
     pub fn runs(&self, mode: Mode) -> bool {
         self.modes.contains(&mode)
+    }
+
+    /// Whether the guardrail checks the response of a stream: it is mounted for `post_call` and
+    /// its `stream_scope` covers streams.
+    pub fn checks_stream(&self) -> bool {
+        self.modes.contains(&Mode::PostCall) && self.scan.stream_scope.applies(true)
     }
 
     pub fn instance(&self) -> Option<&GuardrailInstance> {
@@ -320,7 +342,7 @@ impl GuardrailPlugin {
         self.results
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extend(outcome.results.iter().cloned());
+            .extend(outcome.results.iter().cloned().map(|result| (mode, result)));
         outcome
     }
 

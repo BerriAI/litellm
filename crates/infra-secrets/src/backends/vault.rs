@@ -171,7 +171,11 @@ impl Vault {
         transport.send(BACKEND, req).await
     }
 
-    async fn session_token(&self, transport: &Transport) -> Result<SecretValue, SecretError> {
+    pub(crate) fn addr(&self) -> &Url {
+        &self.addr
+    }
+
+    pub(crate) async fn session_token(&self, transport: &Transport) -> Result<SecretValue, SecretError> {
         match &self.credentials {
             VaultCredentials::Token(token) => Ok(token.clone()),
             VaultCredentials::AppRole {
@@ -239,7 +243,7 @@ impl Vault {
         Ok((response.auth.client_token, lifetime))
     }
 
-    fn request(
+    pub(crate) fn request(
         &self,
         method: Method,
         url: &Url,

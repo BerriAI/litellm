@@ -251,6 +251,7 @@ fn logged(log: &Log) -> Vec<String> {
 struct ScriptedDriver {
     name: &'static str,
     delay: Duration,
+    default_cap: Option<usize>,
     result: Result<Verdict, DriverFailure>,
     log: Log,
 }
@@ -264,9 +265,15 @@ impl ScriptedDriver {
         ScriptedDriver {
             name,
             delay: Duration::ZERO,
+            default_cap: None,
             result,
             log: Arc::clone(log),
         }
+    }
+
+    fn capped(mut self, chars: usize) -> ScriptedDriver {
+        self.default_cap = Some(chars);
+        self
     }
 
     fn slow(mut self, delay: Duration) -> ScriptedDriver {
@@ -278,6 +285,10 @@ impl ScriptedDriver {
 impl GuardrailDriver for ScriptedDriver {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn default_max_input_chars(&self) -> Option<usize> {
+        self.default_cap
     }
 
     fn supported_modes(&self) -> ModeSet {
@@ -383,6 +394,7 @@ fn vendor_instance(
         scan,
         models: RequestModels(Arc::new(NoModels)),
         request: RequestFacts::default(),
+        vault: litellm_ports::guardrail::PiiVault::default(),
     }
 }
 
@@ -405,6 +417,7 @@ fn local_instance(
         scan: ScanScope::default(),
         models: RequestModels(Arc::new(NoModels)),
         request: RequestFacts::default(),
+        vault: litellm_ports::guardrail::PiiVault::default(),
     }
 }
 
@@ -515,6 +528,11 @@ async fn fail_closed_is_503_and_fail_open_is_counted() {
     assert_eq!(refused.error.cause, DriverFailure::Unreachable);
     assert_eq!(GuardrailUnavailable::STATUS, 503);
     assert_eq!(statuses(&outcome), vec![GuardrailStatus::FailedClosed]);
+    assert_eq!(
+        rig.metrics.statuses(),
+        vec![("test_vendor_envelope", GuardrailStatus::FailedClosed)],
+        "a default instance never counts as failed open"
+    );
 
     let open = policy(OnFail::Open, OnFail::Open, Duration::from_secs(5), 0);
     let outcome = run_one(
@@ -1222,4 +1240,377 @@ async fn an_unknown_part_type_is_blocked_by_default_and_passes_when_skipping() {
     .await;
     assert_eq!(outcome.verdict, Ok(Verdict::Allow));
     assert_eq!(vendor.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_driver_default_cap_bounds_an_instance_that_sets_none() {
+    let log: Log = Arc::default();
+    let rig = rig(vec![Arc::new(
+        ScriptedDriver::new("local", Ok(Verdict::Allow), &log).capped(10),
+    )]);
+    let long = "x".repeat(50);
+    let text = input(&[&long]);
+
+    let unset = local_instance(gid(1), "local", closed());
+    let outcome = run_one(&rig, unset, &text).await;
+    assert_eq!(refusal(&outcome).error.cause, DriverFailure::ForcedClosed);
+    assert!(
+        logged(&log).is_empty(),
+        "the driver never saw the oversize text"
+    );
+
+    let mut skipping = local_instance(gid(2), "local", closed());
+    skipping.scan.on_oversize = OnOversize::Skip;
+    let outcome = run_one(&rig, skipping, &text).await;
+    assert_eq!(statuses(&outcome), vec![GuardrailStatus::NotRun]);
+
+    let mut raised = local_instance(gid(3), "local", closed());
+    raised.scan.max_input_chars = Some(100);
+    let outcome = run_one(&rig, raised, &text).await;
+    assert_eq!(statuses(&outcome), vec![GuardrailStatus::Success]);
+
+    let short = input(&["x".repeat(10).as_str()]);
+    let outcome = run_one(&rig, local_instance(gid(4), "local", closed()), &short).await;
+    assert_eq!(statuses(&outcome), vec![GuardrailStatus::Success]);
+}
+
+#[tokio::test]
+async fn local_drivers_refuse_an_input_beyond_their_default_cap_unless_the_instance_raises_it() {
+    use litellm_infra_guardrails_local::hide_secrets::HideSecretsDriver;
+    use litellm_infra_guardrails_local::prompt_injection::PromptInjectionHeuristicDriver;
+    let rig = rig(vec![
+        Arc::new(HideSecretsDriver::new()),
+        Arc::new(PromptInjectionHeuristicDriver::new()),
+    ]);
+    let refused = |outcome: &RunOutcome| {
+        outcome
+            .verdict
+            .as_ref()
+            .err()
+            .is_some_and(|r| r.error.cause == DriverFailure::ForcedClosed)
+    };
+
+    let big = input(&["x".repeat(4_000_001).as_str()]);
+    let outcome = run_one(&rig, local_instance(gid(1), "hide-secrets", closed()), &big).await;
+    assert!(
+        refused(&outcome),
+        "hide-secrets stops at four million characters"
+    );
+    let fits = input(&["x".repeat(4_000_000).as_str()]);
+    let outcome = run_one(
+        &rig,
+        local_instance(gid(2), "hide-secrets", closed()),
+        &fits,
+    )
+    .await;
+    assert_eq!(statuses(&outcome), vec![GuardrailStatus::Success]);
+
+    let heuristic = |n: usize| input(&["x".repeat(n).as_str()]);
+    let outcome = run_one(
+        &rig,
+        local_instance(gid(3), "prompt_injection_heuristic", closed()),
+        &heuristic(20_001),
+    )
+    .await;
+    assert!(
+        refused(&outcome),
+        "the heuristic stops at twenty thousand characters"
+    );
+    let mut raised = local_instance(gid(4), "prompt_injection_heuristic", closed());
+    raised.scan.max_input_chars = Some(30_000);
+    let outcome = run_one(&rig, raised, &heuristic(20_001)).await;
+    assert_eq!(statuses(&outcome), vec![GuardrailStatus::Success]);
+}
+
+#[tokio::test]
+async fn the_checks_of_tools_do_not_stop_at_a_text_length_cap() {
+    use litellm_domain::guardrails::input::ToolDef;
+    use litellm_infra_guardrails_local::mcp_security::McpSecurityDriver;
+    use litellm_infra_guardrails_local::tool_permission::ToolPermissionDriver;
+    let rig = rig(vec![
+        Arc::new(ToolPermissionDriver::new()),
+        Arc::new(McpSecurityDriver::new()),
+    ]);
+    let tool = |name: &str, kind: &str, server: Option<&str>| ToolDef {
+        name: name.to_owned(),
+        description: None,
+        parameters: None,
+        kind: Some(kind.to_owned()),
+        server: server.map(str::to_owned),
+        url: None,
+        connector_id: None,
+        path: TextPath::new("/tools/0".to_owned()),
+    };
+    let huge = "x".repeat(4_000_001);
+    let with_tool = |tool: ToolDef| GuardrailInput {
+        tools: vec![tool],
+        ..input(&[&huge])
+    };
+    for (id, driver, config, tool) in [
+        (
+            gid(1),
+            "tool_permission",
+            json!({ "rules": [] }),
+            tool("delete_all", "function", None),
+        ),
+        (
+            gid(2),
+            "mcp_security",
+            json!({ "registered_servers": [{"label": "github", "url": "https://github.test/mcp"}] }),
+            tool("mcp", "mcp", Some("evil")),
+        ),
+    ] {
+        let mut skipping = local_instance(id, driver, closed());
+        skipping.cfg.config = config;
+        skipping.scan.on_oversize = OnOversize::Skip;
+        let outcome = run_one(&rig, skipping, &with_tool(tool)).await;
+        assert!(
+            matches!(outcome.verdict, Ok(Verdict::Block(_))),
+            "{driver}: a long text must not skip the check of the tools"
+        );
+    }
+}
+
+mod instance_credentials {
+    use litellm_app::guardrails::runner::BoundInstanceSecrets;
+    use litellm_app::integrations::{IntegrationSecrets, SecretOpenError};
+    use litellm_domain::ids::{CredentialId, OrgId};
+    use litellm_domain::integrations::binding::{
+        BindingError, CredentialFacts, check_binding, endpoint_of,
+    };
+    use litellm_ports::integration::IntegrationRecord;
+    use url::Url;
+
+    use super::*;
+
+    const HOST: &str = "https://vendor.example.test";
+
+    struct StoredCredential {
+        owner_org: Option<OrgId>,
+        allowed_origins: Vec<String>,
+        token: &'static str,
+    }
+
+    /// Opens a credential through the same binding rule the integration opener applies.
+    struct BoundStore {
+        credentials: BTreeMap<CredentialId, StoredCredential>,
+        unavailable: bool,
+    }
+
+    impl IntegrationSecrets for BoundStore {
+        fn authorize<'a>(
+            &'a self,
+            rec: &'a IntegrationRecord,
+        ) -> BoxFuture<'a, Result<(), SecretOpenError>> {
+            Box::pin(async move { self.open(rec).await.map(|_| ()) })
+        }
+
+        fn open<'a>(
+            &'a self,
+            rec: &'a IntegrationRecord,
+        ) -> BoxFuture<'a, Result<BTreeMap<String, SecretValue>, SecretOpenError>> {
+            Box::pin(async move {
+                if self.unavailable {
+                    return Err(SecretOpenError::Unavailable);
+                }
+                let Some(id) = rec.credential_id else {
+                    return Ok(BTreeMap::new());
+                };
+                let stored = self.credentials.get(&id).ok_or(SecretOpenError::NotFound)?;
+                check_binding(
+                    &rec.scope,
+                    endpoint_of(&rec.config).as_ref(),
+                    CredentialFacts {
+                        owner_org: stored.owner_org,
+                        owner_user: None,
+                        allowed_origins: &stored.allowed_origins,
+                    },
+                )
+                .map_err(|error| match error {
+                    BindingError::NotFound => SecretOpenError::NotFound,
+                    BindingError::OriginNotAllowed => SecretOpenError::OriginNotAllowed,
+                })?;
+                Ok(BTreeMap::from([(
+                    "token".to_owned(),
+                    SecretValue::new(stored.token),
+                )]))
+            })
+        }
+    }
+
+    /// Records the token it was handed.
+    struct TokenProbe(Log);
+
+    impl GuardrailDriver for TokenProbe {
+        fn name(&self) -> &'static str {
+            "token_probe"
+        }
+
+        fn supported_modes(&self) -> ModeSet {
+            ModeSet::of(&Mode::ALL)
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn check<'a>(
+            &'a self,
+            cx: &'a GuardrailCx<'a>,
+        ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+            Box::pin(async move {
+                let token = cx
+                    .cfg
+                    .secrets
+                    .get("token")
+                    .map(|secret| secret.expose().to_owned())
+                    .unwrap_or_default();
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(format!("token={token}"));
+                Ok(Verdict::Allow)
+            })
+        }
+
+        fn validate<'a>(
+            &'a self,
+            _cfg: &'a ResolvedGuardrail,
+        ) -> BoxFuture<'a, Result<(), ConfigError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct World {
+        rig: Rig,
+        log: Log,
+        org_a: OrgId,
+        org_b: OrgId,
+        own: CredentialId,
+        other_org: CredentialId,
+        wrong_origin: CredentialId,
+    }
+
+    fn world(unavailable: bool) -> World {
+        let log: Log = Arc::default();
+        let org_a = OrgId::new(Ulid::new());
+        let org_b = OrgId::new(Ulid::new());
+        let (own, other_org, wrong_origin) = (
+            CredentialId::new(Ulid::new()),
+            CredentialId::new(Ulid::new()),
+            CredentialId::new(Ulid::new()),
+        );
+        let credential = |owner, origin: &str, token| StoredCredential {
+            owner_org: Some(owner),
+            allowed_origins: vec![origin.to_owned()],
+            token,
+        };
+        let credentials = BTreeMap::from([
+            (own, credential(org_a, HOST, "org-a-token")),
+            (other_org, credential(org_b, HOST, "org-b-token")),
+            (
+                wrong_origin,
+                credential(org_a, "https://elsewhere.example.test", "elsewhere-token"),
+            ),
+        ]);
+        let mut rig = rig(vec![Arc::new(TokenProbe(Arc::clone(&log)))]);
+        rig.runner = rig
+            .runner
+            .with_secrets(Arc::new(BoundInstanceSecrets::new(Arc::new(BoundStore {
+                credentials,
+                unavailable,
+            }))));
+        World {
+            rig,
+            log,
+            org_a,
+            org_b,
+            own,
+            other_org,
+            wrong_origin,
+        }
+    }
+
+    fn instance(org: OrgId, credential: CredentialId, failure: FailurePolicy) -> GuardrailInstance {
+        GuardrailInstance {
+            scope: IntegrationScope::Org(org),
+            endpoint: Some(Url::parse(HOST).unwrap()),
+            credential: Some(credential),
+            ..local_instance(gid(1), "token_probe", failure)
+        }
+    }
+
+    fn fail_open() -> FailurePolicy {
+        policy(OnFail::Open, OnFail::Open, Duration::from_secs(5), 0)
+    }
+
+    #[tokio::test]
+    async fn an_instance_gets_its_own_credential_opened_for_its_endpoint() {
+        let w = world(false);
+        let outcome = run_one(
+            &w.rig,
+            instance(w.org_a, w.own, closed()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert!(outcome.verdict.is_ok());
+        assert_eq!(logged(&w.log), vec!["token=org-a-token"]);
+    }
+
+    #[tokio::test]
+    async fn a_credential_of_another_scope_is_refused_whatever_the_failure_policy_says() {
+        let w = world(false);
+        let outcome = run_one(
+            &w.rig,
+            instance(w.org_a, w.other_org, fail_open()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert_eq!(refusal(&outcome).error.cause, DriverFailure::ForcedClosed);
+        assert!(logged(&w.log).is_empty(), "the driver never ran");
+        let outcome = run_one(
+            &w.rig,
+            instance(w.org_b, w.own, fail_open()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert_eq!(refusal(&outcome).error.cause, DriverFailure::ForcedClosed);
+        assert!(logged(&w.log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_outside_the_credentials_origins_is_refused() {
+        let w = world(false);
+        let outcome = run_one(
+            &w.rig,
+            instance(w.org_a, w.wrong_origin, fail_open()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert_eq!(refusal(&outcome).error.cause, DriverFailure::ForcedClosed);
+        assert!(logged(&w.log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_secret_backend_follows_the_on_unreachable_policy() {
+        let w = world(true);
+        let open = run_one(
+            &w.rig,
+            instance(w.org_a, w.own, fail_open()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert!(open.verdict.is_ok(), "fail open lets the request through");
+        assert!(logged(&w.log).is_empty(), "without a driver call");
+        let closed_outcome = run_one(
+            &w.rig,
+            instance(w.org_a, w.own, closed()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert_eq!(
+            refusal(&closed_outcome).error.cause,
+            DriverFailure::Unreachable
+        );
+    }
 }

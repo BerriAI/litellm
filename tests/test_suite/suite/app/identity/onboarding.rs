@@ -68,7 +68,7 @@ use crate::infra_redis::limiter::connect;
 use crate::support::{LogBuf, bounded};
 
 const PASSWORD: &str = "correct horse battery staple";
-const BASE: &str = "https://gw.example.test";
+pub(in crate::app) const BASE: &str = "https://gw.example.test";
 const BREACHED: &str = "password";
 const BREACHED_SUFFIX: &str = "1E4C9B93F3F0682250B6CF8331B7EE68FD8";
 
@@ -137,7 +137,11 @@ fn ring(ids: &[&str]) -> Arc<KeyRing> {
     Arc::new(ring)
 }
 
-fn kek_state(active: &str, target: Option<&str>, phase: RewrapPhase) -> KekState {
+pub(in crate::app) fn kek_state(
+    active: &str,
+    target: Option<&str>,
+    phase: RewrapPhase,
+) -> KekState {
     KekState {
         active: KekId(active.to_owned()),
         target: target.map(|t| KekId(t.to_owned())),
@@ -145,7 +149,7 @@ fn kek_state(active: &str, target: Option<&str>, phase: RewrapPhase) -> KekState
     }
 }
 
-fn subkeys(ring: &Arc<KeyRing>, state: &KekState) -> KeyRingSubkeys {
+pub(in crate::app) fn subkeys(ring: &Arc<KeyRing>, state: &KekState) -> KeyRingSubkeys {
     KeyRingSubkeys::new(Arc::clone(ring), state)
 }
 
@@ -262,17 +266,18 @@ fn build_onboarding(
     }
 }
 
-struct Rig {
-    fx: Fx,
+pub(in crate::app) struct Rig {
+    pub(in crate::app) fx: Fx,
     _redis: TestRedis,
     identity: PgIdentityRepo,
     logins: PgLoginRepo,
     directory: IdentityDirectory<PgIdentityRepo>,
-    http: HttpClients,
-    sessions: Arc<Sess>,
+    pub(in crate::app) http: HttpClients,
+    pub(in crate::app) sessions: Arc<Sess>,
     login: Login,
-    keys: Arc<KeyRing>,
+    pub(in crate::app) keys: Arc<KeyRing>,
     onboarding: Onb,
+    pub(in crate::app) license: LicenseHandle,
     delivery: RecordingDelivery,
     service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
     evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
@@ -280,7 +285,7 @@ struct Rig {
 }
 
 impl Rig {
-    async fn new(case: &str) -> Rig {
+    pub(in crate::app) async fn new(case: &str) -> Rig {
         let fx = fixture(case).await;
         let redis = TestRedis::new(case).unwrap();
         let identity = PgIdentityRepo::new(&fx.h.pools);
@@ -340,6 +345,7 @@ impl Rig {
             login,
             keys,
             onboarding,
+            license: handle,
         }
     }
 
@@ -354,15 +360,15 @@ impl Rig {
         )
     }
 
-    fn org(&self) -> OrgId {
+    pub(in crate::app) fn org(&self) -> OrgId {
         self.fx.org
     }
 
-    fn team(&self) -> TeamId {
+    pub(in crate::app) fn team(&self) -> TeamId {
         self.fx.team
     }
 
-    fn root(&self) -> &Actor {
+    pub(in crate::app) fn root(&self) -> &Actor {
         &self.fx.h.root
     }
 

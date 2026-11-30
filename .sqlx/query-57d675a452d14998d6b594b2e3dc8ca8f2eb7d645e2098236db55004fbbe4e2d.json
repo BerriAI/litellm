@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT result FROM alert_deliveries WHERE channel_id = $1 ORDER BY result",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "result",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "57d675a452d14998d6b594b2e3dc8ca8f2eb7d645e2098236db55004fbbe4e2d"
+}

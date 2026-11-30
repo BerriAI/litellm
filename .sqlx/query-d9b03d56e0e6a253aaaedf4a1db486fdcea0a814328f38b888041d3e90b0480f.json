@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT metadata AS \"metadata!\" FROM event_outbox\n            WHERE kind = 'usage' AND metadata->>'request_id' = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "metadata!",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d9b03d56e0e6a253aaaedf4a1db486fdcea0a814328f38b888041d3e90b0480f"
+}

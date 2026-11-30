@@ -16,7 +16,7 @@ use litellm_ports::guardrail::{
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 
-use litellm_infra_guardrails_core::config::parse;
+use litellm_infra_guardrails_core::config::{LOCAL_MAX_INPUT_CHARS, parse};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +46,10 @@ impl GuardrailDriver for HideSecretsDriver {
             modify: true,
             ..Capabilities::default()
         }
+    }
+
+    fn default_max_input_chars(&self) -> Option<usize> {
+        Some(LOCAL_MAX_INPUT_CHARS)
     }
 
     fn check<'a>(

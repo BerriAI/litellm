@@ -62,6 +62,7 @@ use litellm_domain::mcp::server::ApprovalStatus;
 use litellm_domain::money::Money;
 use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
+use litellm_ports::alerting::SettlementObserver;
 use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{
     AdmissionBatch, AdmitEffect, AdmitEffectResult, AdmitError, Admitted, AdmittedOp, BillingError,
@@ -168,6 +169,16 @@ impl AdmissionShape {
     /// A search of a vector store the caller owns (§8.18.3 A): one request and one operation
     /// settled on its queries, no tokens and no permit, judged by ownership and not by model.
     pub const VECTOR_STORE_SEARCH: AdmissionShape = AdmissionShape {
+        counts_rpm: true,
+        counts_tpm: false,
+        counts_concurrency: false,
+        billable: true,
+        checks_model_access: false,
+    };
+    /// The apply of a guardrail that costs money (§8.20.7): one request and one operation settled
+    /// on the units the vendor billed, no tokens and no permit, judged by the guardrail and not by
+    /// a model.
+    pub const GUARDRAIL_APPLY: AdmissionShape = AdmissionShape {
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: false,
@@ -999,7 +1010,7 @@ fn end_user_facts(row: &EndUserRow, org: &OrgRow) -> EntityFacts {
         scope: LimitScope::owner(ScopeKind::EndUser, row.id.to_string()),
         policy: effective.policy.cloned(),
         policy_version: effective.version,
-        blocked: row.blocked,
+        blocked: row.blocked || org.blocked_end_users.contains(row.external_id.as_str()),
         expired: false,
         allowed_models: AllowedModels::Inherit,
     }
@@ -1072,6 +1083,7 @@ pub struct AdmissionService<
     gate: Arc<dyn RuntimeGate>,
     cfg: AdmissionConfig,
     alarm: DegradedAlarm,
+    settlements: Option<Arc<dyn SettlementObserver>>,
 }
 
 impl<B, L, E, C, G> AdmissionService<B, L, E, C, G>
@@ -1096,7 +1108,14 @@ where
             gate: parts.gate,
             cfg,
             alarm: DegradedAlarm::default(),
+            settlements: None,
         }
+    }
+
+    /// Reports every settlement transaction's outcome to `observer`.
+    pub fn with_settlement_observer(mut self, observer: Arc<dyn SettlementObserver>) -> Self {
+        self.settlements = Some(observer);
+        self
     }
 
     /// The output cap of a call to `served` (appendix A.3.3.1 D-T3, domain `output_cap`): the
@@ -1676,6 +1695,13 @@ where
             }
             Err(error) => Err(error),
         };
+        if let Some(observer) = &self.settlements {
+            match &outcome {
+                Err(BillingError::Persistence(_)) => observer.failed(),
+                Ok(_) => observer.succeeded(),
+                Err(_) => {}
+            }
+        }
         match outcome {
             Err(error @ (BillingError::Persistence(_) | BillingError::Conflict)) => {
                 tracing::warn!(event = "settlement_retryable", token = %t.token, %error);

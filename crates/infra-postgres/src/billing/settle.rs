@@ -17,6 +17,7 @@ use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::{UpperBound, exceeds};
 use litellm_domain::cost::free_quota::{FreeQuotaClaim, discount, freed_units};
 use litellm_domain::cost::meter::Meter;
+use litellm_domain::alerting::{AlertFacts, dedup_key, exception_class};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
     ApiKeyId, CatalogVersionId, DeploymentId, EndUserId, EventId, InstanceId, ModelGroupId,
@@ -28,7 +29,7 @@ use litellm_domain::limits::{
 use litellm_domain::money::Money;
 use litellm_domain::resource::{ResourceKind, ResourceRef};
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
+use litellm_domain::usage::event::{ErrorClass, EventControls, UsageEvent, UsageEventStatus};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{
     Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleEffect, SettleItem,
@@ -121,6 +122,7 @@ struct OpRow {
     event_at_us: i64,
     session_id: Option<String>,
     captured_model: Option<String>,
+    event_controls: Option<Value>,
     /// `lease_until < clock_timestamp()` under the lock (false without a lease).
     lease_expired: bool,
 }
@@ -950,6 +952,7 @@ async fn lock_operations(
                   o.event_id, (extract(epoch FROM o.event_at) * 1000000)::bigint AS "event_at_us!",
                   o.session_id,
                   o.captured_model,
+                  o.event_controls,
                   COALESCE(o.lease_until < clock_timestamp(), false) AS "lease_expired!"
              FROM billing_operations o
              LEFT JOIN billing_operations p ON p.id = o.parent_operation_id
@@ -1112,6 +1115,9 @@ impl Plan {
                     dedup_key: None,
                 });
                 add_rollups(&mut rollups, a, s)?;
+                if let Some(row) = llm_exception(a, s, idgen)? {
+                    outbox.push(row);
+                }
                 if let (Some(deployment), false) = (a.row.deployment_id, s.overage.is_empty()) {
                     let (row, pause) = overage(a, deployment, &s.overage, idgen)?;
                     outbox.push(row);
@@ -1139,6 +1145,50 @@ impl Plan {
             backlog,
         })
     }
+}
+
+/// The `llm_exceptions` alert of an attempt that ended in an upstream failure worth paging on
+/// (design §8.22.2): never a client error, an authentication failure or a cancellation. The
+/// outbox key is the dedup key, so a burst inside one window writes one row.
+fn llm_exception(
+    a: &Applied,
+    s: &Settlement,
+    idgen: &dyn IdGen,
+) -> Result<Option<OutboxRow>, BillingError> {
+    let Some(ErrorClass::Upstream(class)) = s.meta.error else {
+        return Ok(None);
+    };
+    let Some(class_name) = exception_class(class) else {
+        return Ok(None);
+    };
+    let r = &a.row;
+    let deployment = r
+        .deployment_id
+        .map_or_else(|| "none".to_owned(), |d| DeploymentId::new(from_uuid(d)).to_string());
+    let key = dedup_key(&AlertFacts::LlmException {
+        org: OrgId::new(from_uuid(r.org_id)),
+        team: TeamId::new(from_uuid(r.team_id)),
+        deployment: deployment.clone(),
+        error_class: class_name.to_owned(),
+        at: ts_from_micros(r.event_at_us).map_err(persistence)?,
+    });
+    Ok(Some(OutboxRow {
+        event_id: to_uuid(idgen.ulid()),
+        kind: "alert",
+        org_id: r.org_id,
+        team_id: r.team_id,
+        metadata: serde_json::json!({
+            "alert_type": "llm_exceptions",
+            "dedup_key": key,
+            "deployment_id": deployment,
+            "provider": r.provider,
+            "error_class": class_name,
+            "request_id": RequestId::from_ulid(from_uuid(r.request_id)).to_string(),
+            "key_id": r.key_id.map(|id| ApiKeyId::new(from_uuid(id)).to_string()),
+        }),
+        payload_ref: None,
+        dedup_key: Some(key),
+    }))
 }
 
 /// The `contract_overage` event of an operation (one per operation and deployment) and the pause
@@ -1231,14 +1281,27 @@ fn alerts(
                     "adjustments": row.adjustments,
                 }),
                 payload_ref: None,
-                dedup_key: Some(format!(
-                    "budget_alert:{}:{}{resource}:{}:{}:{name}",
-                    row.scope_kind, row.scope_id, row.period_type, row.period_start
-                )),
+                dedup_key: Some(dedup_key(&AlertFacts::Budget {
+                    scope: format!("{}:{}{resource}", row.scope_kind, row.scope_id),
+                    period: format!("{}:{}", row.period_type, row.period_start),
+                    threshold: name.to_owned(),
+                    limit_fingerprint: limit_fingerprint(row.hard_limit, row.soft_limit, row.adjustments),
+                })),
             });
         }
     }
     Ok(rows)
+}
+
+/// The limits an alert was raised under: a moved limit makes the same threshold alert again.
+fn limit_fingerprint(hard: Option<Decimal>, soft: Option<Decimal>, adjustments: Decimal) -> String {
+    let show = |limit: Option<Decimal>| limit.map_or_else(|| "none".to_owned(), |d| d.normalize().to_string());
+    format!(
+        "hard={};soft={};adj={}",
+        show(hard),
+        show(soft),
+        adjustments.normalize()
+    )
 }
 
 fn threshold_name(t: AlertThreshold) -> &'static str {
@@ -1441,6 +1504,7 @@ fn usage_event(a: &Applied, s: &Settlement) -> Result<UsageEvent, DbError> {
         timeline: s.meta.timeline,
         error: s.meta.error,
         adjusts_event_id: None,
+        controls: EventControls::from_stored(r.event_controls.clone()),
         agent_actor_id: s.meta.agent.and_then(|agent| agent.actor),
         agent_target_id: s.meta.agent.and_then(|agent| agent.target),
         agent_billing_id: s.meta.agent.and_then(|agent| agent.billing()),
@@ -1646,7 +1710,7 @@ async fn write_transitions(
                        o.org_id, o.team_id, o.project_id, o.key_id, o.user_id, o.end_user_id,
                        o.tags, o.resource_kind, o.resource_id, o.deployment_id, o.provider,
                        o.charge_policy, o.settlement_basis, o.catalog_version_id,
-                       o.overrides_revision, o.settled_amount, o.evidence),
+                       o.overrides_revision, o.settled_amount, o.evidence, o.event_controls),
            ev AS (
              INSERT INTO spend_events
                (event_at, event_id, operation_id, request_id, attempt_index, part_index, slot,
@@ -1656,7 +1720,7 @@ async fn write_transitions(
                 catalog_version_id, overrides_revision, cost, price_missing, detail,
                 cost_breakdown, evidence, requested_group_id, served_group_id, cache_hit,
                 mock, controls_used, credential_source, routing_decision, free_units,
-                agent_actor_id, agent_target_id, agent_billing_id)
+                event_controls, agent_actor_id, agent_target_id, agent_billing_id)
              SELECT u.event_at, u.event_id, u.id, u.request_id, u.attempt_index, u.part_index,
                     u.slot, u.role, u.attached_role, u.origin, u.parent_operation_id,
                     e.parent_request_id, u.org_id, u.team_id, u.project_id, u.key_id, u.user_id,
@@ -1665,7 +1729,7 @@ async fn write_transitions(
                     u.catalog_version_id, u.overrides_revision, u.settled_amount,
                     e.price_missing, e.detail, e.cost_breakdown, u.evidence, e.requested_group,
                     e.served_group, e.cache_hit, e.mock, e.controls_used,
-                    e.credential_source, e.routing_decision, e.free_units,
+                    e.credential_source, e.routing_decision, e.free_units, u.event_controls,
                     e.agent_actor_id, e.agent_target_id, e.agent_billing_id
                FROM upd u
                JOIN unnest($14::uuid[], $15::uuid[], $16::bool[], $17::jsonb[], $18::jsonb[],
@@ -2244,6 +2308,7 @@ async fn create_accrual(
             event_at_us,
             session_id: None,
             captured_model: None,
+            event_controls: None,
             lease_expired: false,
         })));
     }

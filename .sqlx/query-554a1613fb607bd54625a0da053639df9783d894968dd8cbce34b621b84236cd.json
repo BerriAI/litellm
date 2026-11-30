@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO key_storage_orgs (org_id, target_id, enabled_by)\n             SELECT $1, id, $3 FROM key_storage_targets WHERE id = $2 AND enabled\n             ON CONFLICT (org_id) DO UPDATE SET\n               target_id = EXCLUDED.target_id, enabled_by = EXCLUDED.enabled_by, enabled_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "554a1613fb607bd54625a0da053639df9783d894968dd8cbce34b621b84236cd"
+}

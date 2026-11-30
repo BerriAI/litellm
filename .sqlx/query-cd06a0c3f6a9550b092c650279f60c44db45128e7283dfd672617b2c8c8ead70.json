@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH b AS (\n                     SELECT ($1::text::date)::timestamp AT TIME ZONE 'UTC' AS d0,\n                            (date_trunc('month', $1::text::date))::timestamp AT TIME ZONE 'UTC' AS m0)\n                   SELECT e.user_id AS \"user_id!\", e.org_id AS \"org_id!\",\n                          COALESCE(sum(e.cost) FILTER (WHERE e.event_at >= b.d0), 0) AS \"day!\",\n                          COALESCE(sum(e.cost) FILTER (WHERE e.event_at >= b.m0), 0) AS \"month!\",\n                          COALESCE(sum(e.cost) FILTER (\n                            WHERE e.event_at >= b.d0 - $2::int * interval '1 day'\n                              AND e.event_at < b.d0), 0) / $2::int AS \"baseline!\"\n                     FROM spend_events e, b\n                    WHERE e.user_id IS NOT NULL\n                      AND e.event_at >= LEAST(b.m0, b.d0 - $2::int * interval '1 day')\n                      AND e.event_at < b.d0 + interval '1 day'\n                    GROUP BY e.user_id, e.org_id\n                    ORDER BY e.user_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "day!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 3,
+        "name": "month!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 4,
+        "name": "baseline!",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "cd06a0c3f6a9550b092c650279f60c44db45128e7283dfd672617b2c8c8ead70"
+}

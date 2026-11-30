@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH core AS (\n                     SELECT id FROM alert_channels\n                      WHERE owner_org IS NULL AND status = 'active'\n                        AND kind IN ('slack', 'teams', 'webhook', 'smtp')),\n                   routed AS (\n                     SELECT DISTINCT c.id FROM core c\n                       JOIN alert_routes r ON r.channel_id = c.id AND r.enabled\n                        AND r.scope_type = 'global'\n                        AND (CASE r.min_level WHEN 'low' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END) <= $1)\n                   SELECT id AS \"id!\" FROM routed\n                   UNION ALL\n                   SELECT id AS \"id!\" FROM core WHERE NOT EXISTS (SELECT 1 FROM routed)\n                   ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "faadf5e5c6eaabd093e7672f410686b42d7541a3572cc0005cd8dcfee7eb3fc6"
+}

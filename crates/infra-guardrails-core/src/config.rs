@@ -27,3 +27,7 @@ pub fn parse<T: DeserializeOwned>(cfg: &ResolvedGuardrail) -> Result<T, ConfigEr
     };
     serde_path_to_error::deserialize(own).map_err(|error| invalid(&error.path().to_string()))
 }
+
+/// The most characters a local driver judges when its instance sets no `max_input_chars`; they
+/// scan in time that grows with the text, so an unbounded text is a request to spend it all.
+pub const LOCAL_MAX_INPUT_CHARS: usize = 4_000_000;

@@ -3,6 +3,7 @@
 //! PostgreSQL adapters: schema verification, identifier and timestamp conversions.
 
 pub mod agents;
+pub mod alerting;
 pub mod async_jobs;
 pub mod audit;
 pub mod auth;
@@ -15,7 +16,9 @@ pub mod end_users;
 pub mod error;
 pub mod event_log;
 pub mod export_runs;
+pub mod guardrail_lists;
 pub mod guardrails;
+pub mod guardrails_admin;
 pub mod harness_sessions;
 pub mod idempotency;
 pub mod identity;
@@ -26,6 +29,7 @@ mod integrations_admin;
 pub mod invitations;
 pub mod jobs;
 pub mod kek;
+pub mod key_storage;
 pub mod keys;
 pub mod license;
 pub mod listener;
@@ -55,6 +59,7 @@ pub mod schema;
 pub mod scim;
 pub mod scrape_stats;
 pub mod search_tools;
+pub mod spend_alerts;
 pub mod seed;
 pub mod skills;
 pub mod snapshot;

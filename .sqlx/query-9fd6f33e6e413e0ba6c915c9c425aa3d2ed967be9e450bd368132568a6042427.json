@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_outbox (event_id, kind, org_id, metadata, dedup_key)\n                 VALUES ($1, 'ops', NULL, $2, $3)\n                 ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9fd6f33e6e413e0ba6c915c9c425aa3d2ed967be9e450bd368132568a6042427"
+}

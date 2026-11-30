@@ -5,10 +5,10 @@ use std::time::Duration;
 use litellm_domain::controls::legacy::{self, REJECTED};
 use litellm_domain::controls::rules::{Capability, ControlField, ControlRule, GroupFlag, rule_of};
 use litellm_domain::controls::{
-    CacheControls, ControlContext, ControlError, FaultInjection, FaultKind, HeaderControls,
-    LoggingControls, MockControls, PriorityInputs, RequestControls, RequestCredentials,
-    ResponseControls, TraceControls, UsedControl, check_controls, is_never_forwarded,
-    parse_controls,
+    CacheControls, ControlContext, ControlError, DisabledIntegrations, FaultInjection, FaultKind,
+    HeaderControls, LoggingControls, MockControls, PriorityInputs, RequestControls,
+    RequestCredentials, ResponseControls, TraceControls, UsedControl, check_controls,
+    is_never_forwarded, parse_controls,
 };
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::router::Timeouts;
@@ -190,6 +190,7 @@ fn rule_table_is_static_per_field() {
             ControlRule::Capability(C::RedactionOptOut),
         ),
         (F::SearchTool, "search_tool", Open),
+        (F::DisableIntegrations, "disable_integrations", Open),
         (
             F::MinQualityTier,
             "x-litellm-min-quality-tier",
@@ -571,7 +572,8 @@ fn parse_accepts_every_field() {
         "fault_injection": { "kind": "rate_limit", "attempts": 2 },
         "credentials": { "api_key": "k", "api_base": "https://api.example.com" },
         "logging": { "redact": true },
-        "search_tool": "web"
+        "search_tool": "web",
+        "disable_integrations": ["no-log"]
     });
     let parsed = parse_controls(&header_only, Some(&every)).unwrap();
     let obj = |v: Value| match v {
@@ -634,6 +636,10 @@ fn parse_accepts_every_field() {
         }),
         logging: LoggingControls { redact: Some(true) },
         search_tool: Some(name("web")),
+        disable_integrations: DisabledIntegrations {
+            no_log: true,
+            ..DisabledIntegrations::default()
+        },
         headers: HeaderControls {
             min_quality_tier: Some(name("2")),
             adaptive_router_model: Some(name("m")),

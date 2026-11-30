@@ -1,9 +1,11 @@
 mod config;
-mod delivery;
+pub(in crate::app) mod delivery;
 mod egress_entries;
 mod entitlement;
 mod export;
+mod internal_consumer;
 mod payloads;
 mod poison;
+mod request_controls;
 mod retention;
 mod sequencer;

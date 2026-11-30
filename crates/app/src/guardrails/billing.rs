@@ -10,12 +10,14 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy};
+use jiff::Timestamp;
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, GUARDRAIL_OUTPUT_CHARS_PER_TOKEN, Unboundable, UpperBound,
-    price_upper_bound, unit_upper_bound,
+    BoundInputs, BoundUnit, Unboundable, UpperBound, price_upper_bound, unit_upper_bound,
 };
+use litellm_domain::cost::catalog::CatalogDocument;
 use litellm_domain::cost::meter::Meter;
+use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::money::{Money, Quantity};
 use litellm_domain::resource::{ResourceRef, TargetRef};
@@ -44,11 +46,17 @@ const UNPRICED: Unboundable = Unboundable {
 
 pub struct GuardrailAttached {
     clock: Arc<dyn Clock>,
+    output_chars_per_token: u64,
 }
 
 impl GuardrailAttached {
-    pub fn new(clock: Arc<dyn Clock>) -> GuardrailAttached {
-        GuardrailAttached { clock }
+    /// `output_chars_per_token` is the most characters one output token of a response is assumed to
+    /// carry when a check of the response is bounded from the output token cap.
+    pub fn new(clock: Arc<dyn Clock>, output_chars_per_token: u64) -> GuardrailAttached {
+        GuardrailAttached {
+            clock,
+            output_chars_per_token,
+        }
     }
 
     fn usage_bound(
@@ -58,36 +66,11 @@ impl GuardrailAttached {
         chars: u64,
         images: u64,
     ) -> Result<UpperBound, Unboundable> {
-        if metering.units.is_empty() {
-            return Ok(UpperBound {
-                amount: Money::ZERO,
-                units: Default::default(),
-                price_version: call.price,
-            });
-        }
-        let usage = Usage {
-            service: metering
-                .units
-                .iter()
-                .map(|rule| Ok((service_unit(&rule.unit), rule_bound(rule, chars, images)?)))
-                .collect::<Result<_, Unboundable>>()?,
-            ..Usage::default()
-        };
-        let entry = call
-            .snapshot
-            .catalog
-            .as_deref()
-            .and_then(|catalog| lookup(catalog, &metering.provider, &metering.model))
-            .ok_or(UNPRICED)?;
-        price_upper_bound(
-            &entry.lowered.prices,
-            &entry.lowered.adjustments,
-            &usage,
-            &PricingContext {
-                at: self.clock.now(),
-                explicit_cache: false,
-                price_version: call.price,
-            },
+        priced_bound(
+            call.snapshot.catalog.as_deref(),
+            (call.price, self.clock.now()),
+            metering,
+            (chars, images),
         )
     }
 
@@ -99,10 +82,9 @@ impl GuardrailAttached {
     ) -> Result<AttachedDraft, AppError> {
         let (chars, images) = match mode {
             Mode::PostCall => (
-                guard.plugin.capped_chars(
-                    call.max_output
-                        .saturating_mul(GUARDRAIL_OUTPUT_CHARS_PER_TOKEN),
-                ),
+                guard
+                    .plugin
+                    .capped_chars(call.max_output.saturating_mul(self.output_chars_per_token)),
                 0,
             ),
             _ => guard.plugin.inspected_size(call.request),
@@ -127,6 +109,44 @@ impl GuardrailAttached {
             phase,
         })
     }
+}
+
+/// The most a check of `chars` characters and `images` images can cost under the catalog
+/// (`at` is when it is priced), or why that cannot be bounded.
+pub(super) fn priced_bound(
+    catalog: Option<&CatalogDocument>,
+    (price, at): (PriceVersion, Timestamp),
+    metering: &Metering,
+    (chars, images): (u64, u64),
+) -> Result<UpperBound, Unboundable> {
+    if metering.units.is_empty() {
+        return Ok(UpperBound {
+            amount: Money::ZERO,
+            units: Default::default(),
+            price_version: price,
+        });
+    }
+    let usage = Usage {
+        service: metering
+            .units
+            .iter()
+            .map(|rule| Ok((service_unit(&rule.unit), rule_bound(rule, chars, images)?)))
+            .collect::<Result<_, Unboundable>>()?,
+        ..Usage::default()
+    };
+    let entry = catalog
+        .and_then(|catalog| lookup(catalog, &metering.provider, &metering.model))
+        .ok_or(UNPRICED)?;
+    price_upper_bound(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &usage,
+        &PricingContext {
+            at,
+            explicit_cache: false,
+            price_version: price,
+        },
+    )
 }
 
 fn service_unit(unit: &GuardrailUnitName) -> ServiceUnit {
@@ -159,10 +179,9 @@ fn reported(facts: &PluginSettlement) -> Usage {
     }
 }
 
-fn at_the_bound(item: &AttachedItem) -> Usage {
+fn at_the_bound(bound: &UpperBound) -> Usage {
     Usage {
-        service: item
-            .bound
+        service: bound
             .units
             .iter()
             .filter_map(|(meter, quantity)| match meter {
@@ -174,8 +193,9 @@ fn at_the_bound(item: &AttachedItem) -> Usage {
     }
 }
 
-fn settled(
-    item: &AttachedItem,
+/// How one check ended and what it was billed, given the bound it was reserved at.
+pub(super) fn settled(
+    (resource, bound): (ResourceRef, &UpperBound),
     id: litellm_domain::ids::GuardrailId,
     metering: &Metering,
     facts: &PluginSettlement,
@@ -184,7 +204,7 @@ fn settled(
         (CallEnd::CompletedWithUsage, reported(facts))
     } else {
         match facts.vendor {
-            VendorCall::NotCalled => return AttachedRun::not_invoked(item.resource),
+            VendorCall::NotCalled => return AttachedRun::not_invoked(resource),
             VendorCall::Failed if metering.free_on_failure => (
                 CallEnd::ErrorBeforeCommit {
                     no_charge_declared: true,
@@ -192,7 +212,7 @@ fn settled(
                 Usage::default(),
             ),
             VendorCall::Failed | VendorCall::Completed => {
-                (CallEnd::CompletedEstimated, at_the_bound(item))
+                (CallEnd::CompletedEstimated, at_the_bound(bound))
             }
         }
     };
@@ -253,7 +273,12 @@ impl AttachedRuntime for GuardrailAttached {
             AttachedRun {
                 rewrite: check.rewrite,
                 reject: check.reject,
-                ..settled(item, id, pre.metering, &check.settlement)
+                ..settled(
+                    (item.resource, &item.bound),
+                    id,
+                    pre.metering,
+                    &check.settlement,
+                )
             }
         })
     }
@@ -280,7 +305,7 @@ impl AttachedRuntime for GuardrailAttached {
             return AttachedRun::not_invoked(item.resource);
         };
         match log.get(&plugin_id(id), hook) {
-            Some(facts) => settled(item, id, guard.metering, &facts),
+            Some(facts) => settled((item.resource, &item.bound), id, guard.metering, &facts),
             None => AttachedRun::not_invoked(item.resource),
         }
     }

@@ -1607,9 +1607,9 @@ dependencies = [
 
 [[package]]
 name = "constant_time_eq"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eb6feb175df65d0a3ccd3e73484e940d0ac664e8034f0519fd49a93db3071d9"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
 ]
@@ -2369,10 +2369,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "email_address"
-version = "0.2.9"
+name = "email-encoding"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e079f19b08ca6239f47f8ba8509c11cf3ea30095831f7fed61441475edd8c449"
+checksum = "9f690ae2169f2ceb3f45b28b6fcd8fa16839f2f5c8818546774b9425f5f71004"
+dependencies = [
+ "base64 0.23.1",
+ "memchr",
+]
+
+[[package]]
+name = "email_address"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21"
 dependencies = [
  "serde",
 ]
@@ -3697,6 +3707,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "lettre"
+version = "0.11.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f294f3d7cdb313e578acef7d7727d4e8d897e0fcd0d6d58c19959cec95073f19"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "email-encoding",
+ "email_address",
+ "fastrand",
+ "futures-io",
+ "futures-util",
+ "httpdate",
+ "idna",
+ "mime",
+ "nom 8.0.0",
+ "percent-encoding",
+ "quoted_printable",
+ "rustls",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "webpki-roots",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3803,6 +3840,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
@@ -3860,6 +3898,27 @@ dependencies = [
  "litellm-ports",
  "serde_json",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "litellm-infra-alerting"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "jiff",
+ "lettre",
+ "litellm-domain",
+ "litellm-infra-integrations-core",
+ "litellm-ports",
+ "litellm-util",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
  "url",
 ]
 
@@ -3932,6 +3991,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-guardrails-cloud"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "jiff",
+ "litellm-domain",
+ "litellm-infra-cloud-auth",
+ "litellm-infra-guardrails-core",
+ "litellm-ports",
+ "litellm-util",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "litellm-infra-guardrails-core"
 version = "0.1.0"
 dependencies = [
@@ -3953,6 +4030,7 @@ version = "0.1.0"
 dependencies = [
  "cel-interpreter",
  "cel-parser",
+ "fancy-regex 0.19.2",
  "futures-util",
  "litellm-domain",
  "litellm-infra-guardrails-core",
@@ -3960,9 +4038,11 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "serde_yaml",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "url",
 ]
 
@@ -3977,6 +4057,7 @@ dependencies = [
  "litellm-ports",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "url",
  "uuid",
 ]
@@ -4461,6 +4542,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "crc32c",
+ "futures-util",
  "hkdf 0.12.4",
  "http",
  "jiff",
@@ -4633,11 +4715,20 @@ dependencies = [
  "litellm-app",
  "litellm-domain",
  "litellm-infra-a2a",
+ "litellm-infra-alerting",
  "litellm-infra-cache-memory",
  "litellm-infra-catalog",
  "litellm-infra-cloud-auth",
+ "litellm-infra-guardrails-cloud",
+ "litellm-infra-guardrails-core",
+ "litellm-infra-guardrails-local",
+ "litellm-infra-guardrails-saas",
  "litellm-infra-http",
  "litellm-infra-identity",
+ "litellm-infra-integrations-core",
+ "litellm-infra-integrations-finops",
+ "litellm-infra-integrations-sinks",
+ "litellm-infra-integrations-tracing",
  "litellm-infra-license",
  "litellm-infra-postgres",
  "litellm-infra-prompt-sources",
@@ -4657,6 +4748,7 @@ dependencies = [
  "litellm-util",
  "rust_decimal",
  "serde",
+ "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -4684,6 +4776,7 @@ dependencies = [
  "bergshamra-keys",
  "bytes",
  "clap",
+ "crc32c",
  "ed25519-dalek 2.2.0",
  "flate2",
  "futures-util",
@@ -4699,10 +4792,12 @@ dependencies = [
  "litellm-app",
  "litellm-domain",
  "litellm-infra-a2a",
+ "litellm-infra-alerting",
  "litellm-infra-cache-memory",
  "litellm-infra-catalog",
  "litellm-infra-cloud-auth",
  "litellm-infra-documents",
+ "litellm-infra-guardrails-cloud",
  "litellm-infra-guardrails-core",
  "litellm-infra-guardrails-local",
  "litellm-infra-guardrails-saas",
@@ -5957,6 +6052,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "quoted_printable"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "478e0585659a122aa407eb7e3c0e1fa51b1d8a870038bd29f0cf4a8551eea972"
+
+[[package]]
 name = "r-efi"
 version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6073,9 +6174,9 @@ dependencies = [
 
 [[package]]
 name = "rangemap"
-version = "1.8.0"
+version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
+checksum = "f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08"
 
 [[package]]
 name = "rayon"
@@ -6537,6 +6638,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -8467,6 +8569,15 @@ name = "webpki-root-certs"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

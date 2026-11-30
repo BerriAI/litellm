@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO alert_state (alert_type, dedup_key, first_sent_at, last_sent_at, count)\n             VALUES ('budget_alerts', 'k1', now(), now(), 7)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "ebdb137e8946a1349e52c1710605a22e039c680ee0edb7edcfab712d047bf7ff"
+}

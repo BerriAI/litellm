@@ -846,6 +846,10 @@ impl CallEndpoint for ResponsesEndpoint {
             .and_then(|response| serde_json::from_value(response.clone()).ok())
     }
 
+    fn chunk_from_data(data: &str) -> Option<StreamEvent> {
+        serde_json::from_str(data).ok()
+    }
+
     fn output_item(chunk: &StreamEvent) -> Option<Value> {
         (chunk.kind == "response.output_item.done")
             .then(|| chunk.data.get("item").cloned())

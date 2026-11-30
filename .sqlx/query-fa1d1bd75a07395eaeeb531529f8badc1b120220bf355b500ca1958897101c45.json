@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT captured, ratio FROM spend_capture_checks",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "captured",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 1,
+        "name": "ratio",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "fa1d1bd75a07395eaeeb531529f8badc1b120220bf355b500ca1958897101c45"
+}

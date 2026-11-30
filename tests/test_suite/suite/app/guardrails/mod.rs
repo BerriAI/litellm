@@ -1,6 +1,9 @@
 pub(in crate::app) mod plugin;
+mod apply;
 mod billing;
 mod binder;
+mod mcp_hooks;
+mod model_caller;
 mod resolver;
 mod runner;
 mod stream;

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE integration_cursors SET cursor_seq = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "b18ee4b19f018278554ad330fe3735b3356ef6087fcddf321b7c892eda4fcf09"
+}

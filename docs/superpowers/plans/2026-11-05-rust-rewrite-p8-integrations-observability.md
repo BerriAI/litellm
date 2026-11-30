@@ -1102,6 +1102,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - **E-T43-3**：judge 驱动的模型调用上界尚未定义（Task 58、59 落地时定），目前 `Metering.units` 为空表示只有模型调用成本，附属 operation 的上界为零，模型调用作为独立请求按自身准入与结算计费。
 - **E-T43-4**：`TargetRef` 增加 `Guardrail`，计费明细的 `family` 暂用 `moderations`（`EndpointFamily` 没有 guardrail 家族，未新增以免牵动持久化与指标标签）。
 - **E-T43-6（用户裁定 A，2026-11-14，取代"命中时 post_call 不执行"的早先设想）**：响应缓存命中仍执行 `post_call`，缓存保存的是上游原始响应，命中必须重新执行 `post_call` 才能交付脱敏或检查后的响应。结算与其他调用一样依插件声明的事实（单元数、厂商是否被调用）：没有调用厂商的检查（本地驱动或被跳过）按未调用结算为零，调用了厂商的付费检查按实际单元数计费，缓存查找本身不计费。结算事实经 `PluginOutcome.settlement` 的新类型字段送达（`PluginSettlement { units, vendor: VendorCall }`，付费的插件每个 hook 都必须声明，免费插件为 `None`），插件链按 `(plugin, hook)` 记入 `SettlementLog`，`GuardrailAttached::plan` 冻结 `GuardrailDuring`、`GuardrailPost` 草案，`AttachedRuntime::settle` 在 `dispatch_attempt` 之后用声明替换未调用记录；流式中止按已结束检查的单元数（`StreamGuard::settlement`）结算。`post_call` 的上界取输出 token 上限乘 `GUARDRAIL_OUTPUT_CHARS_PER_TOKEN`（64，见保留问题 H-T43-1）。
+- **E-T43-7（流式守卫接线，协调者裁定）**：`StreamGuard` 由绑定器按实例的 `stream_policy` 与 `stream_scope` 构建，管道在 `begin_stream` 返回响应前检查开头的 chunk，提交点前的阻断以真实 HTTP 状态失败（设计 §8.20.6），持久化的 Responses 流保存守卫放行后的内容，`reversible` 在 token 映射存在前拒绝为 `InvalidInstance`，`during_call` 检查在驱动调用中被客户端断开打断时按未调用结算为零。`StreamGuard::settlements` 按 guardrail 给出已结束检查的单元数，经 `SettlementLog` 进入 `post_call` 结算。
 - **保留问题 H-T43-1**：`GUARDRAIL_OUTPUT_CHARS_PER_TOKEN`（post_call 上界的字符换算，当前 64）是工程取值，设计没有给出；取值过低会使实际单元数超过预占，过高会增大预占，需用户确认或改为配置项。
 - **E-T43-5（余项）**：实例 `price_override`、`logging_only` 消费者与结果表（Step 1 中 `logging_only::*`、`results::*` 与 `billing::streaming_checks_are_bounded_by_the_maximum_check_count`、`billing::response_cost_header_includes_in_spend_guardrail_cost`、`billing::llm_judge_call_bills_to_its_model_group_under_the_original_scope` 的完整版）。顺序影响：免费的 `pre_call` 先在插件链执行，计费的 `pre_call` 在准入后执行，二者的相对顺序不再是挂载顺序。
 
@@ -1120,6 +1121,20 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite api_http::apply_guardrail api_http::guardrails`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(api): apply_guardrail endpoint and guardrail management resources`。
+
+**实现期裁定（Task 44，协调方 2026-11-25，按推荐，设计 §8.20.7、§8.22.6 已回写）**
+
+- **E-T44-1（授权资源）**：按 `Integrations` 先例新增 `AdminResource::Guardrails`，取最窄解读：平台管理员和组织管理员可写（组织管理员只在本组织，不可读写全局行），只读角色按既有惯例（`platform_viewer` 读全部），团队及以下角色、`billing_admin` 无权。授权目标取自存储行的 `owner_org`，不取自请求。`guardrail-drivers` 清单对所有已登录调用者开放（设计"已登录"）。
+- **E-T44-2（apply 端点）**：`apply` 用推理认证（`authenticate_inference`，它要求 key 带 `inference`），再要求 key scope `guardrails:apply`，所以只带 `guardrails:apply` 而不带 `inference` 的 key 通不过认证，这是 fail closed 的取值。实例按主体组织可见性解析（`GuardrailResolver::resolve_named`，不可见、未获同意、被 license 跳过的实例与不存在的名字同为 404）。请求体 `deny_unknown_fields`，不能带凭证或 endpoint，`language`、`entities` 是实例设置，非空时 422（旧协议的请求级覆盖不保留）。`input_type = request` 而实例只有 `post_call`、`post_mcp_call` 时升级为响应检查，实例没有对应方向的模式时 422。MCP 模式以 MCP 输入或输出执行（`server = guardrail_apply`，`tool` 为实例名）。限流经 `AdmissionShape::OWNED_READ`（无价格驱动，只计 rpm），有价格驱动经新增的 `AdmissionShape::GUARDRAIL_APPLY` 作为单个 Primary 操作预占与结算（`ResourceRef::Guardrail`，沿用 `GuardrailAttached` 的上界与结算规则，`in_spend` 决定 Billable 或 MeteredOnly）。不经 Router。Block 返回 Task 42 的错误，`Route` 结果按 fail closed 处理。
+- **E-T44-3（管理面）**：实例 CRUD 以 `If-Match` 乐观并发，PATCH 即更新（不提供 PUT，语义重合）。平台管理员创建的实例直接 `active`，组织管理员创建的进入 `pending_review`，数据面只解析 `active`；非平台写者改动 `driver`、`params` 或 `credential_id` 时实例回到 `pending_review`，其余字段不重审。批准与驳回只由平台管理员执行（`guardrails:review` key scope 不存在，需要新增 `KeyScope`，未做）。写入前校验：驱动已注册、模式属于驱动支持集合、失败策略、扫描范围、流式策略、驱动自己的 `validate`、凭证经 `IntegrationSecrets::authorize` 绑定到实例范围与 endpoint，`allow_insecure_http` 只允许平台管理员写全局实例（E-T45-1 的写路径部分），驱动自带的 license 特性经 `check_write`。每次写入同事务写审计并 `bump` 实例所属范围的配置修订（挂载同时 `bump` 被挂载实体所属组织）。
+- **E-T44-4（挂载）**：`GET/PUT /guardrails/{id}/mounts` 整体替换挂载集合，组织的实例只能挂在本组织的实体上（实体所属组织读自存储行），全局实例可挂任意存在的实体。团队、项目、key 三类挂载属 `scoped_guardrails`，按 `check_write` 的四类写入矩阵：无 license 时创建与扩大被拒，收窄与删除放行。
+- **E-T44-5（test 端点）**：`POST /guardrails/test` 对实例草稿执行一次，需与实例写入同样的授权与校验，不经准入、不计费、不落库、模型调用一律拒绝（`RefusingModels`），返回 verdict、原因、改写后的文本、检测摘要与耗时。
+- **E-T44-6（未做，登记为欠账）**：`content-filter-lists` 全部路由（CRUD、`/validate`、内置类别只读查询）与 `guardrail-usage`（overview、`/{id}`、logs，来自 `guardrail_rollups` 与 `guardrail_results`）未建，`guardrail_results` 的写入方（E-T43-5 余项）尚不存在，用量接口没有数据来源；`guardrails/test` 的 CEL 编译期 cost 估算未接入（cel 驱动在 `infra-guardrails-local`，app 层无依赖）；创建的 `Idempotency-Key` 未做（名字唯一约束使重试得到 409）；`price_override`、`in_spend`、`logging_only` 三列无运行时读取方，管理接口不接受（`in_spend` 经 `params.in_spend`）；`guardrail-drivers` 不含配置 schema 与 `decision_model_providers` 的实际内容（decision_model 已 deferred，列表恒空）；`policies*` 归 P9。
+- **E-T44-7（content-filter-lists 与 guardrail-usage，协调方 2026-11-25，按推荐，设计 §8.22.6 已回写）**：上传文件只收 JSON（`blocked_words` 为 `{"blocked_words":[{keyword, action BLOCK|MASK, description?}]}`，`category` 经内置目录同一解析器校验），不引入 YAML 依赖，因为内容过滤驱动只加载 JSON；单文件上限 1 MB，条目上限 10000，校验错误不回显调用者取值。文件名不做唯一约束（需要改 DDL，当前没有按名引用的读取方），以 id 标识。列表只返回调用者可见组织的行，平台管理员的列表只含全局文件（与 guardrail 列表一致），按 id 读取遵循 `readable(owner_org)`。内置类别、模板与 major_airlines 对任一能读 guardrail 的调用者开放，只读，名字只在内嵌表里精确匹配，不触碰文件系统。`guardrail-usage` 只覆盖 `subject_kind = 'guardrail'`（policy 用量归 P9），按调用者可读组织收窄，平台读者看全部；窗口默认最近 30 天（UTC），给出两端时须有序且不超过 366 天；日志用 `(created_at, request_id, guardrail_id, mode)` 键集游标。`guardrail_results` 与 `guardrail_rollups` 仍无写入方（等 `guardrail_logging` 内置消费者），所以这些接口在消费者建成前返回空。E-T44-6 中仍欠：`test` 的 CEL cost 估算、`Idempotency-Key`、`guardrails:review` scope。
+
+- **E-T44-8（guardrail 用量写入，协调方 2026-11-26，按推荐，设计 §8.22.6 已回写）**：`guardrail_results` 与 `guardrail_rollups` 现有写入方。请求结束后由 `BoundGuardrails` 的 Drop 在后台经 `GuardrailVerdictWriter` 写 `guardrail_verdict` 行到 `event_outbox`（非事务、尽力而为，失败计入 `guardrail_verdict` / `PermanentEvent` 并 WARN，请求不受影响），`guardrail_logging` 内置消费者经 `GuardrailResultSink` 在一个事务内写结果行与 rollup，重投不重复累加。5 个变异（丢 sources、不计失败指标、重投非幂等、Drop 不写、模式写错）均由具名测试杀死。欠账：流式 guard 的结果不记录；`logging_only` 内容检查消费者未建；`guardrail_results.cost` 仍为 0。
+
+- **E-T44-9（E-T44-6 三项欠账的处理，协调方 2026-11-28，按推荐，设计 §8.22.6 与路由表已回写）**：① 创建的 `Idempotency-Key` 已做，沿用集成的做法：`GuardrailAdminRepo::create_audited` 增加 `idem` 参数并返回 `GuardrailCreateOutcome`，`idempotency_keys` 的记录在创建事务内占位（`take_slot` 与集成共用），同一请求重放返回 200 与 `idempotent-replayed: true` 且不写任何行，同一键配不同请求体返回 409 `idempotency`，空键或不可见字符的键返回 422，重放前仍要求调用者对该行有管理权限。请求摘要含 `op=guardrail.create`，不会与集成的摘要相撞，无 DDL 变更；② `guardrails:review` scope 已建：`KeyScope::GuardrailsReview` 与 `Action::ReviewGuardrail`，批准与驳回对 key 与 external 调用者要求该 scope（不再由 `admin:write` 顶替），同时仍要求 `platform_admin` 角色（scope 与角色取交集，deny by default），JWT 的 `scopes` claim 不得携带它（与 `guardrails:apply` 一致）；③ `guardrails/test` 的 CEL cost 估算 **已由合并后的代码覆盖（协调方 2026-11-28 合并 Track A 后复核，按推荐）**：估算器是 domain 的 `check_program`（`PolicyCelRunner` 只求值策略条件，与估算无关，原依赖判断有误），`test` 先经 `check` 调驱动 `validate`，`cel_rule` 的 `validate` 已按实例 `max_cost`（上限 10^7）拒绝超限草稿，返回 422 且字段为 `program`。`api_http::guardrails` 的 `test_endpoint_refuses_a_cel_draft_over_the_cost_limit_and_runs_a_cheap_one` 钉住这一点。估算值与上限的数字不进 422 响应体（管理面错误只带固定码与字段路径，不透传驱动的 `reason`），这一点保持不做。
 
 ### Task 45: webhook guardrail 与协议族（generic_guardrail_api、deepkeep、qostodian_nexus、reco、wingback，§8.20.9）
 
@@ -1213,6 +1228,10 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::content_filter e2e::p8_stream_rows`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): content filter driver with banned keywords preset and blocked end users`。
 
+- **E-T48-1**：内容过滤与参考实现的四处偏差（均为用户裁定，已回写设计 §8.20.10 末尾）：类别例外短语按类别生效；类别关键词 MASK 遮蔽全部命中的关键词；条件与短语命中逐个评估、任一 BLOCK 即拦截；无法编译的配置在保存时拒绝而不是跳过。`FRAMEWORK_PARAMS` 增加 `stream_holdback_chars` 与 `sampling_rate`（框架自己读取这两个参数，驱动的配置解析必须放行）。
+- **E-T48-2**：预设机制（回写设计 §8.20.10 末尾）：manifest 新增可选 `preset_of`，预设有自己的注册名与 `license_feature`，不连带被指向的驱动；`banned_keywords` 是 `litellm_content_filter` 的预设（`BannedKeywordsDriver`，400 "Keyword banned"，`ent_guardrail.banned_keywords` 为 BlockRequest）。`image_model` 在 validate 阶段以 `ConfigError::Rejected` 拒绝（多模态契约不存在，延后）。工具调用参数的键与数字、MCP 载荷在驱动里扫描，命中 BLOCK 或需要 MASK 都拦截。`logging_only`、`request_overridable`、竞争对手 `escalate` 设计未覆盖，不做。
+
+
 ### Task 49: `prompt_injection_heuristic` 与 `sensitive_data_routing`（附录 A.3.3 proxy hooks 映射、§8.20.10 新增驱动）
 
 **Files:**
@@ -1247,7 +1266,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 
 **Files:**
 - Create: `crates/infra-guardrails-cloud/src/{model_armor.rs, google_text.rs, purview.rs, agent365.rs}`；Modify: guardrail manifest
-- Test: `tests/test_suite/suite/infra_guardrails/cloud_b.rs`
+- Test: `tests/test_suite/suite/infra_guardrails/cloud_c.rs`
 
 **Interfaces:**
 - Produces：`ModelArmorDriver`（`sanitizeUserPrompt` 与 `sanitizeModelResponse`，template_id、project_id、location，pre、dur、post、preM、durM、log，+S，Block 或以 `sanitizedText` 替换，**实现 `fail_on_error` 语义映射到 `on_error`**）、`GoogleTextModerationDriver`（during，Cloud Natural Language `moderateText`，每类别置信度阈值默认 0.8，任一超过即 Block，门控 `ent_guardrail.google_text_moderation`，跳过非对话类调用）、`MicrosoftPurviewDriver`（pre、post、log，+S，Graph `processContent` 与 `protectionScopes/compute`，Entra token，DLP Block 或仅审计）、`Agent365Driver`（preM，Entra OBO token，待执行的 MCP 工具调用 Block）。
@@ -1257,6 +1276,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::cloud_b`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): model armor, google moderation, purview and agent 365 drivers`。
+
+- **E-T51-1（实现期裁定，已回写设计 §8.20.5 末尾）**：`agent_365` 不实现（厂商公开文档没有评估端点、scope 与请求应答 JSON，只有参考实现一份，OBO 还需要调用方入站 token），其测试 `agent365_obo_token_comes_from_cloud_auth_and_is_never_logged` 随之不做，条目留在下方推迟表。`model_armor` 的替换文本来自 `sdpFilterResult.deidentifyResult.data.text`（厂商没有 `sanitizedText`），`fail_on_error` 不是驱动的键（框架 `on_error`），`log` 模式随 `logging_only` 保留项不声明。Purview 评估配置里的一个 Entra 用户（`user_object_id`）。测试文件用 `cloud_c.rs`（`cloud_b.rs` 已被 Task 50 占用）。
 
 ### Task 52: HTTP 厂商批 S1（aporia、dynamoai、lakera、lakera_v2、pangea、lasso、pillar、grayswan）
 
@@ -1273,6 +1294,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::saas_s1`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): aporia, dynamoai, lakera, pangea, lasso, pillar and grayswan drivers`。
 
+- **E-T52-1（实现期裁定，已回写设计 §8.20.5 末尾）**：只实现有可用公开文档的驱动：`aporia`、`dynamoai`、`lakera_v2`、`grayswan`。`lakera`（旧 `/v1/prompt_injection`，文档页 404、厂商标记 deprecated）、`lasso`、`pillar`（文档在登录墙后，线格式只有参考实现一份）不实现，进入下方推迟表，`pangea` 早已在表中；`pillar_fallback_on_error_maps_to_on_error` 随 pillar 不做。`lakera_v2` 只做 block 与 monitor，不做 mask（`payload` 偏移单位未核实）。`aporia` 的 `modify`/`rephrase` 只在 post_call 的单文本响应上应用，其余失败关闭；`dynamoai` 的 Sanitize 与 Redact 失败关闭（改写文本的形状不在公开页）。本批及后续的原生 HTTP 驱动共用 `infra-guardrails-core` 的 `native` 模块。
+
 ### Task 53: HTTP 厂商批 S2（zscaler_ai_guard、javelin、enkryptai、promptguard、xecguard、prompt_security、qualifire、ovalix）
 
 **Files:**
@@ -1287,6 +1310,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::saas_s2`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): zscaler, javelin, enkrypt, promptguard, xecguard, prompt security, qualifire and ovalix drivers`。
+
+- **E-T53-1（实现期裁定，已回写设计 §8.20.5 末尾）**：只实现 `promptguard`、`qualifire`、`enkryptai`（有可用公开文档）。`zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix` 不实现，进入下方推迟表，对应的 `prompt_security_file_and_image_inputs_are_sent_only_with_the_images_category`、`xecguard_grounding_documents_are_inspected_positions_only`、`javelin_checks_only_the_last_user_message`、`ovalix_checkpoint_ids_are_required_config` 随之不做；`qualifire_monitor_mode_never_blocks` 已做，tool 选择检查不做（见设计）。enkryptai 用 `guardrail/detect`（`X-Enkrypt-Mode`），不用已 deprecated 的 `policy/detect`。测试文件用 `saas_s2.rs`。
 
 ### Task 54: HTTP 厂商批 S3（onyx、akto、vigil_guard、repelloai、singulr、straiker、alice、airia）
 
@@ -1303,6 +1328,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::saas_s3`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): onyx, akto, vigil, repello, singulr, straiker, alice and airia drivers`。
 
+- **E-T54-1（实现期裁定，已回写设计 §8.20.5 末尾）**：只实现 `akto` 与 `repelloai`（有可用公开厂商文档）。`onyx`（只有合作方文档）、`vigil_guard`、`singulr`、`straiker`、`airia` 不实现，进入下方推迟表（`alice` 早已在表中）；`onyx_key_in_url_path_never_appears_in_logs_errors_or_spans`（Review Focus 1）、`vigil_unreachable_fallback_maps_to_on_unreachable`、`straiker_detect_mode_only_records` 随之不做，onyx 恢复实现时 URL 密钥脱敏测试必须带上。`akto` 的 human_approval 不轮询，按拒绝处理。测试文件用 `saas_s3.rs`。
+
 ### Task 55: HTTP 厂商批 S4（复杂鉴权与流式参数：noma、noma_v2、crowdstrike_aidr、hiddenlayer、cisco_ai_defense、panw_prisma_airs）
 
 **Files:**
@@ -1318,6 +1345,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::saas_s4`，期望 PASS。
 - [ ] **Step 5: 提交**（每驱动一个提交）`feat(guardrails): noma, crowdstrike, hiddenlayer, cisco and panw drivers`。
+
+- **E-T55-1（实现期裁定，已回写设计 §8.20.5 末尾）**：只实现 `cisco_ai_defense` 与 `panw_prisma_airs`（有可用公开厂商文档）。`noma`、`noma_v2`（文档在登录墙后）、`hiddenlayer`（判定只在响应头 `hl-runtime-action`，完整 schema 在要登录的门户里）不实现，`crowdstrike_aidr` 早已推迟；`noma_v2_declares_no_postm_log_or_rt_modes`、`noma_v2_block_failures_true_blocks_on_scan_failure`、`hiddenlayer_token_is_cached_and_refreshed` 随之不做。Task 55b（`aim`、`cato_networks`）整体不实现：两家都没有厂商自己的 `/fw/v1/analyze` 与 WebSocket 文档，WebSocket 没有任何文档，也就不需要 `ws_stream`。以上进入下方推迟表。测试文件用 `saas_s4.rs`。
 
 ### Task 55b: WebSocket 流式厂商（aim、cato_networks）
 
@@ -1351,6 +1380,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::selfhosted`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): presidio with reversible masking, guardrails ai, ibm, llm guard and rubrik drivers`。
 
+- **E-T56-1（实现期裁定，已回写设计 §8.20.5 末尾）**：实现 `presidio`、`guardrails_ai`、`ibm_guardrails`、`llm_guard`（有厂商 OpenAPI 或服务端源码）。`rubrik` 不实现（没有厂商文档，拦截靠对比应答差异推断），`rubrik_guardrail_and_log_preset_do_not_share_state` 随之不做，进入下方推迟表。presidio 不做可逆脱敏与流式（`output_parse_pii`、`presidio_reversible_tokens_roundtrip_across_request_and_stream_response`、`presidio_output_masking_only_when_apply_to_output` 不做：输出遮蔽由 post_call 挂载表达，可逆脱敏留给后续），`presidio_chunks_large_inputs_with_bounded_concurrency` 改为按 `max_chunk_chars` 切块、`max_calls_per_request` 约束的顺序调用（`a_failed_presidio_check_is_forced_closed_only_when_an_entity_blocks` 覆盖强制关闭）；`llm_guard_three_modes_map_to_mounts` 由驱动声明的 pre、post、during 三个模式承担。测试文件用 `saas_s5.rs`。
+
 ### Task 57: 改写与压缩驱动（headroom、compresr、typesafe、llm_shield_proxy）
 
 **Files:**
@@ -1365,6 +1396,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::rewrite`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): headroom, compresr, typesafe and llm shield rewrite drivers`。
+
+- **E-T57-1（实现期裁定，已回写设计 §8.20.5 末尾）**：实现 `compresr`、`typesafe`、`headroom` 的压缩与置空（有公开厂商文档），放在 `infra-guardrails-saas`（不另建 `infra-guardrails-rewrite`）。改写只缩短不增长，所以 pre_call 阶段执行即可，冻结前执行、rebound、402 三个测试不做；向请求追加 retrieve 工具定义（headroom ccr 与 `/v1/retrieve`、`compresr_retrieve`）需要 `GuardrailEdits` 的受限追加入口、`adds_tools` 声明与冻结前改写阶段，以及响应侧 agentic loop（拦截模型对 retrieve 的调用、向厂商取回原文并续跑，协调方 2026-11-28 复核后保持 named deferral），现有管线都没有，列为 **deferred: needs response-side agentic loop**，`only_declared_drivers_may_add_tool_definitions`、`retrieve_tool_call_roundtrips_through_the_vendor` 随之不做。`llm_shield_proxy` 不实现（没有厂商线格式文档），`llm_shield_rehydrates_stream_tokens_across_chunks` 随之不做，进入下方推迟表。测试文件用 `saas_s6.rs`。
 
 ### Task 58: LLM 型驱动 A（llm_as_a_judge、decision_model、llama_guard）
 
@@ -1382,6 +1415,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::llm_a`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): llm judge, decision model and llama guard drivers on attached operations`。
 
+- **E-T58-1（实现期裁定，已回写设计 §8.20.5 末尾，Task 58 至 60 共用）**：Task 58 实现 `llm_as_a_judge` 与 `llama_guard`，放在 `infra-guardrails-local`（不建 `infra-guardrails-llm`）。`decision_model` 不实现（要经 Router `adecisions`，`ModelCaller` 只有对话调用），其 `decision_model_checks_apply_per_threshold_and_action` 不做，进入推迟表，列为deferred（是否给 `ModelCaller` 增加 decisions 调用）；`fallback_between_deployments_does_not_repeat_the_judge_call`（D9）由 Task 43 的附属 operation 机制覆盖，驱动测试不重复；`judge_call_is_an_attached_operation_under_the_original_scope`、`judge_call_respects_hard_budget_and_returns_402_not_a_silent_pass` 属于 app 层，驱动层只断言 `Rejected` 是 `Error`、`metering` 无单位且 `in_spend`。测试文件用 `llm_a.rs`。
+
 ### Task 59: LLM 型驱动 B（semantic_guard、openai_moderation）
 
 **Files:**
@@ -1397,6 +1432,10 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::llm_b`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): semantic guard and openai moderation drivers`。
 
+- **E-T59-1（实现期裁定）**：Task 59 只实现 `openai_moderation` 与企业预设 `openai_moderations`（`preset_of`，403，门控 `ent_guardrail.openai_moderation`），放在 `infra-guardrails-saas`。`semantic_guard` 不实现（要经 `ModelCaller` 调 embedding，该调用不存在），其 `semantic_*` 测试不做，进入推迟表，保留项（是否给 `ModelCaller` 增加 embedding 调用）；`moderation_call_via_deployment_goes_through_admission` 不做（引用网关 deployment 不实现）。测试文件用 `saas_s7.rs`（与 Task 60 共用）。
+- **E-T59-2（协调方 2026-11-28，合并 Track A 后，按推荐）**：`semantic_guard` 落地在 `infra-guardrails-local`（与 `llm_as_a_judge` 同样只经请求的 `ModelCaller`，无厂商端点）。`ModelCaller` 增加 `embed(group, inputs)`，默认实现失败关闭（`Unavailable`），`RequestCaller` 经 `CallPipeline::<EmbeddingsEndpoint>::run_internal` 实现，所以 embedding 同样走准入、限流、路由与计费，origin 为 `system` 的子操作。驱动配置为 `embedding_model`、`similarity_threshold`（默认 0.75）、`route_templates`（内置 `prompt_injection`、`sql_injection`，取自参考实现模板，数据在 `crates/infra-guardrails-local/data/semantic_routes/`）、`custom_routes`、`on_flagged_action = block | flag`（参考实现的 `passthrough` 不提供）。匹配规则是网关自己的（厂商无文档）：一条路由取其最接近的 utterance 的余弦相似度，达到该路由阈值才算命中，命中的路由里取最高者；utterance 与文本放在同一次 embedding 调用里，所以向量总来自实例所指的模型，不跨组缓存。向量数量不对、零向量、维度不一致、非有限值都是失败关闭。已知缺口：`RequestCaller::embed` 的管线路径没有 rig 级测试（驱动逻辑由 `infra_guardrails::semantic_guard` 覆盖），留给 Task 72 的 e2e。
+- **E-T58-2（decision_model，Track B 2026-11-29，按推荐）**：`ModelCaller` 增加 `decide(group, text, questions)`（默认失败关闭），返回按提问顺序的 `Option<f64>` 概率，不是 predicate、缺失、越界或名字对不上的回答为 `None`。`RequestCaller` 经 `CallPipeline::<DecisionsEndpoint>::run_internal` 实现，`single_attempt = true`（参考实现 `num_retries=0`、无 fallback），origin 为 `system` 的子操作，所以走准入、限流、路由与计费。驱动 `decision_model` 在 `infra-guardrails-local`，模式 pre、during、post，声明 `metering`。配置键 `decision_model`、`checks[{name, instructions, threshold 默认 0.7, action block|log}]`（1 到 128 个，名字唯一且限标签字符集）、`chunk_chars`（默认 24000）、`max_concurrent_decision_calls`（默认 8，按实例限制同时在途调用）。与参考实现的差异：不提供 `unreachable_fallback = fail_open`（未知键被拒），调用失败返回驱动失败并由实例自己的 `on_unreachable` 与 `on_error` 决定，缺答案的 block 检查一律阻断；`max_input_chars` 是框架在驱动之前的输入上界，所以分块大小用 `chunk_chars`；流式的采样与"只在结尾评分"由框架的 `stream_policy` 与 `sampling_rate` 提供，驱动不再有 `streaming_*` 键。文本为非空白的 texts 加 `名字(参数)` 形式的工具调用（去重），分块重叠 `min(2000, chunk_chars/4)`，每块一次调用，某个 block 检查命中后不再处理后面的文本；部分块失败而没有 block 命中时整体失败。命中的 block 为 400 "Violated decision model guardrail policy"，类别是命中的 block 检查名。测试：`infra_guardrails::decision_model::*`（脚本化 decisions 调用方）与 `app::guardrails::model_caller::{an_embedding_call_is_a_billed_child_and_returns_one_vector_per_input, an_embedding_reply_with_a_missing_vector_is_a_failure_not_a_short_answer, a_decisions_call_is_a_billed_child_and_answers_each_question_by_name}`（rig 级，补上 E-T59-2 记录的 `RequestCaller::embed` 缺口）。
+
 ### Task 60: conduct 驱动与契约测试（§8.20.10 conduct 行，路线图 conduct 契约退出条目，OD-8）
 
 **Files:**
@@ -1411,6 +1450,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::conduct`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): conduct json-rpc driver with envelope failure contract tests`。
+
+- **E-T60-1（实现期裁定）**：`ConductDriver` 已实现（pre_call、pre_mcp_call）；夹具是 `tests/test_suite/fixtures/guardrails/conduct/SOURCE.toml`（只记来源、版本、读取日期与偏离，行号待 live 捕获时钉死），用 `FakeGuardrailVendor` 脚本化 JSON-RPC 应答，不另建 `FakeConductGateway` 与 `envelopes.toml`（判定词表在测试里表驱动），`live::conduct::capture_against_real_sdk` 需要真实凭证不做；`conduct::mcp_action_check_uses_guard_check` 与 `fail_open_configuration_logs_failed_open_and_counts` 分别由 `conduct_checks_mcp_actions_with_guard_check_and_skips_responses_and_results` 与框架层的 `on_unreachable` 用例覆盖。测试文件用 `saas_s7.rs`。
 
 ### Task 61: Realtime 转写挂点、MCP 三模式交接与 P7 归属登记（§8.20.2 realtime 与 MCP 列）
 
@@ -1428,6 +1469,10 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `cargo test --profile release-fast --test test_suite app::guardrails::realtime app::guardrails::mcp xtask::guardrail_manifest`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): realtime transcription check, mcp guardrail runner and p7 ownership entries`。
 
+- **E-T61-1（实现期裁定，已回写设计 §8.20.5 末尾）**：本任务只交付名称对账（`not_implemented.toml` 与 `guardrail_manifest.rs` 的三个测试，`all_sixty_four_registered_names_are_accounted_for` 的实际名称是 `every_legacy_guardrail_name_is_accounted_for`）。`GuardrailTranscriptionCheck` 需要改 P4 的 `TranscriptionCheck` 契约与会话引擎的时序（trait 现在不带转写文本，引擎在 audio committed 时就调用它），`GuardrailMcpHooks` 需要 P7 的 `McpCallHooks`（本分支没有），两者列为 deferred；`realtime::*`、`mcp::*` 的八个测试随之不做。
+- **E-T61-2（GuardrailTranscriptionCheck，Track B 2026-11-27，按推荐，已回写设计 §8.20.5 末尾）**：转写检查已落地，引擎在转写完成后才发 `response.create`，运行 `RealtimeInputTranscription` 模式的护栏集（`runner.rs` 的 `may_modify` 含该模式）。失败关闭：编辑请求、计量型驱动、转写未到达都拒绝，拒绝时发 `error{type: guardrail_violation, code: content_policy_violation}` 且不发 `response.create`。未做：`on_violation`、`end_session_after_n_fails`、模型播报 `realtime_violation_message`、`response.*.delta` 的 `post_call`。因此上面 Step 1 的 `blocked_transcription_sends_error_and_closes_per_on_violation`、`end_session_after_n_fails_counts_consecutive_violations`、`delta_post_call_check_is_off_by_default`、`violation_message_is_spoken_only_for_non_transcription_sessions` 不做。实际测试：`app::session::realtime::a_refused_or_missing_transcription_never_starts_a_response` 与 `app::guardrails::binder::guardrails_not_mounted_for_the_transcription_mode_neither_hold_nor_refuse_a_session` 等。
+- **E-T61-3（GuardrailMcpHooks，Track B 2026-11-29，按推荐）**：`app::guardrails::mcp_hooks::GuardrailMcpHooks`（`binder` 加 `snapshot`）实现 P7 的 `McpCallHooks`。`freeze` 是同步的而解析要 await（策略附件来自库），所以冻结对象在第一次钩子调用时解析一次并记住（`OnceCell`），之后同一调用内不再变；解析复用 `resolve_standalone`（与转写检查同一条路径，无请求体、无 requested、无 tags），按实例声明的模式取 `pre_mcp_call`、`during_mcp_call`、`post_mcp_call`，策略流水线托管的实例不在此运行。输入：参数的每个字符串叶子为 `TextRef`（JSON pointer 路径），`mcp` 带服务器 id 与工具名；结果只取 `content[*].text`、`content[*].resource.text` 与 `structuredContent` 的叶子，`image`、`audio` 等内容列入 `unscannable`（框架默认失败关闭）。失败一律拒绝：解析失败（含强制实例缺同意）、实例无效、计量型或可还原型驱动（MCP 调用没有可结算的 operation 与可还原的响应）、检查失败、编辑落不到载荷上。Flag 不丢弃其他护栏算出的编辑（运行器的最终编辑原样应用）。pre 的编辑返回 `Rewrite`，post 的编辑返回 `Replace`，during 的阻断返回 `Abort`，编辑被忽略。`model_group` 位置放服务器 id 的占位，模型型驱动在 MCP 路径上用拒绝一切的 `ModelCaller`（没有请求可记账）。描述扫描：`pre_mcp_call` 且实例参数 `scan_descriptions = true` 的实例，只用与服务器同属主（全局服务器用全局实例，组织服务器用该组织自有实例）的实例，不涉及调用方数据所以不需要同意；对每个工具的描述与 schema 里的 `description` 字符串检查，阻断为 `Block`，只改描述的编辑为 `Redact`，落在 schema 文本上的编辑无法表达所以按阻断；`description_scan_version` 取快照 generation，没有扫描实例时为 `None`。已知限制与欠账：本分支 `startup.rs` 没有 MCP 网关装配，所以没有 `NoMcpHooks` 可替换，装配随 P7 服务端接线；MCP 路径没有 `RequestId`，所以不写 `guardrail_verdict` 行，只有指标；`scan_descriptions` 是新的框架参数（`FRAMEWORK_PARAMS` 未改，驱动配置解析会拒绝该键，需要并入 `FRAMEWORK_PARAMS` 后才可用于带严格配置的驱动，登记欠账）；`-32001`/403 的映射在 P7 管线（`guardrail_refusal`）里，钩子只给出拒绝原因。测试：`app::guardrails::mcp_hooks::*`。
+
 ---
 
 ## Part F：告警（§8.22）
@@ -1442,13 +1487,15 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 
 **Interfaces:**
 - Consumes：Task 12、13。
-- Produces：`trait InternalConsumer: Send + Sync { fn name(&self) -> &'static str; fn consumes(&self) -> &'static [EventKind]; fn handle<'a>(&'a self, batch: &'a [IntegrationEvent]) -> BoxFuture<'a, Result<(), DeliveryError>>; }`，`DeliveryWorker` 以同一套游标、租约、续约与重试机制运行它（`integrations` 表里以 `kind = 'internal'`、`config = {"consumer": name}` 的一行表示，由 Task 70 在启动时按名称幂等 upsert，游标 id 取名称的确定性 UUIDv5）。**`alert_router` 与 `guardrail_logging` 是仅有的两个内置消费者**（P9 的 `shadow_eval` 之后加入），不可被 `x-litellm-disable-integrations` 禁用（Task 16b），不受目的地级授权门控。
+- Produces：`trait InternalConsumer: Send + Sync { fn name(&self) -> &'static str; fn consumes(&self) -> &'static [EventKind]; fn handle<'a>(&'a self, batch: &'a [IntegrationEvent]) -> BoxFuture<'a, Result<(), DeliveryError>>; }`，`DeliveryWorker` 以同一套游标、租约、续约与重试机制运行它（`integrations` 表里以 `kind = 'internal'`、`config = {"consumer": name}` 的一行表示，由 Task 70 在启动时按名称幂等 upsert，游标 id 取名称的确定性 UUIDv5）。**`alert_router` 与 `guardrail_logging` 是仅有的两个内置消费者**（P9 的 `shadow_eval` 之后加入），不可被 `x-litellm-disable-integrations` 禁用（Task 16b），不受目的地级授权门控，也不受请求级 `no_log` 与禁用集约束（用户决定 2026-11-16，设计 §8.19.5 旁注）：请求控制的过滤只在外部目的地的 `assemble` 路径，`InternalConsumer` 的批次不经 `left_out_of`。正文掩码（`mask_input`、`mask_output`）对内置消费者同样生效（用户决定 2026-11-16）：`InternalConsumer` 的批次经 `masked`，fail closed（掩码状态无法确认时不交付正文），所以 `left_out_of` 不作用于内置消费者而 `masked` 作用于所有消费者。
 
-- [ ] **Step 1: 写失败测试**（真实 PG）：`internal_consumer::runs_with_the_same_lease_and_cursor_rules_as_destinations`、`internal_consumer::failure_retries_with_backoff_and_does_not_advance`、`internal_consumer::cannot_be_disabled_by_request_header`、`internal_consumer::upsert_by_name_is_idempotent_across_two_instances`、`internal_consumer::consumes_filter_limits_the_event_kinds_it_sees`。
+- [ ] **Step 1: 写失败测试**（真实 PG）：`internal_consumer::runs_with_the_same_lease_and_cursor_rules_as_destinations`、`internal_consumer::failure_retries_with_backoff_and_does_not_advance`、`internal_consumer::cannot_be_disabled_by_request_header`、`internal_consumer::sees_events_whose_request_asked_no_log_or_named_it_in_the_disable_set`（与外部目的地对照：同一事件外部目的地被过滤、内部消费者收到）、`internal_consumer::sees_only_masked_content_when_the_request_masks_input_or_output`（与未掩码请求对照，掩码状态不可确认时不交付正文）、`internal_consumer::upsert_by_name_is_idempotent_across_two_instances`、`internal_consumer::consumes_filter_limits_the_event_kinds_it_sees`。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite app::internal_consumer`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(integrations): internal consumers on the shared cursor mechanism`。
+
+- **E-T62-1**：实现形态回写设计 §8.19.3：`IntegrationKind::Internal`（manifest 无 crate 与 driver 的 core 类别）、`DeliveryServices.internal`、`ensure_internal_consumer` 与 `internal_consumer_id`、管理 API 不暴露、批次经 `Reach`（内置消费者不经 `delivers_to` 与 `left_out_of`，经 `masked_or_withheld`）。事件日志读取在本阶段不附带正文（正文由后续任务接入），所以掩码测试用包装的 `EventLogRepo` 把正文挂到读出的事件上。
 
 ### Task 62b: `AlertRouter` 与 `ChannelSender`（§8.22.1、§8.22.3 路由与去重静默摘要）
 
@@ -1481,6 +1528,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 先提交 DDL（`chore(db): add alert recipients`），再实现。**
 - [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite infra_alerting::basic app::alerting::invitation`，并复跑 P6 `app::identity::onboarding`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(alerting): slack, teams, signed webhook and smtp channels with invitation delivery`。
+
+- **E-T63-1**：依赖裁定（用户常设裁定，按推荐）：SMTP 使用 `lettre`，固定到一个确切的稳定版本（不得是 alpha、beta、rc、pre），只开 rustls 相关特性，不启用默认的 native-tls；加入根 `Cargo.toml` 的 workspace 依赖并经 `xtask deps` 记录，版本与特性在实现提交的正文里写明理由。新 crate `infra-alerting` 承载 Slack、Teams、webhook、SMTP 渠道。
 
 ### Task 64: 受控渠道与事件邮件设置（PagerDuty、SendGrid、Resend、`email_event_settings`，§8.22.3、§8.22.5，D16）
 
@@ -1612,6 +1661,10 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite server::p8_wiring`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(server): wire p8 jobs, delivery loops, guardrail binder and invitation delivery`。
 
+- **E-T70-1（实现裁定，协调方 2026-11-24，按推荐）**：装配分两段，`p8_wiring::core` 在 identity 之前（凭证打开器、`EgressFactory`、`PgAlerts`、邀请邮件发送器），`p8_wiring::build` 在 identity 之后；`PipelineServices.guardrails` 用 `SnapshotGuardrailBinder`（计划原文的 `DbGuardrailBinder` 不存在，快照就是真源）。护栏凭证绑定补在 `GuardrailRunner`（`InstanceSecrets`），设计 §8.20.5 已回写。`SettlementObserver`（ports）接 `AdmissionService::settle`，连续 `Persistence` 失败交 `SettlementFailureCounter`，就绪探针失败按 `pool_failure_class` 分类喂 `AlertSidecar`。`ChannelSender` 同时是 `ChannelTester`。`alert_pipeline_watchdog` 作为选主任务（30 s）。检测器周期与阈值启动时读 `alert_detector_settings` 的平台行，改动在下次启动生效。
+- **E-T70-2（deferred，写依赖）**：`ExportRunner` 固定 503（依赖跨实例触发）；`notify_recovery = true` 被拒（依赖 `HealthView` 恢复通知）；`SpendCaptureCheck` 空 provider（依赖账单凭证配置段）；`guardrail_logging` 内置消费者不存在；护栏路由已由 Task 44 挂载（`/v1/guardrails/{name}/apply` 在推理面，`/admin/v1/guardrails*` 在管理面）。流式缓冲上限 1 MiB 为自选默认值。
+- **E-T70-3（SpendCaptureCheck 账单来源，协调方 2026-11-26，按推荐，E-T70-2 对应项已清偿）**：`[alerting.spend_capture.openai]` 新段（`deny_unknown_fields`），`admin_key`（内联或 `secret://`，是独立的 OpenAI admin 凭证，不是推理 key）与可选 `endpoint`（默认官方 costs URL）。端点只允许 https（仅回环主机允许 http），不得带 userinfo、query、fragment，配置检查与 `OpenAiCosts::new` 同一规则，拒绝时退出码 2 且不回显 key。账单来源经 `EgressProvider::egress_for(Global, endpoint, None)` 取得出口，key 只在 `Authorization` 头（sensitive）。读取失败关闭：`has_more = true`（分页的残缺账单）、任何非 USD 结果、缺 `has_more`、非 JSON 一律 `Unreadable`，非 2xx 或传输失败为 `Unavailable`，重定向不跟随；不可读账单走既有 `bill_unreadable` 告警而不产生比率。provider 名固定为 `openai`（与 `spend_rollups.provider` 对齐）。测试仅用回环假服务，不触碰真实 key。
+
 ### Task 71: virtual key 明文的外部 secret manager 存储（§16.1 #7、A.3.3 key_management_event_hooks，OD-12）
 
 **Files:**
@@ -1627,6 +1680,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 先提交 DDL（`chore(db): add key storage targets`），再实现。**
 - [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite infra_secrets::writers app::key_storage`，并复跑 P2 `app::keys`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(keys): optional write of issued virtual keys to an external secret manager`。
+
+- **E-T71-1（实现裁定，协调方 2026-11-25，按推荐，设计 §16.1 #7 已回写）**：目标凭证是平台所属的 `integration_secret` 凭证（经 `IntegrationSecrets` 按全局范围与 endpoint 绑定），写入侧凭据只属于目标自身；Vault 只 token，AWS 静态密钥，Azure 客户端密钥，GCP service-account JSON；endpoint 只允许 https（DDL CHECK）。钩子在 create、rotate、claim 三处调用（`KeyIssuedHook`，`Keys::with_issued_hook`）。失败告警复用 `integration_misconfigured`。授权：平台级 `credentials:write` 配置目标，组织级 `credentials:write` 开启。补充文件：`crates/domain/src/key_storage.rs`、`crates/ports/src/key_storage.rs`、`crates/infra-postgres/src/key_storage.rs`。`xtask p8-guards` 规则 R2 禁止认证路径（`crates/app/src/auth/`、`crates/infra-postgres/src/auth.rs`）出现 SecretWriter、SecretResolver、StorageTarget、KeyStorage、key_storage（D32）。
 
 ### Task 72: 阶段收尾验证（§11 P8 行、adr_007 G6、附录 A.3.1、A.3.2、A.3.8、设计与路线图回写，不新增功能）
 
@@ -1876,3 +1931,55 @@ Task 72 阶段收尾时列出被跳过的用例名全集并追加到欠账总表
 ### 补充：会话摘要端点（控制方裁定归 P8）
 
 P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所有计划都没有任务交付该端点。按设计 §8.26.3 新增 **Task 17b**（数据面，key 认证，只读自己 owner 的会话，越权与不存在同一个 404，响应不含正文与身份，Redis 24 小时 TTL，回源 `request_logs` 的端口留给 P10）。入口：只依赖 P3，已列入入口矩阵。任务数更新为 80 个（含 8 个字母后缀任务），开放决策仍为 14 行。
+
+## 推迟项与研究更正（用户裁定 2026-11-16「按照推荐处理」，依据 research/p8 的 2026-11-15 调研）
+
+**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`，Task 55 的 `noma`、`noma_v2`、`hiddenlayer`，Task 55b 的 `aim`、`cato_networks`，Task 56 的 `rubrik`，Task 57 的 `llm_shield_proxy`，Task 58 的 `decision_model`，Task 59 的 `semantic_guard`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
+
+| 驱动 | 推迟原因 | 来源 | 调研日期 |
+|---|---|---|---|
+| `crowdstrike_aidr` | 厂商文档页宣布 AIDR 于 2026-11-30 终止支持；参考实现读 `result.blocked`，文档是 `result.guard_output.blocked`，两者不一致 | https://aidr-docs.crowdstrike.com/docs/api/aidr | 2026-11-15 |
+| `pangea` | 与 CrowdStrike AIDR 同一服务（同在 2026-11-30 终止支持）；参考实现的 `/v1beta/guard` 不在文档页，文档是 `POST /v1/guard` 与 `/v1/text/guard` | https://pangea.cloud/docs/api/ai-guard | 2026-11-15 |
+| `alice` | 找不到厂商 API 文档，线格式只有参考实现一份（`POST {api_base}/v2/evaluate/litellm`，鉴权头名未读），合入状态未知 | 无（厂商文档未获取，UNVERIFIED） | 2026-11-15 |
+| `agent_365` | 厂商公开文档只有 Entra OBO 与 Defender 说明，没有评估端点、scope、请求与应答 JSON（参考实现的 `agent365.svc.cloud.microsoft/agents/tool-evaluation/evaluate` 在厂商页面里搜不到），OBO 需要调用方入站 token 而驱动输入没有 | https://learn.microsoft.com/en-us/azure/ai-gateway/policy-tool-threat | 2026-11-21 |
+| `zscaler_ai_guard` | 响应 schema（`action`、`statusCode`、`detectorResponses`）与鉴权头名都不在厂商页面，官方 OpenAPI 找不到 | https://zscaler-sdk-python.readthedocs.io/en/latest/zs/aiguard/policy_detection.html | 2026-11-21 |
+| `javelin` | 厂商已改名 Highflame，文档页 404，没有任何厂商文档 | https://www.highflame.com/docs | 2026-11-21 |
+| `xecguard` | 没有厂商文档，主机在调研机上无法解析，线格式只有参考实现一份 | 无 | 2026-11-21 |
+| `prompt_security` | 文档在登录墙后，没有公开线格式，两个集成对响应形状的描述还不一致（`result.prompt.action` 与 `is_blocked`） | https://docs.nvidia.com/nemo/guardrails/configure-guardrails/guardrail-catalog/third-party/prompt-security.md | 2026-11-21 |
+| `ovalix` | 没有厂商文档，参考实现与现行 LiteLLM 文档在端点（`custom_application/checkpoint` 对 `beta/checkpoint`）与鉴权头（Bearer 对 `x-api-key`）上互相矛盾 | 无 | 2026-11-21 |
+| `onyx` | 没有厂商文档，只有合作方（TrueFoundry）页面，其请求与应答形状（`requestBody`、`verdict`）与参考实现（`payload`、`allowed`）不一致，密钥放在 URL 路径里 | https://www.truefoundry.com/docs/ai-gateway/onyx-security（合作方） | 2026-11-21 |
+| `vigil_guard` | 厂商文档 404，只有 PyPI SDK 页，没有 HTTP 路径、鉴权头，字段大小写（camelCase 对 snake_case）互相矛盾 | https://pypi.org/project/vigil-guard/ | 2026-11-21 |
+| `singulr` | 没有任何公开文档 | 无 | 2026-11-21 |
+| `straiker` | 文档在访问码登录墙后 | https://docs.straiker.ai | 2026-11-21 |
+| `airia` | 只有 LiteLLM 页，没有路径、请求与应答 schema、鉴权头 | https://docs.litellm.ai/docs/proxy/guardrails/airia | 2026-11-21 |
+| `noma` | 文档在 GitBook 登录墙后，没有公开线格式，参考实现已在 2026-03-31 弃用 | https://docs.noma.security | 2026-11-21 |
+| `noma_v2` | 同 noma | https://docs.noma.security | 2026-11-21 |
+| `hiddenlayer` | v2 内联端点的判定只在响应头 `hl-runtime-action`，只有 BLOCK 一个取值有文档，完整 schema 在要登录的开发者门户里，v1 路径不在公开文档里 | https://docs.hiddenlayer.ai/docs/products/runtime/agentic/evaluation_endpoints.md | 2026-11-21 |
+| `aim`（Task 55b） | 厂商没有 `/fw/v1/analyze` 与 WebSocket `/fw/v1/analyze/stream` 的公开文档，只有第三方页面与参考实现 | https://docs.litellm.ai/docs/proxy/guardrails/aim_security（第三方） | 2026-11-21 |
+| `cato_networks`（Task 55b） | 同 aim，WebSocket 没有任何文档 | https://www.truefoundry.com/docs/ai-gateway/cato-networks（第三方） | 2026-11-21 |
+| `rubrik` | 没有厂商文档，只有 LiteLLM 页与参考实现，拦截与否靠对比应答与请求的差异推断 | https://docs.litellm.ai/docs/proxy/guardrails/rubrik（第三方） | 2026-11-21 |
+| `llm_shield_proxy` | 没有厂商线格式文档，请求体、头与响应形状只有参考实现与一个仓库 README 提到端点名，没有任何形状 | https://github.com/ninadphalak/LLM-Shield-Proxy（仓库 README，非线格式文档） | 2026-11-21 |
+| `decision_model` | 已实现（2026-11-29 Track B，E-T58-2），不再在本表 | https://developers.openai.com/api/reference/resources/decisions/methods/create.md | 2026-11-21 |
+| `semantic_guard` | 已实现（2026-11-28 协调方裁定，E-T59-2），不再在本表 | https://developers.openai.com/api/reference/resources/embeddings/methods/create.md | 2026-11-21 |
+| `lakera` | 旧 `/v1/prompt_injection` 的厂商文档页全部 404，厂商标记 deprecated 并要求迁移到 `/v2/guard`，线格式只有参考实现与搜索摘要 | https://docs.lakera.ai/docs/api | 2026-11-21 |
+| `lasso` | 厂商文档在访问码登录墙后，没有公开线格式（只有第三方目录列出路径） | https://docs.lasso.security/ | 2026-11-21 |
+| `pillar` | 厂商文档在访问码登录墙后，没有 `/api/v1/protect` 的公开页 | https://docs.pillar.security/ | 2026-11-21 |
+
+**实现这些驱动时必须遵守的研究更正**（出处同 `scratchpad/research/p8/*.SOURCE.toml`，2026-11-15）：
+- `enkryptai`：参考实现用的 `POST /guardrails/policy/detect` 已被厂商归档并标 deprecated，以 Detect with Guardrail 端点（`X-Enkrypt-Mode: input|output`）为准，实现前读取该端点文档再写夹具。
+- `cisco_ai_defense`：厂商的请求与响应没有 `action` 字段，参考实现读 `action` 并做 sanitise 改写，二者都不在厂商 schema 内；判定只用 `is_safe`、`classifications`、`severity`、`rules`。
+- `akto`：「没有判定就放行」的参考规则与文档矛盾；响应缺 `guardrailsResult` 或 `behaviour` 未知时不得放行（违规无 behaviour 视为 Block，失败按 `unreachable_fallback`）。
+- `presidio`：analyzer 的 `text` 接受字符串或字符串数组（批量时返回数组的数组），`language` 必填；分块常量（500000 字节、4096 字符重叠、并发 8）只属于参考实现。
+- `conduct`：SDK 对空信封文本判 allow，计划刻意加固：缺 `result.content`、空 content 数组、非 JSON 都不是 allow，按 `on_unreachable` 处理（默认 503）；夹具按计划写，不照搬 SDK，并在 SOURCE.toml 写明偏离。
+- 参考实现默认 fail open 的驱动（pillar `fallback_on_error` 默认 allow、javelin、aporia 一类、`file_sanitization_fail_open` 默认 true、vendor middleware 的 401/403 与不可达默认放行）必须在 manifest 配置里显式写 `on_error`，默认 fail_closed，不继承参考默认。
+
+## P8 守卫延期项（deferred，协调方 2026-11-24 裁定：按推荐处理，不绕过准入与预算，不改 P4 契约）
+
+| 项 | 状态 | 依赖 | 影响 |
+|---|---|---|---|
+| `decision_model` 驱动 | done（E-T58-2） | 已落地：`ModelCaller::decide` 与 `RequestCaller` 经 `DecisionsEndpoint` 的子操作 | 已知限制见 E-T58-2 |
+| retrieve 工具注入（headroom `ccr` 与 `/v1/retrieve`、compresr `compresr_retrieve`） | deferred | `GuardrailEdits` 的受限 tool-append、manifest 的 `adds_tools` 声明、冻结前改写阶段与 `rebound` | Task 57 的压缩有损且不可取回，作为已知限制记录 |
+| `GuardrailTranscriptionCheck` | done（E-T61-2） | 已落地：引擎在转写完成后才发 `response.create` | 已知限制：会话必须开启 `input_audio_transcription`，无 `on_violation` 与 `end_session_after_n_fails`，编辑请求与计量型驱动拒绝 |
+| `GuardrailMcpHooks` | done（E-T61-3），服务端装配 deferred | 钩子与三模式已落地，本分支的 `startup.rs` 没有 MCP 网关装配（`CatalogService`、`ToolCallPipeline` 只在测试里构造），所以没有 `NoMcpHooks` 可替换 | 装配随 P7 的服务端接线做；MCP 三模式端到端验收保持"实现中" |
+| presidio 可逆脱敏（`output_parse_pii`） | done（E-T56-2） | 已落地：请求级 `PiiVault`，post_call 还原与流式还原阶段 | 工具调用参数不还原，无截断 token 回退 |
+- **E-T56-2（presidio 可逆脱敏，Track B 2026-11-27，按推荐）**：`output_parse_pii: true` 的实例在 pre_call 把命中替换成 `<ENTITY_N>` 并把原文放进请求级 `PiiVault`（`ports::guardrail`，`Arc<Mutex>`，只在内存，`Debug` 只打印个数，不进日志、verdict 行或指标，不跨请求与租户：binder 每个请求新建一个，`apply` 与管理试跑各用新的空 vault），post_call 不调用 analyzer，直接把响应文本里本请求 vault 的 token 还原成 `Modify` 编辑；during_call 保持不可逆 `<ENTITY>` 且不写 vault。同一实体下同一原文得到同一 token，vault 上限 10000 条，token 不超过 `MAX_TOKEN_CHARS = 72`，超限为 `DriverFailure::Error`（有 BLOCK 实体时 `ForcedClosed`），不放行未脱敏文本。`GuardrailDriver::restores(cfg)` 让 binder 知道实例可逆：实例必须同时挂 pre_call 与 post_call，否则绑定时拒绝（`InvalidInstance`）；流式时该实例不进检查阶段，而是加一个 `StageSpec::Reversible`（holdback 为 `MAX_TOKEN_CHARS`，覆盖跨 chunk 切开的 token，vault 为空时直接放行文本）。`TokenMap` 与 `InvalidTokens` 随之删除（`ReversibleNeedsVault`）。已知限制：工具调用参数不还原，无 Python 的截断 token 回退，还原后的响应是否进日志由内容模式决定，还原阶段在检查阶段之后运行（检查阶段看到的是 token）。`llm_shield_proxy` 仍为 not_implemented：vault 与流式还原的门槛已满足，但没有厂商线格式文档。

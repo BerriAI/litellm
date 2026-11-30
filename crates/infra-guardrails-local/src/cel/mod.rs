@@ -3,6 +3,7 @@
 //! bounded before it runs, and it runs on a bounded pool whose deadlines abandon an
 //! evaluation the interpreter cannot interrupt.
 
+mod alert_filter;
 mod functions;
 mod policy;
 mod pool;
@@ -36,6 +37,7 @@ use litellm_ports::integration::ConfigError;
 use serde::{Deserialize, Serialize};
 
 use functions::{Library, RANGE_GUARD, register};
+pub use alert_filter::CelAlertFilter;
 pub use policy::{ParseRefused, Parsed, PolicyCelConfig, PolicyCelRunner};
 pub use pool::{EvalPool, PoolConfig, PoolError, PoolStats};
 

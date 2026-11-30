@@ -1,6 +1,8 @@
 //! Route selection and authorization (§8.22.3): which channels an alert goes to and who may
 //! configure a route for which alert type.
 
+use std::time::Duration;
+
 use crate::alerting::types::{AlertType, Level};
 use crate::ids::{ChannelId, OrgId, TeamId};
 
@@ -44,6 +46,8 @@ pub struct AlertRoute {
     /// CEL source; evaluated by the caller through the `filter_ok` hook.
     pub filter: Option<String>,
     pub enabled: bool,
+    /// Alerts of one type and owner inside this interval collapse into one summary.
+    pub digest_interval: Option<Duration>,
 }
 
 impl RouteScope {
@@ -57,19 +61,19 @@ impl RouteScope {
 }
 
 /// An enabled route matches when type, scope, minimum level and the CEL filter all agree.
-pub fn matches(r: &AlertRoute, a: &Alert, filter_ok: &dyn Fn(&str) -> bool) -> bool {
+pub fn matches(r: &AlertRoute, a: &Alert, filter_ok: &dyn Fn(&str, &Alert) -> bool) -> bool {
     r.enabled
         && r.pattern.covers(a.alert_type)
         && r.scope.covers(a)
         && a.level >= r.min_level
-        && r.filter.as_deref().is_none_or(filter_ok)
+        && r.filter.as_deref().is_none_or(|f| filter_ok(f, a))
 }
 
 /// The channels to deliver to, in route order; a channel hit by several routes appears once.
 pub fn select(
     routes: &[AlertRoute],
     a: &Alert,
-    filter_ok: &dyn Fn(&str) -> bool,
+    filter_ok: &dyn Fn(&str, &Alert) -> bool,
 ) -> Vec<ChannelId> {
     routes
         .iter()

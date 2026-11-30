@@ -1,0 +1,30 @@
+# Where the Conduct wire of `ConductDriver` comes from (plan Task 60, OD-8). The contract was
+# written by reading the source of the vendor's client, never by running it.
+
+[source]
+package = "conduct-litellm-guard"
+repository = "https://github.com/sseshachala/conductai/tree/main/packages/conduct-litellm-guard"
+files = [
+  "src/conduct_litellm_guard/_client.py",
+  "src/conduct_litellm_guard/guardrail.py",
+]
+version_read = "0.2.x (the client's User-Agent says 0.2.4, the README requires 0.2.5 or later for unreachable_fallback)"
+read_on = "2026-11-21"
+line_ranges = "not pinned: the pages were read through a summarising fetch without stable line numbers, re-pin them before the live capture"
+
+[wire]
+endpoint = "POST {api_base}/mcp"
+handshake = "none, one stateless tools/call per check"
+tools = ["guard_check_prompt", "guard_check"]
+headers = ["Authorization: Bearer <agent_token>", "X-Conduct-Session-Id", "X-Workspace-Id (when configured)"]
+verdict = "first text item of result.content, read by its prefix"
+prefixes = ["ok", "BLOCKED", "PENDING approval", "WARNING", "advisory"]
+
+[deviations_from_the_client]
+non_json_body = "the client reads it as an empty text, which parses as ok; the driver treats it as an envelope failure"
+empty_text = "the client reads it as ok; the driver treats it as an envelope failure"
+unknown_word = "the client lets it through; the driver treats it as an envelope failure"
+accept_header = "the client sends none; the driver sends the Accept header the MCP specification requires"
+
+[live]
+capture = "not done: needs a real agent token (live::conduct::capture_against_real_sdk is not written)"
