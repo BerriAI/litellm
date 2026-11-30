@@ -2896,6 +2896,33 @@ def _get_cors_config(
 origins, allow_cors_credentials = _get_cors_config()
 
 
+def _restructure_ui_html_files(ui_root: str) -> None:
+    """Ensure each exported HTML route is available as <route>/index.html."""
+
+    for current_root, _, files in os.walk(ui_root):
+        rel_root = os.path.relpath(current_root, ui_root)
+        first_segment = "" if rel_root == "." else rel_root.split(os.sep)[0]
+
+        # Ignore Next.js asset directories
+        if first_segment in {"_next", "litellm-asset-prefix"}:
+            continue
+
+        for filename in files:
+            if not filename.endswith(".html") or filename == "index.html":
+                continue
+
+            file_path = os.path.join(current_root, filename)
+            target_dir = os.path.splitext(file_path)[0]
+            target_path = os.path.join(target_dir, "index.html")
+
+            os.makedirs(target_dir, exist_ok=True)
+            try:
+                os.replace(file_path, target_path)
+            except FileNotFoundError:
+                # Another process may have already moved this file.
+                continue
+
+
 # get current directory
 try:
     current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -3140,32 +3167,6 @@ try:
     # print(f"mounted _next at {server_root_path}/ui/_next")
 
     app.mount("/ui", StaticFiles(directory=ui_path, html=True), name="ui")
-
-    def _restructure_ui_html_files(ui_root: str) -> None:
-        """Ensure each exported HTML route is available as <route>/index.html."""
-
-        for current_root, _, files in os.walk(ui_root):
-            rel_root = os.path.relpath(current_root, ui_root)
-            first_segment = "" if rel_root == "." else rel_root.split(os.sep)[0]
-
-            # Ignore Next.js asset directories
-            if first_segment in {"_next", "litellm-asset-prefix"}:
-                continue
-
-            for filename in files:
-                if not filename.endswith(".html") or filename == "index.html":
-                    continue
-
-                file_path = os.path.join(current_root, filename)
-                target_dir = os.path.splitext(file_path)[0]
-                target_path = os.path.join(target_dir, "index.html")
-
-                os.makedirs(target_dir, exist_ok=True)
-                try:
-                    os.replace(file_path, target_path)
-                except FileNotFoundError:
-                    # Another process may have already moved this file.
-                    continue
 
     # Handle HTML file restructuring
     # Only restructure if:
@@ -21062,8 +21063,7 @@ async def get_favicon():
         resolve_validated_local_image_path,
     )
 
-    current_dir: Final = os.path.dirname(os.path.abspath(__file__))
-    default_favicon: Final = os.path.join(current_dir, "_experimental", "out", "favicon.ico")
+    default_favicon: Final = os.path.join(ui_path, "favicon.ico")
 
     favicon_url: Final = os.getenv("LITELLM_FAVICON_URL", "")
 
