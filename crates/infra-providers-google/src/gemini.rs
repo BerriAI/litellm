@@ -1312,7 +1312,9 @@ impl GeminiAdapter {
             models: None,
             families: litellm_ports::provider::FamilyPorts {
                 files: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::FilesProvider>),
-                batches: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::BatchesProvider>),
+                batches: Some(
+                    Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::BatchesProvider>
+                ),
                 ..litellm_ports::provider::FamilyPorts::default()
             },
             bound: adapter,

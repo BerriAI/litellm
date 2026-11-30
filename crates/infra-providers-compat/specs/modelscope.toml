@@ -1,0 +1,57 @@
+# ModelScope API-Inference (plan P5 Task 30, batch D1). Evidence: reference litellm/llms/modelscope (pre-rewrite gateway) for the base URL https://api-inference.modelscope.cn/v1 and the chat path. modelscope.cn/docs/model-service/API-Inference/intro renders no body to the fetcher (checked 2026-11-16), so no vendor page documents the parameters, usage fields or errors.
+# The hook flattens a list of text parts to one string and sends a list with any other part (image_url for vision models) as it is, as the reference does. The parameter table is the OpenAI-shaped union of the other config-only specs, unverified. The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+schema_version = 1
+id = "modelscope"
+display_name = "ModelScope"
+family = "compat_quirks"
+quirks = "modelscope"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api-inference.modelscope.cn/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs", "logit_bias",
+  "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

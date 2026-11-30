@@ -238,6 +238,7 @@ async fn chat_with(
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = credentials(adapter);
     let span = tracing::Span::none();
@@ -304,6 +305,7 @@ fn hook_cx<'a>(spec: &'a litellm_infra_providers_compat::spec::ValidatedSpec) ->
         spec,
         protocol: Protocol::Chat,
         model: "m",
+        flags: litellm_ports::provider::ModelFlags::default(),
     }
 }
 
@@ -446,6 +448,7 @@ fn xai_responses_reasoning_tokens_are_folded_into_output_tokens() {
         spec,
         protocol: Protocol::Responses,
         model: "grok-4",
+        flags: litellm_ports::provider::ModelFlags::default(),
     };
     let mut wrapped = UpstreamResponse::Responses(resp);
     let report = hook.rewrite_response(&cx, &mut wrapped).unwrap();
@@ -798,6 +801,7 @@ fn fireworks_completions_drop_debug_fields() {
         spec,
         protocol: Protocol::TextCompletion,
         model: "m",
+        flags: litellm_ports::provider::ModelFlags::default(),
     };
     let mut wrapped = UpstreamResponse::Completions(resp);
     hook.rewrite_response(&cx, &mut wrapped).unwrap();
@@ -891,6 +895,22 @@ fn classify(id: &str, status: u16, body: &Value) -> Option<UpstreamErrorClass> {
     )
 }
 
+const PART_D_QUIRKS: [&str; 13] = [
+    "bigmodel",
+    "deepinfra",
+    "docker_model_runner",
+    "friendliai",
+    "heroku",
+    "hosted_vllm",
+    "modelscope",
+    "moonshot",
+    "ovhcloud",
+    "perplexity",
+    "sambanova",
+    "tencent",
+    "zai",
+];
+
 const SIX: [&str; 6] = [
     "mistral",
     "deepseek",
@@ -970,13 +990,26 @@ fn builtin_specs_pin_every_provider_spec() {
     let ids: BTreeSet<&str> = BUILTIN_SPECS.iter().map(|(id, _)| *id).collect();
     let quirked = [
         "azure",
+        "bigmodel",
+        "deepinfra",
+        "docker_model_runner",
         "deepseek",
         "fireworks_ai",
+        "friendliai",
         "groq",
+        "heroku",
+        "hosted_vllm",
         "mistral",
+        "modelscope",
+        "moonshot",
         "openai",
+        "ovhcloud",
+        "perplexity",
+        "sambanova",
+        "tencent",
         "together_ai",
         "xai",
+        "zai",
     ];
     assert!(quirked.iter().all(|id| ids.contains(id)));
     let config_only: BTreeSet<&str> = ids
@@ -1001,6 +1034,7 @@ fn builtin_specs_pin_every_provider_spec() {
     let expected: BTreeSet<&str> = SIX
         .iter()
         .copied()
+        .chain(PART_D_QUIRKS)
         .chain(config_only.iter().copied())
         .collect();
     assert_eq!(served, expected, "openai and azure have their own adapters");
@@ -1079,6 +1113,7 @@ async fn xai_responses_bill_reasoning_beside_the_output() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = credentials(&adapter);
     let span = tracing::Span::none();
@@ -1604,6 +1639,7 @@ async fn responses_usage(
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = credentials(&adapter);
     let span = tracing::Span::none();
@@ -1714,6 +1750,7 @@ async fn embeddings_usage(provider: &str, server: &DocServer) -> Result<Usage, U
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = credentials(&adapter);
     let span = tracing::Span::none();

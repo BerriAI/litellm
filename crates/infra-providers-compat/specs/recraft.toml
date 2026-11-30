@@ -1,0 +1,45 @@
+# Recraft image generation (plan P5 follow-up to Task 38). Evidence: litellm/llms/recraft/image_generation/transformation.py (reference gateway, read 2026-11-25, not recorded) for the base https://external.api.recraft.ai, POST /v1/images/generations, Bearer auth and the OpenAI image body (prompt, model, n, size, response_format, style). The reference reads data[] of the answer and reports no usage, so images are metered by count. The style field and image edit (recraft/image_edit) are not declared.
+schema_version = 1
+id = "recraft"
+display_name = "Recraft"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://external.api.recraft.ai"
+base_url_override = "deployment"
+
+[endpoint.paths]
+image_generations = "/v1/images/generations"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.images_generate]
+units = "count"
+
+[capabilities]
+tools = false

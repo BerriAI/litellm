@@ -4,11 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use litellm_app::providers::aliases::builtin_aliases;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_tokenizer::builtin_names;
 
 const TOTAL: usize = 215;
-const SPECS_IN_COMPAT: usize = 120;
+const SPECS_IN_COMPAT: usize = 150;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
@@ -20,6 +21,8 @@ struct Row {
     status: String,
     deferred_to: String,
     note: String,
+    reason: String,
+    live: String,
 }
 
 fn ledger() -> Vec<Row> {
@@ -32,6 +35,12 @@ fn ledger() -> Vec<Row> {
         .iter()
         .map(|row| {
             let field = |name: &str| row[name].as_str().unwrap().to_owned();
+            let optional = |name: &str| {
+                row.get(name)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            };
             Row {
                 id: field("id"),
                 family: field("family"),
@@ -41,6 +50,8 @@ fn ledger() -> Vec<Row> {
                 status: field("status"),
                 deferred_to: field("deferred_to"),
                 note: field("note"),
+                reason: optional("reason"),
+                live: optional("live"),
             }
         })
         .collect()
@@ -194,7 +205,7 @@ fn compat_crate_spec_count_matches_the_ledger() {
             row.id.as_str()
         })
         .collect();
-    assert_eq!(chat_specs, ["aiml", "assemblyai"]);
+    assert_eq!(chat_specs, ["assemblyai"]);
     assert_eq!(
         by_crate["infra-providers-compat"] + chat_specs.len(),
         SPECS_IN_COMPAT
@@ -203,6 +214,10 @@ fn compat_crate_spec_count_matches_the_ledger() {
 
 #[test]
 fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
+    let aliases: Vec<String> = builtin_aliases()
+        .into_iter()
+        .flat_map(|declared| declared.aliases)
+        .collect();
     let registered: BTreeSet<&str> = BTreeSet::from([
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_anthropic::PROVIDER_ID,
@@ -211,9 +226,26 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_google::gemini::PROVIDER_ID,
         litellm_infra_providers_google::vertex::PROVIDER_ID,
         litellm_infra_providers_aws::PROVIDER_ID,
+        litellm_infra_providers_aws::POLLY_ID,
+        litellm_infra_providers_aws::TEXTRACT_ID,
         litellm_infra_providers_azure_ai::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,
+        litellm_infra_providers_native::petals::PROVIDER_ID,
+        litellm_infra_providers_native::replicate::PROVIDER_ID,
+        litellm_infra_providers_native::triton::PROVIDER_ID,
+        litellm_infra_providers_native::nlp_cloud::PROVIDER_ID,
+        litellm_infra_providers_native::predibase::PROVIDER_ID,
+        litellm_infra_providers_native::oci::PROVIDER_ID,
+        litellm_infra_providers_native::sagemaker::PROVIDER_ID,
+        litellm_infra_providers_native::sap::PROVIDER_ID,
+        litellm_infra_providers_native::watsonx::PROVIDER_ID,
+        litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
+        litellm_infra_providers_native::gigachat::PROVIDER_ID,
     ]);
+    let registered: BTreeSet<&str> = registered
+        .into_iter()
+        .chain(aliases.iter().map(String::as_str))
+        .collect();
     let rows = ledger();
     let implemented: BTreeSet<&str> = rows
         .iter()
@@ -221,4 +253,111 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         .map(|row| row.id.as_str())
         .collect();
     assert_eq!(implemented, registered);
+}
+
+const STATUSES: [&str; 4] = ["implemented", "not_implemented", "deferred", "n/a"];
+
+/// The phase-exit rule of the ledger: no row is still `not_started`, a row that is not implemented
+/// or is deferred says why, and a row that is neither carries no reason.
+fn phase_exit_errors(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|row| {
+            let status = row.status.as_str();
+            let problem = if !STATUSES.contains(&status) {
+                Some("status is not one of the phase-exit vocabulary")
+            } else if ["not_implemented", "deferred"].contains(&status)
+                && row.reason.trim().is_empty()
+            {
+                Some("has no reason")
+            } else if !["not_implemented", "deferred"].contains(&status) && !row.reason.is_empty() {
+                Some("carries a reason it should not")
+            } else {
+                None
+            };
+            problem.map(|problem| format!("{}: {problem}", row.id))
+        })
+        .collect()
+}
+
+#[test]
+fn ledger_has_no_not_started_rows_at_phase_exit() {
+    let rows = ledger();
+    assert_eq!(phase_exit_errors(&rows), Vec::<String>::new());
+    let mut started = rows.clone();
+    started
+        .iter_mut()
+        .find(|row| row.id == "tavily")
+        .unwrap()
+        .status = "not_started".to_owned();
+    assert_eq!(
+        phase_exit_errors(&started),
+        ["tavily: status is not one of the phase-exit vocabulary"]
+    );
+    let mut silent = rows.clone();
+    let row = silent
+        .iter_mut()
+        .find(|row| row.status == "not_implemented")
+        .unwrap();
+    let id = row.id.clone();
+    row.reason.clear();
+    assert_eq!(phase_exit_errors(&silent), [format!("{id}: has no reason")]);
+    let mut gone = rows;
+    let row = gone
+        .iter_mut()
+        .filter(|row| row.status == "not_implemented")
+        .nth(1)
+        .unwrap();
+    let id = row.id.clone();
+    row.status = "deferred".to_owned();
+    row.reason = "  ".to_owned();
+    assert_eq!(phase_exit_errors(&gone), [format!("{id}: has no reason")]);
+}
+
+fn live_errors(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row.status == "implemented")
+        .filter(|row| !(row.live.starts_with("e2e::") || row.live.starts_with("exception: ")))
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+#[test]
+fn every_implemented_row_has_a_live_test_name_or_a_recorded_exception() {
+    let rows = ledger();
+    assert_eq!(live_errors(&rows), Vec::<String>::new());
+    let mut broken = rows;
+    broken
+        .iter_mut()
+        .find(|row| row.id == "tavily")
+        .unwrap()
+        .live
+        .clear();
+    assert_eq!(live_errors(&broken), ["tavily"]);
+}
+
+#[test]
+fn ledger_family_counts_match_the_design_statistics_line() {
+    let path = litellm_test_suite::workspace_root()
+        .join("docs/superpowers/specs/2026-10-31-rust-rewrite-design.md");
+    let text = std::fs::read_to_string(path).unwrap();
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("家族统计："))
+        .unwrap()
+        .trim_start_matches("家族统计：")
+        .trim_end_matches('。');
+    let stated: BTreeMap<&str, usize> = line
+        .split('，')
+        .map(|part| {
+            let (name, count) = part.rsplit_once(' ').unwrap();
+            (name, count.parse().unwrap())
+        })
+        .collect();
+    let mut counted: BTreeMap<&str, usize> = BTreeMap::new();
+    let rows = ledger();
+    for row in &rows {
+        *counted.entry(row.family.as_str()).or_default() += 1;
+    }
+    assert_eq!(counted, stated);
+    assert_eq!(counted.values().sum::<usize>(), TOTAL);
 }

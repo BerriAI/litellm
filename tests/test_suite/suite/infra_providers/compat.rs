@@ -44,6 +44,22 @@ use ulid::Ulid;
 use url::Url;
 
 const KEY: &str = "test-key";
+const PART_D_QUIRKS: [&str; 13] = [
+    "bigmodel",
+    "deepinfra",
+    "docker_model_runner",
+    "friendliai",
+    "heroku",
+    "hosted_vllm",
+    "modelscope",
+    "moonshot",
+    "ovhcloud",
+    "perplexity",
+    "sambanova",
+    "tencent",
+    "zai",
+];
+
 const IDS: [&str; 6] = [
     "mistral",
     "deepseek",
@@ -210,6 +226,7 @@ async fn send(
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let protocol = match &body {
         Body::Chat(_) => SpecProtocol::Chat,
@@ -318,8 +335,9 @@ fn builtin_specs_validate() {
         .filter(|s| s.spec().family == Family::CompatQuirks)
         .map(|s| s.spec().id.as_str())
         .collect();
-    assert_eq!(ids, BTreeSet::from(IDS));
-    assert_eq!(builtin_registry().len(), IDS.len());
+    let expected: BTreeSet<&str> = IDS.into_iter().chain(PART_D_QUIRKS).collect();
+    assert_eq!(ids, expected);
+    assert_eq!(builtin_registry().len(), expected.len());
     for (id, text) in BUILTIN_SPECS.iter().filter(|(id, _)| IDS.contains(id)) {
         let spec = set.get(id).unwrap();
         assert_eq!(spec.spec().family, Family::CompatQuirks);
@@ -439,6 +457,7 @@ fn deepseek_messages_cap_is_unboundable_while_chat_is_bounded() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let chat: chat::Request =
         serde_json::from_str(r#"{"model":"m","messages":[],"max_tokens":40}"#).unwrap();
@@ -598,7 +617,8 @@ async fn outbound_body_via_fault_proxy() {
     let mut expected: chat::Request = serde_json::from_str(&text).unwrap();
     expected.model = "grok-3".to_owned();
     let d = DeploymentParams::default();
-    let matrix = spec.param_matrix(SpecProtocol::Chat, "grok-3", &d);
+    let flags = litellm_ports::provider::ModelFlags::default();
+    let matrix = spec.param_matrix(SpecProtocol::Chat, "grok-3", &d, flags);
     let report = apply(
         &spec,
         "grok-3",
@@ -606,6 +626,7 @@ async fn outbound_body_via_fault_proxy() {
         &d,
         &matrix,
         UnsupportedPolicy::Reject,
+        flags,
     )
     .unwrap();
     let expected: Value =
@@ -689,6 +710,7 @@ async fn upstream_status_is_classified() {
         captured_model: None,
         base_url: &view_base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let adapter = adapter("mistral");
     let creds = adapter
@@ -761,6 +783,7 @@ async fn a_body_that_is_not_the_protocol_shape_is_a_sent_server_error() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let err = ports
         .models
@@ -1889,6 +1912,7 @@ fn proven_zero_statuses_are_exactly_the_specs_declared_sets() {
             captured_model: None,
             base_url: &base,
             provider_params: &row.params.provider,
+            flags: None,
         };
         assert_eq!(adapter.proven_zero_statuses(&view), declared, "{id}");
     }
@@ -1905,6 +1929,7 @@ fn proven_zero_statuses_are_exactly_the_specs_declared_sets() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     assert!(
         fireworks.proven_zero_statuses(&view).contains(&422),
@@ -1966,6 +1991,7 @@ async fn chat_stream(wire: Vec<u8>) -> Items<chat::Chunk> {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = adapter
         .credentials_for(Some(SpecProtocol::Chat), &SecretValue::new(KEY))
@@ -2002,6 +2028,7 @@ async fn messages_stream(wire: Vec<u8>) -> Items<messages::StreamEvent> {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = adapter
         .credentials_for(Some(SpecProtocol::Messages), &SecretValue::new(KEY))
@@ -2114,6 +2141,7 @@ async fn completions_stream(wire: Vec<u8>) -> Items<completions::Chunk> {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = adapter
         .credentials_for(Some(SpecProtocol::TextCompletion), &SecretValue::new(KEY))
@@ -2148,6 +2176,7 @@ async fn responses_stream(wire: Vec<u8>) -> Items<responses::StreamEvent> {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = adapter
         .credentials_for(Some(SpecProtocol::Responses), &SecretValue::new(KEY))
@@ -2225,6 +2254,7 @@ fn bound_prices_the_highest_tier_the_request_may_resolve_to() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let bound = |tier: Option<&str>| {
         let mut body = json!({"model": model, "messages": [], "max_tokens": 40});

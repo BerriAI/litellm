@@ -1,0 +1,64 @@
+# Scaleway Generative APIs (plan P5 Task 29, batch C6). Evidence: the official docs sources at https://github.com/scaleway/docs-content (raw pages generative-apis/reference-content/openai-compatibility.mdx, how-to/query-language-models.mdx, query-audio-models.mdx, use-function-calling.mdx, use-structured-outputs.mdx, faq.mdx, api-cli/understanding-errors.mdx, checked 2026-11-15, doc, not recorded). www.scaleway.com answers 403 to the fetcher, so the OpenAPI schema was not read: the rerank path /v1/rerank is the reference's (litellm/llms/scaleway) and the schema listing a search result showed, its response shape is the Jina one the reference reuses.
+# Base https://api.scaleway.ai/v1 with a Bearer secret key, dedicated deployments have their own https://<uuid>.ifr.fr-par.scaleway.com/v1 address. The chat pages document messages, temperature, max_completion_tokens, top_p, stop, stream, tools, tool_choice (auto or a named function), and response_format (json_schema and json_object), not stream_options or whether the cap is enforced, and the chat completions schema does not support metadata. parallel_tool_calls is not documented. Audio is billed by the length of the file in seconds and the transcription answer carries no usage, the page lists no response_format values and no limits. Rerank usage is unread, so it is metered in tokens and settles at the admission bound until recorded. The error page gives statuses without saying whether a request ran or was billed: nothing settles at zero on a status. Embeddings (listed in the FAQ) and the responses endpoint are outside the plan's scope for this row and not declared.
+schema_version = 1
+id = "scaleway"
+display_name = "Scaleway Generative APIs"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.scaleway.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+audio_transcriptions = "/audio/transcriptions"
+rerank = "/rerank"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_completion_tokens"
+supported = [
+  "max_completion_tokens", "temperature", "top_p", "stop", "stream", "tools", "tool_choice",
+  "response_format",
+]
+renames = { max_tokens = "max_completion_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.audio_transcription]
+units = "seconds"
+
+[services.rerank]
+units = "tokens"
+
+[capabilities]
+tools = true

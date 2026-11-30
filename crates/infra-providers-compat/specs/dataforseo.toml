@@ -1,0 +1,46 @@
+# DataForSEO search (plan P5 follow-up to Task 42). Evidence: litellm/llms/dataforseo/search/transformation.py (reference gateway, read 2026-11-27, not recorded). POST /v3/serp/google/organic/live/advanced with one task object (keyword, depth, language_code, location_code, device, os). The vendor bills per task and per ten results, so depth is capped at 10. The reference builds the Basic header from login:password, here the deployment key is the base64 of login:password and goes after Basic. Failures arrive in the body status_code (20000 is the only success): the error table was not read, so every other code fails closed as a server failure carrying the code. The answer keeps the organic items only.
+schema_version = 1
+id = "dataforseo"
+display_name = "DataForSEO"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.dataforseo.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+search = "/v3/serp/google/organic/live/advanced"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Basic {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.search]
+units = "queries"
+native = "dataforseo_search"
+
+[capabilities]
+tools = false

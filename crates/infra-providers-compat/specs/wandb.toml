@@ -1,5 +1,5 @@
 # Weights and Biases Inference (plan P5 Task 28, batch C5). Evidence: https://docs.coreweave.com/inference/api-reference/chat-completions (checked 2026-11-14, doc, not recorded) for the base URL, the path, Bearer auth and the usage fields, and the reference litellm/llms/wandb for the parameter table and the max_completion_tokens rename.
-# The page shows only model and messages. The reference adds reasoning_effort for models the catalog marks as reasoning, which the table cannot express, so reasoning_effort is not declared. The optional OpenAI-Project header is deployment configuration, not part of the spec.
+# The page shows only model and messages. The reference adds reasoning_effort for models the catalog marks as reasoning, which a capability rule expresses (E-P5E-7). The optional OpenAI-Project header is deployment configuration, not part of the spec.
 schema_version = 1
 id = "wandb"
 display_name = "Weights and Biases Inference"
@@ -33,6 +33,10 @@ supported = [
 ]
 renames = { max_completion_tokens = "max_tokens" }
 
+[[params.chat.capability_rules]]
+requires = "reasoning"
+add = ["reasoning_effort"]
+
 [usage]
 source = "upstream"
 mapping = "openai_chat"
@@ -57,6 +61,9 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# No vendor page lists the models' capabilities (the W&B page shows only model and messages), so a model the catalog does not list is taken as a plain chat model: reasoning_effort is not offered, as before this rule existed.
+[capabilities.unknown_model]
 
 [model_listing]
 kind = "openai_models"

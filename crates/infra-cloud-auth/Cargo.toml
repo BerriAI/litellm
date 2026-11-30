@@ -33,3 +33,5 @@ rsa.workspace = true
 litellm-ports.workspace = true
 serde.workspace = true
 url.workspace = true
+uuid.workspace = true
+rand.workspace = true

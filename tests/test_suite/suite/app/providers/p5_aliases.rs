@@ -2,8 +2,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use litellm_app::providers::aliases::{AliasError, AliasTable, AliasTarget, Declared};
+use litellm_app::providers::aliases::{
+    AliasError, AliasTable, AliasTarget, AliasedSource, Declared,
+};
+use litellm_domain::credential::CredentialKind;
+use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId};
+use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_ports::config::{
+    ConfigScope, ConfigSnapshotData, ConfigSubscription, CredentialRow, DeploymentRow,
+    GlobalConfig, OrgConfig, OrgRow, PartialSnapshotData, RevisionVector, SnapshotError,
+    SnapshotSource, SubscriptionEvent,
+};
 use litellm_ports::provider::{Protocol, ProviderId, ProviderRegistry, RegistryError};
+use litellm_ports::secrets::{KekId, SealedRecord};
+use ulid::Ulid;
+use url::Url;
 
 use crate::infra_providers::p5_services::{BASE, adapter};
 
@@ -122,4 +135,190 @@ fn unknown_name_resolves_to_none() {
     let registry = registry(&["acme"]).with_aliases(table.providers()).unwrap();
     assert!(registry.resolve("nope").is_none());
     assert!(table.target("nope").is_none());
+}
+
+struct Idle;
+
+impl ConfigSubscription for Idle {
+    fn next(&mut self) -> impl Future<Output = SubscriptionEvent> + Send {
+        std::future::ready(SubscriptionEvent::Lost)
+    }
+}
+
+struct Rows {
+    full: ConfigSnapshotData,
+    org: OrgId,
+}
+
+impl SnapshotSource for Rows {
+    type Subscription = Idle;
+
+    fn subscribe(&self) -> impl Future<Output = Result<Idle, SnapshotError>> + Send {
+        std::future::ready(Ok(Idle))
+    }
+
+    fn load_full(&self) -> impl Future<Output = Result<ConfigSnapshotData, SnapshotError>> + Send {
+        std::future::ready(Ok(self.full.clone()))
+    }
+
+    fn load_scopes(
+        &self,
+        _: &BTreeSet<ConfigScope>,
+    ) -> impl Future<Output = Result<PartialSnapshotData, SnapshotError>> + Send {
+        std::future::ready(Ok(PartialSnapshotData {
+            revisions: self.full.revisions.clone(),
+            global: Some(self.full.global.clone()),
+            orgs: BTreeMap::from([(self.org, self.full.orgs.get(&self.org).cloned())]),
+        }))
+    }
+
+    fn read_revisions(&self) -> impl Future<Output = Result<RevisionVector, SnapshotError>> + Send {
+        std::future::ready(Ok(self.full.revisions.clone()))
+    }
+}
+
+fn deployment_of(provider: &str, org: Option<OrgId>) -> DeploymentRow {
+    DeploymentRow {
+        id: DeploymentId::new(Ulid::new()),
+        model_group_id: ModelGroupId::new(Ulid::new()),
+        owner_org: org,
+        provider: provider.to_owned(),
+        endpoint: Endpoint::Url {
+            base_url: Url::parse("https://upstream.example/v1").unwrap(),
+        },
+        upstream_model: "m".to_owned(),
+        protocol: Some("chat".to_owned()),
+        weight: 1,
+        region: None,
+        tags: Vec::new(),
+        params: DeploymentParams::default(),
+        credential_id: None,
+        enabled: true,
+        version: 1,
+        rpm: None,
+        tpm: None,
+        ptu_count: None,
+        cost_per_ptu_per_hour: None,
+    }
+}
+
+fn credential_for(allowed: Option<&str>, org: Option<OrgId>) -> CredentialRow {
+    CredentialRow {
+        id: CredentialId::new(Ulid::new()),
+        owner_org: org,
+        owner_user_id: None,
+        name: "cred".to_owned(),
+        kind: CredentialKind::ApiKey,
+        allowed_provider: allowed.map(str::to_owned),
+        allowed_origins: Vec::new(),
+        sealed: SealedRecord {
+            kek_id: KekId("kek-1".to_owned()),
+            wrapped_dek: b"wrapped".to_vec(),
+            ciphertext: b"cipher".to_vec(),
+        },
+        version: 1,
+    }
+}
+
+fn aliased_rows() -> (Rows, AliasTable) {
+    let org = OrgId::new(Ulid::new());
+    let global = GlobalConfig {
+        deployments: vec![
+            deployment_of("acme_alt", None),
+            deployment_of("acme", None),
+            deployment_of("unrelated", None),
+        ],
+        credentials: vec![
+            credential_for(Some("acme_alt"), None),
+            credential_for(Some("unrelated"), None),
+            credential_for(None, None),
+        ],
+        model_groups: Vec::new(),
+        active_catalog: None,
+        kek: None,
+        overrides_revision: 0,
+        price_overrides: None,
+    };
+    let org_config = OrgConfig {
+        org: OrgRow {
+            id: org,
+            name: "org".to_owned(),
+            limit_policy: None,
+            version: 1,
+            allowed_models: Vec::new(),
+            end_user_auto_create: false,
+            end_user_cap: 0,
+            end_user_default_policy: None,
+            is_system: false,
+        },
+        teams: Vec::new(),
+        model_groups: Vec::new(),
+        deployments: vec![deployment_of("acme_alt", Some(org))],
+        credentials: vec![credential_for(Some("acme_alt"), Some(org))],
+        projects: Vec::new(),
+        tags: Vec::new(),
+        grants: Vec::new(),
+    };
+    let full = ConfigSnapshotData {
+        revisions: RevisionVector::default(),
+        global,
+        orgs: BTreeMap::from([(org, org_config)]),
+    };
+    let table = AliasTable::from_adapters([declared("acme", &["acme_alt"], &[])]).unwrap();
+    (Rows { full, org }, table)
+}
+
+fn providers_of(global: &GlobalConfig) -> Vec<&str> {
+    global
+        .deployments
+        .iter()
+        .map(|row| row.provider.as_str())
+        .collect()
+}
+
+fn allowed_of(credentials: &[CredentialRow]) -> Vec<Option<&str>> {
+    credentials
+        .iter()
+        .map(|row| row.allowed_provider.as_deref())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_full_load_names_every_provider_by_its_id_in_both_scopes() {
+    let (rows, table) = aliased_rows();
+    let org = rows.org;
+    let source = AliasedSource::new(rows, table);
+    let data = source.load_full().await.unwrap();
+    assert_eq!(providers_of(&data.global), ["acme", "acme", "unrelated"]);
+    assert_eq!(
+        allowed_of(&data.global.credentials),
+        [Some("acme"), Some("unrelated"), None]
+    );
+    let org = &data.orgs[&org];
+    assert_eq!(org.deployments[0].provider, "acme");
+    assert_eq!(org.credentials[0].allowed_provider.as_deref(), Some("acme"));
+    assert_eq!(org.deployments[0].protocol.as_deref(), Some("chat"));
+}
+
+#[tokio::test]
+async fn a_partial_load_names_every_provider_by_its_id_in_both_scopes() {
+    let (rows, table) = aliased_rows();
+    let org = rows.org;
+    let source = AliasedSource::new(rows, table);
+    let data = source
+        .load_scopes(&BTreeSet::from([
+            ConfigScope::Global,
+            ConfigScope::Org(org),
+        ]))
+        .await
+        .unwrap();
+    let global = data.global.unwrap();
+    assert_eq!(providers_of(&global), ["acme", "acme", "unrelated"]);
+    assert_eq!(
+        allowed_of(&global.credentials),
+        [Some("acme"), Some("unrelated"), None]
+    );
+    let org = data.orgs[&org].as_ref().unwrap();
+    assert_eq!(org.deployments[0].provider, "acme");
+    assert_eq!(org.credentials[0].allowed_provider.as_deref(), Some("acme"));
 }

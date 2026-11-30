@@ -90,6 +90,7 @@ async fn send(
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let transport = Transport::new(http, global_policy, &view, NO_SESSION)?;
     let url = base.join(path).unwrap();
@@ -458,6 +459,7 @@ fn base_url_without_origin_is_a_server_error() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let http = HttpClients::new(HttpConfig::default()).unwrap();
     let err = Transport::new(http, loopback(), &view, NO_SESSION).unwrap_err();
@@ -475,6 +477,7 @@ async fn malformed_outbound_request_is_a_server_error() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let http = HttpClients::new(HttpConfig::default()).unwrap();
     let transport = Transport::new(http, loopback(), &view, NO_SESSION).unwrap();
@@ -840,6 +843,7 @@ async fn org_deployment_connects_directly_with_the_checked_answer() {
         captured_model: None,
         base_url: &base,
         provider_params: &org.params.provider,
+        flags: None,
     };
     let transport = Transport::new(http, loopback(), &view, NO_SESSION).unwrap();
     let timeouts = Timeouts {

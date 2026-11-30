@@ -1,0 +1,48 @@
+# Hugging Face Inference Providers router (plan P5 Task 31, batch D2b). Evidence: https://huggingface.co/docs/inference-providers/index (checked 2026-11-15, doc, not recorded) for the OpenAI-compatible base https://router.huggingface.co/v1, POST /v1/chat/completions as the only inference route there, Authorization: Bearer with a Hugging Face token, and model names that may end in :fastest, :cheapest, :preferred or :provider (the router picks the provider, so the upstream and its price vary per request).
+# A dedicated Inference Endpoint is the deployment's base_url, set by an administrator, never taken from a client or built from a model name (its URL shape and the hf-inference task URLs are not on the pages read and are not declared). The supported parameters, usage fields, streamed usage and the output cap are not stated there either, so the matrix is the smallest common set, stream_options is not sent, nothing settles at zero and the cap is not treated as enforced.
+schema_version = 1
+id = "huggingface"
+display_name = "Hugging Face"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://router.huggingface.co/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens", "temperature", "top_p", "stop", "stream"]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"

@@ -399,7 +399,7 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 |---|---|---|
 | 真实 Azure OpenAI 接受白名单内的客户端 `api-version` | G16 的 azure 项 | 本地用例只证明 URL 上的版本取自客户端且在 `client_api_versions` 内 |
 | 真实 Anthropic 接受合并后的 `anthropic-beta` | G16 的 anthropic 项 | 本地用例只证明头值为 deployment 配置与客户端请求的并集再经引导白名单过滤 |
-| Azure SDK 默认附带的 `api-version` 不在白名单时的处理 | 无 | 用户裁定 2026-11-14（E-P5T20-6）：不报错，按 deployment 版本处理并把客户端的值写入 trace，已回写设计 A.3.13.4，本地用例覆盖，无需 live |
+| Azure SDK 默认附带的 `api-version` 不在白名单时的处理 | 无 | 用户裁定 2026-11-16（UD-46，取代 2026-11-14 的 E-P5T20-6）：返回 400，已回写设计 A.3.13.4，本地用例覆盖，无需 live，代码已回退（e3c1ab5774 已撤销） |
 
 ## 17. P6 Task 33 覆盖率与依赖审计登记
 
@@ -898,3 +898,288 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | runner 角色权限用例 | `sandbox_runner::runner_db_role_cannot_read_gateway_business_tables` 沿用第 46 节的 `CREATEROLE` 前提，本机不具备，未写。 |
 | e2b 与 opensandbox 后端 | P9 Task 24 的内容，本轮不涉及。 |
 | 多副本 runner 的路由 | 一个不在本进程持有、租约未过期的实例，`ensure` 返回 503 `instance_not_ready`，没有跨副本转发。 |
+
+## 55. P5 Task 29 登记（批 C6 的 6 份纯配置 spec，E-P5T29-1 至 E-P5T29-4）
+
+下列事实取自 2026-11-15 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| hostinger_router chat、embeddings、messages、responses | `LITELLM_TEST_HOSTINGER_ROUTER_API_KEY` | 厂商页只有 chat completions 与 Bearer（`sk-hstgr-` 前缀），参数表、用量字段、错误码、messages 与 responses 路径、模型规则（`claude-sonnet-5` 走 messages、`gpt-5.2` 走 responses）都来自参考实现，messages 端点用 Bearer 还是 `x-api-key`，余额不足的状态码 |
+| novita chat、embeddings | `LITELLM_TEST_NOVITA_API_KEY` | 基址 `https://api.novita.ai/openai/v1`，embeddings 路径页面没写（实现取 `/embeddings`），`max_tokens` 是否真的是硬上限且计入推理 token（实现按页面声明被强制），`X-Novita-Source` 头是否被接受，流式末块 `usage`，输入数上限，错误页的 400、401、403、429 是否未执行请求（实现 `proven_zero` 为空） |
+| novita rerank | `LITELLM_TEST_NOVITA_API_KEY` | 路径是 `/openai/v1/rerank` 还是 `/v3/openai/rerank`，响应 `usage` 三个字段是否计费，实现未声明 |
+| lm_studio chat、embeddings | 本地 LM Studio 服务 | `/v1/chat/completions` 与 `/v1/embeddings`，开启 API token 后 Bearer 是否被接受，`json_object` 是否确实被拒绝（实现只放行 `json_schema`），`tool_choice`、`stream_options` 是否被接受（实现不声明），流式用量 |
+| nscale chat、images | `LITELLM_TEST_NSCALE_API_KEY` | `max_tokens` 与 `max_completion_tokens` 哪一个是上限（实现发 `max_tokens`），`tool_choice` 只接受 `auto` 与 `none`，图像 `size` 的取值与 `n` 的上限，`response_format` 是否被图像端点接受（页面只有 `b64_json`），指南页在访问码之后没读 |
+| scaleway chat、transcription、rerank | `LITELLM_TEST_SCALEWAY_API_KEY` | 官方 OpenAPI schema 对抓取返回 403 没读到，chat 参数表只含指南页出现的八个，`/rerank` 的响应形状与计费字段，转写响应是否带 `duration` 或 `usage`，转写 `response_format` 取值与文件限制，流式用量 |
+| xinference chat | 自建 Xinference 服务 | 鉴权开启时 Bearer 是否被接受，示例响应里 `usage` 为 `-1` 是否真实出现（真实出现时类型化响应拒绝负数，调用已执行却以 malformed 失败，需要引擎改动，等裁定），`stream`、`tools`、`reasoning_effort` 是否按页面工作，图像端点的 `url` 是否总是服务器本地路径，`b64_json` 何时出现，`n` 与 `size` |
+
+## 56. P5 Task 30 批 1 登记（D1 的 amazon_nova、compactifai、friendliai、heroku、modelscope，E-P5T30-1 至 E-P5T30-4）
+
+下列事实取自 2026-11-16 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| amazon_nova chat | `LITELLM_TEST_AMAZON_NOVA_API_KEY` | 官方文档不可读，基址 `https://api.nova.amazon.com/v1` 与参数表来自参考实现，输出上限用 `max_tokens` 还是 `max_completion_tokens`，`reasoning_effort` 取值（AWS 页写 low 与 high，第三方写 low、medium、high），流式 `usage`，响应是否带 `usage.cost` |
+| compactifai chat | `LITELLM_TEST_COMPACTIFAI_API_KEY` | 基址 `https://api.compactif.ai/v1`、`/models` 路径与参数表来自参考实现，`response_format` 是否被接受，工具调用与 JSON 模式，流式用量 |
+| friendliai chat | `LITELLM_TEST_FRIENDLIAI_API_KEY` | 路径 `/serverless/v1/chat/completions`，回传 `reasoning_content` 是否被接受，`tools` 与 `response_format` 同时出现时的 422，页面只列 200 与 422，其它状态码，`reasoning_effort` 取值，是否需要 `X-Friendli-Team` |
+| heroku chat | 一个带 Managed Inference 的 Heroku 应用（`INFERENCE_URL`、`INFERENCE_KEY`） | `content` 为列表（含 `image_url`）时是否被接受，页面写默认 `tool_choice` 为 `required`，`temperature` 超过 1.0 的状态，流式用量与错误码，`reasoning` 对象（响应）的形状，`allow_ignored_params` 未声明 |
+| modelscope chat | `LITELLM_TEST_MODELSCOPE_API_KEY` | 页面无正文，参数表来自参考实现，视觉模型的 `image_url` 列表，打平文本列表是否需要分隔符（实现无分隔符拼接，与参考实现一致），流式用量，限流状态 |
+
+## 57. P5 Task 30 批 2 登记（D1 的 nadir、oobabooga、sambanova、deepinfra，E-P5T30-5 至 E-P5T30-8）
+
+下列事实取自 2026-11-16 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| nadir chat | `LITELLM_TEST_NADIR_API_KEY` | 没有可读的厂商页，基址与参数表来自参考实现，`nadir_metadata.cost` 字段的真实形状（实现不读它），流式用量，错误状态 |
+| oobabooga chat | 自建 text-generation-webui 服务 | 以 `--api-key` 启动时 Bearer 与参考实现的 `Token` 哪个被接受，响应是否带 `usage`（页面没写，缺失按估算），`top_k` 之外还有哪些参数被接受，流式用量。私网部署在 `LOCAL_SPECS` 裁定之前不可用 |
+| sambanova chat | `LITELLM_TEST_SAMBANOVA_API_KEY` | 基址与鉴权头页面没写，`n` 大于 1 与工具同用的 400，没有工具能力的模型收到 `tools` 的应答，多模态模型的图片列表是否被接受，`top_k` 范围，`stream_options`，`logit_bias` 对不支持模型的应答 |
+| deepinfra chat | `LITELLM_TEST_DEEPINFRA_API_KEY` | tool 消息内容为字符串是否确实必须，`tool_choice` 其它取值是否被接受，`mistralai/Mistral-7B-Instruct-v0.1` 的 `temperature = 0` 是否仍被拒绝，`engine_overloaded` 与 flex 的 429 是否确实不计费，`stream_options`，`reasoning_effort` 对非推理模型的应答 |
+
+## 58. P5 Task 30 批 3a 登记（D1 的 moonshot，E-P5T30-9、E-P5T30-10）
+
+下列事实取自 2026-11-16 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| moonshot chat | `LITELLM_TEST_MOONSHOT_API_KEY` | 鉴权头（Bearer 来自参考实现），`kimi-k3.1-pro` 以外的模型对 `tool_choice = required` 的真实应答（实现改成末尾用户消息），`temperature` 超过 1 与 `n > 1` 且低温的真实应答，文本列表是否被接受，推理模型缺 `reasoning_content` 的 400 是否真实出现（实现不补，等引擎增量裁定），推理模型对非 1 温度的拒绝，`reasoning_effort` 对非 K3.1 Pro 的应答，错误状态与用量字段 |
+
+## 59. P5 Task 30 批 3b 登记（D1 的 zai 与 bigmodel，E-P5T30-11、E-P5T30-12）
+
+下列事实取自 2026-11-16 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| zai chat | `LITELLM_TEST_ZAI_API_KEY` | `json_schema` 改成 `json_object` 加提示消息后上游是否按 schema 输出，`cache_control` 是否被接受（页面没写），`stream_options` 是否被接受（页面没写，实现声明了它），`temperature` 超过 1 的应答，`reasoning_effort` 对视觉模型只有 `max`、`high`、`low`，错误状态与业务码 |
+| bigmodel chat | `LITELLM_TEST_BIGMODEL_API_KEY` | `1261` 与 `1301` 业务码是否确实出现在 `error.code`（页面没有列出），`stream_options.chunk_include_usage` 的真实行为，GLM-5.3 的 `reasoning_effort` 只接受 `low`、`high`、`max`，`thinking` 为 `disabled` 时对只能开启思考的模型的应答（实现不改写，等引擎增量裁定），`/api/coding/paas/v4` 基址 |
+
+## 60. P5 Task 30 批 3c 登记（D1 的 ovhcloud，E-P5T30-13）
+
+下列事实取自参考实现与 2026-11-16 读到的入门指南前半（doc，未录制）。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| ovhcloud chat | `LITELLM_TEST_OVHCLOUD_API_KEY` | 基址、鉴权头与参数表页面没写（来自参考实现），非流式响应的推理字段是 `reasoning` 还是 `reasoning_content`（实现两种都读作 `reasoning_content`），流式 `usage`，`stream_options` 是否被接受，流内 `error` 对象的形状，403 与 429 以外的错误状态 |
+
+## 61. P5 引擎增量 E-P5E-7 登记（目录标志与按能力开放的参数）
+
+下列取值取自 2026-11-17 读到的厂商页与目录，用户裁定未知模型按厂商当前行为开放。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| 未知模型的档是否符合厂商现状 | 各厂商的密钥 | moonshot 档（推理、函数调用）下对非推理模型发占位 `reasoning_content` 是否被接受，zai 档（无 `response_schema`）下是否有模型其实接受 `json_schema`，sambanova 档（函数调用）下没有工具能力的模型的 400 形状，wandb 档（全 false）是否让真实的推理模型收不到 `reasoning_effort` |
+| 目录命中的标志与上游真实能力是否一致 | 同上 | `supports_reasoning`、`supports_function_calling`、`supports_response_schema`、`thinking_always_on` 与厂商文档一致 |
+| xinference 与 oobabooga 的私网部署 | 自建服务 | platform_admin 对具体 deployment 放行后，实际连到私网地址，未放行时被拒绝 |
+
+## 62. P5 Task 31 批 31a 登记（D2 的 docker_model_runner、lemonade、hosted_vllm，E-P5T31-1 至 E-P5T31-3）
+
+下列事实取自 2026-11-15 读到的厂商页（doc，未录制）。需要本地服务，缺则 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| docker_model_runner chat、completions、embeddings | 本地 Docker Model Runner | `/engines/v1` 路径是否随版本变化（参考实现用 `/engines/llama.cpp`），模型名需要命名空间（`ai/smollm2`），用量与流式用量，`max_tokens` 是否被强制，函数调用与 `response_format` 对具体模型的支持 |
+| lemonade chat、completions、embeddings | 本地 Lemonade 服务 | `LEMONADE_API_KEY` 开启后 Bearer 是否被接受，`max_tokens` 在 llama.cpp 与 vLLM 后端是否都生效，`tool_choice` 对象形在 llama.cpp 后端按 auto 处理，`top_k`、`repeat_penalty`、`enable_thinking` 的范围，流式末块 `usage` |
+| hosted_vllm chat、completions、embeddings | 自建 vLLM 服务 | `--api-key` 的头格式（页面没写），`stream_options` 与 `max_tokens`、`max_completion_tokens` 的处理，自定义工具转函数工具后的行为，`video_url` 接受 data 地址，助手 `tool_use` 折叠后的会话是否被接受，`vllm` 别名 |
+
+## 63. P5 Task 31 批 31b 登记（D2 的 baseten、huggingface、ragflow、litellm_proxy，E-P5T31-4 至 E-P5T31-6）
+
+下列事实取自 2026-11-15 读到的厂商页（doc，未录制）。标"未核实"的项没有写进 spec，缺凭据或服务则 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| baseten Model APIs chat | Baseten 密钥 | 共享基址 `https://inference.baseten.co/v1` 是否可用，支持的参数集（未核实，矩阵只放最小集），用量与流式 `stream_options`（未核实），输出上限是否被强制（未核实）；专用部署 `https://model-{id}.api.baseten.co/environments/production/sync/v1` 由管理员写进 deployment 基址，`Api-Key` 旧头未用 |
+| huggingface router chat | HF token | `router.huggingface.co/v1` 的 chat，模型后缀 `:fastest`、`:cheapest`、`:preferred`、`:provider` 下的计价与用量（路由选厂商，未核实），支持的参数集、流式用量、输出上限（未核实）；专用 Inference Endpoint 与 hf-inference 任务地址的形状未核实，未声明 |
+| ragflow chat | 自建 RAGFlow、API key、一个 chat_id | 基址含 `/api/v1/openai/{chat_id}`（一个助手一个 deployment），站点大纲仍列旧路径 `chats_openai`，HTTP 200 带业务码 `102` 的体是否被拒，`stream` 之外的 OpenAI 参数是否被忽略（未核实），agent 路径未声明，流式用量，输出上限（未核实） |
+| litellm_proxy chat、completions、embeddings | 自建 LiteLLM Proxy | deployment 基址必填，客户端的 `api_base`、`api_key` 字段被拒绝而不发出，成本头不用于结算（OD-15），私网访问未放行（无用户裁定），各模型实际透传的参数 |
+| clarifai | Clarifai PAT | 厂商页 `docs.clarifai.com` 三次抓取都解析失败，只有搜索摘要，URL、鉴权头、参数与用量全部未核实，未实现 |
+
+## 64. P5 Task 32 登记（D3 的 openrouter、vercel_ai_gateway、cloudflare，E-P5T32-1 至 E-P5T32-3）
+
+下列事实取自 2026-11-15 读到的厂商页（doc，未录制）。标"未核实"的项没有写进 spec，缺凭据则 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| openrouter chat | OpenRouter 密钥 | 末块带 `usage` 且 `choices` 非空（与 OpenAI 不同），`stream_options.include_usage` 是否被接受，`cost`、`cost_details` 只作上游报价不用于结算（OD-15），`provider` 路由对象各字段是否被接受，`max_tokens` 是否被强制（未核实），Responses 路径未声明，回退模型列表（`models`、`route`）未声明 |
+| vercel_ai_gateway chat、embeddings、models | Vercel AI Gateway 密钥 | 支持的参数集、用量与流式用量、`stream_options`（未核实，矩阵只放最小集），provider options、BYOK、回退、提示缓存的子页没读 |
+| cloudflare chat、embeddings | Cloudflare 账号与 API token | 账号 id 在基址里，一个账号一个 deployment，支持的参数集、用量、输出上限（未核实），Responses 路径（两个 gpt-oss 模型，不支持流式）与 `options.rejectIfBusy` 未声明 |
+| 未实现：cometapi、edenai、sail | 各自密钥 | 官方文档站抓取失败或文档互相矛盾（cometapi 与 sail 只有搜索摘要，edenai 的基址有两种写法），基址、路径、用量全部未核实 |
+| 未实现：nvidia_nim | NVIDIA 密钥 | 主机与 `/v1/chat/completions` 已读到，鉴权头与逐模型参数限制没有读到（未核实） |
+| 未实现：opencode_go | OpenCode Go 密钥 | 逐模型选择协议路径（Responses、Messages、Chat、Google）需要引擎里按模型选端点，且直连鉴权头没有写（未核实），待用户裁定 |
+| 未实现：perplexity | Perplexity 密钥 | Sonar chat 支持已于 2026-09-27 结束，请求被改写成 Agent API，用量字段与搜索计费字段在读到的页面上都没有，待用户裁定是否仍做 |
+| 未实现：codestral、text-completion-codestral | Mistral 密钥 | FIM 路径 `https://api.mistral.ai/v1/fim/completions` 已读到，但响应形状（chat 形还是 completions 形）没读到，转换钩子无证据，专用主机 `codestral.mistral.ai` 未核实 |
+
+## 65. P5 Task 33 登记（D4 的 dashscope、qwen_ai_platform、qwencloud、minimax、tencent、volcengine chat，ovhcloud 与 hosted_vllm 的转写与 rerank，E-P5T33-1、E-P5T33-2）
+
+下列事实取自 2026-11-15 读到的厂商页（doc，未录制）。标"未核实"的项没有写进 spec，缺凭据则 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| dashscope、qwen_ai_platform、qwencloud chat | DashScope 密钥（按区域） | 密钥只在创建它的区域有效，默认基址取参考实现（`dashscope.aliyuncs.com`、`dashscope-intl.aliyuncs.com`），qwencloud 与 qwen_ai_platform 的品牌与主机对应只有参考实现一个来源（未核实），`enable_thinking` 为 false 时部分模型是否拒绝，输出上限是否强制与是否计入思考 token（未核实），Anthropic 形 `/apps/anthropic`、embeddings、`X-DashScope-Async` 头未声明 |
+| minimax chat | MiniMax 密钥 | `thinking.type` 的 adaptive 与 disabled 对各模型的取值，`reasoning_effort` 取值，`service_tier` priority，`n` 只有 1，`cache_control` 是否被接受（页面没写，按计划剥离，参考实现保留），国内主机 `api.minimaxi.com` 页面上没有（未核实，部署自写基址） |
+| tencent chat | TokenHub 密钥（按站点） | 基址取厂商页的 `tokenhub-intl.tencentmaas.com`，参考实现是 `tokenhub-intl.tencentcloudmaas.com`，两者不同，以厂商页为准，需录制确认哪个主机可用，输出上限参数名（未核实），`thinking.type` 为 adaptive 的模型集合取自目录标志 |
+| volcengine chat | 火山方舟密钥 | `thinking.type` 的 auto 页面已读部分没有（参考实现允许），部分模型不支持 `stream_options.include_usage`，`max_tokens` 与 `max_completion_tokens` 不能同时设，输出上限是否强制（未核实） |
+| ovhcloud 转写 | OVHcloud 密钥 | 默认 `response_format` 是 `verbose_json`，用量以秒计，匿名可用但有限流（spec 的鉴权未设可选） |
+| hosted_vllm 转写与 rerank | 自建 vLLM 服务 | `/v1/audio/transcriptions` 只在 `diarized_json` 报用量，`/v1/rerank` 的 usage 结构未定义，二者按准入上界结算直到录制，非 vLLM 的服务可能两者都没有 |
+| 未实现：manus | Manus 密钥 | 鉴权头、端点、用量页面没读到（未核实），v1 文件接口已进入下线期，预签名上传的 PUT 不得带 Manus 凭据 |
+| 未实现：meta | Meta 密钥 | 参考实现的 `api.meta.ai` 与旧 Llama API 是两套接口，厂商页没读，待用户裁定 |
+| 未实现：chatgpt、github_copilot | 订阅账号 | 没有官方文档的后端，用户裁定不实现，保持搁置 |
+| 未实现：databricks | Databricks 工作区 | 鉴权头页面没写，流式每块都带 usage，spec 没有凭据类型字段 |
+| 未实现：dashscope 系的 rerank、img、imgedit、tts、video，minimax 的 tts 与 video | 各自密钥 | 线格式不是 OpenAI 形，引擎的视频作业只支持"同一前缀下创建与按 id 轮询"，dashscope 的轮询在 `/api/v1/tasks/{id}`，minimax 用查询参数且业务错误在 200 里，`X-DashScope-Async` 头只能整份 spec 声明，扩引擎需单独裁定 |
+| 未实现：tencent img、imgedit | 腾讯云密钥 | 签名接口（TC3-HMAC-SHA256 未核实），不是 Bearer |
+| 未实现：modelscope img、deepinfra 与 huggingface rerank、openrouter img | 各自密钥 | 官方页面没内容或路径未核实，openrouter 的用量单位不明，编辑与生成同一路径 |
+| 未实现：hosted_vllm 的 img、imgedit、video、files，volcengine 与 qwen 的 video，edenai、cometapi、nvidia_nim 各端点 | 各自密钥 | vLLM 不提供这些端点，其余未读到页面或属搁置项 |
+
+## 66. P5 Task 34 登记（E1 的 petals、replicate、triton、nlp_cloud、predibase、bytez，E-P5T34-1 至 E-P5T34-5）
+
+下列事实取自 2026-11-21 读到的页面（doc，未录制）。标"第三方"的项不是厂商文档，来源在对应 spec 或模块头注里，缺凭据则 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| petals chat 与 text completion | 自建或公共 Petals HTTP 服务 | 来源只有 README（`chat.petals.dev`，不是生产服务），`outputs` 是否回显输入、HTTP 状态码、鉴权都没写（未核实），不提供流式，库模式不适用 |
+| replicate chat 与 text completion | Replicate token | `input.prompt` 的字段名是参考实现的约定，厂商页不定义（未核实），采样参数不转发，`Prefer: wait` 与轮询间隔、取消行为需录制，计费按秒、用量估算 |
+| triton text completion | 自建 Triton 服务 | 只有协议文档，后端（vLLM、TensorRT-LLM）的 `parameters` 名未核实，由 deployment 自写，鉴权协议未定义，embeddings 与 infer 未实现 |
+| nlp_cloud chat | NLP Cloud token | 第三方：厂商自己的 Python 客户端（URL、`Token` 鉴权、请求字段）与参考实现（`generated_text`、`nb_input_tokens`、`nb_generated_tokens`、`length_no_input` 与 `remove_input` 的含义），docs.nlpcloud.com 返回 403，`stop` 字段名不一致而不转发，输出上限是否强制与 `max_length` 默认值未核实 |
+| predibase chat | Predibase API token 与 tenant id | 第三方：Hugging Face TGI 的 `/generate` OpenAPI 与参考实现的 Predibase URL，Predibase 文档站已跳转，URL、Bearer 鉴权、默认主机 `serving.app.predibase.com` 均未经厂商核实，`details` 与 finish reason 未读 |
+| bytez chat | Bytez 密钥 | 鉴权为原始密钥（用户裁定，页面如此），无用量对象与流式格式，默认输出上限 256，原生路由的 chat 输出形状未核实 |
+| 未实现：scaledown | Scaledown 密钥 | 厂商只文档了压缩端点，没有 chat，压缩留给 P8（用户裁定） |
+
+## 67. P5 Task 35 登记（snowflake chat，E-P5T35-1 至 E-P5T35-3）
+
+下列事实取自 2026-11-21 读到的页面（doc，未录制，经摘要）。标"未核实"的项没有写进 spec。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| snowflake chat | Snowflake 账号主机与令牌 | 输出上限参数名与是否强制（未核实，按 `max_tokens`），流式帧与错误 JSON 体（未核实），`response_format` 除 `json_schema` 外是否可用（未核实），会话令牌过期的 200 加 390112 响应，PAT、JWT、OAuth 三种令牌类型头可省略是否对三者都成立（页面说按令牌推断） |
+| 未实现：snowflake 的 messages 与 embeddings | 同上 | `/messages` 的用量字段名未核实，embeddings 没有 REST 端点 |
+| 未实现：gigachat | Sber 授权密钥 | `RqUID` 令牌请求头、俄罗斯可信根证书、新旧主机、`functions` 与 `tools`，需要用户裁定引擎项 |
+| 未实现：sap | SAP AI Core 服务密钥 | 响应体、编排路径与用量字段没有官方证据 |
+| 未实现：aiohttp_openai、anthropic_text、cohere_chat、ollama_chat、text-completion-openai | 无 | 别名表没有生产装配，待裁定 |
+
+## 68. P5 Task 36 至 43 登记（E-P5T36-1 至 E-P5T43-1，证据见 scratchpad/research/p5/task36.md 至 task43.md）
+
+下列条目取自 2026-11-21 经摘要读取的页面，没有进入 spec 的项都是未核实或引擎不能表达。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| bedrock_mantle chat | Bedrock API key 与区域主机 | 路径前缀按模型不同（`/v1` 或 `/openai/v1`，错的前缀是 400），usage 与错误体只写"OpenAI 兼容"（未核实），SigV4 服务名两种说法冲突（未确认），messages 与 Responses 未实现 |
+| 未实现：azure_speech | Azure Speech 密钥 | 请求体是 SSML 的 XML，区域有效性规则没有文档，错误体未确认 |
+| 未实现：azure_ai/doc-intelligence | Azure 文档智能密钥 | 异步作业加 `Operation-Location`，"页"计费单位未确认 |
+| 未实现：azure_text、sagemaker、sagemaker_chat、sagemaker_nova、azure_ai/agents | 各自凭证 | 变体行无别名装配，SageMaker 调用体与响应形、embedding 载荷未确认，agent 归 P9 |
+| 推迟：oci、watsonx | OCI 与 IBM 凭证 | oci 需要 HTTP 签名适配器，SSE 与错误体未确认，watsonx 的 IAM 交换、`version` 必需性、生成响应字段、stt 端点未确认 |
+| 未实现：gdc、vertex_ai/agent_engine、vertex_ai_beta | GDC 与 GCP 凭证 | 预测路径未读，agent 响应与流未确认，beta 是 `/v1beta1` 路径段的变体行 |
+| 未实现：Task 38 至 43 各行 | 各自密钥 | 见设计"Task 36 至 43"回写段与各 research 文件的 UNCONFIRMED 清单，a2a 方法名冲突搁置 |
+
+## 69. P5 Task 38、41、42 的已实现部分登记（jina_ai 与七个搜索适配器，E-P5T38-1、E-P5T41-1）
+
+下列条目取自 2026-11-21 经摘要读取的厂商页，标"未核实"的项没有进入 spec。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| jina_ai embeddings 与 rerank | Jina 密钥 | 各模型接受哪些 embeddings 参数按模型而定，不合法的组合由上游拒绝，失败请求是否免费文档没写，rerank 用量按 token 读取、读不出时按准入上界结算 |
+| tavily、exa_ai、firecrawl、linkup、parallel_ai、you_com、fastcrw 搜索 | 各自密钥 | 一次查询计一个单位，不读厂商的 credits 与 costDollars，linkup 的 `depth` 固定 standard，exa_ai 的流式与 `outputSchema`、firecrawl 的 `scrapeOptions` 未声明，除 tavily 与 exa_ai 外的错误码表只有部分文档，fastcrw 的错误与用量未文档 |
+| 未实现：nimble、serper、brave、tinyfish、apiserpent、searchapi、searxng、dataforseo、google_pse、duckduckgo、bing_grounding | 各自密钥 | 字段只有示例或落地页、GET 型引擎不支持、响应体内状态码、2027-01-01 终止、无官方 API、agent 工具 |
+| 未实现：s3_vectors、milvus | 各自密钥 | 向量端口形状未核实（用户裁定） |
+
+## 70. P5 搜索适配器的计费订正（安全评审发现，按推荐项处理）
+
+搜索服务按一个平价的查询单位计费，厂商自己的价格随档位、来源与数量变化，所以下列字段不再透传，按最便宜档固定，数量设上限。
+
+| 适配器 | 不再透传或固定的项 | 结果数上限 |
+|---|---|---|
+| tavily | `search_depth` 固定 basic，`include_answer`、`include_raw_content` 不透传 | 20 |
+| exa_ai | `type`、`contents` 不透传 | 10 |
+| firecrawl | `sources`、`categories`、`scrapeOptions`、`timeout` 不透传 | 10 |
+| linkup | `depth` 固定 standard，`outputType` 固定 searchResults | 10 |
+| you_com | 无（`extraction` 不透传） | 10 |
+| fastcrw | `sources` 不透传 | 5 |
+| parallel_ai | `mode` 固定 fast（定价页：turbo 与 fast 是 basic 与 advanced 的五分之一，含 10 条结果），`max_chars_total` 不透传 | 10 |
+
+超过上限的数量与表外字段在发送前以 `BadRequest` 拒绝。要按档位计费，需要服务映射能产出 `SearchQueries { tier }`，那是引擎改动，未做。
+
+## 71. P5 搜索空查询的订正（安全评审发现，按推荐项处理）
+
+空列表、空字符串、空白字符串与含空项的列表在发送前一律以 `BadRequest` 拒绝（`CompatAdapter::search` 的共用守卫，覆盖全部搜索服务），多个查询一律拒绝，没有厂商文档说明一次调用的查询个数上限。parallel_ai 的单个查询以长度为一的列表发送。
+
+## 72. P5 阶段收尾汇总（Task 44）
+
+台账层级与状态的分布（`provider_ledger.toml`，2026-11-22）：T0 的 14 行 `implemented`、12 行 `not_implemented`，T1 的 109 行 `implemented`、38 行 `not_implemented`，T2 的 6 行 `implemented`、15 行 `not_implemented`、3 行 `deferred`，T3 的 7 行全部 `not_implemented`，另有 11 行 `n/a`。每个 `implemented` 行的 `live` 字段是 `exception: live acceptance pending until credentials are provided (Task 45)`，真实录制按 Task 45 的 T0 至 T3 分层执行，凭证到位后才能把对应行改为已验收。`not_implemented` 与 `deferred` 的理由在台账 `reason` 字段与设计 A.1 状态列，各批的证据与未核实项见上面各节与 `scratchpad/research/p5/` 的研究记录。
+
+## 73. P5 按 Python 参考补做的规格（2026-11-25 用户裁定）
+
+按用户裁定，被卡的行以仓库当前 Python 实现为线格式参考，凭证只影响实机验收。已落地的 aiml、clarifai、cometapi、edenai、nvidia_nim、sail、codestral（chat）、voyage（embeddings 与 rerank）、recraft（图像生成）都是 Python 来源，未录制。偏离 Python 之处如下。clarifai 不改写模型名，由部署写完整的 clarifai.com 模型 URL。cometapi 不做 reasoning 到 reasoning_content 的流改写。edenai 不提取上游报价，按目录计价。nvidia_nim 对所有模型取最宽松参数集，厂商拒绝不支持的字段。sail 不翻译 service_tier，`service_tier` 与 `metadata` 在发送前拒绝，避免请求落在网关未计价的完成窗口。voyage 的主机由部署的 base 决定，不按密钥前缀选主机，rerank 的 `top_n` 发为 `top_k`。reducto 在 Python 里是空模块，保持 `not_implemented`。text-completion-codestral 的 FIM 端点以聊天形状回答补全，补全协议没有对应的响应映射，保持 `not_implemented`。
+
+## 74. P5 跟进批 C-2（2026-11-25，Python 参考，未录制）
+
+infinity、serper、nimble、brave、searchapi、searxng、tinyfish、apiserpent 来自仓库当前 Python 实现，没有对厂商页或实机的核对。需要实机核对的点：searchapi 是否接受 `Authorization: Bearer` 取代查询串里的 `api_key`（这里只发头，Python 发查询串）；nimble 的字段只来自 Python 示例，数量上限 10 是网关取值；apiserpent 的计费未读，quick 端点的数量上限 10 是网关取值；searxng 要自建实例，`format=json` 必须被该实例启用，带 `max_results` 的请求被拒绝；tinyfish 同样拒绝 `max_results`；brave 只读 `web.results`。infinity 与 searxng 是内置本机 spec，部署仍需 platform_admin 的私网放行。别名接线的五个变体行（aiohttp_openai、text-completion-openai、azure_text、cohere_chat、ollama_chat）只做名字解析，真实调用在各自父适配器的录制里覆盖。
+
+## 75. P5 跟进批 C-3（2026-11-27，Python 参考，未录制）
+
+dataforseo 来自仓库当前 Python 实现，没有对厂商页或实机的核对。需要实机核对的点：部署密钥是 login:password 的 base64，网关只发 `Basic {key}`（Python 由 login 与 password 现算）；depth 上限 10 是网关取值，对应厂商按每十条结果计价；body 里 status_code 的错误表没有读，除 20000 外一律按服务端失败并带上该码，不做细分。
+
+## 76. P5 跟进批 C-4（2026-11-27，Python 参考，未录制）
+
+databricks 来自仓库当前 Python 实现，没有对厂商页或实机的核对，第 905 行的未实现说明由本节取代。需要实机核对的点：Authorization Bearer 对 PAT 与 OAuth M2M 令牌都成立；流式每块带的 usage 是累计值（这里按最后一块计，若是增量会少计）；`/oidc/v1/token` 的 Basic 认证与 all-apis 范围；`databricks_oauth` 凭证只发给其工作区即部署基址的部署，基址不一致时拒绝。未做的部分：response_format 转工具、thinking、reasoning_effort、service_tier、AI gateway 路径、messages 与 embeddings 路由、messages 的空内容与并行工具调用改写，这些参数发送前被拒。gdc 的 `GdchSource` 已接入服务端的 TokenSources，但 gdc 适配器仍未实现，所以该来源在 provider 为 gdc 的部署出现之前不会被调用，真实 GDCH 令牌交换没有实机核对。
+
+## 77. P5 跟进批 C-5（2026-11-27，Python 参考，未录制）
+
+meta 作为 meta_llama 的别名，按裁定取 Llama API，没有单独的 spec。api.meta.ai 的 Model API（providers.json 里的 meta 条目，dev.meta.ai 文档描述的是它）与 meta realtime 没有实现；meta_llama 的 api.llama.com 主机是否仍在服务是 meta_llama 既有的实机核对点。perplexity 来自仓库当前 Python 实现，没有对厂商页或实机的核对，只声明 Agent API 的 `/v1/responses`（Sonar chat 已停），需要核对：HTTP 200 且 status 为 failed 的应答形状，usage 里的 cost 对象（只当附加字段保留，不读），`models` 数组参数，preset/ 模型前缀（Python 改发 preset 字段，这里不改写，模型名原样发出，厂商会拒；客户端自带的 preset 字段在发送前被拒）。
+
+## 78. P5 跟进批 C-6（2026-11-27，Python 参考，未录制）
+
+sap 来自仓库当前 Python 实现（chat/transformation.py 与 credentials.py），没有对厂商页或实机的核对，第 67 节的未实现说明由本节取代。部署基址由管理员填 orchestration 部署地址（含部署路径），网关只追加 `/v2/completion`，不做 `/lm/deployments` 发现，Python 的服务密钥文件、VCAP 与环境变量读取方式不做，凭证用 `oauth_client_credentials`（token 端点、client id、secret、可选 scope），只在 provider 为 sap 的部署上换令牌，没有主机身份回退，客户端自带的 key 按 Bearer 令牌直接使用。资源组取部署参数 `resource_group`，缺省 `default`。需要实机核对的点：`final_result` 的 choices 与 usage 形状、finish_reason 取值集合（这里只认 stop、length、content_filter，其他值按失败）、`max_tokens` 是否被所有底层模型强制（这里按未强制处理，所以带预算的调用会在准入时因无法给出上界而被拒）、错误体形状与 content filter 的 400、model.version 的 latest。未做的部分：tools、response_format、n、seed、logprobs、penalties、流式、fallback_sap_modules、grounding、masking、filtering、translation、placeholder_values、非文本消息、emb，这些在发送前被拒。
+
+## 79. P5 跟进批 C-7（2026-11-27，Python 参考，未录制）
+
+sagemaker 来自仓库当前 Python 实现（completion/transformation.py 与 handler.py），没有对厂商页或实机的核对，第 36 任务的未实现说明由本节取代。实现放在 native crate 的 prompt 适配器上，签名走 `AwsSigV4` 凭证加调用方给定的 service 与 region 作用域，没有给作用域的 AWS 凭证被拒，所以不会为适配器没声明的主机签名。需要实机核对的点：`/endpoints/{endpoint}/invocations` 的 TGI 载荷（`inputs`、`parameters` 的 `max_new_tokens`、`temperature`、`top_p`、`stop`）对具体容器是否成立（载荷由容器决定，部署若用别的容器形状会被拒或答错），应答里 `generation` 与 `generated_text` 取值，prompt 含 `<s>` 时去掉回显的规则，`runtime-fips` 主机，SigV4 service 名 `sagemaker`。组织部署只发 https、无端口、无用户信息、官方 `runtime[-fips].sagemaker.<region>.amazonaws.com[.cn]` 主机，且 region 参数若给出必须等于主机里的 region；平台部署可自带端点（与 Bedrock 的 D23 一致）；组织部署的正向路径需要真实 AWS 主机，本机只覆盖拒绝路径。没有 AWS 身份（客户端 key、无凭证、主机身份）一律拒绝，Python 的环境变量与默认凭证链不做。未做的部分：流式（invocations-response-stream）、n、零温度（Python 改成 0.01，这里拒绝）、inference component 与 custom attribute 头、emb、sagemaker_chat 与 sagemaker_nova（仍未实现）。
+
+## 80. P5 跟进批 C-8（2026-11-27，Python 参考与官方文档，未录制）
+
+aws_polly 来自仓库当前 Python 实现（aws_polly/text_to_speech/transformation.py），aws_textract 来自 AWS 官方 DetectDocumentText 文档，Python 没有参考，两者都没有核对实机。AWS crate 的主机允许名单改为按服务声明：组织部署只发 https、无端口、无用户信息、官方 `<service>[-fips].<region>.amazonaws.com[.cn]` 主机，且 region 参数若给出必须等于主机里的 region，服务名取自适配器声明的 `bedrock-runtime`、`polly` 或 `textract`，不匹配即拒绝，平台部署可自带端点。两者只用 AWS 身份，客户端 key、无凭证、主机身份一律拒绝。polly 的 `x-amzn-RequestCharacters` 头缺失时按输入字符数估算并标记为估算，大于输入字符数时按失败，应答不是 `audio/` 内容类型按失败。格式只认 mp3、opus（ogg_vorbis）、pcm，Python 把 wav 当 pcm、aac 与 flac 当 mp3 的映射会返回与请求不符的音频，这里拒绝。未知引擎不回退到 neural，直接拒绝。textract 只收内联 `data:` 文档并以 `Document.Bytes` 发送，不收 S3 对象、URL 与页选择，按一页计价与准入，应答声称多页按失败。目录价格里没有 textract，所以 textract 部署需要价格覆盖才能通过准入。需要实机核对的点：polly 的计费字符头在 SSML 输入下的取值，`polly-fips` 与 `textract-fips` 主机，textract 的 `x-amz-json-1.1` 内容类型与 `Page` 字段缺省取值，PDF 同步调用对多页文档的错误类型。s3_vectors（用户已裁定向量端口形状未核实）与 agentcore（需要 MCP 与 agent 运行时）仍未实现。
+
+## 81. P5 跟进批 C-9（2026-11-27，Python 参考，未录制）
+
+black_forest_labs 来自仓库当前 Python 实现（black_forest_labs/image_generation），没有对厂商页或实机的核对，是第一个走作业轮询引擎的行：创建作业后读 `polling_url`，用同一把 key 轮询到 Ready，最多 200 次且受本次尝试的窗口约束。需要实机核对的点：轮询地址必须与 deployment 的 base_url 同源，Python 只要求 bfl.ai 域名内，所以 `api.bfl.ai` 返回其他区域主机的轮询地址时会被拒绝，需要把 deployment 的 base_url 设成返回轮询地址的那个区域主机（传输层本来就只连 deployment 自己的源）；状态词只认 Pending、Ready、Content Moderated、Request Moderated、Error、Failed、Task not found，其他一律失败关闭；按张数计量，宽高不在网关侧限制，厂商若按百万像素计价则此处低估，需要核价；结果图片地址只原样返回不抓取，且必须是 https；`image_url`、`image_prompt_strength` 与图片编辑不声明。
+
+## 82. P5 跟进批 C-10（2026-11-27，Python 参考，未录制）
+
+fal_ai 来自仓库当前 Python 实现（fal_ai/image_generation），没有对厂商页或实机的核对。Python 调同步的 fal.run，这里改走 queue.fal.run：提交后读 `status_url` 到 COMPLETED，再读 `response_url` 取图。作业引擎的轮询应答多了"转到另一个地址"一步，两个地址都必须与 deployment 的 base_url 同源，三个地址（含 `cancel_url`）必须同源，否则在带凭证之前拒绝。只声明 flux/dev、flux/schnell、flux-pro/v1.1、flux-pro/v1.1-ultra，其余模型拒绝；Python 对未知尺寸回退到 landscape_4_3 或 16:9、把 b64_json 当 url 返回，这里拒绝；各模型族只收文档里写明的额外字段（seed、enable_safety_checker、num_inference_steps、guidance_scale、safety_tolerance、enhance_prompt、raw），这些字段表来自厂商模型页的记忆而非本次抓取。按张数计量，fal 对 flux 按百万像素计价，宽高不在网关侧限制，这里会低估，需要核价。超时放弃时 queue 作业不会被取消（`cancel_url` 只校验不调用），厂商可能继续计费。需要实机核对的点：COMPLETED 状态应答是否带 `response_url`、失败作业在状态应答里的 `error` 形状、`status_url` 的子路径与提交路径不同时的授权行为。imgedit、video 与 chat 不声明。
+
+## 83. P5 跟进批 C-11（2026-11-27，Python 参考，未录制）
+
+runwayml 来自仓库当前 Python 实现（runwayml/image_generation），没有读过厂商页，台账里原先的"没有可用官方文档"理由仍然成立，所以这一行只是照 Python 的形状实现，没有核对实机。提交到 `/v1/text_to_image`，用任务 id 轮询 `/v1/tasks/{id}`，两者都建在 deployment 自己的服务路径之下，不使用厂商给出的地址，任务 id 只收字母、数字、短横与下划线且不超过 128 个字符。作业引擎因此多了一种轮询目标（服务路径之下的片段）。只声明 gen4_image 与 gemini_2.5_flash，一次一张，Python 对未知尺寸回退 1920:1080 这里拒绝，尺寸表沿用 Python 的五项（1792:1024 与 1024:1792 是否被厂商接受未核对），只转发 seed。`X-Runway-Version` 固定为 Python 当前默认的 2024-11-06。按张数计量，厂商按 credits 计价，需要价格覆盖才能通过准入。需要实机核对的点：状态词表（PENDING、RUNNING、THROTTLED、SUCCEEDED、FAILED、CANCELLED），output 数组元素的形状，轮询头是否还需要版本号以外的头。video 与 tts 不声明，视频端点需要另走 VideoProvider 的作业流。
+
+## 84. P5 跟进批 C-12（2026-11-28，Python 参考，未录制）
+
+deepgram 来自仓库当前 Python 实现（deepgram/audio_transcription），没有读过厂商页。`POST {base}/listen?model=..&language=..`，音频作为整个请求体（`application/octet-stream`，流式、有大小上限），`Authorization: Token {key}`。引擎多了三个服务钩子：`target`（调用落在服务路径之下的片段与查询串）、`raw_audio`（转写把唯一的音频部分当整个请求体）与 `form_fields`（多部分转写的文本字段映射）。只发 model 与 language，其余转写字段（prompt、temperature、include、时间戳粒度、分块、说话人、流式、任何额外选项）一律拒绝，因为 Deepgram 的每个功能开关单独计价，response_format 只收 json 与 verbose_json。应答只读第一个声道的第一个候选及其 words，Python 的说话人分离分支因永远不发 diarize 而不可达，应答没有可读的 duration 时 fail closed。按应答 `metadata.duration` 的秒数计量，需要价格覆盖才能通过准入。需要实机核对的点：不带 Content-Type 与带 octet-stream 时对容器格式的自动识别，多声道音频的计费与 channels 数量，`detected_language` 是否只在 `detect_language` 打开时出现，错误体形状。翻译、流式与 tts 不声明。
+
+## 85. P5 跟进批 C-13（2026-11-28，Python 参考，未录制）
+
+elevenlabs 来自仓库当前 Python 实现（elevenlabs/text_to_speech 与 audio_transcription），没有读过厂商页，端点路径、请求字段与声音表都是 Python 里的形状。tts 是 `POST /v1/text-to-speech/{voice_id}?output_format=..`，声音（Python 的十个 OpenAI 名称，或只含字母、数字、短横、下划线且不超过 64 个字符的声音 id，声音对象可用 voice_id、id、name 指定）作为一个被转义的路径段，输出格式只收 Python 映射的四项或"编码加数字"形式的厂商名，aac 与 flac 这里拒绝（Python 原样透传给厂商）。speed 只在 0.7 到 1.2 内写入 voice_settings.speed，同时给了 voice_settings.speed 则拒绝。只转发 voice_settings、language_code、seed、previous_text、next_text、apply_text_normalization，instructions、sse 流式与其余字段拒绝。stt 是 multipart 的 `POST /v1/speech-to-text`，字段为 model_id、language_code、temperature（0 到 2），其余转写字段拒绝，应答里只取 type 为 word 的词，缺文本或时间则 fail closed，应答不带时长，所以按准入上界结算。按字符计量（tts）与按秒计量（stt）都需要价格覆盖才能通过准入。需要实机核对的点：十个声音 id 是否仍有效，language_code 是 ISO 639-3 还是 639-1，temperature 的取值范围，stt 应答是否含 duration 可用于计量，speed 的上下限，apply_text_normalization 的取值。
+
+## 86. P5 跟进批 C-14（2026-11-28，Python 参考，未录制）
+
+azure_speech 来自仓库当前 Python 实现（azure/text_to_speech），没有读过厂商页。`POST {base}/cognitiveservices/v1`，请求体是由纯文本输入拼出的 SSML（`application/ssml+xml`，文本做 XML 转义），输出格式放在 `X-Microsoft-OutputFormat` 头里，鉴权是 `Ocp-Apim-Subscription-Key`。引擎为此多了一个服务钩子 `raw_request`，让原生服务给出非 JSON 的请求体、内容类型与额外头（头名受原生代码约束，不来自客户端）。deployment 的 base_url 必须是所在区域的 tts 主机（`https://{region}.tts.speech.microsoft.com`），Python 把 cognitive services 主机改写成 tts 主机的逻辑这里没有做，默认主机只是占位。令牌鉴权不声明。声音只收 Python 的六个 OpenAI 名称或只含字母、数字、短横、下划线的 Azure 声音名，格式收 Python 映射的四项（aac 与 flac 拒绝，Python 悄悄回成 mp3）或带已知前缀的厂商名，speed 换算成 -50% 到 +200% 的 prosody rate 并四舍五入到整数（Python 是向零截断）。输入里已经带 speak 元素（Python 原样透传）、instructions、流式与 style、styledegree、role、lang 一律拒绝，因为透传的 SSML 可以换声音与口音而改变计费。按字符计量，需要价格覆盖才能通过准入，应答为空时 fail closed。需要实机核对的点：区域主机下 `/cognitiveservices/v1` 是否仍是正确路径，rate 的合法区间，格式名表，计费是否按 SSML 全文字符而不是纯文本字符，自定义神经声音是否另计。
+
+## 87. P5 跟进批 C-15（2026-11-28，Python 参考，未录制）
+
+topaz 来自仓库当前 Python 实现（topaz/image_variations），没有读过厂商页。`POST {base}/image/v1/enhance` 是 multipart 表单，一个 image 文件加文本字段 output_width、output_height、output_format，鉴权是 `X-API-Key`，应答就是图片字节，不是任务，所以这里不轮询（交办单写的 `/status/{id}` 在 Python 里不存在）。应答被包成一张 b64_json 图片。引擎为此多了两个钩子：变体的 multipart 文本字段可由原生服务改写（`form_fields` 之前只接在转写上），以及原生服务可声明应答是文件字节（`binary_answer`，请求头 Accept 为 `*/*`，Python 发的是 `image/jpeg`）。只收 n 为 1、response_format 为 b64_json（Python 把它原样当作 output_format 发出去，对 url 与 b64_json 都不成立，这里拒绝 url）、两边各为 1 到 32768 的整数 size、output_format 为 jpeg、jpg、png，其余字段一律拒绝，user 与 model 不转发，模型名不发给厂商（与 Python 一致，所以五个模型名在这里没有区别）。应答不是 JPEG 或 PNG，或超过 32 MiB 时 fail closed（Python 把任何字节都当图片）。按张数计量，需要价格覆盖才能通过准入。需要实机核对的点：厂商是否要求 model 字段，output_format 的合法取值（是否含 tiff），尺寸上限，Accept 头是否影响输出格式，应答在失败时是否也可能是 200 加 JSON，计费是否按输出像素。
+
+## 88. P5 跟进批 C-16（2026-11-28，Python 参考，未录制）
+
+stability 的文生图来自仓库当前 Python 实现（stability/image_generation 与 types/llms/stability.py），没有读过厂商页。`POST {base}/v2beta/stable-image/generate/{sd3|ultra|core}` 是 multipart 文本字段表单（prompt、output_format、aspect_ratio、negative_prompt、seed、style_preset，sd3 变体再加 model），鉴权是 Bearer，应答是 JSON，含 base64 图片与 finish_reason。引擎为此多了钩子 `form_request`（整个请求作为 multipart 文本字段发送，generate 调用也会带上 `target` 的路径段）。模型到端点用精确名单（sd3、六个 sd3 变体、stable-image-ultra、stable-image-core），Python 的子串匹配与"未知模型回落到 sd3 端点"这里拒绝。sd3 变体在这里作为 model 字段发出，Python 并不发（所以 Python 里各变体实际都落到默认模型）。size 只映射 Python 的五个尺寸，其余拒绝，size 与 aspect_ratio 并用拒绝。只收 n 为 1、response_format 为 b64_json、output_format 为 jpeg、png、webp（默认 png），以及上面几个字段，其余字段与流式一律拒绝。只有 finish_reason 为 SUCCESS 才算应答，CONTENT_FILTERED 作为对请求的拒绝（BadRequest），其他取值、errors 成员、不是 JPEG、PNG、WebP 的 base64 图片、超过 32 MiB 一律 fail closed（Python 只拒绝 CONTENT_FILTERED，其他 finish_reason 与空图片会放行）。按张数计量，需要价格覆盖才能通过准入。需要实机核对的点：model 字段是否接受六个变体名，各端点是否接受 output_format 与 negative_prompt，aspect_ratio 的合法取值表，finish_reason 的全部取值，seed 上限，style_preset 的字符集，Accept 为 application/json 时 ultra 与 core 是否同样返回 JSON。
+
+## 89. P5 跟进批 C-17（2026-11-28，Python 参考，未录制）
+
+oci 来自仓库当前 Python 实现（chat/transformation.py、generic.py、cohere.py、common_utils.py），没有对厂商页或实机的核对，第 37 任务的推迟说明由本节取代。实现放在 native crate 的 prompt 适配器上，签名走 `OciSignature` 凭证（`oci_api_key` 凭证的租户、用户、指纹和 RSA 私钥，只用凭证自带的身份，没有主机身份回退，客户端自带的 key 被拒），请求发到部署基址的 `/20231130/actions/chat`，请求体 `{compartmentId, servingMode, chatRequest}`，`cohere.*` 模型用 COHERE 形（`message`、`chatHistory`、`preambleOverride`、`stopSequences`），其余用 GENERIC 形（文本 part 的 messages）。compartment 取部署参数 `compartment_id`（必填），`serving_mode` 取 `ON_DEMAND`（缺省）或 `DEDICATED`（`endpoint_id` 缺省取模型名）。只为适配器可签名的端点签名：组织部署必须是 https、无端口、无用户信息、官方 `inference.generativeai.<region>.oci.<realm 域>` 主机（realm 域取 Python 表里的 19 个），region 参数若给出必须等于主机里的 region，网关级部署的基址由管理员设置，按原样签名，客户端给的 URL 从不被用。需要实机核对的点：签名头集合（`(request-target) date host x-content-sha256 content-length content-type`）OCI 是否接受、GENERIC 与 COHERE 载荷的字段名与大小写、`maxCompletionTokens` 的适用模型（Python 还查目录的 reasoning 标记，这里只按 `openai.*`（`openai.gpt-oss*` 除外）判断）、未给上限时按 Python 补 4096、finishReason 取值（只认 COMPLETE 与 MAX_TOKENS，其他值与带 toolCalls、非文本 part、多个 choice、顶层 error 的应答一律按失败，Python 会把其他取值当作 stop）、usage 缺 completionTokens 时按估算、错误体形状、各 realm 的主机。未做的部分：流式、工具与工具结果、图片、n、seed、response_format、reasoning_effort、emb、rerank、区域发现（`~/.oci/regions-config.json` 与 `OCI_REGION_METADATA`）。上限按未强制处理，所以带预算的调用会在准入时因无法给出上界而被拒。
+
+## 90. P5 跟进批 C-18（2026-11-28，Python 参考，未录制）
+
+watsonx 与 watsonx_text 来自仓库当前 Python 实现（watsonx/common_utils.py、chat/transformation.py、chat/handler.py、completion/transformation.py 与 types/llms/watsonx.py），没有对厂商页或实机的核对，第 37 任务的推迟说明由本节取代。实现放在 native crate 的 prompt 适配器上，两个适配器共用一个模块。鉴权走 `ibm_iam` 凭证：API key 在 IBM 固定端点 `https://iam.cloud.ibm.com/identity/token` 换成 Bearer，凭证里写了别的 `iam_endpoint` 一律拒绝（Python 允许用 `WATSONX_IAM_URL` 改端点），密钥只发给 IBM，只用凭证自带的 key，没有主机身份回退，客户端自带的 key 按 Bearer 直接发给部署基址。watsonx 发 `POST {base}/ml/v1/text/chat?version=`，body 是 `model_id`、`project_id`（没有则 `space_id`，两者都给时按 Python 取 project）、`messages`、`max_tokens`、`temperature`、`top_p`、`stop`、`seed`，按 chat completion 形状读应答。watsonx_text 发 `POST {base}/ml/v1/text/generation?version=`，body 是部署模板渲染的 `input`、`parameters`（`max_new_tokens`、`temperature`、`top_p`、`stop_sequences`、`random_seed`）和同样的范围字段，应答读 `results[0]`。`version` 取部署参数 `api_version`，缺省 `2024-03-13`。`deployment/<id>` 形的模型走 `/ml/v1/deployments/<id>/text/{chat,generation}` 且不带 model_id 与范围字段。部署必须给 `project_id` 或 `space_id`（deployment 模型除外），空值与两者都缺一律按配置错误在发送前失败。chat 只收 system、user、assistant 的纯文本消息，其余角色、非文本内容、工具、response_format、n 与流式都在发送前拒绝。应答带工具调用、不是恰好一个文本 choice、finish_reason 不在 stop、length、content_filter 内（生成接口为 eos_token、stop_sequence、max_tokens、token_limit，其他如 not_finished、cancelled、time_limit、error 一律按失败）都按失败，Python 对未知取值不拒绝。上限按未强制处理，所以带预算的调用会在准入时因无法给出上界而被拒。需要实机核对的点：`version` 的合法取值与是否必需、text/chat 是否接受 `stop` 与 `seed`、生成接口 `temperature` 在默认 greedy 解码下是否生效（Python 也不发 `decoding_method`）、`stop_reason` 的全部取值、各区域基址、IAM 响应字段（`access_token`、`expires_in`）、错误体形状、space 与 project 同时给出时的优先级。未做的部分：流式、工具、response_format、n、frequency_penalty 与 presence_penalty、decoding_method、moderations、zen API key 与自带 token、按模型名选 prompt 模板、emb、rerank、stt 与 a2a。
+
+第 90 节补记（测试缺口）：服务端 `IbmIamSource` 拒绝凭证里非 IBM 固定端点的 `iam_endpoint`，该分支没有自动化测试，因为服务端的 TokenSource 目前没有测试挂载点（SAP、OCI、GDCH 的同类分支同样如此），由实机或后续服务端装配测试补上。适配器本身的变异检查（5 个变异体）都被各自的失败用例杀死。
+
+## 91. P5 跟进批 C-19（2026-11-29，Python 参考，未录制）
+
+gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、authenticator.py、utils.py），没有对厂商页或实机的核对，第 35 任务的未实现说明由本节取代。实现放在 native crate 的 prompt 适配器上，请求发到部署基址的 `/chat/completions`，body 是 `model`、`messages`、`max_tokens`、`temperature`、`top_p`，应答按 chat completion 形状读取，输入 token 数含 `precached_prompt_tokens`。`developer` 消息按 system 发，第一条之后的 system 按 user 发，temperature 为 0 时发 top_p 为 0 且不发 temperature，此时非零 top_p 一律拒绝（Python 取决于参数顺序）。令牌走 `oauth_client_credentials` 凭证：对凭证自带的 token endpoint 发 POST，HTTP Basic 认证（client_id:client_secret），每次请求带新的 `RqUID`（随机 UUID），表单体只有 `scope`（缺省 `GIGACHAT_API_PERS`），应答读 `access_token` 或 `tok`，过期时间读毫秒纪元的 `expires_at` 或 `exp`，缺省 300 秒，已过期的应答按失败。证书：服务的证书链不在平台信任库里，Python 靠关闭校验（`ssl_verify=False`）绕过，这里从不关闭校验。global 部署的 `ca_pem` 参数给出额外的 PEM 根证书（至少一张证书，不超过 64 KiB），追加在平台根证书之上，只作用于该部署的 API 主机与令牌端点，网关自己不携带也不下载任何根证书。组织部署一旦设置 `ca_pem`，在发送与取令牌之前就被拒绝，组织管理员不能增加信任根。只收 text 消息与 max_tokens、max_completion_tokens、temperature、top_p，工具、functions、response_format、stop（Python 静默丢弃）、流式、图片与文件、embeddings 一律拒绝或未做。带 function_call、不是恰好一个文本 choice、finish_reason 不是 stop 与 length 的应答按失败。上限按未强制处理，带预算的调用会在准入时因无法给出上界而被拒。需要实机核对的点：令牌端点是否接受 Basic 认证加表单 scope、`RqUID` 的格式要求、应答里 `expires_at` 的单位、finish_reason 的全部取值（含 blacklist、error）、`precached_prompt_tokens` 是否应计入输入、各 realm 的主机与端口、俄罗斯可信根证书能否直接作为 `ca_pem`。服务端 TokenSource（`ca_pem` 的组织拒绝与证书解析失败分支）没有自动化测试挂载点，由实机或服务端装配测试补上。
+
+第 91 节补记（测试缺口）：没有 TLS 测试夹具，`TrustRoots` 追加到 `TlsProfile::ExtraRoots` 之后，经自定义根证书完成真实 TLS 握手的路径没有自动化测试，只有 PEM 解析、大小上限与组织部署拒绝由测试覆盖。握手成功与证书不在额外根里时握手失败这两个分支由实机或后续带 TLS 夹具的测试补上。

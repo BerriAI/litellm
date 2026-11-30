@@ -419,6 +419,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
                             captured_model: captured,
                             base_url: &base,
                             provider_params: &row.params.provider,
+                            flags: None,
                         })
                         .count_tokens_native
             })
@@ -447,6 +448,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
             captured_model: captured,
             base_url: &base,
             provider_params: &row.params.provider,
+            flags: None,
         };
         let span =
             tracing::info_span!("provider.count_tokens", model = %upstream_model_of(row, captured));
@@ -487,6 +489,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
                             captured_model: captured,
                             base_url: &base,
                             provider_params: &row.params.provider,
+                            flags: None,
                         })
                         .tokenizer
                 })

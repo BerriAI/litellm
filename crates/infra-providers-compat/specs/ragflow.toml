@@ -1,0 +1,45 @@
+# RAGFlow (plan P5 Task 31, batch D2b, self-hosted). Evidence: infiniflow/ragflow docs/references/http_api_reference.md on main (checked 2026-11-15, first 100000 of 240171 characters read, doc, not recorded): POST /api/v1/openai/{chat_id}/chat/completions, Authorization: Bearer with an API key, model optional (the assistant's own model answers), messages required with the last one from the user, stream, usage in the final streamed chunk and in a non-streamed reply.
+# The chat id is part of the path, so the deployment's base_url carries it (https://host/api/v1/openai/{chat_id}), one deployment per assistant, and is set by an administrator, never by a client. The site outline still lists the older chats_openai path, the repository main is followed. The agent route (/api/v1/agents/chat/completions, agent_id in the body) is not declared. Which OpenAI parameters are ignored is not listed, so only stream is declared and no output cap name is declared. An error can arrive as HTTP 200 with a business code (102 for a last message not from the user), such a body is not a chat reply and is refused as one. Nothing settles at zero, the cap is not documented as enforced. A private network is not allowed for this spec until a ruling covers it.
+schema_version = 1
+id = "ragflow"
+display_name = "RAGFlow"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+supported = ["stream"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"

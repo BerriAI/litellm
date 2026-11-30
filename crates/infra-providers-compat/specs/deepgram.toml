@@ -1,0 +1,46 @@
+# Deepgram speech to text (plan P5 follow-up to Task 39). Evidence: litellm/llms/deepgram/audio_transcription (reference gateway, read 2026-11-28, not recorded), no vendor page was read. POST {base}/listen?model=..&language=.. carries the audio as the whole request body under Authorization Token and answers JSON. Only model and language are sent, every other transcription field (prompt, temperature, include, granularities, chunking, speaker names, streaming, any extra option) is refused because each Deepgram feature flag is priced separately, and a response format other than json or verbose_json is refused. The answer is read as the first alternative of the first channel with its words, the reference's diarization branch is not reachable because diarize is never sent, and an answer without a readable duration fails closed. The audio is sent as application/octet-stream and is size bounded. Transcription is metered by the duration the answer reports. Translation, streaming and text to speech are not declared.
+schema_version = 1
+id = "deepgram"
+display_name = "Deepgram"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.deepgram.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+audio_transcriptions = "/listen"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Token {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.audio_transcription]
+units = "seconds"
+native = "deepgram_transcription"
+
+[capabilities]
+tools = false

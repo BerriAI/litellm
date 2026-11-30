@@ -4,7 +4,9 @@
 //! (`/converse`, `/converse-stream`), messages is InvokeModel with an Anthropic body (`/invoke`,
 //! `/invoke-with-response-stream`), token counting is `/count-tokens`, all under
 //! `/model/{modelId}`. Requests are signed with SigV4 (service `bedrock`) through
-//! `litellm-infra-cloud-auth`, or carry a Bedrock API key as a bearer token. The deployment's
+//! `litellm-infra-cloud-auth`, or carry a Bedrock API key as a bearer token. The same transport
+//! serves Amazon Polly speech and Amazon Textract OCR; an organization's endpoint must be an
+//! official host of the service its adapter declares (`transport::Host`). The deployment's
 //! `base_url` is the runtime endpoint; the signing region is the deployment parameter `region`,
 //! else the one in the endpoint host, else the one in an ARN model id. Streams are AWS
 //! event-stream frames, cut by the shared framer (frame length bounded, prelude and message CRC
@@ -20,10 +22,12 @@ pub mod event_stream;
 mod files;
 mod images;
 mod invoke;
+mod polly;
 mod rerank;
 mod responses;
 mod s3;
 pub mod sigv4;
+mod textract;
 mod transport;
 
 use std::collections::BTreeSet;
@@ -51,8 +55,10 @@ use crate::sigv4::SigV4Signer;
 
 pub use crate::batches::PARAM_ROLE_ARN;
 pub use crate::batches::control_url as control_url_of;
+pub use crate::polly::{PROVIDER_ID as POLLY_ID, PollyAdapter};
 pub use crate::s3::PARAM_S3_BUCKET;
 pub use crate::s3::object_url as s3_object_url;
+pub use crate::textract::{MODEL as TEXTRACT_MODEL, PROVIDER_ID as TEXTRACT_ID, TextractAdapter};
 pub use crate::transport::{MAX_RESPONSE_BYTES, PARAM_REGION, SERVICE, agent_runtime_url};
 
 pub const PROVIDER_ID: &str = "bedrock";
@@ -375,5 +381,9 @@ impl CountTokensProvider for BedrockAdapter {
 }
 
 pub fn all(deps: BedrockDeps) -> Result<Vec<ProviderPorts>, BuildError> {
-    Ok(vec![BedrockAdapter::new(deps)?.ports()])
+    Ok(vec![
+        BedrockAdapter::new(deps.clone())?.ports(),
+        PollyAdapter::new(deps.clone())?.ports(),
+        TextractAdapter::new(deps)?.ports(),
+    ])
 }

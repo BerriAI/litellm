@@ -1,0 +1,46 @@
+# Nimble search (plan P5 follow-up to Task 42). Evidence: litellm/llms/nimble/search/transformation.py (reference gateway, read 2026-11-25, not recorded). Only the request fields the reference passes and the vendor page shows are declared, the mapper refuses any other field before it is sent. One query is one flat billed unit, so no field that raises the vendor's own price per call is passed and the result count is capped. A status that proves the request did not run is not documented, so nothing settles at zero on a status alone. POST /search with query and max_results (the reference sends it unclamped, here at most 10), results[] with title, url, content, description and publish_date. The fields come from the reference's examples only and are unverified against the vendor page, so the live case is an exception. The vendor's search depth options are not declared.
+schema_version = 1
+id = "nimble"
+display_name = "Nimble"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://sdk.nimbleway.com/v2"
+base_url_override = "deployment"
+
+[endpoint.paths]
+search = "/search"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.search]
+units = "queries"
+native = "nimble_search"
+
+[capabilities]
+tools = false

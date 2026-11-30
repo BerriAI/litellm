@@ -72,6 +72,7 @@ async fn cohere_embeddings_split_at_96() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     assert_eq!(
         adapter().capabilities(&view).max_batch,
@@ -109,6 +110,7 @@ async fn live_chat_citations_and_billed_units() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let span = tracing::Span::none();
     let request: chat::Request = serde_json::from_value(json!({
@@ -164,6 +166,7 @@ async fn live_embeddings_at_the_limit() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let span = tracing::Span::none();
     let request: embeddings::Request = serde_json::from_value(

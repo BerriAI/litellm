@@ -1,0 +1,51 @@
+# Amazon Bedrock Mantle (plan P5 Task 36). Evidence: https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html and .../inference-chat-completions.html (read 2026-11-21, doc, not recorded) for the host https://bedrock-mantle.{region}.api.aws, POST /v1/chat/completions (a few models sit under /openai/v1 instead, the page says a wrong prefix is a 400, so the deployment's base names the prefix and the region) and a Bedrock API key as Authorization: Bearer.
+# The page documents the request and response only as OpenAI compatible. The matrix is therefore the smallest common set, the cap name is max_tokens and unverified, the usage object is read as OpenAI's and settles at the admission bound when it cannot be read, and streamed usage is estimated. NOT implemented: SigV4 (the service name is stated as bedrock-mantle by one source and as bedrock by an AWS example), the Anthropic-shaped /anthropic/v1/messages and the Responses API (their bodies and usage are not on the pages read). The deployment's region host is the only credential target, a Bedrock key is never sent elsewhere.
+schema_version = 1
+id = "bedrock_mantle"
+display_name = "Amazon Bedrock Mantle"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens", "temperature", "top_p", "stop", "stream"]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = false

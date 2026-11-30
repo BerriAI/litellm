@@ -84,6 +84,8 @@ pub enum IntegrityError {
 
 const SKIPPED_TOP_LEVEL_KEYS: [&str; 1] = ["sample_spec"];
 const SUPPORTS_PREFIX: &str = "supports_";
+/// The one capability key the catalog writes without the `supports_` prefix.
+const THINKING_ALWAYS_ON: &str = "thinking_always_on";
 
 impl CatalogDocument {
     /// Exact name first; then a case-insensitive match, but only when it is unambiguous.
@@ -177,7 +179,10 @@ fn capabilities(entry: &Map<String, Value>) -> (Capabilities, Vec<String>) {
         supports: entry
             .iter()
             .filter(|(_, value)| value.as_bool() == Some(true))
-            .filter_map(|(key, _)| key.strip_prefix(SUPPORTS_PREFIX))
+            .filter_map(|(key, _)| {
+                key.strip_prefix(SUPPORTS_PREFIX)
+                    .or((key == THINKING_ALWAYS_ON).then_some(THINKING_ALWAYS_ON))
+            })
             .map(str::to_owned)
             .collect(),
         deprecation_date: text("deprecation_date").and_then(|date| date.parse().ok()),

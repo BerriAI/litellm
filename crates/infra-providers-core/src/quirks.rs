@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use http::HeaderMap;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::Endpoint;
-use litellm_ports::provider::{FrozenBody, Protocol, ProtocolSet};
+use litellm_ports::provider::{FrozenBody, ModelFlags, Protocol, ProtocolSet};
 use litellm_protocol::{chat, completions, embeddings, messages, responses};
 use serde_json::value::RawValue;
 use url::Url;
@@ -25,6 +25,8 @@ pub struct QuirkCx<'a> {
     pub spec: &'a ValidatedSpec,
     pub protocol: Protocol,
     pub model: &'a str,
+    /// What the catalog (or the spec's unknown-model profile) says the model can do.
+    pub flags: ModelFlags,
 }
 
 /// The upstream request after the parameter matrix.
@@ -84,6 +86,12 @@ pub struct UsageExtras {
 pub trait CompatQuirks: Send + Sync {
     fn id(&self) -> &'static str;
     fn protocols(&self) -> ProtocolSet;
+
+    /// Whether the hook reads `QuirkCx::flags`, which makes the spec declare an unknown-model
+    /// profile.
+    fn reads_flags(&self) -> bool {
+        false
+    }
 
     fn rewrite_request(
         &self,

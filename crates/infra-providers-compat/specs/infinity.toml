@@ -1,0 +1,56 @@
+# Infinity embedding and rerank server (plan P5 follow-up to Task 38). Evidence: litellm/llms/infinity/embedding/transformation.py and rerank/transformation.py (reference gateway, read 2026-11-25, not recorded) for /embeddings with encoding_format, modality and dimensions sent as output_dimension, /rerank answering results[] with a string document and usage prompt_tokens and total_tokens, Bearer auth, and no default host. The server is self-hosted: allow_private_network is for this built-in local spec only and still needs a platform_admin allowance per deployment (design 8.14), the key is optional.
+schema_version = 1
+id = "infinity"
+display_name = "Infinity"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+allow_private_network = true
+
+[endpoint.paths]
+embeddings = "/embeddings"
+rerank = "/rerank"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+optional = true
+
+[protocols.embeddings]
+
+[params.embeddings]
+supported = ["encoding_format"]
+renames = { dimensions = "output_dimension" }
+
+[params.embeddings.extra.modality]
+type = "string"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.rerank]
+units = "tokens"
+native = "infinity_rerank"
+
+[capabilities]
+tools = false

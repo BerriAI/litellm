@@ -1,0 +1,55 @@
+# Bytez (plan P5 Task 34, batch E1). Evidence: https://docs.bytez.com/http-reference/oaiCompliant/chatCompletions.md and https://docs.bytez.com/model-api/docs/task/chat (read 2026-11-21, doc, not recorded) for POST https://api.bytez.com/models/v2/openai/v1/chat/completions, the parameters (max_completion_tokens with default 256, temperature, top_p, presence_penalty, frequency_penalty, logprobs, top_logprobs) and the response (id, object, created, choices), and https://docs.bytez.com/http-reference/model/run.md for the 401 and 429 statuses.
+# Auth is the raw key in the Authorization header with no scheme (the vendor pages say "Set Authorization header to BYTEZ_KEY"), the user ruled this over the plan's `Key` scheme, which no page shows. The pages document no usage object and no streamed format, so usage is estimated and a streaming call is refused. The design lists bytez as a native adapter, the OpenAI-compatible route needs only a spec, so it is served here (design A.1 and the ledger follow). The native route /models/v2/{modelId} is not used, its chat output shape is not documented. The cap is documented as a parameter, not as enforced, so a hard budget refuses.
+schema_version = 1
+id = "bytez"
+display_name = "Bytez"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.bytez.com/models/v2/openai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "{key}"
+
+[protocols.chat]
+stream = false
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_completion_tokens"
+supported = [
+  "max_completion_tokens", "temperature", "top_p", "presence_penalty", "frequency_penalty", "logprobs",
+  "top_logprobs",
+]
+renames = { max_tokens = "max_completion_tokens" }
+
+[usage]
+source = "estimated"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# 401 and 429 are the documented statuses and neither proves the request did not run.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = false
