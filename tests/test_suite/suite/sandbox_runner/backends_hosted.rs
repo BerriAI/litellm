@@ -397,7 +397,9 @@ mod local {
         CodeRun, CodeSandbox, CodeSandboxError, CodeSandboxSpec, MAX_OUTPUT_BYTES,
         TRUNCATION_MARKER,
     };
-    use litellm_sandbox_runner::code_exec::{LocalCodeConfig, LocalCodeSandbox};
+    use litellm_sandbox_runner::code_exec::{
+        LocalCodeConfig, LocalCodeSandbox, read_regular_capped,
+    };
     use litellm_test_suite::dist_dir;
     use litellm_test_suite::runner_harness::fixture;
 
@@ -527,5 +529,56 @@ mod local {
             .create(&spec(vec![("../escape.txt".to_owned(), b"x".to_vec())]))
             .await;
         assert!(matches!(traversal, Err(CodeSandboxError::Rejected(_))));
+    }
+
+    #[tokio::test]
+    async fn local_code_sandbox_returns_only_regular_files_within_the_size_cap() {
+        let (backend, _) = sandbox("code_local_files", true);
+        let handle = backend.create(&spec(Vec::new())).await.unwrap();
+        let out = backend
+            .run(
+                &handle,
+                &sh(
+                    "head -c 1048576 /dev/zero > exact; head -c 1048577 /dev/zero > over; \
+                     echo hi > small; ln -s /etc/hosts link; ln -s small alias",
+                ),
+            )
+            .await
+            .unwrap();
+        let mut names: Vec<&str> = out.files.iter().map(|(n, _)| n.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["exact", "small"]);
+        assert_eq!(out.files_refused, ["over"]);
+    }
+
+    #[tokio::test]
+    async fn local_code_sandbox_returns_at_most_the_configured_number_of_files() {
+        let (backend, _) = sandbox("code_local_file_count", true);
+        let handle = backend.create(&spec(Vec::new())).await.unwrap();
+        let out = backend
+            .run(
+                &handle,
+                &sh("for n in 1 2 3 4 5 6 7 8 9 10; do echo $n > f$n; done"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.files.len(), 8);
+        assert_eq!(out.files_refused.len(), 2);
+    }
+
+    #[test]
+    fn read_regular_capped_refuses_symlinks_directories_and_files_over_the_cap() {
+        let dir = dist_dir("code_local_read_capped").unwrap();
+        let exact = dir.join("exact");
+        let over = dir.join("over");
+        std::fs::write(&exact, [b'x'; 10]).unwrap();
+        std::fs::write(&over, [b'x'; 11]).unwrap();
+        std::os::unix::fs::symlink(&exact, dir.join("link")).unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        assert_eq!(read_regular_capped(&exact, 10), Some(vec![b'x'; 10]));
+        assert_eq!(read_regular_capped(&over, 10), None);
+        assert_eq!(read_regular_capped(&dir.join("link"), 10), None);
+        assert_eq!(read_regular_capped(&dir.join("sub"), 10), None);
+        assert_eq!(read_regular_capped(&dir.join("missing"), 10), None);
     }
 }

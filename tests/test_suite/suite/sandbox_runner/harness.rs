@@ -1849,3 +1849,174 @@ impl HarnessCreateBodyForTest {
         }
     }
 }
+
+fn native_id_line(binary: &str, id: &str) -> Value {
+    match binary {
+        "claude" => json!({"type": "system", "subtype": "init", "session_id": id}),
+        "codex" => json!({"type": "thread.started", "thread_id": id}),
+        "opencode" => json!({"type": "step_start", "sessionID": id}),
+        _ => json!({"type": "session", "id": id, "cwd": "/tmp/x"}),
+    }
+}
+
+fn hostile_native_ids() -> Vec<String> {
+    vec![
+        "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+        "-x".to_owned(),
+        "../escape".to_owned(),
+        "has space".to_owned(),
+        "a".repeat(129),
+    ]
+}
+
+fn argv_resumes_a_session(argv: &[String]) -> bool {
+    argv.iter()
+        .any(|a| ["--resume", "--session", "--fork", "resume"].contains(&a.as_str()))
+}
+
+#[tokio::test]
+async fn native_session_ids_from_cli_output_must_be_plain_identifiers() {
+    let rig = Rig::with(
+        "harness_native_id_events",
+        &["claude", "codex", "opencode", "pi"],
+        |cfg| cfg.max_sessions = 64,
+    );
+    for (binary, harness) in CLIS {
+        let turn = |id: &str| json!({"record": rig.rec_pattern(binary), "lines": [native_id_line(binary, id)]});
+        script(
+            &rig.bin,
+            binary,
+            &json!({"turns": [turn("sess_1-ok"), turn("sess_1-ok")]}),
+        );
+        let id = Ulid::new();
+        rig.create(id, harness, "full").await.unwrap();
+        rig.run(id, "one").await;
+        let stored = rig.sessions.get(rig.org, id).unwrap().native_session_id;
+        assert_eq!(
+            stored.as_deref().and_then(|s| s.split('@').next()),
+            Some("sess_1-ok"),
+            "{binary}"
+        );
+        rig.run(id, "two").await;
+        assert!(
+            argv_of(&rig.record(binary, 1))
+                .iter()
+                .any(|a| a.contains("sess_1-ok")),
+            "{binary}"
+        );
+
+        for hostile in hostile_native_ids() {
+            script(
+                &rig.bin,
+                binary,
+                &json!({"turns": [turn(&hostile), turn(&hostile)]}),
+            );
+            let id = Ulid::new();
+            rig.create(id, harness, "full").await.unwrap();
+            rig.run(id, "one").await;
+            assert_eq!(
+                rig.sessions.get(rig.org, id).unwrap().native_session_id,
+                None,
+                "{binary}: {hostile}"
+            );
+            rig.run(id, "two").await;
+            let argv = argv_of(&rig.record(binary, 1));
+            assert!(
+                !argv.iter().any(|a| a.contains(&hostile)),
+                "{binary}: {hostile}"
+            );
+            assert!(!argv_resumes_a_session(&argv), "{binary}: {hostile}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn stored_native_session_ids_that_look_like_flags_never_reach_argv() {
+    let rig = Rig::start(
+        "harness_native_id_state",
+        &["claude", "codex", "opencode", "pi"],
+    );
+    for (binary, harness) in CLIS {
+        let turn = || json!({"record": rig.rec_pattern(binary), "lines": [native_id_line(binary, "sess_1-ok")]});
+        script(
+            &rig.bin,
+            binary,
+            &json!({"turns": (0..8).map(|_| turn()).collect::<Vec<_>>()}),
+        );
+        let id = Ulid::new();
+        rig.create(id, harness, "full").await.unwrap();
+        rig.run(id, "one").await;
+
+        for (n, hostile) in hostile_native_ids().into_iter().enumerate() {
+            let state_path = rig.volume(id).join("state.json");
+            let mut state: Value =
+                serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            state["native_session_id"] = json!(hostile);
+            std::fs::write(&state_path, state.to_string()).unwrap();
+            let restarted = HarnessSessions::new(rig.cfg.clone(), max_resources()).unwrap();
+            let mut body = rig.body(id, harness, "full");
+            body.resume = true;
+            restarted
+                .create(&body, SecretValue::new(TOKEN))
+                .await
+                .unwrap();
+            let events: Vec<HarnessEventWire> = restarted
+                .start_turn(
+                    rig.org,
+                    id,
+                    &HarnessTurnBody {
+                        prompt: "again".to_owned(),
+                        max_turns: None,
+                        timeout_secs: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .into_stream()
+                .collect()
+                .await;
+            assert!(!events.is_empty());
+            let argv = argv_of(&rig.record(binary, n + 1));
+            assert!(
+                !argv.iter().any(|a| a.contains(&hostile)),
+                "{binary}: {hostile}"
+            );
+            assert!(!argv_resumes_a_session(&argv), "{binary}: {hostile}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_turn_neither_logs_nor_returns_the_callback_token_from_stderr() {
+    let (logs, _guard) = capture_logs();
+    let rig = Rig::start("harness_stderr_token", &["claude", "codex"]);
+    for (binary, harness) in [("claude", "claude_code"), ("codex", "codex")] {
+        let (_, token_var) = allowed_env(binary);
+        script(
+            &rig.bin,
+            binary,
+            &json!({"turns": [{"lines": [], "stderr_env": token_var, "exit": 1}]}),
+        );
+        let id = Ulid::new();
+        rig.create(id, harness, "full").await.unwrap();
+        let events = rig.run(id, "go").await;
+        let done = finished(&events);
+        assert_eq!(done.stop, StopReason::RuntimeError, "{binary}");
+        assert!(
+            done.text.contains("request failed with credential"),
+            "{binary}: {}",
+            done.text
+        );
+        assert!(!done.text.contains(TOKEN), "{binary}: {}", done.text);
+    }
+    assert!(
+        logs.text()
+            .contains("harness turn ended with a runtime error")
+    );
+    assert!(!logs.text().contains(TOKEN), "{}", logs.text());
+    assert!(
+        !logs.text().contains("request failed with credential"),
+        "{}",
+        logs.text()
+    );
+}

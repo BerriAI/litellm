@@ -18,6 +18,35 @@ use super::events::{
 
 pub const TOKEN_ENV: &str = "LITELLM_HARNESS_TOKEN";
 const PROVIDER_ID: &str = "litellm";
+const NATIVE_ID_MAX: usize = 128;
+
+pub fn valid_native_id(id: &str) -> bool {
+    (1..=NATIVE_ID_MAX).contains(&id.len())
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn usable_native(native: Option<&str>) -> Option<&str> {
+    native.filter(|id| {
+        let valid = valid_native_id(id);
+        if !valid {
+            tracing::warn!("a stored native session id was refused");
+        }
+        valid
+    })
+}
+
+fn usable_pi_native(native: Option<&str>) -> Option<&str> {
+    native.filter(|stored| {
+        let valid = valid_native_id(stored.split_once('@').map_or(stored, |(id, _)| id));
+        if !valid {
+            tracing::warn!("a stored native session id was refused");
+        }
+        valid
+    })
+}
 
 pub struct CliContext {
     pub harness: Harness,
@@ -311,7 +340,7 @@ impl StreamState for ClaudeState {
     }
 
     fn native_session_id(&self) -> Option<String> {
-        self.session_id.clone()
+        self.session_id.clone().filter(|id| valid_native_id(id))
     }
 
     fn finish(&self, exit_code: i32, stderr_tail: &[String]) -> Result<String, String> {
@@ -349,6 +378,7 @@ impl CliAdapter for ClaudeAdapter {
     }
 
     fn plan(&self, ctx: &CliContext, prompt: &str, native: Option<&str>) -> CliPlan {
+        let native = usable_native(native);
         let mode = match ctx.permissions {
             Permission::ReadOnly => "plan",
             Permission::Ask => "default",
@@ -605,7 +635,7 @@ impl StreamState for CodexState {
     }
 
     fn native_session_id(&self) -> Option<String> {
-        self.thread_id.clone()
+        self.thread_id.clone().filter(|id| valid_native_id(id))
     }
 
     fn finish(&self, exit_code: i32, stderr_tail: &[String]) -> Result<String, String> {
@@ -640,6 +670,7 @@ impl CliAdapter for CodexAdapter {
     }
 
     fn plan(&self, ctx: &CliContext, prompt: &str, native: Option<&str>) -> CliPlan {
+        let native = usable_native(native);
         let mut argv = match native {
             Some(id) => strings(&["codex", "exec", "resume", id]),
             None => strings(&["codex", "exec"]),
@@ -826,7 +857,7 @@ impl StreamState for OpencodeState {
     }
 
     fn native_session_id(&self) -> Option<String> {
-        self.session_id.clone()
+        self.session_id.clone().filter(|id| valid_native_id(id))
     }
 
     fn finish(&self, exit_code: i32, stderr_tail: &[String]) -> Result<String, String> {
@@ -947,6 +978,7 @@ impl CliAdapter for OpencodeAdapter {
     }
 
     fn plan(&self, ctx: &CliContext, prompt: &str, native: Option<&str>) -> CliPlan {
+        let native = usable_native(native);
         let mut argv = strings(&[
             "opencode",
             "run",
@@ -1129,8 +1161,8 @@ impl StreamState for PiState {
 
     fn native_session_id(&self) -> Option<String> {
         match (&self.session_id, &self.session_cwd) {
-            (Some(id), Some(cwd)) => Some(format!("{id}@{cwd}")),
-            (Some(id), None) => Some(id.clone()),
+            (Some(id), Some(cwd)) if valid_native_id(id) => Some(format!("{id}@{cwd}")),
+            (Some(id), None) if valid_native_id(id) => Some(id.clone()),
             _ => None,
         }
     }
@@ -1193,6 +1225,7 @@ impl CliAdapter for PiAdapter {
     }
 
     fn plan(&self, ctx: &CliContext, prompt: &str, native: Option<&str>) -> CliPlan {
+        let native = usable_pi_native(native);
         let private = ctx.private();
         let mut argv = strings(&[
             "pi",
