@@ -145,14 +145,14 @@ pub struct GeneralSettings {
     /// `None` when neither the config nor `PROXY_CONFIG_RELOAD_INTERVAL_SECONDS` sets it.
     pub proxy_config_reload_interval_seconds: Option<i64>,
     #[serde(default, with = "serde_with::rust::double_option")]
-    pub proxy_batch_write_at: Option<Option<u64>>,
+    pub proxy_batch_write_at: Option<Option<f64>>,
     pub background_health_checks: Option<bool>,
     pub health_check_interval: u64,
     pub health_check_concurrency: Option<u64>,
     pub store_model_in_db: Option<bool>,
-    #[serde(default, with = "serde_with::rust::double_option")]
+    #[serde(default, deserialize_with = "lax_bool_with_presence")]
     pub disable_error_logs: Option<Option<bool>>,
-    #[serde(default, with = "serde_with::rust::double_option")]
+    #[serde(default, deserialize_with = "lax_bool_with_presence")]
     pub store_prompts_in_spend_logs: Option<Option<bool>>,
     #[serde(default, with = "serde_with::rust::double_option")]
     pub maximum_spend_logs_retention_period: Option<Option<RetentionPeriod>>,
@@ -165,8 +165,6 @@ pub struct GeneralSettings {
     pub dangerously_permit_weak_or_unset_master_key: Option<bool>,
     pub plugins: Option<Box<[Object]>>,
     pub coordination_redis: Option<RedisSettings>,
-    #[serde(default, deserialize_with = "lax_bool_with_presence")]
-    pub use_redis_transaction_buffer: Option<Option<bool>>,
     pub mcp_allowed_hosts: Option<Box<[String]>>,
     pub mcp_allowed_origins: Box<[String]>,
     pub pass_through_endpoints: Option<Box<[PassThroughEndpoint]>>,
@@ -254,7 +252,6 @@ impl Default for GeneralSettings {
             dangerously_permit_weak_or_unset_master_key: None,
             plugins: None,
             coordination_redis: None,
-            use_redis_transaction_buffer: None,
             mcp_allowed_hosts: None,
             mcp_allowed_origins: Box::default(),
             pass_through_endpoints: None,
@@ -358,19 +355,17 @@ mod tests {
     #[rstest]
     fn general_settings_keep_written_values_and_nulls() {
         let settings: GeneralSettings = serde_yaml_ng::from_str(
-            "proxy_batch_write_at: 0\n\
+            "proxy_batch_write_at: 60.5\n\
              disable_error_logs: false\n\
              store_prompts_in_spend_logs: null\n\
-             use_redis_transaction_buffer: \"false\"\n\
              maximum_spend_logs_retention_period: 0\n\
              maximum_spend_logs_retention_interval: \"duration\"\n",
         )
         .unwrap();
 
-        assert_eq!(settings.proxy_batch_write_at, Some(Some(0)));
+        assert_eq!(settings.proxy_batch_write_at, Some(Some(60.5)));
         assert_eq!(settings.disable_error_logs, Some(Some(false)));
         assert_eq!(settings.store_prompts_in_spend_logs, Some(None));
-        assert_eq!(settings.use_redis_transaction_buffer, Some(Some(false)));
         assert_eq!(
             settings.maximum_spend_logs_retention_period,
             Some(Some(RetentionPeriod::Days(0)))
@@ -382,26 +377,63 @@ mod tests {
     }
 
     #[rstest]
-    #[case::boolean_true("true", Some(Some(true)))]
-    #[case::boolean_false("false", Some(Some(false)))]
-    #[case::true_text("\"true\"", Some(Some(true)))]
-    #[case::yes_text("\"yes\"", Some(Some(true)))]
-    #[case::on_text("\"on\"", Some(Some(true)))]
-    #[case::one_text("\"1\"", Some(Some(true)))]
-    #[case::false_text("\"false\"", Some(Some(false)))]
-    #[case::no_text("\"no\"", Some(Some(false)))]
-    #[case::off_text("\"off\"", Some(Some(false)))]
-    #[case::zero_text("\"0\"", Some(Some(false)))]
-    #[case::invalid_text("\"invalid\"", Some(None))]
-    #[case::null("null", Some(None))]
-    fn redis_transaction_buffer_uses_pydantic_lax_bool(
-        #[case] value: &str,
-        #[case] expected: Option<Option<bool>>,
+    #[case::disable_error_logs_text("disable_error_logs: \"false\"\n", Some(Some(false)), None)]
+    #[case::store_prompts_text("store_prompts_in_spend_logs: \"true\"\n", None, Some(Some(true)))]
+    #[case::invalid_flag_text("disable_error_logs: \"invalid\"\n", Some(None), None)]
+    fn general_settings_flags_use_lax_bool(
+        #[case] yaml: &str,
+        #[case] disable_error_logs: Option<Option<bool>>,
+        #[case] store_prompts_in_spend_logs: Option<Option<bool>>,
     ) {
-        let yaml = format!("use_redis_transaction_buffer: {value}\n");
-        let settings: GeneralSettings = serde_yaml_ng::from_str(&yaml).unwrap();
+        let settings: GeneralSettings = serde_yaml_ng::from_str(yaml).unwrap();
 
-        assert_eq!(settings.use_redis_transaction_buffer, expected);
+        assert_eq!(settings.disable_error_logs, disable_error_logs);
+        assert_eq!(
+            settings.store_prompts_in_spend_logs,
+            store_prompts_in_spend_logs
+        );
+    }
+
+    #[rstest]
+    #[case::stored_json_booleans(
+        r#"{"general_settings":{"disable_error_logs":false,"store_prompts_in_spend_logs":true}}"#,
+        Some(Some(false)),
+        Some(Some(true))
+    )]
+    #[case::stored_json_text_flags(
+        r#"{"general_settings":{"disable_error_logs":"false","store_prompts_in_spend_logs":"true"}}"#,
+        Some(Some(false)),
+        Some(Some(true))
+    )]
+    #[case::stored_json_numeric_flags(
+        r#"{"general_settings":{"disable_error_logs":0,"store_prompts_in_spend_logs":1}}"#,
+        Some(Some(false)),
+        Some(Some(true))
+    )]
+    fn stored_json_general_settings_flags_use_lax_bool(
+        #[case] json: &str,
+        #[case] disable_error_logs: Option<Option<bool>>,
+        #[case] store_prompts_in_spend_logs: Option<Option<bool>>,
+    ) {
+        let document: crate::Value = serde_json::from_str(json).unwrap();
+        let config = crate::Config::from_value(document).unwrap();
+
+        assert_eq!(
+            config.general_settings.disable_error_logs,
+            disable_error_logs
+        );
+        assert_eq!(
+            config.general_settings.store_prompts_in_spend_logs,
+            store_prompts_in_spend_logs
+        );
+    }
+
+    #[rstest]
+    fn fractional_proxy_batch_write_at_is_deserializable() {
+        let settings: GeneralSettings =
+            serde_yaml_ng::from_str("proxy_batch_write_at: 60.5\n").unwrap();
+
+        assert_eq!(settings.proxy_batch_write_at, Some(Some(60.5)));
     }
 
     #[rstest]
@@ -424,14 +456,13 @@ mod tests {
     fn new_general_settings_fields_default_to_unset() {
         let default = GeneralSettings::default();
         let parsed: GeneralSettings = serde_yaml_ng::from_str("{}\n").unwrap();
-        let unset = (None, None, None, None, None, None);
+        let unset = (None, None, None, None, None);
 
         assert_eq!(
             (
                 default.proxy_batch_write_at,
                 default.disable_error_logs,
                 default.store_prompts_in_spend_logs,
-                default.use_redis_transaction_buffer,
                 default.maximum_spend_logs_retention_period,
                 default.maximum_spend_logs_retention_interval,
             ),
@@ -442,7 +473,6 @@ mod tests {
                 parsed.proxy_batch_write_at,
                 parsed.disable_error_logs,
                 parsed.store_prompts_in_spend_logs,
-                parsed.use_redis_transaction_buffer,
                 parsed.maximum_spend_logs_retention_period,
                 parsed.maximum_spend_logs_retention_interval,
             ),

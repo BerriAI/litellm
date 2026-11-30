@@ -283,7 +283,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         dangerously_permit_weak_or_unset_master_key,
         plugins,
         coordination_redis,
-        use_redis_transaction_buffer,
         pass_through_endpoints,
         enable_oauth2_auth,
         enable_oauth2_proxy_auth,
@@ -314,7 +313,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             store_prompts_in_spend_logs,
             maximum_spend_logs_retention_period,
             maximum_spend_logs_retention_interval,
-            use_redis_transaction_buffer,
             plugins,
             coordination_redis,
             pass_through_endpoints,
@@ -611,12 +609,28 @@ mod tests {
         "general_settings:\n  proxy_batch_write_at: 0\n",
         "general_settings.proxy_batch_write_at"
     )]
+    #[case::proxy_batch_write_at_is_fractional(
+        "general_settings:\n  proxy_batch_write_at: 60.5\n",
+        "general_settings.proxy_batch_write_at"
+    )]
     #[case::disable_error_logs_is_false(
         "general_settings:\n  disable_error_logs: false\n",
         "general_settings.disable_error_logs"
     )]
+    #[case::disable_error_logs_is_false_text(
+        "general_settings:\n  disable_error_logs: \"false\"\n",
+        "general_settings.disable_error_logs"
+    )]
+    #[case::disable_error_logs_is_invalid_text(
+        "general_settings:\n  disable_error_logs: \"invalid\"\n",
+        "general_settings.disable_error_logs"
+    )]
     #[case::store_prompts_in_spend_logs_is_null(
         "general_settings:\n  store_prompts_in_spend_logs: null\n",
+        "general_settings.store_prompts_in_spend_logs"
+    )]
+    #[case::store_prompts_in_spend_logs_is_true_text(
+        "general_settings:\n  store_prompts_in_spend_logs: \"true\"\n",
         "general_settings.store_prompts_in_spend_logs"
     )]
     #[case::use_redis_transaction_buffer_is_false(
