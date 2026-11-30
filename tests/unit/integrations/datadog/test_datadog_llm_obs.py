@@ -14,7 +14,7 @@ import json
 import os
 from datetime import datetime, timedelta
 from typing import Any, Final
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -92,6 +92,38 @@ def build(logger: DataDogLLMObsLogger, **kwargs: Any) -> dict[str, Any]:
     start = datetime(2026, 9, 1, 12, 0, 0)
     payload = logger.create_llm_obs_payload(build_payload(**kwargs), start, start + timedelta(seconds=2))
     return json.loads(safe_dumps(payload))
+
+
+def test_dd_tags_reach_the_span_without_a_second_value_for_its_cost_keys(logger: DataDogLLMObsLogger) -> None:
+    dd_tags: Final = "team:platform,user:shared,model_group:default,cost_center:engineering"
+    with patch.dict(os.environ, {"DD_TAGS": dd_tags}):
+        payload: Final = build(logger, metadata={"user_api_key_user_id": "alice"}, model_group="gpt")
+
+    keys: Final = ("team:", "user:", "model_group:", "cost_center:")
+    assert sorted(tag for tag in payload["tags"] if tag.startswith(keys)) == [
+        "cost_center:engineering",
+        "model_group:gpt",
+        "team:platform",
+        "user:alice",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_batch_tags_leave_dd_tags_to_each_span(logger: DataDogLLMObsLogger) -> None:
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    accepted: Final = httpx.Response(202, request=httpx.Request("POST", "https://intake.example"))
+    with (
+        patch.dict(os.environ, {"DD_TAGS": "team:platform"}),
+        patch.object(logger.async_client, "post", AsyncMock(return_value=accepted)) as post,
+    ):
+        request: Final = build_payload(metadata={"user_api_key_team_alias": "payments"})
+        logger.log_queue.append(logger.create_llm_obs_payload(request, start, start + timedelta(seconds=2)))
+        await logger.async_send_batch()
+
+    attributes: Final = json.loads(post.await_args.kwargs["content"])["data"]["attributes"]
+    assert [tag for tag in [*attributes["tags"], *attributes["spans"][0]["tags"]] if tag.startswith("team:")] == [
+        "team:payments"
+    ]
 
 
 def test_output_tool_calls_use_the_datadog_tool_call_schema(logger: DataDogLLMObsLogger) -> None:
@@ -1214,6 +1246,7 @@ def test_sync_events_reach_the_datadog_intake_without_an_event_loop(
 ) -> None:
     monkeypatch.setenv("DD_API_KEY", "synthetic-key")
     monkeypatch.setenv("DD_SITE", "us5.datadoghq.com")
+    monkeypatch.setenv("DD_TAGS", "team:platform")
     intake: Final = respx_mock.post("https://api.us5.datadoghq.com/api/intake/llm-obs/v1/trace/spans").respond(202)
     callback: Final = DataDogLLMObsLogger(turn_off_message_logging=redact)
     kwargs: Final = build_payload()
@@ -1231,8 +1264,10 @@ def test_sync_events_reach_the_datadog_intake_without_an_event_loop(
     assert intake.call_count == 1
     request: Final[httpx.Request] = intake.calls[0].request
     assert request.headers["DD-API-KEY"] == "synthetic-key"
-    spans: Final = json.loads(request.content)["data"]["attributes"]["spans"]
+    attributes: Final = json.loads(request.content)["data"]["attributes"]
+    spans: Final = attributes["spans"]
     assert len(spans) == 1
+    assert [tag for tag in [*attributes["tags"], *spans[0]["tags"]] if tag.startswith("team:")] == ["team:platform"]
     assert spans[0]["status"] == ("error" if failure else "ok")
     assert spans[0]["metrics"]["total_tokens"] == 4954
     assert spans[0]["meta"]["input"]["messages"][0]["content"] == ("redacted-by-litellm" if redact else "hi")

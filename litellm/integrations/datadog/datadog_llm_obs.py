@@ -529,13 +529,13 @@ class DataDogLLMObsLogger(CustomBatchLogger):
 
         self.intake_url = f"https://api.{self.DD_SITE}/api/intake/llm-obs/v1/trace/spans"
 
-    def _get_datadog_llm_obs_params(self) -> dict:
+    def _get_datadog_llm_obs_params(self) -> Mapping[str, object]:
         """
         Get the datadog_llm_observability_params from litellm.datadog_llm_observability_params
 
         These are params specific to initializing the DataDogLLMObsLogger e.g. turn_off_message_logging
         """
-        dict_datadog_llm_obs_params: dict = {}
+        dict_datadog_llm_obs_params: dict[str, object] = {}
         if litellm.datadog_llm_observability_params is not None:
             if isinstance(litellm.datadog_llm_observability_params, DatadogLLMObsInitParams):
                 dict_datadog_llm_obs_params = litellm.datadog_llm_observability_params.model_dump(exclude_unset=True)
@@ -561,7 +561,10 @@ class DataDogLLMObsLogger(CustomBatchLogger):
                 "data": DDIntakePayload(
                     type="span",
                     attributes=DDSpanAttributes(
-                        ml_app=get_datadog_service(), tags=get_datadog_tags(), spans=list(spans)
+                        ml_app=get_datadog_service(),
+                        # Datadog copies batch tags onto every span, and each span already carries DD_TAGS
+                        tags=get_datadog_tags(include_dd_tags=False),
+                        spans=list(spans),
                     ),
                 )
             }
@@ -596,7 +599,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
     ) -> None:
         self.log_success_event(kwargs, response_obj, start_time, end_time)
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ):
         try:
             self._start_periodic_flush()
             verbose_logger.debug("DataDogLLMObs: Logging success event for model %s", kwargs.get("model", "unknown"))
@@ -609,7 +614,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error logging success event - %s", e)
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ):
         try:
             self._start_periodic_flush()
             verbose_logger.debug("DataDogLLMObs: Logging failure event for model %s", kwargs.get("model", "unknown"))
@@ -689,10 +696,10 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         )
         span_kind: Final = self._get_datadog_span_kind(standard_logging_payload.get("call_type"), metadata_parent_id)
         router_fields: Final = _router_span_fields(standard_logging_payload, redact_prompt_text=redact_payload)
-        span_tags: Final = [
-            *get_datadog_tags(standard_logging_object=standard_logging_payload),
-            *_cost_dimension_tags(standard_logging_payload, router_fields),
-        ]
+        span_tags: Final = get_datadog_tags(
+            standard_logging_object=standard_logging_payload,
+            extra_tags=_cost_dimension_tags(standard_logging_payload, router_fields),
+        )
         payload_metadata: Final = self._get_dd_llm_obs_payload_metadata(
             standard_logging_payload,
             router_fields=router_fields,
@@ -998,7 +1005,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         router_fields: Mapping[str, object] | None = None,
         cost_tags: Sequence[str] = (),
         redact_prompt_text: bool = False,
-    ) -> dict[str, object]:
+    ) -> Mapping[str, object]:
         """
         Fields to track in DD LLM Observability metadata from litellm standard logging payload
         """
