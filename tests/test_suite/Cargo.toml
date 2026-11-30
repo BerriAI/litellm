@@ -31,6 +31,11 @@ name = "bench_sequencer"
 path = "bin/bench_sequencer.rs"
 
 # The billing crash-point driver (plan D10).
+# The adr_007 SQL checks (G9 backlog).
+[[bin]]
+name = "bench_sql_checks"
+path = "bin/bench_sql_checks.rs"
+
 [[bin]]
 name = "billing_probe"
 path = "bin/billing_probe.rs"

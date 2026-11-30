@@ -165,3 +165,84 @@ pub fn compute(raw: impl BufRead) -> Result<G3Quantiles, XtaskError> {
         )?,
     })
 }
+
+/// The shapes of the adr_007 §4 mixed scenario, in report order.
+pub const SHAPES: [&str; 7] = [
+    "call_nonstream",
+    "call_stream",
+    "bg_create",
+    "bg_poll",
+    "resource_get",
+    "resource_create",
+    "asyncjob_create",
+];
+
+/// Per-shape quantiles of the G1 mixed run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeQuantiles {
+    /// Quantiles of each shape in the sampling window, keyed by shape name.
+    pub per_shape: std::collections::BTreeMap<String, SeriesQuantiles>,
+}
+
+impl ShapeQuantiles {
+    /// JSON summary keyed by shape.
+    pub fn to_json(&self) -> Value {
+        Value::Object(
+            self.per_shape
+                .iter()
+                .map(|(shape, series)| (shape.clone(), series.to_json()))
+                .collect(),
+        )
+    }
+}
+
+fn shape_metric(shape: &str) -> String {
+    format!("shape_{shape}_ms")
+}
+
+/// Reads k6 JSON lines and computes the per-shape series of the mixed scenario. Only
+/// `scenario=sample` points count, and every shape needs sampling-window points.
+pub fn compute_shapes(raw: impl BufRead) -> Result<ShapeQuantiles, XtaskError> {
+    let metrics: Vec<(String, &str)> = SHAPES
+        .iter()
+        .map(|shape| (shape_metric(shape), *shape))
+        .collect();
+    let mut series: std::collections::BTreeMap<&str, Vec<f64>> = std::collections::BTreeMap::new();
+    for (index, line) in raw.lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let point: Value = serde_json::from_str(&line)
+            .map_err(|err| bench_error(format!("raw line {}: {err}", index + 1)))?;
+        if point.get("type").and_then(Value::as_str) != Some("Point") {
+            continue;
+        }
+        let scenario = point.pointer("/data/tags/scenario").and_then(Value::as_str);
+        let metric = point.get("metric").and_then(Value::as_str);
+        let shape = metrics
+            .iter()
+            .find(|(name, _)| Some(name.as_str()) == metric)
+            .map(|(_, shape)| *shape);
+        let (Some(shape), Some(SAMPLE_SCENARIO)) = (shape, scenario) else {
+            continue;
+        };
+        let value = point
+            .pointer("/data/value")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| bench_error(format!("raw line {} has no numeric value", index + 1)))?;
+        series.entry(shape).or_default().push(value);
+    }
+    let per_shape = SHAPES
+        .iter()
+        .map(|shape| {
+            let values = series.remove(shape).unwrap_or_default();
+            SeriesQuantiles::from_values(
+                values,
+                &format!("{}{{scenario=sample}}", shape_metric(shape)),
+            )
+            .map(|quantiles| ((*shape).to_owned(), quantiles))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(ShapeQuantiles { per_shape })
+}

@@ -79,6 +79,24 @@ pub fn skip_log() -> Result<&'static Path, SupportError> {
     Ok(SKIP_LOG.get_or_init(|| path))
 }
 
+const OPPORTUNISTIC_REASON: &str = "missing: no opportunistic sample (adr_010 §2)";
+
+/// Records that a test has no opportunistic sample to run against, in every mode.
+pub fn skip_opportunistic(test: &str, skip_log: &Path) -> Result<(), SupportError> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(skip_log)?;
+    file.write_all(format!("{test}\t{OPPORTUNISTIC_REASON}\n").as_bytes())?;
+    eprintln!("SKIPPED {test}: no opportunistic sample");
+    Ok(())
+}
+
+/// A non-empty optional setting of a live test whose required settings are checked by `require`.
+pub fn optional(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 /// Collects `vars` from the environment: all present gives `Some`; otherwise the test is
 /// skipped (`Local`, `None`) or fails (`Release`/`Record`).
 pub fn require(

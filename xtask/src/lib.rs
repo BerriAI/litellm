@@ -6,15 +6,23 @@ pub mod bench_outbox;
 pub mod bench_sequencer;
 pub mod bench_upstream;
 pub mod catalog_sync;
+pub mod coverage_gate;
 pub mod db;
 pub mod deps;
+pub mod gates;
 pub mod gen_integrations;
+pub mod host_probe;
 pub mod k6_quantiles;
-pub mod p8_guards;
 pub mod license_keys;
+pub mod p8_guards;
+pub mod parity;
+pub mod release;
 pub mod release_check;
 pub mod replay;
+pub mod replay_gate;
 pub mod repo;
+pub mod span_quantiles;
+pub mod strict_scan;
 pub mod ttfb_probe;
 pub mod zero_python;
 
@@ -75,4 +83,6 @@ pub enum XtaskError {
     /// A release artifact check failed.
     #[error("release check failed: {0}")]
     Release(String),
+    #[error("parity error: {0}")]
+    Parity(String),
 }

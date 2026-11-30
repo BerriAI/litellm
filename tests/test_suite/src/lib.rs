@@ -31,6 +31,7 @@ pub mod sequencer_bench;
 pub mod server;
 pub mod sigv4;
 pub mod spans;
+pub mod sql_checks;
 pub mod stubs;
 pub mod tenant;
 pub mod webhook_peer;

@@ -1,0 +1,210 @@
+# Draft. Metric names were taken from the Rust sources at the commit this branch started from. They are not yet confirmed against a running /metrics endpoint (Task 38 step 1 and its test do that),
+# and thresholds are proposals for the owner to review, not frozen values. Every rule alerts when the value is above the threshold. Ratios are 0 to 1, times are seconds, counts are per window. For a timestamp metric the compared value is now minus the metric.
+# threshold_on_call is half of threshold_normal (decision OD-8). litellm_request_log_dropped_total was not found in the sources and must be registered by P8 before this file is accepted.
+
+[[rule]]
+name = "request_failure_ratio"
+category = "request"
+metric = "litellm_request_failures_total"
+threshold_normal = 0.02
+threshold_on_call = 0.01
+window = "5m"
+severity = "high"
+
+[[rule]]
+name = "upstream_failure_ratio"
+category = "request"
+metric = "litellm_upstream_failures_total"
+threshold_normal = 0.05
+threshold_on_call = 0.025
+window = "5m"
+severity = "medium"
+
+[[rule]]
+name = "gateway_overhead_p99"
+category = "request"
+metric = "litellm_gateway_overhead_seconds"
+threshold_normal = 0.1
+threshold_on_call = 0.05
+window = "5m"
+severity = "medium"
+
+[[rule]]
+name = "uncertain_operations"
+category = "billing"
+metric = "litellm_billing_operations"
+threshold_normal = 20
+threshold_on_call = 10
+window = "5m"
+severity = "high"
+
+[[rule]]
+name = "oldest_uncertain_operation_age"
+category = "billing"
+metric = "litellm_billing_oldest_operation_age_seconds"
+threshold_normal = 600
+threshold_on_call = 300
+window = "5m"
+severity = "high"
+
+[[rule]]
+name = "billing_recovery_lag"
+category = "billing"
+metric = "litellm_billing_recovery_lag_seconds"
+threshold_normal = 120
+threshold_on_call = 60
+window = "5m"
+severity = "high"
+
+[[rule]]
+name = "price_missing_events"
+category = "billing"
+metric = "litellm_price_missing_total"
+threshold_normal = 10
+threshold_on_call = 5
+window = "15m"
+severity = "medium"
+
+[[rule]]
+name = "admission_p99"
+category = "billing"
+metric = "litellm_admission_seconds"
+threshold_normal = 0.05
+threshold_on_call = 0.025
+window = "5m"
+severity = "medium"
+
+[[rule]]
+name = "lock_wait_p99"
+category = "billing"
+metric = "litellm_lock_wait_seconds"
+threshold_normal = 0.1
+threshold_on_call = 0.05
+window = "5m"
+severity = "medium"
+
+[[rule]]
+name = "config_snapshot_age"
+category = "config_propagation"
+metric = "litellm_config_snapshot_age_seconds"
+threshold_normal = 90
+threshold_on_call = 45
+window = "5m"
+severity = "high"
+
+[[rule]]
+name = "config_notify_latency"
+category = "config_propagation"
+metric = "litellm_config_notify_latency_seconds"
+threshold_normal = 5
+threshold_on_call = 2.5
+window = "5m"
+severity = "medium"
+
+[[rule]]
+name = "config_listen_reconnects"
+category = "config_propagation"
+metric = "litellm_config_listen_reconnects_total"
+threshold_normal = 4
+threshold_on_call = 2
+window = "15m"
+severity = "medium"
+
+[[rule]]
+name = "job_failures"
+category = "background_jobs"
+metric = "litellm_job_failures_total"
+threshold_normal = 4
+threshold_on_call = 2
+window = "15m"
+severity = "high"
+
+[[rule]]
+name = "background_loop_failures"
+category = "background_jobs"
+metric = "litellm_background_loop_failures_total"
+threshold_normal = 4
+threshold_on_call = 2
+window = "15m"
+severity = "high"
+
+[[rule]]
+name = "job_success_age"
+category = "background_jobs"
+metric = "litellm_job_last_success_timestamp_seconds"
+threshold_normal = 900
+threshold_on_call = 450
+window = "5m"
+severity = "medium"
+
+[[rule]]
+name = "outbox_depth"
+category = "outbox_destinations"
+metric = "litellm_outbox_depth"
+threshold_normal = 150000
+threshold_on_call = 75000
+window = "5m"
+severity = "high"
+
+[[rule]]
+name = "event_log_backlog"
+category = "outbox_destinations"
+metric = "litellm_event_log_backlog"
+threshold_normal = 150000
+threshold_on_call = 75000
+window = "5m"
+severity = "high"
+
+[[rule]]
+name = "integration_lag"
+category = "outbox_destinations"
+metric = "litellm_integration_lag_seconds"
+threshold_normal = 60
+threshold_on_call = 30
+window = "5m"
+severity = "medium"
+
+[[rule]]
+name = "integration_cursor_lag"
+category = "outbox_destinations"
+metric = "litellm_integration_cursor_lag_seconds"
+threshold_normal = 60
+threshold_on_call = 30
+window = "5m"
+severity = "medium"
+
+[[rule]]
+name = "integration_dead_letters"
+category = "outbox_destinations"
+metric = "litellm_integration_dlq_total"
+threshold_normal = 10
+threshold_on_call = 5
+window = "15m"
+severity = "medium"
+
+[[rule]]
+name = "request_log_dropped"
+category = "outbox_destinations"
+metric = "litellm_request_log_dropped_total"
+threshold_normal = 10
+threshold_on_call = 5
+window = "15m"
+severity = "medium"
+
+[[rule]]
+name = "request_controls_rejected"
+category = "authz_mcp"
+metric = "litellm_request_control_rejected_total"
+threshold_normal = 100
+threshold_on_call = 50
+window = "5m"
+severity = "medium"
+
+[[rule]]
+name = "continuity_provenance_invalid"
+category = "authz_mcp"
+metric = "litellm_continuity_provenance_invalid_total"
+threshold_normal = 4
+threshold_on_call = 2
+window = "15m"
+severity = "high"

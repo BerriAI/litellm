@@ -1,0 +1,782 @@
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use jiff::Timestamp;
+use sha2::{Digest, Sha256};
+
+use crate::XtaskError;
+use crate::gates::verdict::Verdict;
+use crate::parity::cli::{Args as ParityArgs, run as run_parity};
+use crate::parity::gate::{ParityFinding, ParityRule, Profile};
+use crate::parity::results::{Run, SkipRow, TestOutcome, load as load_run};
+use crate::repo::{git_text, source_tip, tip_valid};
+use crate::strict_scan::scan as strict_scan;
+
+pub const SKIPPED_FILE: &str = "skipped.tsv";
+pub const OPPORTUNISTIC_REASON: &str = "missing: no opportunistic sample (adr_010 §2)";
+pub const TEST_MODE_VARIABLE: &str = "LITELLM_TEST_MODE";
+const DESIGN_PATH: &str = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md";
+const LEDGER_PATH: &str = "docs/parity/ledger.toml";
+const BENCH_RESULTS_DIR: &str = "docs/bench/results";
+const CATALOG_PATH: &str = "crates/infra-catalog/data/model_prices_and_context_window.json";
+const SDK_LOCK_PATH: &str = "tests/test_suite/sdk/package-lock.json";
+const CONFIG_DIR: &str = "config";
+const STALE_SKIPPED_PATH: &str = "dist/test_suite/skipped.tsv";
+const REFUSED_TEST_ARGS: [&str; 4] = ["--skip", "--exact", "--ignored", "--include-ignored"];
+const PYTHON_NAMES: [&str; 4] = ["python", "python3", "pip", "pip3"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Preconditions,
+    Static,
+    Build,
+    StrictRun,
+    Coverage,
+    Parity,
+    StrictScan,
+    ReplayGate,
+    BenchVerdicts,
+    DrillRecords,
+    LiveDebts,
+    ImageScan,
+    Report,
+}
+
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Preconditions => "preconditions",
+            Stage::Static => "static",
+            Stage::Build => "build",
+            Stage::StrictRun => "strict_run",
+            Stage::Coverage => "coverage",
+            Stage::Parity => "parity",
+            Stage::StrictScan => "strict_scan",
+            Stage::ReplayGate => "replay_gate",
+            Stage::BenchVerdicts => "bench_verdicts",
+            Stage::DrillRecords => "drill_records",
+            Stage::LiveDebts => "live_debts",
+            Stage::ImageScan => "image_scan",
+            Stage::Report => "report",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageResult {
+    pub stage: Stage,
+    pub ok: bool,
+    pub detail: String,
+}
+
+pub fn plan(_profile: Profile) -> Vec<Stage> {
+    vec![
+        Stage::Preconditions,
+        Stage::Static,
+        Stage::Build,
+        Stage::StrictRun,
+        Stage::Coverage,
+        Stage::Parity,
+        Stage::StrictScan,
+        Stage::ReplayGate,
+        Stage::BenchVerdicts,
+        Stage::DrillRecords,
+        Stage::LiveDebts,
+        Stage::ImageScan,
+        Stage::Report,
+    ]
+}
+
+pub fn check_test_args(args: &[String]) -> Result<(), XtaskError> {
+    for arg in args {
+        let flag = arg.split('=').next().unwrap_or(arg);
+        if REFUSED_TEST_ARGS.contains(&flag) {
+            return Err(XtaskError::Parity(format!(
+                "libtest argument `{arg}` would narrow the strict run"
+            )));
+        }
+        if !arg.starts_with('-') {
+            return Err(XtaskError::Parity(format!(
+                "`{arg}` looks like a test filter or a detached flag value, use `--flag=value`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn check_skipped(run: &Run, allowed_reason: &str) -> Vec<ParityFinding> {
+    run.skipped
+        .iter()
+        .filter(|skip| skip.reason != allowed_reason)
+        .map(|skip| ParityFinding {
+            rule: ParityRule::R3TestNotPassed,
+            row: None,
+            detail: format!(
+                "test `{}` was skipped with reason `{}`, only `{allowed_reason}` is allowed",
+                skip.test, skip.reason
+            ),
+            blocking: true,
+        })
+        .collect()
+}
+
+fn is_python_name(name: &str) -> bool {
+    PYTHON_NAMES.contains(&name)
+        || name
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+pub fn path_has_python(path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry.file_name().to_str().is_some_and(is_python_name) && entry.path().is_file()
+        })
+        .map(|entry| entry.path())
+}
+
+pub fn interpreter_violation(profile: Profile, path: &OsStr) -> Option<PathBuf> {
+    (profile == Profile::Cutover)
+        .then(|| path_has_python(path))
+        .flatten()
+}
+
+pub const CARGO_STATIC: [&[&str]; 2] = [
+    &["fmt", "--all", "--", "--check"],
+    &[
+        "clippy",
+        "--release",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ],
+];
+
+pub const XTASK_STATIC: [&[&str]; 7] = [
+    &["sqlx-prepare", "--check"],
+    &["zero-python"],
+    &["deps"],
+    &["replay-scan"],
+    &["openapi-client", "--check"],
+    &["release-check"],
+    &["strict-scan"],
+];
+
+pub fn remove_stale_skipped(root: &Path) -> Result<bool, XtaskError> {
+    let path = root.join(STALE_SKIPPED_PATH);
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub fn child_command(program: &str, args: &[&str], root: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(root)
+        .env(TEST_MODE_VARIABLE, "release");
+    command
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Totals {
+    pub passed: usize,
+    pub failed: usize,
+    pub ignored: usize,
+    pub skipped: usize,
+}
+
+pub fn totals(run: &Run) -> Totals {
+    let count = |wanted| run.outcomes.values().filter(|o| **o == wanted).count();
+    Totals {
+        passed: count(TestOutcome::Ok),
+        failed: count(TestOutcome::Failed),
+        ignored: count(TestOutcome::Ignored),
+        skipped: run.skipped.len(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub source_tip: String,
+    pub head: String,
+    pub profile: Profile,
+    pub started_at: String,
+    pub image_digests: Vec<String>,
+    pub config_sha256: Vec<(String, String)>,
+    pub sdk_locks: Vec<(String, String)>,
+    pub catalog_sha256: String,
+    pub stages: Vec<StageResult>,
+    pub totals: Totals,
+    pub skipped: Vec<SkipRow>,
+    pub waivers: Vec<String>,
+    pub n_min: Option<u64>,
+    pub replay_samples: Option<u64>,
+    pub open_rows: Vec<String>,
+}
+
+fn profile_name(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Rc => "rc",
+        Profile::Cutover => "cutover",
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+pub fn sdk_lock_versions(lock: &str) -> Result<Vec<(String, String)>, XtaskError> {
+    let value: serde_json::Value = serde_json::from_str(lock)?;
+    let packages = value
+        .get("packages")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            XtaskError::Parity("package-lock.json has no `packages` object".to_owned())
+        })?;
+    packages
+        .iter()
+        .filter_map(|(key, package)| {
+            let name = key.strip_prefix("node_modules/")?;
+            (!name.contains("node_modules/")).then_some((name, package))
+        })
+        .map(|(name, package)| {
+            let version = package
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| XtaskError::Parity(format!("lock entry `{name}` has no version")))?;
+            Ok((name.to_owned(), version.to_owned()))
+        })
+        .collect()
+}
+
+fn file_digests(dir: &Path) -> Result<Vec<(String, String)>, XtaskError> {
+    let mut out = Vec::new();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries.into_iter().filter(|e| e.path().is_file()) {
+        out.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            sha256_hex(&std::fs::read(entry.path())?),
+        ));
+    }
+    Ok(out)
+}
+
+fn report_json(report: &Report) -> serde_json::Value {
+    serde_json::json!({
+        "source_tip": report.source_tip,
+        "head": report.head,
+        "head_at_report": report.head,
+        "profile": profile_name(report.profile),
+        "started_at": report.started_at,
+        "image_digests": report.image_digests,
+        "config_sha256": report.config_sha256,
+        "sdk_locks": report.sdk_locks,
+        "catalog_sha256": report.catalog_sha256,
+        "stages": report.stages.iter().map(|s| serde_json::json!({
+            "stage": s.stage.name(), "ok": s.ok, "detail": s.detail,
+        })).collect::<Vec<_>>(),
+        "totals": {
+            "passed": report.totals.passed,
+            "failed": report.totals.failed,
+            "ignored": report.totals.ignored,
+            "skipped": report.totals.skipped,
+        },
+        "skipped": report.skipped.iter().map(|s| serde_json::json!({
+            "test": s.test, "reason": s.reason,
+        })).collect::<Vec<_>>(),
+        "waivers": report.waivers,
+        "n_min": report.n_min,
+        "replay_samples": report.replay_samples,
+        "open_rows": report.open_rows,
+    })
+}
+
+fn pairs_markdown(title: &str, pairs: &[(String, String)]) -> String {
+    let rows: String = pairs
+        .iter()
+        .map(|(name, value)| format!("- {name}: {value}\n"))
+        .collect();
+    format!("## {title}\n\n{rows}\n")
+}
+
+fn report_markdown(report: &Report) -> String {
+    let stages: String = report
+        .stages
+        .iter()
+        .map(|s| {
+            format!(
+                "- {}: {} {}\n",
+                s.stage.name(),
+                if s.ok { "ok" } else { "FAILED" },
+                s.detail
+            )
+        })
+        .collect();
+    let waivers: String = report.waivers.iter().map(|w| format!("- {w}\n")).collect();
+    format!(
+        "# Release report ({})\n\nsource tip: {}\nhead: {}\nstarted at: {}\ncatalog sha256: {}\nimage digests: {}\n\ntests: {} passed, {} failed, {} ignored, {} skipped\nopen rows: {}\n\n## Stages\n\n{stages}\n{}{}## Waivers\n\n{waivers}",
+        profile_name(report.profile),
+        report.source_tip,
+        report.head,
+        report.started_at,
+        report.catalog_sha256,
+        report.image_digests.join(", "),
+        report.totals.passed,
+        report.totals.failed,
+        report.totals.ignored,
+        report.totals.skipped,
+        report.open_rows.len(),
+        pairs_markdown("Configuration sha256", &report.config_sha256),
+        pairs_markdown("SDK lock versions", &report.sdk_locks),
+    )
+}
+
+pub fn write_report(report: &Report, dir: &Path) -> Result<(), XtaskError> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(
+        dir.join("report.json"),
+        serde_json::to_vec_pretty(&report_json(report))?,
+    )?;
+    std::fs::write(dir.join("report.md"), report_markdown(report))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct Context {
+    pub root: PathBuf,
+    pub profile: Profile,
+    pub out: PathBuf,
+    pub runs: Vec<PathBuf>,
+    pub rc_report: Option<PathBuf>,
+    pub images: Vec<PathBuf>,
+}
+
+fn result(stage: Stage, ok: bool, detail: impl Into<String>) -> StageResult {
+    StageResult {
+        stage,
+        ok,
+        detail: detail.into(),
+    }
+}
+
+fn run_checked(stage: Stage, mut command: Command) -> StageResult {
+    match command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) if out.status.success() => result(stage, true, ""),
+        Ok(out) => result(
+            stage,
+            false,
+            format!(
+                "{:?} exited with {}: {}",
+                command.get_program(),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ),
+        Err(err) => result(stage, false, format!("{:?}: {err}", command.get_program())),
+    }
+}
+
+pub fn preconditions(ctx: &Context) -> StageResult {
+    let outcome = (|| -> Result<(), XtaskError> {
+        let dirty = !git_text(&ctx.root, &["status", "--porcelain"])?
+            .trim()
+            .is_empty();
+        if dirty && ctx.profile == Profile::Cutover {
+            return Err(XtaskError::Parity("the working tree is dirty".to_owned()));
+        }
+        remove_stale_skipped(&ctx.root)?;
+        for (program, args) in [
+            ("cargo", ["llvm-cov", "--version"]),
+            ("rustup", ["component", "list"]),
+        ] {
+            let out = Command::new(program).args(args).output()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            let missing = !out.status.success()
+                || (program == "rustup"
+                    && !text
+                        .lines()
+                        .any(|l| l.starts_with("llvm-tools") && l.contains("(installed)")));
+            if missing {
+                return Err(XtaskError::Parity(format!(
+                    "`{program} {}` check failed",
+                    args.join(" ")
+                )));
+            }
+        }
+        if let Some(found) =
+            std::env::var_os("PATH").and_then(|path| interpreter_violation(ctx.profile, &path))
+        {
+            return Err(XtaskError::Parity(format!(
+                "interpreter on PATH: {}",
+                found.display()
+            )));
+        }
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => result(Stage::Preconditions, true, ""),
+        Err(err) => result(Stage::Preconditions, false, err.to_string()),
+    }
+}
+
+fn xtask_exe() -> Result<PathBuf, XtaskError> {
+    Ok(std::env::current_exe()?)
+}
+
+pub fn static_stage(ctx: &Context) -> StageResult {
+    let exe = match xtask_exe() {
+        Ok(exe) => exe,
+        Err(err) => return result(Stage::Static, false, err.to_string()),
+    };
+    let exe = exe.to_string_lossy().into_owned();
+    let failures: Vec<String> = CARGO_STATIC
+        .iter()
+        .map(|args| (child_command("cargo", args, &ctx.root), args.join(" ")))
+        .chain(
+            XTASK_STATIC
+                .iter()
+                .map(|args| (child_command(&exe, args, &ctx.root), args.join(" "))),
+        )
+        .map(|(command, label)| (run_checked(Stage::Static, command), label))
+        .filter(|(outcome, _)| !outcome.ok)
+        .map(|(outcome, label)| format!("{label}: {}", outcome.detail))
+        .collect();
+    result(Stage::Static, failures.is_empty(), failures.join("; "))
+}
+
+pub fn build_stage(ctx: &Context) -> StageResult {
+    run_checked(
+        Stage::Build,
+        child_command(
+            "cargo",
+            &["build", "--release", "--all-features"],
+            &ctx.root,
+        ),
+    )
+}
+
+fn capture(mut command: Command, target: &Path) -> Result<bool, XtaskError> {
+    let out = command.stderr(Stdio::inherit()).output()?;
+    std::fs::write(target, &out.stdout)?;
+    Ok(out.status.success())
+}
+
+pub fn strict_run_stage(ctx: &Context, run_dir: &Path) -> StageResult {
+    let outcome = (|| -> Result<(bool, Run), XtaskError> {
+        std::fs::create_dir_all(run_dir)?;
+        let base = [
+            "llvm-cov",
+            "--no-report",
+            "--release",
+            "--test",
+            "test_suite",
+            "--",
+        ];
+        let list_args: Vec<&str> = base.iter().copied().chain(["--list"]).collect();
+        capture(
+            child_command("cargo", &list_args, &ctx.root),
+            &run_dir.join("list.txt"),
+        )?;
+        let ran = capture(
+            child_command("cargo", &base, &ctx.root),
+            &run_dir.join("run.txt"),
+        )?;
+        let skipped = ctx.root.join(STALE_SKIPPED_PATH);
+        let skipped_target = run_dir.join(SKIPPED_FILE);
+        if skipped.exists() {
+            std::fs::copy(&skipped, &skipped_target)?;
+        }
+        let run = load_run(
+            &run_dir.join("list.txt"),
+            &run_dir.join("run.txt"),
+            skipped_target.exists().then_some(skipped_target.as_path()),
+        )?;
+        Ok((ran, run))
+    })();
+    match outcome {
+        Ok((ran, run)) => {
+            let findings = check_skipped(&run, OPPORTUNISTIC_REASON);
+            let failed = totals(&run).failed;
+            result(
+                Stage::StrictRun,
+                ran && findings.is_empty() && failed == 0,
+                format!("{failed} failed, {} disallowed skips", findings.len()),
+            )
+        }
+        Err(err) => result(Stage::StrictRun, false, err.to_string()),
+    }
+}
+
+pub fn coverage_stage(ctx: &Context) -> StageResult {
+    let summary = ctx.out.join("llvm_cov_summary.json");
+    let outcome = (|| -> Result<bool, XtaskError> {
+        std::fs::create_dir_all(&ctx.out)?;
+        capture(
+            child_command(
+                "cargo",
+                &["llvm-cov", "report", "--json", "--summary-only"],
+                &ctx.root,
+            ),
+            &summary,
+        )
+    })();
+    match outcome {
+        Ok(true) => run_checked(
+            Stage::Coverage,
+            child_command(
+                &xtask_exe()
+                    .map_or_else(|_| "xtask".to_owned(), |p| p.to_string_lossy().into_owned()),
+                &[
+                    "coverage-gate",
+                    "--summary",
+                    &summary.to_string_lossy(),
+                    "--exceptions",
+                    "docs/parity/coverage_exceptions.toml",
+                ],
+                &ctx.root,
+            ),
+        ),
+        Ok(false) => result(Stage::Coverage, false, "cargo llvm-cov report failed"),
+        Err(err) => result(Stage::Coverage, false, err.to_string()),
+    }
+}
+
+pub fn parity_stage(
+    ctx: &Context,
+    run_dir: &Path,
+    started_at: Timestamp,
+) -> (StageResult, Vec<String>) {
+    let mut runs = vec![run_dir.to_path_buf()];
+    runs.extend(ctx.runs.iter().cloned());
+    let args = ParityArgs {
+        profile: ctx.profile,
+        design: ctx.root.join(DESIGN_PATH),
+        ledger: ctx.root.join(LEDGER_PATH),
+        runs,
+        against: None,
+        rc_report: ctx.rc_report.clone(),
+        out: None,
+    };
+    match run_parity(&ctx.root, &args, started_at) {
+        Ok(report) => (
+            result(
+                Stage::Parity,
+                !report.blocking(),
+                format!("{} accepted, {} open", report.accepted, report.open.len()),
+            ),
+            report.open,
+        ),
+        Err(err) => (result(Stage::Parity, false, err.to_string()), Vec::new()),
+    }
+}
+
+pub fn strict_scan_stage(ctx: &Context) -> StageResult {
+    match strict_scan(&ctx.root) {
+        Ok(violations) => result(
+            Stage::StrictScan,
+            violations.is_empty(),
+            format!("{} violations", violations.len()),
+        ),
+        Err(err) => result(Stage::StrictScan, false, err.to_string()),
+    }
+}
+
+fn newest_results_dir(root: &Path) -> Result<Option<PathBuf>, XtaskError> {
+    let dir = root.join(BENCH_RESULTS_DIR);
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|path| path.join("verdict.toml").is_file())
+        .collect();
+    dirs.sort();
+    Ok(dirs.pop())
+}
+
+pub fn bench_verdicts_stage(ctx: &Context, head: &str) -> StageResult {
+    let outcome = (|| -> Result<String, XtaskError> {
+        let dir = newest_results_dir(&ctx.root)?.ok_or_else(|| {
+            XtaskError::Bench("no benchmark verdict under docs/bench/results".to_owned())
+        })?;
+        let verdict = Verdict::from_toml(&std::fs::read_to_string(dir.join("verdict.toml"))?)?;
+        if verdict.attestation.is_none() {
+            return Err(XtaskError::Bench(
+                "the verdict has no attestation".to_owned(),
+            ));
+        }
+        if !verdict.all_pass() {
+            return Err(XtaskError::Bench("not every gate passed".to_owned()));
+        }
+        if !tip_valid(&ctx.root, &verdict.source_tip, head)? {
+            return Err(XtaskError::Bench(
+                "the verdict source tip is not valid for HEAD".to_owned(),
+            ));
+        }
+        Ok(dir.display().to_string())
+    })();
+    match outcome {
+        Ok(dir) => result(Stage::BenchVerdicts, true, dir),
+        Err(err) => result(
+            Stage::BenchVerdicts,
+            ctx.profile == Profile::Rc,
+            err.to_string(),
+        ),
+    }
+}
+
+pub fn pending_stage(stage: Stage, ctx: &Context, reason: &str) -> StageResult {
+    result(stage, ctx.profile == Profile::Rc, reason)
+}
+
+pub fn image_scan_stage(ctx: &Context) -> (StageResult, Vec<String>) {
+    let digests: Vec<String> = ctx
+        .images
+        .iter()
+        .filter_map(|tar| std::fs::read(tar).ok())
+        .map(|bytes| sha256_hex(&bytes))
+        .collect();
+    if ctx.images.len() != digests.len() {
+        return (
+            result(Stage::ImageScan, false, "an image tar could not be read"),
+            digests,
+        );
+    }
+    let exe = xtask_exe().map_or_else(|_| "xtask".to_owned(), |p| p.to_string_lossy().into_owned());
+    let failures: Vec<String> = ctx
+        .images
+        .iter()
+        .map(|tar| {
+            run_checked(
+                Stage::ImageScan,
+                child_command(
+                    &exe,
+                    &["zero-python", "--image", &tar.to_string_lossy()],
+                    &ctx.root,
+                ),
+            )
+        })
+        .filter(|outcome| !outcome.ok)
+        .map(|outcome| outcome.detail)
+        .collect();
+    (
+        result(Stage::ImageScan, failures.is_empty(), failures.join("; ")),
+        digests,
+    )
+}
+
+pub fn assemble_report(
+    ctx: &Context,
+    started_at: Timestamp,
+    stages: Vec<StageResult>,
+    run: &Run,
+    open_rows: Vec<String>,
+    image_digests: Vec<String>,
+) -> Result<Report, XtaskError> {
+    Ok(Report {
+        source_tip: source_tip(&ctx.root)?,
+        head: git_text(&ctx.root, &["rev-parse", "HEAD"])?
+            .trim()
+            .to_owned(),
+        profile: ctx.profile,
+        started_at: started_at.to_string(),
+        image_digests,
+        config_sha256: file_digests(&ctx.root.join(CONFIG_DIR))?,
+        sdk_locks: sdk_lock_versions(&std::fs::read_to_string(ctx.root.join(SDK_LOCK_PATH))?)?,
+        catalog_sha256: sha256_hex(&std::fs::read(ctx.root.join(CATALOG_PATH))?),
+        stages,
+        totals: totals(run),
+        skipped: run.skipped.clone(),
+        waivers: Vec::new(),
+        n_min: None,
+        replay_samples: None,
+        open_rows,
+    })
+}
+
+pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
+    let started_at = Timestamp::now();
+    let run_dir = ctx
+        .out
+        .join(started_at.strftime("%Y%m%dT%H%M%SZ").to_string());
+    let head = git_text(&ctx.root, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned();
+    let mut stages = Vec::new();
+    let mut open_rows = Vec::new();
+    let mut digests = Vec::new();
+    for stage in plan(ctx.profile) {
+        let outcome = match stage {
+            Stage::Preconditions => preconditions(ctx),
+            Stage::Static => static_stage(ctx),
+            Stage::Build => build_stage(ctx),
+            Stage::StrictRun => strict_run_stage(ctx, &run_dir),
+            Stage::Coverage => coverage_stage(ctx),
+            Stage::Parity => {
+                let (outcome, open) = parity_stage(ctx, &run_dir, started_at);
+                open_rows = open;
+                outcome
+            }
+            Stage::StrictScan => strict_scan_stage(ctx),
+            Stage::ReplayGate => run_checked(
+                Stage::ReplayGate,
+                child_command(&xtask_exe()?.to_string_lossy(), &["replay-gate"], &ctx.root),
+            ),
+            Stage::BenchVerdicts => bench_verdicts_stage(ctx, &head),
+            Stage::DrillRecords => {
+                pending_stage(stage, ctx, "drill record loader is not in this build")
+            }
+            Stage::LiveDebts => {
+                pending_stage(stage, ctx, "live debt register check is not in this build")
+            }
+            Stage::ImageScan => {
+                let (outcome, found) = image_scan_stage(ctx);
+                digests = found;
+                outcome
+            }
+            Stage::Report => {
+                let run = load_run(
+                    &run_dir.join("list.txt"),
+                    &run_dir.join("run.txt"),
+                    run_dir
+                        .join(SKIPPED_FILE)
+                        .exists()
+                        .then(|| run_dir.join(SKIPPED_FILE))
+                        .as_deref(),
+                )?;
+                let report = assemble_report(
+                    ctx,
+                    started_at,
+                    stages.clone(),
+                    &run,
+                    open_rows.clone(),
+                    digests.clone(),
+                )?;
+                write_report(&report, &run_dir)?;
+                result(Stage::Report, true, run_dir.display().to_string())
+            }
+        };
+        stages.push(outcome);
+    }
+    Ok(stages)
+}
