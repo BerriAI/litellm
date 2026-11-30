@@ -1,5 +1,8 @@
-from collections.abc import Sequence
+import inspect
+from collections.abc import Mapping, Sequence
 from typing import Final, cast
+
+from openai.resources.completions import Completions
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -9,6 +12,20 @@ from litellm.types.llms.openai import (
     AllPromptValues,
     OpenAITextCompletionUserMessage,
 )
+
+_CREATE_KEYWORDS: Final = frozenset(inspect.signature(Completions.create).parameters)
+
+
+def as_create_arguments(request: Mapping[str, object]) -> dict[str, object]:
+    """Request fields `completions.create()` has no keyword for go in `extra_body`, so the provider still gets them."""
+    body_only: Final = {key: value for key, value in request.items() if key not in _CREATE_KEYWORDS}
+    if not body_only:
+        return dict(request)
+    extra_body: Final = request.get("extra_body")
+    return {
+        **{key: value for key, value in request.items() if key in _CREATE_KEYWORDS},
+        "extra_body": {**body_only, **(extra_body if isinstance(extra_body, Mapping) else {})},
+    }
 
 
 def is_tokens_or_list_of_tokens(value: Sequence[object]) -> bool:
