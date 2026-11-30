@@ -61,6 +61,8 @@ attributes! {
     /// Date the provider deprecates the model, YYYY-MM-DD.
     deprecation_date: IsoDate,
     gemini_audio_only_live: bool,
+    /// The model caches prompts implicitly and rejects explicit cachedContents creation.
+    gemini_implicit_prompt_caching_only: bool,
     gemini_native_audio: bool,
     input_cost_per_token_cache_hit: UnitPrice,
     /// Databricks units, not USD.
