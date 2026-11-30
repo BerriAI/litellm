@@ -19,14 +19,14 @@ use futures_util::StreamExt;
 use http::header::RETRY_AFTER;
 use http::{HeaderValue, Method, Request, StatusCode};
 use ipnet::IpNet;
-use litellm_api_http::inference::AuthHeaderNames;
 use litellm_api_http::admin::{mcp_me, mcp_server_ops};
+use litellm_api_http::inference::AuthHeaderNames;
 use litellm_api_http::mcp::legacy::LegacySessions;
 use litellm_api_http::mcp::public::{self as mcp_public, IpLimiter, PublicRateLimit};
-use litellm_api_http::session::PublicEdge;
 use litellm_api_http::mcp::{
     HostOriginPolicy, McpHttpConfig, McpLimits, ProtocolPolicy, policy::KNOWN_VERSIONS,
 };
+use litellm_api_http::session::PublicEdge;
 use litellm_app::admission::AdmissionService;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::guardrails::mcp_hooks::GuardrailMcpHooks;
@@ -35,22 +35,22 @@ use litellm_app::mcp::authz::{ManagementMode, McpAuthorizer, McpAuthzConfig};
 use litellm_app::mcp::call::ToolCallPipeline;
 use litellm_app::mcp::catalog::{CatalogConfig, CatalogService};
 use litellm_app::mcp::continuation::ContinuationSealer;
-use litellm_app::mcp::embedded_catalog::EmbeddedCatalogs;
-use litellm_app::mcp::me::CredentialAdminService;
-use litellm_app::mcp::openapi_specs::OpenApiSpecService;
-use litellm_app::mcp::public_registry::PublicRegistryService;
-use litellm_app::mcp::server_ops::{
-    ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig,
-};
-use litellm_app::mcp::settings::SettingsService;
 use litellm_app::mcp::credentials::UserCredentialService;
 use litellm_app::mcp::credentials::{
     AssertionConfig, CredentialConfig, LoginAssertionCapture, SetupLinks, SsoAssertions,
     SubjectService,
 };
+use litellm_app::mcp::embedded_catalog::EmbeddedCatalogs;
 use litellm_app::mcp::features::{ProxyIds, ToolSearch};
+use litellm_app::mcp::me::CredentialAdminService;
+use litellm_app::mcp::openapi_specs::OpenApiSpecService;
+use litellm_app::mcp::public_registry::PublicRegistryService;
 use litellm_app::mcp::server_credentials::{CredentialServerSecrets, ServerCredentialResolver};
+use litellm_app::mcp::server_ops::{
+    ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig,
+};
 use litellm_app::mcp::session::{McpGateway, ToolSearchPresentation};
+use litellm_app::mcp::settings::SettingsService;
 use litellm_app::secrets::{CredentialService, OrgSealer};
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::ids::InstanceId;
@@ -74,6 +74,7 @@ use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::mcp::{McpRepo, McpUsageOutbox};
+use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
 use litellm_infra_postgres::mcp_credentials::{
     PgSsoAssertions, PgUpstreamCredentials, PgUserVariables,
 };
@@ -85,8 +86,8 @@ use litellm_infra_postgres::mcp_user_directory::{PgCredentialUsers, PgUpstreamOA
 use litellm_infra_postgres::org_dek::PgOrgDeks;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_redis::{
-    KeySpace, RedisMcpDrafts, RedisClient, RedisCredentialInvalidation, RedisFlowStore, RedisMcpEvents,
-    RedisMcpSessions, RedisTokenLock,
+    KeySpace, RedisClient, RedisCredentialInvalidation, RedisFlowStore, RedisMcpDrafts,
+    RedisMcpEvents, RedisMcpSessions, RedisTokenLock,
 };
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys, Resolver};
 use litellm_ports::mcp::{LoginCaptureSink, LoginIdpKinds, UpstreamConnector};
@@ -572,6 +573,7 @@ pub(crate) async fn gateway(
         connector,
         McpUsageOutbox::new(pools),
         snapshot.clone(),
+        Arc::new(PgMcpCatalogRepo::new(pools)),
         Arc::clone(&clock),
         Arc::clone(&ids),
     ));
@@ -888,24 +890,26 @@ pub(crate) fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Router, S
         PgMcpDirectory::new(pools),
         PgMcpServerRepo::new(pools),
     ));
-    Ok(mcp_server_ops::router(auth(), Arc::clone(&server_ops), edge())
-        .merge(mcp_server_ops::rest_test_router(
-            auth(),
-            server_ops,
-            edge(),
-        ))
-        .merge(mcp_server_ops::specs_router(auth(), specs, edge()))
-        .merge(mcp_me::router(auth(), credential_admin, edge()))
-        .merge(mcp_me::catalog_router(
-            auth(),
-            Arc::new(EmbeddedCatalogs),
-            edge(),
-        )))
+    Ok(
+        mcp_server_ops::router(auth(), Arc::clone(&server_ops), edge())
+            .merge(mcp_server_ops::rest_test_router(auth(), server_ops, edge()))
+            .merge(mcp_server_ops::specs_router(auth(), specs, edge()))
+            .merge(mcp_me::router(auth(), credential_admin, edge()))
+            .merge(mcp_me::catalog_router(
+                auth(),
+                Arc::new(EmbeddedCatalogs),
+                edge(),
+            )),
+    )
 }
 
 /// `/registry.json` and `/public/mcp_hub`: unauthenticated, rate limited per address, answering
 /// only while the bootstrap switch and the platform setting are on.
-fn public_registry(cfg: &BootstrapConfig, pools: &PgPools, edge: PublicEdge) -> Result<Router, StartupError> {
+fn public_registry(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    edge: PublicEdge,
+) -> Result<Router, StartupError> {
     let service = PublicRegistryService::new(
         PgMcpDirectory::new(pools),
         SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen),

@@ -1428,3 +1428,35 @@ impl ToolRegistryRepo for PgMcpCatalogRepo {
         tx.commit().await.map_err(db)
     }
 }
+
+impl litellm_ports::mcp_catalog::ToolPolicySource for PgMcpCatalogRepo {
+    fn effective<'a>(
+        &'a self,
+        tool: McpToolId,
+        key: Option<ApiKeyId>,
+        team: TeamId,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<ToolPolicy>, CatalogRepoError>> {
+        Box::pin(async move {
+            let row = sqlx::query!(
+                r#"SELECT COALESCE(
+                       (SELECT o.policy FROM tool_policy_overrides o
+                          JOIN tools t ON t.id = o.tool_id
+                         WHERE t.mcp_tool_id = $1 AND o.key_id = $2),
+                       (SELECT o.policy FROM tool_policy_overrides o
+                          JOIN tools t ON t.id = o.tool_id
+                         WHERE t.mcp_tool_id = $1 AND o.team_id = $3),
+                       (SELECT p.policy FROM tool_policies p
+                          JOIN tools t ON t.id = p.tool_id
+                         WHERE t.mcp_tool_id = $1)
+                   ) AS "policy?""#,
+                to_uuid(tool.ulid()),
+                key.map(|id| to_uuid(id.ulid())),
+                to_uuid(team.ulid()),
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)?;
+            row.policy.as_deref().map(policy_of).transpose()
+        })
+    }
+}

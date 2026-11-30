@@ -26,7 +26,9 @@ use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
 use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::mcp_toolsets::PgMcpToolsetRepo;
 use litellm_infra_postgres::pools::PgPools;
-use litellm_infra_redis::{KeySpace, McpRedisConfig, RedisClient, RedisMcpEvents, RedisMcpSessions};
+use litellm_infra_redis::{
+    KeySpace, McpRedisConfig, RedisClient, RedisMcpEvents, RedisMcpSessions,
+};
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use std::time::Duration;
 
@@ -76,54 +78,54 @@ pub(crate) fn admin_routes(parts: McpAdminParts<'_>) -> Router {
     let auth = || identity.admin_auth();
     let edge = || identity.edge();
     mcp_sessions::router(auth(), Arc::new(admin), edge())
-    .merge(mcp_servers::router(
-        identity.admin_auth(),
-        Arc::new(ServerService::new(PgMcpServerRepo::new(pools), UlidGen)),
-        identity.edge(),
-    ))
-    .merge(mcp_toolsets::router(
-        identity.admin_auth(),
-        Arc::new(ToolsetService::new(PgMcpToolsetRepo::new(pools), UlidGen)),
-        identity.edge(),
-    ))
-    .merge(mcp_network::router(
-        identity.admin_auth(),
-        Arc::new(InternalRanges(ranges)),
-        identity.edge(),
-    ))
-    .merge(mcp_settings::sections_router(
-        auth(),
-        Arc::new(
-            SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)
-                .with_bootstrap_allowlist(bootstrap_allowlist(cfg)),
-        ),
-        edge(),
-    ))
-    .merge(mcp_catalog::access_groups_router(
-        auth(),
-        Arc::new(AccessGroupService::new(repo(), UlidGen)),
-        edge(),
-    ))
-    .merge(mcp_catalog::grants_router(
-        auth(),
-        Arc::new(GrantService::new(repo(), UlidGen)),
-        edge(),
-    ))
-    .merge(mcp_catalog::permissions_router(
-        auth(),
-        Arc::new(PermissionService::new(repo(), repo(), UlidGen)),
-        edge(),
-    ))
-    .merge(mcp_catalog::tool_prices_router(
-        auth(),
-        Arc::new(ToolPriceService::new(repo(), UlidGen)),
-        edge(),
-    ))
-    .merge(tools::router(
-        auth(),
-        Arc::new(ToolRegistryService::new(repo(), repo(), UlidGen)),
-        edge(),
-    ))
+        .merge(mcp_servers::router(
+            identity.admin_auth(),
+            Arc::new(ServerService::new(PgMcpServerRepo::new(pools), UlidGen)),
+            identity.edge(),
+        ))
+        .merge(mcp_toolsets::router(
+            identity.admin_auth(),
+            Arc::new(ToolsetService::new(PgMcpToolsetRepo::new(pools), UlidGen)),
+            identity.edge(),
+        ))
+        .merge(mcp_network::router(
+            identity.admin_auth(),
+            Arc::new(InternalRanges(ranges)),
+            identity.edge(),
+        ))
+        .merge(mcp_settings::sections_router(
+            auth(),
+            Arc::new(
+                SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)
+                    .with_bootstrap_allowlist(bootstrap_allowlist(cfg)),
+            ),
+            edge(),
+        ))
+        .merge(mcp_catalog::access_groups_router(
+            auth(),
+            Arc::new(AccessGroupService::new(repo(), UlidGen)),
+            edge(),
+        ))
+        .merge(mcp_catalog::grants_router(
+            auth(),
+            Arc::new(GrantService::new(repo(), UlidGen)),
+            edge(),
+        ))
+        .merge(mcp_catalog::permissions_router(
+            auth(),
+            Arc::new(PermissionService::new(repo(), repo(), UlidGen)),
+            edge(),
+        ))
+        .merge(mcp_catalog::tool_prices_router(
+            auth(),
+            Arc::new(ToolPriceService::new(repo(), UlidGen)),
+            edge(),
+        ))
+        .merge(tools::router(
+            auth(),
+            Arc::new(ToolRegistryService::new(repo(), repo(), UlidGen)),
+            edge(),
+        ))
 }
 
 /// The platform client allowlist the bootstrap configuration names, until a stored setting
