@@ -298,6 +298,9 @@ class LiteLLMRoutes(enum.Enum):
         "/batches/{batch_id}",
         "/v1/batches/{batch_id}/cancel",
         "/batches/{batch_id}/cancel",
+        "/{provider}/v1/batches",
+        "/{provider}/v1/batches/{batch_id}",
+        "/{provider}/v1/batches/{batch_id}/cancel",
         # files
         "/v1/files",
         "/files",
@@ -305,6 +308,9 @@ class LiteLLMRoutes(enum.Enum):
         "/files/{file_id}",
         "/v1/files/{file_id}/content",
         "/files/{file_id}/content",
+        "/{provider}/v1/files",
+        "/{provider}/v1/files/{file_id}",
+        "/{provider}/v1/files/{file_id}/content",
         # fine_tuning
         "/fine_tuning/jobs",
         "/v1/fine_tuning/jobs",

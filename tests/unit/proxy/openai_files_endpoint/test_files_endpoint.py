@@ -950,6 +950,19 @@ def _upload_batch_file(headers: dict[str, str], form: dict[str, str], content: b
     )
 
 
+def test_upload_naming_only_a_provider_without_a_files_api_is_a_400_that_says_to_name_the_model(
+    batch_upload_seams,
+):
+    stored, provider_upload, _ = batch_upload_seams
+
+    response = _upload_batch_file({}, {"custom_llm_provider": "fireworks_ai"})
+
+    assert response.status_code == 400, response.text
+    assert "x-litellm-model" in response.json()["error"]["message"]
+    provider_upload.assert_not_awaited()
+    stored.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "headers, form",
     [({"x-litellm-model": "my-vllm"}, {}), ({}, {"target_model_names": "my-vllm"})],

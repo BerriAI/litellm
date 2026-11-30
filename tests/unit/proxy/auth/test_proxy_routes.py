@@ -99,6 +99,9 @@ def test_routes_on_litellm_proxy():
         ("/threads/thread_49EIN5QF32s4mH20M7GFKdlZ/messages", True),
         ("/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ/runs", True),
         ("/v1/batches/123456", True),
+        ("/fireworks_ai/v1/files", True),
+        ("/fireworks_ai/v1/files/file-abc/content", True),
+        ("/hosted_vllm/v1/batches/batch-abc/cancel", True),
         # Test non-OpenAI routes
         ("/some/random/route", False),
         ("/v2/chat/completions", False),
@@ -125,6 +128,7 @@ def test_is_llm_api_route(route: str, expected: bool):
         "/v1/threads/thread_id/invalid",
         "/threads/thread_id/invalid",
         "/v1/batches/123/invalid",
+        "/fireworks_ai/v1/batches/123/invalid",
         "/engines/model/invalid/completions",
     ],
 )

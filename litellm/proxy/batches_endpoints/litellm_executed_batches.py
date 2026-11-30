@@ -34,7 +34,13 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
-from litellm.types.utils import LITELLM_EXECUTED_BATCH_PROVIDERS, ExtractedFileData, LiteLLMBatch, LlmProviders
+from litellm.types.utils import (
+    LITELLM_EXECUTED_BATCH_PROVIDERS,
+    OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
+    ExtractedFileData,
+    LiteLLMBatch,
+    LlmProviders,
+)
 from litellm.utils import aresolve_api_key_secret_reference
 
 if TYPE_CHECKING:
@@ -56,6 +62,7 @@ _FILES_API_PROBE_TIMEOUT_SECONDS: Final = 5.0
 _COMPLETION_WINDOW_SECONDS: Final = 24 * 60 * 60
 _RUNNER_LOST_MESSAGE: Final = "the proxy replica running this batch stopped before it finished; resubmit the batch"
 _EXPIRED_MESSAGE: Final = "This request could not be executed before the completion window expired."
+_REGION_FIELDS: Final[tuple[str, ...]] = ("placement", "inference_geo")
 _ROUTER_METHODS: Final[Mapping[BatchEndpoint, str]] = MappingProxyType(
     {
         "/v1/chat/completions": "acompletion",
@@ -192,6 +199,10 @@ class _RouterCall(Protocol):
     def __call__(self, **params: object) -> Awaitable[object]: ...  # kwargs-ok: the request body is passed as keywords
 
 
+def has_no_native_files_api(provider: str) -> bool:
+    return provider in LITELLM_EXECUTED_BATCH_PROVIDERS and provider not in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS
+
+
 def litellm_executed_provider_of(credentials: Mapping[str, object]) -> str | None:
     explicit_provider: Final = credentials.get("custom_llm_provider")
     provider: Final = (
@@ -255,6 +266,8 @@ async def litellm_executed_provider_for(
     provider: Final = litellm_executed_provider_of(credentials)
     if provider is None:
         return None
+    if has_no_native_files_api(provider):
+        return provider
     upstream: Final = await _upstream_of(credentials, provider)
     if upstream is None:
         return None
@@ -329,6 +342,19 @@ def parse_batch_input(
 def batch_error(status_code: int, message: str) -> ProxyException:
     error_type: Final = "invalid_request_error" if status_code < 500 else ProxyErrorTypes.internal_server_error.value
     return ProxyException(message=message, type=error_type, param=None, code=status_code)
+
+
+def _raise_on_region_field(create_request: Mapping[str, object]) -> None:
+    if create_request.get("drop_params") is True or litellm.drop_params is True:
+        return
+    region_field: Final = next((field for field in _REGION_FIELDS if field in create_request), None)
+    if region_field is None:
+        return
+    raise batch_error(
+        400,
+        f"{region_field} is not applied to a batch LiteLLM runs itself, because every line runs on the deployment "
+        "the model names. Set the region in that deployment's config, or send drop_params: true to ignore the field",
+    )
 
 
 def _validate_endpoint(endpoint: object) -> BatchEndpoint:
@@ -450,6 +476,7 @@ class LiteLLMExecutedBatchRunner:
         user_api_key_dict: UserAPIKeyAuth,
         request_tags: Sequence[str] | None,
     ) -> LiteLLMBatch:
+        _raise_on_region_field(create_request)
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
         content: Final = await self._download_input(unified_input_file_id, user_api_key_dict)
         parsed: Final = parse_batch_input(content, endpoint, self._body_rejection(model, user_api_key_dict.team_id))

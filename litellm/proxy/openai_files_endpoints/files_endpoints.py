@@ -55,6 +55,8 @@ from litellm.proxy._types import *
 from litellm.proxy.auth.auth_utils import enforce_team_s3_bucket_allowlist
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
+    LITELLM_EXECUTED_BATCH_UPLOAD_GUIDANCE,
+    has_no_native_files_api,
     litellm_executed_provider_of,
     resolve_litellm_executed_provider,
 )
@@ -612,6 +614,16 @@ async def route_create_file(
         )
         return await _with_recorded_owner(
             loadbalanced_file, loadbalanced_file.id, router_model, proxy_logging_obj, user_api_key_dict
+        )
+    if has_no_native_files_api(custom_llm_provider):
+        raise ProxyException(
+            message=(
+                f"{custom_llm_provider} has no files API of its own, so the file has to name a model: "
+                f"{LITELLM_EXECUTED_BATCH_UPLOAD_GUIDANCE}"
+            ),
+            type="invalid_request_error",
+            param="custom_llm_provider",
+            code=400,
         )
     await apply_team_provider_credentials(
         data=cast(dict, _create_file_request),  # cast-ok: TypedDict is a plain dict at runtime; merged in place

@@ -13,6 +13,7 @@ import pytest
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
 from openai.types.batch_request_counts import BatchRequestCounts
 
+import litellm
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
@@ -93,10 +94,10 @@ def managed_input_file(storage_backend: str | None = STORAGE_BACKEND) -> LiteLLM
     )
 
 
-def batch_request(endpoint: str) -> LiteLLMBatchCreateRequest:
+def batch_request(endpoint: str, extra: Mapping[str, object] = MappingProxyType({})) -> LiteLLMBatchCreateRequest:
     return cast(
         "LiteLLMBatchCreateRequest",
-        {"endpoint": endpoint, "input_file_id": INPUT_FILE_ID, "completion_window": "24h"},
+        {"endpoint": endpoint, "input_file_id": INPUT_FILE_ID, "completion_window": "24h", **extra},
     )
 
 
@@ -377,9 +378,11 @@ class Harness:
     prisma: FakePrismaClient
     user: UserAPIKeyAuth
 
-    async def create(self, endpoint: str = CHAT_ENDPOINT) -> LiteLLMBatch:
+    async def create(
+        self, endpoint: str = CHAT_ENDPOINT, extra: Mapping[str, object] = MappingProxyType({})
+    ) -> LiteLLMBatch:
         return await self.runner.create(
-            create_request=batch_request(endpoint),
+            create_request=batch_request(endpoint, extra),
             unified_input_file_id=INPUT_FILE_ID,
             model=BATCH_MODEL,
             provider="hosted_vllm",
@@ -627,18 +630,15 @@ async def test_litellm_executed_provider_for_leaves_a_server_with_its_own_files_
     assert probe.upstreams == [("http://vllm.test/v1/", "vllm-key")]
 
 
-@pytest.mark.parametrize(
-    ("lacks_files_api", "expected"), [(True, "fireworks_ai"), (False, None)], ids=["no files api", "files api"]
-)
-async def test_litellm_executed_provider_for_probes_fireworks_at_its_inference_base(
-    monkeypatch: pytest.MonkeyPatch, lacks_files_api: bool, expected: str | None
+@pytest.mark.parametrize("lacks_files_api", [True, False], ids=["probe says no files api", "probe says files api"])
+async def test_litellm_executed_provider_for_runs_fireworks_whatever_its_files_route_answers(
+    lacks_files_api: bool,
 ) -> None:
-    monkeypatch.delenv("FIREWORKS_API_BASE", raising=False)
     probe: Final = FakeFilesApiProbe(lacks_files_api, [])
     credentials: Final = {"model": "fireworks_ai/accounts/fireworks/models/gpt-oss-120b", "api_key": "fw-key"}
 
-    assert await litellm_executed_provider_for(credentials, probe) == expected
-    assert probe.upstreams == [("https://api.fireworks.ai/inference/v1", "fw-key")]
+    assert await litellm_executed_provider_for(credentials, probe) == "fireworks_ai"
+    assert probe.upstreams == []
 
 
 @pytest.mark.parametrize(
@@ -873,6 +873,35 @@ async def test_create_rejects_an_unsupported_endpoint() -> None:
     assert "/v1/moderations" in raised.value.message
     assert harness.store.calls == []
     assert harness.storage_factory.calls == []
+
+
+@pytest.mark.parametrize(
+    "field", [{"placement": {"multiRegion": "US"}}, {"inference_geo": "us"}], ids=["placement", "inference_geo"]
+)
+async def test_create_rejects_a_region_field_it_cannot_apply(field: Mapping[str, object]) -> None:
+    harness = make_runner()
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(extra=field)
+    assert raised.value.code == "400"
+    assert raised.value.message.startswith(f"{next(iter(field))} is not applied")
+    assert "drop_params" in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
+@pytest.mark.parametrize("drop_globally", [True, False], ids=["litellm.drop_params", "request drop_params"])
+async def test_create_ignores_a_region_field_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, drop_globally: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_globally)
+    harness = make_runner()
+    request_fields: Final = {"placement": {"multiRegion": "US"}, **({} if drop_globally else {"drop_params": True})}
+
+    created = await harness.create(extra=request_fields)
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+    assert harness.store.batch(created.id).status == "completed"
+    assert harness.router.acompletion.await_count == 2
 
 
 @pytest.mark.parametrize(
