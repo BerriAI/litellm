@@ -546,6 +546,20 @@ def _config_per_server_oauth_discovery(
     return enabled
 
 
+_CONFIG_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
+
+
+def _extract_optional_str_list_attr(
+    obj: object, attr: str
+) -> list[str] | None:  # mutable-ok: JSON list passed to MCPServer Pydantic model
+    raw: Final[object] = getattr(obj, attr, None)
+    if not isinstance(raw, list) or not raw:
+        return None
+    items: Final = _CONFIG_OBJECT_LIST_ADAPTER.validate_python(raw)
+    cleaned: Final = [item for item in items if isinstance(item, str)]
+    return cleaned or None
+
+
 def _pinned_config_server_id(raw_server_id: object, server_name: str) -> str | None:
     """Return the ``server_id`` an admin pinned for this config.yaml server, or ``None`` when absent.
 
@@ -3657,6 +3671,15 @@ class MCPServerManager:
             delegate_auth_to_upstream=bool(getattr(mcp_server, "delegate_auth_to_upstream", False)),
             oauth_passthrough=bool(getattr(mcp_server, "oauth_passthrough", False)),
             dcr_bridge=getattr(mcp_server, "dcr_bridge", None),
+            forward_authorized_token=getattr(mcp_server, "forward_authorized_token", False) is True,
+            accepted_audiences=_extract_optional_str_list_attr(mcp_server, "accepted_audiences"),
+            required_scopes=_extract_optional_str_list_attr(mcp_server, "required_scopes"),
+            scopes_jwt_field=(
+                raw_scopes_field.strip()
+                if isinstance(raw_scopes_field := getattr(mcp_server, "scopes_jwt_field", None), str)
+                and raw_scopes_field.strip()
+                else "scp"
+            ),
             per_server_oauth_discovery=bool(getattr(mcp_server, "per_server_oauth_discovery", False)),
             forward_client_meta=bool(getattr(mcp_server, "forward_client_meta", False)),
             created_at=getattr(mcp_server, "created_at", None),
