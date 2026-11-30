@@ -10,7 +10,6 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     length_of,
     require_attributes,
-    subscript,
     unpackable_mapping,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -189,8 +188,8 @@ def batch_completion_models(*args: object, **kwargs: object):
         nested_kwargs: Final = kwargs.pop("kwargs", {})
         futures = {}
         with ThreadPoolExecutor(max_workers=length_of(deployments)) as executor:
-            for deployment in iter_items(deployments):
-                futures[subscript(deployment, "model")] = executor.submit(
+            for index, deployment in enumerate(iter_items(deployments)):
+                futures[index] = executor.submit(
                     litellm.completion,
                     **{**kwargs, **unpackable_mapping(deployment), **unpackable_mapping(nested_kwargs)},
                 )
