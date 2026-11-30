@@ -397,7 +397,9 @@ describe("Virtual Keys owner rollup", () => {
     await waitFor(() => expect(screen.queryByText("svc-planner")).not.toBeInTheDocument());
     expect(screen.getByText("maria@example.com")).toBeInTheDocument();
     expect(screen.getByText("$300.50")).toBeInTheDocument();
-    expect(onUrlUpdate).toHaveBeenCalledWith(expect.objectContaining({ queryString: expect.stringContaining("group_by=owner") }));
+    expect(onUrlUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ queryString: expect.stringContaining("group_by=owner") }),
+    );
   });
 
   it("fetches all pages in By owner mode so one owner split across pages rolls up into one total", async () => {

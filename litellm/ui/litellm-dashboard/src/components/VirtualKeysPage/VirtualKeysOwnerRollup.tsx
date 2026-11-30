@@ -1,6 +1,13 @@
 "use client";
 
-import type { ColumnDef, ColumnFiltersState, ExpandedState, OnChangeFn, SortingState, Table } from "@tanstack/react-table";
+import type {
+  ColumnDef,
+  ColumnFiltersState,
+  ExpandedState,
+  OnChangeFn,
+  SortingState,
+  Table,
+} from "@tanstack/react-table";
 import type { TFunction } from "i18next";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import React, { useCallback, useMemo, useState } from "react";

@@ -50,10 +50,7 @@ const readServiceAccountId = (metadata: KeyResponse["metadata"] | null | undefin
   return typeof raw === "string" ? raw.trim() : "";
 };
 
-export const resolveKeyOwner = (
-  key: KeyResponse,
-  labels: OwnerRollupLabels = DEFAULT_LABELS,
-): ResolvedOwner => {
+export const resolveKeyOwner = (key: KeyResponse, labels: OwnerRollupLabels = DEFAULT_LABELS): ResolvedOwner => {
   const userId = key.user_id?.trim() ?? "";
   if (userId) {
     const userAlias = key.user?.user_alias?.trim() || null;

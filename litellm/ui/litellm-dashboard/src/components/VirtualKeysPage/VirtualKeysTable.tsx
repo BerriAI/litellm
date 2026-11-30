@@ -55,7 +55,124 @@ interface VirtualKeysTableProps {
 }
 
 const GROUP_BY_VALUES = ["key", "owner"] as const;
+type GroupByMode = (typeof GROUP_BY_VALUES)[number];
 const groupByParser = parseAsStringLiteral(GROUP_BY_VALUES).withDefault("key");
+
+function VirtualKeysViewModeToggle({
+  value,
+  onChange,
+  label,
+  byKeyLabel,
+  byOwnerLabel,
+}: {
+  value: GroupByMode;
+  onChange: (next: GroupByMode) => void;
+  label: string;
+  byKeyLabel: string;
+  byOwnerLabel: string;
+}) {
+  return (
+    <Tabs
+      value={value}
+      onValueChange={(next) => {
+        if (next === "key" || next === "owner") {
+          onChange(next);
+        }
+      }}
+    >
+      <TabsList className="h-8" aria-label={label}>
+        <TabsTrigger value="key" className="px-2.5 text-xs">
+          {byKeyLabel}
+        </TabsTrigger>
+        <TabsTrigger value="owner" className="px-2.5 text-xs">
+          {byOwnerLabel}
+        </TabsTrigger>
+      </TabsList>
+    </Tabs>
+  );
+}
+
+function VirtualKeysFilterDrawer<TData>({
+  table,
+  open,
+  onOpenChange,
+  teamOptions,
+  orgOptions,
+  statusFilterItems,
+}: {
+  table: Table<TData>;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  teamOptions: Array<{ value: string; label: string }>;
+  orgOptions: Array<{ value: string; label: string }>;
+  statusFilterItems: Array<{ value: string; label: string }>;
+}) {
+  const { t } = useTranslation();
+  return (
+    <DataTableFilterDrawer
+      table={table}
+      open={open}
+      onOpenChange={onOpenChange}
+      title={t("apiKeys.virtualKeysTable.filters.title")}
+      description={t("apiKeys.virtualKeysTable.filters.description")}
+    >
+      {({ get, set }: FilterDraft<"key_hash" | "org_id" | "status" | "team_id" | "user_id">) => (
+        <>
+          <DataTableFilterField label={t("apiKeys.virtualKeysTable.filters.team")}>
+            <SearchSelect
+              options={teamOptions}
+              value={(get("team_id") as string) || undefined}
+              onValueChange={(value) => set("team_id", value ?? undefined)}
+              placeholder={t("apiKeys.virtualKeysTable.filters.teamPlaceholder")}
+              emptyText={t("apiKeys.virtualKeysTable.filters.teamEmpty")}
+            />
+          </DataTableFilterField>
+          <DataTableFilterField label={t("apiKeys.virtualKeysTable.filters.organization")}>
+            <SearchSelect
+              options={orgOptions}
+              value={(get("org_id") as string) || undefined}
+              onValueChange={(value) => set("org_id", value ?? undefined)}
+              placeholder={t("apiKeys.virtualKeysTable.filters.organizationPlaceholder")}
+              emptyText={t("apiKeys.virtualKeysTable.filters.organizationEmpty")}
+            />
+          </DataTableFilterField>
+          <DataTableFilterField label={t("apiKeys.virtualKeysTable.filters.userId")}>
+            <Input
+              value={(get("user_id") as string) ?? ""}
+              onChange={(event) => set("user_id", event.target.value)}
+              placeholder={t("apiKeys.virtualKeysTable.filters.userIdPlaceholder")}
+            />
+          </DataTableFilterField>
+          <DataTableFilterField label={t("apiKeys.virtualKeysTable.filters.keyId")}>
+            <Input
+              value={(get("key_hash") as string) ?? ""}
+              onChange={(event) => set("key_hash", event.target.value)}
+              placeholder={t("apiKeys.virtualKeysTable.filters.keyIdPlaceholder")}
+            />
+          </DataTableFilterField>
+          <DataTableFilterField label={t("apiKeys.virtualKeysTable.filters.status")}>
+            <Select
+              items={statusFilterItems}
+              value={(get("status") as string) || ALL_STATUSES}
+              onValueChange={(value) => set("status", value === ALL_STATUSES ? undefined : value)}
+            >
+              <SelectTrigger className="w-full" aria-label={t("apiKeys.virtualKeysTable.filters.status")}>
+                <SelectValue placeholder={t("apiKeys.virtualKeysTable.filters.statusPlaceholder")} />
+              </SelectTrigger>
+              <SelectContent>
+                {statusFilterItems.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </DataTableFilterField>
+        </>
+      )}
+    </DataTableFilterDrawer>
+  );
+}
 
 const FILTER_COLUMNS = ["team_id", "org_id", "user_id", "key_hash", "status"] as const;
 type FilterColumn = (typeof FILTER_COLUMNS)[number];
@@ -131,6 +248,104 @@ function useScopedRowSelection(scope: string) {
   return { rowSelection, onRowSelectionChange, selectionMode, setSelectionMode };
 }
 
+function buildVirtualKeyQueryOptions(
+  columnFilters: ColumnFiltersState,
+  searchQuery: string,
+  activeSort: { id: string; desc: boolean },
+) {
+  const baseFilterOptions = {
+    teamID: appliedFilter(columnFilters, "team_id"),
+    organizationID: appliedFilter(columnFilters, "org_id"),
+    userID: appliedFilter(columnFilters, "user_id"),
+    keyHash: appliedFilter(columnFilters, "key_hash"),
+    status: appliedFilter(columnFilters, "status"),
+  };
+  const keyListOptions = {
+    ...baseFilterOptions,
+    search: searchQuery.trim() || undefined,
+    sortBy: activeSort.id,
+    sortOrder: activeSort.desc ? "desc" : "asc",
+    expand: "user",
+  };
+  return { baseFilterOptions, keyListOptions };
+}
+
+function computeBulkSelectionFlags({
+  accessToken,
+  userId,
+  isViewOnly,
+  isAuthorized,
+  isAuthLoading,
+  status,
+  isPending,
+  isPlaceholderData,
+  hasKeys,
+  searchInput,
+  searchQuery,
+}: {
+  accessToken: string | null;
+  userId: string | null;
+  isViewOnly: boolean;
+  isAuthorized: boolean;
+  isAuthLoading: boolean;
+  status: string | undefined;
+  isPending: boolean;
+  isPlaceholderData: boolean;
+  hasKeys: boolean;
+  searchInput: string;
+  searchQuery: string;
+}) {
+  const isReadOnly = isViewOnly || !isAuthorized || isAuthLoading;
+  const bulkSelectionAllowed = Boolean(accessToken && userId) && !isReadOnly && status !== "deleted";
+  const hasCurrentRows = !isPending && !isPlaceholderData && hasKeys;
+  const selectionReady = bulkSelectionAllowed && hasCurrentRows && searchInput === searchQuery;
+  return { bulkSelectionAllowed, selectionReady };
+}
+
+function VirtualKeysSelectedKeyView({
+  selectedKeyId,
+  selectedKey,
+  selectedKeyLoadFailed,
+  userRole,
+  allTeams,
+  onClose,
+  onDelete,
+  onKeyDataUpdate,
+}: {
+  selectedKeyId: string;
+  selectedKey: KeyResponse | undefined;
+  selectedKeyLoadFailed: boolean;
+  userRole: string | null | undefined;
+  allTeams: Team[];
+  onClose: () => void;
+  onDelete: () => unknown;
+  onKeyDataUpdate: (updated: Partial<KeyResponse>) => void;
+}) {
+  const { t } = useTranslation();
+  if (!selectedKey && !selectedKeyLoadFailed) {
+    return (
+      <KeyDetailSkeleton
+        keyId={selectedKeyId}
+        backButtonText={t("keyDetail.keyInfoView.backToKeys")}
+        onBack={onClose}
+        showAutoRouter={hasProxyWideSpendView(userRole)}
+      />
+    );
+  }
+  return (
+    <div className="w-full h-full overflow-hidden">
+      <KeyInfoView
+        keyId={selectedKeyId}
+        onClose={onClose}
+        keyData={selectedKey}
+        teams={allTeams}
+        onDelete={onDelete}
+        onKeyDataUpdate={onKeyDataUpdate}
+      />
+    </div>
+  );
+}
+
 export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
   const { t } = useTranslation();
   const { accessToken, token, userId, userRole, isViewOnly, isAuthorized, isLoading: isAuthLoading } = useAuthorized();
@@ -166,33 +381,13 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
 
   const isOwnerView = groupBy === "owner";
   const [activeSort] = sorting;
-  const baseFilterOptions = {
-    teamID: appliedFilter(columnFilters, "team_id"),
-    organizationID: appliedFilter(columnFilters, "org_id"),
-    userID: appliedFilter(columnFilters, "user_id"),
-    keyHash: appliedFilter(columnFilters, "key_hash"),
-    status: appliedFilter(columnFilters, "status"),
-  };
-  const keyListOptions = {
-    ...baseFilterOptions,
-    search: searchQuery.trim() || undefined,
-    sortBy: activeSort.id,
-    sortOrder: activeSort.desc ? "desc" : "asc",
-    expand: "user",
-  };
+  const { baseFilterOptions, keyListOptions } = buildVirtualKeyQueryOptions(columnFilters, searchQuery, activeSort);
 
   const useKeysArgs: Parameters<typeof useKeys> = isOwnerView
     ? [pagination.pageIndex + 1, pagination.pageSize, keyListOptions, { enabled: false }]
     : [pagination.pageIndex + 1, pagination.pageSize, keyListOptions];
 
-  const {
-    data: keys,
-    isPending,
-    isPlaceholderData,
-    isFetching,
-    isError,
-    refetch,
-  } = useKeys(...useKeysArgs);
+  const { data: keys, isPending, isPlaceholderData, isFetching, isError, refetch } = useKeys(...useKeysArgs);
 
   const {
     data: rollupData,
@@ -245,10 +440,20 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
     }),
     [allTeams, organizations, teamMemberBudgets, handleSelectKey, applyUserBudgetToTeamKeys],
   );
-  const isReadOnly = isViewOnly || !isAuthorized || isAuthLoading;
-  const bulkSelectionAllowed = Boolean(accessToken && userId) && !isReadOnly && keyListOptions.status !== "deleted";
-  const hasCurrentRows = !isPending && !isPlaceholderData && keys !== undefined;
-  const selectionReady = bulkSelectionAllowed && hasCurrentRows && searchInput === searchQuery;
+  const bulkSelectionInput = {
+    accessToken,
+    userId,
+    isViewOnly,
+    isAuthorized,
+    isAuthLoading,
+    status: keyListOptions.status,
+    isPending,
+    isPlaceholderData,
+    hasKeys: keys !== undefined,
+    searchInput,
+    searchQuery,
+  };
+  const { bulkSelectionAllowed, selectionReady } = computeBulkSelectionFlags(bulkSelectionInput);
   const selectionScope = JSON.stringify([
     token,
     accessToken,
@@ -266,7 +471,9 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
   ]);
   const { rowSelection, onRowSelectionChange, selectionMode, setSelectionMode } = useScopedRowSelection(selectionScope);
   const isRowSelectable = (row: Row<KeyResponse>) => {
-    if (!selectionMode || !selectionReady || !row.original.token || row.original.deleted_at) return false;
+    const selectionActive = selectionMode && selectionReady;
+    const keyIsActive = Boolean(row.original.token) && !row.original.deleted_at;
+    if (!selectionActive || !keyIsActive) return false;
     return canModifyKey(row.original, allTeams, userId, userRole);
   };
   const columns = useMemo(() => {
@@ -341,119 +548,44 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
   const statusFilterItems = STATUS_FILTER_ITEMS.map(({ value, labelKey }) => ({ value, label: t(labelKey) }));
 
   if (selectedKeyId) {
-    if (!selectedKey && !selectedKeyLoadFailed) {
-      return (
-        <KeyDetailSkeleton
-          keyId={selectedKeyId}
-          backButtonText={t("keyDetail.keyInfoView.backToKeys")}
-          onBack={() => {
-            resetDetailState();
-            void setSelectedKeyId(null);
-          }}
-          showAutoRouter={hasProxyWideSpendView(userRole)}
-        />
-      );
-    }
     return (
-      <div className="w-full h-full overflow-hidden">
-        <KeyInfoView
-          keyId={selectedKeyId}
-          onClose={() => {
-            resetDetailState();
-            void setSelectedKeyId(null);
-          }}
-          keyData={selectedKey}
-          teams={allTeams}
-          onDelete={refetchActiveView}
-          onKeyDataUpdate={handleSelectedKeyDataUpdate}
-        />
-      </div>
+      <VirtualKeysSelectedKeyView
+        selectedKeyId={selectedKeyId}
+        selectedKey={selectedKey}
+        selectedKeyLoadFailed={selectedKeyLoadFailed}
+        userRole={userRole}
+        allTeams={allTeams}
+        onClose={() => {
+          resetDetailState();
+          void setSelectedKeyId(null);
+        }}
+        onDelete={refetchActiveView}
+        onKeyDataUpdate={handleSelectedKeyDataUpdate}
+      />
     );
   }
 
   const viewModeToggle = (
-    <Tabs
+    <VirtualKeysViewModeToggle
       value={groupBy}
-      onValueChange={(value) => {
-        if (value === "key" || value === "owner") {
-          void setGroupBy(value);
-        }
+      onChange={(next) => {
+        void setGroupBy(next);
       }}
-    >
-      <TabsList className="h-8" aria-label={t("apiKeys.virtualKeysTable.viewMode.label")}>
-        <TabsTrigger value="key" className="px-2.5 text-xs">
-          {t("apiKeys.virtualKeysTable.viewMode.byKey")}
-        </TabsTrigger>
-        <TabsTrigger value="owner" className="px-2.5 text-xs">
-          {t("apiKeys.virtualKeysTable.viewMode.byOwner")}
-        </TabsTrigger>
-      </TabsList>
-    </Tabs>
+      label={t("apiKeys.virtualKeysTable.viewMode.label")}
+      byKeyLabel={t("apiKeys.virtualKeysTable.viewMode.byKey")}
+      byOwnerLabel={t("apiKeys.virtualKeysTable.viewMode.byOwner")}
+    />
   );
 
   const renderFilterDrawer = <TData,>(table: Table<TData>) => (
-    <DataTableFilterDrawer
+    <VirtualKeysFilterDrawer
       table={table}
       open={filtersOpen}
       onOpenChange={setFiltersOpen}
-      title={t("apiKeys.virtualKeysTable.filters.title")}
-      description={t("apiKeys.virtualKeysTable.filters.description")}
-    >
-      {({ get, set }: FilterDraft<"key_hash" | "org_id" | "status" | "team_id" | "user_id">) => (
-        <>
-          <DataTableFilterField label={t("apiKeys.virtualKeysTable.filters.team")}>
-            <SearchSelect
-              options={teamOptions}
-              value={(get("team_id") as string) || undefined}
-              onValueChange={(value) => set("team_id", value ?? undefined)}
-              placeholder={t("apiKeys.virtualKeysTable.filters.teamPlaceholder")}
-              emptyText={t("apiKeys.virtualKeysTable.filters.teamEmpty")}
-            />
-          </DataTableFilterField>
-          <DataTableFilterField label={t("apiKeys.virtualKeysTable.filters.organization")}>
-            <SearchSelect
-              options={orgOptions}
-              value={(get("org_id") as string) || undefined}
-              onValueChange={(value) => set("org_id", value ?? undefined)}
-              placeholder={t("apiKeys.virtualKeysTable.filters.organizationPlaceholder")}
-              emptyText={t("apiKeys.virtualKeysTable.filters.organizationEmpty")}
-            />
-          </DataTableFilterField>
-          <DataTableFilterField label={t("apiKeys.virtualKeysTable.filters.userId")}>
-            <Input
-              value={(get("user_id") as string) ?? ""}
-              onChange={(event) => set("user_id", event.target.value)}
-              placeholder={t("apiKeys.virtualKeysTable.filters.userIdPlaceholder")}
-            />
-          </DataTableFilterField>
-          <DataTableFilterField label={t("apiKeys.virtualKeysTable.filters.keyId")}>
-            <Input
-              value={(get("key_hash") as string) ?? ""}
-              onChange={(event) => set("key_hash", event.target.value)}
-              placeholder={t("apiKeys.virtualKeysTable.filters.keyIdPlaceholder")}
-            />
-          </DataTableFilterField>
-          <DataTableFilterField label={t("apiKeys.virtualKeysTable.filters.status")}>
-            <Select
-              items={statusFilterItems}
-              value={(get("status") as string) || ALL_STATUSES}
-              onValueChange={(value) => set("status", value === ALL_STATUSES ? undefined : value)}
-            >
-              <SelectTrigger className="w-full" aria-label={t("apiKeys.virtualKeysTable.filters.status")}>
-                <SelectValue placeholder={t("apiKeys.virtualKeysTable.filters.statusPlaceholder")} />
-              </SelectTrigger>
-              <SelectContent>
-                {statusFilterItems.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </DataTableFilterField>
-        </>
-      )}
-    </DataTableFilterDrawer>
+      teamOptions={teamOptions}
+      orgOptions={orgOptions}
+      statusFilterItems={statusFilterItems}
+    />
   );
 
   return (
