@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { captureRateStatus, dayStatus, defaultWindow, formatRate, isUtcDay, toCaptureRateQuery } from "./captureRate";
+import {
+  captureRateStatus,
+  dayStatus,
+  defaultWindow,
+  formatRate,
+  isUtcDay,
+  spendGap,
+  toCaptureRateQuery,
+} from "./captureRate";
 
 describe("defaultWindow", () => {
   it("covers the seven UTC days that end yesterday", () => {
@@ -66,5 +74,15 @@ describe("toCaptureRateQuery", () => {
     [{ upper: 1 }],
   ])("rejects %o", (override) => {
     expect(toCaptureRateQuery({ ...valid, ...override })).toBeNull();
+  });
+});
+
+describe("spendGap", () => {
+  it("reports untracked billed dollars as an under gap", () => {
+    expect(spendGap({ captured_spend: 1860, provider_spend: 1925 })).toEqual({ direction: "under", amount: "$65.00" });
+  });
+
+  it("reports tracked dollars above the bill as an over gap with a positive amount", () => {
+    expect(spendGap({ captured_spend: 645, provider_spend: 570 })).toEqual({ direction: "over", amount: "$75.00" });
   });
 });

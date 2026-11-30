@@ -28,6 +28,7 @@ import {
   defaultWindow,
   formatRate,
   formatUsd,
+  spendGap,
   toCaptureRateQuery,
   type CaptureRateReport,
   type CaptureRateStatus,
@@ -48,6 +49,11 @@ const STATUS_LABELS: Record<CaptureRateStatus, ParseKeys> = {
   no_bill: "spendCaptureRate.status.noBill",
 };
 
+const GAP_LABELS: Record<"under" | "over", ParseKeys> = {
+  under: "spendCaptureRate.summary.gapUnder",
+  over: "spendCaptureRate.summary.gapOver",
+};
+
 function StatusBadge({ status }: { status: CaptureRateStatus }) {
   const { t } = useTranslation();
   const flagged = status === "below" || status === "above";
@@ -56,11 +62,12 @@ function StatusBadge({ status }: { status: CaptureRateStatus }) {
 
 function Summary({ report }: { report: CaptureRateReport }) {
   const { t } = useTranslation();
+  const gap = spendGap(report);
   const cards = [
     { label: t("spendCaptureRate.summary.captureRate"), value: formatRate(report.capture_rate) },
     { label: t("spendCaptureRate.summary.captured"), value: formatUsd(report.captured_spend) },
     { label: t("spendCaptureRate.summary.billed"), value: formatUsd(report.provider_spend) },
-    { label: t("spendCaptureRate.summary.gap"), value: formatUsd(report.provider_spend - report.captured_spend) },
+    { label: t(GAP_LABELS[gap.direction]), value: gap.amount },
   ];
   return (
     <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">

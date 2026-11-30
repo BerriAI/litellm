@@ -117,7 +117,7 @@ async def fetch_openai_daily_costs(
         try:
             response: Final = await http_get(costs_url, params, headers)
         except httpx.HTTPError as exc:
-            return OpenAICostsRequestFailed(f"request failed: {exc}")
+            return OpenAICostsRequestFailed(f"request failed: could not reach {costs_url} ({type(exc).__name__})")
         if response.status_code != 200:
             return OpenAICostsRequestFailed(f"HTTP {response.status_code}: {response.text[:300]}")
         try:

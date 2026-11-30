@@ -41,6 +41,11 @@ export const formatRate = (rate: number | null): string => (rate === null ? "-" 
 export const formatUsd = (value: number): string =>
   `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+export const spendGap = (report: Pick<CaptureRateReport, "captured_spend" | "provider_spend">) => {
+  const untracked = report.provider_spend - report.captured_spend;
+  return { direction: untracked < 0 ? ("over" as const) : ("under" as const), amount: formatUsd(Math.abs(untracked)) };
+};
+
 export interface CaptureRateQuery {
   start_date: string;
   end_date: string;

@@ -16833,7 +16833,8 @@
       "billed": "Provider bill",
       "captureRate": "Capture rate",
       "captured": "LiteLLM tracked",
-      "gap": "Gap"
+      "gapOver": "Tracked above the bill",
+      "gapUnder": "Billed but not tracked"
     },
     "table": {
       "date": "Date (UTC)",
