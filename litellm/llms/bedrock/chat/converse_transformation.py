@@ -171,6 +171,11 @@ ADAPTIVE_THINKING_ON_UNRESOLVED_ARN_WARNING: Final = (
     "the deployment (for example `us.anthropic.claude-opus-4-8`) to send adaptive thinking as requested."
 )
 
+DROP_UNFITTING_REASONING_EFFORT_WARNING: Final = (
+    "Dropping `thinking` mapped from reasoning_effort=%s for model=%s: max_tokens=%s "
+    "is too small to fit the minimum thinking budget."
+)
+
 # Computer use tool prefixes supported by Bedrock
 BEDROCK_COMPUTER_USE_TOOLS: Final = [
     "computer_use_preview",
@@ -710,6 +715,16 @@ class AmazonConverseConfig(BaseConfig):
     def _requires_min_max_tokens(model: str) -> bool:
         return re.search(r"openai\.gpt-\d|xai\.grok-|moonshotai\.kimi-k3", model) is not None
 
+    @staticmethod
+    def _resolve_output_token_limit(params: Mapping[str, object]) -> int | None:
+        """The stricter of ``max_tokens`` and ``max_completion_tokens`` when both are sent."""
+        limits: Final = [
+            limit
+            for limit in (params.get("max_tokens"), params.get("max_completion_tokens"))
+            if isinstance(limit, int) and not isinstance(limit, bool)
+        ]
+        return min(limits) if limits else None
+
     def _is_nova_2_model(self, model: str) -> bool:
         """
         Check if the model is a Nova 2 model that supports reasoningConfig.
@@ -836,7 +851,11 @@ class AmazonConverseConfig(BaseConfig):
         }
 
     def _handle_reasoning_effort_parameter(
-        self, model: str, reasoning_effort: str, optional_params: dict[str, object]
+        self,
+        model: str,
+        reasoning_effort: str,
+        optional_params: dict[str, object],
+        max_tokens: int | None = None,
     ) -> None:
         """
         Handle the reasoning_effort parameter based on the model type.
@@ -866,9 +885,19 @@ class AmazonConverseConfig(BaseConfig):
             if mapped_thinking is None or mapped_thinking.get("type") == "disabled":
                 optional_params.pop("thinking", None)
                 optional_params.pop("output_config", None)
-            if mapped_thinking is not None:
-                optional_params["thinking"] = mapped_thinking
-                if mapped_thinking.get("type") != "disabled" and AnthropicConfig.is_adaptive_thinking_model(
+            fitted_thinking: Final = (
+                AnthropicConfig.cap_thinking_budget_to_max_tokens(mapped_thinking, max_tokens)
+                if mapped_thinking is not None
+                else None
+            )
+            if mapped_thinking is not None and fitted_thinking is None:
+                litellm.verbose_logger.warning(
+                    DROP_UNFITTING_REASONING_EFFORT_WARNING, reasoning_effort, model, max_tokens
+                )
+                optional_params.pop("thinking", None)
+            if fitted_thinking is not None:
+                optional_params["thinking"] = fitted_thinking
+                if fitted_thinking.get("type") != "disabled" and AnthropicConfig.is_adaptive_thinking_model(
                     model, "bedrock"
                 ):
                     mapped_effort = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(reasoning_effort)
@@ -1403,6 +1432,7 @@ class AmazonConverseConfig(BaseConfig):
         drop_reasoning_effort_param: Final = self._model_rejects_reasoning_effort_param(
             model=model, base_model=base_model
         )
+        resolved_max_tokens: Final = self._resolve_output_token_limit(request_params)
 
         for param, value in request_params.items():
             if param == "response_format" and isinstance(value, dict):
@@ -1414,10 +1444,11 @@ class AmazonConverseConfig(BaseConfig):
                     model_info=model_info,
                 )
             if param == "max_tokens" or param == "max_completion_tokens":
+                token_limit: Final = resolved_max_tokens if resolved_max_tokens is not None else value
                 optional_params["maxTokens"] = (
-                    max(value, BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS)
-                    if isinstance(value, int) and self._requires_min_max_tokens(model)
-                    else value
+                    max(token_limit, BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS)
+                    if isinstance(token_limit, int) and self._requires_min_max_tokens(model)
+                    else token_limit
                 )
             if param == "stream":
                 optional_params["stream"] = value
@@ -1485,14 +1516,13 @@ class AmazonConverseConfig(BaseConfig):
                     and value.get("type") == "adaptive"
                     and not AnthropicConfig.is_adaptive_thinking_model(model, "bedrock")
                 ):
-                    max_tokens = request_params.get("max_completion_tokens") or request_params.get("max_tokens")
                     legacy_thinking = AnthropicConfig.map_reasoning_effort(
                         reasoning_effort="medium",
                         model=model,
                         custom_llm_provider="bedrock",
                     )
                     capped = (
-                        AnthropicConfig.cap_thinking_budget_to_max_tokens(legacy_thinking, max_tokens)
+                        AnthropicConfig.cap_thinking_budget_to_max_tokens(legacy_thinking, resolved_max_tokens)
                         if legacy_thinking is not None
                         else None
                     )
@@ -1526,7 +1556,10 @@ class AmazonConverseConfig(BaseConfig):
                 verbose_logger.warning(DROP_DISABLED_REASONING_EFFORT_WARNING, "reasoning_effort", value, model)
             elif param == "reasoning_effort" and isinstance(value, str):
                 self._handle_reasoning_effort_parameter(
-                    model=model, reasoning_effort=value, optional_params=optional_params
+                    model=model,
+                    reasoning_effort=value,
+                    optional_params=optional_params,
+                    max_tokens=resolved_max_tokens,
                 )
             elif param == "output_config" and isinstance(value, dict):
                 mapped_output_config = dict(value)

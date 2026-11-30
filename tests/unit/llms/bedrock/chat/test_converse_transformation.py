@@ -1118,6 +1118,90 @@ def test_reasoning_effort_none_omits_thinking_for_anthropic_converse(model):
     assert "thinking" not in optional_params
 
 
+_BUDGET_THINKING_MODEL: Final = "bedrock/converse/us.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+
+@pytest.mark.parametrize("reasoning_first", [True, False])
+@pytest.mark.parametrize(
+    "token_param,max_tokens",
+    [("max_tokens", 4096), ("max_tokens", 2048), ("max_tokens", 1025), ("max_completion_tokens", 2048)],
+)
+def test_reasoning_effort_budget_stays_below_max_tokens_converse(
+    reasoning_first: bool, token_param: str, max_tokens: int
+):
+    """A budget mapped from reasoning_effort must stay below the caller's output limit, in either param order."""
+    config: Final = AmazonConverseConfig()
+    effort_and_limit: Final = {"reasoning_effort": "medium", token_param: max_tokens}
+    params: Final = effort_and_limit if reasoning_first else dict(reversed(list(effort_and_limit.items())))
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params=params, optional_params={}, model=_BUDGET_THINKING_MODEL, drop_params=False
+    )
+    request: Final = config.transform_request(
+        model=_BUDGET_THINKING_MODEL,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["inferenceConfig"]["maxTokens"] == max_tokens
+    assert 0 < request["additionalModelRequestFields"]["thinking"]["budget_tokens"] < max_tokens
+
+
+@pytest.mark.parametrize(
+    "params,expected_max_tokens",
+    [
+        ({"reasoning_effort": "medium", "max_tokens": 4096, "max_completion_tokens": 8192}, 4096),
+        ({"reasoning_effort": "medium", "max_completion_tokens": 8192, "max_tokens": 4096}, 4096),
+        ({"max_completion_tokens": 3000, "max_tokens": 9000, "reasoning_effort": "high"}, 3000),
+    ],
+)
+def test_stricter_token_alias_limits_output_and_thinking_converse(params: dict[str, object], expected_max_tokens: int):
+    """When both output-token aliases are sent, the smaller one bounds maxTokens and the thinking budget."""
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params=params, optional_params={}, model=_BUDGET_THINKING_MODEL, drop_params=False
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+    assert optional_params["thinking"]["budget_tokens"] < expected_max_tokens
+
+
+@pytest.mark.parametrize("token_param", ["max_tokens", "max_completion_tokens"])
+def test_reasoning_effort_thinking_dropped_when_max_tokens_cannot_fit_converse(
+    token_param: str, caplog: pytest.LogCaptureFixture
+):
+    """An output limit too small for the minimum budget drops the mapped thinking, keeps output_config, and warns."""
+    output_config: Final = {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+
+    with caplog.at_level("WARNING"):
+        optional_params: Final = AmazonConverseConfig().map_openai_params(
+            non_default_params={"output_config": output_config, "reasoning_effort": "medium", token_param: 1024},
+            optional_params={},
+            model=_BUDGET_THINKING_MODEL,
+            drop_params=False,
+        )
+
+    assert "thinking" not in optional_params
+    assert optional_params["maxTokens"] == 1024
+    assert optional_params["output_config"] == output_config
+    assert any("reasoning_effort=medium" in record.getMessage() for record in caplog.records)
+
+
+def test_adaptive_reasoning_effort_kept_with_small_max_tokens_converse():
+    """Adaptive thinking has no fixed budget, so a small output limit must not drop it."""
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"reasoning_effort": "medium", "max_tokens": 1024},
+        optional_params={},
+        model="bedrock/converse/us.anthropic.claude-opus-4-7",
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == 1024
+    assert optional_params["thinking"]["type"] == "adaptive"
+    assert optional_params["output_config"] == {"effort": "medium"}
+
+
 @pytest.mark.parametrize(
     "model,effort,expected_effort",
     [
