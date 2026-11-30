@@ -1,7 +1,7 @@
 import asyncio
 import copy
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from typing import Final, cast
 
 import httpx
@@ -305,11 +305,9 @@ async def test_async_model_list_answers_from_a_same_model_deployment_after_anoth
         return_value=httpx.Response(401, json={"error": {"message": "Incorrect API key provided"}})
     )
 
-    async def slow_reply(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(0.2)
-        return _chat_reply("from the healthy deployment")
-
-    healthy: Final = respx_mock.post("https://healthy.deployment.test/v1/chat/completions").mock(side_effect=slow_reply)
+    healthy: Final = respx_mock.post("https://healthy.deployment.test/v1/chat/completions").mock(
+        return_value=_chat_reply("from the healthy deployment")
+    )
 
     response: Final = await litellm.acompletion(
         model="openai/chat",
@@ -385,18 +383,10 @@ async def test_async_model_list_calls_and_logs_only_the_first_deployment_that_an
     monkeypatch.setattr(litellm, "callbacks", [recorder])
 
     hosts: Final = ("first.deployment.test", "second.deployment.test")
-    reached: Final = {host: asyncio.Event() for host in hosts}
-
-    def reply_after(seconds: float, host: str) -> Callable[[httpx.Request], Awaitable[httpx.Response]]:
-        async def reply(request: httpx.Request) -> httpx.Response:
-            reached[host].set()
-            await asyncio.sleep(seconds)
-            return _chat_reply(f"from {host}")
-
-        return reply
-
-    for seconds, host in zip((0.1, 0.3), hosts):
-        respx_mock.post(f"https://{host}/v1/chat/completions").mock(side_effect=reply_after(seconds, host))
+    routes: Final = tuple(
+        respx_mock.post(f"https://{host}/v1/chat/completions").mock(return_value=_chat_reply(f"from {host}"))
+        for host in hosts
+    )
 
     response: Final = await litellm.acompletion(
         model="chat",
@@ -408,7 +398,7 @@ async def test_async_model_list_calls_and_logs_only_the_first_deployment_that_an
 
     assert isinstance(response, ModelResponse)
     assert response.choices[0].message.content == "from first.deployment.test"
-    assert [event.is_set() for event in reached.values()] == [True, False]
+    assert [route.called for route in routes] == [True, False]
     assert logged_model == "first-model"
 
 
