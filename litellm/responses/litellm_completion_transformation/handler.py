@@ -60,13 +60,19 @@ def _without_bridge_transform_keywords(request_kwargs: Mapping[str, object]) -> 
     )
 
 
+def _the_next_replay_reads_back(request_input: str | ResponseInputParam) -> bool:
+    if not _proxy_database_connected():
+        return True
+    from litellm.proxy.spend_tracking.spend_tracking_utils import kept_whole_in_spend_logs
+
+    return kept_whole_in_spend_logs(request_input)
+
+
 def _with_cache_points_the_next_replay_reads(
     completion_kwargs: Mapping[str, object], request_input: str | ResponseInputParam
 ) -> Mapping[str, object]:
-    from litellm.proxy.spend_tracking.spend_tracking_utils import kept_whole_in_spend_logs
-
     points: Final = configured_injection_points(completion_kwargs.get("cache_control_injection_points"))
-    if not any(map(counted_from_the_end, points)) or kept_whole_in_spend_logs(request_input):
+    if not any(map(counted_from_the_end, points)) or _the_next_replay_reads_back(request_input):
         return completion_kwargs
     return {
         **completion_kwargs,
