@@ -2747,6 +2747,7 @@ def client(original_function):
                     and not is_responses_litellm_router_call
                     and not is_agentic_followup_failure(e)
                     and not is_resent_failure(e)
+                    and not isinstance(e, litellm.exceptions.UnresolvablePreviousResponseError)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     if (
                         isinstance(e, openai.APIError)
@@ -2873,7 +2874,15 @@ def client(original_function):
 
             # MODEL CALL
             call_kwargs: Final = (
-                {**kwargs, "input": _caching_handler_response.embedding_uncached_input}
+                {
+                    **kwargs,
+                    "input": _caching_handler_response.embedding_uncached_input,
+                    **(
+                        {"extra_body": _caching_handler_response.embedding_uncached_extra_body}
+                        if "extra_body" in kwargs
+                        else {}
+                    ),
+                }
                 if _caching_handler_response is not None
                 and _caching_handler_response.embedding_uncached_input is not None
                 else kwargs
@@ -3098,6 +3107,7 @@ def client(original_function):
                     and not isinstance(e, ImportError)
                     and not is_agentic_followup_failure(e)
                     and not is_resent_failure(e)
+                    and not isinstance(e, litellm.exceptions.UnresolvablePreviousResponseError)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     try:
                         litellm.num_retries = None  # set retries to None to prevent infinite loops
@@ -3560,7 +3570,7 @@ def decode(
     tokens: Sequence[int] = (),
     custom_tokenizer: dict | None = None,
     skip_special_tokens: bool = True,
-):
+) -> str:
     """
     Decodes token ids using the selected tokenizer.
 
@@ -4203,6 +4213,13 @@ def deployment_declared_mid_conversation_system_support(model_info: object) -> b
             return None
 
 
+def declares_system_first(model: str, custom_llm_provider: str | None, model_info: object) -> bool:
+    deployment_declared: Final = deployment_declared_mid_conversation_system_support(model_info)
+    if deployment_declared is not None:
+        return not deployment_declared
+    return is_explicitly_disabled_factory(model, custom_llm_provider, "supports_mid_conversation_system")
+
+
 def declared_mid_conversation_system_support(
     model: str, custom_llm_provider: str | None, model_info: object
 ) -> bool | None:
@@ -4210,12 +4227,11 @@ def declared_mid_conversation_system_support(
     The `supports_mid_conversation_system` the deployment's own model_info declares, else the one the
     cost map declares for the model, else None when neither sets it.
     """
-    deployment_declared: Final = deployment_declared_mid_conversation_system_support(model_info)
-    if deployment_declared is not None:
-        return deployment_declared
-    if is_explicitly_disabled_factory(model, custom_llm_provider, "supports_mid_conversation_system"):
+    if declares_system_first(model, custom_llm_provider, model_info):
         return False
-    if supports_mid_conversation_system(model, custom_llm_provider):
+    if deployment_declared_mid_conversation_system_support(model_info) or supports_mid_conversation_system(
+        model, custom_llm_provider
+    ):
         return True
     return None
 
@@ -10318,16 +10334,15 @@ def validate_chat_completion_user_messages(
 
     Args:
         messages: List of message dictionaries
-        model: Model named on the error raised for a message without a role
+        model: Model named on the error raised for a malformed message
         request_kwargs: The request's provider settings, read to name the provider on that error
-        message_content_type: Type to validate content against
 
     Returns:
         List[dict]: The validated messages
 
     Raises:
         MissingMessageRoleError: If a message has no role
-        ValueError: If any message is invalid
+        MalformedRequestFieldError: If a user content part has an unknown type
     """
     for idx, m in enumerate(messages):
         if "role" not in m or not m["role"]:
@@ -10340,24 +10355,25 @@ def validate_chat_completion_user_messages(
                     "param": f"messages[{idx}].role",
                 },
             )
-        try:
-            if m["role"] == "user":
-                user_content = m.get("content")
-                if user_content is not None:
-                    if isinstance(user_content, str):
-                        continue
-                    elif isinstance(user_content, list):
-                        for item in user_content:
-                            if isinstance(item, dict):
-                                if item.get("type") not in ValidUserMessageContentTypes:
-                                    raise Exception(f"invalid content type={item.get('type')}")
-        except Exception as e:
-            if "invalid content type" in str(e):
-                raise Exception(
-                    f"Invalid user message at index {idx}. Please ensure all user messages are valid OpenAI chat completion messages."
-                )
-            else:
-                raise e
+        if m["role"] != "user":
+            continue
+        user_content = m.get("content")
+        if not isinstance(user_content, list):
+            continue
+        for part_idx, item in enumerate(user_content):
+            if not isinstance(item, dict) or item.get("type") in ValidUserMessageContentTypes:
+                continue
+            field = f"messages[{idx}].content[{part_idx}].type"
+            raise MalformedRequestFieldError(
+                message=(
+                    f"Invalid user message at index {idx}. Please ensure all user messages are valid OpenAI chat "
+                    f"completion messages. Invalid value at '{field}': {item.get('type')!r}. Supported values are: "
+                    f"{', '.join(repr(content_type) for content_type in ValidUserMessageContentTypes)}."
+                ),
+                model=model,
+                llm_provider=_deployment_provider({**(request_kwargs or {}), "model": model}),
+                body={"type": "invalid_request_error", "param": field},
+            )
 
     return messages
 
@@ -11899,6 +11915,12 @@ class ProviderConfigManager:
             from litellm.llms.minimax.image_generation import MinimaxImageGenerationConfig
 
             return MinimaxImageGenerationConfig()
+        elif LlmProviders.VOLCENGINE == provider:
+            from litellm.llms.volcengine.image_generation import (
+                VolcEngineImageGenerationConfig,
+            )
+
+            return VolcEngineImageGenerationConfig()
         return None
 
     @staticmethod
@@ -12103,6 +12125,12 @@ class ProviderConfigManager:
             from litellm.llms.minimax.image_edit import MinimaxImageEditConfig
 
             return MinimaxImageEditConfig()
+        elif LlmProviders.VOLCENGINE == provider:
+            from litellm.llms.volcengine.image_edit.transformation import (
+                VolcEngineImageEditConfig,
+            )
+
+            return VolcEngineImageEditConfig()
         return None
 
     @staticmethod
