@@ -428,3 +428,102 @@ pub trait TenancyRepo: Send + Sync {
         id: CredentialId,
     ) -> impl Future<Output = Result<Option<OrgId>, TenancyError>> + Send;
 }
+
+/// Fields of an organization an administrator may change; `None` leaves a field as it is, and
+/// `end_user_default_policy` is `Some(None)` to clear the policy.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OrgPatch {
+    pub name: Option<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub end_user_auto_create: Option<bool>,
+    pub end_user_cap: Option<i32>,
+    pub end_user_default_policy: Option<Option<LimitPolicy>>,
+}
+
+/// Fields of a team an administrator may change; `priority_class` is `Some(None)` to clear it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TeamPatch {
+    pub name: Option<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub model_aliases: Option<std::collections::BTreeMap<String, String>>,
+    pub blocked: Option<bool>,
+    pub allowed_tags: Option<Vec<String>>,
+    pub default_tags: Option<Vec<String>>,
+    pub end_user_sources: Option<Vec<String>>,
+    pub priority_class: Option<Option<String>>,
+}
+
+/// Fields of a project an administrator may change.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProjectPatch {
+    pub name: Option<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub priority_class: Option<Option<String>>,
+}
+
+/// Updates of tenancy rows by version, in the shape the management API needs (plan P10 Task 8).
+/// Each is one transaction: version check, update, audit row and the organization revision bump;
+/// a stale `expected_version` is `Conflict`, a missing or deleted row `NotFound`. Returns the new
+/// version.
+pub trait TenancyAdminRepo: Send + Sync {
+    fn update_org(
+        &self,
+        audit: &AuditEntry,
+        id: OrgId,
+        expected_version: u64,
+        patch: &OrgPatch,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    fn update_team(
+        &self,
+        audit: &AuditEntry,
+        id: TeamId,
+        expected_version: u64,
+        patch: &TeamPatch,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    fn update_project(
+        &self,
+        audit: &AuditEntry,
+        id: ProjectId,
+        expected_version: u64,
+        patch: &ProjectPatch,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    fn update_membership_role(
+        &self,
+        audit: &AuditEntry,
+        id: MembershipId,
+        expected_version: u64,
+        role: Role,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// The model groups an organization may name in a team alias: global ones and its own
+    /// private ones, by name.
+    fn visible_model_group_names(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<BTreeSet<String>, TenancyError>> + Send;
+
+    /// The live teams (`deleted = false`) or the soft-deleted ones (`deleted = true`) the scope
+    /// can see, ordered by `(name, id)`, the page after `after`; the visibility predicate is part
+    /// of the query.
+    fn list_teams(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        deleted: bool,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<TeamRow>, TenancyError>> + Send;
+}
+
+/// A team as the list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamRow {
+    pub id: TeamId,
+    pub org: OrgId,
+    pub name: String,
+    pub version: u64,
+    pub blocked: bool,
+    pub deleted: bool,
+}

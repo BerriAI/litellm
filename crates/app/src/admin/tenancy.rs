@@ -21,7 +21,8 @@ use litellm_ports::clock::IdGen;
 use litellm_ports::license::LimitContext;
 use litellm_ports::tenancy::{
     Actor, AuditActorKind, AuditEntry, LimitTarget, NewGrant, NewMembership, NewOrg, NewProject,
-    NewServiceAccount, NewTag, NewTeam, NewUser, TenancyError, TenancyRepo,
+    NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, ProjectPatch, TeamPatch, TeamRow,
+    TenancyAdminRepo, TenancyError, TenancyRepo,
 };
 
 use crate::license::LicenseHandle;
@@ -93,15 +94,14 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         Ok(id)
     }
 
-    /// Projects are managed with the team (`teams:write`; the static RBAC table has no
-    /// separate project resource in P2).
+    /// Projects have their own resource (`projects:write`, design §8.11.2: P, O, T).
     pub async fn create_project(
         &self,
         actor: &Actor,
         p: NewProject,
     ) -> Result<ProjectId, TenancyError> {
         require_name("project name", &p.name)?;
-        self.authorized_target(actor, AdminResource::Teams, LimitTarget::Team(p.team))
+        self.authorized_target(actor, AdminResource::Projects, LimitTarget::Team(p.team))
             .await?;
         let id = ProjectId::new(self.ids.ulid());
         self.repo.create_project(&self.audit(actor), &p, id).await?;
@@ -417,4 +417,156 @@ fn validate_policy(policy: Option<&LimitPolicy>) -> Result<(), TenancyError> {
         .transpose()
         .map(|_| ())
         .map_err(|e| TenancyError::Validation(e.to_string()))
+}
+
+/// Updates and scoped lists of organizations, teams, projects and memberships for the management
+/// API (plan P10 Task 8). Authorization comes first and uses a [`Target`] read from the rows; the
+/// version in `If-Match` is the `expected_version` of every update.
+pub struct TenancyAdmin<R: TenancyRepo, A: TenancyAdminRepo, G: IdGen> {
+    tenancy: Tenancy<R, G>,
+    admin: A,
+}
+
+impl<R: TenancyRepo, A: TenancyAdminRepo, G: IdGen> TenancyAdmin<R, A, G> {
+    pub fn new(tenancy: Tenancy<R, G>, admin: A) -> Self {
+        Self { tenancy, admin }
+    }
+
+    /// Changes an organization (`organizations:write` in that organization).
+    pub async fn update_org(
+        &self,
+        actor: &Actor,
+        id: OrgId,
+        expected_version: u64,
+        patch: OrgPatch,
+    ) -> Result<u64, TenancyError> {
+        if let Some(name) = &patch.name {
+            require_name("organization name", name)?;
+        }
+        if let Some(Some(policy)) = &patch.end_user_default_policy {
+            validate_policy(Some(policy))?;
+        }
+        if patch.end_user_cap.is_some_and(|cap| cap < 0) {
+            return Err(TenancyError::Validation(
+                "end_user_cap must not be negative".to_owned(),
+            ));
+        }
+        self.tenancy
+            .authorized_target(actor, AdminResource::Organizations, LimitTarget::Org(id))
+            .await?;
+        self.admin
+            .update_org(&self.tenancy.audit(actor), id, expected_version, &patch)
+            .await
+    }
+
+    /// Changes a team (`teams:write` in its organization). Tags must be well formed, and every
+    /// alias must name a model group the team's organization can see.
+    pub async fn update_team(
+        &self,
+        actor: &Actor,
+        id: TeamId,
+        expected_version: u64,
+        patch: TeamPatch,
+    ) -> Result<u64, TenancyError> {
+        if let Some(name) = &patch.name {
+            require_name("team name", name)?;
+        }
+        for tag in patch
+            .allowed_tags
+            .iter()
+            .flatten()
+            .chain(patch.default_tags.iter().flatten())
+        {
+            validate_tag_name(tag).map_err(|e| TenancyError::Validation(e.to_string()))?;
+        }
+        let target = self
+            .tenancy
+            .authorized_target(actor, AdminResource::Teams, LimitTarget::Team(id))
+            .await?;
+        if let Some(aliases) = &patch.model_aliases {
+            let org = target.org.ok_or(TenancyError::Forbidden)?;
+            self.validate_aliases(org, aliases).await?;
+        }
+        self.admin
+            .update_team(&self.tenancy.audit(actor), id, expected_version, &patch)
+            .await
+    }
+
+    /// Every alias target must be a model group the organization can see (a bad alias would
+    /// make the whole configuration snapshot fail to load, P3 E-T9-1 6).
+    pub async fn validate_aliases(
+        &self,
+        org: OrgId,
+        aliases: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), TenancyError> {
+        let visible = self.admin.visible_model_group_names(org).await?;
+        for (alias, target) in aliases {
+            if alias.trim().is_empty() || !visible.contains(target) {
+                return Err(TenancyError::Validation(format!(
+                    "model_aliases.{alias}: names no model group this organization can use"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Changes a project (`projects:write` at its team).
+    pub async fn update_project(
+        &self,
+        actor: &Actor,
+        id: ProjectId,
+        expected_version: u64,
+        patch: ProjectPatch,
+    ) -> Result<u64, TenancyError> {
+        if let Some(name) = &patch.name {
+            require_name("project name", name)?;
+        }
+        self.tenancy
+            .authorized_target(actor, AdminResource::Projects, LimitTarget::Project(id))
+            .await?;
+        self.admin
+            .update_project(&self.tenancy.audit(actor), id, expected_version, &patch)
+            .await
+    }
+
+    /// Changes the role of a membership: the new role must fit the membership's scope and stay
+    /// within the actor's ceiling, and the actor must outrank every role the user already holds
+    /// there.
+    pub async fn update_member_role(
+        &self,
+        actor: &Actor,
+        id: MembershipId,
+        expected_version: u64,
+        role: Role,
+    ) -> Result<u64, TenancyError> {
+        let target = self
+            .tenancy
+            .authorized_target(
+                actor,
+                AdminResource::Memberships,
+                LimitTarget::Membership(id),
+            )
+            .await?;
+        ceiling(actor, role, &target)?;
+        let user = self.tenancy.repo.membership_user(id).await?;
+        self.tenancy
+            .check_member(actor, AdminResource::Memberships, user, &target)
+            .await?;
+        self.admin
+            .update_membership_role(&self.tenancy.audit(actor), id, expected_version, role)
+            .await
+    }
+
+    /// The teams the caller may list, in `(name, id)` order after `after`. `deleted` shows the
+    /// soft-deleted ones only. The visible scope is applied in SQL.
+    pub async fn list_teams(
+        &self,
+        actor: &Actor,
+        deleted: bool,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> Result<Vec<TeamRow>, TenancyError> {
+        let scope = litellm_domain::admin::visible_scope(&actor.subject, AdminResource::Teams);
+        self.admin.list_teams(&scope, deleted, after, limit).await
+    }
 }

@@ -1,0 +1,382 @@
+//! Updates and scoped lists of tenancy rows for the management API (design §8.11.2; plan P10
+//! Task 8). Every update is one transaction: the version check, the update, the audit row and the
+//! organization revision bump.
+
+use std::collections::BTreeSet;
+
+use litellm_domain::admin::VisibleScope;
+use litellm_domain::authz::Role;
+use litellm_domain::ids::{MembershipId, OrgId, ProjectId, TeamId};
+use litellm_ports::tenancy::{
+    AuditEntry, OrgPatch, ProjectPatch, TeamPatch, TeamRow, TenancyAdminRepo, TenancyError,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::ids::{from_uuid, to_uuid};
+use crate::pools::PgPools;
+use crate::tenancy::{Audited, bump_org, persistence, record};
+
+/// Tenancy updates through the admin pool.
+#[derive(Debug, Clone)]
+pub struct PgTenancyAdminRepo {
+    pool: PgPool,
+}
+
+impl PgTenancyAdminRepo {
+    pub fn new(pools: &PgPools) -> PgTenancyAdminRepo {
+        PgTenancyAdminRepo {
+            pool: pools.admin().clone(),
+        }
+    }
+}
+
+fn expected(v: u64) -> Result<i64, TenancyError> {
+    i64::try_from(v)
+        .map_err(|_| TenancyError::Validation("expected_version is out of range".into()))
+}
+
+fn version_of(v: i64) -> Result<u64, TenancyError> {
+    u64::try_from(v).map_err(persistence)
+}
+
+fn check_violation(e: sqlx::Error) -> TenancyError {
+    match e.as_database_error().and_then(|d| d.code()).as_deref() {
+        Some("23514") => TenancyError::Validation("a value violates a constraint".to_owned()),
+        _ => persistence(e),
+    }
+}
+
+fn stale_or_missing(exists: bool, version: u64) -> TenancyError {
+    if exists {
+        TenancyError::Conflict(format!("the row is no longer at version {version}"))
+    } else {
+        TenancyError::NotFound
+    }
+}
+
+impl TenancyAdminRepo for PgTenancyAdminRepo {
+    async fn update_org(
+        &self,
+        audit: &AuditEntry,
+        id: OrgId,
+        expected_version: u64,
+        patch: &OrgPatch,
+    ) -> Result<u64, TenancyError> {
+        let version = expected(expected_version)?;
+        let policy_set = patch.end_user_default_policy.is_some();
+        let policy = patch
+            .end_user_default_policy
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(persistence)?;
+        let raw = to_uuid(id.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let updated = sqlx::query_scalar!(
+            r#"UPDATE organizations
+                  SET name = COALESCE($3, name),
+                      allowed_models = COALESCE($4::text[], allowed_models),
+                      end_user_auto_create = COALESCE($5, end_user_auto_create),
+                      end_user_cap = COALESCE($6, end_user_cap),
+                      end_user_default_policy = CASE WHEN $7 THEN $8::jsonb ELSE end_user_default_policy END,
+                      version = version + 1, updated_at = now()
+                WHERE id = $1 AND version = $2 AND deleted_at IS NULL
+            RETURNING version AS "version!""#,
+            raw,
+            version,
+            patch.name,
+            patch.allowed_models.as_deref(),
+            patch.end_user_auto_create,
+            patch.end_user_cap,
+            policy_set,
+            policy
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(check_violation)?;
+        let Some(new_version) = updated else {
+            let exists = sqlx::query_scalar!(
+                r#"SELECT true AS "x!" FROM organizations WHERE id = $1 AND deleted_at IS NULL"#,
+                raw
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(persistence)?
+            .is_some();
+            return Err(stale_or_missing(exists, expected_version));
+        };
+        record(
+            &mut tx,
+            audit,
+            Audited {
+                action: "org.update",
+                target_kind: "organization",
+                target_id: id.to_string(),
+                org: Some(id),
+                team: None,
+            },
+        )
+        .await?;
+        bump_org(&mut tx, id).await?;
+        tx.commit().await.map_err(persistence)?;
+        version_of(new_version)
+    }
+
+    async fn update_team(
+        &self,
+        audit: &AuditEntry,
+        id: TeamId,
+        expected_version: u64,
+        patch: &TeamPatch,
+    ) -> Result<u64, TenancyError> {
+        let version = expected(expected_version)?;
+        let aliases = patch
+            .model_aliases
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(persistence)?;
+        let priority_set = patch.priority_class.is_some();
+        let priority = patch.priority_class.clone().flatten();
+        let raw = to_uuid(id.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let updated = sqlx::query!(
+            r#"UPDATE teams
+                  SET name = COALESCE($3, name),
+                      allowed_models = COALESCE($4::text[], allowed_models),
+                      model_aliases = COALESCE($5::jsonb, model_aliases),
+                      blocked = COALESCE($6, blocked),
+                      allowed_tags = COALESCE($7::text[], allowed_tags),
+                      default_tags = COALESCE($8::text[], default_tags),
+                      end_user_sources = COALESCE($9::text[], end_user_sources),
+                      priority_class = CASE WHEN $10 THEN $11 ELSE priority_class END,
+                      version = version + 1, updated_at = now()
+                WHERE id = $1 AND version = $2 AND deleted_at IS NULL
+            RETURNING org_id, version"#,
+            raw,
+            version,
+            patch.name,
+            patch.allowed_models.as_deref(),
+            aliases,
+            patch.blocked,
+            patch.allowed_tags.as_deref(),
+            patch.default_tags.as_deref(),
+            patch.end_user_sources.as_deref(),
+            priority_set,
+            priority
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(check_violation)?;
+        let Some(row) = updated else {
+            let exists = sqlx::query_scalar!(
+                r#"SELECT true AS "x!" FROM teams WHERE id = $1 AND deleted_at IS NULL"#,
+                raw
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(persistence)?
+            .is_some();
+            return Err(stale_or_missing(exists, expected_version));
+        };
+        let org = OrgId::new(from_uuid(row.org_id));
+        record(
+            &mut tx,
+            audit,
+            Audited {
+                action: "team.update",
+                target_kind: "team",
+                target_id: id.to_string(),
+                org: Some(org),
+                team: Some(id),
+            },
+        )
+        .await?;
+        bump_org(&mut tx, org).await?;
+        tx.commit().await.map_err(persistence)?;
+        version_of(row.version)
+    }
+
+    async fn update_project(
+        &self,
+        audit: &AuditEntry,
+        id: ProjectId,
+        expected_version: u64,
+        patch: &ProjectPatch,
+    ) -> Result<u64, TenancyError> {
+        let version = expected(expected_version)?;
+        let priority_set = patch.priority_class.is_some();
+        let priority = patch.priority_class.clone().flatten();
+        let raw = to_uuid(id.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let updated = sqlx::query!(
+            r#"UPDATE projects
+                  SET name = COALESCE($3, name),
+                      allowed_models = COALESCE($4::text[], allowed_models),
+                      priority_class = CASE WHEN $5 THEN $6 ELSE priority_class END,
+                      version = version + 1, updated_at = now()
+                WHERE id = $1 AND version = $2 AND deleted_at IS NULL
+            RETURNING org_id, team_id, version"#,
+            raw,
+            version,
+            patch.name,
+            patch.allowed_models.as_deref(),
+            priority_set,
+            priority
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(check_violation)?;
+        let Some(row) = updated else {
+            let exists = sqlx::query_scalar!(
+                r#"SELECT true AS "x!" FROM projects WHERE id = $1 AND deleted_at IS NULL"#,
+                raw
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(persistence)?
+            .is_some();
+            return Err(stale_or_missing(exists, expected_version));
+        };
+        let org = OrgId::new(from_uuid(row.org_id));
+        record(
+            &mut tx,
+            audit,
+            Audited {
+                action: "project.update",
+                target_kind: "project",
+                target_id: id.to_string(),
+                org: Some(org),
+                team: Some(TeamId::new(from_uuid(row.team_id))),
+            },
+        )
+        .await?;
+        bump_org(&mut tx, org).await?;
+        tx.commit().await.map_err(persistence)?;
+        version_of(row.version)
+    }
+
+    async fn update_membership_role(
+        &self,
+        audit: &AuditEntry,
+        id: MembershipId,
+        expected_version: u64,
+        role: Role,
+    ) -> Result<u64, TenancyError> {
+        let version = expected(expected_version)?;
+        let raw = to_uuid(id.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let updated = sqlx::query!(
+            r#"UPDATE memberships SET role = $3, version = version + 1, updated_at = now()
+                WHERE id = $1 AND version = $2
+            RETURNING org_id, team_id, version"#,
+            raw,
+            version,
+            role.name()
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(check_violation)?;
+        let Some(row) = updated else {
+            let exists =
+                sqlx::query_scalar!(r#"SELECT true AS "x!" FROM memberships WHERE id = $1"#, raw)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(persistence)?
+                    .is_some();
+            return Err(stale_or_missing(exists, expected_version));
+        };
+        let org = OrgId::new(from_uuid(row.org_id));
+        record(
+            &mut tx,
+            audit,
+            Audited {
+                action: "membership.update",
+                target_kind: "membership",
+                target_id: id.to_string(),
+                org: Some(org),
+                team: row.team_id.map(|t| TeamId::new(from_uuid(t))),
+            },
+        )
+        .await?;
+        bump_org(&mut tx, org).await?;
+        tx.commit().await.map_err(persistence)?;
+        version_of(row.version)
+    }
+
+    async fn visible_model_group_names(
+        &self,
+        org: OrgId,
+    ) -> Result<BTreeSet<String>, TenancyError> {
+        let names = sqlx::query_scalar!(
+            r#"SELECT name AS "name!" FROM model_groups
+                WHERE deleted_at IS NULL AND (owner_org IS NULL OR owner_org = $1)"#,
+            to_uuid(org.ulid())
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        Ok(names.into_iter().collect())
+    }
+
+    async fn list_teams(
+        &self,
+        scope: &VisibleScope,
+        deleted: bool,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> Result<Vec<TeamRow>, TenancyError> {
+        let (platform, orgs, teams) = match scope {
+            VisibleScope::Platform => (true, Vec::new(), Vec::new()),
+            VisibleScope::Orgs(orgs) => (false, ids(orgs.iter().map(|o| o.ulid())), Vec::new()),
+            VisibleScope::Teams(teams) => (false, Vec::new(), ids(teams.iter().map(|t| t.ulid()))),
+            VisibleScope::Scoped { orgs, teams, .. } => (
+                false,
+                ids(orgs.iter().map(|o| o.ulid())),
+                ids(teams.iter().map(|t| t.ulid())),
+            ),
+            VisibleScope::Own { .. } | VisibleScope::Nothing => return Ok(Vec::new()),
+        };
+        let (after_name, after_id) = match after {
+            Some((name, id)) => (Some(name), Some(to_uuid(id.ulid()))),
+            None => (None, None),
+        };
+        let rows = sqlx::query!(
+            r#"SELECT id, org_id, name, version, blocked, deleted_at IS NOT NULL AS "deleted!"
+                 FROM teams
+                WHERE ($1 OR org_id = ANY($2) OR id = ANY($3))
+                  AND (deleted_at IS NOT NULL) = $4
+                  AND ($5::text IS NULL OR (name, id) > ($5, $6::uuid))
+                ORDER BY name, id
+                LIMIT $7"#,
+            platform,
+            &orgs,
+            &teams,
+            deleted,
+            after_name,
+            after_id,
+            i64::from(limit)
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(TeamRow {
+                    id: TeamId::new(from_uuid(r.id)),
+                    org: OrgId::new(from_uuid(r.org_id)),
+                    name: r.name,
+                    version: version_of(r.version)?,
+                    blocked: r.blocked,
+                    deleted: r.deleted,
+                })
+            })
+            .collect()
+    }
+}
+
+fn ids(ulids: impl Iterator<Item = ulid::Ulid>) -> Vec<Uuid> {
+    ulids.map(to_uuid).collect()
+}
