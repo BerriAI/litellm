@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING, Annotated, Final
 
 from pydantic import Field, TypeAdapter
-from typing_extensions import TypedDict
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.models.gateway_activity import GatewayActivity
 
@@ -32,7 +32,7 @@ _ACTIVITY_ROWS_ADAPTER: Final = TypeAdapter(tuple[Annotated[GatewayActivity, Fie
 
 
 class _PriorActivityRow(TypedDict):
-    has_prior_activity: bool
+    has_prior_activity: ReadOnly[bool]
 
 
 _PRIOR_ACTIVITY_ROW: Final = TypeAdapter(tuple[_PriorActivityRow])
