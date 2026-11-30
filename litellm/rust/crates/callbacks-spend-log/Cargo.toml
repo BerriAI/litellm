@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 litellm-python-compat.workspace = true
+litellm-standard-logging.workspace = true
 litellm-redaction.workspace = true
 
 aws-lc-rs.workspace = true
