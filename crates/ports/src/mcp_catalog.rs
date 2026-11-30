@@ -446,4 +446,13 @@ pub trait ToolPolicySource: Send + Sync {
         key: Option<ApiKeyId>,
         team: TeamId,
     ) -> BoxFuture<'a, Result<Option<ToolPolicy>, CatalogRepoError>>;
+
+    /// The tools of `servers` (server, original tool name) whose effective policy for the caller is
+    /// `deny`, same precedence; the listing hides them.
+    fn denied<'a>(
+        &'a self,
+        servers: &'a [McpServerId],
+        key: Option<ApiKeyId>,
+        team: TeamId,
+    ) -> BoxFuture<'a, Result<BTreeSet<(McpServerId, String)>, CatalogRepoError>>;
 }

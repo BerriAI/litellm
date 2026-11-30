@@ -2,7 +2,7 @@
 //! templates of every server in a route scope, filtered for the caller, named with the server
 //! prefix and paged along the upstream page boundaries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ use litellm_domain::mcp::session::RouteScope;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::McpServerRow;
 use litellm_ports::mcp::{CallContext, McpCatalogRepo, ResolvedCredential, UpstreamConnector};
+use litellm_ports::mcp_catalog::ToolPolicySource;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use moka::future::Cache;
 use serde_json::{Value, json};
@@ -100,6 +101,8 @@ pub enum CatalogError {
     },
     #[error("the cursor key is unavailable")]
     KeyUnavailable,
+    #[error("the tool policy is unavailable")]
+    PolicyUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -185,6 +188,7 @@ pub struct CatalogService<K, C, H, R> {
     discovery: Discovery<H, R>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
+    policies: Arc<dyn ToolPolicySource>,
     config: CatalogConfig,
     cache: Cache<CatalogKey, Arc<Loaded>>,
 }
@@ -250,6 +254,7 @@ where
         repo: R,
         clock: Arc<dyn Clock>,
         ids: Arc<dyn IdGen>,
+        policies: Arc<dyn ToolPolicySource>,
         config: CatalogConfig,
     ) -> CatalogService<K, C, H, R> {
         let discovery = Discovery::new(
@@ -268,6 +273,7 @@ where
             discovery,
             clock,
             ids,
+            policies,
             config,
             cache: Cache::builder()
                 .time_to_live(config.cache_ttl)
@@ -316,14 +322,39 @@ where
         scope: &RouteScope,
         cursor: Option<&str>,
     ) -> Result<ToolPage, CatalogError> {
+        let denied = self.denied_tools(principal, scope).await?;
         self.walk(
             principal,
             scope,
             Kind::Tools,
             cursor,
-            |view, loaded, page, effective| self.render_tools(view, loaded, page, effective),
+            |view, loaded, page, effective| {
+                self.render_tools(view, loaded, page, effective, &denied)
+            },
         )
         .await
+    }
+
+    /// The tools the caller's tool policy denies on the servers of `scope` (key override, else team
+    /// override, else the tool's own policy). An unreadable policy fails the listing: showing every
+    /// tool would show the denied ones.
+    async fn denied_tools(
+        &self,
+        principal: &McpPrincipal,
+        scope: &RouteScope,
+    ) -> Result<BTreeSet<(McpServerId, String)>, CatalogError> {
+        let servers: Vec<McpServerId> = {
+            let snapshot = self.snapshot.load();
+            let plan = self.plan(&snapshot, principal, scope)?;
+            plan.servers.iter().map(|view| view.row.id).collect()
+        };
+        self.policies
+            .denied(&servers, principal.principal.key, principal.principal.team)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "mcp_tool_policy_unavailable");
+                CatalogError::PolicyUnavailable
+            })
     }
 
     pub async fn list_prompts(
@@ -558,6 +589,7 @@ where
         loaded: &Loaded,
         page: &UpstreamPage,
         effective: &Effective,
+        denied: &BTreeSet<(McpServerId, String)>,
     ) -> Vec<CatalogTool> {
         let Entries::Tools(upstream) = &page.entries else {
             return Vec::new();
@@ -571,6 +603,7 @@ where
             upstream,
         })
         .into_iter()
+        .filter(|tool| !denied.contains(&(view.row.id, tool.original_name.clone())))
         .map(|tool| CatalogTool {
             server: view.row.id,
             name: encode(&view.prefix, self.config.separator, &tool.display_name).to_string(),

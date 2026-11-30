@@ -73,9 +73,9 @@ fn flow_error(error: &McpFlowError) -> ErrorData {
         McpFlowError::Catalog(CatalogError::AllServersFailed { .. }) => {
             internal("every server of the scope failed")
         }
-        McpFlowError::Catalog(CatalogError::KeyUnavailable) | McpFlowError::Features => {
-            internal("the catalog is unavailable")
-        }
+        McpFlowError::Catalog(CatalogError::KeyUnavailable)
+        | McpFlowError::Catalog(CatalogError::PolicyUnavailable)
+        | McpFlowError::Features => internal("the catalog is unavailable"),
     }
 }
 

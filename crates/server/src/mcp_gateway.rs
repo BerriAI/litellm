@@ -557,6 +557,7 @@ pub(crate) async fn gateway(
         McpRepo::new(pools),
         Arc::clone(&clock),
         Arc::clone(&ids),
+        Arc::new(PgMcpCatalogRepo::new(pools)),
         CatalogConfig {
             separator,
             use_short_prefix: mcp.use_short_prefix,
