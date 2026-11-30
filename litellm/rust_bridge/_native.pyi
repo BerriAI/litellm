@@ -1,5 +1,5 @@
 from asyncio import Future
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Container, Mapping, Sequence
 from datetime import datetime
 from typing import (
     ClassVar,
@@ -815,6 +815,8 @@ class _KeyFacts(Protocol):
     @property
     def team_object_permission_id(self) -> str | None: ...
     @property
+    def org_id(self) -> str | None: ...
+    @property
     def project_id(self) -> str | None: ...
     @property
     def last_refreshed_at(self) -> float | None: ...
@@ -1054,11 +1056,42 @@ class RustIdentity:
         def context(self) -> RustKeyContext: ...
 
     @final
-    class FinishedJwt(RustIdentity):
-        __match_args__: tuple[Literal["token"]] = ("token",)
-        def __new__(cls, token: UserAPIKeyAuth) -> RustIdentity.FinishedJwt: ...
+    class AutoRegisteredJwt(RustIdentity):
+        """`org_id` is the JWT's and is set only for a key created for it."""
+
+        __match_args__: tuple[
+            Literal["claims"],
+            Literal["end_user_id"],
+            Literal["user_email"],
+            Literal["org_id"],
+            Literal["user"],
+            Literal["key"],
+            Literal["project"],
+        ] = ("claims", "end_user_id", "user_email", "org_id", "user", "key", "project")
+        def __new__(
+            cls,
+            claims: dict[str, object],
+            end_user_id: str | None,
+            user_email: str | None,
+            org_id: str | None,
+            user: LiteLLM_UserTable | None,
+            key: UserAPIKeyAuth,
+            project: LiteLLM_ProjectTableCachedObj | None,
+        ) -> RustIdentity.AutoRegisteredJwt: ...
         @property
-        def token(self) -> UserAPIKeyAuth: ...
+        def claims(self) -> dict[str, object]: ...
+        @property
+        def end_user_id(self) -> str | None: ...
+        @property
+        def user_email(self) -> str | None: ...
+        @property
+        def org_id(self) -> str | None: ...
+        @property
+        def user(self) -> LiteLLM_UserTable | None: ...
+        @property
+        def key(self) -> UserAPIKeyAuth: ...
+        @property
+        def project(self) -> LiteLLM_ProjectTableCachedObj | None: ...
 
     @final
     class Jwt(RustIdentity):
@@ -1147,7 +1180,7 @@ _AuthenticatedIdentity = (
     | RustIdentity.VirtualKey
     | RustIdentity.MappedJwtKey
     | RustIdentity.AutoRegisteredJwtKey
-    | RustIdentity.FinishedJwt
+    | RustIdentity.AutoRegisteredJwt
     | RustIdentity.Jwt
 )
 
@@ -1470,6 +1503,19 @@ class RustAuthStep:
         def runs_inference_checks(self) -> bool: ...
 
     @final
+    class JwtUserModelBudget(RustAuthStep):
+        __match_args__: tuple[Literal["user"], Literal["user_id"], Literal["team_id"]] = ("user", "user_id", "team_id")
+        def __new__(
+            cls, user: LiteLLM_UserTable, user_id: str, team_id: str | None
+        ) -> RustAuthStep.JwtUserModelBudget: ...
+        @property
+        def user(self) -> LiteLLM_UserTable: ...
+        @property
+        def user_id(self) -> str: ...
+        @property
+        def team_id(self) -> str | None: ...
+
+    @final
     class KeyTeam(RustAuthStep):
         __match_args__: tuple[Literal["team_id"]] = ("team_id",)
         def __new__(cls, team_id: str) -> RustAuthStep.KeyTeam: ...
@@ -1752,45 +1798,6 @@ class RustAuthStep:
         def end_user_id(self) -> str: ...
 
     @final
-    class FinishJwt(RustAuthStep):
-        __match_args__: tuple[Literal["identity"]] = ("identity",)
-        def __new__(cls, identity: RustIdentity.Jwt) -> RustAuthStep.FinishJwt: ...
-        @property
-        def identity(self) -> RustIdentity.Jwt: ...
-
-    @final
-    class FinishAutoRegisteredJwt(RustAuthStep):
-        __match_args__: tuple[
-            Literal["claims"],
-            Literal["end_user_id"],
-            Literal["user_email"],
-            Literal["org_id"],
-            Literal["user"],
-            Literal["key"],
-        ] = ("claims", "end_user_id", "user_email", "org_id", "user", "key")
-        def __new__(
-            cls,
-            claims: dict[str, object],
-            end_user_id: str | None,
-            user_email: str | None,
-            org_id: str | None,
-            user: LiteLLM_UserTable | None,
-            key: UserAPIKeyAuth,
-        ) -> RustAuthStep.FinishAutoRegisteredJwt: ...
-        @property
-        def claims(self) -> dict[str, object]: ...
-        @property
-        def end_user_id(self) -> str | None: ...
-        @property
-        def user_email(self) -> str | None: ...
-        @property
-        def org_id(self) -> str | None: ...
-        @property
-        def user(self) -> LiteLLM_UserTable | None: ...
-        @property
-        def key(self) -> UserAPIKeyAuth: ...
-
-    @final
     class KeyMappingHash(RustAuthStep):
         __match_args__: tuple[Literal["claim_field"], Literal["claim_value"], Literal["issuer"]] = (
             "claim_field",
@@ -2016,6 +2023,10 @@ def auth_managed_agent_route_allowed(route: str, method: str | None = None) -> b
 def auth_route_matches_prefix(route: str, allowed_route: str) -> bool: ...
 def classify_billable_route(path: str, method: str) -> tuple[Literal["llm", "mcp", "a2a"], str] | None: ...
 def billable_route_passthrough_prefixes() -> list[str]: ...
+def claude_code_listed_id(name: str, max_input_tokens: float | None, routes: Container[str]) -> str: ...
+def claude_code_read_back(id: str, routes: Container[str]) -> str | None: ...
+def claude_code_looks_listed(id: str) -> bool: ...
+def claude_code_picker_accepts(name: str) -> bool: ...
 def auth_route_matches_denied(route: str, denied_route: str) -> bool: ...
 def auth_first_denied_route(forwarded_routes: Sequence[str], denied_sources: Sequence[object]) -> str | None: ...
 def auth_jwt_team_routes_grant(route: str, team_allowed_routes: object) -> bool: ...
@@ -2881,6 +2892,10 @@ __all__ = [
     "budget_check_decision",
     "bundled_model_cost_map",
     "classify_billable_route",
+    "claude_code_listed_id",
+    "claude_code_looks_listed",
+    "claude_code_picker_accepts",
+    "claude_code_read_back",
     "completion",
     "drain_post_call_redis_batches",
     "embedding",
@@ -3117,7 +3132,6 @@ class _ModelInfoStep(_Step):
         "cost_entry",
         "provider",
         "pattern_models",
-        "bedrock_base",
         "discovered",
         "user_model_info",
         "group_params",

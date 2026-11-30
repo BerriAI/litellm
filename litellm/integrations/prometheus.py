@@ -54,6 +54,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_litellm_metadata_from_kwargs,
     get_metadata_variable_name_from_kwargs,
     has_attributes,
+    prompt_management_callback_names,
     require_attributes,
     require_get,
     subscript,
@@ -355,7 +356,9 @@ def _is_llm_provider(name: str) -> bool:
     routable: Final = (
         name in litellm.provider_list or JSONProviderRegistry.exists(name) or is_registered_custom_provider(name)
     )
-    return routable and name not in litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the router treats these prefixes as prompt-management deployments
+    return routable and name not in prompt_management_callback_names(
+        litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the router shares these prompt-management names
+    )
 
 
 def _deployment_model_provider(deployment: object) -> str:
@@ -3310,6 +3313,9 @@ class PrometheusLogger(CustomLogger):
                 proxy_server_request=_logged_fields(request_data.get("proxy_server_request")),
             )
             _metadata: Final = _logged_fields(request_data.get("metadata"))
+            _request_metadata: Final = _logged_fields(
+                request_data.get(get_metadata_variable_name_from_kwargs(request_data))
+            )
             model_id: Final = (
                 _logged_fields(_metadata.get("model_info")).get("id")
                 or _logged_fields(request_data.get("model_info")).get("id")
@@ -3339,8 +3345,8 @@ class PrometheusLogger(CustomLogger):
                 rate_limit_type=rate_limit_type,
                 tags=_tags,
                 route=user_api_key_dict.request_route,
-                client_ip=_metadata.get("requester_ip_address"),
-                user_agent=_metadata.get("user_agent"),
+                client_ip=_request_metadata.get("requester_ip_address"),
+                user_agent=_request_metadata.get("user_agent"),
                 model_id=model_id,
                 api_provider=api_provider,
                 stream=(str(request_data.get("stream")) if litellm.prometheus_emit_stream_label else None),

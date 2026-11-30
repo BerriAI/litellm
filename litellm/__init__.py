@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+import gc as _gc
+import threading as _threading
+from typing import Final as _Final
+
+_gc_paused: _Final = _gc.isenabled() and _threading.active_count() == 1
+_gc_thresholds: _Final = _gc.get_threshold()
+if _gc_paused:
+    _gc.set_threshold(1_000_000, *_gc_thresholds[1:])
+
 from litellm._process_defaults import apply_process_defaults as _apply_process_defaults
 
 _apply_process_defaults()
@@ -42,6 +51,7 @@ from litellm._logging import (
     log_level,
 )
 from litellm._logging import suppress_startup_output as suppress_startup_output
+from litellm.integrations.agent_tracing import trace_agent as trace_agent
 import re
 from litellm.constants import (
     DEFAULT_BATCH_SIZE,
@@ -111,6 +121,7 @@ _custom_logger_compatible_callbacks_literal = Literal[
     "langsmith",
     "prometheus",
     "otel",
+    "lens",
     "datadog",
     "datadog_metrics",
     "datadog_llm_observability",
@@ -2543,3 +2554,6 @@ if os.getenv("LITELLM_DISABLE_LAZY_LOADING", "").lower() in ("1", "true", "yes",
 
 
 mark_litellm_import_complete()
+
+if _gc_paused:
+    _gc.set_threshold(*_gc_thresholds)
