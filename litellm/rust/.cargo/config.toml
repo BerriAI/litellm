@@ -20,5 +20,4 @@ rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
 
 [env]
 SQLX_OFFLINE = "true"
-# Unoptimized async frames on the JWT admit path pass the 2 MiB a test thread gets by default
 RUST_MIN_STACK = "8388608"
