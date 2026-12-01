@@ -129,6 +129,50 @@ async fn prompts_page() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn credentials_page() {
+    run_batch(
+        "console_e2e::credentials_page",
+        "credentials.spec.ts",
+        &["credential_create_shows_no_secret_afterwards"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn cost_tracking_page() {
+    run_batch(
+        "console_e2e::cost_tracking_page",
+        "cost-tracking.spec.ts",
+        &["price_override_and_cost_adjustment_edits_are_written_and_the_adjustment_under_if_match"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn logs_page() {
+    run_batch(
+        "console_e2e::logs_page",
+        "logs.spec.ts",
+        &["request_log_body_view_is_for_the_platform_admin_only"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn spend_export_page() {
+    run_batch(
+        "console_e2e::spend_export_page",
+        "spend-export.spec.ts",
+        &["spend_export_create_progress_and_download"],
+    )
+    .await;
+}
+
 #[test]
 fn missing_browser_skips_in_local_mode_and_fails_in_release_mode() {
     let missing = ["LITELLM_TEST_BROWSER", "playwright_browsers"];

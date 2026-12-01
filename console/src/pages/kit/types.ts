@@ -2,7 +2,8 @@
  * file says, for each key, which management routes the function calls and which controls it
  * shows. Nothing here names data: rows, columns' values and replies come from the gateway. */
 
-export type FieldType = 'text' | 'number' | 'bool' | 'json' | 'list' | 'password';
+/** `secret_json` is a JSON document typed into a masked input and sent once: a credential payload. */
+export type FieldType = 'text' | 'number' | 'bool' | 'json' | 'list' | 'password' | 'secret_json';
 
 export interface Field {
   name: string;
@@ -24,6 +25,8 @@ export interface Submit {
   secret?: string;
   /** A path to read first: its `ETag` becomes the `If-Match` of the write. */
   etagFrom?: string;
+  /** Row fields copied into the body of a row action (a catalog version's `doc_kind`). */
+  rowFields?: readonly string[];
   /** A prefix the gateway-visible value of `field` always starts with (an integration's key name). */
   prefix?: { field: string; value: string };
   /** The permission that shows the control; absent means anyone who may see the page. */
@@ -37,9 +40,34 @@ export interface RowAction extends Omit<Submit, 'fields'> {
   confirm?: boolean;
 }
 
+/** The span of days or instants a read covers. The form offers `from` and `to`, prefilled with the
+ * last `days`, and refuses a span the gateway would refuse (`maxDays`) before sending anything. */
+export interface WindowSpec {
+  days: number;
+  maxDays: number;
+  /** `from` and `to` are RFC 3339 instants (request logs, audit logs), not `YYYY-MM-DD` days. */
+  timestamps?: boolean;
+  /** `to` is a day that is part of the window (analytics); otherwise the window is `[from, to)`. */
+  inclusive?: boolean;
+  /** No form: the window is the default one (a home page card). */
+  fixed?: boolean;
+}
+
+/** A row's own read: its document, and the body of a request log under its own permission. */
+export interface RowDetail {
+  path: string;
+  body?: { path: string; needs: string };
+}
+
 export interface ListPanel {
   kind: 'list';
   path: string;
+  /** Read again every this many seconds, without showing the loading state. */
+  poll?: number;
+  window?: WindowSpec;
+  detail?: RowDetail;
+  /** A notice (an `i18n` key) shown when any row has a truthy `field`: sampled rows. */
+  flag?: { field: string; text: string };
   /** The reply field that holds the rows when the reply is an object. */
   items?: string;
   /** The row field that names a row. */
@@ -70,6 +98,8 @@ export interface SettingPanel {
   value?: string;
   /** The reply field that holds the version, sent as `If-Match` when the reply has no ETag. */
   version?: string;
+  /** Fields of a reply that is the document itself which are not part of the document written back. */
+  omit?: readonly string[];
   needs?: string;
   widens?: string;
 }
@@ -100,6 +130,29 @@ export interface IntegrationFormPanel {
   needs?: string;
 }
 
+/** A read-only report: a reply that holds one or several series, each shown as a table. */
+export interface ReportPanel {
+  kind: 'report';
+  path: string;
+  window?: WindowSpec;
+  /** Query parameters the reader may set (`group_by`, `granularity`), sent only when filled in. */
+  filters?: readonly string[];
+}
+
+export type WidgetName =
+  | 'spend_export'
+  | 'api_reference'
+  | 'transform_request'
+  | 'release_notes'
+  | 'trace_link';
+
+/** A control that is more than a request: one component of the console, named. */
+export interface WidgetPanel {
+  kind: 'widget';
+  name: WidgetName;
+  needs?: string;
+}
+
 export type Panel =
   | ListPanel
   | FormPanel
@@ -107,7 +160,9 @@ export type Panel =
   | UnavailablePanel
   | NotePanel
   | UploadPanel
-  | IntegrationFormPanel;
+  | IntegrationFormPanel
+  | ReportPanel
+  | WidgetPanel;
 
 export type PageSpec = Readonly<Record<string, Panel | readonly Panel[]>>;
 
