@@ -386,6 +386,63 @@ class TestPIIMaskingScenario:
             {"id": 1, "start": 1.0, "end": 2.0, "text": expected_texts[1]},
         ]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kept_text", [0, -1])
+    async def test_a_guardrail_returning_one_text_leaves_no_unmasked_copy(
+        self, kept_text: int
+    ):
+        class SingleTextGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                scanned = inputs["texts"][kept_text]
+                return {"texts": [scanned.replace("123-45-6789", "[SSN]")]}
+
+        response = TranscriptionResponse(text="my ssn is 123-45-6789")
+        response["polished_text"] = "My SSN is 123-45-6789."
+        response["segments"] = [
+            {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is 123-45-6789"}
+        ]
+        response["words"] = [
+            {"word": "ssn", "start": 0.2, "end": 0.6},
+            {"word": "123-45-6789", "start": 0.9, "end": 2.0},
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, SingleTextGuardrail(guardrail_name="mask_ssn")
+        )
+
+        assert "123-45-6789" not in result.model_dump_json()
+        assert "[SSN]" in result.text
+        assert [(word["start"], word["end"]) for word in result.words] == [
+            (0.2, 0.6),
+            (0.9, 2.0),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_returning_no_texts_leaves_the_transcript_unchanged(self):
+        class NoTextsGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {}
+
+        response = TranscriptionResponse(text="hello there")
+        response["segments"] = [
+            {"id": 0, "start": 0.0, "end": 1.0, "text": "hello there"}
+        ]
+        response["words"] = [
+            {"word": "hello", "start": 0.0, "end": 0.5},
+            {"word": "there", "start": 0.5, "end": 1.0},
+        ]
+        before = response.model_dump_json()
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NoTextsGuardrail(guardrail_name="noop")
+        )
+
+        assert result.model_dump_json() == before
+
 
 class TestContentModerationScenario:
     """Test real-world scenario: Content moderation on transcriptions"""
