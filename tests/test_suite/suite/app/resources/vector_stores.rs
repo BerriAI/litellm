@@ -45,6 +45,7 @@ use serde_json::{Value, json};
 
 use super::files::UploadFiles;
 use super::{World, leaky, provider_id, world};
+use crate::app::inference::rig::{STUB_RESPONSES, offset_from_now, price_content};
 use crate::support::{bounded, capture_logs};
 
 const PROVIDER: &str = "stubresponses";
@@ -2091,6 +2092,63 @@ async fn the_copier_refuses_a_deployment_of_another_organization() {
         c.assert_untouched();
         assert!(locked(&c.files.reads).is_empty());
         c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_provider_margin_prices_the_vector_store_search_bound_and_settlement() {
+    use litellm_domain::money::Money;
+    bounded(async {
+        let v = vs_world("vs_search_margin", 2, true).await;
+        let owner = v.w.owner().await;
+        let file = v.file(&owner, "a").await;
+        let store = v.store(&owner, &[&file]).await;
+        let mut content = price_content(
+            Some((STUB_RESPONSES, "1", (offset_from_now(3600), None))),
+            None,
+        );
+        content["model_price_overrides"] = json!({ "gpt-4o": {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "input_cost_per_query": 0.01,
+        }});
+        v.w.rig.publish_price_content(content).await;
+        let resources = litellm_app::resources::vector_store_api::VectorStoreResources::with_stores(
+            Arc::clone(&v.w.rig.svc),
+            VectorStores::new(
+                Arc::clone(&v.w.rig.svc.resources),
+                Arc::new(VectorStoresEndpoint::new(Arc::clone(&v.upstream))),
+                Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&v.upstream))),
+                Arc::clone(&v.upstream),
+                None,
+            ),
+        );
+        let before = locked(&v.w.rig.settled).len();
+        resources
+            .search(&owner, &store.id, search_req(json!(["q1", "q2"])))
+            .await
+            .unwrap();
+        let settled = locked(&v.w.rig.settled).clone();
+        assert_eq!(settled.len(), before + 1);
+        let item = settled.last().expect("the search settled");
+        let expected = "0.04".parse::<rust_decimal::Decimal>().unwrap();
+        assert_eq!(
+            item.cost.total,
+            Money::new(expected),
+            "two queries at 0.01, doubled by the margin"
+        );
+        let bound = sqlx::query_scalar!(
+            r#"SELECT upper_bound FROM billing_operations
+                WHERE role = 'primary' AND team_id = $1 ORDER BY event_at DESC LIMIT 1"#,
+            litellm_infra_postgres::ids::to_uuid(owner.team.ulid())
+        )
+        .fetch_one(&v.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, expected, "the bound carries the margin");
+        v.close().await;
     })
     .await;
 }
