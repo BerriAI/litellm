@@ -119,6 +119,33 @@ class FakeClickHouse:
     pages: list[tuple[Mapping[str, object], bool]] = field(default_factory=list)
     counts: list[Mapping[str, object]] = field(default_factory=list)
     lookups: list[Mapping[str, object]] = field(default_factory=list)
+    session_rows: Sequence[Mapping[str, object]] = ()
+    session_total: object = 0
+    totals: Sequence[Mapping[str, object]] = ()
+    totals_error: Exception | None = None
+    session_pages: list[tuple[Mapping[str, object], bool]] = field(default_factory=list)
+    session_counts: list[Mapping[str, object]] = field(default_factory=list)
+    total_lookups: list[Mapping[str, object]] = field(default_factory=list)
+
+    async def list_spend_log_sessions(
+        self, params: Mapping[str, object], *, descending: bool
+    ) -> Sequence[Mapping[str, object]]:
+        self.session_pages.append((params, descending))
+        if self.error is not None:
+            raise self.error
+        return self.session_rows
+
+    async def count_spend_log_sessions(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        self.session_counts.append(params)
+        if self.error is not None:
+            raise self.error
+        return [{"total": self.session_total}]
+
+    async def spend_log_session_totals(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        self.total_lookups.append(params)
+        if self.totals_error is not None:
+            raise self.totals_error
+        return self.totals
 
     async def list_spend_logs(
         self, params: Mapping[str, object], *, descending: bool
@@ -142,7 +169,14 @@ class FakeClickHouse:
 
     @property
     def calls(self) -> int:
-        return len(self.pages) + len(self.counts) + len(self.lookups)
+        return (
+            len(self.pages)
+            + len(self.counts)
+            + len(self.lookups)
+            + len(self.session_pages)
+            + len(self.session_counts)
+            + len(self.total_lookups)
+        )
 
 
 class FakePostgres:
@@ -736,35 +770,278 @@ def test_only_an_admin_with_the_setting_on_reads_clickhouse(
     assert (clickhouse.calls > 0, len(postgres.statements) > 0) == (reads_clickhouse, not reads_clickhouse)
 
 
+_SESSION_FILTER: Final[Mapping[str, object]] = {
+    **_UNSET_FILTER,
+    "session_status": "",
+    "agent_call_types": _AGENT,
+    "mcp_call_types": _MCP,
+}
+_NO_CURSOR: Final[Mapping[str, object]] = {"has_cursor": 0, "cursor_ms": 0, "cursor_session": "", "cursor_api_key": ""}
+_CHAT_TOTALS: Final[Mapping[str, object]] = {
+    "session_id": "chat",
+    "api_key": "key-hash",
+    "session_total_count": "4",
+    "session_total_spend": 7.5,
+    "session_total_duration_ms": "1000",
+    "mcp_tool_call_count": "1",
+    "mcp_tool_call_spend": 0.5,
+    "session_cache_hit_count": "1",
+    "session_llm_count": "3",
+    "session_agent_count": "0",
+    "session_total_prompt_tokens": "31",
+    "session_total_completion_tokens": "16",
+    "session_total_tokens": "47",
+    "session_models": ["claude", "gpt"],
+}
+
+
+def _session_row(request_id: str, session_id: str, last_activity_ms: int = _START_MS) -> Mapping[str, object]:
+    return _clickhouse_row(request_id, session_id=session_id, last_activity_ms=str(last_activity_ms))
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_grouped_logs_page_shows_one_row_per_session_with_the_session_totals(
+    client: TestClient, clickhouse: FakeClickHouse
+) -> None:
+    clickhouse.session_rows = [_session_row("req-chat", "chat"), _session_row("req-lone", "")]
+    clickhouse.session_total = 2
+    clickhouse.totals = [_CHAT_TOTALS]
+    response: Final = _get(client, "/spend/logs/ui", **_WINDOW, group_by_session=True)
+    assert response.status_code == 200, response.text
+    chat, lone = response.json()["data"]
+    assert {key: value for key, value in chat.items() if key not in ui_row(_clickhouse_row())} | {
+        "session_total_count": chat["session_total_count"]
+    } == {
+        "session_total_count": 4,
+        "session_total_spend": 7.5,
+        "session_total_duration_ms": 1000,
+        "mcp_tool_call_count": 1,
+        "mcp_tool_call_spend": 0.5,
+        "session_cache_hit_count": 1,
+        "session_llm_count": 3,
+        "session_agent_count": 0,
+        "session_total_prompt_tokens": 31,
+        "session_total_completion_tokens": 16,
+        "session_total_tokens": 47,
+        "session_models": ["claude", "gpt"],
+        "session_models_truncated": False,
+    }
+    assert (chat["request_id"], chat["session_id"]) == ("req-chat", "chat")
+    assert lone == {**ui_row(_session_row("req-lone", "")), "session_total_count": 1}
+    assert clickhouse.pages == clickhouse.counts == []
+
+
+def test_session_row_carries_every_total_postgres_adds_to_a_session() -> None:
+    row: Final = clickhouse_spend_logs.session_row(_session_row("req-chat", "chat"), _CHAT_TOTALS)
+    assert set(row) - set(ui_row(_clickhouse_row())) | {"session_total_count"} == set(
+        spend_management_endpoints._SessionSpendStats._fields
+    )
+
+
+def test_session_without_mcp_calls_carries_no_mcp_totals() -> None:
+    row: Final = clickhouse_spend_logs.session_row(
+        _session_row("req-chat", "chat"), {**_CHAT_TOTALS, "mcp_tool_call_count": "0", "mcp_tool_call_spend": 0}
+    )
+    assert ("mcp_tool_call_count" in row, "mcp_tool_call_spend" in row, row["session_llm_count"]) == (False, False, 3)
+
+
+@pytest.mark.parametrize(("stored", "truncated"), [(10, False), (11, True)])
+def test_session_models_stop_at_ten_and_say_so(stored: int, truncated: bool) -> None:
+    models: Final = [f"model-{index:02}" for index in range(stored)]
+    row: Final = clickhouse_spend_logs.session_row(
+        _session_row("req-chat", "chat"), {**_CHAT_TOTALS, "session_models": models}
+    )
+    assert (row["session_models"], row["session_models_truncated"]) == (models[:10], truncated)
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_grouped_logs_page_reads_sessions_one_past_the_page_and_totals_only_named_pairs(
+    client: TestClient, clickhouse: FakeClickHouse
+) -> None:
+    clickhouse.session_rows = [
+        _session_row("req-chat", "chat"),
+        _session_row("req-lone", ""),
+        _clickhouse_row("req-other", session_id="other", api_key="key-2", last_activity_ms="5"),
+        _session_row("req-next-page", "next"),
+    ]
+    clickhouse.session_total = 9
+    response: Final = _get(
+        client, "/spend/logs/ui", **_WINDOW, page=2, page_size=3, group_by_session=True, sort_order="asc"
+    )
+    assert response.status_code == 200, response.text
+    assert clickhouse.session_pages == [
+        ({**_WINDOW_MS, **_SESSION_FILTER, **_NO_CURSOR, "limit": 4, "offset": 3}, False)
+    ]
+    assert clickhouse.session_counts == [
+        {**_WINDOW_MS, **_SESSION_FILTER, "limit": SPEND_LOGS_PAGINATION_COUNT_CAP + 1}
+    ]
+    assert clickhouse.total_lookups == [
+        {
+            "session_ids": ("chat", "other"),
+            "api_keys": ("key-hash", "key-2"),
+            "agent_call_types": _AGENT,
+            "mcp_call_types": _MCP,
+        }
+    ]
+    body: Final = response.json()
+    assert [row["request_id"] for row in body["data"]] == ["req-chat", "req-lone", "req-other"]
+    assert [row["session_total_count"] for row in body["data"]] == [1, 1, 1]
+    assert {key: value for key, value in body.items() if key != "data"} == {
+        "total": 9,
+        "page": 2,
+        "page_size": 3,
+        "total_pages": 3,
+        "total_is_capped": False,
+        "has_more": True,
+        "next_session_cursor": "5|key-2|other",
+    }
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_page_of_sessionless_requests_asks_for_no_totals(client: TestClient, clickhouse: FakeClickHouse) -> None:
+    clickhouse.session_rows = [_session_row("req-lone", "")]
+    clickhouse.session_total = 1
+    body: Final = _get(client, "/spend/logs/ui", **_WINDOW, group_by_session=True).json()
+    assert clickhouse.total_lookups == []
+    assert (body["has_more"], body["next_session_cursor"]) == (False, None)
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_page_with_no_session_past_it_is_the_last(client: TestClient, clickhouse: FakeClickHouse) -> None:
+    clickhouse.session_rows = [_session_row("req-1", ""), _session_row("req-2", "")]
+    body: Final = _get(client, "/spend/logs/ui", **_WINDOW, page_size=2, group_by_session=True).json()
+    assert (len(body["data"]), body["has_more"], body["next_session_cursor"]) == (2, False, None)
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_ungrouped_total_stops_at_the_count_cap(client: TestClient, clickhouse: FakeClickHouse) -> None:
+    clickhouse.rows = [_clickhouse_row()]
+    clickhouse.total = SPEND_LOGS_PAGINATION_COUNT_CAP + 1
+    body: Final = _get(client, "/spend/logs/ui", **_WINDOW).json()
+    assert (body["total"], body["total_is_capped"]) == (SPEND_LOGS_PAGINATION_COUNT_CAP, True)
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_cursor_of_a_sessionless_request_names_the_request(client: TestClient, clickhouse: FakeClickHouse) -> None:
+    clickhouse.session_rows = [_session_row("req-lone", "", 7), _session_row("req-next", "")]
+    body: Final = _get(client, "/spend/logs/ui", **_WINDOW, page_size=1, group_by_session=True).json()
+    assert body["next_session_cursor"] == "7|key-hash|req-lone"
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_next_session_cursor_starts_the_following_page_after_that_session(
+    client: TestClient, clickhouse: FakeClickHouse
+) -> None:
+    response: Final = _get(
+        client, "/spend/logs/ui", **_WINDOW, page=3, group_by_session=True, session_cursor="1700|key|1|chat|a"
+    )
+    assert response.status_code == 200, response.text
+    ((params, _),) = clickhouse.session_pages
+    assert {name: params[name] for name in (*_NO_CURSOR, "offset")} == {
+        "has_cursor": 1,
+        "cursor_ms": 1700,
+        "cursor_api_key": "key",
+        "cursor_session": "1|chat|a",
+        "offset": 0,
+    }
+    assert "has_cursor" not in clickhouse.session_counts[0]
+
+
 @pytest.mark.parametrize(
-    ("page", "rows_on_page", "expected"),
+    "session_cursor",
+    ["2023-11-14 22:13:20.123|key|chat", "1700|key|", "1700|key", "1700", "|key|chat", str(2**63) + "|key|chat"],
+)
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_cursor_clickhouse_did_not_write_pages_by_number(
+    client: TestClient, clickhouse: FakeClickHouse, session_cursor: str
+) -> None:
+    response: Final = _get(
+        client, "/spend/logs/ui", **_WINDOW, page=3, group_by_session=True, session_cursor=session_cursor
+    )
+    assert response.status_code == 200, response.text
+    ((params, _),) = clickhouse.session_pages
+    assert {name: params[name] for name in (*_NO_CURSOR, "offset")} == {**_NO_CURSOR, "offset": 100}
+
+
+@pytest.mark.parametrize(
+    "params",
+    [pytest.param({"sort_by": "spend"}, id="another-sort"), pytest.param({"request_id": "req-1"}, id="one-request")],
+)
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_sessions_out_of_their_default_order_are_paged_by_number_alone(
+    client: TestClient, clickhouse: FakeClickHouse, params: Mapping[str, object]
+) -> None:
+    clickhouse.session_rows = [_session_row("req-1", "chat"), _session_row("req-2", "next")]
+    response: Final = _get(
+        client,
+        "/spend/logs/ui",
+        **_WINDOW,
+        **params,
+        page=2,
+        page_size=1,
+        group_by_session=True,
+        session_cursor="1700|key|chat",
+    )
+    assert response.status_code == 200, response.text
+    ((sent, _),) = clickhouse.session_pages
+    assert (sent["has_cursor"], sent["offset"], sent["limit"]) == (0, 1, 2)
+    assert set(response.json()) == {"data", "total", "page", "page_size", "total_pages", "total_is_capped"}
+    assert [row["request_id"] for row in response.json()["data"]] == ["req-1"]
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_grouped_status_filter_is_asked_of_the_session_not_of_each_request(
+    client: TestClient, clickhouse: FakeClickHouse
+) -> None:
+    assert _get(client, "/spend/logs/ui", **_WINDOW, group_by_session=True, status_filter="failure").status_code == 200
+    ((page, _),), (count,) = clickhouse.session_pages, clickhouse.session_counts
+    assert (page["status"], page["session_status"]) == ("", "failure")
+    assert (count["status"], count["session_status"]) == ("", "failure")
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_grouped_blank_status_filter_is_an_empty_page_without_a_read(
+    client: TestClient, clickhouse: FakeClickHouse
+) -> None:
+    body: Final = _get(client, "/spend/logs/ui", **_WINDOW, group_by_session=True, status_filter="").json()
+    assert (body["data"], body["total"], body["has_more"], clickhouse.calls) == ([], 0, False, 0)
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
     [
-        pytest.param(2, 50, {"has_more": True, "next_session_cursor": "3"}, id="full-middle-page"),
-        pytest.param(3, 20, {"has_more": False, "next_session_cursor": None}, id="short-last-page"),
+        pytest.param("/spend/logs/ui", {"search": "needle"}, id="search"),
+        pytest.param("/spend/logs/v2", {}, id="v2"),
+        pytest.param("/spend/logs/ui", {"group_by_session": False}, id="not-grouped"),
     ],
 )
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
-def test_grouped_logs_page_pages_by_number(
-    client: TestClient, clickhouse: FakeClickHouse, page: int, rows_on_page: int, expected: Mapping[str, object]
+def test_requests_stay_ungrouped_where_postgres_does_not_group_them(
+    client: TestClient, clickhouse: FakeClickHouse, path: str, params: Mapping[str, object]
 ) -> None:
-    clickhouse.rows = [_clickhouse_row(f"req-{index}") for index in range(rows_on_page)]
-    clickhouse.total = 120
-    response: Final = _get(
-        client, "/spend/logs/ui", **_WINDOW, page=page, page_size=50, group_by_session=True, session_cursor="ignored"
-    )
-    assert response.status_code == 200, response.text
-    body: Final = response.json()
-    (params, _), *_ = clickhouse.pages
-    assert (params["limit"], params["offset"]) == (50, (page - 1) * 50)
-    assert {key: value for key, value in body.items() if key != "data"} == {
-        "total": 120,
-        "page": page,
-        "page_size": 50,
-        "total_pages": 3,
-        "total_is_capped": False,
-        **expected,
-    }
-    assert [row["session_total_count"] for row in body["data"]] == [1] * rows_on_page
+    clickhouse.rows = [_clickhouse_row("req-1"), _clickhouse_row("req-2")]
+    clickhouse.total = 2
+    body: Final = _get(client, path, **{"group_by_session": True, **_WINDOW, **params}).json()
+    assert [row["request_id"] for row in body["data"]] == ["req-1", "req-2"]
+    assert (len(clickhouse.pages), clickhouse.session_pages, clickhouse.total_lookups) == (1, [], [])
+    assert set(body) == {"data", "total", "page", "page_size", "total_pages", "total_is_capped"}
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse")
+def test_failed_session_totals_are_a_503_without_a_postgres_read(
+    client: TestClient, clickhouse: FakeClickHouse, postgres: FakePostgres
+) -> None:
+    clickhouse.session_rows = [_session_row("req-chat", "chat")]
+    clickhouse.totals_error = RuntimeError("query failed with HTTP status 500")
+    response: Final = _get(client, "/spend/logs/ui", **_WINDOW, group_by_session=True)
+    assert response.status_code == 503
+    assert postgres.statements == []
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_session_count_clickhouse_did_not_answer_is_a_503(client: TestClient, clickhouse: FakeClickHouse) -> None:
+    clickhouse.session_total = None
+    assert _get(client, "/spend/logs/ui", **_WINDOW, group_by_session=True).status_code == 503
 
 
 @pytest.mark.parametrize(
@@ -786,8 +1063,8 @@ def test_session_cursor_fields_are_only_on_grouped_logs_page_calls(
 
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
 def test_total_stops_at_the_count_cap(client: TestClient, clickhouse: FakeClickHouse) -> None:
-    clickhouse.rows = [_clickhouse_row(f"req-{index}") for index in range(50)]
-    clickhouse.total = SPEND_LOGS_PAGINATION_COUNT_CAP + 1
+    clickhouse.session_rows = [_session_row(f"req-{index}", "") for index in range(51)]
+    clickhouse.session_total = SPEND_LOGS_PAGINATION_COUNT_CAP + 1
     body: Final = _get(client, "/spend/logs/ui", **_WINDOW, group_by_session=True).json()
     assert (body["total"], body["total_is_capped"], body["total_pages"], body["has_more"]) == (
         SPEND_LOGS_PAGINATION_COUNT_CAP,

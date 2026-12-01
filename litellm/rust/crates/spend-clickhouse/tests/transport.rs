@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 
 use litellm_http::Client;
 use litellm_spend_clickhouse::{
-    Config, Error, SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage, SpendLogPayload,
-    SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst, ensure_schema, insert_rows, read,
+    Config, Error, SessionFilter, SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage,
+    SpendLogPayload, SpendLogSessionCount, SpendLogSessionLookup, SpendLogSessionPage,
+    SpendLogSessionTotals, SpendLogSessionsCount, SpendLogSessionsNewestFirst,
+    SpendLogSessionsOldestFirst, SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst,
+    ensure_schema, insert_rows, read,
 };
 use litellm_storage_clickhouse::Query;
 use rstest::{fixture, rstest};
@@ -298,6 +301,141 @@ async fn count_sends_the_same_filter_and_its_cap(filter: SpendLogFilter) {
     assert_filter_travels_as_parameters(&request);
     assert_eq!(sent(&request, "param_limit"), ["10001"]);
     assert!(sent(&request, "param_offset").is_empty());
+}
+
+fn session_filter(filter: SpendLogFilter) -> SessionFilter {
+    SessionFilter {
+        filter,
+        session_status: "failure".into(),
+        agent_call_types: vec!["asend_message".into()],
+        mcp_call_types: vec!["call_mcp_tool".into()],
+    }
+}
+
+async fn session_page_request<Q: Query<Params = SpendLogSessionPage>>(
+    filter: SpendLogFilter,
+) -> Request {
+    let (server, config) = reading_server(json!({"data": []})).await;
+    read::<Q>(
+        &Client::for_test(),
+        &config,
+        &SpendLogSessionPage {
+            sessions: session_filter(filter),
+            has_cursor: 1,
+            cursor_ms: 1_500,
+            cursor_session: HOSTILE.into(),
+            cursor_api_key: "key-hash".into(),
+            limit: 51,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    only_request(&server).await
+}
+
+fn assert_sessions_travel_as_parameters(request: &Request) {
+    assert_filter_travels_as_parameters(request);
+    assert_eq!(sent(request, "param_session_status"), ["failure"]);
+    assert_eq!(
+        sent(request, "param_agent_call_types"),
+        ["['asend_message']"]
+    );
+    assert_eq!(sent(request, "param_mcp_call_types"), ["['call_mcp_tool']"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn newest_first_session_page_is_a_readonly_parameterized_read(filter: SpendLogFilter) {
+    let request = session_page_request::<SpendLogSessionsNewestFirst>(filter).await;
+    assert_sessions_travel_as_parameters(&request);
+    assert_eq!(sent(&request, "param_has_cursor"), ["1"]);
+    assert_eq!(sent(&request, "param_cursor_ms"), ["1500"]);
+    assert_eq!(sent(&request, "param_cursor_session"), [HOSTILE]);
+    assert_eq!(sent(&request, "param_cursor_api_key"), ["key-hash"]);
+    assert_eq!(sent(&request, "param_limit"), ["51"]);
+    assert_eq!(sent(&request, "param_offset"), ["0"]);
+    assert_eq!(sent(&request, "max_result_rows"), ["1001"]);
+    let sql = String::from_utf8(request.body).unwrap();
+    assert!(
+        sql.contains("session_key DESC, session_api_key DESC"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("(last_activity_ms, session_key, session_api_key) < ("),
+        "{sql}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn oldest_first_session_page_reverses_the_order_and_the_cursor(filter: SpendLogFilter) {
+    let request = session_page_request::<SpendLogSessionsOldestFirst>(filter).await;
+    assert_sessions_travel_as_parameters(&request);
+    let sql = String::from_utf8(request.body).unwrap();
+    assert!(
+        sql.contains("session_key ASC, session_api_key ASC"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("(last_activity_ms, session_key, session_api_key) > ("),
+        "{sql}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn session_count_sends_the_same_filter_and_its_cap(filter: SpendLogFilter) {
+    let (server, config) = reading_server(json!({"data": [{"total": 3}]})).await;
+    read::<SpendLogSessionsCount>(
+        &Client::for_test(),
+        &config,
+        &SpendLogSessionCount {
+            sessions: session_filter(filter),
+            limit: 10_001,
+        },
+    )
+    .await
+    .unwrap();
+    let request = only_request(&server).await;
+    assert_sessions_travel_as_parameters(&request);
+    assert_eq!(sent(&request, "param_limit"), ["10001"]);
+    assert!(sent(&request, "param_has_cursor").is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn session_totals_name_their_sessions_by_parameter() {
+    let (server, config) = reading_server(json!({"data": []})).await;
+    read::<SpendLogSessionTotals>(
+        &Client::for_test(),
+        &config,
+        &SpendLogSessionLookup {
+            session_ids: vec![HOSTILE.into(), "chat".into()],
+            api_keys: vec!["key-1".into(), "key-2".into()],
+            agent_call_types: vec!["asend_message".into()],
+            mcp_call_types: vec!["call_mcp_tool".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let request = only_request(&server).await;
+    assert!(
+        !String::from_utf8(request.body.clone())
+            .unwrap()
+            .contains(HOSTILE)
+    );
+    assert_eq!(sent(&request, "readonly"), ["1"]);
+    assert_eq!(sent(&request, "max_result_rows"), ["1001"]);
+    assert_eq!(
+        sent(&request, "param_session_ids"),
+        ["['team\\' OR \\'1\\'=\\'1','chat']"]
+    );
+    assert_eq!(sent(&request, "param_api_keys"), ["['key-1','key-2']"]);
+    assert_eq!(
+        sent(&request, "param_mcp_call_types"),
+        ["['call_mcp_tool']"]
+    );
 }
 
 #[rstest]

@@ -1,7 +1,7 @@
 import gzip
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -43,6 +43,8 @@ _URL: Final = "/spend/logs/ui"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _JSON: Final = TypeAdapter(list[JsonValue])
 _TIME_COLUMNS: Final = frozenset({"start_time", "end_time", "completion_start_time"})
+_SESSION_COLUMNS: Final = re.compile(r"FROM \(SELECT (.*?), start_time FROM spend_logs", re.DOTALL)
+_QUOTED: Final = re.compile(r"'((?:[^'\\]|\\.)*)'")
 _SELECT_LIST: Final = re.compile(r"^\s*SELECT\s+(.*?)\s+FROM\s", re.IGNORECASE | re.DOTALL)
 _ALIASED: Final = re.compile(r"^(.*)\s+AS\s+`?(\w+)`?$", re.IGNORECASE | re.DOTALL)
 _DAY: Final = datetime(2026, 3, 10, tzinfo=UTC)
@@ -60,6 +62,12 @@ class _Seed:
     team_id: str
     requester_ip: str
     user: str = ""
+    session: str = ""
+    day: int = 0
+
+    @property
+    def session_id(self) -> str:
+        return self.session or f"lit10593-session-{self.index}"
 
     @property
     def request_id(self) -> str:
@@ -75,7 +83,7 @@ class _Seed:
 
     @property
     def started(self) -> datetime:
-        return _DAY + timedelta(hours=12, minutes=self.index)
+        return _DAY + timedelta(days=self.day, hours=12, minutes=self.index)
 
     @property
     def messages(self) -> list[JsonValue]:
@@ -97,6 +105,12 @@ _SEEDS: Final = (
     _Seed(4, _KEY_B, _TEAM_Y, "10.0.0.4", user=_VIEWER),
 )
 _NEWEST_FIRST: Final = tuple(reversed(_SEEDS))
+_CHAT: Final = "lit10593-chat"
+_CHAT_FIRST: Final = _Seed(10, _KEY_A, _TEAM_X, "10.0.1.1", session=_CHAT, day=1)
+_CHAT_LAST: Final = _Seed(11, _KEY_A, _TEAM_X, "10.0.1.2", session=_CHAT, day=1)
+_CHAT_OTHER_KEY: Final = _Seed(12, _KEY_B, _TEAM_X, "10.0.1.3", session=_CHAT, day=1)
+_AFTER_CHAT: Final = _Seed(13, _KEY_A, _TEAM_Y, "10.0.1.4", day=1)
+_NEXT_DAY_SEEDS: Final = (_CHAT_FIRST, _CHAT_LAST, _CHAT_OTHER_KEY, _AFTER_CHAT)
 
 
 def _milliseconds(moment: datetime) -> int:
@@ -134,7 +148,7 @@ def _clickhouse_row(seed: _Seed) -> dict[str, JsonValue]:
         "status": "success",
         "error_str": "",
         "cache_hit": False,
-        "session_id": f"lit10593-session-{seed.index}",
+        "session_id": seed.session_id,
         "trace_id": "",
         "span_id": "",
         "request_tags": [],
@@ -177,6 +191,38 @@ def _matches(row: Mapping[str, JsonValue], parameters: Mapping[str, str]) -> boo
         and request in ("", row["request_id"], row["litellm_call_id"])
         and session in ("", row["session_id"])
     )
+
+
+def _session(row: Mapping[str, JsonValue]) -> tuple[str, str]:
+    return string_value(row["session_id"]) or string_value(row["request_id"]), string_value(row["api_key"])
+
+
+def _strings(array: str) -> tuple[str, ...]:
+    return tuple(_QUOTED.findall(array))
+
+
+def _number(row: Mapping[str, JsonValue], name: str) -> float:
+    value: Final = row[name]
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+def _session_totals(session: tuple[str, str], requests: Sequence[Mapping[str, JsonValue]]) -> dict[str, JsonValue]:
+    return {
+        "session_id": session[0],
+        "api_key": session[1],
+        "session_total_count": str(len(requests)),
+        "session_total_spend": sum(_number(row, "spend") for row in requests),
+        "session_total_duration_ms": str(round(sum(_number(row, "end_time") - _started(row) for row in requests))),
+        "mcp_tool_call_count": "0",
+        "mcp_tool_call_spend": 0,
+        "session_cache_hit_count": "0",
+        "session_llm_count": str(len(requests)),
+        "session_agent_count": "0",
+        "session_total_prompt_tokens": str(round(sum(_number(row, "prompt_tokens") for row in requests))),
+        "session_total_completion_tokens": str(round(sum(_number(row, "completion_tokens") for row in requests))),
+        "session_total_tokens": str(round(sum(_number(row, "total_tokens") for row in requests))),
+        "session_models": sorted({string_value(row["model"]) for row in requests}),
+    }
 
 
 def _select_items(sql: str) -> tuple[str, ...]:
@@ -246,18 +292,62 @@ class _FakeClickHouse:
         parameters: Final = {
             name.removeprefix("param_"): value for name, value in settings.items() if name.startswith("param_")
         }
-        stored: Final = (*(_clickhouse_row(seed) for seed in _SEEDS), *tuple(self.inserted))
+        stored: Final = (*(_clickhouse_row(seed) for seed in (*_SEEDS, *_NEXT_DAY_SEEDS)), *tuple(self.inserted))
+        if "session_total_count" in sql:
+            return self._totals(stored, parameters)
         matching: Final = sorted(
             (row for row in stored if _matches(row, parameters)),
             key=lambda row: (_started(row), string_value(row["request_id"])),
             reverse=" DESC" in sql.upper(),
         )
+        if "GROUP BY" in sql:
+            return self._sessions(sql, matching, parameters)
         items: Final = _select_items(sql)
         if "count()" in sql:
             return [{_name_and_expression(items[0])[0]: str(len(matching))}]
         offset: Final = int(parameters.get(_PARAM["offset"], "0"))
         limit: Final = int(parameters.get(_PARAM["limit"], str(len(matching))))
         return [dict(_cell(item, row) for item in items) for row in matching[offset : offset + limit]]
+
+    def _sessions(
+        self, sql: str, matching: Sequence[Mapping[str, JsonValue]], parameters: Mapping[str, str]
+    ) -> list[dict[str, JsonValue]]:
+        """``matching`` is in page order, so a session's place is that of its first request, which represents it."""
+        representatives: Final = {_session(row): row for row in reversed(matching)}
+        ordered: Final = tuple(row for row in matching if representatives[_session(row)] is row)
+        if "count()" in sql:
+            return [{"total": str(len(ordered))}]
+        newest_first: Final = " DESC" in sql.upper()
+        cursor: Final = (
+            int(parameters["cursor_ms"]),
+            parameters["cursor_session"],
+            parameters["cursor_api_key"],
+        )
+        after_cursor: Final = tuple(
+            row
+            for row in ordered
+            if parameters["has_cursor"] == "0"
+            or (
+                ((_started(row), *_session(row)) < cursor)
+                if newest_first
+                else ((_started(row), *_session(row)) > cursor)
+            )
+        )
+        columns: Final = _SESSION_COLUMNS.search(sql)
+        assert columns is not None, f"The fake ClickHouse cannot read the columns of {sql!r}"
+        items: Final = _select_items(f"SELECT {columns.group(1)} FROM spend_logs")
+        offset: Final = int(parameters["offset"])
+        return [
+            {**dict(_cell(item, row) for item in items), "last_activity_ms": str(_started(row))}
+            for row in after_cursor[offset : offset + int(parameters["limit"])]
+        ]
+
+    def _totals(
+        self, stored: Sequence[Mapping[str, JsonValue]], parameters: Mapping[str, str]
+    ) -> list[dict[str, JsonValue]]:
+        named: Final = zip(_strings(parameters["session_ids"]), _strings(parameters["api_keys"]), strict=True)
+        requests: Final = {session: tuple(row for row in stored if _session(row) == session) for session in named}
+        return [_session_totals(session, found) for session, found in requests.items() if found]
 
     def mark(self) -> int:
         return len(self.queries)
@@ -489,6 +579,46 @@ def test_session_drawer_lists_the_session_stored_only_in_clickhouse(rig: _Rig) -
         "total_pages": 1,
     }, response.text
     _assert_read_only_with_bound_values(rig.clickhouse.reads(mark), "session", session_id)
+
+
+def test_logs_page_groups_a_session_stored_in_clickhouse_into_one_row_with_its_totals(rig: _Rig) -> None:
+    next_day: Final = {
+        "start_date": (_DAY + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
+        "end_date": (_DAY + timedelta(days=1, hours=23, minutes=59, seconds=59)).strftime("%Y-%m-%d %H:%M:%S"),
+        "page_size": "2",
+    }
+    mark: Final = rig.clickhouse.mark()
+
+    first: Final = _page(rig, **next_day)
+    reads: Final = rig.clickhouse.reads(mark)
+    assert first.next_session_cursor is not None, first
+    second: Final = _page(rig, page="2", session_cursor=first.next_session_cursor, **next_day)
+
+    assert (_request_ids(first.data), first.total, first.has_more) == (
+        [_AFTER_CHAT.request_id, _CHAT_OTHER_KEY.request_id],
+        3,
+        True,
+    ), f"The Logs page did not list each session once, newest first: {first}"
+    assert (_request_ids(second.data), second.total, second.has_more, second.next_session_cursor) == (
+        [_CHAT_LAST.request_id],
+        3,
+        False,
+        None,
+    ), f"The two requests of one session under one key were not shown as its newest request: {second}"
+    assert {
+        name: second.data[0].get(name)
+        for name in ("session_id", "session_total_count", "session_total_spend", "session_total_tokens")
+    } == {
+        "session_id": _CHAT,
+        "session_total_count": 2,
+        "session_total_spend": _CHAT_FIRST.spend + _CHAT_LAST.spend,
+        "session_total_tokens": 30,
+    }, second
+    assert [row.get("session_total_count") for row in first.data] == [1, 1], (
+        f"The same session id under another key was counted into the session: {first}"
+    )
+    assert [read.settings.get("readonly") for read in reads] == ["1"] * len(reads), reads
+    assert not [read.sql for read in reads if _CHAT in read.sql], f"A session id was written into the SQL: {reads}"
 
 
 def test_internal_user_is_not_served_clickhouse_rows(rig: _Rig) -> None:

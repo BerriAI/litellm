@@ -2,8 +2,11 @@ use std::{collections::BTreeMap, time::Duration};
 
 use litellm_http::Client;
 use litellm_spend_clickhouse::{
-    Config, Error, SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage, SpendLogPayload,
-    SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst, ensure_schema, insert_rows, read,
+    Config, Error, SessionFilter, SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage,
+    SpendLogPayload, SpendLogSessionCount, SpendLogSessionLookup, SpendLogSessionPage,
+    SpendLogSessionTotals, SpendLogSessionsCount, SpendLogSessionsNewestFirst,
+    SpendLogSessionsOldestFirst, SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst,
+    ensure_schema, insert_rows, read,
 };
 use litellm_storage_clickhouse::{execute_read, execute_statement};
 use rstest::{fixture, rstest};
@@ -701,4 +704,435 @@ async fn spend_log_payload_windows_only_the_call_id_lookup(
         expected
     );
     seeded.database.close().await;
+}
+
+const SESSION_WINDOW_MS: i64 = 10_000;
+
+/// A database holding the sessions below, and the start of the window they were written around.
+struct Sessions {
+    database: Database,
+    start: i64,
+}
+
+impl Sessions {
+    fn filter(&self) -> SessionFilter {
+        SessionFilter {
+            filter: SpendLogFilter {
+                start_ms: self.start,
+                end_ms: self.start + SESSION_WINDOW_MS,
+                ..SpendLogFilter::default()
+            },
+            agent_call_types: vec!["asend_message".into()],
+            mcp_call_types: vec!["call_mcp_tool".into(), "list_mcp_tools".into()],
+            ..SessionFilter::default()
+        }
+    }
+
+    async fn page(&self, page: SpendLogSessionPage) -> Vec<Value> {
+        rows(
+            &read::<SpendLogSessionsNewestFirst>(
+                &self.database.client,
+                &self.database.config,
+                &page,
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    async fn count(&self, sessions: SessionFilter) -> u64 {
+        total(
+            &read::<SpendLogSessionsCount>(
+                &self.database.client,
+                &self.database.config,
+                &SpendLogSessionCount {
+                    sessions,
+                    limit: 100,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    async fn insert(&self, rows: Vec<BTreeMap<String, Value>>) {
+        let storage = self.database.config.storage();
+        insert_rows(
+            &self.database.client,
+            storage.writer(),
+            storage.database(),
+            rows,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+fn rows(body: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(body).unwrap()["data"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn ids(rows: &[Value]) -> Vec<&str> {
+    rows.iter()
+        .map(|row| row["request_id"].as_str().unwrap())
+        .collect()
+}
+
+fn integer(value: &Value) -> i64 {
+    match value {
+        Value::String(text) => text.parse::<i64>().unwrap(),
+        other => other.as_i64().unwrap(),
+    }
+}
+
+fn after(row: &Value, sessions: SessionFilter, limit: u64) -> SpendLogSessionPage {
+    let session = row["session_id"].as_str().unwrap();
+    SpendLogSessionPage {
+        sessions,
+        has_cursor: 1,
+        cursor_ms: integer(&row["last_activity_ms"]),
+        cursor_session: if session.is_empty() {
+            row["request_id"].as_str().unwrap().into()
+        } else {
+            session.into()
+        },
+        cursor_api_key: row["api_key"].as_str().unwrap().into(),
+        limit,
+        offset: 0,
+    }
+}
+
+/// Newest session first: `chat` under `key-2` (`k1`), the lone `l1`, `agent` (shown by `g1`, the
+/// agent request that ended last), `chat` under `key-1` (shown by `s2`, its newest request that
+/// is not an MCP call) and the lone `l2`. `s0` belongs to `chat` under `key-1` before the window.
+#[fixture]
+async fn sessions(#[future(awt)] database: Database) -> Sessions {
+    let start = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64 - 3_600_000;
+    ensure_schema(&database.client, &database.config)
+        .await
+        .unwrap();
+    let seeded = Sessions { database, start };
+    seeded
+        .insert(vec![
+            spend_row("s0", start - 5_000, json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+                "session_id":"chat","status":"success","model":"gpt","spend":4.0,"prompt_tokens":1,"completion_tokens":1,"total_tokens":2})),
+            spend_row("s1", start + 1_000, json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+                "session_id":"chat","status":"success","model":"gpt","cache_hit":true,"spend":1.0,
+                "prompt_tokens":10,"completion_tokens":5,"total_tokens":15})),
+            spend_row("s2", start + 3_000, json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+                "session_id":"chat","status":"failure","model":"claude","spend":2.0,
+                "prompt_tokens":20,"completion_tokens":10,"total_tokens":30})),
+            spend_row("s3", start + 4_000, json!({"call_type":"call_mcp_tool","team_id":"team-1","api_key":"key-1",
+                "session_id":"chat","status":"success","model":"","spend":0.5,"total_tokens":0})),
+            spend_row("g1", start + 2_000, json!({"call_type":"asend_message","team_id":"team-1","api_key":"key-1",
+                "session_id":"agent","status":"success","model":"gpt","spend":0.1,"total_tokens":50,"end_time":start + 8_000})),
+            spend_row("g2", start + 2_500, json!({"call_type":"asend_message","team_id":"team-1","api_key":"key-1",
+                "session_id":"agent","status":"success","model":"gpt","spend":0.1,"total_tokens":60})),
+            spend_row("g3", start + 5_000, json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+                "session_id":"agent","status":"failure","model":"gpt","spend":0.3,"total_tokens":70})),
+            spend_row("l1", start + 6_000, json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+                "status":"success","model":"gpt","spend":3.0,"total_tokens":40})),
+            spend_row("l2", start + 500, json!({"call_type":"acompletion","team_id":"team-2","api_key":"key-2",
+                "status":"","model":"gpt","spend":0.05,"total_tokens":5})),
+            spend_row("k1", start + 7_000, json!({"call_type":"acompletion","team_id":"team-2","api_key":"key-2",
+                "session_id":"chat","status":"success","model":"gpt","spend":0.2,"total_tokens":25})),
+        ])
+        .await;
+    seeded
+}
+
+#[rstest]
+#[tokio::test]
+async fn session_page_shows_each_session_once_by_its_representative(
+    #[future(awt)] sessions: Sessions,
+) {
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: sessions.filter(),
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    assert_eq!(
+        ids(&page),
+        ["req-k1", "req-l1", "req-g1", "req-s2", "req-l2"]
+    );
+    assert_eq!(sessions.count(sessions.filter()).await, 5);
+    let agent = &page[2];
+    assert_eq!(integer(&agent["last_activity_ms"]), sessions.start + 5_000);
+    assert_eq!(integer(&agent["start_ms"]), sessions.start + 2_000);
+    assert_eq!(agent.get("start_time"), None);
+    assert_eq!(agent["session_id"], "agent");
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn session_holding_only_mcp_calls_is_shown_by_its_newest_call(
+    #[future(awt)] sessions: Sessions,
+) {
+    sessions
+        .insert(vec![
+            spend_row(
+                "t1",
+                sessions.start + 8_000,
+                json!({"call_type":"list_mcp_tools","team_id":"team-1",
+                "api_key":"key-1","session_id":"tools","status":"success"}),
+            ),
+            spend_row(
+                "t2",
+                sessions.start + 8_500,
+                json!({"call_type":"call_mcp_tool","team_id":"team-1",
+                "api_key":"key-1","session_id":"tools","status":"success"}),
+            ),
+        ])
+        .await;
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: sessions.filter(),
+            limit: 1,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    assert_eq!(ids(&page), ["req-t2"]);
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn request_stored_twice_is_one_request_of_its_session(#[future(awt)] sessions: Sessions) {
+    sessions
+        .insert(vec![
+            spend_row(
+                "s2",
+                sessions.start + 3_000,
+                json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+                "session_id":"chat","status":"failure","model":"claude","spend":2.0,
+                "prompt_tokens":20,"completion_tokens":10,"total_tokens":30}),
+            ),
+            spend_row(
+                "l1",
+                sessions.start + 6_000,
+                json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+                "status":"success","model":"gpt","spend":3.0,"total_tokens":40}),
+            ),
+        ])
+        .await;
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: sessions.filter(),
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    let totals = rows(
+        &read::<SpendLogSessionTotals>(
+            &sessions.database.client,
+            &sessions.database.config,
+            &SpendLogSessionLookup {
+                session_ids: vec!["chat".into()],
+                api_keys: vec!["key-1".into()],
+                ..SpendLogSessionLookup::default()
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        ids(&page),
+        ["req-k1", "req-l1", "req-g1", "req-s2", "req-l2"]
+    );
+    assert_eq!(sessions.count(sessions.filter()).await, 5);
+    assert_eq!(integer(&totals[0]["session_total_count"]), 4);
+    assert_eq!(totals[0]["session_total_spend"], json!(7.5));
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn session_pages_follow_each_other_without_overlap(#[future(awt)] sessions: Sessions) {
+    let first = sessions
+        .page(SpendLogSessionPage {
+            sessions: sessions.filter(),
+            limit: 2,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    let by_cursor = sessions.page(after(&first[1], sessions.filter(), 2)).await;
+    let by_number = sessions
+        .page(SpendLogSessionPage {
+            sessions: sessions.filter(),
+            limit: 2,
+            offset: 2,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    let last = sessions
+        .page(after(&by_cursor[1], sessions.filter(), 2))
+        .await;
+    assert_eq!(ids(&first), ["req-k1", "req-l1"]);
+    assert_eq!(ids(&by_cursor), ["req-g1", "req-s2"]);
+    assert_eq!(ids(&by_number), ["req-g1", "req-s2"]);
+    assert_eq!(ids(&last), ["req-l2"]);
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn oldest_first_session_pages_continue_after_the_cursor(#[future(awt)] sessions: Sessions) {
+    let read_page = async |page: SpendLogSessionPage| {
+        rows(
+            &read::<SpendLogSessionsOldestFirst>(
+                &sessions.database.client,
+                &sessions.database.config,
+                &page,
+            )
+            .await
+            .unwrap(),
+        )
+    };
+    let first = read_page(SpendLogSessionPage {
+        sessions: sessions.filter(),
+        limit: 2,
+        ..SpendLogSessionPage::default()
+    })
+    .await;
+    let rest = read_page(after(&first[1], sessions.filter(), 1000)).await;
+    assert_eq!(ids(&first), ["req-l2", "req-s2"]);
+    assert_eq!(ids(&rest), ["req-g1", "req-l1", "req-k1"]);
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[case::summed_spend_of_the_session("spend", &["req-s2", "req-l1", "req-g1", "req-k1", "req-l2"])]
+#[case::tokens_of_the_representative("total_tokens", &["req-g1", "req-l1", "req-s2", "req-k1", "req-l2"])]
+#[case::model_of_the_representative_then_session_key("model", &["req-l2", "req-l1", "req-k1", "req-g1", "req-s2"])]
+#[tokio::test]
+async fn session_page_sorts_sessions(
+    #[future(awt)] sessions: Sessions,
+    #[case] sort_by: &str,
+    #[case] expected: &[&str],
+) {
+    let mut filter = sessions.filter();
+    filter.filter.sort_by = sort_by.into();
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: filter,
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    assert_eq!(ids(&page), expected);
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[case::failed_representative("failure", &["req-s2"])]
+#[case::success_includes_a_representative_without_status("success", &["req-k1", "req-l1", "req-g1", "req-l2"])]
+#[tokio::test]
+async fn session_status_reads_the_representative_not_each_request(
+    #[future(awt)] sessions: Sessions,
+    #[case] status: &str,
+    #[case] expected: &[&str],
+) {
+    let mut filter = sessions.filter();
+    filter.session_status = status.into();
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: SessionFilter {
+                session_status: status.into(),
+                ..sessions.filter()
+            },
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    assert_eq!(ids(&page), expected);
+    assert_eq!(sessions.count(filter).await, expected.len() as u64);
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn session_is_represented_by_a_request_the_filter_keeps(#[future(awt)] sessions: Sessions) {
+    let mut filter = sessions.filter();
+    filter.filter.has_model = 1;
+    filter.filter.model = "gpt".into();
+    filter.filter.has_api_key = 1;
+    filter.filter.api_key = "key-1".into();
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: filter,
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    assert_eq!(ids(&page), ["req-l1", "req-g1", "req-s1"]);
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn session_totals_add_up_every_request_of_each_named_pair(#[future(awt)] sessions: Sessions) {
+    let lookup = sessions.filter();
+    let totals = rows(
+        &read::<SpendLogSessionTotals>(
+            &sessions.database.client,
+            &sessions.database.config,
+            &SpendLogSessionLookup {
+                session_ids: vec!["chat".into(), "agent".into()],
+                api_keys: vec!["key-1".into(), "key-2".into()],
+                agent_call_types: lookup.agent_call_types,
+                mcp_call_types: lookup.mcp_call_types,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(totals.len(), 1);
+    let chat = &totals[0];
+    assert_eq!(
+        (chat["session_id"].as_str(), chat["api_key"].as_str()),
+        (Some("chat"), Some("key-1"))
+    );
+    assert_eq!(integer(&chat["session_total_count"]), 4);
+    assert_eq!(chat["session_total_spend"], json!(7.5));
+    assert_eq!(integer(&chat["session_total_duration_ms"]), 1_000);
+    assert_eq!(integer(&chat["mcp_tool_call_count"]), 1);
+    assert_eq!(chat["mcp_tool_call_spend"], json!(0.5));
+    assert_eq!(integer(&chat["session_cache_hit_count"]), 1);
+    assert_eq!(integer(&chat["session_llm_count"]), 3);
+    assert_eq!(integer(&chat["session_agent_count"]), 0);
+    assert_eq!(integer(&chat["session_total_prompt_tokens"]), 31);
+    assert_eq!(integer(&chat["session_total_completion_tokens"]), 16);
+    assert_eq!(integer(&chat["session_total_tokens"]), 47);
+    assert_eq!(chat["session_models"], json!(["claude", "gpt"]));
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn session_totals_count_agent_requests_apart(#[future(awt)] sessions: Sessions) {
+    let lookup = sessions.filter();
+    let totals = rows(
+        &read::<SpendLogSessionTotals>(
+            &sessions.database.client,
+            &sessions.database.config,
+            &SpendLogSessionLookup {
+                session_ids: vec!["agent".into()],
+                api_keys: vec!["key-1".into()],
+                agent_call_types: lookup.agent_call_types,
+                mcp_call_types: lookup.mcp_call_types,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(integer(&totals[0]["session_agent_count"]), 2);
+    assert_eq!(integer(&totals[0]["session_llm_count"]), 1);
+    assert_eq!(integer(&totals[0]["mcp_tool_call_count"]), 0);
+    sessions.database.close().await;
 }

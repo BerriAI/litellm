@@ -2918,7 +2918,8 @@ async def ui_view_spend_logs(
                     page=page,
                     page_size=page_size,
                     count_cap=SPEND_LOGS_PAGINATION_COUNT_CAP,
-                    session_paging=group_by_session is True and not is_v2,
+                    group_by_session=group_by_session is True and not is_v2 and not is_search_lookup,
+                    session_cursor=session_cursor,
                 )
             )
         # Calculate skip value for pagination

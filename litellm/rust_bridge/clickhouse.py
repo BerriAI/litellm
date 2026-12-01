@@ -61,6 +61,36 @@ class SpendLogCount(SpendLogFilter):
     limit: ReadOnly[int]
 
 
+class SessionFilter(SpendLogFilter):
+    """A page of sessions keeps a session by the status of the request that represents it, so ``status`` stays ``""``."""
+
+    session_status: ReadOnly[str]
+    agent_call_types: ReadOnly[Sequence[str]]
+    mcp_call_types: ReadOnly[Sequence[str]]
+
+
+class SpendLogSessionPage(SessionFilter):
+    has_cursor: ReadOnly[int]
+    cursor_ms: ReadOnly[int]
+    cursor_session: ReadOnly[str]
+    cursor_api_key: ReadOnly[str]
+    limit: ReadOnly[int]
+    offset: ReadOnly[int]
+
+
+class SpendLogSessionCount(SessionFilter):
+    limit: ReadOnly[int]
+
+
+class SpendLogSessionLookup(TypedDict):
+    """The sessions to total, as pairs: ``session_ids[i]`` under ``api_keys[i]``."""
+
+    session_ids: ReadOnly[Sequence[str]]
+    api_keys: ReadOnly[Sequence[str]]
+    agent_call_types: ReadOnly[Sequence[str]]
+    mcp_call_types: ReadOnly[Sequence[str]]
+
+
 class SpendLogLookup(TypedDict):
     request_id: ReadOnly[str]
     start_ms: ReadOnly[int]
@@ -114,6 +144,17 @@ class ClickHouseSpendStorage:
 
     async def count_spend_logs(self, params: SpendLogCount) -> Sequence[Mapping[str, object]]:
         return _ROWS.validate_json(await self._native.count_spend_logs(params))["data"]
+
+    async def list_spend_log_sessions(
+        self, params: SpendLogSessionPage, *, descending: bool
+    ) -> Sequence[Mapping[str, object]]:
+        return _ROWS.validate_json(await self._native.list_spend_log_sessions(params, descending))["data"]
+
+    async def count_spend_log_sessions(self, params: SpendLogSessionCount) -> Sequence[Mapping[str, object]]:
+        return _ROWS.validate_json(await self._native.count_spend_log_sessions(params))["data"]
+
+    async def spend_log_session_totals(self, params: SpendLogSessionLookup) -> Sequence[Mapping[str, object]]:
+        return _ROWS.validate_json(await self._native.spend_log_session_totals(params))["data"]
 
     async def spend_log_payload(self, params: SpendLogLookup) -> Sequence[Mapping[str, object]]:
         return _ROWS.validate_json(await self._native.spend_log_payload(params))["data"]
