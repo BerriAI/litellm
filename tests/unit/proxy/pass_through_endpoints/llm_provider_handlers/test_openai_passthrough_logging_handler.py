@@ -2034,6 +2034,24 @@ class TestOpenAIPassthroughResponsesStreamingSpendLog:
         assert spend_log_row["model"] == self.MODEL_MAP_KEY
         assert spend_log_row["spend"] == pytest.approx(self._expected_spend())
 
+    def test_streamed_responses_standard_logging_payload_keeps_the_call_id_and_stream_flag(self, local_model_cost_map):
+        logging_obj: Final = self._logging_obj()
+
+        result: Final = OpenAIPassthroughLoggingHandler._handle_logging_openai_collected_chunks(
+            litellm_logging_obj=logging_obj,
+            passthrough_success_handler_obj=None,
+            url_route="https://api.openai.com/v1/responses",
+            request_body={"model": "gpt-4o-mini", "input": "Say hi in one word.", "stream": True},
+            endpoint_type=None,
+            start_time=self.start_time,
+            all_chunks=self._responses_stream_chunks(),
+            end_time=self.end_time,
+        )
+
+        payload: Final = result["kwargs"]["standard_logging_object"]
+        assert payload["litellm_call_id"] == logging_obj.litellm_call_id
+        assert payload["stream"] is True
+
 
 class TestOpenAIPassthroughEmbeddingsSpendLog:
     """An OpenAI-passthrough `/v1/embeddings` call must write a priced spend log row

@@ -1026,6 +1026,9 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
                 "call_type": litellm_logging_obj.call_type,
                 "messages": litellm_logging_obj.model_call_details.get("messages"),
                 "litellm_params": litellm_params,
+                "litellm_call_id": litellm_logging_obj.litellm_call_id,
+                "stream": True,
+                "complete_streaming_response": complete_response,
             }
 
             # Extract user information for tracking
