@@ -6,6 +6,6 @@ pub mod jobs;
 pub mod policy;
 pub mod queue;
 
-pub use hook::{RequestLogContext, RequestLogHook, ResponseEnd, ResponseFacts};
+pub use hook::{EndHold, RequestLogContext, RequestLogHook, ResponseEnd, ResponseFacts};
 pub use policy::PolicyCache;
 pub use queue::{QueueReceiver, QueueSink, RequestLogQueue, ServiceLogMetrics};

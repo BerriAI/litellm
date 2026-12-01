@@ -198,11 +198,15 @@ pub fn router<A: ApiAuthentication + 'static>(
     edge: Edge,
 ) -> Router {
     let realtime = Arc::new(Realtime::new(&services, &edge.realtime));
+    let log = edge
+        .request_log
+        .clone()
+        .map(|hook| crate::request_log_mw::LogEdge::new(hook, edge.trusted_proxies.clone()));
     let http = Arc::new(Http {
         svc: services,
         edge,
     });
-    Router::new()
+    let router = Router::new()
         .route(
             CHAT_PATH,
             call_route::<ChatEndpoint, A>(ErrorProtocol::OpenAi, CHAT_PATH),
@@ -303,11 +307,8 @@ pub fn router<A: ApiAuthentication + 'static>(
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&http),
             crate::passthrough::intercept::<A>,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            http,
-            crate::request_log_mw::log::<A>,
-        ))
+        ));
+    crate::request_log_mw::attach(router, log)
 }
 
 /// The inference handlers under `/harness/v1`, the entrypoint of the CLIs a harness session runs.

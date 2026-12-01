@@ -12,22 +12,21 @@ use litellm_domain::ids::{
     AgentId, DeploymentId, EndUserId, McpServerId, ModelGroupId, ProjectId, RequestId,
 };
 use litellm_domain::money::Money;
-use litellm_domain::request_log::redaction::BodyRedactor;
 use litellm_domain::request_log::record::{
     GuardrailDecision, KEY_PREFIX_CHARS, MAX_REQUESTED_MODEL_BYTES, MAX_USER_AGENT_BYTES,
 };
+use litellm_domain::request_log::redaction::BodyRedactor;
 use litellm_domain::request_log::{
     AuthFailureDetailLimiter, BodyDecision, GuardrailEffect, Outcome, OutcomeInput,
-    RequestLogRecord, RetentionPolicy, RouteFamily, SampleDecision, Stage, Surface,
-    body_decision, classify_outcome, decide_sample, redact_error_message, truncate_body,
-    truncate_text,
+    RequestLogRecord, RetentionPolicy, RouteFamily, SampleDecision, Stage, Surface, body_decision,
+    classify_outcome, decide_sample, redact_error_message, truncate_body, truncate_text,
 };
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::SettleItem;
 use litellm_ports::clock::Clock;
-use litellm_ports::request_log::{BodyPayload, RequestLogPolicySource, RequestLogSink};
 use litellm_ports::clock::RandomDraw;
+use litellm_ports::request_log::{BodyPayload, RequestLogPolicySource, RequestLogSink};
 use litellm_util::redaction::SecretRedactor;
 
 use crate::auth::Principal;
@@ -84,6 +83,7 @@ struct Facts {
     mcp_server: Option<McpServerId>,
     tool: Option<String>,
     project: Option<ProjectId>,
+    class: Option<(Surface, RouteFamily)>,
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +143,7 @@ impl RequestLogHook {
             surface,
             route_family,
             facts: Mutex::new(Facts::default()),
+            deferral: Mutex::new(Deferral::default()),
         })
     }
 }
@@ -157,12 +158,101 @@ pub struct RequestLogContext {
     surface: Surface,
     route_family: RouteFamily,
     facts: Mutex<Facts>,
+    deferral: Mutex<Deferral>,
+}
+
+/// Holds on the end of the record: a response whose work goes on after its last byte (a stream
+/// settling, a socket that stays open) is recorded when the last hold is released.
+#[derive(Default)]
+struct Deferral {
+    holds: u32,
+    ended: Option<ResponseEnd>,
+    client_gone: bool,
+    /// The status the work under a hold ended with, when it differs from the response's own (a
+    /// socket accepted with 101 and later closed by a limit).
+    status: Option<u16>,
+}
+
+/// A hold on the end of a request's record, released on drop (see [`RequestLogContext::hold_end`]).
+pub struct EndHold {
+    ctx: Arc<RequestLogContext>,
+}
+
+impl EndHold {
+    /// The client went away while the work under this hold was still going.
+    pub fn client_gone(&self) {
+        self.ctx.with_deferral(|d| d.client_gone = true);
+    }
+
+    /// The work under this hold failed with `status` and `code`; this is what the record shows.
+    pub fn ended_with(&self, status: u16, code: &str, message: &str) {
+        self.ctx.set_error(code, message);
+        self.ctx.with_deferral(|d| d.status = Some(status));
+    }
+}
+
+impl Drop for EndHold {
+    fn drop(&mut self) {
+        let ready = self.ctx.with_deferral(|d| {
+            d.holds = d.holds.saturating_sub(1);
+            if d.holds == 0 {
+                d.ended.take().map(|end| (end, d.client_gone, d.status))
+            } else {
+                None
+            }
+        });
+        if let Some((mut end, gone, status)) = ready {
+            end.ended_at = self.ctx.hook.clock.now();
+            end.cancelled_by_client |= gone;
+            end.http_status = status.unwrap_or(end.http_status);
+            self.ctx.finish(end);
+        }
+    }
 }
 
 impl RequestLogContext {
     fn with<T>(&self, f: impl FnOnce(&mut Facts) -> T) -> T {
         let mut facts = self.facts.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut facts)
+    }
+
+    fn with_deferral<T>(&self, f: impl FnOnce(&mut Deferral) -> T) -> T {
+        let mut d = self.deferral.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut d)
+    }
+
+    /// Names the surface and family of what actually served the request, when the edge could not
+    /// tell from the path (a registered passthrough endpoint, an MCP call).
+    pub fn set_class(&self, surface: Surface, family: RouteFamily) {
+        self.with(|f| f.class = Some((surface, family)));
+    }
+
+    /// Keeps the record open until the returned hold is dropped: the work of a stream settling or a
+    /// socket that stays open after the response was handed over is part of the record.
+    pub fn hold_end(self: &Arc<Self>) -> EndHold {
+        self.with_deferral(|d| d.holds = d.holds.saturating_add(1));
+        EndHold {
+            ctx: Arc::clone(self),
+        }
+    }
+
+    /// The response has ended: records now, or when the last hold is released.
+    pub fn end_response(&self, mut end: ResponseEnd) {
+        let ready = self.with_deferral(|d| {
+            end.cancelled_by_client |= d.client_gone;
+            if d.holds == 0 {
+                end.http_status = d.status.unwrap_or(end.http_status);
+            }
+            if d.holds > 0 {
+                d.ended = Some(end);
+                None
+            } else {
+                Some(end)
+            }
+        });
+        if let Some(end) = ready {
+            self.finish(end);
+        }
     }
 
     pub fn set_principal(&self, p: &Principal) {
@@ -237,10 +327,12 @@ impl RequestLogContext {
         });
     }
 
-    pub fn set_guardrails(&self, decisions: Vec<GuardrailDecision>, bodies_masked: bool) {
+    /// Adds the decisions of one guardrail run. `bodies_masked` says that the bodies handed over
+    /// afterwards are the versions the guardrail produced; it stays set once any run set it.
+    pub fn add_guardrails(&self, decisions: Vec<GuardrailDecision>, bodies_masked: bool) {
         self.with(|f| {
-            f.guardrails = decisions;
-            f.bodies_masked = bodies_masked;
+            f.guardrails.extend(decisions);
+            f.bodies_masked |= bodies_masked;
         });
     }
 
@@ -404,14 +496,18 @@ impl RequestLogContext {
     ) -> RequestLogRecord {
         let auth_failed = outcome == Outcome::RejectedAuth;
         let p = facts.principal.filter(|_| !auth_failed);
+        let (surface, route_family) = facts
+            .class
+            .clone()
+            .unwrap_or_else(|| (self.surface, self.route_family.clone()));
         RequestLogRecord {
             request_id,
             started_at: self.started_at,
             ended_at: end.ended_at,
             ttft_ms: end.ttft_ms,
             instance_id: Some(self.hook.instance_id),
-            surface: self.surface,
-            route_family: self.route_family.clone(),
+            surface,
+            route_family,
             http_status: end.http_status,
             outcome,
             error_code: facts.error.as_ref().map(|(code, _)| code.clone()),
@@ -488,6 +584,11 @@ impl RequestLogContext {
     /// Runs `work` with this context as the current one.
     pub async fn scope<F: std::future::Future>(self: &Arc<Self>, work: F) -> F::Output {
         CURRENT.scope(Arc::clone(self), work).await
+    }
+
+    /// The current context, for work that is moved to a task of its own.
+    pub fn current() -> Option<Arc<RequestLogContext>> {
+        CURRENT.try_with(Arc::clone).ok()
     }
 
     /// Calls `f` with the current context; nothing happens outside a request that is logged.

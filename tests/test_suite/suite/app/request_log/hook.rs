@@ -124,3 +124,136 @@ fn a_client_that_leaves_is_cancelled_and_a_response_without_an_id_is_not_logged(
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].0.outcome, Outcome::ClientCancelled);
 }
+
+#[test]
+fn a_hold_defers_the_record_until_the_work_under_it_has_ended() {
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+    let ctx = begin(&hook);
+    let hold = ctx.hold_end();
+    ctx.end_response(end(200, Some(id()), false));
+    assert!(sink.0.lock().expect("records").is_empty(), "the body ended, the settlement did not");
+    drop(hold);
+    assert_eq!(sink.0.lock().expect("records").len(), 1);
+}
+
+#[test]
+fn the_record_waits_for_every_hold_and_is_made_once() {
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+    let ctx = begin(&hook);
+    let (first, second) = (ctx.hold_end(), ctx.hold_end());
+    ctx.end_response(end(200, Some(id()), false));
+    drop(first);
+    assert!(sink.0.lock().expect("records").is_empty());
+    drop(second);
+    assert_eq!(sink.0.lock().expect("records").len(), 1);
+}
+
+#[test]
+fn work_that_finished_before_the_response_ended_records_at_the_end() {
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+    let ctx = begin(&hook);
+    drop(ctx.hold_end());
+    assert!(sink.0.lock().expect("records").is_empty(), "no response has ended yet");
+    ctx.end_response(end(200, Some(id()), false));
+    assert_eq!(sink.0.lock().expect("records").len(), 1);
+}
+
+#[test]
+fn a_socket_closed_by_a_limit_records_the_status_and_outcome_of_the_close() {
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+    let ctx = begin(&hook);
+    let hold = ctx.hold_end();
+    ctx.end_response(end(101, Some(id()), false));
+    hold.ended_with(429, "session_limit_reached", "the session reached a limit");
+    drop(hold);
+    let records = sink.0.lock().expect("records");
+    let (r, _) = &records[0];
+    assert_eq!((r.http_status, r.outcome), (429, Outcome::RejectedRateLimit));
+    assert_eq!(r.error_code.as_deref(), Some("session_limit_reached"));
+}
+
+#[test]
+fn a_socket_the_client_dropped_is_cancelled_and_one_closed_cleanly_is_a_success() {
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+    let gone = begin(&hook);
+    let hold = gone.hold_end();
+    gone.end_response(end(101, Some(id()), false));
+    hold.client_gone();
+    drop(hold);
+    let clean = begin(&hook);
+    let hold = clean.hold_end();
+    clean.end_response(end(101, Some(id()), false));
+    drop(hold);
+    let records = sink.0.lock().expect("records");
+    assert_eq!(records[0].0.outcome, Outcome::ClientCancelled);
+    assert_eq!(records[1].0.outcome, Outcome::Success);
+}
+
+#[test]
+fn the_edge_can_name_the_surface_and_family_of_what_served_the_request() {
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+    let ctx = begin(&hook);
+    ctx.set_class(Surface::Passthrough, RouteFamily::new("passthrough_provider").expect("family"));
+    ctx.finish(end(200, Some(id()), false));
+    let records = sink.0.lock().expect("records");
+    assert_eq!(records[0].0.surface, Surface::Passthrough);
+    assert_eq!(records[0].0.route_family.as_str(), "passthrough_provider");
+}
+
+#[tokio::test]
+async fn facts_set_on_a_task_that_carries_the_context_land_in_a_record_held_open() {
+    use litellm_app::request_log::RequestLogContext;
+    use litellm_domain::ids::{DeploymentId, ModelGroupId};
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+    let ctx = begin(&hook);
+    let (log, hold) = ctx
+        .scope(async {
+            let log = RequestLogContext::current().expect("the request's context");
+            let hold = log.hold_end();
+            (log, hold)
+        })
+        .await;
+    ctx.end_response(end(200, Some(id()), true));
+    assert!(sink.0.lock().expect("records").is_empty());
+    let (group, deployment) = (ModelGroupId::new(Ulid::new()), DeploymentId::new(Ulid::new()));
+    tokio::spawn(async move {
+        log.scope(async move {
+            RequestLogContext::with_current(|log| {
+                log.set_route("alpha", Some(group), Some(group), Some(deployment), Some("openai"));
+            });
+        })
+        .await;
+        drop(hold);
+    })
+    .await
+    .expect("the settlement task");
+    let records = sink.0.lock().expect("records");
+    let (r, _) = &records[0];
+    assert_eq!(r.outcome, Outcome::ClientCancelled, "a cut stream is a client cancel");
+    assert_eq!((r.served_group_id, r.deployment_id), (Some(group), Some(deployment)));
+}
+
+#[test]
+fn guardrail_runs_accumulate_and_a_block_keeps_every_body_out() {
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+    let ctx = begin(&hook);
+    let decision = |decision| litellm_domain::request_log::record::GuardrailDecision {
+        guardrail_id: litellm_domain::ids::GuardrailId::new(Ulid::new()),
+        decision,
+        duration_ms: 3,
+    };
+    ctx.add_guardrails(vec![decision("mask")], false);
+    ctx.add_guardrails(vec![decision("block")], true);
+    ctx.finish(end(400, Some(id()), false));
+    let records = sink.0.lock().expect("records");
+    assert_eq!(records[0].0.guardrails.len(), 2, "both runs are in the record");
+    assert!(!records[0].0.body_stored);
+}
