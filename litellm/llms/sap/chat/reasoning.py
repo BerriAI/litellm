@@ -57,9 +57,9 @@ def _normalize_body(body: object) -> object:
         return body
 
     blocks: Final = tuple(
-        _thinking_block(block.content, block.signature)
+        _thinking_block(block.content or "", block.signature)
         for block in parsed.reasoning_content
-        if block.content is not None
+        if block.content is not None or block.signature is not None
     )
     reasoning_text: Final = "\n".join(block.content for block in parsed.reasoning_content if block.content is not None)
 

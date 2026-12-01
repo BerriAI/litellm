@@ -1000,18 +1000,26 @@ class TestNormalizeReasoningContent:
         assert out["choices"][1]["message"]["reasoning_content"] == "thought B"
 
 
-    def test_null_content_in_block_is_dropped(self):
-        """Explicit null content value must not leak None into thinking field."""
+    def test_null_content_block_keeps_its_signature(self):
         raw: Final = {
-            "choices": [{
-                "message": {
-                    "reasoning_content": [{"content": None, "signature": "s"}],
+            "choices": [
+                {
+                    "message": {
+                        "reasoning_content": [
+                            {"content": None, "signature": "s"},
+                            {"signature": "t"},
+                            {"content": None, "signature": None},
+                        ],
+                    }
                 }
-            }]
+            ]
         }
         out: Final = self._normalize_reasoning_blocks(raw, "message")
         result: Final = out["choices"][0]["message"]
-        assert result["thinking_blocks"] == []
+        assert result["thinking_blocks"] == [
+            {"type": "thinking", "thinking": "", "signature": "s"},
+            {"type": "thinking", "thinking": "", "signature": "t"},
+        ]
         assert result["reasoning_content"] is None
 
     def test_transform_response_normalizes_list_reasoning_content(self):
