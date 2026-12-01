@@ -2029,10 +2029,11 @@ class OpenAIResponsesHandler(BaseTranslation):
         string_so_far: Final = self.get_streaming_string_so_far(responses_so_far)
         if string_so_far:
             fallback_inputs: Final = GenericGuardrailAPIInputs(texts=[string_so_far])
-            fallback_response: Final[ResponseOutputEnvelope] = (
-                unchecked_final_chunk.get("response", {}) if isinstance(final_chunk.get("response"), dict) else {}
+            response_model = (
+                unchecked_final_chunk.get("response", {}).get("model")
+                if isinstance(unchecked_final_chunk.get("response"), dict)
+                else None
             )
-            response_model = fallback_response.get("model")
             if response_model:
                 fallback_inputs["model"] = response_model
             fallback_outputs: Final = await guardrail_to_apply.apply_guardrail(

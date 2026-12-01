@@ -1,13 +1,8 @@
 from typing import Final
 
 import requests
-from pydantic import TypeAdapter
-
-from litellm.litellm_core_utils.core_helpers import subscript
 
 from .exceptions import UnauthorizedError
-
-_DECODED_JSON: Final = TypeAdapter(object)
 
 
 class ModelGroupsManagementClient:
@@ -36,7 +31,7 @@ class ModelGroupsManagementClient:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
-    def info(self, return_request: bool = False) -> object | requests.Request:
+    def info(self, return_request: bool = False) -> list[dict[str, object]] | requests.Request:
         """
         Get detailed information about all model groups from the server.
 
@@ -44,8 +39,8 @@ class ModelGroupsManagementClient:
             return_request (bool): If True, returns the prepared request object instead of executing it
 
         Returns:
-            object | requests.Request: Either the decoded `data` field, unvalidated (normally a list of model
-            group dicts), or a prepared request object if return_request is True
+            Union[List[Dict[str, Any]], requests.Request]: Either a list of model group information dictionaries
+            or a prepared request object if return_request is True
 
         Raises:
             UnauthorizedError: If the request fails with a 401 status code
@@ -62,7 +57,7 @@ class ModelGroupsManagementClient:
         try:
             response: Final = session.send(request.prepare(), timeout=self._timeout)
             response.raise_for_status()
-            return subscript(_DECODED_JSON.validate_python(response.json()), "data")
+            return response.json()["data"]
         except requests.exceptions.HTTPError as e:
             if e.response.status_code == 401:
                 raise UnauthorizedError(e)

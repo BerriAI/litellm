@@ -1,6 +1,6 @@
 import builtins
 from collections.abc import Mapping
-from typing import Final
+from typing import Any, Final
 
 import requests
 from pydantic import TypeAdapter
@@ -50,7 +50,7 @@ class KeysManagementClient:
         return_full_object: bool | None = None,
         include_team_keys: bool | None = None,
         return_request: bool = False,
-    ) -> object | requests.Request:
+    ) -> dict[str, Any] | requests.Request:
         """
         List all API keys with optional filtering and pagination.
 
@@ -67,9 +67,9 @@ class KeysManagementClient:
             return_request (bool): If True, returns the prepared request object instead of executing it
 
         Returns:
-            object | requests.Request: Either the server's decoded JSON body, unvalidated (normally a dict
-            holding a list of API keys with their configurations), or a prepared request object if
-            return_request is True.
+            Union[Dict[str, Any], requests.Request]: Either the response from the server or
+            a prepared request object if return_request is True. The response contains a list
+            of API keys with their configurations.
 
         Raises:
             UnauthorizedError: If the request fails with a 401 status code
@@ -107,7 +107,7 @@ class KeysManagementClient:
         try:
             response: Final = session.send(request.prepare(), timeout=self._timeout)
             response.raise_for_status()
-            return _DECODED_JSON.validate_python(response.json())
+            return response.json()
         except requests.exceptions.HTTPError as e:
             if e.response.status_code == 401:
                 raise UnauthorizedError(e)

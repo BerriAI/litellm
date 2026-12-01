@@ -130,12 +130,12 @@ class TeamsManagementClient:
         response.raise_for_status()
         return _DECODED_JSON.validate_python(response.json())
 
-    def get_available(self) -> object:
+    def get_available(self) -> builtins.list[dict[str, Any]]:
         """
         Get list of available teams that the user can join.
 
         Returns:
-            object: The server's decoded JSON body, unvalidated (normally a list of available team dicts)
+            List[Dict[str, Any]]: List of available team objects
 
         Raises:
             requests.exceptions.HTTPError: If the request fails
@@ -149,4 +149,4 @@ class TeamsManagementClient:
             raise UnauthorizedError("Authentication failed. Check your API key.")
 
         response.raise_for_status()
-        return _DECODED_JSON.validate_python(response.json())
+        return response.json()
