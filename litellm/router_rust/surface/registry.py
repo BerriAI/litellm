@@ -79,7 +79,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
-from litellm.litellm_core_utils.model_cost_table import priced_now
+from litellm.litellm_core_utils.model_cost_table import SCHEDULED_PRICING, priced_now
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -500,10 +500,44 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     )
     tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
     tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
-    return {
+    payload: Final = {
         **tiered_output,
         **_inherited_clip_rates(host, tiered_output, rates_model, provider, params.get("aws_region_name")),
     }
+    inherited: Final = frozenset(payload) - frozenset(with_profile) - {SCHEDULED_PRICING}
+    schedule: Final = _schedule_of(with_profile) + _inherited_schedule(
+        host, with_profile, inherited, rates_model, provider
+    )
+    return {**without(payload, SCHEDULED_PRICING), **({SCHEDULED_PRICING: schedule} if schedule else {})}
+
+
+def _schedule_of(row: Mapping[str, object] | None) -> tuple[Mapping[str, object], ...]:
+    written: Final = (row or {}).get(SCHEDULED_PRICING)
+    if not isinstance(written, list):
+        return ()
+    return tuple(
+        _MODEL_INFO_ADAPTER.validate_python(change)
+        for change in written  # pyright: ignore[reportUnknownVariableType]  # a schedule as the cost map wrote it
+        if isinstance(change, dict)
+    )
+
+
+def _inherited_schedule(
+    host: "PythonHost",
+    model_info: Mapping[str, object],
+    inherited: frozenset[str],
+    backend_model: str,
+    provider: str | None,
+) -> tuple[Mapping[str, object], ...]:
+    """The backend row's scheduled changes to the rates a deployment inherits from it, so an inherited rate switches
+    on the backend's dates. A rate the deployment sets, or schedules itself, is left out."""
+    own: Final = frozenset(itertools.chain.from_iterable(_schedule_of(model_info)))
+    names: Final = inherited - own
+    return tuple(
+        {"effective_at": change["effective_at"], **rates}
+        for change in _schedule_of(_backend_cost_entry(host, backend_model, provider))
+        if "effective_at" in change and (rates := {name: value for name, value in change.items() if name in names})
+    )
 
 
 def _bedrock_profile_pricing(backend_model: str, priced: Mapping[str, object]) -> Mapping[str, object]:

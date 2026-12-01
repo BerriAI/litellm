@@ -89,8 +89,11 @@ pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|batches|decisions))?$",
 );
 
-const EFFECTIVE_AT_PATTERN: &str =
-    r"^\d{4}-\d{2}-\d{2}([Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}(:?\d{2})?))?$";
+/// A leap day in a year that has none passes the pattern and is refused when the row is read.
+const EFFECTIVE_AT_PATTERN: &str = concat!(
+    r"^\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|[12]\d))",
+    r"([Tt ]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?([Zz]|[+-]\d{2}(:?\d{2})?))?$",
+);
 
 /// JSON Schema for one model entry, including registry validation constraints.
 pub fn model_entry_json_schema() -> Schema {
@@ -202,7 +205,8 @@ fn decorate_model_entry(schema: &mut Value) {
             json!({"anyOf": [written, {"type": "null"}]});
     }
     definitions["ScheduledPriceChange"]["additionalProperties"] = Value::Bool(false);
-    definitions["ScheduledPriceChange"]["minProperties"] = json!(2);
+    definitions["ScheduledPriceChange"]["not"] =
+        json!({"propertyNames": {"enum": ["effective_at", "source"]}});
     definitions["ScheduledPriceChange"]["properties"]["effective_at"]["pattern"] =
         json!(EFFECTIVE_AT_PATTERN);
     definitions["OffPeakPricing"]["anyOf"] = json!([
@@ -228,6 +232,11 @@ mod tests {
     #[case::offset("2026-12-01T00:00:00-08:00")]
     #[case::fraction("2026-12-01T00:00:00.5+05:30")]
     #[case::no_offset("2026-12-01T00:00:00")]
+    #[case::a_day_the_month_lacks("2026-02-30")]
+    #[case::month_thirteen("2026-13-01")]
+    #[case::day_thirty_one_of_april("2026-04-31")]
+    #[case::hour_twenty_five("2026-12-01T25:00:00Z")]
+    #[case::leap_day("2028-02-29")]
     #[case::words("next tuesday")]
     #[case::us_order("12/01/2026")]
     fn the_schema_accepts_the_effective_at_spellings_billing_reads(#[case] written: &str) {
@@ -251,6 +260,10 @@ mod tests {
         true
     )]
     #[case::no_price(serde_json::json!({"effective_at": "2026-12-01"}), false)]
+    #[case::a_source_and_no_price(
+        serde_json::json!({"effective_at": "2026-12-01", "source": "https://example.com"}),
+        false
+    )]
     #[case::no_date(serde_json::json!({"input_cost_per_token": 1e-6}), false)]
     #[case::not_a_price(serde_json::json!({"effective_at": "2026-12-01", "max_tokens": 5}), false)]
     #[case::negative_price(serde_json::json!({"effective_at": "2026-12-01", "input_cost_per_token": -1}), false)]

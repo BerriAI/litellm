@@ -4463,6 +4463,59 @@ def test_deployment_model_cost_payload_includes_builtin_service_tier_pricing() -
         litellm.get_model_info.cache_clear()
 
 
+def test_an_inherited_service_tier_rate_follows_the_backend_schedule_and_a_set_rate_does_not() -> None:
+    from datetime import datetime, timezone
+
+    from litellm._internal_context import pinned_billing_time
+    from litellm.litellm_core_utils.model_cost_table import priced_now
+
+    model_id: Final = "tier-scheduled-payload"
+    model_cost_entries: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (_TIER_BACKEND_KEY, _TIER_BACKEND_MODEL, model_id)
+    }
+    scheduled_tier_rate: Final = 7e-05
+    try:
+        litellm.register_model(
+            {
+                _TIER_BACKEND_KEY: {
+                    **_TIER_BACKEND_ENTRY,
+                    "scheduled_pricing": [
+                        {
+                            "effective_at": "2031-01-01",
+                            "input_cost_per_token": 9e-05,
+                            "input_cost_per_token_ultrafast": scheduled_tier_rate,
+                        }
+                    ],
+                }
+            }
+        )
+        with pinned_billing_time(datetime(2030, 6, 1, tzinfo=timezone.utc)):
+            Router(
+                model_list=[
+                    Deployment(
+                        model_name=model_id,
+                        litellm_params=LiteLLM_Params(
+                            model=_TIER_BACKEND_MODEL,
+                            custom_llm_provider="openai",
+                            input_cost_per_token=_CUSTOM_STANDARD_INPUT_RATE,
+                            output_cost_per_token=_CUSTOM_STANDARD_OUTPUT_RATE,
+                        ),
+                        model_info=ModelInfo(id=model_id),
+                    ).to_json(exclude_none=True)
+                ]
+            )
+            before: Final = dict(priced_now(litellm.model_cost[model_id]))
+        with pinned_billing_time(datetime(2031, 6, 1, tzinfo=timezone.utc)):
+            after: Final = dict(priced_now(litellm.model_cost[model_id]))
+
+        assert before["input_cost_per_token_ultrafast"] == _TIER_BACKEND_ENTRY["input_cost_per_token_ultrafast"]
+        assert after["input_cost_per_token_ultrafast"] == scheduled_tier_rate
+        assert after["input_cost_per_token"] == _CUSTOM_STANDARD_INPUT_RATE
+    finally:
+        _restore_model_cost_entries(model_cost_entries)
+        litellm.get_model_info.cache_clear()
+
+
 def test_register_deployment_in_model_cost_writes_both_key_families():
     """
     A deployment contributes its full model_info under its unique id and the
