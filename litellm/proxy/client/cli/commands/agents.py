@@ -5,12 +5,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import click
 import requests
@@ -322,9 +323,19 @@ def _fetch_model_listing(
     return listing.data
 
 
+class _DeploymentParams(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model: str
+    custom_llm_provider: str | None = None
+    api_base: str | None = None
+    litellm_credential_name: str | None = None
+
+
 class _DeploymentInfo(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
+    blocked: bool | None = None
     team_public_model_name: str | None = None
     team_id: str | None = None
     service_tiers: JsonValue = None
@@ -335,6 +346,7 @@ class _Deployment(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     model_name: str
+    litellm_params: _DeploymentParams | None = None
     model_info: _DeploymentInfo | None = None
 
 
@@ -396,15 +408,49 @@ def _configured_names(
     return frozenset(_public_name(d) for d in deciding if d.model_info is not None and field(d.model_info) is not None)
 
 
-def _served_tier(tier: CodexServiceTier) -> JsonValue:
+def _openai_upstream(params: _DeploymentParams | None) -> str | None:
+    if params is None or params.custom_llm_provider not in (None, "openai"):
+        return None
+    if params.api_base is None:
+        if params.litellm_credential_name:
+            return None
+    else:
+        try:
+            host: Final = urlsplit(params.api_base).hostname or ""
+        except ValueError:
+            return None
+        if host != "api.openai.com" and not host.endswith(".api.openai.com"):
+            return None
+    provider, slash, name = params.model.partition("/")
+    if not slash:
+        return params.model
+    return name if provider == "openai" else None
+
+
+def _tier_models(deployments: Sequence[_Deployment]) -> Mapping[str, str]:
+    candidates: Final = frozenset(
+        (_public_name(d), _openai_upstream(d.litellm_params))
+        for d in deployments
+        if d.model_info is None or d.model_info.blocked is not True
+    )
+    counts: Final = Counter(name for name, _ in candidates)
+    return MappingProxyType({name: model for name, model in candidates if model is not None and counts[name] == 1})
+
+
+def _served_tier(tier: CodexServiceTier, stock: CodexStockModel | None) -> JsonValue:
     if tier == generic_service_tier(tier.id):
-        return tier.id
+        known: Final = next((t for t in stock.service_tiers if t.id == tier.id), None) if stock else None
+        if known is None:
+            return tier.id
+        return {"id": known.id, "name": known.name, "description": known.description}
     return {"id": tier.id, "name": tier.name, "description": tier.description}
 
 
-def _served_info(model: CodexStockModel, named: frozenset[str], tiered: frozenset[str]) -> ConfiguredModelInfo:
+def _served_info(
+    model: CodexStockModel, named: frozenset[str], tiered: frozenset[str], stock: CodexStockModel | None
+) -> ConfiguredModelInfo:
     return ConfiguredModelInfo(
-        service_tiers=([_served_tier(tier) for tier in model.service_tiers],) if model.slug in tiered else (),
+        service_tiers=([_served_tier(tier, stock) for tier in model.service_tiers],) if model.slug in tiered else (),
         display_name=model.display_name if model.slug in named else None,
     )
 
@@ -414,6 +460,7 @@ def _fetch_configured(
     api_key: str,
     models: Sequence[ListedModel],
     deployments: Sequence[_Deployment] | None,
+    stock: Sequence[CodexStockModel],
     read_version: Callable[[], str | None],
     *,
     get: Callable[..., requests.Response],
@@ -435,7 +482,21 @@ def _fetch_configured(
     served: Final = _fetch_validated(url, api_key, CodexStockCatalog, get=get)
     if served is None:
         return _keep_codex_values(named | tiered, f"{url} served no Codex catalog", warn)
-    return MappingProxyType({m.slug: _served_info(m, named | undeployed, tiered | undeployed) for m in served.models})
+    tier_models: Final = _tier_models(deployments)
+    named_entries: Final = named | undeployed
+    tiered_entries: Final = tiered | undeployed
+    installed: Final = MappingProxyType({m.slug: m for m in stock})
+    return MappingProxyType(
+        {
+            m.slug: _served_info(
+                m,
+                named_entries,
+                tiered_entries,
+                installed.get(m.slug) or installed.get(tier_models.get(m.slug, "")),
+            )
+            for m in served.models
+        }
+    )
 
 
 def _keep_codex_values(
@@ -687,6 +748,7 @@ def codex_model_sync_args(
         api_key,
         listing,
         model_info.data if model_info else None,
+        stock,
         lambda: _codex_version(binary, base_env, run=run),
         get=get,
         warn=warn,

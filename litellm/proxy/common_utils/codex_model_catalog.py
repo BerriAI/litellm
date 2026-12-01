@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Annotated, Final, Literal
 from pydantic import ConfigDict, StringConstraints, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.common_utils.codex_version import codex_version_at_least
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -127,6 +128,7 @@ class CodexStockModel(LiteLLMBaseModel):
     supported_in_api: bool = True
     upgrade: CodexStockUpgrade | None = None
     service_tiers: tuple[CodexServiceTier, ...] = ()
+    additional_speed_tiers: tuple[str, ...] = ()
     default_service_tier: str | None = None
 
 
@@ -291,11 +293,22 @@ def _entry(
     }
     if configured is None:
         return stock_model.model_copy(update=listing)
+    from litellm.litellm_core_utils.llm_cost_calc.utils import get_service_tier_cost_key
+
     configured_ids: Final = frozenset(tier.id for tier in configured)
+    offered_prices: Final = frozenset(
+        get_service_tier_cost_key("input_cost_per_token", tier) for tier in configured_ids
+    )
+    speed_tiers: Final = tuple(
+        tier
+        for tier in stock_model.additional_speed_tiers
+        if get_service_tier_cost_key("input_cost_per_token", tier) in offered_prices - {"input_cost_per_token"}
+    )
     return stock_model.model_copy(
         update={
             **listing,
             "service_tiers": configured,
+            **({"additional_speed_tiers": speed_tiers} if stock_model.additional_speed_tiers else {}),
             "default_service_tier": (
                 stock_model.default_service_tier if stock_model.default_service_tier in configured_ids else None
             ),
@@ -418,9 +431,14 @@ def codex_model_list_body(
     llm_router: Router | None,
     team_id: str | None = None,
     label_entries: Sequence[tuple[str, str]] | None = None,
+    *,
+    client_version: str | None = None,
 ) -> str:
     """The `/v1/models?client_version=...` body, logging the models Codex's byte limit left out."""
-    body: Final = codex_models_response_json(codex_catalog_rows(rows, entries, llm_router, team_id, label_entries))
+    byte_limit: Final = None if codex_version_at_least(client_version, "0.166.0-alpha.1") else CODEX_CATALOG_BYTE_LIMIT
+    body: Final = codex_models_response_json(
+        codex_catalog_rows(rows, entries, llm_router, team_id, label_entries), byte_limit=byte_limit
+    )
     if body.left_out:
         verbose_proxy_logger.warning(
             "Codex model catalog cut at %d bytes, left out: %s. Models offering a service tier are kept first, "

@@ -733,6 +733,31 @@ class TestCodexModelSync:
 
         assert self._entries(tmp_path)["gpt-5.5"]["service_tiers"] == expected
 
+    @pytest.mark.parametrize(
+        ("other", "expected"),
+        [
+            ((), _STOCK_FAST_TIER),
+            (({"model": "openai/gpt-5.4"},), _generic_tier("priority")),
+            (({"model": "openai/gpt-5.5", "api_base": "https://example.org/v1"},), _generic_tier("priority")),
+        ],
+    )
+    def test_renamed_deployment_resolves_only_its_tier_label(self, tmp_path, other, expected):
+        alias = "renamed-model"
+        deployments = [
+            {"model_name": alias, "litellm_params": params, "model_info": {"service_tiers": ["priority"]}}
+            for params in ({"model": "openai/gpt-5.5"}, *other)
+        ]
+        self._sync(
+            self._listing(self._row(alias)),
+            tmp_path,
+            model_info=self._deployments(*deployments),
+            served=self._served((alias, alias, [_generic_tier("priority")])),
+        )
+        entry = self._entries(tmp_path)[alias]
+        assert entry["service_tiers"] == [expected]
+        assert "comp_hash" not in entry
+        assert entry["base_instructions"] != _STOCK_MODELS["gpt-5.5"]["base_instructions"]
+
     def test_the_served_catalog_is_asked_for_with_the_installed_codex_version_and_the_key(self, tmp_path):
         captured, _ = self._sync(
             self._listing(self._row("gpt-5.5")),
