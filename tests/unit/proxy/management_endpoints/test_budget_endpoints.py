@@ -16,7 +16,7 @@ from litellm.proxy.common_utils.timezone_utils import get_budget_window_reset_fi
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.proxy_server import app
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.rust_bridge._native import RedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
 if TYPE_CHECKING:

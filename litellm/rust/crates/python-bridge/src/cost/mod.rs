@@ -41,31 +41,23 @@ pub(crate) fn billable_service_tier(
     litellm_inference_messages::billable_tier(requested, served)
 }
 
-#[pyclass(frozen, name = "RustPrices", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "RustPrices", module = "litellm.rust_bridge._rust")]
 pub(crate) struct RustPrices {
     prices: BilledPrices,
     adjustments: Adjustments,
 }
 
-#[pyclass(
-    frozen,
-    name = "RustTokenUsage",
-    module = "litellm.rust_bridge._native"
-)]
+#[pyclass(frozen, name = "RustTokenUsage", module = "litellm.rust_bridge._rust")]
 pub(crate) struct RustTokenUsage(Usage);
 
-#[pyclass(
-    frozen,
-    name = "RustCallContext",
-    module = "litellm.rust_bridge._native"
-)]
+#[pyclass(frozen, name = "RustCallContext", module = "litellm.rust_bridge._rust")]
 pub(crate) struct RustCallContext(CallContext);
 
 #[pyclass(
     frozen,
     get_all,
     name = "RustPriced",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct RustPriced {
     prompt_cost: f64,
@@ -77,7 +69,7 @@ pub(crate) struct RustPriced {
     frozen,
     get_all,
     name = "RustQuote",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct RustQuote {
     input: f64,

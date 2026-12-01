@@ -152,7 +152,7 @@ from litellm.litellm_core_utils.tool_fields import (
     tools_without_hosted_mcp,
 )
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
-from litellm.rust_bridge._native import ModelCostMap, RustRegistered
+from litellm.rust_bridge._rust import ModelCostMap, RustRegistered
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
 

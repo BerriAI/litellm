@@ -46,7 +46,7 @@ from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spe
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_request_model_access_groups
 from litellm.redis.stores._route import post_call_request
 from litellm.responses.streaming_iterator import spawn_logging_task
-from litellm.rust_bridge._native import RustSpendLog, RustSpendLogWriter, SpendCounters
+from litellm.rust_bridge._rust import RustSpendLog, RustSpendLogWriter, SpendCounters
 from litellm.rust_bridge.execution import Execution
 from litellm.types.proxy.auth.customer_hierarchy import (
     customer_budget_scopes_from_request,

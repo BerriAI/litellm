@@ -9,7 +9,7 @@ from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.caching.redis_cache import RedisCache
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject
 from litellm.redis.stores.connection import connect
-from litellm.rust_bridge._native import AuthCache, LocalSizes
+from litellm.rust_bridge._rust import AuthCache, LocalSizes
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
 
 from .auth_cache_double import FakeAuthCache

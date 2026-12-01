@@ -11,7 +11,7 @@ from typing import Final, TypeVar
 
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject, WriteBack
-from litellm.rust_bridge._native import LocalSizes, RedisClient
+from litellm.rust_bridge._rust import LocalSizes, RedisClient
 
 T = TypeVar("T")
 

@@ -11,7 +11,7 @@ from typing import Final
 
 import pytest
 
-from litellm.rust_bridge._native import RustInstalled, ModelCostMap, RustRejected
+from litellm.rust_bridge._rust import RustInstalled, ModelCostMap, RustRejected
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 
 

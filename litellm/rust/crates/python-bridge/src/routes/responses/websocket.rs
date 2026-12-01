@@ -104,7 +104,7 @@ mod tests {
         Python::attach(|py| {
             let locals = PyDict::new(py);
             locals
-                .set_item("rust", crate::native_module(py))
+                .set_item("rust", crate::rust_module(py))
                 .expect("module should enter Python locals");
             locals
                 .set_item("url", format!("ws://{address}"))

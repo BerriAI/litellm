@@ -156,7 +156,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.steps.prerouting import PreRoutingStrategies
     from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.utils import ModelInfo as ModelMapInfo
 
 # The PTU share teams and the team ceilings read so far.

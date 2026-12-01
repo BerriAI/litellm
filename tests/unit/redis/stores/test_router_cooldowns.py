@@ -19,7 +19,7 @@ from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.router_cooldowns import CooldownCacheValue, RouterCooldownStore
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
-from litellm.rust_bridge._native import RedisClient, RustRouterCooldowns
+from litellm.rust_bridge._rust import RedisClient, RustRouterCooldowns
 from litellm.rust_bridge.host import settings
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from tests.unit.caching.redis_batch_double import (

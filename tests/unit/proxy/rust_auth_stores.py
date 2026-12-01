@@ -24,7 +24,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     RustAccessGroupRepository,
     RustAgentIdentityRepository,
     RustAuditLogRepository,

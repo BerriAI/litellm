@@ -5,7 +5,7 @@ from typing import Protocol
 
 from litellm.caching.redis_batch import RustPending
 from litellm.redis.stores.router_cooldowns.types import ActiveCooldowns, CooldownCacheValue
-from litellm.rust_bridge._native import RedisClient, RustSend
+from litellm.rust_bridge._rust import RedisClient, RustSend
 
 
 class RouterCooldownsHandle(Protocol):

@@ -11,7 +11,7 @@ from typing import Final, TypeVar
 
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
 from litellm.router_python_host import PythonHost
-from litellm.rust_bridge._native import RedisClient
+from litellm.rust_bridge._rust import RedisClient
 from tests.unit.caching.redis_batch_double import fake_pending
 
 T = TypeVar("T")

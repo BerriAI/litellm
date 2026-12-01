@@ -184,7 +184,7 @@ from litellm.repositories.verification_token_repository import VerificationToken
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.router import Router
 from litellm.router_api import RegistryReader
-from litellm.rust_bridge._native import RateCard, RustDatabaseFailure
+from litellm.rust_bridge._rust import RateCard, RustDatabaseFailure
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget

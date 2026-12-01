@@ -59,7 +59,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGr
 from litellm.types.agents import AgentCaller
 from litellm.proxy.auth import auth_checks
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     RustDatabaseFailure,
     RustObjectPermissionRepository,
     RustTagRepository,

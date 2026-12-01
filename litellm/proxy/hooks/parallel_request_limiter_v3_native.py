@@ -83,7 +83,7 @@ if TYPE_CHECKING:
     )
     from litellm.proxy.utils import InternalUsageCache
     from litellm.redis.stores.rate_limits import RateLimitStore
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         ParallelRequestLimiter,
         ParallelRequestLimiterState,
         RequestRedis,
@@ -251,7 +251,7 @@ def _auth(data: Mapping[str, object]) -> UserAPIKeyAuth | None:
 
 
 def limiter_state(value: object) -> "ParallelRequestLimiterState | None":
-    from litellm.rust_bridge._native import ParallelRequestLimiterState
+    from litellm.rust_bridge._rust import ParallelRequestLimiterState
 
     return value if isinstance(value, ParallelRequestLimiterState) else None
 
@@ -1038,7 +1038,7 @@ def native_engine(
         NO_MAX_TOKENS_TPM_RESERVATION_FRACTION,
         RESPONSES_API_MIN_OUTPUT_TOKENS,
     )
-    from litellm.rust_bridge._native import ParallelRequestLimiter
+    from litellm.rust_bridge._rust import ParallelRequestLimiter
 
     return ParallelRequestLimiter(
         rate_limits._handle,  # pyright: ignore[reportPrivateUsage, reportArgumentType]  # both limiters share one store and memory tier

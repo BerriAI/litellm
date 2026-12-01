@@ -7,7 +7,7 @@ from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_key_object, get_team_object
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.management_helpers.apps import AppStore
-from litellm.rust_bridge._native import RustDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.proxy.management_endpoints.apps import AppFailure, AppResourceType
 
 

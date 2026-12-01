@@ -22,7 +22,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.rust_bridge._native import RedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation, refused_redis_client
 
 

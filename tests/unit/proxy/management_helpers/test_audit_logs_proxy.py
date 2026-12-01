@@ -54,7 +54,7 @@ from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames, UserAPIKe
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.rust_bridge._native import RustDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.utils import StandardAuditLogPayload
 from unittest.mock import AsyncMock, MagicMock, patch
 

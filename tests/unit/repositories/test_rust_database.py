@@ -5,7 +5,7 @@ import pytest
 from pydantic import BaseModel
 
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import RustDatabase
+from litellm.rust_bridge._rust import RustDatabase
 
 
 class _Repository:

@@ -20,7 +20,7 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.store_settings import RedisStoreSettings
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.router import Router
-from litellm.rust_bridge._native import RedisClient, SpendCounters
+from litellm.rust_bridge._rust import RedisClient, SpendCounters
 
 
 def native_budgets_enabled(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:

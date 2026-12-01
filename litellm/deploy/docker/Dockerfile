@@ -321,7 +321,7 @@ RUN find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
     test -f /opt/prisma/binaries/node_modules/prisma/build/index.js && \
     ls /opt/prisma/binaries/node_modules/@prisma/engines/query-engine-* >/dev/null && \
     python -c "from prisma.client import BINARY_PATHS; paths = list(BINARY_PATHS.query_engine.values()); assert paths and all(p.startswith('/opt/prisma/') for p in paths), paths" && \
-    python -c "from litellm.rust_bridge import _native" && \
+    python -c "from litellm.rust_bridge import _rust" && \
     python -c "import gateway.launch, litellm.runtime.backend.main"
 
 USER 65532:65532
@@ -339,7 +339,7 @@ RUN --mount=type=secret,id=cgr-token \
     HTTP_AUTH="basic:virtualapk.cgr.dev:user:$(cat /run/secrets/cgr-token)" \
     apk add --no-cache binutils
 RUN openssl-fips-test
-RUN grep -aq 'AWS-LC FIPS ' "$(python -c 'from litellm.rust_bridge import _native; print(_native.__file__)')" \
+RUN grep -aq 'AWS-LC FIPS ' "$(python -c 'from litellm.rust_bridge import _rust; print(_rust.__file__)')" \
     || { echo "the Rust bridge was built without its fips feature"; exit 1; }
 RUN python -c "from cryptography.hazmat.bindings._rust import openssl; assert openssl.is_fips_enabled(), openssl.openssl_version_text()"
 RUN for lib in "$(python -c 'import grpc._cython.cygrpc as m; print(m.__file__)')" \

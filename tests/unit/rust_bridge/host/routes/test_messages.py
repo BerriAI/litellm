@@ -44,8 +44,8 @@ from litellm.llms.custom_httpx.http_handler import (
     exclude_rsa_key_exchange_and_chacha20,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
 )
-from litellm.rust_bridge import _native
-from litellm.rust_bridge._native import StsFailure
+from litellm.rust_bridge import _rust
+from litellm.rust_bridge._rust import StsFailure
 from litellm.rust_bridge.host import callbacks_legacy_python
 from litellm.rust_bridge.host.routes import messages as messages_host
 from litellm.rust_bridge.host.routes.messages import response
@@ -527,7 +527,7 @@ def test_body_params_keep_a_call_param_and_an_unknown_key_out_of_the_body() -> N
 
 
 def test_the_rust_route_reads_the_params_the_python_handler_keeps() -> None:
-    assert frozenset(_native.messages_optional_params()) == anthropic_messages_optional_param_keys()
+    assert frozenset(_rust.messages_optional_params()) == anthropic_messages_optional_param_keys()
 
 
 def _marked(phase: str | None = None, *args: object) -> ValueError:

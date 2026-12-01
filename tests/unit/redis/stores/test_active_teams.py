@@ -7,7 +7,7 @@ import pytest
 from litellm.proxy.hooks.priority_class_share import MEMBER_SEPARATOR, team_member
 from litellm.redis.stores.active_teams import ActiveTeamStore
 from litellm.redis.stores.active_teams.handle import ActiveMemberRecord
-from litellm.rust_bridge._native import RedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 
 @dataclass(frozen=True, slots=True)

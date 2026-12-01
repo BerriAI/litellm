@@ -16,7 +16,7 @@ from litellm.redis.stores.rate_limits.types import (
     RateLimitScope,
     WindowCount,
 )
-from litellm.rust_bridge._native import RequestRedis, RustSend
+from litellm.rust_bridge._rust import RequestRedis, RustSend
 
 
 class RateLimitsHandle(Protocol):

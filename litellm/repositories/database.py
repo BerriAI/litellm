@@ -16,7 +16,7 @@ from litellm.proxy.db.native_database import (
     writer_token_rotation,
 )
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import DatabaseEndpoint, RustDatabase, RustDatabaseFailure
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDatabaseFailure
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient

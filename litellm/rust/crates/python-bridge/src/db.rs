@@ -125,7 +125,7 @@ pub(crate) struct RustDatabase {
 }
 
 pyo3::create_exception!(
-    _native,
+    _rust,
     RustDatabaseFailure,
     pyo3::exceptions::PyException,
     "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable and requeue_safe are the error's is_unavailable and is_requeue_safe."

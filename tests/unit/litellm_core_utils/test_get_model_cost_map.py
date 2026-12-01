@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     refetch_model_cost_map,
     registration_rows,
 )
-from litellm.rust_bridge._native import ModelCostMap, RustInstalled, RustRegistered
+from litellm.rust_bridge._rust import ModelCostMap, RustInstalled, RustRegistered
 from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key, runtime_model_cost_registrations
 
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"

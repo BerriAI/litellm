@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 
 from litellm.repositories import rust_database
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.rust_bridge._native import RustModelAccessGroupRepository
+from litellm.rust_bridge._rust import RustModelAccessGroupRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models  # noqa: F401  # used by quoted base-class subscripts

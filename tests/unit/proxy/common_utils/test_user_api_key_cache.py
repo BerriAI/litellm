@@ -14,7 +14,7 @@ from litellm.proxy._types import LiteLLM_TeamTableCachedObj, LiteLLM_UserTable, 
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.proxy.proxy_server import UserAPIKeyCacheTTLEnum
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject
-from litellm.rust_bridge._native import RedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.caching.redis_batch_double import FakeNatives, FakeRedisCache, fake_send
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 

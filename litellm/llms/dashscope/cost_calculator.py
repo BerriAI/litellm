@@ -19,7 +19,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     parse_completion_tokens_details,
     parse_prompt_tokens_details,
 )
-from litellm.rust_bridge._native import RustPrices
+from litellm.rust_bridge._rust import RustPrices
 from litellm.types.utils import CacheCreationTokenDetails, Usage
 from litellm.utils import get_model_info
 

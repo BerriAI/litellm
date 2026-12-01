@@ -26,7 +26,7 @@ from litellm.redis.stores.spend_counters import (
     team_window_counter,
     user_counter,
 )
-from litellm.rust_bridge._native import RedisClient, RedisStoreError, SpendCounters, SpendRead
+from litellm.rust_bridge._rust import RedisClient, RedisStoreError, SpendCounters, SpendRead
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
 
 from .spend_counters_double import FakeSpendCounters

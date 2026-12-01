@@ -5,7 +5,7 @@ from typing import Protocol
 
 from litellm.caching.redis_batch import RustPending
 from litellm.redis.stores.auth_cache.types import WriteBack
-from litellm.rust_bridge._native import AuthObject, LocalSizes, RedisClient, RequestRedis, RustSend
+from litellm.rust_bridge._rust import AuthObject, LocalSizes, RedisClient, RequestRedis, RustSend
 
 
 class TeamRoster(Protocol):

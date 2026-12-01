@@ -31,7 +31,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.rust_bridge._native import RustReceipt
+    from litellm.rust_bridge._rust import RustReceipt
 
 
 class MetadataUpdater(Protocol):

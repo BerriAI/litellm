@@ -5,7 +5,7 @@ from typing import Protocol
 
 from litellm.caching.redis_batch import RustPending
 from litellm.redis.stores.router_usage.types import CounterIncrement, UsageCounter
-from litellm.rust_bridge._native import RedisClient, RequestRedis, RustSend
+from litellm.rust_bridge._rust import RedisClient, RequestRedis, RustSend
 
 
 class DeclaredUsage(Protocol):

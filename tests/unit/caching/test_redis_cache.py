@@ -20,7 +20,7 @@ import litellm
 from litellm._service_logger import ServiceLogging
 from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError, RedisHealth
 from litellm.redis.store_settings import RedisBreakerSettings
-from litellm.rust_bridge._native import RedisBreaker
+from litellm.rust_bridge._rust import RedisBreaker
 
 
 @pytest.fixture

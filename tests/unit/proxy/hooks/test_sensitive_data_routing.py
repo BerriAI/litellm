@@ -29,7 +29,7 @@ from litellm.proxy.hooks.sensitive_data_routing import (
 from litellm.redis.stores.connection import RedisStores
 from litellm.redis.stores.sensitive_route_pins import SensitiveRoutePinStore
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
-from litellm.rust_bridge._native import RedisBreaker, RedisClient
+from litellm.rust_bridge._rust import RedisBreaker, RedisClient
 
 
 class MockInternalUsageCache:

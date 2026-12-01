@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from redis.asyncio.cluster import ClusterPipeline
 
     from litellm._service_logger import ServiceLogging
-    from litellm.rust_bridge._native import RedisBreaker, RustAdmission
+    from litellm.rust_bridge._rust import RedisBreaker, RustAdmission
 
     pipeline = Pipeline[bytes | str]
     cluster_pipeline = ClusterPipeline[bytes | str]
@@ -376,7 +376,7 @@ def redis_breaker_state_counts() -> Mapping[str, int]:
     """How many live Redis circuit breakers sit in each state, for the Prometheus services logger.
 
     Each Redis has one breaker, which every ``RedisCache`` and native client on it shares."""
-    from litellm.rust_bridge._native import redis_breaker_states
+    from litellm.rust_bridge._rust import redis_breaker_states
 
     return MappingProxyType(dict(Counter(redis_breaker_states())))
 
@@ -657,7 +657,7 @@ class RedisCache(BaseCache):
         except Exception:
             pass
 
-        from litellm.rust_bridge._native import RedisBreaker
+        from litellm.rust_bridge._rust import RedisBreaker
 
         store_kwargs: Final = MappingProxyType(merge_redis_kwargs(redis_kwargs))
         breaker_config: Final = breaker_settings()

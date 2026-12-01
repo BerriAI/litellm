@@ -11,7 +11,7 @@ from typing import Final, NoReturn, TypeVar
 
 from pydantic import BaseModel
 
-from litellm.rust_bridge._native import RustDatabase
+from litellm.rust_bridge._rust import RustDatabase
 
 RepositoryT = TypeVar("RepositoryT")
 ModelT = TypeVar("ModelT", bound=BaseModel)

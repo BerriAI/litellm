@@ -16,7 +16,7 @@ from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec, CacheVal
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject
 from litellm.redis.stores.auth_cache.handle import TeamRoster
 from litellm.redis.stores.connection import connect
-from litellm.rust_bridge._native import RedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 T = TypeVar("T", bound=BaseModel)
 

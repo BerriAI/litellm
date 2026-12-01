@@ -8,7 +8,7 @@ from typing import Final
 
 from litellm.litellm_core_utils.core_helpers import finite_reported_cost
 from litellm.litellm_core_utils.llm_cost_calc.utils import call_context
-from litellm.rust_bridge._native import RustPrices
+from litellm.rust_bridge._rust import RustPrices
 from litellm.types.utils import Usage
 from litellm.utils import get_model_info
 

@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from litellm.rust_bridge._native import ClickHouseSpendConfig, RustClickHouseSpendStorage
+from litellm.rust_bridge._rust import ClickHouseSpendConfig, RustClickHouseSpendStorage
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec
 
 pytestmark = pytest.mark.requires_rust_extension
