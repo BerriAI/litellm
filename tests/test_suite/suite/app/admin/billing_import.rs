@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::{SignedDuration, Timestamp};
 use litellm_app::UlidGen;
 use litellm_app::admin::billing_import::{
-    BillingImport, BillingImportError, ImportItemStatus, ImportedOperation,
+    BillingImport, BillingImportError, ImportItemStatus, ImportedOperation, ImportedScope,
 };
 use litellm_app::admin::failure::AdminFailure;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
@@ -20,7 +20,7 @@ use litellm_domain::ids::{
     ApiKeyId, DeploymentId, EventId, InstanceId, ModelGroupId, OperationId, OrgId, RequestId,
     TeamId, UserId,
 };
-use litellm_domain::limits::ScopeKind;
+use litellm_domain::limits::{LimitScope, ScopeKind};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::Usage;
@@ -28,7 +28,7 @@ use litellm_domain::usage::detail::UsageDetail;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
-use litellm_ports::billing::BillingRepo;
+use litellm_ports::billing::{BillingRepo, BudgetScope};
 use litellm_ports::tenancy::Actor;
 use rust_decimal::Decimal;
 use ulid::Ulid;
@@ -138,6 +138,7 @@ fn record(l: &Ledger, at: Timestamp, input: u64) -> ImportedOperation {
         end_user: None,
         membership: None,
         tags: Vec::new(),
+        extra_scopes: Vec::new(),
         resource_kind: "model_group".to_owned(),
         resource_id: l.group.ulid(),
         deployment: None,
@@ -359,6 +360,11 @@ async fn imported_events_update_accounts_and_rollups_consistently() {
             vec![
                 l.budget(ScopeKind::Team, monthly("100")),
                 l.budget(ScopeKind::Key, monthly("100")),
+                BudgetScope {
+                    scope: LimitScope::owner(ScopeKind::ModelGroup, l.group.to_string()),
+                    budget: monthly("100"),
+                    policy_version: 1,
+                },
             ],
             "1.00",
         );
@@ -386,6 +392,10 @@ async fn imported_events_update_accounts_and_rollups_consistently() {
         let team = l.scope(ScopeKind::Team).id;
         let key = l.scope(ScopeKind::Key).id;
         let rollups_before = rollups(l).await;
+        let group = l.group.to_string();
+        let group_before = l.accounts(ScopeKind::ModelGroup, &group).await;
+        assert_eq!(group_before.len(), 1);
+        assert_eq!(group_before[0].2, template.amount.amount());
         let team_before = l.accounts(ScopeKind::Team, &team).await;
         let key_before = l.accounts(ScopeKind::Key, &key).await;
         assert_eq!(team_before.len(), 1);
@@ -394,6 +404,10 @@ async fn imported_events_update_accounts_and_rollups_consistently() {
         // The same operation again, as an import: every figure doubles, nothing else moves.
         let mut imported = template.clone();
         imported.period_anchor = ts_from_micros(anchor).unwrap();
+        imported.extra_scopes = vec![ImportedScope {
+            kind: "model_group".to_owned(),
+            id: group.clone(),
+        }];
         assert_eq!(
             rig.statuses(&[imported]).await,
             vec![ImportItemStatus::Imported]
@@ -416,6 +430,11 @@ async fn imported_events_update_accounts_and_rollups_consistently() {
             assert_eq!(after[0].1, before[0].1, "{kind} reserved");
             assert_eq!(after[0].2, before[0].2 * dec("2"), "{kind} settled");
         }
+        // The model-group account ends where a second settlement would have put it.
+        let group_after = l.accounts(ScopeKind::ModelGroup, &group).await;
+        assert_eq!(group_after.len(), 1);
+        assert_eq!(group_after[0].1, group_before[0].1, "reserved");
+        assert_eq!(group_after[0].2, group_before[0].2 * dec("2"), "settled");
         // An owner without an account then has none now: an import never creates one.
         let org = l.scope(ScopeKind::Org).id;
         assert!(l.accounts(ScopeKind::Org, &org).await.is_empty());
@@ -665,6 +684,7 @@ pub(crate) fn contract_record(org: OrgId, team: TeamId, price: PriceVersion) -> 
         end_user: None,
         membership: None,
         tags: Vec::new(),
+        extra_scopes: Vec::new(),
         resource_kind: "model_group".to_owned(),
         resource_id: group.ulid(),
         deployment: None,
@@ -727,7 +747,8 @@ async fn an_imported_record_writes_its_usage_outbox_event_once() {
         rig.statuses(&[item.clone(), item.clone()]).await;
         let rows = sqlx::query!(
             r#"SELECT event_id, metadata->>'operation_id' AS "operation_id!",
-                      metadata->>'status' AS "status!"
+                      metadata->>'status' AS "status!",
+                      metadata->>'imported' AS "imported!"
                  FROM event_outbox WHERE kind = 'usage'"#
         )
         .fetch_all(&l.pool)
@@ -737,6 +758,52 @@ async fn an_imported_record_writes_its_usage_outbox_event_once() {
         assert_eq!(rows[0].event_id, to_uuid(item.event_id.ulid()));
         assert_eq!(rows[0].operation_id, item.operation_id.to_string());
         assert_eq!(rows[0].status, "settled");
+        assert_eq!(
+            rows[0].imported, "true",
+            "the marker names an imported delivery"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_charged_scope_that_does_not_exist_or_is_not_allowed_is_refused() {
+    bounded(async {
+        let rig = Rig::open("billing_import_scopes", true).await;
+        let l = &rig.l;
+        let at = Timestamp::now();
+        let with_scope = |kind: &str, id: String| {
+            let mut item = record(l, at, 1000);
+            item.extra_scopes = vec![ImportedScope {
+                kind: kind.to_owned(),
+                id,
+            }];
+            item
+        };
+        let batch = [
+            with_scope("model_group", Ulid::new().to_string()),
+            with_scope("mcp_server", Ulid::new().to_string()),
+            with_scope("shadow_eval_job", Ulid::new().to_string()),
+            with_scope("agent_session", format!("{}:{}", l.tenant.org, Ulid::new())),
+            with_scope("team", l.tenant.team.to_string()),
+        ];
+        let refused = |reason: &str| ImportItemStatus::Refused(reason.to_owned());
+        let missing = refused("a charged scope does not exist");
+        assert_eq!(
+            rig.statuses(&batch).await,
+            vec![
+                missing.clone(),
+                missing.clone(),
+                missing.clone(),
+                missing,
+                refused(
+                    "an extra scope is not a model_group, mcp_server, agent_session or shadow_eval_job"
+                ),
+            ]
+        );
+        assert_eq!(operations(l).await, 0);
+        assert_eq!(l.count(Table::Rollups).await, 0);
         rig.close().await;
     })
     .await;

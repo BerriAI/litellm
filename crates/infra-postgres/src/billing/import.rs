@@ -15,7 +15,7 @@ use litellm_domain::limits::{BudgetPeriod, period_start};
 use litellm_domain::resource::{ResourceKind, ResourceRef};
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_ports::billing_import::{
-    BillingImportRepo, ImportConflict, ImportError, ImportOutcome, ImportedOperation,
+    BillingImportRepo, ImportConflict, ImportError, ImportOutcome, ImportedOperation, ImportedScope,
 };
 use litellm_ports::tenancy::AuditEntry;
 use rust_decimal::Decimal;
@@ -213,6 +213,10 @@ fn owner_scopes(item: &ImportedOperation) -> (Vec<String>, Vec<String>) {
         kinds.push("tag");
         ids.push(tag.id.to_string());
     }
+    for scope in &item.extra_scopes {
+        kinds.push(scope.kind.as_str());
+        ids.push(scope.id.clone());
+    }
     (kinds.into_iter().map(str::to_owned).collect(), ids)
 }
 
@@ -289,6 +293,7 @@ async fn write(
         return Ok(outcome);
     }
     require_partition(tx, item).await?;
+    require_scopes(tx, item).await?;
     insert_operation(tx, item).await?;
     insert_spend_event(tx, item).await?;
     let charge = item
@@ -747,6 +752,8 @@ async fn insert_usage_event(
         agent_target_id: None,
         agent_billing_id: None,
         controls: None,
+        // The row keeps the original `event_id`, the id the pre-restore delivery used.
+        imported: true,
     };
     let metadata = serde_json::to_value(&event).map_err(failure)?;
     sqlx::query!(
@@ -761,4 +768,76 @@ async fn insert_usage_event(
     .await
     .map_err(write_failure)?;
     Ok(())
+}
+
+/// Every extra scope names a row this database has: a record naming one that does not exist is
+/// refused, so no account is charged for a scope nobody can see.
+async fn require_scopes(
+    tx: &mut Transaction<'static, Postgres>,
+    item: &ImportedOperation,
+) -> Result<(), ImportError> {
+    for scope in &item.extra_scopes {
+        if !scope_exists(tx, item, scope).await? {
+            return Err(ImportError::Rejected("a charged scope does not exist"));
+        }
+    }
+    Ok(())
+}
+
+async fn scope_exists(
+    tx: &mut Transaction<'static, Postgres>,
+    item: &ImportedOperation,
+    scope: &ImportedScope,
+) -> Result<bool, ImportError> {
+    let ulid = |text: &str| text.parse::<ulid::Ulid>().ok().map(to_uuid);
+    let exists = match scope.kind.as_str() {
+        "model_group" => match ulid(&scope.id) {
+            Some(id) => sqlx::query_scalar!(
+                r#"SELECT EXISTS (SELECT 1 FROM model_groups WHERE id = $1) AS "e!""#,
+                id
+            )
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(failure)?,
+            None => false,
+        },
+        "mcp_server" => match ulid(&scope.id) {
+            Some(id) => sqlx::query_scalar!(
+                r#"SELECT EXISTS (SELECT 1 FROM mcp_servers WHERE id = $1) AS "e!""#,
+                id
+            )
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(failure)?,
+            None => false,
+        },
+        "shadow_eval_job" => match ulid(&scope.id) {
+            Some(id) => sqlx::query_scalar!(
+                r#"SELECT EXISTS (SELECT 1 FROM shadow_eval_jobs WHERE id = $1) AS "e!""#,
+                id
+            )
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(failure)?,
+            None => false,
+        },
+        // `<org>:<session>`: the organization is the record's own.
+        "agent_session" => match scope
+            .id
+            .split_once(':')
+            .filter(|(org, _)| *org == item.org.to_string())
+            .and_then(|(_, session)| ulid(session))
+        {
+            Some(id) => sqlx::query_scalar!(
+                r#"SELECT EXISTS (SELECT 1 FROM harness_sessions WHERE id = $1) AS "e!""#,
+                id
+            )
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(failure)?,
+            None => false,
+        },
+        _ => false,
+    };
+    Ok(exists)
 }

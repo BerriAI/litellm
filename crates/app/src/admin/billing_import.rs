@@ -16,8 +16,8 @@ use litellm_domain::billing::{
 use litellm_domain::ids::{EventId, OperationId};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceKind;
-pub use litellm_ports::billing_import::ImportedOperation;
 use litellm_ports::billing_import::{BillingImportRepo, ImportError, ImportOutcome};
+pub use litellm_ports::billing_import::{EXTRA_SCOPE_KINDS, ImportedOperation, ImportedScope};
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{
     IdemOutcome, IdempotencyKey, IdempotencyLedger, RequiredPolicy, principal_id,
@@ -222,6 +222,15 @@ fn validate(item: &ImportedOperation) -> Result<(), &'static str> {
     item.resource_kind
         .parse::<ResourceKind>()
         .map_err(|_| "resource_kind is not a resource kind")?;
+    if item
+        .extra_scopes
+        .iter()
+        .any(|scope| !EXTRA_SCOPE_KINDS.contains(&scope.kind.as_str()) || scope.id.is_empty())
+    {
+        return Err(
+            "an extra scope is not a model_group, mcp_server, agent_session or shadow_eval_job",
+        );
+    }
     let basis = item
         .settlement_basis
         .as_deref()
