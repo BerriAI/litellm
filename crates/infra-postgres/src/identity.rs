@@ -1121,7 +1121,7 @@ impl IdentityRepo for PgIdentityRepo {
 }
 
 /// Every role row of `user`: the platform role and each membership with its organization.
-async fn user_grants(
+pub(crate) async fn user_grants(
     conn: &mut PgConnection,
     user: Uuid,
 ) -> Result<Vec<(RoleGrant, Option<OrgId>)>, IdentityRepoError> {

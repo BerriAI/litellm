@@ -332,12 +332,15 @@ fn failure_text(error: &McpCallError) -> String {
         McpCallError::Cancelled => "error: cancelled".to_owned(),
         McpCallError::InvalidParams(_) => "error: the arguments are not allowed".to_owned(),
         McpCallError::Admission(_) => "error: the call was not admitted".to_owned(),
+        McpCallError::PolicyDenied | McpCallError::ApprovalRequired => {
+            "error: the tool is not allowed".to_owned()
+        }
         McpCallError::Unauthorized { .. } | McpCallError::SetupRequired { .. } => {
             "error: the tool needs authorization".to_owned()
         }
-        McpCallError::ServerUnavailable(_) | McpCallError::Internal => {
-            "error: the tool is unavailable".to_owned()
-        }
+        McpCallError::ServerUnavailable(_)
+        | McpCallError::PolicyUnavailable
+        | McpCallError::Internal => "error: the tool is unavailable".to_owned(),
     }
 }
 
@@ -372,6 +375,7 @@ async fn run_call<I: ToolInvoker>(
         meta: None,
         source: CallSource::Bridge,
         tags: Vec::new(),
+        resume: None,
         end_user: no_identities(),
     };
     match invoker

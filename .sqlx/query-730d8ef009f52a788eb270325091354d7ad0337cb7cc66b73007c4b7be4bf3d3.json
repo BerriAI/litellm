@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.id, g.mcp_server_id, g.mcp_toolset_id, g.access_group_id,\n                  g.org_id, g.team_id, g.project_id,\n                  COALESCE(g.org_id, t.org_id, p.org_id) AS \"grantee_org!\",\n                  COALESCE(s.owner_org, ts.owner_org, ag.owner_org) AS resource_owner\n             FROM grants g\n             LEFT JOIN teams t ON t.id = g.team_id\n             LEFT JOIN projects p ON p.id = g.project_id\n             LEFT JOIN mcp_servers s ON s.id = g.mcp_server_id\n             LEFT JOIN mcp_toolsets ts ON ts.id = g.mcp_toolset_id\n             LEFT JOIN access_groups ag ON ag.id = g.access_group_id\n            WHERE (g.mcp_server_id IS NOT NULL OR g.mcp_toolset_id IS NOT NULL\n                   OR g.access_group_id IS NOT NULL)\n              AND ($1::uuid IS NULL OR g.id = $1)\n              AND ($2::uuid IS NULL OR g.mcp_server_id = $2)\n              AND ($3::uuid IS NULL OR g.mcp_toolset_id = $3)\n              AND ($4::uuid IS NULL OR g.access_group_id = $4)\n              AND ($5::uuid IS NULL OR COALESCE(g.org_id, t.org_id, p.org_id) = $5)\n            ORDER BY g.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "mcp_server_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "mcp_toolset_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "access_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "grantee_org!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
+        "name": "resource_owner",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "730d8ef009f52a788eb270325091354d7ad0337cb7cc66b73007c4b7be4bf3d3"
+}

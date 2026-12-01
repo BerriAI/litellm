@@ -102,6 +102,13 @@ pub struct SessionSummary {
     pub instance_ids: Vec<InstanceId>,
 }
 
+/// A listed session with its whole id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentifiedSession {
+    pub sid: SessionId,
+    pub summary: SessionSummary,
+}
+
 /// Session records in Redis. Atomicity exists only inside one session (`claim_stream`, `create`,
 /// `lease_in_flight`, `terminate`); the owner and organization indexes are advisory, so
 /// `enforce_cap` is best effort and may be overshot by concurrent `initialize` calls.
@@ -178,6 +185,15 @@ pub trait McpSessionStore: Send + Sync {
         limit: usize,
     ) -> impl Future<Output = Result<Page<SessionSummary>, McpStoreError>> + Send;
 
+    /// The same listing with the whole session id of each entry, for the management plane only:
+    /// a full id is a bearer handle of the session, so it never reaches an ordinary caller.
+    fn list_identified_by_org(
+        &self,
+        org: OrgId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Page<IdentifiedSession>, McpStoreError>> + Send;
+
     /// Atomic within the session's hash tag: bumps the stream epoch, takes ownership and returns
     /// the previous owner. Publishes nothing; the caller sends `InstanceMsg::Revoke`.
     fn claim_stream(
@@ -227,6 +243,17 @@ pub enum ReplayError {
 pub type ReplayStream =
     Pin<Box<dyn Stream<Item = Result<(EventId, ServerEvent), ReplayError>> + Send>>;
 
+/// The verified sender of a message forwarded to the holder of a legacy SSE stream: the owner
+/// fingerprint (which includes the route scope), the principal reference and the permission
+/// generation the receiving instance resolved for it. The holder accepts the message only when all
+/// three still equal those of the stream it holds. No credential is part of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacySender {
+    pub owner: OwnerFp,
+    pub principal_ref: String,
+    pub generation: u64,
+}
+
 /// A message between gateway instances.
 #[derive(Clone, PartialEq)]
 pub enum InstanceMsg {
@@ -240,6 +267,13 @@ pub enum InstanceMsg {
         rpc_id: String,
         body: Value,
     },
+    /// A message of a legacy SSE client that landed on an instance other than the one holding its
+    /// stream.
+    LegacyMessage {
+        sid: SessionId,
+        sender: LegacySender,
+        body: Value,
+    },
 }
 
 impl fmt::Debug for InstanceMsg {
@@ -251,6 +285,7 @@ impl fmt::Debug for InstanceMsg {
                 .field("epoch", epoch)
                 .finish_non_exhaustive(),
             InstanceMsg::ClientResponse { .. } => f.write_str("ClientResponse"),
+            InstanceMsg::LegacyMessage { .. } => f.write_str("LegacyMessage"),
         }
     }
 }
@@ -293,6 +328,49 @@ pub trait McpEventBus: Send + Sync {
         &self,
         instance: &InstanceId,
     ) -> impl Future<Output = Result<InstanceStream, McpStoreError>> + Send;
+}
+
+/// Why a legacy SSE message could not be relayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RelayError {
+    /// No live session of that owner has a holder: unknown, ended or someone else's.
+    #[error("no holder for the session")]
+    NotHeld,
+    #[error("the relay is unavailable")]
+    Unavailable,
+}
+
+/// The cross-instance side of the legacy SSE transport (design §8.10.5): the instance that holds a
+/// client's SSE stream records itself as the holder, and a message that lands elsewhere is passed
+/// to it. Only the session id and the message body travel; no credential does.
+pub trait LegacyRelay: Send + Sync + fmt::Debug {
+    /// Records this instance as the holder of a new session.
+    fn register<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        origin: &'a litellm_domain::mcp::session::SessionOrigin,
+    ) -> BoxFuture<'a, Result<(), RelayError>>;
+
+    /// Keeps the record alive while the stream is open; `NotHeld` when it is gone.
+    fn keep_alive<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, Result<(), RelayError>>;
+
+    fn forget<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, ()>;
+
+    /// Passes `body` to the holder of the session of `sender`. A session of another owner, or one
+    /// opened under another principal or permission generation, is `NotHeld`, exactly like an
+    /// unknown one.
+    fn forward<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        sender: &'a LegacySender,
+        body: Value,
+    ) -> BoxFuture<'a, Result<(), RelayError>>;
+}
+
+/// Tells the instance that holds the streams of a session to close them now, used when an
+/// administrator terminates the session.
+pub trait SessionRevoker: Send + Sync {
+    fn revoke<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, ()>;
 }
 
 /// Per-request context of an upstream call.
@@ -431,6 +509,15 @@ pub trait UpstreamConnector: Send + Sync {
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>>;
 }
 
+/// What a resumed 2026-07-28 `tools/call` carries to the upstream: the upstream's own
+/// `requestState` (only ever the one the gateway sealed and opened again) and the answers the
+/// downstream client gave to the inputs the upstream asked for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolResume {
+    pub request_state: Option<String>,
+    pub input_responses: Option<Value>,
+}
+
 pub trait UpstreamClient: Send + Sync {
     /// The upstream session id to store in the gateway session, when the transport has one.
     fn session_id(&self) -> Option<String>;
@@ -445,6 +532,7 @@ pub trait UpstreamClient: Send + Sync {
         &'a self,
         name: &'a str,
         arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>>;
 
@@ -1248,4 +1336,190 @@ pub trait McpSettingsRepo: Send + Sync {
         value: &Value,
         expected: Option<u64>,
     ) -> impl Future<Output = Result<StoredMcpSettings, McpSettingsRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ServerRepoError {
+    #[error("the server does not exist")]
+    NotFound,
+    #[error("a live server with this name already exists in the same owner scope")]
+    NameTaken,
+    #[error("another live server already uses this short prefix")]
+    PrefixTaken,
+    #[error("the server changed since it was read")]
+    VersionConflict,
+    #[error("the server is not waiting for a decision")]
+    NotReviewable,
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Management of server rows (design §8.10.15). Every write bumps the revision of the owner scope
+/// and writes its audit entry in the same transaction.
+pub trait McpServerRepo: Send + Sync {
+    fn get(
+        &self,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<Option<crate::config::McpServerRow>, ServerRepoError>> + Send;
+
+    /// The organization a live team belongs to.
+    fn team_org(
+        &self,
+        team: litellm_domain::ids::TeamId,
+    ) -> impl Future<Output = Result<Option<OrgId>, ServerRepoError>> + Send;
+
+    /// The live servers of one owner scope (`None`: the global scope), every approval status.
+    fn list(
+        &self,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<crate::config::McpServerRow>, ServerRepoError>> + Send;
+
+    /// Inserts a server. A definition that is `pending_review` records `created_by` as submitter.
+    /// `client` is linked to the new server and `idempotency` recorded in the same transaction;
+    /// when the key made a server before, that server's id is returned and nothing is written.
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+        def: &McpServerDef,
+        created_by: UserId,
+        client: Option<&crate::mcp_server_ops::DraftOAuthClient>,
+        idempotency: Option<&crate::idempotency::IdempotencyKey>,
+    ) -> impl Future<Output = Result<McpServerId, ServerRepoError>> + Send;
+
+    /// Writes the mutable part of the definition (alias, short prefix, url, protocol, auth, static
+    /// and forwarded headers, visibility, network exposure) when the stored version is
+    /// `expected`, and raises the version and the config version.
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+        def: &McpServerDef,
+        expected_version: u64,
+        updated_by: UserId,
+    ) -> impl Future<Output = Result<crate::config::McpServerRow, ServerRepoError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<(), ServerRepoError>> + Send;
+
+    /// Decides a submission: `approve` makes it `active` (from `pending_review` or `rejected`) and
+    /// raises the config version, rejecting needs `pending_review`.
+    fn review(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+        reviewer: UserId,
+        approve: bool,
+        notes: Option<&str>,
+    ) -> impl Future<Output = Result<crate::config::McpServerRow, ServerRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ToolsetRepoError {
+    #[error("the toolset does not exist")]
+    NotFound,
+    #[error("a toolset with this name already exists in the same owner scope")]
+    NameTaken,
+    #[error("the toolset changed since it was read")]
+    VersionConflict,
+    #[error("a listed server does not exist or is not visible to the toolset")]
+    UnknownServer,
+    #[error("the toolset is still granted")]
+    InUse,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Management of toolsets (design §8.10.7). A write bumps the revision of the owner scope and
+/// writes its audit entry in the same transaction.
+pub trait McpToolsetRepo: Send + Sync {
+    fn get(
+        &self,
+        id: litellm_domain::ids::McpToolsetId,
+    ) -> impl Future<Output = Result<Option<crate::config::McpToolsetRow>, ToolsetRepoError>> + Send;
+
+    fn list(
+        &self,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<crate::config::McpToolsetRow>, ToolsetRepoError>> + Send;
+
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::McpToolsetId,
+        owner: Option<OrgId>,
+        name: &str,
+        tools: &litellm_domain::mcp::permission::ToolsetDef,
+    ) -> impl Future<Output = Result<(), ToolsetRepoError>> + Send;
+
+    fn replace_tools(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::McpToolsetId,
+        expected_version: u64,
+        tools: &litellm_domain::mcp::permission::ToolsetDef,
+    ) -> impl Future<Output = Result<crate::config::McpToolsetRow, ToolsetRepoError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::McpToolsetId,
+    ) -> impl Future<Output = Result<(), ToolsetRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("directory error: {0}")]
+pub struct DirectoryError(pub String);
+
+/// The roles users hold now, as `authz::owner_reach` takes them (every role row with the
+/// organization of its membership, `None` for a platform role), read from the database and never
+/// from a request. A user that does not exist has no entry.
+/// The role rows of each user, with the organization of each membership.
+pub type HeldRoles = BTreeMap<UserId, Vec<(litellm_domain::authz::RoleGrant, Option<OrgId>)>>;
+
+pub trait UserRoles: Send + Sync {
+    fn held(
+        &self,
+        users: &[UserId],
+    ) -> impl Future<Output = Result<HeldRoles, DirectoryError>> + Send;
+}
+
+/// What the public registry shows of one server: the name and the description, nothing that
+/// reaches the upstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicServer {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// The active, undeleted global servers marked `public_listing` whose network exposure is
+/// `public`, ordered by name.
+pub trait PublicServers: Send + Sync {
+    fn list(&self) -> impl Future<Output = Result<Vec<PublicServer>, DirectoryError>> + Send;
+}
+
+/// The OAuth client a server's authorization code flow runs as, the one `mcp_servers.oauth_client_id`
+/// names: where the user authorizes, the client id, and the credential row holding the client
+/// secret (absent for a public client).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamOAuthClient {
+    pub issuer: url::Url,
+    pub client_id: String,
+    pub credential_id: Option<litellm_domain::ids::CredentialId>,
+    pub redirect_uris: Vec<String>,
+}
+
+/// Reads the registered upstream OAuth client of a server.
+pub trait UpstreamOAuthClients: Send + Sync {
+    /// The client of `server`; `None` when the server has none registered or it expired, in which
+    /// case no user can have authorized yet.
+    fn for_server(
+        &self,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Option<UpstreamOAuthClient>, UserCredentialError>> + Send;
 }

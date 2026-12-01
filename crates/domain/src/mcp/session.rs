@@ -141,6 +141,25 @@ impl fmt::Debug for SessionMeta {
     }
 }
 
+/// Who is calling, placed in the request extensions by the authentication middleware of the
+/// downstream transport and read by the ownership layer and the session manager.
+#[derive(Clone)]
+pub struct SessionOrigin {
+    pub owner_fp: OwnerFp,
+    pub principal_ref: String,
+    pub config_generation: u64,
+    pub scope: RouteScope,
+    pub meta: SessionMeta,
+}
+
+impl fmt::Debug for SessionOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionOrigin")
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct McpSessionRecord {
     pub owner_fp: OwnerFp,
