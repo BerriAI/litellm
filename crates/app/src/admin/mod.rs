@@ -40,3 +40,16 @@ pub mod tenancy;
 pub mod users;
 
 pub use litellm_ports::tenancy::Actor;
+
+/// The port types the management routes build their requests from and read their replies as, so
+/// the HTTP layer names them through the use cases and not through the ports.
+pub mod types {
+    pub use litellm_ports::config::Grantee;
+    pub use litellm_ports::tenancy::{
+        AccessGroupMember, AccessGroupRow, BulkFailure, CascadeEffects, CascadeMode,
+        EndUserAdminRow, GrantFilter, GrantRow, LimitSource, LimitTarget, MemberRow, NewGrant,
+        NewMembership, NewServiceAccount, NewTag, NewUser, OrgPatch, OrgRow, ProjectPatch,
+        ProjectRow, ServiceAccountPatch, ServiceAccountRow, TagCleanup, TagRow, TeamDetail,
+        TeamPatch, TeamRow, TemplateRow, TenancyError, UserFilter, UserPatch, UserRow,
+    };
+}

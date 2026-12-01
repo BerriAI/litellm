@@ -663,7 +663,7 @@ async fn project_and_member_lists_are_scoped_in_sql() {
             .await
             .unwrap();
     }
-    let members = rig.admin.list_members(&boss, None, None, 50).await.unwrap();
+    let members = rig.admin.list_members(&boss, None, None, None, 50).await.unwrap();
     assert_eq!(members.iter().map(|m| m.user).collect::<Vec<_>>(), [a]);
     let plain = actor(
         user(&rig, "plain@example.test").await,
@@ -672,14 +672,14 @@ async fn project_and_member_lists_are_scoped_in_sql() {
     );
     assert!(
         rig.admin
-            .list_members(&plain, None, None, 50)
+            .list_members(&plain, None, None, None, 50)
             .await
             .unwrap()
             .is_empty()
     );
     let one_team = rig
         .admin
-        .list_members(&rig.root, Some(rig.team_b), None, 50)
+        .list_members(&rig.root, None, Some(rig.team_b), None, 50)
         .await
         .unwrap();
     assert_eq!(one_team.iter().map(|m| m.user).collect::<Vec<_>>(), [b]);

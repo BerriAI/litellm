@@ -5,10 +5,12 @@
 //! for writes that grant or touch a role also checks the role ceiling against the same
 //! `Target` (roadmap P10 carry (2)). Input is validated before anything is stored.
 
+use std::collections::BTreeSet;
+
 use litellm_domain::admission::tags::validate_tag_name;
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, Role, Target, authorize, may_manage_member,
-    role_ceiling_allows,
+    Action, AdminResource, Caller, Decision, Role, RoleGrant, RoleScope, Subject, Target, authorize,
+    may_manage_member, role_ceiling_allows,
 };
 use litellm_domain::ids::{
     EventId, GrantId, MembershipId, OrgId, ProjectId, ServiceAccountId, TagId, TeamId, UserId,
@@ -23,7 +25,8 @@ use litellm_ports::license::LicenseRepo;
 use litellm_ports::license::LimitContext;
 pub use litellm_ports::tenancy::TeamRow as ListedTeam;
 use litellm_ports::tenancy::{
-    Actor, AuditActorKind, AuditEntry, LimitTarget, MemberRow, NewGrant, NewMembership, NewOrg,
+    Actor, AuditActorKind, AuditEntry, CascadeEffects, CascadeMode, LimitTarget, MemberRow, NewGrant,
+    NewMembership, NewOrg,
     NewProject, NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, OrgRow, ProjectPatch,
     ProjectRow, TeamDetail, TeamJoinRepo, TeamPatch, TeamRow, TenancyAdminRepo, TenancyError,
     TenancyReadRepo, TenancyRepo,
@@ -790,17 +793,21 @@ where
         self.admin.list_projects(&scope, after, limit).await
     }
 
-    /// The memberships the caller may list (`memberships:read`), optionally of one team.
+    /// The memberships the caller may list (`memberships:read`), optionally of one organization
+    /// or team.
     pub async fn list_members(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         team: Option<TeamId>,
         after: Option<MembershipId>,
         limit: u32,
     ) -> Result<Vec<MemberRow>, TenancyError> {
         let scope =
             litellm_domain::admin::visible_scope(&actor.subject, AdminResource::Memberships);
-        self.admin.list_members(&scope, team, after, limit).await
+        self.admin
+            .list_members(&scope, org, team, after, limit)
+            .await
     }
 
     /// The target of `r` from its rows when the caller may read `resource` there; anything else,
@@ -835,59 +842,146 @@ where
         let scope = litellm_domain::admin::visible_scope(&actor.subject, AdminResource::Teams);
         self.admin.list_teams(&scope, deleted, after, limit).await
     }
-}
 
-/// What the HTTP layer needs from team listing and joining.
-pub trait TeamFlows: Send + Sync + 'static {
-    fn list_teams(
+    pub async fn create_org(&self, actor: &Actor, name: String) -> Result<OrgId, TenancyError> {
+        self.tenancy.create_org(actor, NewOrg { name }).await
+    }
+
+    pub async fn create_team(
         &self,
         actor: &Actor,
-        deleted: bool,
-        after: Option<(String, TeamId)>,
-        limit: u32,
-    ) -> impl std::future::Future<Output = Result<Vec<TeamRow>, TenancyError>> + Send;
+        org: OrgId,
+        name: String,
+    ) -> Result<TeamId, TenancyError> {
+        self.tenancy.create_team(actor, NewTeam { org, name }).await
+    }
 
-    fn list_joinable_teams(
-        &self,
-        actor: &Actor,
-        after: Option<(String, TeamId)>,
-        limit: u32,
-    ) -> impl std::future::Future<Output = Result<Vec<TeamRow>, TenancyError>> + Send;
-
-    fn join_team(
+    pub async fn create_project(
         &self,
         actor: &Actor,
         team: TeamId,
-    ) -> impl std::future::Future<Output = Result<MembershipId, TenancyError>> + Send;
+        name: String,
+    ) -> Result<ProjectId, TenancyError> {
+        self.tenancy
+            .create_project(actor, NewProject { team, name })
+            .await
+    }
+
+    pub async fn delete_org(
+        &self,
+        actor: &Actor,
+        id: OrgId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        self.tenancy.delete_org(actor, id).await
+    }
+
+    pub async fn delete_team(
+        &self,
+        actor: &Actor,
+        id: TeamId,
+        mode: CascadeMode,
+    ) -> Result<CascadeEffects, TenancyError> {
+        self.tenancy.delete_team(actor, id, mode).await
+    }
+
+    pub async fn add_membership(
+        &self,
+        actor: &Actor,
+        membership: NewMembership,
+    ) -> Result<MembershipId, TenancyError> {
+        self.tenancy.add_membership(actor, membership).await
+    }
+
+    pub async fn remove_member(
+        &self,
+        actor: &Actor,
+        id: MembershipId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        self.tenancy.remove_member(actor, id).await
+    }
+
+    pub async fn set_limit_policy(
+        &self,
+        actor: &Actor,
+        target: LimitTarget,
+        policy: Option<LimitPolicy>,
+        expected_version: u64,
+    ) -> Result<u64, TenancyError> {
+        self.tenancy
+            .set_limit_policy(actor, target, policy, expected_version)
+            .await
+    }
+
+    /// The organizations the caller may list.
+    pub async fn list_orgs(
+        &self,
+        actor: &Actor,
+        after: Option<OrgId>,
+        limit: u32,
+    ) -> Result<Vec<OrgRow>, TenancyError> {
+        let scope =
+            litellm_domain::admin::visible_scope(&actor.subject, AdminResource::Organizations);
+        self.admin.list_orgs(&scope, after, limit).await
+    }
+
+    /// What a plain member of the team may do with its own objects there, as permission names
+    /// (design §8.11.2, OD-19: a read-only, static set). The caller must be able to read the team.
+    pub async fn member_permissions(
+        &self,
+        actor: &Actor,
+        team: TeamId,
+    ) -> Result<BTreeSet<&'static str>, TenancyError> {
+        self.readable(actor, AdminResource::Teams, LimitTarget::Team(team))
+            .await?;
+        let at = self
+            .tenancy
+            .repo
+            .load_target(LimitTarget::Team(team))
+            .await
+            .map_err(|_| TenancyError::NotFound)?;
+        // A placeholder member: only the shape of the role matters, not a person.
+        let member = UserId::new(ulid::Ulid::nil());
+        let subject = Subject {
+            caller: Caller::Session { user: member },
+            grants: vec![RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Team(team),
+            }],
+        };
+        let own = Target {
+            owner_user: Some(member),
+            ..at
+        };
+        Ok(litellm_domain::permissions::permissions_of(&subject, &own))
+    }
 }
 
-impl<R, A, G, L> TeamFlows for TenancyAdmin<R, A, G, L>
-where
-    R: TenancyRepo + 'static,
-    A: TenancyAdminRepo + TenancyReadRepo + TeamJoinRepo + 'static,
-    G: IdGen + 'static,
-    L: LicenseRepo + 'static,
-{
-    async fn list_teams(
-        &self,
-        actor: &Actor,
-        deleted: bool,
-        after: Option<(String, TeamId)>,
-        limit: u32,
-    ) -> Result<Vec<TeamRow>, TenancyError> {
-        TenancyAdmin::list_teams(self, actor, deleted, after, limit).await
-    }
-
-    async fn list_joinable_teams(
-        &self,
-        actor: &Actor,
-        after: Option<(String, TeamId)>,
-        limit: u32,
-    ) -> Result<Vec<TeamRow>, TenancyError> {
-        TenancyAdmin::list_joinable_teams(self, actor, after, limit).await
-    }
-
-    async fn join_team(&self, actor: &Actor, team: TeamId) -> Result<MembershipId, TenancyError> {
-        TenancyAdmin::join_team(self, actor, team).await
+flows! {
+    /// What the HTTP layer needs from organizations, teams, projects and memberships.
+    TenancyFlows for TenancyAdmin<R, A, G, L>,
+    impl [R: TenancyRepo + 'static, A: TenancyAdminRepo + TenancyReadRepo + TeamJoinRepo + 'static, G: IdGen + 'static, L: LicenseRepo + 'static]
+    where [] {
+        fn create_org(&self, actor: &Actor, name: String) -> Result<OrgId, TenancyError>;
+        fn create_team(&self, actor: &Actor, org: OrgId, name: String) -> Result<TeamId, TenancyError>;
+        fn create_project(&self, actor: &Actor, team: TeamId, name: String) -> Result<ProjectId, TenancyError>;
+        fn get_org(&self, actor: &Actor, id: OrgId) -> Result<OrgRow, TenancyError>;
+        fn get_team(&self, actor: &Actor, id: TeamId) -> Result<TeamDetail, TenancyError>;
+        fn get_project(&self, actor: &Actor, id: ProjectId) -> Result<ProjectRow, TenancyError>;
+        fn list_orgs(&self, actor: &Actor, after: Option<OrgId>, limit: u32) -> Result<Vec<OrgRow>, TenancyError>;
+        fn list_teams(&self, actor: &Actor, deleted: bool, after: Option<(String, TeamId)>, limit: u32) -> Result<Vec<TeamRow>, TenancyError>;
+        fn list_projects(&self, actor: &Actor, after: Option<ProjectId>, limit: u32) -> Result<Vec<ProjectRow>, TenancyError>;
+        fn list_members(&self, actor: &Actor, org: Option<OrgId>, team: Option<TeamId>, after: Option<MembershipId>, limit: u32) -> Result<Vec<MemberRow>, TenancyError>;
+        fn list_joinable_teams(&self, actor: &Actor, after: Option<(String, TeamId)>, limit: u32) -> Result<Vec<TeamRow>, TenancyError>;
+        fn join_team(&self, actor: &Actor, team: TeamId) -> Result<MembershipId, TenancyError>;
+        fn update_org(&self, actor: &Actor, id: OrgId, expected_version: u64, patch: OrgPatch) -> Result<u64, TenancyError>;
+        fn update_team(&self, actor: &Actor, id: TeamId, expected_version: u64, patch: TeamPatch) -> Result<u64, TenancyError>;
+        fn update_project(&self, actor: &Actor, id: ProjectId, expected_version: u64, patch: ProjectPatch) -> Result<u64, TenancyError>;
+        fn update_member_role(&self, actor: &Actor, id: MembershipId, expected_version: u64, role: Role) -> Result<u64, TenancyError>;
+        fn delete_org(&self, actor: &Actor, id: OrgId) -> Result<CascadeEffects, TenancyError>;
+        fn delete_team(&self, actor: &Actor, id: TeamId, mode: CascadeMode) -> Result<CascadeEffects, TenancyError>;
+        fn add_membership(&self, actor: &Actor, membership: NewMembership) -> Result<MembershipId, TenancyError>;
+        fn remove_member(&self, actor: &Actor, id: MembershipId) -> Result<CascadeEffects, TenancyError>;
+        fn set_limit_policy(&self, actor: &Actor, target: LimitTarget, policy: Option<LimitPolicy>, expected_version: u64) -> Result<u64, TenancyError>;
+        fn member_permissions(&self, actor: &Actor, team: TeamId) -> Result<BTreeSet<&'static str>, TenancyError>;
     }
 }

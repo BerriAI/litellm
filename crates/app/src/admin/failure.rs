@@ -20,6 +20,9 @@ pub enum AdminFailure {
     /// 409 `version_conflict`: `If-Match` names a version that is no longer current.
     #[error("the resource changed since it was read")]
     VersionConflict,
+    /// 409 `conflict`: the change clashes with a resource that exists (a name already taken).
+    #[error("the change conflicts with an existing resource")]
+    Conflict,
     /// 428 `precondition_required`: a write without `If-Match`.
     #[error("the request needs an If-Match header")]
     PreconditionRequired,
@@ -46,6 +49,13 @@ pub enum AdminFailure {
     /// 403 `license_required`: the feature the license lacks.
     #[error("the feature {feature} needs a license")]
     LicenseRequired { feature: String },
+    /// 403 `license_limit`: the write would pass a hard limit of the license.
+    #[error("the license limit {counter} is reached")]
+    LicenseLimit {
+        counter: String,
+        value: String,
+        limit: String,
+    },
     /// 409 `idempotency_in_progress`: a request with this key has not finished.
     #[error("a request with this idempotency key is still running")]
     IdempotencyInProgress,

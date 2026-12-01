@@ -593,9 +593,48 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
             .collect()
     }
 
+    async fn list_orgs(
+        &self,
+        scope: &VisibleScope,
+        after: Option<OrgId>,
+        limit: u32,
+    ) -> Result<Vec<OrgRow>, TenancyError> {
+        let Some((platform, orgs, teams, _projects)) = scope_arrays(scope) else {
+            return Ok(Vec::new());
+        };
+        let rows = sqlx::query!(
+            "SELECT id, name, version, allowed_models, end_user_auto_create, end_user_cap
+               FROM organizations
+              WHERE ($1 OR id = ANY($2) OR id IN (SELECT org_id FROM teams WHERE id = ANY($3)))
+                AND deleted_at IS NULL AND ($4::uuid IS NULL OR id > $4)
+              ORDER BY id LIMIT $5",
+            platform,
+            &orgs,
+            &teams,
+            after.map(|o| to_uuid(o.ulid())),
+            i64::from(limit)
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(OrgRow {
+                    id: OrgId::new(from_uuid(r.id)),
+                    name: r.name,
+                    version: nonneg(r.version)?,
+                    allowed_models: r.allowed_models,
+                    end_user_auto_create: r.end_user_auto_create,
+                    end_user_cap: r.end_user_cap,
+                })
+            })
+            .collect()
+    }
+
     async fn list_members(
         &self,
         scope: &VisibleScope,
+        org: Option<OrgId>,
         team: Option<TeamId>,
         after: Option<MembershipId>,
         limit: u32,
@@ -609,13 +648,15 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
                 WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3))
                   AND ($4::uuid IS NULL OR team_id = $4)
                   AND ($5::uuid IS NULL OR id > $5)
+                  AND ($7::uuid IS NULL OR org_id = $7)
                 ORDER BY id LIMIT $6"#,
             platform,
             &orgs,
             &teams,
             team.map(|t| to_uuid(t.ulid())),
             after.map(|m| to_uuid(m.ulid())),
-            i64::from(limit)
+            i64::from(limit),
+            org.map(|o| to_uuid(o.ulid()))
         )
         .fetch_all(&self.pool)
         .await

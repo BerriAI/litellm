@@ -631,10 +631,20 @@ pub trait TenancyReadRepo: Send + Sync {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<ProjectRow>, TenancyError>> + Send;
 
-    /// The memberships the scope can see (`team` narrows to one team), by id after `after`.
+    /// The live organizations the scope can see, by id after `after`.
+    fn list_orgs(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        after: Option<OrgId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<OrgRow>, TenancyError>> + Send;
+
+    /// The memberships the scope can see (`org` and `team` narrow to one organization or team), by
+    /// id after `after`.
     fn list_members(
         &self,
         scope: &litellm_domain::admin::VisibleScope,
+        org: Option<OrgId>,
         team: Option<TeamId>,
         after: Option<MembershipId>,
         limit: u32,

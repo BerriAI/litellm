@@ -1,0 +1,194 @@
+//! `/admin/v1/projects` (design §8.11.2; plan P10 Task 11): list, create, read, update and the
+//! project's limit policy. A project lives in one team; the organization comes from the team's row.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use axum::routing::{get, put};
+use litellm_app::admin::tenancy::TenancyFlows;
+use litellm_app::admin::types::{LimitTarget, ProjectPatch, ProjectRow};
+use litellm_domain::ids::{ProjectId, TeamId};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::error::AdminError;
+use super::etag::with_etag;
+use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
+use super::identity::present;
+use super::paging::{decode_cursor, encode_cursor, paged};
+use super::{LimitPolicyBody, created, ok, parsed, path_id, tenancy_error};
+use crate::session::PublicEdge;
+
+pub fn router<Au, T>(auth: Au, service: Arc<T>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    T: TenancyFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/projects",
+            get(list::<Au, T>).post(create::<Au, T>),
+        )
+        .route(
+            "/admin/v1/projects/{id}",
+            get(read::<Au, T>).patch(update::<Au, T>),
+        )
+        .route(
+            "/admin/v1/projects/{id}/limit-policy",
+            put(put_policy::<Au, T>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+fn project_json(row: &ProjectRow) -> Value {
+    json!({
+        "id": row.id,
+        "org_id": row.org,
+        "team_id": row.team,
+        "name": row.name,
+        "version": row.version,
+        "allowed_models": row.allowed_models,
+        "priority_class": row.priority_class,
+        "policies": row.policies,
+        "allowed_prompts": row.allowed_prompts,
+        "allowed_plugins": row.allowed_plugins,
+        "allowed_search_tools": row.allowed_search_tools,
+        "allowed_harnesses": row.allowed_harnesses,
+    })
+}
+
+async fn list<Au: AdminAuthority, T: TenancyFlows>(
+    State(st): State<Group<Au, T>>,
+    caller: AdminCaller,
+    page: Page,
+) -> Result<Response, AdminError> {
+    let after = match page.cursor.as_deref() {
+        None => None,
+        Some(cursor) => {
+            let ((), id): ((), String) = decode_cursor(cursor)?;
+            Some(parsed::<ProjectId>(&id, "cursor")?)
+        }
+    };
+    let limit = u32::try_from(page.limit + 1).unwrap_or(u32::MAX);
+    let rows = st
+        .service
+        .list_projects(&caller.actor, after, limit)
+        .await
+        .map_err(tenancy_error)?;
+    let (rows, next_cursor) = paged(rows, page.limit, |p| encode_cursor(&(), &p.id.to_string()));
+    Ok(ok(&json!({
+        "items": rows.iter().map(project_json).collect::<Vec<_>>(),
+        "next_cursor": next_cursor,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBody {
+    team_id: String,
+    name: String,
+}
+
+async fn create<Au: AdminAuthority, T: TenancyFlows>(
+    State(st): State<Group<Au, T>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: CreateBody = json_body(&parts.headers, body).await?;
+    let id = st
+        .service
+        .create_project(
+            &caller.actor,
+            parsed::<TeamId>(&body.team_id, "team_id")?,
+            body.name,
+        )
+        .await
+        .map_err(tenancy_error)?;
+    Ok(created(&json!({"id": id})))
+}
+
+async fn read<Au: AdminAuthority, T: TenancyFlows>(
+    State(st): State<Group<Au, T>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let row = st
+        .service
+        .get_project(&caller.actor, path_id(&id)?)
+        .await
+        .map_err(tenancy_error)?;
+    Ok(with_etag(ok(&project_json(&row)), row.version))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PatchBody {
+    name: Option<String>,
+    allowed_models: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    priority_class: Option<Option<String>>,
+    policies: Option<Vec<String>>,
+    allowed_prompts: Option<Vec<String>>,
+    allowed_plugins: Option<Vec<String>>,
+    allowed_search_tools: Option<Vec<String>>,
+    allowed_harnesses: Option<Vec<String>>,
+}
+
+async fn update<Au: AdminAuthority, T: TenancyFlows>(
+    State(st): State<Group<Au, T>>,
+    caller: AdminCaller,
+    if_match: IfMatch,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let version = if_match.require()?;
+    let (parts, body) = req.into_parts();
+    let body: PatchBody = json_body(&parts.headers, body).await?;
+    let patch = ProjectPatch {
+        name: body.name,
+        allowed_models: body.allowed_models,
+        priority_class: body.priority_class,
+        policies: body.policies,
+        allowed_prompts: body.allowed_prompts,
+        allowed_plugins: body.allowed_plugins,
+        allowed_search_tools: body.allowed_search_tools,
+        allowed_harnesses: body.allowed_harnesses,
+    };
+    let new_version = st
+        .service
+        .update_project(&caller.actor, path_id(&id)?, version, patch)
+        .await
+        .map_err(tenancy_error)?;
+    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+}
+
+async fn put_policy<Au: AdminAuthority, T: TenancyFlows>(
+    State(st): State<Group<Au, T>>,
+    caller: AdminCaller,
+    if_match: IfMatch,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let version = if_match.require()?;
+    let (parts, body) = req.into_parts();
+    let body: LimitPolicyBody = json_body(&parts.headers, body).await?;
+    let project: ProjectId = path_id(&id)?;
+    let new_version = st
+        .service
+        .set_limit_policy(
+            &caller.actor,
+            LimitTarget::Project(project),
+            body.policy,
+            version,
+        )
+        .await
+        .map_err(tenancy_error)?;
+    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+}

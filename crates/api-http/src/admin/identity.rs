@@ -40,7 +40,7 @@ use super::{created, no_content, ok, parsed, path_id, query_param};
 use crate::session::PublicEdge;
 
 /// `Some(None)` for a member that is present and null, `None` for one that is absent.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
