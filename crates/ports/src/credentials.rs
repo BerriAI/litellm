@@ -11,6 +11,7 @@ use url::Url;
 use crate::config::{ConfigScope, CredentialRow};
 use crate::jobs::{JobError, LeaderLease};
 use crate::secrets::SealedRecord;
+use crate::tenancy::AuditEntry;
 
 /// A credential to store, already sealed: the repository never sees plaintext.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,4 +203,23 @@ pub trait OauthCredentialRepo: Send + Sync {
         id: CredentialId,
         expected_version: u64,
     ) -> impl Future<Output = Result<bool, OauthRepoError>> + Send;
+}
+
+/// Credential writes that record their audit row in the same transaction as the write (design
+/// §8.11.4: credential writes are audited). A write has the effects of [`CredentialRepo`]'s.
+pub trait AuditedCredentialRepo: CredentialRepo {
+    fn insert_audited(
+        &self,
+        audit: &AuditEntry,
+        c: &NewCredential,
+    ) -> impl Future<Output = Result<u64, CredentialRepoError>> + Send;
+
+    fn replace_sealed_audited(
+        &self,
+        audit: &AuditEntry,
+        id: CredentialId,
+        expected_version: u64,
+        owner: &CredentialOwner,
+        sealed: &SealedRecord,
+    ) -> impl Future<Output = Result<u64, CredentialRepoError>> + Send;
 }

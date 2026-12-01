@@ -64,4 +64,7 @@ pub enum AdminFailure {
     /// 503 `persistence_unavailable`; the text never names the cause (logged instead).
     #[error("persistence is unavailable")]
     Persistence,
+    /// 503 `kek_rotating`: a key rotation is in progress; the write can be retried.
+    #[error("a key rotation is in progress")]
+    KekRotating,
 }
