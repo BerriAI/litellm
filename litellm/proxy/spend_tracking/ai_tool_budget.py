@@ -59,6 +59,16 @@ class AIToolBudget(BaseModel):
 
 _BUDGET_ROWS: Final = TypeAdapter(tuple[AIToolBudget, ...])
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
+AI_TOOL_SPEND_KEY: Final = TypeAdapter(tuple[str, str, str])
+AI_TOOL_COUNTER_PREFIX: Final = "spend:team_member_ai_tool:"
+
+
+def ai_tool_spend_key(team_id: str, user_id: str, tool_id: str) -> str:
+    return AI_TOOL_SPEND_KEY.dump_json((team_id, user_id, tool_id)).decode()
+
+
+def ai_tool_counter(team_id: str, user_id: str, tool_id: str) -> str:
+    return AI_TOOL_COUNTER_PREFIX + ai_tool_spend_key(team_id, user_id, tool_id)
 
 
 def request_ai_tool_id(proxy_request: object) -> str | None:
@@ -110,10 +120,7 @@ class AIToolBudgetStore:
             max_budget,
         )
 
-    async def check(self, team_id: str | None, user_id: str | None, user_agent: str | None) -> None:
-        tool_id: Final = ai_tool_id(user_agent)
-        if tool_id is None or not team_id or not user_id:
-            return
+    async def get(self, team_id: str, user_id: str, tool_id: str) -> AIToolBudget | None:
         rows: Final = _BUDGET_ROWS.validate_python(
             await self.prisma.writer_db.query_raw(
                 'SELECT tool.tool_id, tool.spend, tool.max_budget FROM "LiteLLM_TeamMemberAIToolSpend" tool '
@@ -124,10 +131,26 @@ class AIToolBudgetStore:
                 tool_id,
             )
         )
-        if rows and rows[0].max_budget is not None and rows[0].spend >= rows[0].max_budget:
+        return rows[0] if rows else None
+
+    async def check(self, team_id: str | None, user_id: str | None, user_agent: str | None) -> None:
+        from litellm.proxy.proxy_server import get_current_spend
+
+        tool_id: Final = ai_tool_id(user_agent)
+        if tool_id is None or not team_id or not user_id:
+            return
+        budget: Final = await self.get(team_id, user_id, tool_id)
+        if budget is None or budget.max_budget is None:
+            return
+        spend: Final = await get_current_spend(
+            counter_key=ai_tool_counter(team_id, user_id, tool_id),
+            fallback_spend=budget.spend,
+            max_budget=budget.max_budget,
+        )
+        if spend >= budget.max_budget:
             raise BudgetExceededError(
-                current_cost=rows[0].spend,
-                max_budget=rows[0].max_budget,
+                current_cost=spend,
+                max_budget=budget.max_budget,
                 message=f"Budget exceeded for AI tool {_KNOWN.get(tool_id, tool_id.removeprefix(_UNKNOWN_PREFIX))}.",
                 entity_type="team_member_ai_tool",
                 entity_id=tool_id,

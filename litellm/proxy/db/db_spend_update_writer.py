@@ -85,7 +85,12 @@ from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, u
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.route_llm_request import spend_endpoint
-from litellm.proxy.spend_tracking.ai_tool_budget import spend_ai_tool_id
+from litellm.proxy.spend_tracking.ai_tool_budget import (
+    AI_TOOL_COUNTER_PREFIX,
+    AI_TOOL_SPEND_KEY,
+    ai_tool_spend_key,
+    spend_ai_tool_id,
+)
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
@@ -761,16 +766,26 @@ JOIN "LiteLLM_TeamMembership" AS member USING (team_id, user_id)
 ORDER BY charge.team_id, charge.user_id, charge.tool_id
 ON CONFLICT (team_id, user_id, tool_id) DO UPDATE SET spend = tool.spend + EXCLUDED.spend
 """
-_AI_TOOL_SPEND_KEY: Final = TypeAdapter(tuple[str, str, str])
 
 
 async def _write_ai_tool_spend(transaction: _SpendTransaction, updates: Mapping[str, float]) -> None:
-    keyed_costs: Final = ((_AI_TOOL_SPEND_KEY.validate_json(key), cost) for key, cost in updates.items())
+    keyed_costs: Final = ((AI_TOOL_SPEND_KEY.validate_json(key), cost) for key, cost in updates.items())
     rows: Final = tuple(
         {"team_id": team_id, "user_id": user_id, "tool_id": tool_id, "spend": cost}
         for (team_id, user_id, tool_id), cost in keyed_costs
     )
     _ = await transaction.execute_raw(_AI_TOOL_SPEND_SQL, json.dumps(rows))
+
+
+async def _increment_ai_tool_counter(prisma_client: PrismaClient, counter_key: str, spend: float) -> None:
+    from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
+    from litellm.proxy.proxy_server import increment_spend_counter, spend_counter_store
+
+    try:
+        await SpendCounterReseed.coalesced(prisma_client, spend_counter_store, counter_key, require_cache_warm=True)
+        await increment_spend_counter(counter_key, spend)
+    except Exception:  # noqa: BLE001  # a counter outage must not prevent the durable spend update
+        verbose_proxy_logger.exception("Failed to increment AI tool spend counter")
 
 
 def _org_members_in_key_order(spend_by_member_key: Mapping[str, float]) -> tuple[tuple[tuple[str, str], float], ...]:
@@ -1051,7 +1066,7 @@ class DBSpendUpdateWriter:
             ):
                 return False
 
-            await self._enqueue_ai_tool_spend(prisma_client, team_id, user_id, billable_cost, request_fields)
+            await self.record_ai_tool_spend(prisma_client, team_id, user_id, billable_cost, request_fields)
 
             # The auto-router router-day rollup is an aggregate like the daily spend tables, so it is
             # written whether or not per-request spend logs are kept; per-session rows are not.
@@ -1129,7 +1144,6 @@ class DBSpendUpdateWriter:
         spend_logs_kept: bool,
         claimed: bool,
     ) -> None:
-        await self._enqueue_ai_tool_spend(prisma_client, team_id, payload["user"], billable_cost, kwargs)
         if claimed and prisma_client is not None:
             await _track_guardrail_usage_of_cost_row(payload, prisma_client, not spend_logs_kept)
         await self._enqueue_autorouter_turn_transaction(
@@ -1148,7 +1162,7 @@ class DBSpendUpdateWriter:
             kwargs=dict(kwargs), completion_response=completion_response, hashed_token=hashed_token, team_id=team_id
         )
 
-    async def _enqueue_ai_tool_spend(
+    async def record_ai_tool_spend(
         self,
         prisma_client: PrismaClient | None,
         team_id: str | None,
@@ -1160,16 +1174,17 @@ class DBSpendUpdateWriter:
             return
         if spend is None or spend <= 0:
             return
+        tool_id: Final = spend_ai_tool_id(kwargs)
+        if tool_id is None:
+            return
+        key: Final = ai_tool_spend_key(team_id, user_id, tool_id)
+        await _increment_ai_tool_counter(prisma_client, AI_TOOL_COUNTER_PREFIX + key, spend)
         try:
-            tool_id: Final = spend_ai_tool_id(kwargs)
-            if tool_id is not None:
-                await self.spend_update_queue.add_update(
-                    SpendUpdateQueueItem(
-                        entity_type=Litellm_EntityType.TEAM_MEMBER_AI_TOOL,
-                        entity_id=_AI_TOOL_SPEND_KEY.dump_json((team_id, user_id, tool_id)).decode(),
-                        response_cost=spend,
-                    )
+            await self.spend_update_queue.add_update(
+                SpendUpdateQueueItem(
+                    entity_type=Litellm_EntityType.TEAM_MEMBER_AI_TOOL, entity_id=key, response_cost=spend
                 )
+            )
         except Exception:  # noqa: BLE001  # tool attribution must not interrupt request accounting or alerts
             verbose_proxy_logger.exception("Failed to enqueue AI tool spend")
 
