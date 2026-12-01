@@ -12,6 +12,7 @@ use litellm_app::config::SnapshotHandle;
 use litellm_app::identity::directory::IdentityDirectory;
 use litellm_app::mcp::credentials::{ServerCredentials, TokenOutcome, UserUpstream};
 use litellm_app::mcp::server_credentials::{ServerSecret, ServerSecrets};
+use litellm_app::oauth::authorize::{BridgedGrant, UpstreamAuthError};
 use litellm_domain::identity::provider::ProviderConfig;
 use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::ids::{IdentityProviderId, McpServerId, OrgId};
@@ -20,7 +21,7 @@ use litellm_domain::mcp::session::SessionId;
 use litellm_infra_identity::OpenIdClient;
 use litellm_infra_mcp::ClientResponseSink;
 use litellm_infra_mcp::oauth::{
-    AuthorizationCodeClient, ClientCreds, ExchangeError, GatewayUser, UpstreamOAuth,
+    AuthorizationCodeClient, ClientCreds, ExchangeError, GatewayUser, UpstreamGrant, UpstreamOAuth,
 };
 use litellm_infra_postgres::identity::PgIdentityRepo;
 use litellm_ports::identity::IdpError;
@@ -510,6 +511,93 @@ where
     }
 }
 
+/// How a failure of an upstream exchange reads to the bridge: the upstream refusing a grant is
+/// `Revoked`, which the client answers by authorizing again; an unreachable upstream is not.
+fn bridge_failure(error: &ExchangeError) -> UpstreamAuthError {
+    match error {
+        ExchangeError::Rejected { error: Some(code) } if code == "invalid_grant" => {
+            UpstreamAuthError::Revoked
+        }
+        ExchangeError::Blocked
+        | ExchangeError::Timeout
+        | ExchangeError::Unavailable
+        | ExchangeError::Busy
+        | ExchangeError::StoreUnavailable => UpstreamAuthError::Unavailable,
+        _ => UpstreamAuthError::Failed,
+    }
+}
+
+fn bridged_grant(grant: UpstreamGrant) -> BridgedGrant {
+    BridgedGrant {
+        access: grant.access_token,
+        refresh: grant.refresh_token,
+        expires_at: grant.expires_at,
+        scopes: grant.scopes,
+    }
+}
+
+impl<F, V, S, L, C, Sec> UserOAuthAdapter<F, V, S, L, C, Sec>
+where
+    F: FlowStore,
+    V: IdTokenVerifier,
+    S: UpstreamCredentialStore,
+    L: TokenLock,
+    C: UpstreamOAuthClients,
+    Sec: ServerSecrets,
+{
+    /// Redeems the callback's code of a bridged authorization and hands the tokens back; nothing is
+    /// stored.
+    pub(crate) async fn redeem(
+        &self,
+        user: &CredentialUser,
+        server: McpServerId,
+        code: &str,
+        state: &str,
+        issuer: Option<&str>,
+    ) -> Result<BridgedGrant, UpstreamAuthError> {
+        let prepared = self.prepare(user, server).await.map_err(prepare_failure)?;
+        self.client
+            .exchange_unstored(
+                &prepared.upstream(server),
+                &gateway_user(user),
+                code,
+                state,
+                issuer,
+            )
+            .await
+            .map(bridged_grant)
+            .map_err(|error| {
+                tracing::warn!(server = %server, code = error.code(), "mcp_bridge_exchange_failed");
+                bridge_failure(&error)
+            })
+    }
+
+    /// Renews a bridged authorization with the refresh token its holder presents.
+    pub(crate) async fn renew(
+        &self,
+        user: &CredentialUser,
+        server: McpServerId,
+        refresh: &SecretValue,
+    ) -> Result<BridgedGrant, UpstreamAuthError> {
+        let prepared = self.prepare(user, server).await.map_err(prepare_failure)?;
+        self.client
+            .refresh_unstored(&prepared.upstream(server), refresh)
+            .await
+            .map(bridged_grant)
+            .map_err(|error| {
+                tracing::warn!(server = %server, code = error.code(), "mcp_bridge_refresh_failed");
+                bridge_failure(&error)
+            })
+    }
+}
+
+fn prepare_failure(error: UserOAuthError) -> UpstreamAuthError {
+    match error {
+        UserOAuthError::Unavailable => UpstreamAuthError::Unavailable,
+        _ => UpstreamAuthError::Failed,
+    }
+}
+
 impl<T: FlowStore> FlowStore for Shared<T> {
     fn put(
         &self,
@@ -838,6 +926,116 @@ where
             .complete(&user, server, code, state, issuer)
             .await
             .map_err(upstream_failure)
+    }
+
+    async fn bridged(
+        &self,
+        user: litellm_domain::ids::UserId,
+        name: &str,
+    ) -> Result<Option<McpServerId>, UpstreamAuthError> {
+        let actor = self
+            .actors
+            .actor(user)
+            .await
+            .map_err(|_| UpstreamAuthError::Unavailable)?;
+        let visible = self
+            .credentials
+            .visible_servers(&actor)
+            .await
+            .map_err(|_| UpstreamAuthError::Unavailable)?;
+        Ok(visible
+            .into_iter()
+            .find(|row| row.auth == "bridge" && row.name == name)
+            .map(|row| row.server))
+    }
+
+    async fn redeem(
+        &self,
+        user: litellm_domain::ids::UserId,
+        server: McpServerId,
+        code: &str,
+        state: &str,
+        issuer: Option<&str>,
+    ) -> Result<BridgedGrant, UpstreamAuthError> {
+        let user = self.user(user).await?;
+        self.upstream
+            .redeem(&user, server, code, state, issuer)
+            .await
+    }
+
+    async fn renew(
+        &self,
+        user: litellm_domain::ids::UserId,
+        server: McpServerId,
+        refresh: &SecretValue,
+    ) -> Result<BridgedGrant, UpstreamAuthError> {
+        let user = self.user(user).await?;
+        self.upstream.renew(&user, server, refresh).await
+    }
+}
+
+impl<T: litellm_app::oauth::authorize::UpstreamAuthorizer>
+    litellm_app::oauth::authorize::UpstreamAuthorizer for Shared<T>
+{
+    fn pending(
+        &self,
+        user: litellm_domain::ids::UserId,
+        scope: &litellm_domain::mcp::session::RouteScope,
+    ) -> impl Future<
+        Output = Result<
+            Vec<litellm_app::oauth::authorize::ConnectServer>,
+            litellm_app::oauth::authorize::UpstreamAuthError,
+        >,
+    > + Send {
+        self.0.pending(user, scope)
+    }
+
+    fn start(
+        &self,
+        user: litellm_domain::ids::UserId,
+        server: McpServerId,
+        redirect: &url::Url,
+    ) -> impl Future<Output = Result<url::Url, UpstreamAuthError>> + Send {
+        self.0.start(user, server, redirect)
+    }
+
+    fn complete(
+        &self,
+        user: litellm_domain::ids::UserId,
+        server: McpServerId,
+        code: &str,
+        state: &str,
+        issuer: Option<&str>,
+    ) -> impl Future<Output = Result<(), UpstreamAuthError>> + Send {
+        self.0.complete(user, server, code, state, issuer)
+    }
+
+    fn bridged(
+        &self,
+        user: litellm_domain::ids::UserId,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<McpServerId>, UpstreamAuthError>> + Send {
+        self.0.bridged(user, name)
+    }
+
+    fn redeem(
+        &self,
+        user: litellm_domain::ids::UserId,
+        server: McpServerId,
+        code: &str,
+        state: &str,
+        issuer: Option<&str>,
+    ) -> impl Future<Output = Result<BridgedGrant, UpstreamAuthError>> + Send {
+        self.0.redeem(user, server, code, state, issuer)
+    }
+
+    fn renew(
+        &self,
+        user: litellm_domain::ids::UserId,
+        server: McpServerId,
+        refresh: &SecretValue,
+    ) -> impl Future<Output = Result<BridgedGrant, UpstreamAuthError>> + Send {
+        self.0.renew(user, server, refresh)
     }
 }
 

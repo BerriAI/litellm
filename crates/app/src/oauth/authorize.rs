@@ -95,6 +95,17 @@ pub enum UpstreamAuthError {
     Failed,
     #[error("the upstream authorization is unavailable")]
     Unavailable,
+    #[error("the upstream refused the authorization it was asked to continue")]
+    Revoked,
+}
+
+/// The tokens an upstream issued to a bridged authorization.
+#[derive(Debug, Clone)]
+pub struct BridgedGrant {
+    pub access: SecretValue,
+    pub refresh: Option<SecretValue>,
+    pub expires_at: jiff::Timestamp,
+    pub scopes: Vec<String>,
 }
 
 /// A server of the requested scope that needs the user's own upstream authorization.
@@ -131,6 +142,33 @@ pub trait UpstreamAuthorizer: Send + Sync {
         state: &str,
         issuer: Option<&str>,
     ) -> impl Future<Output = Result<(), UpstreamAuthError>> + Send;
+
+    /// The server called `name` when the gateway brokers its authorization for `user`: a server
+    /// that delegates its OAuth to the gateway's bridge and that `user` may use.
+    fn bridged(
+        &self,
+        user: UserId,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<McpServerId>, UpstreamAuthError>> + Send;
+
+    /// Redeems an upstream code for the tokens of a bridged authorization, which nothing stores.
+    fn redeem(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        code: &str,
+        state: &str,
+        issuer: Option<&str>,
+    ) -> impl Future<Output = Result<BridgedGrant, UpstreamAuthError>> + Send;
+
+    /// Renews a bridged authorization with the refresh token its holder presents. `user` is
+    /// resolved again first, so a user that is gone renews nothing.
+    fn renew(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        refresh: &SecretValue,
+    ) -> impl Future<Output = Result<BridgedGrant, UpstreamAuthError>> + Send;
 }
 
 /// The parameters of `GET /authorize`; `route` is the route the request arrived on.
@@ -158,6 +196,9 @@ pub enum AuthorizeFailure {
 pub enum AuthorizeStep {
     /// No gateway session: the browser logs in and comes back.
     NeedsLogin,
+    /// The server is bridged: the browser goes to the upstream's authorization page, and the
+    /// gateway's callback brings it back.
+    Upstream { to: Url },
     /// The connection flow is parked under this handle.
     Flow { handle: SecretValue },
 }
@@ -264,14 +305,60 @@ pub fn resource_route(resource: &str, cfg: &OAuthConfig) -> Result<RouteScope, O
     }
 }
 
-fn challenge_ok(challenge: &str) -> bool {
+pub(crate) fn challenge_ok(challenge: &str) -> bool {
     challenge.len() == CHALLENGE_LEN
         && challenge
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn redirect_with(uri: &str, pairs: &[(&str, &str)]) -> Option<String> {
+/// The registered client of an authorization request when its redirect URI is one it registered,
+/// byte for byte. Anything else is an error page: nothing is redirected to an unverified URI.
+pub(crate) async fn trusted_client<C: ClientResolver>(
+    clients: &C,
+    req: &AuthorizeRequest,
+) -> Result<ClientRecord, AuthorizeFailure> {
+    let client_id = req.client_id.as_deref().ok_or_else(|| {
+        AuthorizeFailure::Page(OAuthError::invalid_request("client_id is required"))
+    })?;
+    let client = clients
+        .resolve(client_id)
+        .await
+        .map_err(AuthorizeFailure::Page)?;
+    let redirect = req.redirect_uri.as_deref().ok_or_else(|| {
+        AuthorizeFailure::Page(OAuthError::invalid_request("redirect_uri is required"))
+    })?;
+    if !exact_match(&client.redirect_uris, redirect) {
+        return Err(AuthorizeFailure::Page(OAuthError::new(
+            OAuthErrorKind::InvalidRedirectUri,
+            "the redirect uri is not registered for this client",
+        )));
+    }
+    Ok(client)
+}
+
+/// An error for the client's verified redirect URI (RFC 6749 §4.1.2.1, RFC 9207 `iss`).
+pub(crate) fn redirect_failure(
+    issuer: &str,
+    redirect: &str,
+    state: Option<&str>,
+    error: &OAuthError,
+) -> AuthorizeFailure {
+    let mut pairs = vec![
+        ("error", error.kind.code()),
+        ("error_description", error.description),
+    ];
+    if let Some(state) = state {
+        pairs.push(("state", state));
+    }
+    pairs.push(("iss", issuer));
+    match redirect_with(redirect, &pairs) {
+        Some(to) => AuthorizeFailure::Redirect(to),
+        None => AuthorizeFailure::Page(error.clone()),
+    }
+}
+
+pub(crate) fn redirect_with(uri: &str, pairs: &[(&str, &str)]) -> Option<String> {
     let mut url = Url::parse(uri).ok()?;
     url.query_pairs_mut().extend_pairs(pairs.iter().copied());
     Some(url.to_string())
@@ -404,40 +491,11 @@ where
         &self,
         req: &AuthorizeRequest,
     ) -> Result<ClientRecord, AuthorizeFailure> {
-        let client_id = req.client_id.as_deref().ok_or_else(|| {
-            AuthorizeFailure::Page(OAuthError::invalid_request("client_id is required"))
-        })?;
-        let client = self
-            .clients
-            .resolve(client_id)
-            .await
-            .map_err(AuthorizeFailure::Page)?;
-        let redirect = req.redirect_uri.as_deref().ok_or_else(|| {
-            AuthorizeFailure::Page(OAuthError::invalid_request("redirect_uri is required"))
-        })?;
-        if !exact_match(&client.redirect_uris, redirect) {
-            return Err(AuthorizeFailure::Page(OAuthError::new(
-                OAuthErrorKind::InvalidRedirectUri,
-                "the redirect uri is not registered for this client",
-            )));
-        }
-        Ok(client)
+        trusted_client(self.clients.as_ref(), req).await
     }
 
     fn failure(&self, redirect: &str, state: Option<&str>, error: &OAuthError) -> AuthorizeFailure {
-        let mut pairs = vec![
-            ("error", error.kind.code()),
-            ("error_description", error.description),
-        ];
-        if let Some(state) = state {
-            pairs.push(("state", state));
-        }
-        let issuer = self.cfg.issuer();
-        pairs.push(("iss", issuer.as_str()));
-        match redirect_with(redirect, &pairs) {
-            Some(to) => AuthorizeFailure::Redirect(to),
-            None => AuthorizeFailure::Page(error.clone()),
-        }
+        redirect_failure(&self.cfg.issuer(), redirect, state, error)
     }
 
     /// The route the request authorizes: the `resource` indicator when present, else the route the
@@ -656,7 +714,7 @@ where
                     UpstreamAuthError::Unknown => {
                         OAuthError::access_denied("the server cannot be connected here")
                     }
-                    UpstreamAuthError::Failed => {
+                    UpstreamAuthError::Failed | UpstreamAuthError::Revoked => {
                         OAuthError::access_denied("the upstream authorization could not start")
                     }
                     UpstreamAuthError::Unavailable => OAuthError::unavailable(),
@@ -699,7 +757,9 @@ where
                     .await
                     .map_err(|error| match error {
                         UpstreamAuthError::Unavailable => OAuthError::unavailable(),
-                        UpstreamAuthError::Unknown | UpstreamAuthError::Failed => {
+                        UpstreamAuthError::Unknown
+                        | UpstreamAuthError::Failed
+                        | UpstreamAuthError::Revoked => {
                             OAuthError::access_denied("the upstream authorization failed")
                         }
                     })?;

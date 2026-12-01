@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine;
@@ -193,6 +193,33 @@ struct Grant {
     id_token: Option<SecretValue>,
 }
 
+/// What a redeemed code is: the grant, the scopes it carries and what the binding proved.
+struct Redeemed {
+    grant: Grant,
+    scopes: Vec<String>,
+    retained: Retained,
+}
+
+/// The tokens an upstream issued to a bridged authorization, for the client to hold.
+#[derive(Debug, Clone)]
+pub struct UpstreamGrant {
+    pub access_token: SecretValue,
+    pub refresh_token: Option<SecretValue>,
+    pub expires_at: Timestamp,
+    pub scopes: Vec<String>,
+}
+
+impl UpstreamGrant {
+    fn of(grant: Grant, scopes: Vec<String>) -> UpstreamGrant {
+        UpstreamGrant {
+            access_token: grant.access_token,
+            refresh_token: grant.refresh_token,
+            expires_at: grant.expires_at,
+            scopes: grant.scopes.unwrap_or(scopes),
+        }
+    }
+}
+
 struct Params<'a> {
     binding: &'a IdentityBinding,
     rules: &'a [TokenRule],
@@ -210,6 +237,21 @@ impl<'a> Params<'a> {
                 rules: token_validation,
             }),
             _ => Err(ExchangeError::NotAuthorizationCode),
+        }
+    }
+
+    /// The parameters of a flow nothing is stored for: a server that delegates its authorization
+    /// to the gateway's bridge has no identity binding and no token rules of its own.
+    fn bridged(server: &'a McpServerDef) -> Result<Params<'a>, ExchangeError> {
+        match &server.auth {
+            UpstreamAuth::OauthDelegate { dcr_bridge: true } => {
+                static UNBOUND: OnceLock<IdentityBinding> = OnceLock::new();
+                Ok(Params {
+                    binding: UNBOUND.get_or_init(IdentityBinding::default),
+                    rules: &[],
+                })
+            }
+            _ => Params::of(server),
         }
     }
 }
@@ -272,7 +314,7 @@ impl<F: FlowStore, V: IdTokenVerifier, S: UpstreamCredentialStore, L: TokenLock>
         user: &GatewayUser,
         redirect: &Url,
     ) -> Result<AuthorizeUrl, ExchangeError> {
-        let params = Params::of(up.server)?;
+        let params = Params::bridged(up.server)?;
         let metadata = self.metadata(up).await?;
         if !metadata
             .code_challenge_methods_supported
@@ -341,6 +383,78 @@ impl<F: FlowStore, V: IdTokenVerifier, S: UpstreamCredentialStore, L: TokenLock>
         iss_param: Option<&str>,
     ) -> Result<UserToken, ExchangeError> {
         let params = Params::of(up.server)?;
+        let redeemed = self
+            .redeem(up, user, &params, code, state, iss_param)
+            .await?;
+        let scopes = redeemed.scopes;
+        let grant = redeemed.grant;
+        let credential = self.credential_of(up, user, &grant, scopes, redeemed.retained)?;
+        let audit = self.audit(AuditActorKind::User, user.id);
+        let version = self
+            .store
+            .put(&credential, &audit)
+            .await
+            .map_err(store_error)?;
+        Ok(UserToken {
+            access_token: grant.access_token,
+            expires_at: Some(grant.expires_at),
+            scopes: credential.scopes,
+            version,
+        })
+    }
+
+    /// Redeems the callback's code like [`exchange`](Self::exchange) and hands the tokens to the
+    /// caller instead of storing them: the gateway keeps nothing of a bridged authorization, the
+    /// client holds it. The state, the issuer and the PKCE verifier are checked the same way.
+    pub async fn exchange_unstored(
+        &self,
+        up: &UpstreamOAuth<'_>,
+        user: &GatewayUser,
+        code: &str,
+        state: &str,
+        iss_param: Option<&str>,
+    ) -> Result<UpstreamGrant, ExchangeError> {
+        let params = Params::bridged(up.server)?;
+        let redeemed = self
+            .redeem(up, user, &params, code, state, iss_param)
+            .await?;
+        Ok(UpstreamGrant::of(redeemed.grant, redeemed.scopes))
+    }
+
+    /// Renews a bridged authorization with the refresh token its holder presents. The rotated
+    /// refresh token, or the presented one when the upstream sends none, goes back to the holder;
+    /// an upstream `invalid_grant` is [`ExchangeError::Rejected`] and nothing is deleted.
+    pub async fn refresh_unstored(
+        &self,
+        up: &UpstreamOAuth<'_>,
+        refresh: &SecretValue,
+    ) -> Result<UpstreamGrant, ExchangeError> {
+        let params = Params::bridged(up.server)?;
+        let metadata = self.metadata(up).await?;
+        let mut form = TokenForm::new();
+        form.push("grant_type", "refresh_token");
+        form.push("refresh_token", refresh.expose());
+        let body = self
+            .token_request(up, &metadata.token_endpoint, form)
+            .await?;
+        let mut grant = self.grant_of(&params, &body)?;
+        if grant.refresh_token.is_none() {
+            grant.refresh_token = Some(refresh.clone());
+        }
+        Ok(UpstreamGrant::of(grant, Vec::new()))
+    }
+
+    /// The state, issuer and token request of a code redemption, and the identity binding of the
+    /// token it returns. Shared by the stored and the unstored exchange.
+    async fn redeem(
+        &self,
+        up: &UpstreamOAuth<'_>,
+        user: &GatewayUser,
+        params: &Params<'_>,
+        code: &str,
+        state: &str,
+        iss_param: Option<&str>,
+    ) -> Result<Redeemed, ExchangeError> {
         let record = self.take_state(up, user, state).await?;
         match iss_param {
             None => return Err(ExchangeError::MissingIssuer),
@@ -359,9 +473,9 @@ impl<F: FlowStore, V: IdTokenVerifier, S: UpstreamCredentialStore, L: TokenLock>
         let body = self
             .token_request(up, &metadata.token_endpoint, form)
             .await?;
-        let grant = self.grant_of(&params, &body)?;
+        let grant = self.grant_of(params, &body)?;
         let binding = self
-            .bind(up, user, &params, &metadata, &record, &grant)
+            .bind(up, user, params, &metadata, &record, &grant)
             .await?;
         let (issuer, subject, proof) = match binding {
             Binding::Proven {
@@ -372,28 +486,14 @@ impl<F: FlowStore, V: IdTokenVerifier, S: UpstreamCredentialStore, L: TokenLock>
             Binding::Off | Binding::Unproven => (None, None, None),
         };
         let scopes = grant.scopes.clone().unwrap_or(record.scopes);
-        let credential = self.credential_of(
-            up,
-            user,
-            &grant,
+        Ok(Redeemed {
+            grant,
             scopes,
-            Retained {
+            retained: Retained {
                 issuer,
                 subject,
                 proof,
             },
-        )?;
-        let audit = self.audit(AuditActorKind::User, user.id);
-        let version = self
-            .store
-            .put(&credential, &audit)
-            .await
-            .map_err(store_error)?;
-        Ok(UserToken {
-            access_token: grant.access_token,
-            expires_at: Some(grant.expires_at),
-            scopes: credential.scopes,
-            version,
         })
     }
 

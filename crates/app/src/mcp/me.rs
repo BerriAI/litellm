@@ -214,6 +214,7 @@ fn auth_label(auth: &UpstreamAuth) -> &'static str {
     match auth {
         UpstreamAuth::Byok { .. } => "byok",
         UpstreamAuth::Oauth2AuthorizationCode { .. } => "oauth",
+        UpstreamAuth::OauthDelegate { dcr_bridge: true } => "bridge",
         _ => "none",
     }
 }

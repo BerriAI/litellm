@@ -23,6 +23,7 @@ use litellm_app::identity::sessions::SessionFlows;
 use litellm_app::oauth::authorize::{
     AuthorizeFailure, AuthorizeRequest, AuthorizeStep, ResourceAuth, UpstreamResult,
 };
+use litellm_app::oauth::bridge::{BridgedTokens, is_bridge_code, is_bridge_refresh};
 use litellm_app::oauth::byok::ByokRequest;
 use litellm_app::oauth::exchange::{ClientAuth, JWT_BEARER, TOKEN_EXCHANGE, basic_credentials};
 use litellm_app::oauth::grants::IssuedTokens;
@@ -567,6 +568,7 @@ async fn authorize<S: OAuthFlows, A: SessionFlows>(
             }
             response
         }
+        Ok(AuthorizeStep::Upstream { to }) => redirect(to.as_str()),
         Err(AuthorizeFailure::Redirect(to)) => redirect(&to),
         Err(AuthorizeFailure::Page(error)) => error_page(&error),
     }
@@ -671,9 +673,8 @@ async fn callback<S: OAuthFlows, A: SessionFlows>(
     parts: Parts,
 ) -> Response {
     let pairs = form_pairs(parts.uri.query().unwrap_or_default().as_bytes());
-    let (Some(user), Some(handle), Some(state)) = (
+    let (Some(user), Some(state)) = (
         session_user(&st, &parts, &ctx, false, None).await,
-        flow_handle(&parts),
         only(&pairs, "state"),
     ) else {
         return error_page(&OAuthError::access_denied("sign in again"));
@@ -685,6 +686,14 @@ async fn callback<S: OAuthFlows, A: SessionFlows>(
             issuer: only(&pairs, "iss"),
         },
         _ => UpstreamResult::Denied { state },
+    };
+    // A browser that holds a connection flow handle is in the aggregate flow; any other callback
+    // continues the bridged authorization that parked this state.
+    let Some(handle) = flow_handle(&parts) else {
+        return match st.service.bridge_callback(user, result).await {
+            Ok(to) => redirect(&to),
+            Err(error) => error_page(&error),
+        };
     };
     match st.service.upstream_callback(&handle, user, result).await {
         Ok(()) => redirect("/authorize/flow"),
@@ -726,6 +735,28 @@ fn token_value(tokens: &IssuedTokens) -> Value {
 
 fn token_json(tokens: &IssuedTokens) -> Response {
     json_ok(&token_value(tokens))
+}
+
+/// The envelopes of a bridged authorization: the refresh envelope is there only when the upstream
+/// issued a refresh token.
+fn bridged_json(result: Result<BridgedTokens, OAuthError>) -> Response {
+    match result {
+        Ok(tokens) => {
+            let mut body = json!({
+                "access_token": tokens.access_token.expose(),
+                "token_type": "Bearer",
+                "expires_in": tokens.expires_in.as_secs(),
+            });
+            if let Some(refresh) = &tokens.refresh_token {
+                body["refresh_token"] = json!(refresh.expose());
+            }
+            if !tokens.scope.is_empty() {
+                body["scope"] = json!(tokens.scope);
+            }
+            json_ok(&body)
+        }
+        Err(error) => error_body(&error),
+    }
 }
 
 /// The ID-JAG and token exchange grants (RFC 7523, RFC 8693): the client authenticates with HTTP
@@ -811,19 +842,24 @@ async fn token<S: OAuthFlows, A: SessionFlows>(
                 return error_body(&OAuthError::invalid_request("code is required"));
             };
             let verifier = secret("code_verifier");
-            st.service
-                .authorization_code(CodeExchange {
-                    client_id,
-                    code: &code,
-                    redirect_uri: only(&form, "redirect_uri"),
-                    code_verifier: verifier.as_ref(),
-                })
-                .await
+            let exchange = CodeExchange {
+                client_id,
+                code: &code,
+                redirect_uri: only(&form, "redirect_uri"),
+                code_verifier: verifier.as_ref(),
+            };
+            if is_bridge_code(code.expose()) {
+                return bridged_json(st.service.bridge_code(exchange).await);
+            }
+            st.service.authorization_code(exchange).await
         }
         Some("refresh_token") => {
             let Some(refresh) = secret("refresh_token") else {
                 return error_body(&OAuthError::invalid_request("refresh_token is required"));
             };
+            if is_bridge_refresh(refresh.expose()) {
+                return bridged_json(st.service.bridge_refresh(client_id, &refresh).await);
+            }
             st.service.refresh_token(client_id, &refresh).await
         }
         Some("urn:ietf:params:oauth:grant-type:device_code") => {

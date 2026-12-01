@@ -5,10 +5,13 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use litellm_app::OsSecretRng;
+use litellm_app::oauth::authorize::BridgedGrant;
 use litellm_app::oauth::authorize::{
     AuthorizeService, ConnectServer, ResourceAuth, ResourceDirectory, TeamChoice,
     UpstreamAuthError, UpstreamAuthorizer, UserTeams,
 };
+use litellm_app::oauth::bridge::BridgeService;
+use litellm_app::oauth::envelope::BridgeEnvelopes;
 use litellm_app::oauth::grants::GrantService;
 use litellm_app::oauth::registration::RegistrationService;
 use litellm_app::oauth::{OAuthConfig, OAuthError, SharedKeys};
@@ -26,6 +29,7 @@ use litellm_ports::oauth::{
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
 use litellm_ports::sessions::{FlowKind, FlowStore, SessionStoreError};
 use litellm_util::jws::SigningKey;
+use litellm_util::secret::SecretValue;
 use ulid::Ulid;
 use url::Url;
 use zeroize::Zeroizing;
@@ -303,6 +307,22 @@ pub struct Upstream {
     pub started: Arc<Mutex<Vec<(McpServerId, String)>>>,
     pub completed: Arc<Mutex<Vec<McpServerId>>>,
     pub needs: Arc<Mutex<Vec<McpServerId>>>,
+    /// The name of the one bridged server and its id.
+    pub bridge: Arc<Mutex<Option<(String, McpServerId)>>>,
+    /// The (code, state) pairs redeemed and the refresh tokens presented for renewal.
+    pub redeemed: Arc<Mutex<Vec<(String, String)>>>,
+    pub renewed: Arc<Mutex<Vec<String>>>,
+    /// When set, redeeming and renewing fail with this.
+    pub refuse: Arc<Mutex<Option<UpstreamAuthError>>>,
+}
+
+fn bridged_grant(access: &str, refresh: &str) -> BridgedGrant {
+    BridgedGrant {
+        access: SecretValue::new(access),
+        refresh: Some(SecretValue::new(refresh)),
+        expires_at: Timestamp::from_second(1_800_000_000 + 7_200).unwrap(),
+        scopes: vec!["read".to_owned()],
+    }
 }
 
 impl UpstreamAuthorizer for Upstream {
@@ -346,6 +366,54 @@ impl UpstreamAuthorizer for Upstream {
         self.completed.lock().unwrap().push(server);
         Ok(())
     }
+
+    async fn bridged(
+        &self,
+        _: UserId,
+        name: &str,
+    ) -> Result<Option<McpServerId>, UpstreamAuthError> {
+        Ok(self
+            .bridge
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(bridged, _)| bridged == name)
+            .map(|(_, id)| *id))
+    }
+
+    async fn redeem(
+        &self,
+        _: UserId,
+        _: McpServerId,
+        code: &str,
+        state: &str,
+        _: Option<&str>,
+    ) -> Result<BridgedGrant, UpstreamAuthError> {
+        self.redeemed
+            .lock()
+            .unwrap()
+            .push((code.to_owned(), state.to_owned()));
+        match *self.refuse.lock().unwrap() {
+            Some(error) => Err(error),
+            None => Ok(bridged_grant("upstream-access-1", "upstream-refresh-1")),
+        }
+    }
+
+    async fn renew(
+        &self,
+        _: UserId,
+        _: McpServerId,
+        refresh: &SecretValue,
+    ) -> Result<BridgedGrant, UpstreamAuthError> {
+        self.renewed
+            .lock()
+            .unwrap()
+            .push(refresh.expose().to_owned());
+        match *self.refuse.lock().unwrap() {
+            Some(error) => Err(error),
+            None => Ok(bridged_grant("upstream-access-2", "upstream-refresh-2")),
+        }
+    }
 }
 
 pub struct NoFetch;
@@ -363,6 +431,7 @@ impl DocumentFetcher for NoFetch {
 
 pub type Registration = RegistrationService<MemClients, MemFlows>;
 pub type Authorize = AuthorizeService<Registration, MemFlows, Teams, Upstream, Resources>;
+pub type Bridge = BridgeService<Registration, MemFlows, Upstream>;
 
 pub struct Rig {
     pub clock: TestClock,
@@ -371,6 +440,8 @@ pub struct Rig {
     pub registration: Arc<Registration>,
     pub grants: Arc<GrantService<MemGrants>>,
     pub authorize: Authorize,
+    pub bridge: Bridge,
+    pub envelopes: Arc<BridgeEnvelopes>,
     pub upstream: Upstream,
     pub cfg: Arc<OAuthConfig>,
     pub team: TeamId,
@@ -435,6 +506,22 @@ pub fn rig() -> Rig {
         Arc::new(clock.clone()),
         Arc::clone(&cfg),
     );
+    let envelopes = Arc::new(BridgeEnvelopes::new(
+        Arc::clone(&keys) as Arc<dyn litellm_ports::oauth::EnvelopeJws>,
+        shared_keys(),
+        Arc::new(clock.clone()),
+        Arc::clone(&cfg),
+    ));
+    let bridge = BridgeService::new(
+        Arc::clone(&registration),
+        flows.clone(),
+        upstream.clone(),
+        Arc::clone(&envelopes),
+        shared_keys(),
+        Arc::new(OsSecretRng),
+        Arc::new(clock.clone()),
+        Arc::clone(&cfg),
+    );
     Rig {
         clock,
         flows,
@@ -442,6 +529,8 @@ pub fn rig() -> Rig {
         registration,
         grants,
         authorize,
+        bridge,
+        envelopes,
         upstream,
         cfg,
         team,
