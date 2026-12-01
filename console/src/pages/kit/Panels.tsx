@@ -745,7 +745,16 @@ function SettingView({ panel }: { panel: SettingPanel }) {
 function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
   const { t } = useTranslation();
   const offered = useOffered();
-  const { state, reload } = useLoad((signal) => request<unknown>('GET', path, { signal }), path);
+  // A document never written reads as 404: the panel shows an empty document and the first write
+  // carries no version.
+  const { state, reload } = useLoad(
+    (signal) =>
+      request<unknown>('GET', path, { signal }).catch((error: unknown) => {
+        if (error instanceof ApiError && error.status === 404) return undefined;
+        throw error;
+      }),
+    path,
+  );
   const [text, setText] = useState<string | undefined>(undefined);
   const [failure, setFailure] = useState<unknown>(undefined);
   const [invalid, setInvalid] = useState(false);
@@ -757,8 +766,9 @@ function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
 
   if (state.status === 'loading') return <p role="status">{t('shell.loading')}</p>;
   if (state.status === 'error') return <Failure error={state.error} />;
-  const { data, etag } = state.data;
-  const whole = panel.value !== undefined && isRow(data) ? data[panel.value] : data;
+  const { data, etag } = state.data ?? { data: undefined, etag: undefined };
+  const whole =
+    state.data === undefined ? {} : panel.value !== undefined && isRow(data) ? data[panel.value] : data;
   const held =
     panel.omit !== undefined && isRow(whole)
       ? Object.fromEntries(Object.entries(whole).filter(([name]) => !(panel.omit ?? []).includes(name)))
