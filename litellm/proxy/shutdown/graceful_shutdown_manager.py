@@ -155,6 +155,11 @@ class GracefulShutdownManager:
         cls._open_requests -= 1
 
     @classmethod
+    def _drain_count(cls) -> int:
+        """Open requests per the drain layer, or per InFlightRequestsMiddleware in an app the drain layer does not wrap."""
+        return max(cls.open_requests(), get_in_flight_requests())
+
+    @classmethod
     def start_shutdown(cls, clock: Callable[[], float] = time.monotonic) -> None:
         """
         Mark the worker as draining. Idempotent — repeated calls (e.g. SIGTERM
@@ -166,7 +171,7 @@ class GracefulShutdownManager:
         cls._shutdown_started_at = clock()
         verbose_proxy_logger.info(
             "graceful_shutdown_started in_flight_requests=%s",
-            get_in_flight_requests(),
+            cls._drain_count(),
         )
 
     @classmethod
@@ -226,8 +231,9 @@ class GracefulShutdownManager:
                 (the /health/drain endpoint), set this so waiting drain calls
                 are excluded from the open-request target and join an in-progress
                 drain instead of returning 0.
-            count_fn: Source of the current open-request count. Defaults to
-                ``open_requests()``; injectable for tests.
+            count_fn: Source of the current open-request count. Defaults to the
+                larger of ``open_requests()`` and ``get_in_flight_requests()``;
+                injectable for tests.
             poll_interval: Seconds between count polls.
             log_interval: Minimum seconds between ``drain_waiting`` log lines.
             min_seconds: Hold the drain until this many seconds passed since the
@@ -249,7 +255,7 @@ class GracefulShutdownManager:
             drain: Final = existing or asyncio.create_task(
                 cls._run_drain(
                     timeout=cls.remaining(clock=clock) if timeout is None else timeout,
-                    count_fn=cls.open_requests if count_fn is None else count_fn,
+                    count_fn=cls._drain_count if count_fn is None else count_fn,
                     poll_interval=poll_interval,
                     log_interval=log_interval,
                     min_seconds=min_seconds,

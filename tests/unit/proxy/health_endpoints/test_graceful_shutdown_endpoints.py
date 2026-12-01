@@ -602,7 +602,7 @@ def _start_drain(proxy: httpx.AsyncClient) -> asyncio.Task[httpx.Response]:
     return asyncio.create_task(proxy.get("/health/drain", headers={"X-Drain-Token": "tok"}))
 
 
-async def _still_waiting(drain: asyncio.Task[httpx.Response]) -> bool:
+async def _still_waiting(drain: asyncio.Task[object]) -> bool:
     await asyncio.wait((drain,), timeout=_DRAIN_POLL_WINDOW_S)
     return not drain.done()
 
@@ -669,6 +669,37 @@ async def test_drain_waits_for_a_queued_request_until_it_is_admitted_and_answere
     assert second_response.json() == {"name": "second"}
     assert drained.status_code == 200, drained.text
     assert drained.json() == {"status": "drained", "drained_requests": 2}
+
+
+@pytest.mark.asyncio
+async def test_lifespan_drain_waits_for_a_request_in_an_app_the_drain_layer_does_not_wrap(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("GRACEFUL_SHUTDOWN_TIMEOUT", raising=False)
+    held: Final = _Gate()
+    app: Final = FastAPI()
+    app.add_middleware(InFlightRequestsMiddleware)
+
+    @app.get("/graceful-drain-test/hold")
+    async def hold() -> str:
+        held.entered.set()
+        await held.release.wait()
+        return "answered"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        request: Final = asyncio.create_task(client.get("/graceful-drain-test/hold"))
+        try:
+            await asyncio.wait_for(held.entered.wait(), timeout=5)
+            drain: Final = asyncio.create_task(GracefulShutdownManager.wait_for_drain(poll_interval=0.01))
+            waiting_while_held: Final = await _still_waiting(drain)
+        finally:
+            held.release.set()
+        response: Final = await request
+        drained: Final = await asyncio.wait_for(drain, timeout=5)
+    assert waiting_while_held
+    assert response.status_code == 200, response.text
+    assert response.json() == "answered"
+    assert drained == 1
 
 
 @pytest.mark.asyncio
