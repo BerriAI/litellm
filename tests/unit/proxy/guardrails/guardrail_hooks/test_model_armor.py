@@ -2535,6 +2535,68 @@ def _file_message(file_data_b64: str, mime: str = "application/pdf", filename: s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", (False, True), ids=("clean", "flagged"))
+async def test_pre_call_scans_file_only_responses_input(blocked: bool) -> None:
+    guardrail: Final = _make_guardrail()
+    pdf_b64: Final = base64.b64encode(PDF_BYTES).decode()
+    request_input: Final = [
+        {"role": "user", "content": [{"type": "input_file", "file_data": pdf_b64, "filename": "doc.pdf"}]}
+    ]
+    data: Final = {"input": request_input, "metadata": {"guardrails": ["model-armor-test"]}}
+    auth: Final = UserAPIKeyAuth()
+    cache: Final = MagicMock(spec=DualCache)
+    with patch.object(guardrail.async_handler, "post", AsyncMock(return_value=_armor_response(blocked))) as post:
+        if blocked:
+            with pytest.raises(HTTPException) as exc_info:
+                await guardrail.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses")
+            assert exc_info.value.status_code == 400
+            assert "Content blocked by Model Armor" in str(exc_info.value.detail)
+        else:
+            result: Final = await guardrail.async_pre_call_hook(
+                user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses"
+            )
+            assert result == data
+            assert data["input"] == request_input
+
+    assert _byte_items_sent(post) == [{"byteDataType": "PDF", "byteData": pdf_b64}]
+    assert "model-armor-test" in data["metadata"]["applied_guardrails"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field, reference", (("file_id", "file-abc123"), ("file_url", "https://example.test/doc.pdf")))
+@pytest.mark.parametrize(
+    "fail_on_error, skip_unscannable, blocked",
+    ((True, False, True), (False, False, False), (True, True, False)),
+    ids=("default", "fail-open", "skip-unscannable"),
+)
+async def test_pre_call_applies_chat_file_reference_policy_to_responses(
+    field: str, reference: str, fail_on_error: bool, skip_unscannable: bool, blocked: bool
+) -> None:
+    guardrail: Final = _make_guardrail(fail_on_error=fail_on_error, skip_unscannable_attachments=skip_unscannable)
+    data: Final = {
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_file", field: reference}]}
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+    auth: Final = UserAPIKeyAuth()
+    cache: Final = MagicMock(spec=DualCache)
+    with patch.object(guardrail.async_handler, "post", AsyncMock()) as post:
+        if blocked:
+            with pytest.raises(HTTPException) as exc_info:
+                await guardrail.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses")
+            assert exc_info.value.status_code == 400
+            assert "could not scan an attachment" in str(exc_info.value.detail)
+        else:
+            result: Final = await guardrail.async_pre_call_hook(
+                user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses"
+            )
+            assert result == data
+
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_pre_call_blocks_harmful_pdf_attachment():
     """Pre-call hook must scan an inline PDF attachment and block on a Model Armor match.
 

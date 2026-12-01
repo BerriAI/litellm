@@ -1,3 +1,4 @@
+import base64
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -22,6 +23,8 @@ _SCAN: Final = "/v1/projects/synthetic/locations/us/templates/responses:sanitize
 _MODEL: Final = "model-armor-responses"
 _TEXT: Final = "What makes a rainbow?"
 _FLAGGED_TEXT: Final = "A prompt flagged by the test template"
+_FLAGGED_FILE: Final = base64.b64encode(_FLAGGED_TEXT.encode()).decode()
+_FLAGGED_FILE_SCAN: Final = {"userPromptData": {"byteItem": {"byteDataType": "TXT", "byteData": _FLAGGED_FILE}}}
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,7 +37,7 @@ def _armor_peer(request: Request) -> Reply:
     if request.target == _TOKEN:
         return Reply(body=b'{"access_token":"synthetic-google-token","expires_in":3600,"token_type":"Bearer"}')
     if request.target == _SCAN:
-        if _OBJECT.validate_json(request.body) == {"userPromptData": {"text": _FLAGGED_TEXT}}:
+        if _OBJECT.validate_json(request.body) in ({"userPromptData": {"text": _FLAGGED_TEXT}}, _FLAGGED_FILE_SCAN):
             return Reply(
                 body=b'{"sanitizationResult":{"filterMatchState":"MATCH_FOUND","filterResults":'
                 b'{"piAndJailbreak":{"piAndJailbreakFilterResult":{"matchState":"MATCH_FOUND"}}}}}'
@@ -116,4 +119,24 @@ def test_model_armor_scans_responses_input(
         {"userPromptData": {"text": text}}
     ]
     assert response.status_code == expected_status, response.text
+    assert response.headers.get("x-litellm-applied-guardrails") == _GUARDRAIL
+
+
+@pytest.mark.parametrize("stream", (False, True), ids=("json", "stream"))
+def test_model_armor_blocks_flagged_responses_file(model_armor_rig: _Rig, stream: bool) -> None:
+    part: Final = {
+        "type": "input_file",
+        "filename": "prompt.txt",
+        "file_data": f"data:text/plain;base64,{_FLAGGED_FILE}",
+    }
+    response: Final = model_armor_rig.gateway.request(
+        "POST",
+        "/v1/responses",
+        {"model": _MODEL, "input": [{"role": "user", "content": [part]}], "stream": stream, "max_output_tokens": 64},
+    )
+
+    assert [_OBJECT.validate_json(r.body) for r in model_armor_rig.armor.drain() if r.target == _SCAN] == [
+        _FLAGGED_FILE_SCAN
+    ]
+    assert response.status_code == 400, response.text
     assert response.headers.get("x-litellm-applied-guardrails") == _GUARDRAIL

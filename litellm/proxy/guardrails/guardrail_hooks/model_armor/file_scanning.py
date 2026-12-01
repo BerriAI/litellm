@@ -15,13 +15,16 @@ is false) rather than letting an unscanned document reach the model.
 import base64
 import binascii
 import mimetypes
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import Annotated, Final, Literal
 
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.responses.litellm_completion_transformation.transformation import decode_responses_media
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
 
@@ -109,7 +112,27 @@ def plan_file_scans(messages: Sequence[AllMessageValues]) -> FileScanPlan:
     base64 fails to decode; the hook fails closed on these. Inline content of an unsupported
     type (for example an image) is neither scanned nor counted, it is simply left alone.
     """
-    classified: Final = tuple(_classify_block(block) for message in messages for block in _content_blocks(message))
+    return _plan_file_blocks(chain.from_iterable(_content_blocks(message) for message in messages))
+
+
+def plan_responses_file_scans(items: Sequence[object]) -> FileScanPlan:
+    """Classify file parts in Responses input using the Chat Completions file policy."""
+    return _plan_file_blocks(chain.from_iterable(_responses_item_file_blocks(item) for item in items))
+
+
+def _responses_item_file_blocks(item: object) -> Iterable[object]:
+    fields: Final = as_str_mapping(item)
+    if fields is None:
+        return
+    yield from (
+        decode_responses_media(part) or {"type": "file", "file": {}}
+        for block in (fields, *(as_object_list(fields.get("content")) or ()))
+        if (part := as_str_mapping(block)) is not None and part.get("type") in ("input_file", "file")
+    )
+
+
+def _plan_file_blocks(blocks: Iterable[object]) -> FileScanPlan:
+    classified: Final = tuple(_classify_block(block) for block in blocks)
     attachments: Final = tuple(attachment for attachment, _ in classified if attachment is not None)
     unscannable_count = sum(1 for attachment, is_unscannable in classified if attachment is None and is_unscannable)
     return FileScanPlan(attachments=attachments, unscannable_count=unscannable_count)

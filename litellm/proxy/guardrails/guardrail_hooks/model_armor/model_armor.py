@@ -52,7 +52,9 @@ from litellm.proxy.guardrails.anthropic_sse import (
 )
 from litellm.proxy.guardrails.guardrail_hooks.model_armor.file_scanning import (
     MODEL_ARMOR_MAX_FILE_SIZE_BYTES,
+    FileScanPlan,
     plan_file_scans,
+    plan_responses_file_scans,
 )
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
 from litellm.types.llms.openai import (
@@ -743,7 +745,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             detail={"error": f"Model Armor could not scan an attachment and blocked the request: {reason}"},
         )
 
-    async def _scan_request_files(self, messages: Sequence[AllMessageValues], data: dict[str, object]) -> None:
+    async def _scan_request_files(
+        self,
+        messages: Sequence[AllMessageValues],
+        data: dict[str, object],
+        responses_plan: FileScanPlan | None = None,
+    ) -> None:
         """Submit inline document/file attachments to Model Armor and block on any findings.
 
         Each attachment is sent through the byte API and a MATCH_FOUND raises a 400 before the
@@ -761,7 +768,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             add_guardrail_to_applied_guardrails_header,
         )
 
-        plan: Final = plan_file_scans(messages)
+        plan: Final = responses_plan if responses_plan is not None else plan_file_scans(messages)
         attachments: Final = plan.attachments
         skip_unscannable: Final = bool(self.optional_params.get("skip_unscannable_attachments", False))
         if skip_unscannable and plan.unscannable_count > 0:
@@ -868,13 +875,17 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         is_responses: Final = call_type == CallTypes.aresponses.value
         responses_input: Final = _REQUEST_FIELDS.validate_python(data).get("input") if is_responses else None
-        targets: Final = tuple(_responses_text_targets(as_object_list(responses_input) or ()))
+        responses_items: Final = as_object_list(responses_input) or ()
+        targets: Final = tuple(_responses_text_targets(responses_items))
         messages: Final = data.get("messages")
-        if not is_responses:
-            if not messages:
-                verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
-                return data
-            await self._scan_request_files(messages=messages, data=data)
+        if not is_responses and not messages:
+            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
+            return data
+        await self._scan_request_files(
+            messages=messages or (),
+            data=data,
+            responses_plan=plan_responses_file_scans(responses_items) if is_responses else None,
+        )
         responses_text: Final = (
             responses_input if isinstance(responses_input, str) else "\n".join(text for _, _, text in targets)
         )
