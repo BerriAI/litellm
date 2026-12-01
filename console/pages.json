@@ -5,10 +5,24 @@
       "path": "/login",
       "group": "top",
       "requires": [],
-      "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "gated": [
+        "saml_sso",
+        "org_idp"
+      ],
+      "functions": [
+        "local_login",
+        "sso_redirect",
+        "bootstrap_wizard",
+        "login_error_codes"
+      ],
+      "api": [
+        "/ui/v1/config",
+        "/auth/v1/local/login",
+        "/admin/v1/bootstrap"
+      ],
+      "depends": [
+        "P6"
+      ]
     },
     {
       "id": "onboarding",
@@ -16,9 +30,19 @@
       "group": "top",
       "requires": [],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "get_token_and_set_password",
+        "existing_account_accept",
+        "sso_link_for_enforced_org"
+      ],
+      "api": [
+        "/onboarding/get_token",
+        "/onboarding/claim_token",
+        "/ui/v1/config"
+      ],
+      "depends": [
+        "P6"
+      ]
     },
     {
       "id": "chat",
@@ -26,18 +50,39 @@
       "group": "top",
       "requires": [],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "model_select",
+        "multi_turn_stream",
+        "mcp_attach",
+        "attachments",
+        "playground_key_in_memory_only"
+      ],
+      "api": [
+        "/v1/models",
+        "/v1/chat/completions",
+        "/admin/v1/me/playground-keys"
+      ],
+      "depends": [
+        "P7"
+      ]
     },
     {
       "id": "chat-api-keys",
       "path": "/chat/api-keys",
       "group": "top",
-      "requires": [],
+      "requires": [
+        "keys:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "list",
+        "create",
+        "revoke"
+      ],
+      "api": [
+        "/admin/v1/keys",
+        "/admin/v1/keys/{id}/revoke"
+      ],
       "depends": []
     },
     {
@@ -46,8 +91,13 @@
       "group": "top",
       "requires": [],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "my_usage",
+        "budget_remaining"
+      ],
+      "api": [
+        "/admin/v1/budget-balances"
+      ],
       "depends": []
     },
     {
@@ -56,27 +106,43 @@
       "group": "top",
       "requires": [],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "models_with_price_and_context"
+      ],
+      "api": [
+        "/v1/models",
+        "/admin/v1/me/playground-keys"
+      ],
       "depends": []
     },
     {
       "id": "chat-integrations",
       "path": "/chat/integrations",
       "group": "top",
-      "requires": [],
+      "requires": [
+        "keys:write"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "setup_instructions",
+        "one_click_key_with_integration_prefix"
+      ],
+      "api": [
+        "/admin/v1/keys"
+      ],
       "depends": []
     },
     {
       "id": "chat-logs",
       "path": "/chat/logs",
       "group": "top",
-      "requires": [],
+      "requires": [
+        "request_logs:read"
+      ],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "my_request_logs"
+      ],
       "api": [],
       "depends": []
     },
@@ -86,9 +152,16 @@
       "group": "top",
       "requires": [],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "list_connections",
+        "start_device_flow",
+        "poll_states",
+        "disconnect"
+      ],
       "api": [],
-      "depends": []
+      "depends": [
+        "P5"
+      ]
     },
     {
       "id": "connect",
@@ -96,9 +169,15 @@
       "group": "top",
       "requires": [],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "pick_server",
+        "per_server_oauth_or_byok",
+        "client_config"
+      ],
       "api": [],
-      "depends": []
+      "depends": [
+        "P7"
+      ]
     },
     {
       "id": "mcp-oauth-callback",
@@ -106,9 +185,13 @@
       "group": "top",
       "requires": [],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "exchange_and_close"
+      ],
       "api": [],
-      "depends": []
+      "depends": [
+        "P7"
+      ]
     },
     {
       "id": "model_hub",
@@ -116,9 +199,15 @@
       "group": "top",
       "requires": [],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "public_catalog_cards",
+        "table_view",
+        "works_without_login_when_enabled"
+      ],
       "api": [],
-      "depends": []
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "model_hub_table",
@@ -126,9 +215,15 @@
       "group": "top",
       "requires": [],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "public_catalog_cards",
+        "table_view",
+        "works_without_login_when_enabled"
+      ],
       "api": [],
-      "depends": []
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "moyai",
@@ -136,9 +231,15 @@
       "group": "top",
       "requires": [],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "flag_gated_connect_code"
+      ],
+      "api": [
+        "/ui/v1/config"
+      ],
+      "depends": [
+        "A.4"
+      ]
     },
     {
       "id": "change-password",
@@ -146,27 +247,63 @@
       "group": "dashboard",
       "requires": [],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "change_password"
+      ],
+      "api": [
+        "/admin/v1/me/password"
+      ],
+      "depends": [
+        "P6"
+      ]
     },
     {
       "id": "api-keys",
       "path": "/api-keys",
       "group": "dashboard",
-      "requires": [],
-      "gated": [],
-      "functions": [],
-      "api": [],
+      "requires": [
+        "keys:read"
+      ],
+      "gated": [
+        "scoped_guardrails",
+        "scoped_callbacks"
+      ],
+      "functions": [
+        "list_filter_search",
+        "create_incl_service_account_and_agent_key",
+        "edit_models_tags_limits_object_permissions",
+        "rotate_claim_block_unblock_revoke",
+        "bulk_update",
+        "period_spend",
+        "reset_spend_via_adjustment"
+      ],
+      "api": [
+        "/admin/v1/keys",
+        "/admin/v1/keys/{id}",
+        "/admin/v1/keys/{id}/rotate",
+        "/admin/v1/keys/{id}/claim",
+        "/admin/v1/keys/{id}/block",
+        "/admin/v1/keys/{id}/unblock",
+        "/admin/v1/keys/{id}/revoke",
+        "/admin/v1/keys/bulk-update",
+        "/admin/v1/budget-balances",
+        "/admin/v1/budget-adjustments"
+      ],
       "depends": []
     },
     {
       "id": "access-groups",
       "path": "/access-groups",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "access_groups:read"
+      ],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "crud",
+        "grant_to_org_team_key",
+        "group_budget"
+      ],
       "api": [],
       "depends": []
     },
@@ -174,9 +311,14 @@
       "id": "budgets",
       "path": "/budgets",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "limits:read"
+      ],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "template_crud",
+        "referrers_update_together"
+      ],
       "api": [],
       "depends": []
     },
@@ -184,9 +326,16 @@
       "id": "organizations",
       "path": "/organizations",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "organizations:read"
+      ],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "crud",
+        "members_add_remove_role",
+        "models_limits_object_permissions",
+        "teams_under_org"
+      ],
       "api": [],
       "depends": []
     },
@@ -194,19 +343,34 @@
       "id": "projects",
       "path": "/projects",
       "group": "dashboard",
-      "requires": [],
-      "gated": [],
-      "functions": [],
-      "api": [],
+      "requires": [
+        "projects:read"
+      ],
+      "gated": [
+        "projects"
+      ],
+      "functions": [
+        "crud",
+        "project_keys",
+        "model_quota"
+      ],
+      "api": [
+        "/admin/v1/keys"
+      ],
       "depends": []
     },
     {
       "id": "tag-management",
       "path": "/tag-management",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "tags:read"
+      ],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "crud",
+        "tag_usage"
+      ],
       "api": [],
       "depends": []
     },
@@ -214,31 +378,113 @@
       "id": "teams",
       "path": "/teams",
       "group": "dashboard",
-      "requires": [],
-      "gated": [],
-      "functions": [],
-      "api": [],
+      "requires": [
+        "teams:read"
+      ],
+      "gated": [
+        "scoped_callbacks"
+      ],
+      "functions": [
+        "crud",
+        "members_incl_bulk",
+        "member_permissions_read_only",
+        "member_budget_adjustment",
+        "models_and_aliases",
+        "team_callbacks",
+        "default_team_settings",
+        "joinable_teams",
+        "team_keys",
+        "spend_by_member",
+        "deleted_teams_view"
+      ],
+      "api": [
+        "/admin/v1/teams",
+        "/admin/v1/budget-adjustments",
+        "/admin/v1/teams/{id}/join"
+      ],
       "depends": []
     },
     {
       "id": "users",
       "path": "/users",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "users:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "crud",
+        "bulk_create_and_update",
+        "roles",
+        "invite_and_resend",
+        "default_user_settings",
+        "user_detail",
+        "max_users_limit_message"
+      ],
+      "api": [
+        "/admin/v1/invitations",
+        "/admin/v1/invitations/{id}"
+      ],
       "depends": []
     },
     {
       "id": "admin-panel",
       "path": "/admin-panel",
       "group": "dashboard",
-      "requires": [],
-      "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "requires": [
+        "identity_providers:read"
+      ],
+      "gated": [
+        "saml_sso",
+        "org_idp",
+        "scoped_ip_allowlist",
+        "scim",
+        "ui_customization"
+      ],
+      "functions": [
+        "idp_crud_and_test",
+        "group_to_role_mapping",
+        "org_email_domains",
+        "platform_ip_allowlist_with_lockout_confirmation",
+        "login_throttle_and_password_policy",
+        "session_limits",
+        "scim_tokens_shown_once",
+        "scim_guard_approve_reset",
+        "nav_visibility_and_page_access",
+        "user_banner",
+        "default_language",
+        "body_mode_retention_redaction",
+        "org_and_team_overrides_only_tighten",
+        "read_only_status_and_test",
+        "plugin_list_and_enable",
+        "settings_read_write"
+      ],
+      "api": [
+        "/admin/v1/identity-providers",
+        "/admin/v1/identity-providers/{id}/test",
+        "/admin/v1/identity-providers/{id}",
+        "/admin/v1/identity-providers/{idp_id}/role-mappings",
+        "/admin/v1/identity-providers/{idp_id}/role-mappings/{id}",
+        "/admin/v1/org-email-domains",
+        "/admin/v1/org-email-domains/{id}/verify",
+        "/admin/v1/org-email-domains/{id}/approve",
+        "/admin/v1/org-email-domains/{id}/revoke",
+        "/admin/v1/platform-settings/auth",
+        "/admin/v1/identity-providers/{idp_id}/scim-tokens",
+        "/admin/v1/identity-providers/{idp_id}/scim-tokens/{id}/rotate",
+        "/admin/v1/identity-providers/{idp_id}/scim-tokens/{id}",
+        "/admin/v1/identity-providers/{idp_id}/scim-guard",
+        "/admin/v1/identity-providers/{idp_id}/scim-guard/approve",
+        "/admin/v1/identity-providers/{idp_id}/scim-guard/reset",
+        "/admin/v1/ui-settings",
+        "/admin/v1/settings/request-logging",
+        "/admin/v1/orgs/{org_id}/logging-policy",
+        "/admin/v1/teams/{team_id}/logging-policy",
+        "/admin/v1/settings/websearch-interception"
+      ],
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "models-and-endpoints",
@@ -386,51 +632,166 @@
       "id": "logging-and-alerts",
       "path": "/logging-and-alerts",
       "group": "dashboard",
-      "requires": [],
-      "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "requires": [
+        "integrations:read"
+      ],
+      "gated": [
+        "scoped_callbacks",
+        "callback.gcs_bucket",
+        "callback.azure_blob",
+        "callback.gcs_pubsub",
+        "alert.pagerduty",
+        "alert.email_sendgrid",
+        "alert.email_resend",
+        "email_branding"
+      ],
+      "functions": [
+        "callback_instances_crud_and_test",
+        "finops_exports",
+        "alert_type_routes",
+        "alert_settings_thresholds_dedup_silence",
+        "email_event_settings",
+        "ms_teams",
+        "service_connectivity_test"
+      ],
+      "api": [
+        "/admin/v1/integrations",
+        "/admin/v1/integrations/{id}/test",
+        "/admin/v1/integrations/{id}/pause",
+        "/admin/v1/integrations/{id}/resume",
+        "/admin/v1/integrations/{id}",
+        "/admin/v1/exports",
+        "/admin/v1/exports/{integration_id}/run",
+        "/admin/v1/alert-routes",
+        "/admin/v1/alert-routes/{id}",
+        "/admin/v1/alert-detectors",
+        "/admin/v1/alert-detectors/{name}",
+        "/admin/v1/alert-silences",
+        "/admin/v1/alert-silences/{id}",
+        "/admin/v1/email-event-settings",
+        "/admin/v1/email-event-settings/reset",
+        "/admin/v1/alert-channels",
+        "/admin/v1/alert-channels/{id}",
+        "/admin/v1/alert-channels/{id}/test"
+      ],
+      "depends": [
+        "P8"
+      ]
     },
     {
       "id": "guardrails",
       "path": "/guardrails",
       "group": "dashboard",
-      "requires": [],
-      "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "requires": [
+        "guardrails:read"
+      ],
+      "gated": [
+        "scoped_guardrails"
+      ],
+      "functions": [
+        "instance_crud",
+        "provider_param_schema",
+        "test_apply",
+        "cel_rule_test",
+        "blocked_words_validate",
+        "submissions_approve_reject",
+        "realtime_test"
+      ],
+      "api": [
+        "/admin/v1/guardrails",
+        "/admin/v1/guardrails/{id}",
+        "/admin/v1/guardrail-drivers",
+        "/admin/v1/guardrails/test",
+        "/admin/v1/content-filter-lists",
+        "/admin/v1/content-filter-lists/validate",
+        "/admin/v1/guardrails/{id}/approve",
+        "/admin/v1/guardrails/{id}/reject"
+      ],
+      "depends": [
+        "P8"
+      ]
     },
     {
       "id": "policies",
       "path": "/policies",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "policies:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "policy_versions_draft_publish_archive",
+        "attachments_and_impact_estimate",
+        "resolve_and_pipeline_test",
+        "templates_enrich_suggest_test"
+      ],
+      "api": [
+        "/admin/v1/policies",
+        "/admin/v1/policies/{id}",
+        "/admin/v1/policies/{id}/status",
+        "/admin/v1/policies/{policy_id}/versions",
+        "/admin/v1/policy-attachments",
+        "/admin/v1/policy-attachments/{id}",
+        "/admin/v1/policy-attachments/estimate-impact",
+        "/admin/v1/policies/resolve",
+        "/admin/v1/policies/test-pipeline",
+        "/admin/v1/policy-templates",
+        "/admin/v1/policy-templates/enrich",
+        "/admin/v1/policy-templates/suggest",
+        "/admin/v1/policy-templates/test"
+      ],
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "prompts",
       "path": "/prompts",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "prompts:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "crud_versions_environments",
+        "dotprompt_convert",
+        "external_source_sync_status"
+      ],
+      "api": [
+        "/admin/v1/prompts",
+        "/admin/v1/prompts/{id}",
+        "/admin/v1/prompts/{prompt_id}/versions",
+        "/admin/v1/prompts/convert-dotprompt"
+      ],
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "mcp-servers",
       "path": "/mcp-servers",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "mcp_servers:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "server_crud_import_discover_openapi",
+        "health_status",
+        "submissions_and_toolsets",
+        "sessions_list_terminate",
+        "user_credentials_and_variables",
+        "semantic_filter_and_tool_search_settings",
+        "tool_test_list_call",
+        "gateway_egress_ip",
+        "make_public"
+      ],
+      "api": [
+        "/admin/v1/mcp-settings/semantic-filter"
+      ],
+      "depends": [
+        "P7"
+      ]
     },
     {
       "id": "vector-stores",
@@ -438,39 +799,77 @@
       "group": "dashboard",
       "requires": [],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "register_create_edit_delete",
+        "rag_ingest",
+        "retrieval_test",
+        "credentials_selector"
+      ],
       "api": [],
-      "depends": []
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "agents",
       "path": "/agents",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "agents:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "registry_crud",
+        "agent_card_discovery",
+        "identity_providers",
+        "kill_switch",
+        "make_public",
+        "agent_keys",
+        "agent_spend"
+      ],
+      "api": [
+        "/admin/v1/agents",
+        "/admin/v1/agents/{id}",
+        "/admin/v1/agents/discover",
+        "/admin/v1/agents/{id}/kill-switch",
+        "/admin/v1/agents/{id}/make-public"
+      ],
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "memory",
       "path": "/memory",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "memories:read"
+      ],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "list_edit_delete_by_user_and_team"
+      ],
       "api": [],
-      "depends": []
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "skills",
       "path": "/skills",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "skills:read"
+      ],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "plugin_marketplace_register_toggle_delete",
+        "hosted_skills"
+      ],
       "api": [],
-      "depends": []
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "workflows",
@@ -478,29 +877,56 @@
       "group": "dashboard",
       "requires": [],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "runs_list_detail_events_messages"
+      ],
       "api": [],
-      "depends": []
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "search-tools",
       "path": "/search-tools",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "search_tools:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "crud",
+        "providers_list",
+        "connection_test"
+      ],
+      "api": [
+        "/admin/v1/search-tools",
+        "/admin/v1/search-tools/{id}",
+        "/admin/v1/search-tools/providers",
+        "/admin/v1/search-tools/{id}/test-connection"
+      ],
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "model-hub-table",
       "path": "/model-hub-table",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "settings:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "visibility_toggles_for_groups_agents_servers",
+        "useful_links_and_intro",
+        "claude_code_plugin_toggle"
+      ],
+      "api": [
+        "/admin/v1/hub-settings"
+      ],
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "telemetry",
@@ -508,18 +934,34 @@
       "group": "dashboard",
       "requires": [],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "flag_gated_switch_and_report_preview"
+      ],
+      "api": [
+        "/ui/v1/config"
+      ],
+      "depends": [
+        "A.4"
+      ]
     },
     {
       "id": "ui-theme",
       "path": "/ui-theme",
       "group": "dashboard",
-      "requires": [],
-      "gated": [],
-      "functions": [],
-      "api": [],
+      "requires": [
+        "ui_settings:read"
+      ],
+      "gated": [
+        "ui_customization"
+      ],
+      "functions": [
+        "theme_color_logo_favicon"
+      ],
+      "api": [
+        "/admin/v1/ui-settings",
+        "/admin/v1/ui-settings/logo",
+        "/admin/v1/ui-settings/favicon"
+      ],
       "depends": []
     },
     {
@@ -528,9 +970,27 @@
       "group": "dashboard",
       "requires": [],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "chat_compare_agent_builder_compliance_systemone",
+        "endpoint_matrix_chat_responses_messages_images_audio_embeddings_realtime",
+        "attach_mcp_vector_guardrail_policy"
+      ],
+      "api": [
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/embeddings",
+        "/v1/images/generations",
+        "/v1/audio/speech",
+        "/admin/v1/policies/test-pipeline",
+        "/admin/v1/guardrails/test",
+        "/admin/v1/me/playground-keys"
+      ],
+      "depends": [
+        "P4",
+        "P8",
+        "P9"
+      ]
     }
   ]
 }

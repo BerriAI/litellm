@@ -1,0 +1,18 @@
+//! The admin panel against a real gateway process (plan P10 Task 39): the vitest suite in
+//! `console/src/pages/adminPanel.test.tsx`.
+
+use serial_test::serial;
+
+use super::pages_common::run_batch;
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn admin_panel_vitest_suite_passes_against_a_real_gateway() {
+    run_batch(
+        "console_pages::admin_panel",
+        "src/pages/adminPanel.test.tsx",
+        &["admin-panel"],
+        &[],
+    )
+    .await;
+}

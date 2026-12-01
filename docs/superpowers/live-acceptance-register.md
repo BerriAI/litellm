@@ -1201,3 +1201,7 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 ## 95. P10 控制台脚手架（2026-11-30）
 
 欠账：(1) `playground::key_obeys_budgets_and_rate_limits`（超预算 402、限流）需要带上游的数据面，未写；(2) Playwright 端到端（Task 45）未做，浏览器安装未获确认；(3) `console/openapi/admin.json` 与生成的 `schema.d.ts` 待 Task 7；(4) 生产嵌入（rust-embed）待获准下载该 crate，当前由 `[console] dist_dir` 目录提供；(5) `/ui/v1/logo`、`/ui/v1/favicon` 待 Task 33；(6) `/admin/v1/me` 的 `permissions` 与 `features` 待 Task 3 与 14，Aria 许可路径在测试里补丁 `/me`；(7) 数据面角色下 `/ui` 为 404 未用数据面进程验证；(8) `npm audit` 需要 `LITELLM_TEST_NETWORK=1`。
+
+## (number at merge) P10 页面批（p10-pages，Tasks 37、38、39、42、43，2026-12-01）
+
+欠账与未验证项，均因当前 main 缺管理路由或测试网关缺授权夹具，不是页面少做：(1) `pages_admin_panel::scim_token_plaintext_is_shown_once_and_not_after_reload`：SCIM 提供方要 `scim` 授权，控制台测试网关未授权，需要带授权的网关夹具；一次性展示由 `pages_tenancy::keys_page_shows_the_secret_once_and_never_after_reload` 与 `rotate_shows_the_new_secret_once` 走同一个 `SecretOnce` 组件覆盖。(2) `pages_admin_panel::allowlist_write_excluding_the_current_ip_...` 与 `secret_values_never_render_in_any_tab`：自锁确认属 Task 6（p10-tenancy），IdP 种子数据未做，待合并后补。(3) `pages_integrations::forms_are_generated_from_the_integration_kinds_schema_and_show_field_paths_on_422`：当前表单用整段 JSON 字段（请求体由网关定义），未按 `integration-kinds` 的 schema 生成表单，也未显示 422 的字段路径。(4) 所有"网关没有该路由"的功能（用户、组织、项目、tag、访问组、预算模板、mcp-servers、vector-stores、memory、skills、workflows、公共 model hub、request-logs 自己的日志、provider-connections、telemetry、moyai 连接码）页面显示"尚不可用"并列出所缺路由，路由到位后改为列表或表单，不虚构调用。(5) Playwright 三个页面用例只在浏览器可用时跑。

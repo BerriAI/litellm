@@ -4,7 +4,13 @@
 mod aria;
 mod e2e;
 mod gateway_seed;
+mod pages_admin_panel;
+mod pages_common;
+mod pages_integrations;
+mod pages_platform;
 mod pages_shell;
+mod pages_tenancy;
+mod pages_top;
 mod serving;
 mod supply_chain;
 

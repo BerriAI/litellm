@@ -22,7 +22,7 @@ interface Line {
 }
 
 /** The short-lived key lives only in this object, in memory: never in storage, never in a cookie. */
-class KeyHolder {
+export class KeyHolder {
   private key: { secret: string; expiresAt: number } | undefined;
 
   constructor(private readonly team: string) {}
@@ -37,7 +37,7 @@ class KeyHolder {
   }
 }
 
-function firstTeam(grants: { scope: { type: string; id?: string } }[]): string | undefined {
+export function firstTeam(grants: { scope: { type: string; id?: string } }[]): string | undefined {
   for (const grant of grants) {
     if (grant.scope.type === 'team' && grant.scope.id !== undefined) return grant.scope.id;
   }
