@@ -177,6 +177,7 @@ from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     VectorStorePassthroughPlan,
     send_with_vector_store_fallbacks,
 )
+from litellm.proxy.policy_engine.pipeline_executor import recorded_guardrail_information
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.route_priority import (
@@ -185,7 +186,11 @@ from litellm.proxy.route_priority import (
     shadowed_by_builtin_claim,
 )
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
-from litellm.proxy.utils import normalize_route_for_root_path, queue_suppressed_failure_guardrail_metrics
+from litellm.proxy.utils import (
+    merge_guardrail_evaluation_copies,
+    normalize_route_for_root_path,
+    queue_suppressed_failure_guardrail_metrics,
+)
 from litellm.repositories.team_repository import TeamRepository
 from litellm.secret_managers.main import get_secret_str
 from litellm.types import utils as types_utils
@@ -2520,9 +2525,20 @@ async def pass_through_request(
                 builtin_provider_route=builtin_provider_route,
             )
             if logging_obj is not None:
-                guardrail_data: Final = post_call_guardrail_data or modified_response_payload
+                live_raw_evaluations: Final = e.raw_scan_live_evaluations
+                evaluations: Final = (
+                    merge_guardrail_evaluation_copies(
+                        recorded_guardrail_information(post_call_guardrail_data or {}),
+                        recorded_guardrail_information(modified_response_payload),
+                    )
+                    if live_raw_evaluations is None
+                    else live_raw_evaluations
+                )
                 await queue_suppressed_failure_guardrail_metrics(
-                    {**guardrail_data, "litellm_logging_obj": logging_obj}, logging_obj.start_time, e
+                    {**modified_response_payload, "litellm_logging_obj": logging_obj},
+                    logging_obj.start_time,
+                    e,
+                    request_evaluations=evaluations,
                 )
             await proxy_logging_obj.post_call_failure_hook(
                 user_api_key_dict=user_api_key_dict,

@@ -19,7 +19,7 @@ import openai
 from typing_extensions import Buffer
 
 import litellm
-from litellm.types.utils import LiteLLMCommonStrings
+from litellm.types.utils import LiteLLMCommonStrings, StandardLoggingGuardrailInformation
 from litellm.types.vector_stores import VectorStoreSearchFailure
 
 
@@ -1435,6 +1435,8 @@ class ModifyResponseException(Exception):
     allowing violation messages to be returned as successful responses
     rather than errors.
     """
+
+    raw_scan_live_evaluations: tuple[StandardLoggingGuardrailInformation, ...] | None = None
 
     def __init__(
         self,

@@ -2108,8 +2108,23 @@ async def _queue_guardrail_evaluations(entries: object, start_time: datetime) ->
         verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
 
 
+def merge_guardrail_evaluation_copies(
+    original: Sequence[StandardLoggingGuardrailInformation],
+    copy: Sequence[StandardLoggingGuardrailInformation],
+) -> tuple[StandardLoggingGuardrailInformation, ...]:
+    # The exception can carry a deep copy of the same list. Preserve repeated evaluations.
+    return (
+        *original,
+        *(entry for index, entry in enumerate(copy) if copy[: index + 1].count(entry) > original.count(entry)),
+    )
+
+
 async def queue_suppressed_failure_guardrail_metrics(
-    request: Mapping[str, object], start_time: datetime, original_exception: Exception
+    request: Mapping[str, object],
+    start_time: datetime,
+    original_exception: Exception,
+    *,
+    request_evaluations: Sequence[StandardLoggingGuardrailInformation] | None = None,
 ) -> None:
     from litellm.proxy.auth.auth_utils import is_authentication_failure
 
@@ -2121,11 +2136,16 @@ async def queue_suppressed_failure_guardrail_metrics(
     ):
         return
     metadata: Final = _as_str_mapping(request.get(get_metadata_variable_name_from_kwargs(request)))
-    await _queue_guardrail_evaluations(metadata.get("standard_logging_guardrail_information"), start_time)
+    entries: Final = (
+        metadata.get("standard_logging_guardrail_information") if request_evaluations is None else request_evaluations
+    )
+    await _queue_guardrail_evaluations(entries, start_time)
     logging_obj: Final = request.get("litellm_logging_obj")
     if isinstance(logging_obj, Logging) and logging_obj.raw_guardrail_evaluations:
-        # A response substitution can carry the raw snapshot with the same recorded entries.
-        recorded_ids: Final = frozenset(map(id, recorded_guardrail_information(request)))
+        recorded: Final = (
+            recorded_guardrail_information(request) if request_evaluations is None else request_evaluations
+        )
+        recorded_ids: Final = frozenset(map(id, recorded))
         await _queue_guardrail_evaluations(
             tuple(entry for entry in logging_obj.raw_guardrail_evaluations if id(entry) not in recorded_ids),
             start_time,
@@ -2395,10 +2415,19 @@ class _PreCallRun:
         default_factory=list
     )
 
-    def capture_raw_guardrail_evaluations(self, snapshot: Mapping[str, object]) -> None:
-        if self.raw_request_snapshot is not None:
-            prior: Final = len(recorded_guardrail_information(self.raw_request_snapshot))
-            self.raw_guardrail_evaluations += tuple(recorded_guardrail_information(snapshot)[prior:])
+    def capture_raw_guardrail_evaluations(
+        self, snapshot: Mapping[str, object], live_request: Mapping[str, object], failure: BaseException | None
+    ) -> None:
+        if self.raw_request_snapshot is None or snapshot is live_request:
+            return
+        prior: Final = len(recorded_guardrail_information(self.raw_request_snapshot))
+        observed: Final = recorded_guardrail_information(snapshot)[prior:]
+        if isinstance(failure, ModifyResponseException) and self.call_type == CallTypes.pass_through.value:
+            carried: Final = recorded_guardrail_information(_as_str_mapping(failure.request_data))[prior:]
+            failure.raw_scan_live_evaluations = tuple(recorded_guardrail_information(live_request))
+            self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(observed, carried)
+        else:
+            self.raw_guardrail_evaluations += tuple(observed)
 
     def settle_parallel(self) -> None:
         data: Final = self.latest
@@ -3500,6 +3529,7 @@ class ProxyLogging:
         )
         if expected_if_unmutated is not None:
             callback.mark_pre_call_hook_ran(expected_if_unmutated)
+        failure: Exception | None = None  # rebind-ok: keep the exception for its raw evaluation metadata
         try:
             result: Final = await self._process_guardrail_callback(
                 callback=callback,
@@ -3510,12 +3540,12 @@ class ProxyLogging:
             )
         except SensitiveDataRouteException:
             raise
-        except Exception:
+        except Exception as error:
+            failure = error
             _record_raising_guardrail(data, callback)
             raise
         finally:
-            if input_data is not data:
-                run.capture_raw_guardrail_evaluations(input_data)
+            run.capture_raw_guardrail_evaluations(input_data, data, failure)
         if (
             scans_raw_request
             and expected_if_unmutated is not None
@@ -4141,6 +4171,7 @@ class ProxyLogging:
         slot: list[object],  # mutable-ok: see _pre_call_start_parallel
         live_request: Mapping[str, object],
     ) -> None:
+        failure: BaseException | None = None  # rebind-ok: keep the exception for its raw evaluation metadata
         try:
             result: Final = await self._process_guardrail_callback(
                 callback=callback,
@@ -4150,13 +4181,13 @@ class ProxyLogging:
                 event_type=GuardrailEventHooks.pre_call,
             )
         except BaseException as e:
+            failure = e
             slot.append(e)
             if _exception_changes_request_flow(e):
                 return
             raise
         finally:
-            if data is not live_request:
-                run.capture_raw_guardrail_evaluations(data)
+            run.capture_raw_guardrail_evaluations(data, live_request, failure)
         slot.append(result)
 
     async def _handle_sensitive_data_route_exception(

@@ -57,12 +57,24 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
 
 
 @pytest.mark.timeout(180)
-@pytest.mark.parametrize("scenario", ["post-call", "raw-pre-call", "rewritten-pre-call"])
+@pytest.mark.parametrize(
+    ("scenario", "expected_blocks"),
+    [
+        ("post-call", 1),
+        ("copied-post-call", 1),
+        ("raw-pre-call", 1),
+        ("copied-raw-pre-call", 1),
+        ("repeated-copied-raw-pre-call", 2),
+        ("rewritten-pre-call", 1),
+    ],
+)
 def test_passthrough_guardrail_block_counts_with_failure_logs_disabled(
-    gateway: Gateway, tmp_path: Path, scenario: str
+    gateway: Gateway, tmp_path: Path, scenario: str, expected_blocks: int
 ) -> None:
     (tmp_path / "blocking_guardrail.py").write_text(
         """
+from copy import deepcopy
+
 from litellm.integrations.custom_guardrail import CustomGuardrail
 
 
@@ -73,21 +85,26 @@ class RewriteGuardrail(CustomGuardrail):
 
 class BlockingGuardrail(CustomGuardrail):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
-        if data["search"] == "rewrite first":
+        if data["search"] == "rewritten-pre-call":
             assert data["metadata"]["rewritten"]
         self.block(data)
 
     async def async_post_call_success_hook(self, data, user_api_key_dict, response):
         if response.get("result") != "restricted-result":
             return response
+        if data["search"] == "copied-post-call":
+            data = {**data, "metadata": deepcopy(data["metadata"])}
         self.block(data)
 
     def block(self, data):
-        self.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response={},
-            request_data=data,
-            guardrail_status="guardrail_intervened",
-        )
+        for _ in range(2 if data["search"] == "repeated-copied-raw-pre-call" else 1):
+            self.add_standard_logging_guardrail_information_to_request_data(
+                guardrail_json_response={},
+                request_data=data,
+                guardrail_status="guardrail_intervened",
+            )
+        if "copied-raw" in data["search"]:
+            data = {**data, "metadata": deepcopy(data["metadata"])}
         self.raise_passthrough_exception(
             violation_message="Response blocked by policy.",
             request_data=data,
@@ -95,6 +112,7 @@ class BlockingGuardrail(CustomGuardrail):
 """
     )
     guardrail_names: Final = ["rewrite", "search-review"] if scenario == "rewritten-pre-call" else ["search-review"]
+    post_call: Final = scenario.endswith("post-call")
 
     with wire_server(lambda _: Reply(body=b'{"result":"restricted-result"}')) as provider:
         config: Final = tmp_path / "guardrail-passthrough.yaml"
@@ -127,8 +145,8 @@ class BlockingGuardrail(CustomGuardrail):
                             "guardrail_name": "search-review",
                             "litellm_params": {
                                 "guardrail": "blocking_guardrail.BlockingGuardrail",
-                                "mode": "post_call" if scenario == "post-call" else "pre_call",
-                                "scan_raw_request": scenario == "raw-pre-call",
+                                "mode": "post_call" if post_call else "pre_call",
+                                "scan_raw_request": scenario.endswith("raw-pre-call"),
                             },
                         },
                     ],
@@ -136,8 +154,7 @@ class BlockingGuardrail(CustomGuardrail):
             )
         )
         with owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.PRIVATE) as candidate:
-            query: Final = "rewrite first" if scenario == "rewritten-pre-call" else "hello"
-            response: Final = candidate.request("POST", "/moderated-search", {"search": query})
+            response: Final = candidate.request("POST", "/moderated-search", {"search": scenario})
             assert response.status_code == 200, response.text
             assert response.json().get("error", {}).get("guardrail_name") == "search-review", response.text
             today: Final = datetime.now(timezone.utc).date()
@@ -147,15 +164,19 @@ class BlockingGuardrail(CustomGuardrail):
             }
             overview: Final = eventually(
                 lambda: candidate.get("/guardrails/usage/overview", window),
-                lambda data: data["totalBlocked"] == 1,
+                lambda data: data["totalBlocked"] >= expected_blocks,
                 seconds=35,
                 return_last_on_timeout=True,
             )
-            assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (1, 1, 0), overview
+            assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (
+                expected_blocks,
+                expected_blocks,
+                0,
+            ), overview
             failure_rows: Final = read_rows(
                 'SELECT status FROM "LiteLLM_SpendLogs" WHERE request_id = %s',
                 (response.headers["x-litellm-call-id"],),
                 database_url=candidate.database_url,
             )
             assert failure_rows == []
-        assert len(provider.drain()) == (1 if scenario == "post-call" else 0)
+        assert len(provider.drain()) == int(post_call)
