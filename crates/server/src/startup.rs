@@ -583,6 +583,18 @@ async fn start(
     for job in identity.jobs(&pools)? {
         jobs.register(job);
     }
+    let request_log = request_log_services(
+        cfg,
+        &pools,
+        &team_sealer,
+        Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
+        p8_core.ops(),
+        instance,
+        &mut jobs,
+        life.tasks(),
+    )
+    .await;
+    let request_log_routes = request_log_routes(cfg, &pools, &identity, &team_sealer);
     let harness = p9_wiring::harness_service(p9_wiring::HarnessParts {
         cfg,
         pools: &pools,
@@ -663,6 +675,7 @@ async fn start(
                 metrics: Arc::clone(&metrics),
                 harness,
                 p8: &p8,
+                request_log: request_log.clone(),
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -722,7 +735,11 @@ async fn start(
             readiness.handle.clone(),
             serving,
             search_routes,
-            identity.surfaces().merge(p8.surfaces()).merge(admin_routes),
+            identity
+                .surfaces()
+                .merge(p8.surfaces())
+                .merge(admin_routes)
+                .merge(request_log_routes),
         )
         .await?,
     );
@@ -807,6 +824,7 @@ struct InferenceParts<'a> {
     metrics: Arc<MetricsRegistry>,
     harness: Option<Arc<p9_wiring::PgSessionService>>,
     p8: &'a P8,
+    request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
 }
 
 /// The sealer of team data keys over the PostgreSQL key store.
@@ -1055,6 +1073,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         metrics,
         harness,
         p8,
+        request_log,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1276,7 +1295,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::new(GuardrailTranscriptionCheck::new(p8.guardrails())),
         ),
         agents: None,
-        request_log: None,
+        request_log,
     };
     let a2a = p9_wiring::a2a_routes(p9_wiring::A2aParts {
         cfg,
@@ -1696,6 +1715,15 @@ async fn ensure_partitions(pools: &PgPools, lock_timeout: Duration) -> Result<()
     for t in PartitionedTable::ALL {
         let created = partitions
             .ensure_unfenced(t, partitions_ahead(t, DEFAULT_AHEAD_MONTHS))
+            .await
+            .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
+        tracing::info!(event = "partitions_ensured", table = t.name(), created);
+    }
+    // The request log tables too: a row written before the first daily job run would sit in a DEFAULT
+    // partition and make the creation of its day fail.
+    for t in PartitionedTable::REQUEST_LOG {
+        let created = partitions
+            .ensure_unfenced(t, litellm_app::request_log::jobs::partitions_ahead(t))
             .await
             .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
         tracing::info!(event = "partitions_ensured", table = t.name(), created);
@@ -2687,4 +2715,135 @@ impl PlatformExport {
             sentry.shutdown().await;
         }
     }
+}
+
+/// The request log (design §8.26.3): the queue and its single writer task, the policy refresh, the
+/// hook the edge opens a context with, and the four leader-elected jobs. `None` when
+/// `[request_log] enabled` is false. A policy that cannot be read at start is logged and the
+/// platform default (no body kept) applies until a refresh succeeds.
+#[allow(clippy::too_many_arguments)] // the pieces the log is wired from
+async fn request_log_services(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    sealer: &Arc<PgTeamSealer>,
+    metrics: Arc<dyn ServiceMetrics>,
+    ops: Arc<dyn OpsAlertWriter>,
+    instance: InstanceId,
+    jobs: &mut JobScheduler<PgJobLock, PgJobRunRepo, SystemClock>,
+    tasks: Tasks<'_>,
+) -> Option<Arc<litellm_app::request_log::RequestLogHook>> {
+    use litellm_app::request_log::jobs::{
+        RequestLogErasure, RequestLogPartitions, RequestLogRetention, RequestLogRetentionJob,
+        RequestLogShortRetention,
+    };
+    use litellm_app::request_log::{
+        PolicyCache, RequestLogHook, RequestLogQueue, ServiceLogMetrics,
+    };
+    use litellm_infra_postgres::request_log::{
+        PgRequestLogMaintenance, PgRequestLogPolicyRepo, RequestLogWriter,
+    };
+    let section = &cfg.request_log;
+    if !section.enabled {
+        tracing::info!(event = "request_log_disabled");
+        return None;
+    }
+    let log_metrics: Arc<dyn litellm_ports::request_log::RequestLogMetrics> =
+        Arc::new(ServiceLogMetrics(metrics));
+    let rollups = Arc::new(litellm_domain::request_log::RollupAccumulator::new());
+    let (sink, receiver) = RequestLogQueue::new(
+        section.queue_capacity,
+        Arc::clone(&log_metrics),
+        Arc::clone(&rollups),
+    );
+    let writer = RequestLogWriter::new(
+        pools.logging().clone(),
+        Arc::clone(sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+        log_metrics,
+        rollups,
+        ops,
+    );
+    let Tasks { stop, set } = tasks;
+    set.spawn(writer.run(receiver, section.writer(), stop.clone()));
+    let policy = PolicyCache::new();
+    let policy_repo = PgRequestLogPolicyRepo::new(pools);
+    if let Err(error) = policy.refresh(&policy_repo).await {
+        tracing::warn!(event = "request_log_policy_load_failed", %error);
+    }
+    set.spawn(
+        policy
+            .clone()
+            .run(policy_repo, section.policy_refresh, stop.clone()),
+    );
+    let redactor = match litellm_util::redaction::SecretRedactor::new(
+        litellm_util::redaction::DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH,
+    ) {
+        Ok(redactor) => redactor,
+        Err(error) => {
+            tracing::error!(event = "request_log_redactor_failed", %error);
+            return None;
+        }
+    };
+    let retention = RequestLogRetention {
+        details_days: cfg.retention.request_log_days,
+        bodies_days: cfg.retention.body_retention_cap_days,
+        rollup_days: section.rollup_days,
+        health_days: section.health_check_days,
+    };
+    let lock_timeout = cfg.billing.partition_lock_timeout;
+    jobs.register(Box::new(RequestLogPartitions {
+        repo: PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen)),
+    }));
+    jobs.register(Box::new(RequestLogRetentionJob {
+        repo: PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen)),
+        clock: SystemClock,
+        retention,
+    }));
+    jobs.register(Box::new(RequestLogShortRetention {
+        repo: PgRequestLogMaintenance::new(pools),
+        clock: SystemClock,
+        retention,
+    }));
+    jobs.register(Box::new(RequestLogErasure {
+        repo: PgRequestLogMaintenance::new(pools),
+        ids: UlidGen,
+    }));
+    Some(RequestLogHook::new(
+        Arc::new(sink),
+        Arc::new(policy),
+        redactor,
+        litellm_domain::request_log::AuthFailureDetailLimiter::new(
+            section.auth_failure_per_second,
+            section.auth_failure_per_ip_per_minute,
+        ),
+        Arc::new(OsRandom),
+        Arc::new(SystemClock),
+        litellm_infra_postgres::ids::to_uuid(instance.ulid()),
+    ))
+}
+
+/// The management routes of the request log and the analytics (design §8.26.5): behind the same
+/// authentication as every `/admin/v1` route, over the replica when one is configured.
+fn request_log_routes(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    identity: &crate::identity_wiring::Identity,
+    sealer: &Arc<PgTeamSealer>,
+) -> Router {
+    use litellm_app::admin::analytics::AnalyticsAdmin;
+    use litellm_app::admin::request_logs::RequestLogAdmin;
+    use litellm_infra_postgres::request_log::{PgAnalytics, PgRequestLogQuery};
+    let timeout = cfg.request_log.query_statement_timeout;
+    let admin = Arc::new(RequestLogAdmin::new(
+        PgRequestLogQuery::new(pools, timeout),
+        Arc::clone(sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+        UlidGen,
+        SystemClock,
+    ));
+    let analytics = Arc::new(AnalyticsAdmin::new(PgAnalytics::new(pools, timeout)));
+    litellm_api_http::admin::request_logs::router(identity.admin_auth(), admin, identity.edge())
+        .merge(litellm_api_http::admin::analytics::router(
+            identity.admin_auth(),
+            analytics,
+            identity.edge(),
+        ))
 }
