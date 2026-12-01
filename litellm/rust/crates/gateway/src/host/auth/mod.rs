@@ -553,7 +553,7 @@ impl AuthHost for NativeAuthHost {
     }
 
     async fn team_by_alias(&self, alias: &str) -> Result<AliasRead<TeamRecord>, Error> {
-        let read = self.store("team_by_alias")?.team_by_alias(alias).await;
+        let read = Box::pin(self.store("team_by_alias")?.team_by_alias(alias)).await;
         match unless_failed(read, "team_by_alias")? {
             AliasMatch::Found(team) => affiliation::team(&team)
                 .map(AliasRead::Found)
