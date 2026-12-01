@@ -38344,7 +38344,7 @@
         "cache_read_input_token_cost_priority": 2.5e-07,
         "deprecation_date": "2026-12-11",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6.1-sol",
+        "successor_model": "gpt-6.2-sol",
         "input_cost_per_token": 1.25e-06,
         "input_cost_per_token_batches": 6.25e-07,
         "input_cost_per_token_flex": 6.25e-07,
@@ -38492,7 +38492,7 @@
         "supports_minimal_reasoning_effort": false,
         "deprecation_date": "2027-04-01",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6-sol"
+        "successor_model": "gpt-6.2-sol"
     },
     "gpt-5.1-codex-mini": {
         "cache_read_input_token_cost": 2.5e-08,
@@ -38636,7 +38636,7 @@
         "cache_read_input_token_cost_priority": 2.5e-07,
         "deprecation_date": "2027-04-01",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6-sol",
+        "successor_model": "gpt-6.2-sol",
         "input_cost_per_token": 1.25e-06,
         "input_cost_per_token_priority": 2.5e-06,
         "litellm_provider": "openai",
@@ -40664,7 +40664,7 @@
     "gpt-5-pro": {
         "deprecation_date": "2026-12-11",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6.1-sol",
+        "successor_model": "gpt-6.2-sol",
         "input_cost_per_token": 1.5e-05,
         "input_cost_per_token_batches": 7.5e-06,
         "litellm_provider": "openai",
@@ -40720,7 +40720,7 @@
     "gpt-5-pro-2025-10-06": {
         "deprecation_date": "2026-12-11",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6.1-sol",
+        "successor_model": "gpt-6.2-sol",
         "input_cost_per_token": 1.5e-05,
         "input_cost_per_token_batches": 7.5e-06,
         "litellm_provider": "openai",
@@ -40780,7 +40780,7 @@
         "cache_read_input_token_cost_priority": 2.5e-07,
         "deprecation_date": "2026-12-11",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6.1-sol",
+        "successor_model": "gpt-6.2-sol",
         "input_cost_per_token": 1.25e-06,
         "input_cost_per_token_batches": 6.25e-07,
         "input_cost_per_token_flex": 6.25e-07,
@@ -40958,7 +40958,7 @@
         "supports_minimal_reasoning_effort": false,
         "deprecation_date": "2027-04-01",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6-sol"
+        "successor_model": "gpt-6.2-sol"
     },
     "gpt-5.3-chat-latest": {
         "cache_read_input_token_cost": 1.75e-07,
@@ -47651,7 +47651,7 @@
         "cache_read_input_token_cost_priority": 8.75e-07,
         "deprecation_date": "2026-12-11",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6.1-sol",
+        "successor_model": "gpt-6.2-sol",
         "input_cost_per_token": 2e-06,
         "input_cost_per_token_batches": 1e-06,
         "input_cost_per_token_flex": 1e-06,
@@ -47777,7 +47777,7 @@
         "cache_read_input_token_cost_priority": 8.75e-07,
         "deprecation_date": "2026-12-11",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6.1-sol",
+        "successor_model": "gpt-6.2-sol",
         "input_cost_per_token": 2e-06,
         "input_cost_per_token_batches": 1e-06,
         "input_cost_per_token_flex": 1e-06,
@@ -47878,7 +47878,7 @@
     "o3-pro": {
         "deprecation_date": "2026-12-11",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6.1-sol",
+        "successor_model": "gpt-6.2-sol",
         "input_cost_per_token": 2e-05,
         "input_cost_per_token_batches": 1e-05,
         "litellm_provider": "openai",
@@ -47925,7 +47925,7 @@
     "o3-pro-2025-06-10": {
         "deprecation_date": "2026-12-11",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-6.1-sol",
+        "successor_model": "gpt-6.2-sol",
         "input_cost_per_token": 2e-05,
         "input_cost_per_token_batches": 1e-05,
         "litellm_provider": "openai",
