@@ -1,4 +1,5 @@
 pub mod access;
+pub mod bridge;
 pub mod card;
 pub mod headers;
 pub mod kill_switch;

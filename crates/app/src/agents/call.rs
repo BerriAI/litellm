@@ -26,6 +26,7 @@ use litellm_domain::cost::meter::{InputUnit, Meter};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{AgentId, ModelGroupId, RequestId};
 use litellm_domain::money::{Money, Quantity, UnitPrice};
+use litellm_domain::platform::agent::bridge::BridgeConfig;
 use litellm_domain::platform::agent::card::{rpc_endpoint, served};
 use litellm_domain::platform::agent::headers::{AgentCfg, CallerFacts, outbound};
 use litellm_domain::platform::agent::price::{
@@ -42,7 +43,8 @@ use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::event::AgentAttribution;
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::a2a::{
-    A2aClient, A2aError, AgentBackend, DEFAULT_AGENT_TIMEOUT, RpcCall, SseEvent,
+    A2aClient, A2aError, AgentBackend, AgentBridge, BridgeBackend, BridgeCredential, BridgeReply,
+    BridgeRequest, BridgeUsage, DEFAULT_AGENT_TIMEOUT, RpcCall, SseEvent,
 };
 use litellm_ports::billing::{AdmittedOp, EventMeta, OperationKey, SettleItem};
 use litellm_ports::passthrough::PassthroughCredentials;
@@ -54,7 +56,8 @@ use litellm_protocol::a2a::{
 };
 use litellm_protocol::chat;
 use litellm_util::secret::SecretValue;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -128,6 +131,9 @@ impl Default for AgentCallConfig {
 pub struct AgentCallParts<R> {
     pub repo: Arc<R>,
     pub client: Arc<dyn A2aClient>,
+    /// The bridges to the agent platforms that do not speak A2A, by `backend_kind`. An agent of
+    /// a kind with no bridge here answers 501.
+    pub bridges: Vec<Arc<dyn AgentBridge>>,
     pub credentials: Arc<dyn PassthroughCredentials>,
     pub admission: Arc<dyn CallAdmission>,
     pub snapshot: SnapshotHandle,
@@ -269,6 +275,159 @@ fn input_text(request: &RpcRequest) -> String {
     request.params.to_string()
 }
 
+/// How an agent is reached: its A2A server, or the bridge of its platform.
+enum Upstream {
+    A2a {
+        backend: AgentBackend,
+        endpoint: Url,
+    },
+    Bridge(BridgeTarget),
+}
+
+/// A call to a bridged platform. What the bridge may send is fixed by the registration: the
+/// operator's parameters, the credential, and the text and conversation id of the message.
+struct BridgeTarget {
+    bridge: Arc<dyn AgentBridge>,
+    backend: BridgeBackend,
+    params: Map<String, Value>,
+    session: Option<String>,
+    request_id: String,
+}
+
+/// The parameters of a bridged agent, read through the typed configuration of its kind; one that
+/// does not parse is empty, which its bridge refuses.
+fn bridge_params(agent: &Agent) -> Map<String, Value> {
+    agent
+        .spec
+        .bridge_config
+        .as_ref()
+        .and_then(|value| BridgeConfig::parse(&agent.spec.backend_kind, value).ok())
+        .map(|config| config.params())
+        .unwrap_or_default()
+}
+
+/// The text of the message of `message/send` params, when every part is a text part: a bridge
+/// carries text and nothing else, and a part it would drop is refused instead.
+fn message_text(params: &Value) -> Option<String> {
+    let parts = params.get("message")?.get("parts")?.as_array()?;
+    let mut texts = Vec::with_capacity(parts.len());
+    for part in parts {
+        let kind = part.get("kind").and_then(Value::as_str);
+        if !matches!(kind, None | Some("") | Some("text")) {
+            return None;
+        }
+        if let Some(text) = part
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        {
+            texts.push(text);
+        }
+    }
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
+/// The conversation id of a message bound to the calling key, so that two keys that name the same
+/// id never share a conversation of the platform behind the agent. The key is hashed: the platform
+/// sees a prefix of the hash and the id the client chose.
+fn scoped_session(params: &Value, principal: &Principal) -> Option<String> {
+    let context = params
+        .get("message")?
+        .get("contextId")?
+        .as_str()
+        .filter(|context| !context.is_empty())?;
+    let caller = principal
+        .key
+        .map_or_else(|| principal.team.to_string(), |key| key.to_string());
+    let digest = format!("{:x}", Sha256::digest(caller.as_bytes()));
+    Some(format!("{}-{context}", &digest[..16]))
+}
+
+fn message_answer(id: &Value, text: &str, message_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "kind": "message",
+            "role": "agent",
+            "parts": [{"kind": "text", "text": text}],
+            "messageId": message_id,
+        },
+    })
+}
+
+/// The events of an A2A stream for an answer already in hand: the task, its working state, the
+/// answer as one artifact and the final state. A bridge asks its platform for the whole answer
+/// first, so the stream starts after the answer exists and nothing is sent that is not settled.
+fn answer_events(id: &Value, text: &str, task: &str, context: &str) -> Vec<SseEvent> {
+    let status = |state: &str, last: bool| {
+        json!({"jsonrpc": "2.0", "id": id, "result": {
+            "kind": "status-update", "taskId": task, "contextId": context,
+            "status": {"state": state}, "final": last,
+        }})
+    };
+    [
+        json!({"jsonrpc": "2.0", "id": id, "result": {
+            "kind": "task", "id": task, "contextId": context, "status": {"state": "submitted"},
+        }}),
+        status("working", false),
+        json!({"jsonrpc": "2.0", "id": id, "result": {
+            "kind": "artifact-update", "taskId": task, "contextId": context,
+            "append": false, "lastChunk": true,
+            "artifact": {"artifactId": task, "parts": [{"kind": "text", "text": text}]},
+        }}),
+        status("completed", true),
+    ]
+    .into_iter()
+    .map(|event| SseEvent {
+        event: None,
+        data: event.to_string(),
+    })
+    .collect()
+}
+
+impl BridgeTarget {
+    async fn answer(&self, call: &RpcCall) -> Result<BridgeReply, A2aError> {
+        let text = message_text(&call.params).ok_or(A2aError::Malformed)?;
+        let reply = self
+            .bridge
+            .call(BridgeRequest {
+                backend: &self.backend,
+                params: &self.params,
+                text: &text,
+                session: self.session.as_deref(),
+                request_id: &self.request_id,
+            })
+            .await?;
+        Ok(reply)
+    }
+
+    async fn send(&self, call: &RpcCall) -> Result<(Value, Option<BridgeUsage>), A2aError> {
+        let reply = self.answer(call).await?;
+        Ok((
+            message_answer(&call.id, &reply.text, &self.request_id),
+            reply.usage,
+        ))
+    }
+
+    async fn stream(
+        &self,
+        call: &RpcCall,
+    ) -> Result<
+        (
+            BoxStream<'static, Result<SseEvent, A2aError>>,
+            Option<BridgeUsage>,
+        ),
+        A2aError,
+    > {
+        let reply = self.answer(call).await?;
+        let context = self.session.as_deref().unwrap_or(&self.request_id);
+        let events = answer_events(&call.id, &reply.text, &self.request_id, context);
+        let stream = futures_util::stream::iter(events.into_iter().map(Ok)).boxed();
+        Ok((stream, reply.usage))
+    }
+}
+
 impl<R: AgentRepo + 'static> AgentCaller<R> {
     pub fn new(p: AgentCallParts<R>) -> AgentCaller<R> {
         AgentCaller { p }
@@ -344,27 +503,91 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         if let Some(refusal) = self.refusal(&agent, &request, &id) {
             return Ok(plain(refusal));
         }
-        let backend = self.prepare(principal, &agent, &request).await?;
-        if matches!(
+        let sends = matches!(
             rpc_request.method,
             Method::MessageSend | Method::MessageStream
-        ) {
+        );
+        if sends && self.bridge_of(&agent).is_some() && message_text(&rpc_request.params).is_none()
+        {
+            return Ok(plain(rpc(
+                400,
+                &id,
+                ErrorCode::InvalidParams,
+                "this agent takes a message of text parts only",
+            )));
+        }
+        let upstream = self
+            .prepare(principal, &agent, &request, &rpc_request)
+            .await?;
+        if sends {
             return self
-                .billed(principal, &agent, &request, rpc_request, backend)
+                .billed(principal, &agent, &request, rpc_request, upstream)
                 .await;
         }
-        self.forwarded(principal, &agent, &request, rpc_request, backend)
+        self.forwarded(principal, &agent, &request, rpc_request, upstream)
             .await
+    }
+
+    fn bridge_of(&self, agent: &Agent) -> Option<&Arc<dyn AgentBridge>> {
+        if agent.spec.backend_kind == A2A_BACKEND {
+            return None;
+        }
+        self.p
+            .bridges
+            .iter()
+            .find(|bridge| bridge.kind() == agent.spec.backend_kind)
+    }
+
+    /// Why a bridged agent cannot be served: a registration the bridge cannot call with, or a price
+    /// that leaves a metered unit without one. Both are refused before anything is admitted.
+    fn bridge_refusal(
+        &self,
+        agent: &Agent,
+        bridge: &Arc<dyn AgentBridge>,
+        id: &Value,
+    ) -> Option<AgentBody> {
+        let url = agent
+            .spec
+            .backend_url
+            .as_deref()
+            .and_then(|t| Url::parse(t).ok());
+        if let Err(error) = bridge.validate(&bridge_params(agent), url.as_ref()) {
+            tracing::error!(event = "agent_bridge_not_configured", agent = %agent.id, %error);
+            return Some(rpc(
+                503,
+                id,
+                ErrorCode::Server,
+                "the backend of this agent is not configured",
+            ));
+        }
+        let price = agent.spec.price.unwrap_or_default();
+        if price.is_token_priced()
+            && (price.input_cost_per_token.is_none() || price.output_cost_per_token.is_none())
+        {
+            tracing::error!(event = "agent_bridge_price_missing", agent = %agent.id);
+            return Some(rpc(
+                503,
+                id,
+                ErrorCode::Server,
+                "the price of this agent has no price for a unit it is metered by",
+            ));
+        }
+        None
     }
 
     fn refusal(&self, agent: &Agent, request: &AgentRequest, id: &Value) -> Option<AgentBody> {
         if agent.spec.backend_kind != A2A_BACKEND {
-            return Some(rpc(
-                501,
-                id,
-                ErrorCode::Server,
-                "this agent backend is not served by the gateway",
-            ));
+            let Some(bridge) = self.bridge_of(agent) else {
+                return Some(rpc(
+                    501,
+                    id,
+                    ErrorCode::Server,
+                    "this agent backend is not served by the gateway",
+                ));
+            };
+            if let Some(refusal) = self.bridge_refusal(agent, bridge, id) {
+                return Some(refusal);
+            }
         }
         if !agent.spec.guardrails.is_empty() {
             tracing::error!(event = "a2a_agent_guardrails_not_applied", agent = %agent.id);
@@ -391,15 +614,13 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         principal: &Principal,
         agent: &Agent,
         request: &AgentRequest,
-    ) -> Result<AgentBackend, AppError> {
-        let url = agent
+        rpc_request: &RpcRequest,
+    ) -> Result<Upstream, AppError> {
+        let registered = agent
             .spec
             .backend_url
             .as_deref()
-            .and_then(|text| Url::parse(text).ok())
-            .ok_or(AppError::Internal(
-                "the agent has no usable backend address",
-            ))?;
+            .and_then(|text| Url::parse(text).ok());
         let cfg = AgentCfg {
             id: agent.id,
             name: agent.spec.name.clone(),
@@ -423,6 +644,22 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             .into_iter()
             .map(|(name, value)| (name, SecretValue::new(value)))
             .collect();
+        if let Some(bridge) = self.bridge_of(agent) {
+            headers.retain(|(name, _)| !bridge.reserves(name));
+            return self
+                .bridge_target(
+                    principal,
+                    agent,
+                    bridge,
+                    headers,
+                    registered,
+                    (request, rpc_request),
+                )
+                .await;
+        }
+        let url = registered.ok_or(AppError::Internal(
+            "the agent has no usable backend address",
+        ))?;
         if let Some(credential) = agent.spec.credential_id {
             let resolved = self
                 .p
@@ -441,13 +678,77 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name.as_str()));
             headers.push((name.as_str().to_owned(), value));
         }
-        Ok(AgentBackend {
+        let backend = AgentBackend {
             url,
             network: network_of(agent),
             headers,
             timeout: agent_timeout(agent),
             binding: agent.id.to_string(),
-        })
+        };
+        let endpoint = endpoint_of(agent, &backend);
+        Ok(Upstream::A2a { backend, endpoint })
+    }
+
+    /// The target of a call to a bridged agent. The credential is resolved for the origin the
+    /// bridge names, by the agent's own owner: an organization's agent never gets a credential of
+    /// the platform or of the host.
+    async fn bridge_target(
+        &self,
+        principal: &Principal,
+        agent: &Agent,
+        bridge: &Arc<dyn AgentBridge>,
+        mut headers: Vec<(String, SecretValue)>,
+        url: Option<Url>,
+        (request, rpc_request): (&AgentRequest, &RpcRequest),
+    ) -> Result<Upstream, AppError> {
+        let params = bridge_params(agent);
+        let credential = match agent.spec.credential_id {
+            None => BridgeCredential::None,
+            Some(credential) => {
+                let origin = bridge
+                    .credential_origin(&params, url.as_ref())
+                    .ok_or(AppError::Internal("the agent has no credential origin"))?;
+                let resolved = self
+                    .p
+                    .credentials
+                    .resolve(agent.spec.owner_org, credential, &origin)
+                    .await
+                    .map_err(|refusal| {
+                        tracing::error!(event = "a2a_credential_refused", agent = %agent.id, %refusal);
+                        AppError::Internal("the agent credential is unavailable")
+                    })?;
+                match resolved {
+                    ResolvedCredentials::Header { name, value } => {
+                        headers
+                            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(name.as_str()));
+                        BridgeCredential::Header {
+                            name: name.as_str().to_owned(),
+                            value,
+                        }
+                    }
+                    ResolvedCredentials::AwsSigV4(signer) => BridgeCredential::AwsSigV4(signer),
+                    _ => {
+                        return Err(AppError::Internal(
+                            "the agent credential is of a kind its backend cannot use",
+                        ));
+                    }
+                }
+            }
+        };
+        Ok(Upstream::Bridge(BridgeTarget {
+            bridge: Arc::clone(bridge),
+            backend: BridgeBackend {
+                url,
+                network: network_of(agent),
+                headers,
+                credential,
+                timeout: agent_timeout(agent),
+                binding: agent.id.to_string(),
+            },
+            params,
+            session: scoped_session(&rpc_request.params, principal),
+            request_id: request.request_id.to_string(),
+        }))
     }
 
     fn call_for(&self, agent: &Agent, request: &RpcRequest) -> RpcCall {
@@ -468,29 +769,41 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         agent: &Agent,
         request: &AgentRequest,
         rpc_request: RpcRequest,
-        backend: AgentBackend,
+        upstream: Upstream,
     ) -> Result<AgentResponse, AppError> {
         let id = rpc_request.id.clone();
-        let endpoint = endpoint_of(agent, &backend);
+        let (backend, endpoint) = match &upstream {
+            Upstream::A2a { backend, endpoint } => (backend, endpoint),
+            Upstream::Bridge(_) => {
+                self.p
+                    .admission
+                    .count_request(principal, AGENT_FORWARD_SHAPE)
+                    .await?;
+                return Ok(AgentResponse {
+                    ratelimit: None,
+                    body: AgentBody::Json {
+                        status: 200,
+                        value: error_body(
+                            &id,
+                            ErrorCode::MethodNotFound,
+                            "this agent has no tasks, push notifications or extended card",
+                        ),
+                    },
+                });
+            }
+        };
         let call = self.call_for(agent, &rpc_request);
         let body = if rpc_request.method == Method::TasksResubscribe {
             let permit = self.permit(principal, agent, request).await?;
-            self.resubscribe(permit, &backend, &endpoint, &call, &id, request)
+            self.resubscribe(permit, backend, endpoint, &call, &id, request)
                 .await
         } else {
             self.p
                 .admission
                 .count_request(principal, AGENT_FORWARD_SHAPE)
                 .await?;
-            self.forward_once(
-                agent,
-                &backend,
-                &endpoint,
-                &call,
-                rpc_request.method,
-                request,
-            )
-            .await
+            self.forward_once(agent, backend, endpoint, &call, rpc_request.method, request)
+                .await
         };
         Ok(AgentResponse {
             ratelimit: None,
@@ -655,6 +968,12 @@ fn end_of(error: &A2aError) -> End {
 struct Tally {
     input_tokens: u64,
     output_tokens: u64,
+    /// The platform reported these tokens and the operator registered its endpoint, so they are
+    /// not an estimate.
+    reported: bool,
+    /// What a platform reported that the operator did not register: evidence that raises the
+    /// estimate and never lowers it.
+    upstream: Option<BridgeUsage>,
 }
 
 /// The admitted operation of one billed call and what its settlement needs.
@@ -668,6 +987,9 @@ struct Ledger {
     bound: Option<Money>,
     retries: u32,
     input_tokens: u64,
+    /// The endpoint is the platform operator's: what it reports is believed. An organization's
+    /// endpoint is its own, and it could report fewer tokens than it moved.
+    platform_owned: bool,
 }
 
 fn breakdown(version: PriceVersion, amount: Money) -> CostBreakdown {
@@ -691,10 +1013,39 @@ fn breakdown(version: PriceVersion, amount: Money) -> CostBreakdown {
     }
 }
 
+impl Tally {
+    /// The tokens of a platform the operator did not register, raised to what the gateway
+    /// estimated: a reported figure below the estimate is not believed.
+    fn floored(mut self) -> Tally {
+        if let (Some(upstream), false) = (self.upstream, self.reported) {
+            self.input_tokens = self.input_tokens.max(upstream.input_tokens);
+            self.output_tokens = self.output_tokens.max(upstream.output_tokens);
+        }
+        self
+    }
+
+    /// The evidence of a completed settlement: an estimate says so and keeps what the platform
+    /// reported next to it.
+    fn evidence(&self) -> Value {
+        let mut evidence = json!({"estimated": !self.reported});
+        if let Some(upstream) = self.upstream {
+            evidence["upstream_usage"] = json!({
+                "input_tokens": upstream.input_tokens,
+                "output_tokens": upstream.output_tokens,
+            });
+        }
+        evidence
+    }
+}
+
 fn usage_of(requests: u64, tally: Tally) -> Usage {
     Usage {
         requests,
-        usage_source: UsageSource::Estimated,
+        usage_source: if tally.reported {
+            UsageSource::Upstream
+        } else {
+            UsageSource::Estimated
+        },
         input_uncached: tally.input_tokens,
         output_text: tally.output_tokens,
         ..Usage::default()
@@ -704,7 +1055,11 @@ fn usage_of(requests: u64, tally: Tally) -> Usage {
 impl Ledger {
     fn charge(&self, tally: Tally) -> Money {
         let estimate = Estimate {
-            input_tokens: tally.input_tokens.max(self.input_tokens),
+            input_tokens: if tally.reported {
+                tally.input_tokens
+            } else {
+                tally.input_tokens.max(self.input_tokens)
+            },
             output_tokens: tally.output_tokens,
         };
         let amount = cost(&self.price, None, &estimate).unwrap_or_else(|error| {
@@ -733,14 +1088,21 @@ impl Ledger {
                 Money::ZERO,
                 None,
             ),
-            End::Completed => (
-                BillingEvent::Settle {
-                    basis: SettlementBasis::ContractEstimated,
-                },
-                usage_of(1, tally),
-                self.charge(tally),
-                Some(json!({"estimated": true})),
-            ),
+            End::Completed => {
+                let tally = tally.floored();
+                (
+                    BillingEvent::Settle {
+                        basis: if tally.reported {
+                            SettlementBasis::Authoritative
+                        } else {
+                            SettlementBasis::ContractEstimated
+                        },
+                    },
+                    usage_of(1, tally),
+                    self.charge(tally),
+                    Some(tally.evidence()),
+                )
+            }
             End::Unknown => (
                 BillingEvent::Settle {
                     basis: SettlementBasis::Unknown,
@@ -923,6 +1285,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 bound,
                 retries: self.p.cfg.settle_retries,
                 input_tokens,
+                platform_owned: agent.spec.owner_org.is_none(),
             },
             headers,
         ))
@@ -934,16 +1297,14 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         agent: &Agent,
         request: &AgentRequest,
         rpc_request: RpcRequest,
-        backend: AgentBackend,
+        upstream: Upstream,
     ) -> Result<AgentResponse, AppError> {
         let (ledger, headers) = self.admit(principal, agent, request, &rpc_request).await?;
-        let endpoint = endpoint_of(agent, &backend);
         let call = self.call_for(agent, &rpc_request);
         let body = if rpc_request.method == Method::MessageStream {
-            self.streamed(ledger, &backend, &endpoint, &call, request)
-                .await
+            self.streamed(ledger, &upstream, &call, request).await
         } else {
-            self.sent(ledger, &backend, &endpoint, &call, request).await
+            self.sent(ledger, &upstream, &call, request).await
         };
         Ok(AgentResponse {
             ratelimit: Some(headers),
@@ -954,30 +1315,40 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
     async fn sent(
         &self,
         ledger: Ledger,
-        backend: &AgentBackend,
-        endpoint: &Url,
+        upstream: &Upstream,
         call: &RpcCall,
         request: &AgentRequest,
     ) -> AgentBody {
         let input_tokens = ledger.input_tokens;
         let sent = tokio::select! {
             () = request.cancel.cancelled() => None,
-            result = self.p.client.send(backend, endpoint, call) => Some(result),
+            result = self.upstream_send(upstream, call) => Some(result),
         };
         match sent {
             None => {
                 let tally = Tally {
                     input_tokens,
                     output_tokens: 0,
+                    ..Tally::default()
                 };
                 ledger
                     .settle(End::Cut(PartialReason::ClientCancelled), tally)
                     .await;
                 rpc(499, &call.id, ErrorCode::Internal, "the client went away")
             }
-            Some(Ok(answer)) => {
+            Some(Ok((answer, reported))) => {
                 let (end, tally) = if is_error_answer(&answer) {
                     (End::UpstreamError, Tally::default())
+                } else if let (Some(usage), true) = (reported, ledger.platform_owned) {
+                    (
+                        End::Completed,
+                        Tally {
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                            reported: true,
+                            upstream: None,
+                        },
+                    )
                 } else {
                     let output = estimate_tokens(&answer.to_string());
                     (
@@ -985,6 +1356,8 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                         Tally {
                             input_tokens,
                             output_tokens: output,
+                            reported: false,
+                            upstream: reported,
                         },
                     )
                 };
@@ -1001,23 +1374,61 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         }
     }
 
+    async fn upstream_send(
+        &self,
+        upstream: &Upstream,
+        call: &RpcCall,
+    ) -> Result<(Value, Option<BridgeUsage>), A2aError> {
+        match upstream {
+            Upstream::A2a { backend, endpoint } => self
+                .p
+                .client
+                .send(backend, endpoint, call)
+                .await
+                .map(|answer| (answer, None)),
+            Upstream::Bridge(target) => target.send(call).await,
+        }
+    }
+
+    async fn upstream_stream(
+        &self,
+        upstream: &Upstream,
+        call: &RpcCall,
+    ) -> Result<
+        (
+            BoxStream<'static, Result<SseEvent, A2aError>>,
+            Option<BridgeUsage>,
+        ),
+        A2aError,
+    > {
+        match upstream {
+            Upstream::A2a { backend, endpoint } => self
+                .p
+                .client
+                .stream(backend, endpoint, call)
+                .await
+                .map(|events| (events, None)),
+            Upstream::Bridge(target) => target.stream(call).await,
+        }
+    }
+
     async fn streamed(
         &self,
         ledger: Ledger,
-        backend: &AgentBackend,
-        endpoint: &Url,
+        upstream: &Upstream,
         call: &RpcCall,
         request: &AgentRequest,
     ) -> AgentBody {
         let opened = tokio::select! {
             () = request.cancel.cancelled() => None,
-            result = self.p.client.stream(backend, endpoint, call) => Some(result),
+            result = self.upstream_stream(upstream, call) => Some(result),
         };
-        let mut upstream = match opened {
+        let (mut upstream, reported) = match opened {
             None => {
                 let tally = Tally {
                     input_tokens: ledger.input_tokens,
                     output_tokens: 0,
+                    ..Tally::default()
                 };
                 ledger
                     .settle(End::Cut(PartialReason::ClientCancelled), tally)
@@ -1028,7 +1439,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 ledger.settle(end_of(&error), Tally::default()).await;
                 return upstream_failure(&call.id, &error);
             }
-            Some(Ok(stream)) => stream,
+            Some(Ok(opened)) => opened,
         };
         let first = tokio::select! {
             () = request.cancel.cancelled() => None,
@@ -1039,6 +1450,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 let tally = Tally {
                     input_tokens: ledger.input_tokens,
                     output_tokens: 0,
+                    ..Tally::default()
                 };
                 ledger
                     .settle(End::Cut(PartialReason::ClientCancelled), tally)
@@ -1046,13 +1458,15 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 rpc(499, &call.id, ErrorCode::Internal, "the client went away")
             }
             Some(Some(Ok(head))) => {
+                let platform_owned = ledger.platform_owned;
                 let relay = Relay::new(
                     upstream,
                     Some(head),
                     call.id.clone(),
                     Some(ledger),
                     self.p.tasks.clone(),
-                );
+                )
+                .reporting(reported, platform_owned);
                 AgentBody::Sse(relay.boxed())
             }
             Some(Some(Err(error))) => {
@@ -1121,6 +1535,7 @@ impl Relay {
         let tally = Tally {
             input_tokens: ledger.as_ref().map_or(0, |ledger| ledger.input_tokens),
             output_tokens: 0,
+            ..Tally::default()
         };
         Relay {
             upstream: Some(upstream),
@@ -1136,6 +1551,25 @@ impl Relay {
         }
     }
 
+    /// The platform reported the tokens of the whole answer. Those of a platform the operator
+    /// registered are the settlement, without an estimate of the events added on top; those of any
+    /// other are evidence the settlement is floored with.
+    fn reporting(mut self, usage: Option<BridgeUsage>, platform_owned: bool) -> Relay {
+        match usage {
+            Some(usage) if platform_owned => {
+                self.tally = Tally {
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    reported: true,
+                    upstream: None,
+                };
+            }
+            Some(usage) => self.tally.upstream = Some(usage),
+            None => {}
+        }
+        self
+    }
+
     fn holding(mut self, permit: Permit) -> Relay {
         self.permit = Some(permit);
         self
@@ -1148,10 +1582,12 @@ impl Relay {
         };
         if !is_error_answer(&payload) {
             self.answered = true;
-            self.tally.output_tokens = self
-                .tally
-                .output_tokens
-                .saturating_add(estimate_tokens(&event.data));
+            if !self.tally.reported {
+                self.tally.output_tokens = self
+                    .tally
+                    .output_tokens
+                    .saturating_add(estimate_tokens(&event.data));
+            }
         }
         self.out.push_back(frame(&payload.to_string()));
     }

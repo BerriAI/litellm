@@ -3900,8 +3900,11 @@ dependencies = [
  "litellm-domain",
  "litellm-infra-http",
  "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
  "serde_json",
  "tokio",
+ "tracing",
  "url",
 ]
 

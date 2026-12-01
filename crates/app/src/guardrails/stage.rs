@@ -18,11 +18,13 @@ use litellm_domain::guardrails::verdict::{
 };
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
 use litellm_ports::guardrail::PiiVault;
+use litellm_ports::plugin::{PluginAction, PluginOutcome, RejectDetail};
 use tokio::task::JoinHandle;
 
 use super::runner::{
     GuardrailInstance, GuardrailRefusal, GuardrailResult, GuardrailRunner, RunCtx,
 };
+use crate::policy::pipeline::PipelinePlugin;
 
 pub const LATE_EDIT_REASON: &str =
     "the guardrail asked to change output that had already been sent";
@@ -112,6 +114,11 @@ impl Results {
         }
     }
 
+    /// Names the guardrail that stopped the stream when a stage other than a guardrail check did.
+    pub(super) fn stopped_by(&mut self, guardrail: Option<GuardrailId>) {
+        self.stopper = guardrail;
+    }
+
     pub(super) fn all(&self) -> Vec<GuardrailResult> {
         self.by_guardrail.values().cloned().collect()
     }
@@ -177,7 +184,11 @@ impl Checker {
     }
 }
 
-fn window_input(text: &str, model: ModelGroupId, holdback: Option<u32>) -> GuardrailInput {
+pub(super) fn window_input(
+    text: &str,
+    model: ModelGroupId,
+    holdback: Option<u32>,
+) -> GuardrailInput {
     GuardrailInput {
         direction: Direction::Response,
         texts: vec![TextRef {
@@ -199,7 +210,7 @@ fn window_input(text: &str, model: ModelGroupId, holdback: Option<u32>) -> Guard
 }
 
 /// The text a check rewrote, if it rewrote the window.
-fn rewritten(edits: Option<AppliedEdits>) -> Option<String> {
+pub(super) fn rewritten(edits: Option<AppliedEdits>) -> Option<String> {
     edits?
         .texts
         .into_iter()
@@ -269,6 +280,10 @@ pub(super) enum Plan {
         keep: usize,
         vault: PiiVault,
     },
+    Pipeline {
+        plugin: Arc<PipelinePlugin>,
+        cap: usize,
+    },
 }
 
 impl Plan {
@@ -280,7 +295,7 @@ impl Plan {
             | Plan::Incremental { checker }
             | Plan::EndOnly { checker, .. }
             | Plan::Full { checker, .. } => Some(checker),
-            Plan::Restore { .. } => None,
+            Plan::Restore { .. } | Plan::Pipeline { .. } => None,
         }
     }
 
@@ -327,6 +342,11 @@ impl Plan {
                 vault: vault.clone(),
                 tail: String::new(),
             }),
+            Plan::Pipeline { plugin, cap } => Stage::Pipeline(PipelineFull {
+                plugin: Arc::clone(plugin),
+                cap: *cap,
+                held: String::new(),
+            }),
         }
     }
 }
@@ -339,6 +359,7 @@ pub(super) enum Stage {
     EndOnly(EndOnly),
     Full(Full),
     Restore(Restore),
+    Pipeline(PipelineFull),
 }
 
 impl Stage {
@@ -357,6 +378,7 @@ impl Stage {
             Stage::EndOnly(stage) => stage.push(delta, edge, results).await,
             Stage::Full(stage) => stage.push(delta, edge, results).await,
             Stage::Restore(stage) => Ok(stage.push(delta, edge.is_some())),
+            Stage::Pipeline(stage) => stage.push(delta, edge, results).await,
         }
     }
 }
@@ -628,6 +650,101 @@ impl Full {
         results.merge(checked.results);
         let head = rewritten(checked.verdict?).unwrap_or_else(|| head.to_owned());
         Ok([head.as_str(), rest].concat())
+    }
+}
+
+/// Holds the whole message and runs a policy's `post_call` pipeline over the complete text, so
+/// nothing reaches the client before the pipeline's verdict. A pipeline cannot run on a part of the
+/// text, so a message over the buffer limit ends the stream whatever the guardrails' oversize
+/// policy says.
+pub(super) struct PipelineFull {
+    plugin: Arc<PipelinePlugin>,
+    cap: usize,
+    held: String,
+}
+
+impl PipelineFull {
+    async fn push(
+        &mut self,
+        delta: &str,
+        edge: Option<Edge>,
+        results: &mut Results,
+    ) -> Result<String, AbortCause> {
+        self.held.push_str(delta);
+        if self.held.is_empty() {
+            return Ok(String::new());
+        }
+        if chars(&self.held) > self.cap {
+            return Err(self.forced_closed());
+        }
+        if edge != Some(Edge::End) {
+            return Ok(String::new());
+        }
+        let held = std::mem::take(&mut self.held);
+        match self.plugin.check_text(&held).await {
+            Ok(text) => Ok(text),
+            Err(refusal) => {
+                let (cause, stopper) = self.abort_of(refusal);
+                results.stopped_by(stopper);
+                Err(cause)
+            }
+        }
+    }
+
+    fn forced_closed(&self) -> AbortCause {
+        AbortCause::Unavailable(Box::new(GuardrailRefusal {
+            guardrail: self.plugin.first_guardrail(),
+            error: GuardrailUnavailable {
+                cause: DriverFailure::ForcedClosed,
+            },
+            retry_after: None,
+        }))
+    }
+
+    /// The cause a pipeline's refusal ends the stream with, and the guardrail whose block it
+    /// was. A refusal no guardrail gave is the pipeline's own block.
+    fn abort_of(&self, refusal: PluginOutcome) -> (AbortCause, Option<GuardrailId>) {
+        match refusal.action {
+            PluginAction::Reject {
+                detail: Some(RejectDetail::GuardrailBlocked(blocked)),
+                ..
+            } => {
+                let blocked = *blocked;
+                let stopper = blocked.guardrail.id;
+                let cause = AbortCause::Blocked(Box::new(Blocked {
+                    guardrail: blocked.guardrail.name,
+                    reason: blocked.reason,
+                    categories: blocked.categories,
+                    detection: blocked.detection,
+                    presentation: blocked.presentation,
+                }));
+                (cause, Some(stopper))
+            }
+            PluginAction::Reject {
+                detail: Some(RejectDetail::GuardrailUnavailable(unavailable)),
+                ..
+            } => (
+                AbortCause::Unavailable(Box::new(GuardrailRefusal {
+                    guardrail: unavailable.guardrail,
+                    error: unavailable.cause,
+                    retry_after: unavailable.retry_after,
+                })),
+                None,
+            ),
+            PluginAction::Reject { message, .. } => (
+                AbortCause::Blocked(Box::new(Blocked {
+                    guardrail: self.plugin.policy().to_owned(),
+                    reason: message,
+                    categories: Vec::new(),
+                    detection: None,
+                    presentation: BlockPresentation::Error {
+                        status: BlockStatus::BadRequest,
+                    },
+                })),
+                None,
+            ),
+            PluginAction::Continue | PluginAction::Modify => (self.forced_closed(), None),
+        }
     }
 }
 

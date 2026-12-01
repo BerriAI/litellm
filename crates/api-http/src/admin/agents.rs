@@ -174,6 +174,7 @@ pub(crate) fn agent_json(agent: &Agent) -> Value {
         "require_trace_id": spec.require_trace_id,
         "guardrails": spec.guardrails,
         "limit_policy": spec.limit_policy,
+        "bridge_config": spec.bridge_config,
         "visibility": agent.visibility.as_str(),
         "identity_managed": agent.identity_managed,
         "created_at": agent.created_at.to_string(),
@@ -226,6 +227,8 @@ struct AgentBody {
     guardrails: Vec<String>,
     #[serde(default)]
     limit_policy: Option<Value>,
+    #[serde(default)]
+    bridge_config: Option<Value>,
 }
 
 fn edit_of(sent: Option<Option<CredentialId>>) -> CredentialEdit {
@@ -287,6 +290,7 @@ fn spec_of(body: AgentBody) -> Result<(AgentSpec, CredentialEdits), AdminError> 
         require_trace_id: body.require_trace_id,
         guardrails: body.guardrails,
         limit_policy: body.limit_policy,
+        bridge_config: body.bridge_config,
     };
     let edits = CredentialEdits {
         backend: edit_of(body.credential_id),

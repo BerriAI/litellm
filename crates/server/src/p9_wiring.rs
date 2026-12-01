@@ -185,16 +185,18 @@ where
         );
         return None;
     };
+    let client = Arc::new(HttpA2aClient::new(
+        Arc::new(http.clone()),
+        cfg.http.private_networks(),
+        cfg.a2a.limits(),
+    ));
     let caller = AgentCaller::new(AgentCallParts {
         repo: Arc::new(PgAgentRepo::new(
             pools,
             SystemTeamSealer::new(sealer, services.snapshot.clone()),
         )),
-        client: Arc::new(HttpA2aClient::new(
-            Arc::new(http.clone()),
-            cfg.http.private_networks(),
-            cfg.a2a.limits(),
-        )),
+        bridges: litellm_infra_a2a::all_bridges(&client),
+        client,
         credentials,
         admission: Arc::clone(&services.admission),
         snapshot: services.snapshot.clone(),
