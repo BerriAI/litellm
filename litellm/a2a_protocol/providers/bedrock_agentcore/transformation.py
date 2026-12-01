@@ -111,7 +111,7 @@ def _validate_runtime_session_id(session_id: str, model: str) -> str:
         message=(
             f"Invalid AgentCore runtime session id {session_id!r}: AWS requires "
             f"{RUNTIME_SESSION_ID_MIN_LENGTH}-{RUNTIME_SESSION_ID_MAX_LENGTH} characters. It is built from the A2A "
-            "message.contextId (prefixed with a 16-hex-char hash of the calling key and '-') when set, "
+            "message.contextId (prefixed with a 16-hex-char hash of the authenticated principal and '-') when set, "
             "otherwise from the agent's configured runtimeSessionId."
         ),
         model=model,
@@ -162,7 +162,7 @@ class BedrockAgentCoreA2ATransformation:
                 ``api_key`` / ``runtimeUserId`` / ``runtimeSessionId`` in litellm_params
                 (not ``agent_extra_headers``) to override those values. The runtime
                 session id is taken from ``params["message"]["contextId"]`` (scoped to
-                the calling key) when present, then ``runtimeSessionId``, else generated.
+                the authenticated principal) when present, then ``runtimeSessionId``, else generated.
 
         Returns:
             Tuple of (url, signed_headers, signed_body_bytes)
