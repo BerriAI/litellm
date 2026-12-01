@@ -1,17 +1,16 @@
 """
-Enforce TPM/RPM or separate ITPM/OTPM rate limits set on model deployments.
+Enforce TPM/RPM and TPD/RPD rate limits set on model deployments.
 
 When enabled via router_settings.optional_pre_call_checks: ["enforce_model_rate_limits"]
 
 - tpm/rpm: combined TPM + optional RPM (legacy)
-- itpm/otpm: separate input/output tokens per minute
 - tpd/rpd: tokens and requests per UTC calendar day
 
-When a deployment sets both itpm/otpm and tpm/rpm, both are enforced. A warning
-is logged the first time such a deployment is seen.
+itpm/otpm are enforced by IOTokenRateLimitCheck, registered under the same name. When a
+deployment sets both itpm/otpm and tpm/rpm, both are enforced. A warning is logged the
+first time such a deployment is seen.
 """
 
-import asyncio
 import contextlib
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
@@ -31,18 +30,11 @@ from litellm.llms.gemini.empty_image_response import (
 )
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, CounterIncrement, RouterUsage, UsageCounter
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
-    async_io_token_pre_call_check,
-    async_io_token_reconcile_success,
     async_io_token_refund_failure,
-    async_socket_turn_misses_itpm_room,
     deployment_has_io_token_limits,
     get_io_token_rate_limit_request_kwargs,
-    io_token_pre_call_check,
-    io_token_reconcile_success,
     io_token_refund_failure,
 )
-from litellm.types.llms.openai import AllMessageValues
-from litellm.types.responses.streaming_websocket import ResponsesClientWebSocket
 from litellm.types.router import RouterErrors, parse_daily_reset_time
 from litellm.types.utils import StandardLoggingPayload
 from litellm.utils import get_utc_datetime
@@ -137,7 +129,7 @@ def _reset_offset_from_kwargs(kwargs: Mapping[str, object]) -> timedelta:
 
 class ModelRateLimitingCheck(CustomLogger):
     """
-    Pre-call check that enforces TPM/RPM or ITPM/OTPM limits on model deployments.
+    Pre-call check that enforces TPM/RPM and TPD/RPD limits on model deployments.
 
     This check runs before each request and raises a RateLimitError
     if the deployment has exceeded its configured TPM or RPM limits.
@@ -152,35 +144,6 @@ class ModelRateLimitingCheck(CustomLogger):
         # model_ids already warned about itpm/otpm + tpm/rpm on the same deployment,
         # so the warning is logged once per deployment rather than per request.
         self._io_token_conflict_warned_ids: set[str] = set()
-
-    def filters_deployments_for(self, request_kwargs: Mapping[str, object]) -> bool:
-        return (
-            isinstance(request_kwargs.get("websocket"), ResponsesClientWebSocket)
-            and isinstance(request_kwargs.get("first_message"), str)
-            and not request_kwargs.get("previous_response_id")
-        )
-
-    async def async_filter_deployments(
-        self,
-        model: str,
-        healthy_deployments: list[dict[str, object]],  # mutable-ok: CustomLogger deployment-list contract
-        messages: list[AllMessageValues] | None,  # mutable-ok: CustomLogger deployment-list contract
-        request_kwargs: dict[str, object] | None = None,  # mutable-ok: CustomLogger deployment-list contract
-        parent_otel_span: Span | None = None,
-    ) -> list[dict[str, object]]:  # mutable-ok: CustomLogger deployment-list contract
-        if not request_kwargs or not self.filters_deployments_for(request_kwargs):
-            return healthy_deployments
-        now: Final = self.clock()
-        misses: Final = await asyncio.gather(
-            *(
-                async_socket_turn_misses_itpm_room(self.usage, deployment, now, request_kwargs)
-                for deployment in healthy_deployments
-            )
-        )
-        with_room: Final = [
-            deployment for deployment, missed in zip(healthy_deployments, misses, strict=True) if not missed
-        ]
-        return with_room or healthy_deployments
 
     def _increment(self, counter: UsageCounter, value: int, ttl: int) -> float | None:
         return self.usage.increment_sync(counter, value, ttl)
@@ -302,16 +265,10 @@ class ModelRateLimitingCheck(CustomLogger):
 
         Raises RateLimitError if deployment exceeds TPM/RPM limits.
         """
+        has_io_token_limits: Final = deployment_has_io_token_limits(deployment)
         try:
-            io_reservation_made = False
-            if deployment_has_io_token_limits(deployment):
+            if has_io_token_limits:
                 self._warn_io_token_and_tpm_rpm_coexist_once(deployment)
-                io_token_pre_call_check(
-                    self.usage,
-                    deployment,
-                )
-                io_reservation_made = True
-
             dt: Final = self.clock()
             daily: Final = _DailyLimitDeployment.model_validate(deployment)
             tpm_limit, rpm_limit = self._get_deployment_limits(deployment)
@@ -371,7 +328,7 @@ class ModelRateLimitingCheck(CustomLogger):
             return deployment
 
         except litellm.RateLimitError:
-            if io_reservation_made:
+            if has_io_token_limits:
                 self._refund_io_token_reservation_if_any()
             raise
         except Exception as e:
@@ -384,15 +341,12 @@ class ModelRateLimitingCheck(CustomLogger):
         """
         Async pre-call check for model rate limits.
 
-        Raises RateLimitError if deployment exceeds TPM/RPM or ITPM/OTPM limits.
+        Raises RateLimitError if deployment exceeds TPM/RPM or TPD/RPD limits.
         """
+        has_io_token_limits: Final = deployment_has_io_token_limits(deployment)
         try:
-            io_reservation_made = False
-            if deployment_has_io_token_limits(deployment):
+            if has_io_token_limits:
                 self._warn_io_token_and_tpm_rpm_coexist_once(deployment)
-                await async_io_token_pre_call_check(self.usage, deployment)
-                io_reservation_made = True
-
             dt: Final = self.clock()
             daily: Final = _DailyLimitDeployment.model_validate(deployment)
             tpd_limit, rpd_limit = daily.limits()
@@ -459,7 +413,7 @@ class ModelRateLimitingCheck(CustomLogger):
             return deployment
 
         except litellm.RateLimitError:
-            if io_reservation_made:
+            if has_io_token_limits:
                 await self._async_refund_io_token_reservation_if_any()
             raise
         except Exception as e:
@@ -471,7 +425,6 @@ class ModelRateLimitingCheck(CustomLogger):
     async def async_log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
         try:
             standard_logging_object: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object")
-            await async_io_token_reconcile_success(self.usage, kwargs, response_obj)
 
             if standard_logging_object is None:
                 return
@@ -530,13 +483,10 @@ class ModelRateLimitingCheck(CustomLogger):
     async def async_log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        # Never fail the primary logging pipeline over an io-token refund or usage error.
         with contextlib.suppress(Exception):
             billed: Final = billed_deployment_tokens(kwargs)
             if billed is None:
-                await async_io_token_refund_failure(self.usage, kwargs)
                 return
-            await async_io_token_reconcile_success(self.usage, kwargs, None)
             await self._async_count_tokens(kwargs, billed.deployment_id, billed.deployment_name, billed.tokens)
 
     @with_service_target(ROUTER_USAGE_TARGET)
@@ -547,7 +497,6 @@ class ModelRateLimitingCheck(CustomLogger):
         """
         try:
             standard_logging_object: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object")
-            io_token_reconcile_success(self.usage, kwargs, response_obj)
 
             if standard_logging_object is None:
                 return
@@ -576,7 +525,5 @@ class ModelRateLimitingCheck(CustomLogger):
         with contextlib.suppress(Exception):
             billed: Final = billed_deployment_tokens(kwargs)
             if billed is None:
-                io_token_refund_failure(self.usage, kwargs)
                 return
-            io_token_reconcile_success(self.usage, kwargs, None)
             self._count_tokens(kwargs, billed.deployment_id, billed.deployment_name, billed.tokens)

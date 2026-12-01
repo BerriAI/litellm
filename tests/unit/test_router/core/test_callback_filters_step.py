@@ -15,7 +15,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import RouterUsageStore
 from litellm.router_rust.steps.callbacks import OptionalChecks, filtered_ids, filters_deployments
-from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
 from tests.unit.test_router.core.registry_helpers import MakeCore
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment
 
@@ -90,8 +90,8 @@ async def test_a_pick_with_a_filter_reads_the_candidates_and_honours_it(
     assert picked == {"a", "c"}
 
 
-def _rate_limit_check() -> ModelRateLimitingCheck:
-    return ModelRateLimitingCheck(usage=RouterUsageStore(connect(None).router_usage()))
+def _rate_limit_check() -> IOTokenRateLimitCheck:
+    return IOTokenRateLimitCheck(usage=RouterUsageStore(connect(None).router_usage()))
 
 
 @pytest.mark.asyncio
@@ -106,7 +106,7 @@ def _rate_limit_check() -> ModelRateLimitingCheck:
         ({"websocket": _CLIENT_SOCKET, "first_message": "{}", "previous_response_id": "resp_1"}, False),
     ],
 )
-async def test_the_model_rate_limit_check_filters_only_a_new_socket_turn(
+async def test_the_io_token_rate_limit_check_filters_only_a_new_socket_turn(
     make_core: MakeCore, host: ScriptedHost, request_kwargs: Mapping[str, object], filters: bool
 ) -> None:
     host.lists["callbacks"].append(_rate_limit_check())
@@ -116,7 +116,7 @@ async def test_the_model_rate_limit_check_filters_only_a_new_socket_turn(
 
 
 @pytest.mark.asyncio
-async def test_a_plain_request_still_runs_a_filter_beside_the_model_rate_limit_check(
+async def test_a_plain_request_still_runs_a_filter_beside_the_io_token_rate_limit_check(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
     host.lists["callbacks"].extend((_rate_limit_check(), Narrow(dropped="b")))

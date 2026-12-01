@@ -50,8 +50,8 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     ITPM_RESERVED_KEY,
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
+    IOTokenRateLimitCheck,
 )
-from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 from litellm.rust_bridge.host import redis_events
 
 
@@ -411,7 +411,7 @@ async def test_a_failed_sdk_calls_io_token_refund_reports_its_redis_span_under_t
 ):
     provider, exporter = legacy_otel
     usage: Final = RouterUsageStore(connect(RedisCache(host="127.0.0.1", port=fake_redis_port)).router_usage())
-    monkeypatch.setattr(litellm, "callbacks", [ModelRateLimitingCheck(usage)])
+    monkeypatch.setattr(litellm, "callbacks", [IOTokenRateLimitCheck(usage)])
     caller: Final = provider.get_tracer(__name__).start_span("sdk caller")
     itpm: Final = UsageCounter("global_router", "d1", "openai/gpt-x", "12-00", "itpm")
     otpm: Final = UsageCounter("global_router", "d1", "openai/gpt-x", "12-00", "otpm")

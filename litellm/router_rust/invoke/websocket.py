@@ -158,15 +158,15 @@ async def admit_deployment_turn(
     """`async_admit_deployment_turn`."""
     from litellm import exceptions as litellm_exceptions
     from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
+        IOTokenRateLimitCheck,
         async_admit_io_token_turn,
         without_io_token_limits,
     )
-    from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
     from litellm.utils import get_utc_datetime
 
     deployment: Final = _deployment_as_configured_now(core, opened_on)
     rate_limit_check: Final = next(
-        (callback for callback in core.routing_callbacks() if isinstance(callback, ModelRateLimitingCheck)),
+        (callback for callback in core.routing_callbacks() if isinstance(callback, IOTokenRateLimitCheck)),
         None,
     )
     io_token_admission: Final[Mapping[str, object]] = (

@@ -59,6 +59,7 @@ from litellm.router_utils.pre_call_checks.deployment_affinity_check import (
     warn_on_unknown_model_group_affinity_flags,
 )
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import (
     PromptCachingDeploymentCheck,
@@ -93,10 +94,10 @@ _AFFINITY_CHECKS: Final = (
     "encrypted_content_affinity",
 )
 # `_RUNTIME_TOGGLEABLE_PRE_CALL_CHECKS`: the checks a runtime list drops when it leaves them out.
-_RUNTIME_TOGGLEABLE: Final[Mapping[str, type[CustomLogger]]] = {
-    "prompt_caching": PromptCachingDeploymentCheck,
-    "enforce_model_rate_limits": ModelRateLimitingCheck,
-    "encrypted_content_affinity": EncryptedContentAffinityCheck,
+_RUNTIME_TOGGLEABLE: Final[Mapping[str, tuple[type[CustomLogger], ...]]] = {
+    "prompt_caching": (PromptCachingDeploymentCheck,),
+    "enforce_model_rate_limits": (IOTokenRateLimitCheck, ModelRateLimitingCheck),
+    "encrypted_content_affinity": (EncryptedContentAffinityCheck,),
 }
 
 
@@ -354,6 +355,10 @@ class OptionalChecks:
         for name in checks:
             if name in _AFFINITY_CHECKS:
                 continue
+            if name == "enforce_model_rate_limits":
+                self._own_once(IOTokenRateLimitCheck(usage=self._usage))
+                self._own_once(ModelRateLimitingCheck(usage=self._usage))
+                continue
             callback: CustomLogger | None = None
             if name == "prompt_caching":
                 callback = PromptCachingDeploymentCheck(
@@ -371,15 +376,13 @@ class OptionalChecks:
                     model_list=self._hosted._core_model_list,  # pyright: ignore[reportPrivateUsage, reportArgumentType]  # the live model_list
                 )
                 self.router_budget_logger = callback
-            elif name == "enforce_model_rate_limits":
-                callback = ModelRateLimitingCheck(usage=self._usage)
-            if callback is None:
-                continue
-            if self.optional_callbacks is not None and any(
-                isinstance(existing, type(callback)) for existing in self.optional_callbacks
-            ):
-                continue
-            self._own(callback)
+            if callback is not None:
+                self._own_once(callback)
+
+    def _own_once(self, callback: CustomLogger) -> None:
+        if any(isinstance(existing, type(callback)) for existing in self.optional_callbacks or ()):
+            return
+        self._own(callback)
 
     def set(self, checks: object) -> None:
         """``set_optional_pre_call_checks``: drop the toggleable checks the list leaves out, then add it."""
@@ -387,9 +390,10 @@ class OptionalChecks:
             return
         listed: Final[tuple[object, ...]] = tuple(checks) if isinstance(checks, list | tuple) else ()  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # names as given
         requested: Final = frozenset(listed)
-        for name, callback_cls in _RUNTIME_TOGGLEABLE.items():
+        for name, callback_classes in _RUNTIME_TOGGLEABLE.items():
             if name not in requested:
-                self._remove_of_type(callback_cls)
+                for callback_cls in callback_classes:
+                    self._remove_of_type(callback_cls)
         self.add(listed)
 
     def _remove_of_type(self, callback_cls: type[CustomLogger]) -> None:

@@ -24,12 +24,13 @@ from litellm.litellm_core_utils.internal_call_metadata import IO_TOKEN_RESERVATI
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.redis.stores.connection import connect
-from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
+from litellm.redis.stores.router_usage import CounterIncrement, RouterUsage, RouterUsageStore, UsageCounter
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     ITPM_COUNTER_KEY,
     ITPM_RESERVED_KEY,
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
+    IOTokenRateLimitCheck,
     _explicit_max_tokens,
     _reservation_value,
     async_admit_io_token_turn,
@@ -65,6 +66,44 @@ def _memory_usage() -> RouterUsageStore:
 
 def _io(deployment_id: str, model: str, kind: Literal["itpm", "otpm"], window: str) -> UsageCounter:
     return UsageCounter("global_router", deployment_id, model, window, kind)
+
+
+class _EnforceModelRateLimits:
+    """The checks `enforce_model_rate_limits` registers, each hook run over them in registration order."""
+
+    def __init__(self, usage: RouterUsage, clock: Callable[[], datetime] = get_utc_datetime) -> None:
+        self.usage: Final = usage
+        self.io_tokens: Final = IOTokenRateLimitCheck(usage=usage, clock=clock)
+        self.model: Final = ModelRateLimitingCheck(usage=usage, clock=clock)
+
+    def _checks(self) -> tuple[IOTokenRateLimitCheck | ModelRateLimitingCheck, ...]:
+        return (self.io_tokens, self.model)
+
+    def pre_call_check(self, deployment: dict[str, object]) -> dict[str, object]:
+        for check in self._checks():
+            check.pre_call_check(deployment)
+        return deployment
+
+    async def async_pre_call_check(self, deployment: dict[str, object]) -> dict[str, object]:
+        for check in self._checks():
+            await check.async_pre_call_check(deployment)
+        return deployment
+
+    async def async_log_success_event(self, kwargs: dict[str, object], response_obj: object, *times: object) -> None:
+        for check in self._checks():
+            await check.async_log_success_event(kwargs, response_obj, *times)
+
+    def log_success_event(self, kwargs: dict[str, object], response_obj: object, *times: object) -> None:
+        for check in self._checks():
+            check.log_success_event(kwargs, response_obj, *times)
+
+    async def async_log_failure_event(self, kwargs: dict[str, object], response_obj: object, *times: object) -> None:
+        for check in self._checks():
+            await check.async_log_failure_event(kwargs, response_obj, *times)
+
+    def log_failure_event(self, kwargs: dict[str, object], response_obj: object, *times: object) -> None:
+        for check in self._checks():
+            check.log_failure_event(kwargs, response_obj, *times)
 
 
 class _FailingKind(FakeUsageHandle):
@@ -132,13 +171,13 @@ class TestIOTokenRateLimitHelpers:
         assert headers["x-ratelimit-remaining-output-tokens"] == 36
 
 
-class TestModelRateLimitingCheckIOTokens:
+class TestEnforceModelRateLimitsIOTokens:
     @pytest.mark.asyncio
     async def test_itpm_reservation_and_reconcile(self):
         from litellm.utils import get_utc_datetime
 
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         deployment = {
             "litellm_params": {
                 "model": "bedrock_mantle/anthropic.claude-opus-4-7",
@@ -190,7 +229,7 @@ class TestModelRateLimitingCheckIOTokens:
     @pytest.mark.asyncio
     async def test_itpm_limit_raises_429(self):
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         deployment = {
             "litellm_params": {
                 "model": "bedrock_mantle/anthropic.claude-opus-4-7",
@@ -226,7 +265,7 @@ class TestModelRateLimitingCheckIOTokens:
         from litellm.utils import get_utc_datetime
 
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         otpm_limit = 10
         max_tokens = 4
         deployment = {
@@ -280,7 +319,7 @@ class TestModelRateLimitingCheckIOTokens:
         from litellm.utils import get_utc_datetime
 
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         itpm_limit = 5
         deployment = {
             "litellm_params": {
@@ -325,7 +364,7 @@ class TestModelRateLimitingCheckIOTokens:
         from litellm.utils import get_utc_datetime
 
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         minute = get_utc_datetime().strftime("%H-%M")
         itpm_key = _io("io-lp-id", "bedrock_mantle/test", "itpm", minute)
         usage.increment_local(CounterIncrement(itpm_key, 20, 60))
@@ -351,7 +390,7 @@ class TestModelRateLimitingCheckIOTokens:
         from litellm.utils import get_utc_datetime
 
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         deployment = {
             "litellm_params": {
                 "model": "bedrock_mantle/anthropic.claude-opus-4-7",
@@ -395,7 +434,7 @@ class TestModelRateLimitingCheckIOTokens:
         concurrently instead of the first one claiming the entire bucket.
         """
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         deployment = {
             "litellm_params": {
                 "model": "bedrock_mantle/anthropic.claude-opus-4-7",
@@ -420,7 +459,7 @@ class TestModelRateLimitingCheckIOTokens:
     @pytest.mark.asyncio
     async def test_explicit_zero_max_tokens_does_not_reserve_otpm(self):
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         deployment = {
             "litellm_params": {
                 "model": "bedrock_mantle/anthropic.claude-opus-4-7",
@@ -467,7 +506,7 @@ class TestModelRateLimitingCheckIOTokens:
         self, model: str, otpm_limit: int, use_sync_check: bool
     ):
         usage: Final = _memory_usage()
-        check: Final = ModelRateLimitingCheck(usage=usage)
+        check: Final = _EnforceModelRateLimits(usage=usage)
         deployment: Final = {
             "litellm_params": {"model": model, "otpm": otpm_limit},
             "model_info": {"id": f"io-no-max-tokens-{otpm_limit}"},
@@ -495,7 +534,7 @@ class TestModelRateLimitingCheckIOTokens:
         self, model: str, otpm_limit: int
     ):
         usage: Final = _memory_usage()
-        check: Final = ModelRateLimitingCheck(usage=usage)
+        check: Final = _EnforceModelRateLimits(usage=usage)
         deployment: Final = {
             "litellm_params": {"model": model, "otpm": otpm_limit},
             "model_info": {"id": "io-no-max-tokens-race-id"},
@@ -528,7 +567,7 @@ class TestModelRateLimitingCheckIOTokens:
         self, model: str, model_max_output: int
     ):
         usage: Final = _memory_usage()
-        check: Final = ModelRateLimitingCheck(usage=usage)
+        check: Final = _EnforceModelRateLimits(usage=usage)
         deployment: Final = {
             "litellm_params": {"model": model, "otpm": model_max_output * 10},
             "model_info": {"id": "io-no-max-tokens-roomy-id"},
@@ -547,7 +586,7 @@ class TestModelRateLimitingCheckIOTokens:
         catalog_max_output: Final = litellm.get_model_info(model=backend_model)["max_output_tokens"]
         assert isinstance(catalog_max_output, int)
         otpm_limit: Final = int(max(catalog_max_output, 987) / NO_MAX_TOKENS_TPM_RESERVATION_FRACTION) + 1
-        check: Final = ModelRateLimitingCheck(usage=_memory_usage())
+        check: Final = _EnforceModelRateLimits(usage=_memory_usage())
 
         async def _reserved(deployment_id: str, model_info: dict[str, object]) -> int:
             metadata: Final[dict[str, object]] = {}
@@ -574,7 +613,7 @@ class TestModelRateLimitingCheckIOTokens:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_sync_check", [False, True])
     async def test_base_model_does_not_change_the_default_otpm_reservation(self, use_sync_check: bool):
-        check: Final = ModelRateLimitingCheck(usage=_memory_usage())
+        check: Final = _EnforceModelRateLimits(usage=_memory_usage())
         otpm_limit: Final = AZURE_BASE_MODEL_MAX_OUTPUT * 10
 
         async def _reserved(model_info: dict[str, str]) -> int:
@@ -600,7 +639,7 @@ class TestModelRateLimitingCheckIOTokens:
     @pytest.mark.parametrize("use_sync_check", [False, True])
     async def test_unparseable_max_tokens_leaves_itpm_uncharged(self, use_sync_check: bool):
         usage: Final = _memory_usage()
-        check: Final = ModelRateLimitingCheck(usage=usage)
+        check: Final = _EnforceModelRateLimits(usage=usage)
         deployment: Final = {
             "litellm_params": {"model": MANTLE_OPUS, "itpm": 2000, "otpm": 2000},
             "model_info": {"id": "io-bad-max-tokens-id"},
@@ -628,7 +667,7 @@ class TestModelRateLimitingCheckIOTokens:
     @pytest.mark.asyncio
     async def test_explicit_max_tokens_above_default_share_is_reserved_in_full(self):
         usage: Final = _memory_usage()
-        check: Final = ModelRateLimitingCheck(usage=usage)
+        check: Final = _EnforceModelRateLimits(usage=usage)
         deployment: Final = {
             "litellm_params": {"model": MANTLE_OPUS, "otpm": 100},
             "model_info": {"id": "io-explicit-max-tokens-id"},
@@ -649,7 +688,7 @@ class TestModelRateLimitingCheckIOTokens:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_sync_check", [False, True])
     async def test_deployment_max_tokens_sets_the_reservation_unless_the_request_sets_one(self, use_sync_check: bool):
-        check: Final = ModelRateLimitingCheck(usage=_memory_usage())
+        check: Final = _EnforceModelRateLimits(usage=_memory_usage())
         deployment: Final = {
             "litellm_params": {"model": MANTLE_OPUS, "otpm": 4000, "max_tokens": 100},
             "model_info": {"id": "io-deployment-max-tokens-id"},
@@ -670,7 +709,7 @@ class TestModelRateLimitingCheckIOTokens:
 
     @pytest.mark.asyncio
     async def test_deployment_cap_sets_the_reservation_only_through_the_param_its_api_sends(self):
-        check: Final = ModelRateLimitingCheck(usage=_memory_usage())
+        check: Final = _EnforceModelRateLimits(usage=_memory_usage())
         chat: Final = {"messages": [{"role": "user", "content": "hello"}]}
         responses: Final = {"input": "hello"}
 
@@ -700,7 +739,7 @@ class TestModelRateLimitingCheckIOTokens:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_sync_check", [False, True])
     async def test_deployment_cap_above_the_default_reserves_the_default(self, use_sync_check: bool):
-        check: Final = ModelRateLimitingCheck(usage=_memory_usage())
+        check: Final = _EnforceModelRateLimits(usage=_memory_usage())
         otpm_limit: Final = UNMAPPED_MODEL_DEFAULT_MAX_OUTPUT * 5
 
         async def reserved(deployment_cap: Mapping[str, int]) -> int:
@@ -726,7 +765,7 @@ class TestModelRateLimitingCheckIOTokens:
         from litellm.utils import get_utc_datetime
 
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         deployment = {
             "litellm_params": {
                 "model": "bedrock_mantle/anthropic.claude-opus-4-7",
@@ -767,7 +806,7 @@ class TestModelRateLimitingCheckIOTokens:
     @pytest.mark.asyncio
     async def test_reconcile_runs_via_success_event_without_model_id(self):
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         itpm_key = _io("io-noid", "bedrock_mantle/test", "itpm", "12-34")
         usage.increment_local(CounterIncrement(itpm_key, 10, 60))
 
@@ -793,7 +832,7 @@ class TestModelRateLimitingCheckIOTokens:
         from litellm.utils import get_utc_datetime
 
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         minute = get_utc_datetime().strftime("%H-%M")
         itpm_key = _io("io-first", "bedrock_mantle/test", "itpm", minute)
         usage.increment_local(CounterIncrement(itpm_key, 8, 60))
@@ -904,7 +943,7 @@ class TestModelRateLimitingCheckIOTokens:
     @pytest.mark.asyncio
     async def test_forged_reservation_cannot_decrement_counter(self):
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         victim_key = _io("victim", "model", "itpm", "00-00")
         usage.increment_local(CounterIncrement(victim_key, 100, 60))
 
@@ -1181,14 +1220,15 @@ class TestModelRateLimitingCheckIOTokens:
         assert usage.get_local(otpm_key) == 2
 
     @pytest.mark.asyncio
-    async def test_io_and_tpm_rpm_limits_both_enforced_with_warning(self, caplog, monkeypatch):
+    @pytest.mark.parametrize("path", ["async", "sync"])
+    async def test_io_and_tpm_rpm_limits_both_enforced_with_warning(self, caplog, monkeypatch, path: str):
         import logging
 
         monkeypatch.setattr(
             "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.get_utc_datetime", lambda: _TURN_AT
         )
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage, clock=lambda: _TURN_AT)
+        check = _EnforceModelRateLimits(usage=usage, clock=lambda: _TURN_AT)
         model_id = "io-mixed-id"
         deployment_name = "bedrock_mantle/anthropic.claude-opus-4-7"
         deployment = {
@@ -1213,9 +1253,15 @@ class TestModelRateLimitingCheckIOTokens:
         }
         set_io_token_rate_limit_request_kwargs(request_kwargs, metadata_channel="metadata")
 
+        async def pre_call() -> None:
+            if path == "async":
+                await check.async_pre_call_check(deployment)
+                return
+            check.pre_call_check(deployment)
+
         with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
             with pytest.raises(litellm.RateLimitError):
-                await check.async_pre_call_check(deployment)
+                await pre_call()
 
         assert usage.get_local(rpm) == 5, "the rejected request hands its rpm count back"
         assert (usage.get_local(itpm_key) or 0) == 0
@@ -1232,7 +1278,7 @@ class TestModelRateLimitingCheckIOTokens:
         from litellm.utils import get_utc_datetime
 
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         model_id = "io-tpm-mixed-id"
         deployment_name = "bedrock_mantle/anthropic.claude-opus-4-7"
         minute = get_utc_datetime().strftime("%H-%M")
@@ -1264,7 +1310,7 @@ class TestModelRateLimitingCheckIOTokens:
         from litellm.utils import get_utc_datetime
 
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         model_id = "io-tpm-mixed-sync-id"
         deployment_name = "bedrock_mantle/anthropic.claude-opus-4-7"
         minute = get_utc_datetime().strftime("%H-%M")
@@ -1295,7 +1341,7 @@ class TestModelRateLimitingCheckIOTokens:
         from litellm.utils import get_utc_datetime
 
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = _EnforceModelRateLimits(usage=usage)
         minute = get_utc_datetime().strftime("%H-%M")
         itpm_key = _io("io-refund-id", "bedrock_mantle/test", "itpm", minute)
         usage.increment_local(CounterIncrement(itpm_key, 20, 60))
@@ -1620,7 +1666,7 @@ def _proxy_success_kwargs(reservation: Mapping[str, object]) -> dict[str, object
 
 
 async def _deliver_success(
-    check: ModelRateLimitingCheck, delivery: str, kwargs: dict[str, object], reply: object
+    check: _EnforceModelRateLimits, delivery: str, kwargs: dict[str, object], reply: object
 ) -> None:
     if delivery == "async":
         await check.async_log_success_event(kwargs, reply, None, None)
@@ -1637,7 +1683,7 @@ async def test_success_settles_a_reservation_held_only_in_litellm_params_metadat
     deliveries: tuple[str, ...],
 ) -> None:
     usage: Final = _memory_usage()
-    check: Final = ModelRateLimitingCheck(usage=usage)
+    check: Final = _EnforceModelRateLimits(usage=usage)
     itpm_key: Final = _io("proxy-shape", "openai/gpt-5-mini", "itpm", "12-34")
     otpm_key: Final = _io("proxy-shape", "openai/gpt-5-mini", "otpm", "12-34")
     usage.increment_local(CounterIncrement(itpm_key, 40, 60))
@@ -1776,7 +1822,7 @@ async def test_a_turn_finishing_in_the_next_minute_counts_its_actual_tokens_on_t
     reservation: Final = await async_admit_io_token_turn(usage, _turn_deployment(kind), _TURN_AT, _EMPTY_TURN)
 
     await _deliver_success(
-        ModelRateLimitingCheck(usage=usage),
+        _EnforceModelRateLimits(usage=usage),
         delivery,
         _proxy_success_kwargs(reservation),
         _reply_using(_ACTUAL_TOKENS["itpm"], _ACTUAL_TOKENS["otpm"]),
@@ -1918,7 +1964,7 @@ async def test_a_socket_turn_is_routed_to_a_deployment_with_room_for_it(
     usage: Final = _memory_usage()
     usage.increment_local(CounterIncrement(_io("a", "openai/gpt-5-mini", "itpm", "12-34"), used_a, 60))
     usage.increment_local(CounterIncrement(_io("b", "openai/gpt-5-mini", "itpm", "12-34"), used_b, 60))
-    check: Final = ModelRateLimitingCheck(usage=usage, clock=lambda: _TURN_AT)
+    check: Final = IOTokenRateLimitCheck(usage=usage, clock=lambda: _TURN_AT)
 
     remaining: Final = await check.async_filter_deployments(
         "g", [_socket_deployment("a"), _socket_deployment("b")], None, dict(request_kwargs)
@@ -2148,7 +2194,8 @@ async def test_a_refund_cancelled_between_its_decrements_still_hands_back_both()
     kwargs: Final = await _reserved(cache, 9, 100)
 
     await _cancel_twice_while_held(
-        held_store, asyncio.create_task(ModelRateLimitingCheck(cache).async_log_failure_event(kwargs, None, None, None))
+        held_store,
+        asyncio.create_task(_EnforceModelRateLimits(cache).async_log_failure_event(kwargs, None, None, None)),
     )
 
     assert await _counts(cache) == (0, 0)
@@ -2169,7 +2216,7 @@ class _YieldingIncrement(FakeUsageHandle):
 async def test_competing_failure_callbacks_hand_a_reservation_back_once() -> None:
     cache: Final = usage_store(_YieldingIncrement())
     kwargs: Final = await _reserved(cache, 9, 100)
-    check: Final = ModelRateLimitingCheck(cache)
+    check: Final = _EnforceModelRateLimits(cache)
 
     await asyncio.gather(*(check.async_log_failure_event(kwargs, None, None, None) for _ in range(2)))
 
@@ -2179,7 +2226,7 @@ async def test_competing_failure_callbacks_hand_a_reservation_back_once() -> Non
 @pytest.mark.asyncio
 async def test_a_late_failure_callback_of_one_attempt_leaves_the_next_attempts_reservation_held() -> None:
     cache: Final = _memory_usage()
-    check: Final = ModelRateLimitingCheck(cache)
+    check: Final = _EnforceModelRateLimits(cache)
     request: Final[dict[str, object]] = {"messages": PROXY_MESSAGES, "max_tokens": 100, "metadata": {}}
 
     async def attempt() -> contextvars.Context:
@@ -2264,7 +2311,7 @@ async def test_a_cancelled_request_sharing_one_logging_object_hands_back_every_r
 @pytest.mark.asyncio
 async def test_a_reservation_refunded_through_a_logged_copy_of_its_metadata_is_refunded_once() -> None:
     cache: Final = _memory_usage()
-    check: Final = ModelRateLimitingCheck(cache)
+    check: Final = _EnforceModelRateLimits(cache)
     request: Final[dict[str, object]] = {"messages": PROXY_MESSAGES, "max_tokens": 100, "litellm_metadata": {}}
 
     async def cancelled_attempt() -> None:
@@ -2337,7 +2384,7 @@ def _stashed_as(reservation_id: str, itpm_reserved: int, otpm_reserved: int) -> 
 @pytest.mark.asyncio
 async def test_a_settled_reservation_stays_settled_however_many_others_settle_after_it() -> None:
     cache: Final = _memory_usage()
-    check: Final = ModelRateLimitingCheck(cache)
+    check: Final = _EnforceModelRateLimits(cache)
     itpm_key, otpm_key = _held_keys()
     await cache.increment(itpm_key, 9, 60)
     await cache.increment(otpm_key, 100, 60)
@@ -2421,7 +2468,7 @@ def _otpm_limited_deployment() -> dict[str, object]:
 
 @pytest.mark.asyncio
 async def test_an_output_cap_too_large_for_the_store_to_count_is_refused_instead_of_admitted() -> None:
-    check: Final = ModelRateLimitingCheck(usage=_memory_usage())
+    check: Final = _EnforceModelRateLimits(usage=_memory_usage())
     set_io_token_rate_limit_request_kwargs({"max_tokens": 2**63, "metadata": {}}, metadata_channel="metadata")
 
     with pytest.raises(litellm.RateLimitError, match="OTPM limit=50"):
@@ -2432,7 +2479,7 @@ async def test_an_output_cap_too_large_for_the_store_to_count_is_refused_instead
 @pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
 async def test_an_output_cap_past_the_limit_is_refused_without_touching_what_was_counted(asynchronous: bool) -> None:
     usage: Final = _memory_usage()
-    check: Final = ModelRateLimitingCheck(usage=usage)
+    check: Final = _EnforceModelRateLimits(usage=usage)
 
     async def pre_call(max_tokens: int) -> None:
         set_io_token_rate_limit_request_kwargs({"max_tokens": max_tokens, "metadata": {}}, metadata_channel="metadata")
@@ -2451,7 +2498,7 @@ async def test_an_output_cap_past_the_limit_is_refused_without_touching_what_was
 
 
 def test_a_sync_output_cap_too_large_for_the_store_to_count_is_refused_instead_of_admitted() -> None:
-    check: Final = ModelRateLimitingCheck(usage=_memory_usage())
+    check: Final = _EnforceModelRateLimits(usage=_memory_usage())
     set_io_token_rate_limit_request_kwargs({"max_tokens": 2**63, "metadata": {}}, metadata_channel="metadata")
 
     with pytest.raises(litellm.RateLimitError, match="OTPM limit=50"):

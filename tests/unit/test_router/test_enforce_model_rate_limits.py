@@ -20,9 +20,8 @@ from litellm import Router
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import CounterIncrement, CounterKind, RouterUsage, RouterUsageStore, UsageCounter
-from litellm.router_utils.pre_call_checks.model_rate_limit_check import (
-    ModelRateLimitingCheck,
-)
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
+from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 from litellm.utils import get_utc_datetime
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_store
 
@@ -346,7 +345,7 @@ class TestRouterWithEnforceModelRateLimits:
     """Test Router integration with enforce_model_rate_limits."""
 
     def test_router_initializes_with_enforce_model_rate_limits(self):
-        """Test that Router properly initializes the ModelRateLimitingCheck."""
+        """The io-token check runs ahead of the tpm/rpm check, so an itpm/otpm refusal charges no request."""
         model_list = [
             {
                 "model_name": "gpt-4",
@@ -360,10 +359,11 @@ class TestRouterWithEnforceModelRateLimits:
             optional_pre_call_checks=["enforce_model_rate_limits"],
         )
 
-        # Check that the callback was added
         assert router.optional_callbacks is not None
-        assert len(router.optional_callbacks) == 1
-        assert isinstance(router.optional_callbacks[0], ModelRateLimitingCheck)
+        assert [type(callback) for callback in router.optional_callbacks] == [
+            IOTokenRateLimitCheck,
+            ModelRateLimitingCheck,
+        ]
 
     def test_router_optional_callbacks_contains_model_rate_limiting(self):
         """Test that ModelRateLimitingCheck is in the callbacks list."""

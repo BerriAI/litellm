@@ -56,7 +56,7 @@ from litellm.types.utils import GenericStreamingChunk
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.responses.streaming_iterator import ResponsesWsTurnAdmission
-    from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
+    from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
 
 
 class TestResponsesAPIWebSocketSupport:
@@ -2301,13 +2301,13 @@ def _memory_usage() -> RouterUsageStore:
     return RouterUsageStore(connect(None).router_usage())
 
 
-def _rate_limit_check(usage: RouterUsageStore) -> "ModelRateLimitingCheck":
-    from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
+def _rate_limit_check(usage: RouterUsageStore) -> "IOTokenRateLimitCheck":
+    from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
 
-    return ModelRateLimitingCheck(usage=usage)
+    return IOTokenRateLimitCheck(usage=usage)
 
 
-def _connection_logged_through(rate_limits: "ModelRateLimitingCheck", opened_with: Mapping[str, object]) -> "Logging":
+def _connection_logged_through(rate_limits: "IOTokenRateLimitCheck", opened_with: Mapping[str, object]) -> "Logging":
     import time
 
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2409,7 +2409,7 @@ class _TwoOutputTokenTurns(CustomLLM):
 async def _run_managed_relay(
     monkeypatch: pytest.MonkeyPatch,
     provider: CustomLLM,
-    rate_limits: "ModelRateLimitingCheck",
+    rate_limits: "IOTokenRateLimitCheck",
     frames: tuple[str, ...],
     turn_admission: "ResponsesWsTurnAdmission | None",
     opened_with: Mapping[str, object],
@@ -2423,7 +2423,7 @@ async def _run_managed_relay(
 async def _relay_turns_to(
     monkeypatch: pytest.MonkeyPatch,
     model: str,
-    rate_limits: "ModelRateLimitingCheck",
+    rate_limits: "IOTokenRateLimitCheck",
     frames: tuple[str, ...],
     turn_admission: "ResponsesWsTurnAdmission | None",
     opened_with: Mapping[str, object],
@@ -2746,7 +2746,7 @@ class TestWebSocketTurnAdmission:
 
         from litellm.caching.dual_cache import DualCache
         from litellm.responses.streaming_iterator import drain_logging_tasks
-        from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
+        from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
 
         first, _, _ = _turn_frames()
         backend_ws: Final = MagicMock()
@@ -2757,7 +2757,7 @@ class TestWebSocketTurnAdmission:
             websocket=_ClientSocket(),
             backend_ws=backend_ws,
             request_data={},
-            logging_obj=_connection_logged_through(ModelRateLimitingCheck(DualCache()), {}),
+            logging_obj=_connection_logged_through(IOTokenRateLimitCheck(DualCache()), {}),
             first_message=first,
             on_unfinished_turn=lambda: unfinished_reports.append("unfinished"),
         )
