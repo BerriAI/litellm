@@ -457,8 +457,21 @@ def _replays_thinking(messages: Sequence[object]) -> bool:
     return any(message_field(block, "type") in ("thinking", "redacted_thinking") for block in blocks)
 
 
+def _replays_tool_use(messages: Sequence[object]) -> bool:
+    blocks: Final = chain.from_iterable(parts_of(message_field(message, "content")) for message in messages)
+    return any(message_field(block, "type") == "tool_use" for block in blocks)
+
+
+def _may_drop_thinking_param(thinking: object) -> bool:
+    return litellm.modify_params and thinking_param_needs_replayed_thinking_blocks(thinking)
+
+
+def anthropic_thinking_lacks_replayed_blocks(thinking: object, messages: Sequence[object]) -> bool:
+    return _may_drop_thinking_param(thinking) and _replays_tool_use(messages) and not _replays_thinking(messages)
+
+
 def _thinking_param_lacks_replayed_blocks(thinking: object, messages: Sequence[AllMessageValues]) -> bool:
-    if not litellm.modify_params or not thinking_param_needs_replayed_thinking_blocks(thinking):
+    if not _may_drop_thinking_param(thinking):
         return False
     turns: Final = list(messages)
     return last_assistant_with_tool_calls_has_no_thinking_blocks(

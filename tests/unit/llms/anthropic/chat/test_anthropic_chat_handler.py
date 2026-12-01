@@ -5244,6 +5244,63 @@ async def test_anthropic_chat_leaves_unsigned_thinking_out_of_later_turns_to_the
     ]
 
 
+_ENABLED_THINKING: Final = {"type": "enabled", "budget_tokens": 1024}
+
+
+def _sent_blocks_and_thinking(request: httpx.Request) -> tuple[list[str], object]:
+    return _sent_assistant_block_types(request), json.loads(request.content).get("thinking")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("modify_params", "thinking_without_unsigned_blocks"),
+    [
+        pytest.param(True, None, id="modify-params"),
+        pytest.param(False, _ENABLED_THINKING, id="no-modify-params"),
+    ],
+)
+async def test_anthropic_chat_drops_thinking_like_the_merge_base_when_no_thinking_block_is_left_for_tool_use(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    modify_params: bool,
+    thinking_without_unsigned_blocks: object,
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    request: Final = {
+        "model": "anthropic/house-model",
+        "messages": tool_round,
+        "tools": [_BASH_TOOL],
+        "thinking": _ENABLED_THINKING,
+        "allowed_openai_params": ["thinking"],
+        "max_tokens": 4096,
+        "api_base": gateway_base,
+        "api_key": "sk-test",
+    }
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[
+                _rejection(_MISSING_SIGNATURE_REJECTION),
+                *(httpx.Response(200, json=_DONE_MESSAGE) for _ in range(2)),
+            ]
+        )
+        outcomes: Final = [await _completion_outcome(request, is_async=is_async, stream=False) for _ in range(2)]
+
+    assert outcomes == ["answered", "answered"]
+    assert [_sent_blocks_and_thinking(call.request) for call in route.calls] == [
+        (["thinking", "tool_use"], _ENABLED_THINKING),
+        (["tool_use"], thinking_without_unsigned_blocks),
+        (["tool_use"], thinking_without_unsigned_blocks),
+    ]
+
+
 def test_anthropic_chat_keeps_sending_unsigned_thinking_after_a_rejection_that_does_not_name_it(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, gateway_base: str
 ) -> None:
