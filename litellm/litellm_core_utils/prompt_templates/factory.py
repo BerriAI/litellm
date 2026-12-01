@@ -2842,6 +2842,14 @@ def _replayable_inline_thinking_blocks(
     return (_without_keys(block, _UNSIGNED_REPLAY_DROPPED_KEYS),)
 
 
+def _is_replayable_inline_thinking(part: object, *, keeps_unsigned_thinking: bool) -> bool:
+    match part:
+        case {"type": "thinking"}:
+            return _is_replayable_thinking_block(part, keeps_unsigned_thinking=keeps_unsigned_thinking)
+        case _:
+            return False
+
+
 def _keys_to_drop_on_replay(block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock) -> frozenset[str]:
     return _UNSIGNED_REPLAY_DROPPED_KEYS if is_unsignable_thinking_block(block) else _STREAM_ONLY_THINKING_KEYS
 
@@ -3261,18 +3269,9 @@ def anthropic_messages_pt(
                     assistant_content_block["content"], list
                 )
                 _content_list = assistant_content_block.get("content") if _content_is_list else None
-                _list_has_thinking = False
-                if _content_is_list and _content_list is not None:
-                    for _item in _content_list:
-                        if isinstance(_item, dict) and _item.get("type") in (
-                            "thinking",
-                            "redacted_thinking",
-                        ):
-                            _list_has_thinking = True
-                            break
-
-                if (
-                    thinking_blocks is not None and not _list_has_thinking
+                if thinking_blocks is not None and not any(
+                    _is_replayable_inline_thinking(part, keeps_unsigned_thinking=keeps_unsigned_thinking)
+                    for part in _content_list or ()
                 ):  # IMPORTANT: ADD THIS FIRST, ELSE ANTHROPIC WILL RAISE AN ERROR
                     assistant_content.extend(thinking_blocks)
                 if _content_is_list and _content_list is not None:

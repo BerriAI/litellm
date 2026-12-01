@@ -7082,12 +7082,12 @@ ASSISTANT_TURN_BY_SHAPE = {
         "content": None,
         "thinking_blocks": [{"type": "redacted_thinking", "data": encrypted_reasoning_signature("abc")}],
     },
-    "unsigned-inline-part-hides-signed-block": {
+    "unsigned-inline-part-beside-signed-block": {
         "role": "assistant",
         "content": [{"type": "thinking", "thinking": "hm"}],
         "thinking_blocks": [{"type": "thinking", "thinking": "hm", "signature": "s"}],
     },
-    "inline-redacted-part-hides-redacted-block": {
+    "inline-redacted-part-beside-redacted-block": {
         "role": "assistant",
         "content": [{"type": "redacted_thinking", "data": "x"}],
         "thinking_blocks": [{"type": "redacted_thinking", "data": "x"}],
@@ -10809,6 +10809,10 @@ def _inline_thinking_signed_with(signature: object) -> Mapping[str, object]:
     return MappingProxyType({"content": [{"type": "thinking", "thinking": _EARLIER_REASONING, "signature": signature}]})
 
 
+def _beside_a_blank_inline_thinking_part(reasoning: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({**reasoning, "content": [{"type": "thinking", "thinking": " "}]})
+
+
 @pytest.mark.parametrize(
     "reasoning",
     [
@@ -10823,6 +10827,14 @@ def _inline_thinking_signed_with(signature: object) -> Mapping[str, object]:
         ),
         pytest.param(_inline_thinking_signed_with(None), id="inline_null_signature"),
         pytest.param(_inline_thinking_signed_with(123), id="inline_int_signature"),
+        pytest.param(
+            _beside_a_blank_inline_thinking_part(_REASONING_CONTENT_ONLY),
+            id="reasoning_content_beside_a_blank_inline_part",
+        ),
+        pytest.param(
+            _beside_a_blank_inline_thinking_part(_UNSIGNED_THINKING_BLOCKS),
+            id="unsigned_thinking_blocks_beside_a_blank_inline_part",
+        ),
     ],
 )
 def test_non_claude_anthropic_protocol_host_gets_the_earlier_turns_reasoning_without_an_unusable_signature(
