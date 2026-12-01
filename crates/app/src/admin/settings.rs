@@ -1,8 +1,8 @@
 //! Typed settings and the console's branding images (design §8.11.9; plan P10 Task 33, D18).
 //!
 //! Every namespace has a fixed shape; a value that does not match is refused, not stored. Writes
-//! are platform-only for now: organization overrides need the tightening check of the request log
-//! policy, which is not written yet, so they fail closed (`Forbidden`).
+//! are platform-only, except the request log policy, which an organization or a team may override
+//! when the override only tightens it (`put_override`); every other namespace refuses overrides.
 
 use litellm_domain::admin::settings::{
     AssetRefusal, HubSettings, ObservabilitySettings, PricingSettings, ReleaseCheckSettings,
@@ -10,7 +10,7 @@ use litellm_domain::admin::settings::{
     check_asset,
 };
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
-use litellm_domain::ids::EventId;
+use litellm_domain::ids::{EventId, OrgId, TeamId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_ports::clock::IdGen;
@@ -283,6 +283,153 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
             })
     }
 
+    /// The authorization target of an override of `org` (and `team` inside it). A team must
+    /// belong to the organization named with it; the check reads the team's row, never trusts
+    /// the request.
+    async fn override_target(
+        &self,
+        org: OrgId,
+        team: Option<TeamId>,
+    ) -> Result<Target, AdminFailure> {
+        if let Some(team) = team {
+            let owner = self.repo.team_org(team).await.map_err(failure)?;
+            if owner != Some(org) {
+                return Err(AdminFailure::NotFound);
+            }
+        }
+        Ok(Target {
+            org: Some(org),
+            team,
+            ..Target::default()
+        })
+    }
+
+    /// The override of `org` (or of `team` inside it) of the request log policy.
+    pub async fn get_override(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: OrgId,
+        team: Option<TeamId>,
+    ) -> Result<SettingView, AdminFailure> {
+        if ns != Namespace::RequestLogging {
+            return Err(AdminFailure::NotFound);
+        }
+        let target = self.override_target(org, team).await?;
+        match authorize(&actor.subject, &Action::Read(ns.resource()), &target) {
+            Decision::Allow => {}
+            Decision::Deny(_) => return Err(AdminFailure::Forbidden),
+        }
+        self.repo
+            .get(ns.name(), Some(org), team)
+            .await
+            .map_err(failure)?
+            .map(|row| SettingView {
+                value: row.value,
+                version: row.version,
+            })
+            .ok_or(AdminFailure::NotFound)
+    }
+
+    /// Sets the override of `org` (or of `team` inside it) of the request log policy. An override
+    /// may only tighten: shorter retention, less body capture, fewer successes logged. One that
+    /// loosens anything of the layer above it (the platform value, and for a team the effective
+    /// value of its organization) is refused with the field named, never clamped.
+    pub async fn put_override(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: OrgId,
+        team: Option<TeamId>,
+        value: &Value,
+        expected_version: Option<u64>,
+    ) -> Result<SettingView, AdminFailure> {
+        if ns != Namespace::RequestLogging {
+            return Err(AdminFailure::NotFound);
+        }
+        let target = self.override_target(org, team).await?;
+        match authorize(&actor.subject, &Action::Write(ns.resource()), &target) {
+            Decision::Allow => {}
+            Decision::Deny(_) => return Err(AdminFailure::Forbidden),
+        }
+        let value = validated(ns, value, self.retention_cap_days)?;
+        let candidate: RequestLoggingSettings =
+            serde_json::from_value(value.clone()).map_err(|e| AdminFailure::InvalidRequest {
+                reason: e.to_string(),
+            })?;
+        let above = self.layer_above(org, team).await?;
+        if let Some(field) = candidate.loosens(&above) {
+            return Err(AdminFailure::Validation {
+                fields: vec![FieldError {
+                    path: field.to_owned(),
+                    reason: "an override may only tighten the policy above it".to_owned(),
+                }],
+            });
+        }
+        let current = self
+            .repo
+            .get(ns.name(), Some(org), team)
+            .await
+            .map_err(failure)?;
+        let expected = match (current, expected_version) {
+            (Some(_), None) => return Err(AdminFailure::PreconditionRequired),
+            (Some(_), Some(version)) => Some(version),
+            (None, _) => None,
+        };
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        self.repo
+            .put(
+                &audit,
+                ns.name(),
+                Some(org),
+                team,
+                &value,
+                expected,
+                ns.affects_requests(),
+            )
+            .await
+            .map(|version| SettingView { value, version })
+            .map_err(|error| match error {
+                litellm_ports::tenancy::TenancyError::Conflict(_) => AdminFailure::VersionConflict,
+                other => failure(other),
+            })
+    }
+
+    /// The policy an override of `org` (or of `team`) has to stay inside: the platform value,
+    /// tightened by the organization's override for a team's.
+    async fn layer_above(
+        &self,
+        org: OrgId,
+        team: Option<TeamId>,
+    ) -> Result<RequestLoggingSettings, AdminFailure> {
+        let read = |org: Option<OrgId>, team: Option<TeamId>| async move {
+            let row = self
+                .repo
+                .get(Namespace::RequestLogging.name(), org, team)
+                .await
+                .map_err(failure)?;
+            row.map(|r| {
+                serde_json::from_value::<RequestLoggingSettings>(r.value).map_err(|e| {
+                    tracing::error!(error = %e, "a stored request-logging setting is unreadable");
+                    AdminFailure::Persistence
+                })
+            })
+            .transpose()
+        };
+        let platform = read(None, None).await?.unwrap_or_default();
+        match team {
+            None => Ok(platform),
+            Some(_) => {
+                let org_layer = read(Some(org), None).await?;
+                Ok(RequestLoggingSettings::tighten(
+                    &platform,
+                    org_layer.as_ref(),
+                    None,
+                ))
+            }
+        }
+    }
+
     /// Stores a logo or favicon: platform only, a bitmap by its magic number, at most 512 KiB.
     pub async fn upload_asset(
         &self,
@@ -345,6 +492,24 @@ pub trait SettingsFlows: Send + Sync + 'static {
         expected_version: Option<u64>,
     ) -> impl std::future::Future<Output = Result<SettingView, AdminFailure>> + Send;
 
+    fn get_override(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: OrgId,
+        team: Option<TeamId>,
+    ) -> impl std::future::Future<Output = Result<SettingView, AdminFailure>> + Send;
+
+    fn put_override(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: OrgId,
+        team: Option<TeamId>,
+        value: &Value,
+        expected_version: Option<u64>,
+    ) -> impl std::future::Future<Output = Result<SettingView, AdminFailure>> + Send;
+
     fn upload_asset(
         &self,
         actor: &Actor,
@@ -373,6 +538,28 @@ impl<S: SettingsRepo + 'static, G: IdGen + 'static, L: LicenseRepo + 'static> Se
         expected_version: Option<u64>,
     ) -> Result<SettingView, AdminFailure> {
         SettingsAdmin::put(self, actor, ns, value, expected_version).await
+    }
+
+    async fn get_override(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: OrgId,
+        team: Option<TeamId>,
+    ) -> Result<SettingView, AdminFailure> {
+        SettingsAdmin::get_override(self, actor, ns, org, team).await
+    }
+
+    async fn put_override(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: OrgId,
+        team: Option<TeamId>,
+        value: &Value,
+        expected_version: Option<u64>,
+    ) -> Result<SettingView, AdminFailure> {
+        SettingsAdmin::put_override(self, actor, ns, org, team, value, expected_version).await
     }
 
     async fn upload_asset(
