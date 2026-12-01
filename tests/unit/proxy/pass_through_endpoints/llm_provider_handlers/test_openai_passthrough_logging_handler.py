@@ -2049,30 +2049,33 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
     MODEL = "gpt-4o"
     PROMPT_TOKENS = 1000
     COMPLETION_TOKENS = 500
+    CALL_TIME: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
     class _CapturingLogger(CustomLogger):
         def __init__(self) -> None:
             super().__init__()
-            self.payloads: list[dict] = []
+            self.payloads: list[Mapping[str, object]] = []
 
-        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, Any], response_obj: object, start_time: object, end_time: object
+        ) -> None:
             self.payloads.append(kwargs["standard_logging_object"])
 
     @pytest.fixture
     def capture(self, monkeypatch: pytest.MonkeyPatch) -> "_CapturingLogger":
-        logger = self._CapturingLogger()
+        logger: Final = self._CapturingLogger()
         monkeypatch.setattr(litellm, "callbacks", [logger])
         monkeypatch.setattr(litellm, "_async_success_callback", [logger])
         return logger
 
     def _logging_obj(self) -> LiteLLMLoggingObj:
         litellm_params: Final = {"metadata": {}, "proxy_server_request": {}}
-        logging_obj = LiteLLMLoggingObj(
+        logging_obj: Final = LiteLLMLoggingObj(
             model="unknown",
             messages=[],
             stream=False,
             call_type="pass_through_endpoint",
-            start_time=datetime.now(),
+            start_time=self.CALL_TIME,
             litellm_call_id=self.CALL_ID,
             function_id=self.CALL_ID,
         )
@@ -2091,14 +2094,14 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
         return logging_obj
 
     def _chat_stream(self) -> bytes:
-        chunk = {
+        chunk: Final = {
             "id": "chatcmpl-1",
             "object": "chat.completion.chunk",
             "created": 1,
             "model": self.MODEL,
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
         }
-        usage_chunk = {
+        usage_chunk: Final = {
             **chunk,
             "choices": [],
             "usage": {
@@ -2107,11 +2110,11 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
                 "total_tokens": self.PROMPT_TOKENS + self.COMPLETION_TOKENS,
             },
         }
-        frames = b"".join(f"data: {json.dumps(frame)}\n\n".encode() for frame in (chunk, usage_chunk))
+        frames: Final = b"".join(f"data: {json.dumps(frame)}\n\n".encode() for frame in (chunk, usage_chunk))
         return frames + b"data: [DONE]\n\n"
 
     def _responses_stream(self) -> bytes:
-        completed = {
+        completed: Final = {
             "id": "resp_1",
             "object": "response",
             "created_at": 1,
@@ -2137,22 +2140,24 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
                 "output_tokens_details": {"reasoning_tokens": 0},
             },
         }
-        events = [
+        events: Final = (
             {"type": "response.created", "response": {**completed, "status": "in_progress", "usage": None}},
             {"type": "response.completed", "response": completed},
-        ]
+        )
         return b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
 
-    async def _logged_payload(self, path: str, request_body: dict, body: bytes, capture: "_CapturingLogger") -> dict:
+    async def _logged_payload(
+        self, path: str, request_body: dict[str, object], body: bytes, capture: "_CapturingLogger"
+    ) -> Mapping[str, object]:
         await PassThroughStreamingHandler.route_streaming_logging_to_handler(
             litellm_logging_obj=self._logging_obj(),
             passthrough_success_handler_obj=PassThroughEndpointLogging(),
             url_route=f"https://api.openai.com{path}",
             request_body=request_body,
             endpoint_type=EndpointType.OPENAI,
-            start_time=datetime.now(),
+            start_time=self.CALL_TIME,
             raw_bytes=[body],
-            end_time=datetime.now(),
+            end_time=self.CALL_TIME,
         )
         for _ in range(100):
             if capture.payloads:
@@ -2160,7 +2165,7 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
             await asyncio.sleep(0.02)
         raise AssertionError("the success callback never received the streamed call")
 
-    def _assert_stream_payload(self, payload: dict) -> None:
+    def _assert_stream_payload(self, payload: Mapping[str, object]) -> None:
         assert payload["call_type"] == "pass_through_endpoint"
         assert payload["prompt_tokens"] == self.PROMPT_TOKENS
         assert payload["completion_tokens"] == self.COMPLETION_TOKENS
@@ -2170,9 +2175,9 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
         }
 
     async def test_streamed_chat_completions_payload_keeps_call_id_and_stream(
-        self, capture: "_CapturingLogger", local_model_cost_map
+        self, capture: "_CapturingLogger", local_model_cost_map: None
     ) -> None:
-        payload = await self._logged_payload(
+        payload: Final = await self._logged_payload(
             "/v1/chat/completions",
             {"model": self.MODEL, "stream": True, "messages": [{"role": "user", "content": "hi"}]},
             self._chat_stream(),
@@ -2181,9 +2186,9 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
         self._assert_stream_payload(payload)
 
     async def test_streamed_responses_payload_keeps_call_id_and_stream(
-        self, capture: "_CapturingLogger", local_model_cost_map
+        self, capture: "_CapturingLogger", local_model_cost_map: None
     ) -> None:
-        payload = await self._logged_payload(
+        payload: Final = await self._logged_payload(
             "/v1/responses",
             {"model": self.MODEL, "stream": True, "input": "hi"},
             self._responses_stream(),
