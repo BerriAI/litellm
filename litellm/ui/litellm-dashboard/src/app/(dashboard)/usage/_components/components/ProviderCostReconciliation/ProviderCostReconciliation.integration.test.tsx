@@ -47,7 +47,6 @@ const renderPage = (searchParams = "?start=2026-03-01&end=2026-03-02") =>
 const requestedUrls = (fetchSpy: { mock: { calls: unknown[][] } }) =>
   fetchSpy.mock.calls.map(([request]) => new URL((request as Request).url));
 
-/** OpenAI and Azure answer with a bill; Bedrock and Vertex AI have no billing access. */
 const mockProviders = () =>
   vi.spyOn(globalThis, "fetch").mockImplementation((request) => {
     const provider = new URL((request as Request).url).searchParams.get("provider");
