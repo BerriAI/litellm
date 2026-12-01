@@ -1201,3 +1201,7 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 ## 95. P10 控制台脚手架（2026-11-30）
 
 欠账：(1) `playground::key_obeys_budgets_and_rate_limits`（超预算 402、限流）需要带上游的数据面，未写；(2) Playwright 端到端（Task 45）未做，浏览器安装未获确认；(3) `console/openapi/admin.json` 与生成的 `schema.d.ts` 待 Task 7；(4) 生产嵌入（rust-embed）待获准下载该 crate，当前由 `[console] dist_dir` 目录提供；(5) `/ui/v1/logo`、`/ui/v1/favicon` 待 Task 33；(6) `/admin/v1/me` 的 `permissions` 与 `features` 待 Task 3 与 14，Aria 许可路径在测试里补丁 `/me`；(7) 数据面角色下 `/ui` 为 404 未用数据面进程验证；(8) `npm audit` 需要 `LITELLM_TEST_NETWORK=1`。
+
+## (number at merge) MCP 授权服务器：ID-JAG、token exchange、BYOK 与上游授权（2026-12-01，未联网）
+
+`app::oauth::exchange` 只经本地替身（`AssertionVerifier`、`PrincipalDirectory`、`ReplayGuard`）验证，没有对 Keycloak、Okta、Entra 的真实核对：ID-JAG 的 `aud` 取值（网关基址与 `{base}/mcp`）、`client_id` 声明是否必带、`cnf` 的出现形态、各 IdP 对 RFC 8693 `subject_token_type` 的接受范围，都按 RFC 7523、RFC 8693 与设计 §8.10.12 实现，待凭证到位后逐家核对。`/token` 的 HTTP Basic 客户端认证按 RFC 6749 §2.3.1（用户名与密码先做 form 编码），各客户端库的实际编码未核。`UpstreamConnect` 经 `AuthorizationCodeClient` 的授权码流在真实上游（带 DCR 或预注册客户端）上未跑过；CIMD（`client_id` 为 URL）只验证了本网关发布的文档形态与拉取侧的 URL 策略，没有对真实支持 CIMD 的授权服务器联调。
