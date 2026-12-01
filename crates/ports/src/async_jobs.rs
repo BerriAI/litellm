@@ -92,6 +92,9 @@ pub struct AsyncJobRow {
     /// resolve the cost adjustment; `None` for an operation admitted before it was recorded (it
     /// settles at its `event_at`).
     pub priced_at: Option<Timestamp>,
+    /// The price version the job's operation was admitted under, which every later phase is
+    /// bounded and settled under; `None` when the operation row is gone.
+    pub price_version: Option<PriceVersion>,
     pub internal_id: Ulid,
     pub kind: JobKind,
     pub operation: OperationId,

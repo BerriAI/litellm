@@ -403,7 +403,11 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
             return Ok(Some(Arc::clone(doc)));
         }
         let document = self.catalog.load_document(meta.id).await?;
-        Ok(Some(overlaid(document, global)))
+        Ok(Some(overlaid(
+            document,
+            global.overrides_revision,
+            &global.price_overrides,
+        )))
     }
 
     fn mark_synced(&self) {
@@ -455,22 +459,49 @@ fn elapsed_ms(started: Instant) -> u128 {
     started.elapsed().as_millis()
 }
 
+/// The prices of one price version (§8.8): the catalog with its overrides laid over it, the
+/// organization catalogs and the cost adjustments.
+#[derive(Debug, Clone)]
+pub(crate) struct VersionedPrices {
+    pub(crate) catalog: Arc<litellm_domain::cost::catalog::CatalogDocument>,
+    pub(crate) org_catalogs: OrgCatalogs,
+    pub(crate) cost_adjustments: Arc<litellm_domain::cost::backfill::CostAdjustments>,
+}
+
+/// Builds the prices of the version whose catalog is `document` and whose override revision
+/// `revision` holds `content`, the way the reloader builds them for the snapshot.
+pub(crate) fn versioned_prices(
+    document: Arc<litellm_domain::cost::catalog::CatalogDocument>,
+    revision: u64,
+    content: &Option<serde_json::Value>,
+) -> VersionedPrices {
+    let catalog = overlaid(document, revision, content);
+    let (org_catalogs, cost_adjustments) =
+        org_overlays(&Some(Arc::clone(&catalog)), revision, content);
+    VersionedPrices {
+        catalog,
+        org_catalogs,
+        cost_adjustments,
+    }
+}
+
 /// The catalog with the price overrides of the snapshot's revision laid over it (§8.8), so that
 /// admission and settlement price under the same overrides as the backfill, with no read per
 /// request. An override document that cannot be read leaves the catalog as it is, which
 /// under-prices nothing: a price only an override gives is then missing, as before.
 fn overlaid(
     document: Arc<litellm_domain::cost::catalog::CatalogDocument>,
-    global: &GlobalConfig,
+    revision: u64,
+    content: &Option<serde_json::Value>,
 ) -> Arc<litellm_domain::cost::catalog::CatalogDocument> {
-    let Some(content) = &global.price_overrides else {
+    let Some(content) = content else {
         return document;
     };
     let parsed = match litellm_domain::cost::backfill::parse_model_prices(content) {
         Ok(parsed) => parsed,
         Err(error) => {
             tracing::error!(
-                revision = global.overrides_revision,
+                revision = revision,
                 %error,
                 "price_override_document_unreadable"
             );
@@ -479,7 +510,7 @@ fn overlaid(
     };
     for (model, error) in &parsed.rejected {
         tracing::error!(
-            revision = global.overrides_revision,
+            revision = revision,
             model,
             %error,
             "price_override_rejected"
@@ -514,14 +545,27 @@ fn price_overlays(
             Arc::clone(&prev.cost_adjustments),
         );
     }
-    let Some(content) = &global.price_overrides else {
+    org_overlays(catalog, global.overrides_revision, &global.price_overrides)
+}
+
+/// The organization catalogs and the cost adjustments of override revision `revision` with
+/// content `content`, laid over `catalog`.
+fn org_overlays(
+    catalog: &Option<Arc<litellm_domain::cost::catalog::CatalogDocument>>,
+    revision: u64,
+    content: &Option<serde_json::Value>,
+) -> (
+    OrgCatalogs,
+    Arc<litellm_domain::cost::backfill::CostAdjustments>,
+) {
+    let Some(content) = content else {
         return Default::default();
     };
     let adjustments = match litellm_domain::cost::backfill::CostAdjustments::parse(content) {
         Ok(adjustments) => {
             for (id, reason) in &adjustments.rejected {
                 tracing::error!(
-                    revision = global.overrides_revision,
+                    revision = revision,
                     adjustment = id,
                     reason,
                     "cost_adjustment_rejected"
@@ -531,7 +575,7 @@ fn price_overlays(
         }
         Err(error) => {
             tracing::error!(
-                revision = global.overrides_revision,
+                revision = revision,
                 %error,
                 "cost_adjustments_unreadable"
             );
@@ -547,7 +591,7 @@ fn price_overlays(
             .map(|(org, parsed)| {
                 for (model, error) in &parsed.rejected {
                     tracing::error!(
-                        revision = global.overrides_revision,
+                        revision = revision,
                         org = %org,
                         model,
                         %error,
@@ -559,7 +603,7 @@ fn price_overlays(
             .collect(),
         (_, Err(error)) => {
             tracing::error!(
-                revision = global.overrides_revision,
+                revision = revision,
                 %error,
                 "org_price_overrides_unreadable"
             );

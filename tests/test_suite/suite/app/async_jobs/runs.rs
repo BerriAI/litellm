@@ -6,13 +6,15 @@
 //! admission, the poller, settlement, ownership, id rewriting and the views run for real.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use litellm_app::UlidGen;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::auth::Principal;
+use litellm_app::config::Snapshot;
 use litellm_app::error::AppError;
 use litellm_app::inference::{AssistantsRunCreate, CallResponse, ResponseBody, RunShown};
 use litellm_app::jobs::async_jobs::{JobDrivers, JobsConfig, decode_body};
@@ -21,7 +23,9 @@ use litellm_app::jobs::runs::{
     AssistantsRunsEndpoint, AssistantsRunsService, EvalRunsEndpoint, EvalRunsService,
     InteractionsBackground, InteractionsService,
 };
+use litellm_app::pricing::versions::{PriceBook, PriceBookError, StoredPriceBook};
 use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{InstanceId, OperationId, RequestId};
 use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::managed::ManagedId;
@@ -30,6 +34,8 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::state::async_job::AsyncJobState;
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
 use litellm_domain::usage::Usage;
+use litellm_infra_postgres::admin_pricing::PgPricingAdminRepo;
+use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::async_jobs::{AsyncJobRepo, AsyncJobRow, JobMetrics};
 use litellm_ports::provider::{StreamItem, UpstreamError};
@@ -74,8 +80,30 @@ fn rid() -> RequestId {
     RequestId::from_ulid(Ulid::new())
 }
 
+/// The stored price book with a switch that makes a recorded version unloadable.
+struct SwitchBook {
+    inner: StoredPriceBook<PgCatalogStore, PgPricingAdminRepo>,
+    broken: AtomicBool,
+}
+
+impl PriceBook for SwitchBook {
+    fn at<'a>(
+        &'a self,
+        current: &'a Snapshot,
+        version: PriceVersion,
+    ) -> BoxFuture<'a, Result<Snapshot, PriceBookError>> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Box::pin(async move { Err(PriceBookError::Missing(version)) });
+        }
+        self.inner.at(current, version)
+    }
+}
+
 struct Runs {
     w: World,
+    /// The price versions the assistants service reads; `broken` makes every stored version
+    /// unloadable.
+    book: Arc<SwitchBook>,
     /// The deployments of the group besides `w.deployment`; every resource is bound to them too.
     extra: Vec<litellm_domain::ids::DeploymentId>,
     stub: Arc<StubRuns>,
@@ -146,11 +174,19 @@ async fn runs_world_with(
         rig.svc.snapshot.clone(),
         Arc::clone(&rig.svc.clock),
     );
+    let book = Arc::new(SwitchBook {
+        inner: StoredPriceBook::new(
+            PgCatalogStore::new(rig.pools(), Arc::new(UlidGen)),
+            PgPricingAdminRepo::new(rig.pools()),
+        ),
+        broken: AtomicBool::new(false),
+    });
     let assistants = Arc::new(AssistantsRunsService::new(
         Arc::clone(&rig.svc.jobs),
         Arc::clone(&run_endpoint),
         Arc::clone(&rig.svc.resources),
         rig.svc.snapshot.clone(),
+        Arc::clone(&book) as Arc<dyn PriceBook>,
         Arc::clone(&rig.svc.clock),
     ));
     let interactions = InteractionsService::new(
@@ -182,6 +218,7 @@ async fn runs_world_with(
         JobsConfig::default(),
     );
     Runs {
+        book,
         extra,
         w: World {
             rig,
@@ -2523,4 +2560,44 @@ fn plain_price_of(r: &Runs, input: u64, output: u64) -> Decimal {
     .unwrap()
     .total
     .amount()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_run_whose_recorded_price_version_cannot_be_loaded_refuses_the_next_phase_and_stays_open()
+{
+    bounded(async {
+        let r = runs_world("run_phase_version_lost", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let held = r.reserved(&id).await;
+        // The current version is no longer the recorded one, and the recorded one is gone: the
+        // current prices are never a way out.
+        priced_under_an_ended_margin(&r, &id).await;
+        r.book.broken.store(true, Ordering::SeqCst);
+        let refused = r
+            .assistants
+            .submit_tool_outputs(&owner, thread.as_str(), &id, outputs())
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(AppError::Admission(AdmissionFailure::Unboundable(failure)))
+                    if failure.reason == "price_version_unavailable"
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            r.reserved(&id).await,
+            held,
+            "the refused phase reserved nothing"
+        );
+        assert_eq!(
+            r.row(&id).await.state,
+            AsyncJobState::AwaitingInput,
+            "the run stays open for its poller"
+        );
+    })
+    .await;
 }

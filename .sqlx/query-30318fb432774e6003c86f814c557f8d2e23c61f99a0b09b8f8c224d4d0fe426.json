@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT j.job_id, j.internal_id, j.kind, j.operation_id, j.team_id, t.org_id,\n                          j.owner_user_id, j.owner_service_account_id, r.key_id, j.deployment_id,\n                          r.state AS resource_state, r.metadata, j.state, j.provider_status, j.provider_job_ref, j.poll_generation,\n                          j.last_error,\n                          (extract(epoch from j.next_poll_at) * 1000000)::bigint AS \"next_poll_us\",\n                          (extract(epoch from j.deadline_at) * 1000000)::bigint AS \"deadline_us!\",\n                          (extract(epoch from j.cancel_requested_at) * 1000000)::bigint\n                              AS \"cancel_requested_us\",\n                          (extract(epoch from j.created_at) * 1000000)::bigint AS \"created_us!\",\n                          (extract(epoch from j.finalized_at) * 1000000)::bigint AS \"finalized_us\",\n                          (extract(epoch from o.priced_at) * 1000000)::bigint AS \"priced_us\"\n                     FROM async_jobs j\n                     JOIN teams t ON t.id = j.team_id\n                     LEFT JOIN billing_operations o ON o.id = j.operation_id\n                     JOIN managed_resources r ON r.id = j.job_id\n                    WHERE j.job_id = $1",
+  "query": "SELECT j.job_id, j.internal_id, j.kind, j.operation_id, j.team_id, t.org_id,\n                          j.owner_user_id, j.owner_service_account_id, r.key_id, j.deployment_id,\n                          r.state AS resource_state, r.metadata, j.state, j.provider_status, j.provider_job_ref, j.poll_generation,\n                          j.last_error,\n                          (extract(epoch from j.next_poll_at) * 1000000)::bigint AS \"next_poll_us\",\n                          (extract(epoch from j.deadline_at) * 1000000)::bigint AS \"deadline_us!\",\n                          (extract(epoch from j.cancel_requested_at) * 1000000)::bigint\n                              AS \"cancel_requested_us\",\n                          (extract(epoch from j.created_at) * 1000000)::bigint AS \"created_us!\",\n                          (extract(epoch from j.finalized_at) * 1000000)::bigint AS \"finalized_us\",\n                          (extract(epoch from o.priced_at) * 1000000)::bigint AS \"priced_us\",\n                          o.catalog_version_id AS \"catalog_version_id?\",\n                          o.overrides_revision AS \"overrides_revision?\"\n                     FROM async_jobs j\n                     JOIN teams t ON t.id = j.team_id\n                     LEFT JOIN billing_operations o ON o.id = j.operation_id\n                     JOIN managed_resources r ON r.id = j.job_id\n                    WHERE j.job_id = $1",
   "describe": {
     "columns": [
       {
@@ -117,6 +117,16 @@
         "ordinal": 22,
         "name": "priced_us",
         "type_info": "Int8"
+      },
+      {
+        "ordinal": 23,
+        "name": "catalog_version_id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 24,
+        "name": "overrides_revision?",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
@@ -147,8 +157,10 @@
       null,
       null,
       null,
-      null
+      null,
+      false,
+      false
     ]
   },
-  "hash": "d911243044bbc867c4f62e47a7c22724613d2310a334241aa59038e51e45c31f"
+  "hash": "30318fb432774e6003c86f814c557f8d2e23c61f99a0b09b8f8c224d4d0fe426"
 }
