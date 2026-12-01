@@ -52,7 +52,8 @@ impl Default for RequestLogRetention {
     }
 }
 
-fn ahead(t: PartitionedTable) -> i32 {
+/// How far ahead the partitions of `t` are created: 7 days for a daily table, 3 months for a monthly one.
+pub fn partitions_ahead(t: PartitionedTable) -> i32 {
     match t.granularity() {
         Granularity::Day => DAY_PARTITIONS_AHEAD,
         Granularity::Month => MONTH_PARTITIONS_AHEAD,
@@ -92,7 +93,7 @@ impl<P: PartitionMaintenanceRepo> Job for RequestLogPartitions<P> {
             }
         }
         for t in PartitionedTable::REQUEST_LOG {
-            let created = self.repo.ensure(lease, t, ahead(t)).await?;
+            let created = self.repo.ensure(lease, t, partitions_ahead(t)).await?;
             if created > 0 {
                 tracing::info!(event = "partitions_created", table = t.name(), created);
             }
