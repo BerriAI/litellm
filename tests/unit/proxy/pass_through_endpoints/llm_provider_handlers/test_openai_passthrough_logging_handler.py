@@ -5142,6 +5142,55 @@ class TestInteractionsPassthroughBackgroundCreatorBilling:
 
     @pytest.mark.asyncio
     @INTERACTIONS_ROUTES
+    async def test_a_background_interaction_stream_the_caller_leaves_early_is_billed_once_to_its_creator(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        """Google finishes and bills a background interaction whose stream the caller closed after the first event"""
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, fetch, polls=True
+        )
+        request_body: Final = {"model": INTERACTION_MODEL, "input": "hi", "background": True, "stream": True}
+        logging_obj: Final = _identified_logging_obj(CREATE_CALL_ID, CREATOR_METADATA, stream=True)
+        logging_obj.model_call_details["custom_llm_provider"] = provider
+
+        async def _events():
+            created = {"event_type": "interaction.created", "interaction": _interaction("in_progress", None)}
+            yield f"event: interaction.created\ndata: {json.dumps(created)}\n\n".encode()
+            yield b'event: step.start\ndata: {"index": 0, "event_type": "step.start"}\n\n'
+
+        stream: Final = PassThroughStreamingHandler.chunk_processor(
+            response=httpx.Response(
+                200,
+                content=_events(),
+                request=httpx.Request(
+                    "POST", interactions_url, headers={"authorization": UPSTREAM_AUTHORIZATION}, json=request_body
+                ),
+            ),
+            request_body=request_body,
+            litellm_logging_obj=logging_obj,
+            endpoint_type=EndpointType.GEMINI if provider == "gemini" else EndpointType.VERTEX_AI,
+            start_time=DISPATCH_TIME,
+            passthrough_success_handler_obj=passthrough_logging,
+            url_route=interactions_url,
+        )
+        await stream.__anext__()
+        await stream.aclose()
+        await GLOBAL_LOGGING_WORKER.flush()
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", INTERACTION_USAGE)))
+        await _poll_settled(creators)
+
+        (billed,) = rows.billed()
+        assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
+        assert (billed.spend_row["prompt_tokens"], billed.spend_row["completion_tokens"]) == (12, 29)
+        assert billed.spend_row["spend"] == pytest.approx(_interaction_cost(provider))
+        assert [str(request.url) for request in fetch.requests] == [f"{interactions_url}/{INTERACTION_ID}"]
+        assert creators.rows == {}
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
     async def test_deleting_a_finished_background_interaction_bills_its_creator_first(
         self, interactions_url: str, provider: str, local_model_cost_map
     ):

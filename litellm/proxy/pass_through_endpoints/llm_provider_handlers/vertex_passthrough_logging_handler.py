@@ -94,15 +94,19 @@ def _interactions_model(
     return None
 
 
-def _interaction_with_usage(chunk: str) -> Mapping[str, object] | None:
+def _interaction_of_event(chunk: str) -> Mapping[str, object] | None:
     payload: Final = chunk.strip().removeprefix("data:").strip()
     if not payload.startswith("{"):
         return None
     try:
-        interaction: Final = _JSON_OBJECT.validate_python(_JSON_OBJECT.validate_json(payload).get("interaction"))
+        return _JSON_OBJECT.validate_python(_JSON_OBJECT.validate_json(payload).get("interaction"))
     except ValidationError:
         return None
-    return interaction if interaction.get("usage") else None
+
+
+def _interaction_with_usage(chunk: str) -> Mapping[str, object] | None:
+    interaction: Final = _interaction_of_event(chunk)
+    return interaction if interaction is not None and interaction.get("usage") else None
 
 
 def _last_interaction_with_usage(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
@@ -180,6 +184,19 @@ class VertexPassthroughLoggingHandler:
             and request_body.get("background") is True
             and response_body.get("status") in _PENDING_INTERACTION_STATUSES
             and isinstance(response_body.get("id"), str)
+        )
+
+    @staticmethod
+    def background_interaction_left_unfinished_by_stream(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
+        if _last_interaction_with_usage(all_chunks) is not None:
+            return None
+        return next(
+            (
+                interaction
+                for interaction in (_interaction_of_event(chunk) for chunk in all_chunks)
+                if interaction is not None and interaction.get("status") in _PENDING_INTERACTION_STATUSES
+            ),
+            None,
         )
 
     @staticmethod
