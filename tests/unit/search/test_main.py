@@ -57,6 +57,21 @@ def _proxy_style_logging_obj() -> Logging:
 
 
 @pytest.mark.usefixtures("_local_model_cost_map")
+def test_specstream_search_reports_the_catalog_query_cost(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://api.specstream.ai/v1/web-search").respond(
+        json={"data": {"sources": [{"title": "A source", "url": "https://example.com", "snippet": "A passage"}]}}
+    )
+    response: Final = litellm.search(
+        query="litellm release notes", search_provider="specstream", api_key="test-specstream-key"
+    )
+
+    assert response._hidden_params["response_cost"] > 0
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        litellm.model_cost["specstream/search"]["input_cost_per_query"]
+    )
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
 def test_webiq_search_reports_the_catalog_query_cost(respx_mock: respx.MockRouter) -> None:
     respx_mock.post("https://api.microsoft.ai/v3/search/web").respond(
         json={"webResults": [{"title": "A source", "url": "https://example.com", "content": "A passage"}]}
