@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
 litellm-auth-aws.workspace = true
 litellm-callbacks.workspace = true
 litellm-http.workspace = true
