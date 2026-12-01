@@ -741,6 +741,22 @@ _ENVIRONMENT_KEY_SCOPE: Final = MappingProxyType(
 )
 
 
+JEV_API_KEY_REQUIRED: Final = (
+    "opensource_classifier_config.api_key or TYPESAFE_API_KEY is required for classifier_type 'oss_classifier'"
+)
+
+
+def resolve_jev_api_key(api_key: str | None) -> str | None:
+    from litellm.secret_managers.main import get_secret_str
+
+    resolved: Final = (
+        get_secret_str(api_key)
+        if api_key is not None and api_key.startswith("os.environ/")
+        else api_key or get_secret_str("TYPESAFE_API_KEY")
+    )
+    return resolved if resolved and resolved.strip() else None
+
+
 class OpenSourceClassifierConfig(LiteLLMBaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 

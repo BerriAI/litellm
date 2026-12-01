@@ -3,6 +3,7 @@ from typing import Final
 
 import pytest
 
+import litellm
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
     capability_limit_violation,
@@ -16,6 +17,7 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     validate_complexity_router_config_write,
     validate_strategy_router_model_write,
 )
+from litellm.router_strategy.complexity_router.complexity_router import ComplexityRouter
 from litellm.router_strategy.complexity_router.fuse_presets import get_fuse_presets
 from litellm.router_strategy.complexity_router.jev_classifier import DEFAULT_JEV_INSTRUCTIONS
 
@@ -169,6 +171,53 @@ def test_dual_classifier_blocks_return_a_write_validation_error(legacy_config: M
     assert violation is not None
     assert "opensource_classifier_config" in violation
     assert "jev_classifier_config" in violation
+
+
+def _router_loads(config: Mapping[str, object]) -> bool:
+    try:
+        _ = ComplexityRouter("write-check", litellm.Router(), config, derive_savings_baseline=False)
+    except ValueError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    "classifier,environment,accepted",
+    [
+        ({}, {}, False),
+        ({"provider": "typesafe"}, {}, False),
+        ({}, {"TYPESAFE_API_KEY": "   "}, False),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"TYPESAFE_API_KEY": "default-key"}, False),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": ""}, False),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": "  "}, False),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": "referenced-key"}, True),
+        ({"api_key": "literal-key"}, {}, True),
+        ({}, {"TYPESAFE_API_KEY": "default-key"}, True),
+        ({"deployment_name": "decision-deployment"}, {}, True),
+        ({"provider": "laya", "model": "english"}, {}, True),
+        ({"provider": "bespoke", "model": "nimble-latest"}, {}, True),
+    ],
+)
+def test_classifier_key_write_check_agrees_with_router_load(
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+    classifier: Mapping[str, object],
+    environment: Mapping[str, str],
+    accepted: bool,
+) -> None:
+    for name in ("TYPESAFE_API_KEY", "JEV_WRITE_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    config: Final = {
+        "classifier_type": "jev" if legacy else "oss_classifier",
+        "jev_classifier_config" if legacy else "opensource_classifier_config": classifier,
+        "tiers": VALID_TIERS,
+    }
+    violation: Final = validate_complexity_router_config_write(config)
+    assert (violation is None, _router_loads(config)) == (accepted, accepted)
+    assert accepted or "TYPESAFE_API_KEY is required" in (violation or "")
 
 
 @pytest.mark.parametrize(

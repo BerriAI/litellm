@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import copy
 import inspect
 import json
 import socket
@@ -9623,6 +9624,45 @@ class TestTeamMemberAutoRouterWrites:
         assert "jev_classifier_config" in denied.value.message
         database.db.litellm_proxymodeltable.create.assert_not_awaited()
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize("classifier", [{}, {"api_key": "os.environ/UNSET_JEV_WRITE_KEY"}])
+    async def test_unresolvable_jev_key_is_rejected_before_persistence_on_every_attempt(
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, legacy: bool, classifier: Mapping[str, object]
+    ) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+        monkeypatch.delenv("UNSET_JEV_WRITE_KEY", raising=False)
+        row: Final = self._row()
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        config: Final = self._classifier_config(classifier, legacy)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams(complexity_router_config=config), model_info=ModelInfo(id=row.model_id),
+        )
+        deployment: Final = Deployment(
+            model_name="keyless-classifier-router",
+            litellm_params=LiteLLM_Params(model="auto_router/complexity_router", complexity_router_config=config),
+            model_info=ModelInfo(id="keyless-classifier-router"),
+        )
+        operations: Final = {
+            "create": lambda: add_new_model(deployment, actor),
+            "patch": lambda: patch_model(row.model_id, request, actor),
+            "legacy": lambda: update_model(request, actor),
+        }
+        with self._environment(database, row):
+            for _ in range(2):
+                with pytest.raises(ProxyException) as denied:
+                    await operations[endpoint]()
+                assert denied.value.code == "400"
+                assert "TYPESAFE_API_KEY is required" in denied.value.message
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint,change", [("patch", "config"), ("legacy", "strategy"), ("patch", "unrelated")])

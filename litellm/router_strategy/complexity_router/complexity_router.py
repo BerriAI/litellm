@@ -121,6 +121,7 @@ from .config import (
     DEFAULT_SIMPLE_KEYWORDS,
     DEFAULT_TECHNICAL_KEYWORDS,
     HOUSEKEEPING_ASK_SENTINELS,
+    JEV_API_KEY_REQUIRED,
     PLAN_MODE_SYSTEM_SENTINELS,
     PLAN_MODE_TAIL_SENTINELS,
     PLAN_MODE_TOOL_NAME,
@@ -132,6 +133,7 @@ from .config import (
     OpenSourceClassifierConfig,
     TierDefinition,
     configured_local_heuristic,
+    resolve_jev_api_key,
 )
 from .jev_classifier import (
     DEFAULT_JEV_INSTRUCTIONS,
@@ -1473,15 +1475,9 @@ class ComplexityRouter(CustomLogger):
                 http_client=get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint),
                 provider="databricks",
             )
-        api_key: Final = (
-            get_secret_str(config.api_key)
-            if config.api_key is not None and config.api_key.startswith("os.environ/")
-            else config.api_key or get_secret_str("TYPESAFE_API_KEY")
-        )
-        if not api_key or not api_key.strip():
-            return _JevConnectionError(
-                "opensource_classifier_config.api_key or TYPESAFE_API_KEY is required for classifier_type 'oss_classifier'"
-            )
+        api_key: Final = resolve_jev_api_key(config.api_key)
+        if api_key is None:
+            return _JevConnectionError(JEV_API_KEY_REQUIRED)
         api_base: Final = (
             get_secret_str(config.api_base)
             if config.api_base is not None and config.api_base.startswith("os.environ/")
