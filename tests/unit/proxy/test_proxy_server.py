@@ -4820,14 +4820,14 @@ def test_rust_gateway_copy_of_db_settings_keys_matches_python(name: str, live: f
     assert live == pinned, _rust_db_settings_drift_message(name, live, pinned)
 
 
-def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload():
+def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> None:
     from fastapi import HTTPException
 
     from litellm.proxy.proxy_server import ProxyConfig
 
-    key = "agentcore_caller_token_runtime_arns"
-    arn = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
-    config = ProxyConfig()
+    key: Final = "agentcore_caller_token_runtime_arns"
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    config: Final = ProxyConfig()
     config._load_yaml_settings_stores({"general_settings": {key: [arn]}})
     assert config.agentcore_caller_token_runtime_arns == {arn}
     with pytest.raises(HTTPException, match="YAML"):

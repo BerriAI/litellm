@@ -860,7 +860,7 @@ class TestDefaultCachedClientTimeoutHonorsRequestTimeout:
 
         monkeypatch.setattr(litellm, "request_timeout", 300)
         monkeypatch.setattr(litellm, "request_timeout_explicitly_set", True)
-        resolved = default_cached_client_timeout()
+        resolved: Final = default_cached_client_timeout()
         assert resolved.read == 300.0
         assert resolved.connect == 5.0
 
