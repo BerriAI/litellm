@@ -1,0 +1,1659 @@
+bringing up nodes...
+bringing up nodes...
+
+........................................................................ [  0%]
+........................................................................ [  1%]
+........................................................................ [  2%]
+........................................................................ [  3%]
+........................................................................ [  4%]
+........................................................................ [  5%]
+........................................................................ [  6%]
+........................................................................ [  7%]
+........................................................................ [  8%]
+........................................................................ [  8%]
+........................................................................ [  9%]
+........................................................................ [ 10%]
+........................................................................ [ 11%]
+........................................................................ [ 12%]
+........................................................................ [ 13%]
+........................................................................ [ 14%]
+........................................................................ [ 15%]
+........................................................................ [ 16%]
+........................................................................ [ 17%]
+........................................................................ [ 17%]
+........................................................................ [ 18%]
+........................................................................ [ 19%]
+......................F................................................. [ 20%]
+........................................................................ [ 21%]
+........................................................................ [ 22%]
+........................................................................ [ 23%]
+........................................................................ [ 24%]
+........................................................................ [ 25%]
+........................................................................ [ 26%]
+........................................................................ [ 26%]
+........................................................................ [ 27%]
+........................................................................ [ 28%]
+........................................................................ [ 29%]
+....................................................................F... [ 30%]
+..F....F................................................................ [ 31%]
+...........................................................F............ [ 32%]
+........................................................................ [ 33%]
+........................................................................ [ 34%]
+........................................................................ [ 35%]
+........................................................................ [ 35%]
+........................................................................ [ 36%]
+........................................................................ [ 37%]
+........................................................................ [ 38%]
+........................................................................ [ 39%]
+........................................................................ [ 40%]
+........................................................................ [ 41%]
+........................................................................ [ 42%]
+........................................................................ [ 43%]
+...........................................................s............ [ 44%]
+........................................................................ [ 44%]
+........................................................................ [ 45%]
+........................................................................ [ 46%]
+........................................................................ [ 47%]
+........................................................................ [ 48%]
+........................................................................ [ 49%]
+........................................................................ [ 50%]
+........................................................................ [ 51%]
+........................................................................ [ 52%]
+........................................................................ [ 53%]
+........................................................................ [ 53%]
+........................................................................ [ 54%]
+........................................................................ [ 55%]
+........................................................................ [ 56%]
+........................................................................ [ 57%]
+........................................................................ [ 58%]
+........................................................................ [ 59%]
+........................................................................ [ 60%]
+........................................................................ [ 61%]
+........................................................................ [ 62%]
+........................................................................ [ 62%]
+........................................................................ [ 63%]
+........................................................................ [ 64%]
+........................................................................ [ 65%]
+........................................................................ [ 66%]
+........................................................................ [ 67%]
+........................................................................ [ 68%]
+..........F............................................................. [ 69%]
+........................................................................ [ 70%]
+........................................................................ [ 71%]
+........................................................................ [ 71%]
+........................................................................ [ 72%]
+........................................................................ [ 73%]
+........................................................................ [ 74%]
+........................................................................ [ 75%]
+..............F..............F.....F......F....F...F...F....F....F...... [ 76%]
+...F.......F.....F.......F.....F...F.......F............................ [ 77%]
+........................................................................ [ 78%]
+........................................................................ [ 79%]
+........................................................................ [ 79%]
+........................................................................ [ 80%]
+........................................................................ [ 81%]
+........................................................................ [ 82%]
+........................................................................ [ 83%]
+........................................................................ [ 84%]
+........................................................................ [ 85%]
+........................................................................ [ 86%]
+........................................................................ [ 87%]
+........................................................................ [ 88%]
+........................................................................ [ 88%]
+........................................................................ [ 89%]
+........................................................................ [ 90%]
+........................................................................ [ 91%]
+........................................................................ [ 92%]
+........................................................................ [ 93%]
+........................................................................ [ 94%]
+........................................................................ [ 95%]
+........................................................................ [ 96%]
+........................................................................ [ 97%]
+........................................................................ [ 97%]
+........................................................................ [ 98%]
+........................................................................ [ 99%]
+...................                                                      [100%]
+=================================== FAILURES ===================================
+________ test_cold_concurrent_schema_validation_accepts_valid_arguments ________
+[gw3] linux -- Python 3.12.16 /venv/bin/python
+
+    @pytest.mark.asyncio
+    async def test_cold_concurrent_schema_validation_accepts_valid_arguments() -> None:
+>       import psutil
+E       ModuleNotFoundError: No module named 'psutil'
+
+tests/unit/proxy/mcp_server/test_mcp_tool_search.py:1441: ModuleNotFoundError
+________ test_filter_fails_open_when_matches_are_not_in_available_tools ________
+[gw1] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_filter_fails_open_when_matches_are_not_in_available_tools():
+        """
+        Regression test: when the semantic router's matches are all tools that are
+        NOT in the request's available_tools (an index/request mismatch), the
+        filter returned an empty list, stripping every tool from the request and
+        breaking it outright (observed live as a 3->0 header followed by a
+        provider 400). It must fail open with the full tool list instead, matching
+        the zero-match fallback.
+        """
+        filter_instance = _make_keyword_filter([])
+>       filter_instance._build_router([_weather_tool()])
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:2107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x72c75c210800>
+tools = [Tool(name='weather_stub-get_weather', title=None, description='Get the current weather conditions for a city', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+________ test_filter_indexes_request_tools_when_startup_index_is_empty _________
+[gw1] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_filter_indexes_request_tools_when_startup_index_is_empty():
+        """
+        Regression test: the startup index is built by listing every MCP server
+        WITHOUT per-user credentials, so a gateway whose servers all require
+        per-user auth (e.g. interactive OAuth) starts with an empty index
+        (tool_router is None). filter_tools then failed open and returned all N
+        tools unfiltered (customer-visible as an N->N header and, past 128 tools,
+        an OpenAI 400 "tools array too long"). The authed request-time tools must
+        instead be indexed on first sight so filtering actually runs.
+        """
+        filter_instance = _make_keyword_filter([])
+        assert filter_instance.tool_router is None
+    
+        tools = [_linear_issue_tool(), _weather_tool()]
+        filtered = await filter_instance.filter_tools(
+            query="what is Linear ticket LIT-3794 about",
+            available_tools=tools,
+        )
+    
+>       assert [t.name for t in filtered] == ["linear_stub-get_issue"]
+E       AssertionError: assert ['linear_stub...-get_weather'] == ['linear_stub-get_issue']
+E         
+E         Left contains one more item: 'weather_stub-get_weather'
+E         Use -v to get more diff
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:2062: AssertionError
+----------------------------- Captured stderr call -----------------------------
+20:18:54 - LiteLLM:ERROR: semantic_tool_filter.py:342 - Semantic tool filter failed: No module named 'semantic_router'
+Traceback (most recent call last):
+  File "/src/litellm/proxy/mcp_server/semantic_tool_filter.py", line 305, in filter_tools
+    await self._ensure_tools_indexed(available_tools)
+  File "/src/litellm/proxy/mcp_server/semantic_tool_filter.py", line 222, in _ensure_tools_indexed
+    from semantic_router.routers import SemanticRouter
+ModuleNotFoundError: No module named 'semantic_router'
+------------------------------ Captured log call -------------------------------
+ERROR    LiteLLM:semantic_tool_filter.py:342 Semantic tool filter failed: No module named 'semantic_router'
+Traceback (most recent call last):
+  File "/src/litellm/proxy/mcp_server/semantic_tool_filter.py", line 305, in filter_tools
+    await self._ensure_tools_indexed(available_tools)
+  File "/src/litellm/proxy/mcp_server/semantic_tool_filter.py", line 222, in _ensure_tools_indexed
+    from semantic_router.routers import SemanticRouter
+ModuleNotFoundError: No module named 'semantic_router'
+_____________ test_filter_indexes_tools_missing_from_partial_index _____________
+[gw1] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_filter_indexes_tools_missing_from_partial_index():
+        """
+        Regression test: servers whose tools/list needs per-user auth contribute
+        zero routes to the startup index while anonymously listable servers are
+        indexed. Tools reaching the filter through the authed request-time
+        expansion must be added to the existing router (and only embedded once;
+        repeat requests embed just the query).
+        """
+        recorded_inputs = []
+        filter_instance = _make_keyword_filter(recorded_inputs)
+>       filter_instance._build_router([_weather_tool()])
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:2078: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x72c75ca60c80>
+tools = [Tool(name='weather_stub-get_weather', title=None, description='Get the current weather conditions for a city', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+__________ test_foreign_index_routes_cannot_displace_available_tools ___________
+[gw1] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_foreign_index_routes_cannot_displace_available_tools():
+        """
+        Regression test: routes indexed from OTHER principals' tool listings must
+        not occupy the match candidate set for this request. Previously the
+        router matched over the whole shared index, so foreign routes that
+        embedded closer to the query displaced the caller's own tools from
+        top_k, degrading results to the fail-open list (or, before the
+        empty-result guard, stripping every tool). Matching is now scoped to the
+        request's own tool names via route_filter.
+        """
+        filter_instance = _make_keyword_filter([], top_k=1)
+        foreign_tools = [
+            MCPTool(
+                name=f"other_user-linear_tool_{i}",
+                description=f"Get a Linear issue variant {i}",
+                inputSchema={"type": "object"},
+            )
+            for i in range(6)
+        ]
+>       filter_instance._build_router(foreign_tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:2177: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x72c761c1f860>
+tools = [Tool(name='other_user-linear_tool_0', title=None, description='Get a Linear issue variant 0', input_schema={'type': '...iant 5', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+___________ test_request_time_context_window_error_is_request_scoped ___________
+[gw3] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_request_time_context_window_error_is_request_scoped():
+        """
+        Regression test: an oversized tool description hitting the embedding
+        context window while lazily indexing request-time tools must fail only
+        the requesting call. Previously the lazy path reused the startup build
+        and recorded the overflow in the shared context_window_error, after
+        which EVERY user's MCP requests on the worker were blocked with a 400
+        until restart (index poisoning via a single request).
+        """
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticToolFilterContextWindowError,
+        )
+    
+        state = {"raise_context_error": True}
+        filter_instance = _make_context_window_filter(state)
+        tools = [
+            MCPTool(name="tool_a", description="Tool A", inputSchema={"type": "object"}),
+            MCPTool(name="tool_b", description="Tool B", inputSchema={"type": "object"}),
+        ]
+    
+>       with pytest.raises(SemanticToolFilterContextWindowError):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE <class 'litellm.proxy.mcp_server.semantic_tool_filter.SemanticToolFilterContextWindowError'>
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:2141: Failed
+----------------------------- Captured stderr call -----------------------------
+20:19:17 - LiteLLM:ERROR: semantic_tool_filter.py:342 - Semantic tool filter failed: No module named 'semantic_router'
+Traceback (most recent call last):
+  File "/src/litellm/proxy/mcp_server/semantic_tool_filter.py", line 305, in filter_tools
+    await self._ensure_tools_indexed(available_tools)
+  File "/src/litellm/proxy/mcp_server/semantic_tool_filter.py", line 222, in _ensure_tools_indexed
+    from semantic_router.routers import SemanticRouter
+ModuleNotFoundError: No module named 'semantic_router'
+------------------------------ Captured log call -------------------------------
+ERROR    LiteLLM:semantic_tool_filter.py:342 Semantic tool filter failed: No module named 'semantic_router'
+Traceback (most recent call last):
+  File "/src/litellm/proxy/mcp_server/semantic_tool_filter.py", line 305, in filter_tools
+    await self._ensure_tools_indexed(available_tools)
+  File "/src/litellm/proxy/mcp_server/semantic_tool_filter.py", line 222, in _ensure_tools_indexed
+    from semantic_router.routers import SemanticRouter
+ModuleNotFoundError: No module named 'semantic_router'
+_____________________ test_semantic_filter_basic_filtering _____________________
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_basic_filtering():
+        """
+        Test that the semantic filter correctly filters tools based on query.
+    
+        Given: 10 email/calendar tools
+        When: Query is "send an email"
+        Then: Email tools should rank higher than calendar tools
+        """
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+    
+        # Create mock tools - mix of email and calendar tools
+        tools = [
+            MCPTool(
+                name="gmail_send",
+                description="Send an email via Gmail",
+                inputSchema={"type": "object"},
+            ),
+            MCPTool(
+                name="outlook_send",
+                description="Send an email via Outlook",
+                inputSchema={"type": "object"},
+            ),
+            MCPTool(
+                name="calendar_create",
+                description="Create a calendar event",
+                inputSchema={"type": "object"},
+            ),
+            MCPTool(
+                name="calendar_update",
+                description="Update a calendar event",
+                inputSchema={"type": "object"},
+            ),
+            MCPTool(
+                name="email_read",
+                description="Read emails from inbox",
+                inputSchema={"type": "object"},
+            ),
+            MCPTool(
+                name="email_delete",
+                description="Delete an email",
+                inputSchema={"type": "object"},
+            ),
+            MCPTool(
+                name="calendar_delete",
+                description="Delete a calendar event",
+                inputSchema={"type": "object"},
+            ),
+            MCPTool(
+                name="email_search",
+                description="Search for emails",
+                inputSchema={"type": "object"},
+            ),
+            MCPTool(
+                name="calendar_list",
+                description="List calendar events",
+                inputSchema={"type": "object"},
+            ),
+            MCPTool(
+                name="email_forward",
+                description="Forward an email to someone",
+                inputSchema={"type": "object"},
+            ),
+        ]
+    
+        # Mock router that returns mock embeddings
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        mock_router = Mock()
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+        # Create filter
+        filter_instance = SemanticMCPToolFilter(
+            embedding_model="text-embedding-3-small",
+            litellm_router_instance=mock_router,
+            top_k=3,
+            similarity_threshold=0.3,
+            enabled=True,
+        )
+    
+        # Build router with the tools before filtering
+>       filter_instance._build_router(tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:122: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d920ef00>
+tools = [Tool(name='gmail_send', title=None, description='Send an email via Gmail', input_schema={'type': 'object'}, execution...l', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None), ...]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+_____ test_semantic_filter_fails_closed_on_query_time_context_window_error _____
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_fails_closed_on_query_time_context_window_error():
+        """
+        Regression test (LIT-4284): a context-window overflow while embedding the
+        user query must fail closed with a typed error instead of silently
+        returning all tools (previously reported as N->N "success").
+        """
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticToolFilterContextWindowError,
+        )
+    
+        state = {"raise_context_error": False}
+        filter_instance = _make_context_window_filter(state)
+    
+        tools = [
+            MCPTool(name=f"tool_{i}", description=f"Tool {i}", inputSchema={"type": "object"})
+            for i in range(5)
+        ]
+>       filter_instance._build_router(tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:1688: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d91f1a60>
+tools = [Tool(name='tool_0', title=None, description='Tool 0', input_schema={'type': 'object'}, execution=None, output_schema=...Tool 4', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+__________________ test_semantic_filter_hook_all_native_tools __________________
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_all_native_tools():
+        """
+        Regression test: all-native request.
+    
+        Given: Only native OpenAI-format function tools (none registered in
+               the MCP semantic router)
+        When:  The hook processes the request
+        Then:  All tools pass through, and NO spurious semantic filter response
+               headers are emitted (no litellm_semantic_filter_stats in metadata).
+        """
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+    
+        mock_router = Mock()
+        filter_instance = SemanticMCPToolFilter(
+            embedding_model="text-embedding-3-small",
+            litellm_router_instance=mock_router,
+            top_k=3,
+            similarity_threshold=0.3,
+            enabled=True,
+        )
+    
+        # Build router with some MCP tools (so tool_router is not None)
+        mcp_tools = [
+            MCPTool(
+                name="some_mcp_tool",
+                description="An MCP tool",
+                inputSchema={"type": "object"},
+            )
+        ]
+    
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+>       filter_instance._build_router(mcp_tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:646: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d9276ab0>
+tools = [Tool(name='some_mcp_tool', title=None, description='An MCP tool', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+________ test_semantic_filter_hook_fails_closed_on_context_window_error ________
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_fails_closed_on_context_window_error():
+        """
+        Regression test (LIT-4284): the pre-call hook must reject the request with
+        an actionable HTTP 400 when the embedding model overflows its context
+        window, instead of forwarding all tools and emitting an N->N success
+        header.
+        """
+        from fastapi import HTTPException
+    
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+    
+        state = {"raise_context_error": False}
+        filter_instance = _make_context_window_filter(state)
+    
+        tools = [
+            MCPTool(name=f"tool_{i}", description=f"Tool {i}", inputSchema={"type": "object"})
+            for i in range(5)
+        ]
+>       filter_instance._build_router(tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:1755: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d920fa70>
+tools = [Tool(name='tool_0', title=None, description='Tool 0', input_schema={'type': 'object'}, execution=None, output_schema=...Tool 4', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+_ test_semantic_filter_hook_fails_closed_on_expanded_tools_context_window_error _
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_fails_closed_on_expanded_tools_context_window_error():
+        """
+        Regression test (LIT-4284): the litellm_proxy MCP expansion path (driven
+        by the dashboard test panel via /v1/responses) must also fail closed with
+        an actionable HTTP 400 instead of being swallowed by the expansion
+        catch-all.
+        """
+        from fastapi import HTTPException
+    
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+    
+        state = {"raise_context_error": False}
+        filter_instance = _make_context_window_filter(state)
+    
+        registry_tools = [
+            MCPTool(name=f"srv-tool_{i}", description=f"Registry tool {i}", inputSchema={"type": "object"})
+            for i in range(5)
+        ]
+>       filter_instance._build_router(registry_tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:1803: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d9274bc0>
+tools = [Tool(name='srv-tool_0', title=None, description='Registry tool 0', input_schema={'type': 'object'}, execution=None, o...tool 4', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+________ test_semantic_filter_hook_filters_expanded_litellm_proxy_tools ________
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_filters_expanded_litellm_proxy_tools():
+        """
+        Regression test (LIT-4214): litellm_proxy MCP references must be
+        semantically filtered after expansion, with real filter stats.
+    
+        Given: A /v1/responses-style request whose tools are a single
+               {"type": "mcp", "server_url": "litellm_proxy"} reference that
+               expands to 5 flat OpenAI function dicts
+        When:  The hook processes the request
+        Then:  The expanded tools go through the semantic filter (top_k=2)
+               and litellm_semantic_filter_stats reports pre/post counts, so
+               the x-litellm-semantic-filter header shows how many tools
+               were filtered out instead of silently forwarding all tools
+               with no stats.
+        """
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        mock_router = Mock()
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+        filter_instance = SemanticMCPToolFilter(
+            embedding_model="text-embedding-3-small",
+            litellm_router_instance=mock_router,
+            top_k=2,
+            similarity_threshold=0.3,
+            enabled=True,
+        )
+    
+        registry_tools = [
+            MCPTool(
+                name=f"srv-tool_{i}",
+                description=f"Registry tool {i}",
+                inputSchema={"type": "object"},
+            )
+            for i in range(5)
+        ]
+>       filter_instance._build_router(registry_tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:842: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d920cc50>
+tools = [Tool(name='srv-tool_0', title=None, description='Registry tool 0', input_schema={'type': 'object'}, execution=None, o...tool 4', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+______ test_semantic_filter_hook_filters_expanded_tools_with_string_input ______
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_filters_expanded_tools_with_string_input():
+        """
+        Responses API requests may pass ``input`` as a plain string; the
+        expanded-tool filtering must treat it as the user query instead of
+        crashing (which would silently disable MCP expansion).
+        """
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        mock_router = Mock()
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+        filter_instance = SemanticMCPToolFilter(
+            embedding_model="text-embedding-3-small",
+            litellm_router_instance=mock_router,
+            top_k=2,
+            similarity_threshold=0.3,
+            enabled=True,
+        )
+    
+        registry_tools = [
+            MCPTool(
+                name=f"srv-tool_{i}",
+                description=f"Registry tool {i}",
+                inputSchema={"type": "object"},
+            )
+            for i in range(5)
+        ]
+>       filter_instance._build_router(registry_tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:1188: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d91f09e0>
+tools = [Tool(name='srv-tool_0', title=None, description='Registry tool 0', input_schema={'type': 'object'}, execution=None, o...tool 4', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+_____ test_semantic_filter_hook_ignores_build_error_for_native_only_tools ______
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_ignores_build_error_for_native_only_tools():
+        """
+        A recorded build-time context-window error must only block requests that
+        rely on MCP tool filtering; requests carrying only native tools pass
+        through untouched.
+        """
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+    
+        state = {"raise_context_error": True}
+        filter_instance = _make_context_window_filter(state)
+    
+        mcp_tools = [
+            MCPTool(name=f"tool_{i}", description=f"Tool {i}", inputSchema={"type": "object"})
+            for i in range(3)
+        ]
+>       filter_instance._build_router(mcp_tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:1867: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d9200ce0>
+tools = [Tool(name='tool_0', title=None, description='Tool 0', input_schema={'type': 'object'}, execution=None, output_schema=...Tool 2', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+_____ test_semantic_filter_hook_narrows_mcp_reference_for_chat_completions _____
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_narrows_mcp_reference_for_chat_completions():
+        """
+        Regression test (LIT-4451): the hook must narrow the litellm_proxy MCP
+        reference instead of replacing it with expanded tool definitions.
+    
+        Given: A /chat/completions request whose tools are a single
+               {"type": "mcp", "server_url": "litellm_proxy"} reference that
+               expands to 5 tools, with the semantic filter selecting top_k=2
+        When:  The hook processes the request with call_type="acompletion"
+        Then:  The MCP reference survives in data["tools"], carrying the selected
+               tools in allowed_tools, and no expanded function definitions are
+               written into the request.
+    
+        Replacing the reference made the hook write Responses-API-shaped tools
+        ({"type": "function", "name": ...}) into /chat/completions, which expects
+        {"type": "function", "function": {...}}. The provider transformation then
+        rejected every MCP tool (Anthropic raised KeyError: 'function') or dropped
+        it silently (Bedrock), so the model saw no MCP tools at all. Replacing the
+        reference also removed the marker the MCP gateway matches on, which
+        disabled tool auto-execution for require_approval="never".
+        """
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        mock_router = Mock()
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+        filter_instance = SemanticMCPToolFilter(
+            embedding_model="text-embedding-3-small",
+            litellm_router_instance=mock_router,
+            top_k=2,
+            similarity_threshold=0.3,
+            enabled=True,
+        )
+    
+        registry_tools = [
+            MCPTool(
+                name=f"srv-tool_{i}",
+                description=f"Registry tool {i}",
+                inputSchema={"type": "object"},
+            )
+            for i in range(5)
+        ]
+>       filter_instance._build_router(registry_tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:964: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d9252d50>
+tools = [Tool(name='srv-tool_0', title=None, description='Registry tool 0', input_schema={'type': 'object'}, execution=None, o...tool 4', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+_______________ test_semantic_filter_hook_preserves_native_tools _______________
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_preserves_native_tools():
+        """
+        Regression test: mixed MCP + native tools.
+    
+        Given: 5 MCP tools (registered in _tool_map) + 2 native OpenAI-format
+               function tools (not in _tool_map)
+        When:  The hook filters tools
+        Then:  The native tools must survive unconditionally, and only MCP
+               tools go through the semantic filter.
+        """
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        mock_router = Mock()
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+        filter_instance = SemanticMCPToolFilter(
+            embedding_model="text-embedding-3-small",
+            litellm_router_instance=mock_router,
+            top_k=2,
+            similarity_threshold=0.3,
+            enabled=True,
+        )
+    
+        # --- MCP tools (registered in the semantic router) ---
+        mcp_tools = [
+            MCPTool(
+                name=f"mcp_tool_{i}",
+                description=f"MCP tool {i}",
+                inputSchema={"type": "object"},
+            )
+            for i in range(5)
+        ]
+>       filter_instance._build_router(mcp_tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:514: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d91f2ff0>
+tools = [Tool(name='mcp_tool_0', title=None, description='MCP tool 0', input_schema={'type': 'object'}, execution=None, output...tool 4', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+________________ test_semantic_filter_hook_preserves_tool_order ________________
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_preserves_tool_order():
+        """
+        Regression test: tool ordering preservation.
+    
+        Given: An interleaved request [mcp_tool_A, native_tool, mcp_tool_B]
+        When:  The hook filters tools (all MCP tools survive)
+        Then:  The output order must match the original request order,
+               NOT native-first.
+        """
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        mock_router = Mock()
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+        filter_instance = SemanticMCPToolFilter(
+            embedding_model="text-embedding-3-small",
+            litellm_router_instance=mock_router,
+            top_k=5,
+            similarity_threshold=0.3,
+            enabled=True,
+        )
+    
+        # Register MCP tools
+        mcp_tool_a = MCPTool(
+            name="github-search",
+            description="Search GitHub",
+            inputSchema={"type": "object"},
+        )
+        mcp_tool_b = MCPTool(
+            name="github-issue",
+            description="Create GitHub issue",
+            inputSchema={"type": "object"},
+        )
+>       filter_instance._build_router([mcp_tool_a, mcp_tool_b])
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:1335: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d9274cb0>
+tools = [Tool(name='github-search', title=None, description='Search GitHub', input_schema={'type': 'object'}, execution=None, ... issue', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+____________ test_semantic_filter_hook_responses_api_name_collision ____________
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_responses_api_name_collision():
+        """
+        Regression test: Responses API native tool with MCP-matching name.
+    
+        Given: A Responses-API native tool whose top-level ``name`` collides
+               with an MCP canonical name in ``_tool_map``
+        When:  The hook classifies tools
+        Then:  The native tool must NOT be sent to the semantic filter, even
+               though its name matches an MCP canonical.
+        """
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        mock_router = Mock()
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+        filter_instance = SemanticMCPToolFilter(
+            embedding_model="text-embedding-3-small",
+            litellm_router_instance=mock_router,
+            top_k=2,
+            similarity_threshold=0.3,
+            enabled=True,
+        )
+    
+        # Register an MCP tool with name "github-search"
+        mcp_tools = [
+            MCPTool(
+                name="github-search",
+                description="Search GitHub repos",
+                inputSchema={"type": "object"},
+            )
+        ]
+>       filter_instance._build_router(mcp_tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:746: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d9276d20>
+tools = [Tool(name='github-search', title=None, description='Search GitHub repos', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+_______________ test_semantic_filter_hook_triggers_on_completion _______________
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_triggers_on_completion():
+        """
+        Test that the hook triggers for completion requests with tools.
+        """
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        # Create mock filter
+        mock_router = Mock()
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+        filter_instance = SemanticMCPToolFilter(
+            embedding_model="text-embedding-3-small",
+            litellm_router_instance=mock_router,
+            top_k=3,
+            similarity_threshold=0.3,
+            enabled=True,
+        )
+    
+        # Prepare data - completion request with tools
+        tools = [
+            MCPTool(
+                name=f"tool_{i}", description=f"Tool {i}", inputSchema={"type": "object"}
+            )
+            for i in range(10)
+        ]
+    
+        # Build router with the tools before filtering
+>       filter_instance._build_router(tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:383: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d920fd70>
+tools = [Tool(name='tool_0', title=None, description='Tool 0', input_schema={'type': 'object'}, execution=None, output_schema=...5', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None), ...]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+____ test_semantic_filter_hook_zero_matches_exposes_all_tools_on_both_paths ____
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_hook_zero_matches_exposes_all_tools_on_both_paths():
+        """
+        A query that matches nothing must expose every MCP tool, whether the request
+        carries a litellm_proxy MCP reference or plain MCP tool objects.
+    
+        Given: A router that returns no matches for the query
+        When:  The hook processes an MCP reference request and a plain MCP tool request
+        Then:  Both expose all 3 tools, because filter_tools owns the undecidable-selection
+               policy and returns the full set rather than an empty one
+    
+        The two paths narrow through different mechanisms (allowed_tools on the reference
+        versus dropping unmatched entries), so they could drift into opposite fail
+        behaviours. Pinning both here keeps that single policy honest: flipping
+        filter_tools to fail closed must fail this test on both paths at once, instead of
+        silently hard-limiting one surface and not the other.
+        """
+        from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        mock_router = Mock()
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+        registry_tools = [
+            MCPTool(
+                name=f"srv-tool_{i}",
+                description=f"Registry tool {i}",
+                inputSchema={"type": "object"},
+            )
+            for i in range(3)
+        ]
+    
+        def build_hook():
+            filter_instance = SemanticMCPToolFilter(
+                embedding_model="text-embedding-3-small",
+                litellm_router_instance=mock_router,
+                top_k=2,
+                similarity_threshold=0.3,
+                enabled=True,
+            )
+            filter_instance._build_router(registry_tools)
+            zero_match_router = Mock(return_value=[])
+            zero_match_router.top_k = 2
+            filter_instance.tool_router = zero_match_router
+            return SemanticToolFilterHook(filter_instance)
+    
+        expanded_tools = [
+            {
+                "type": "function",
+                "name": f"srv-tool_{i}",
+                "description": f"Registry tool {i}",
+                "parameters": {"type": "object", "properties": {}},
+            }
+            for i in range(3)
+        ]
+    
+>       reference_hook = build_hook()
+                         ^^^^^^^^^^^^
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:1096: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:1080: in build_hook
+    filter_instance._build_router(registry_tools)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d9200b00>
+tools = [Tool(name='srv-tool_0', title=None, description='Registry tool 0', input_schema={'type': 'object'}, execution=None, o...tool 2', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+_________ test_semantic_filter_records_build_time_context_window_error _________
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_records_build_time_context_window_error():
+        """
+        Regression test (LIT-4284): a context-window overflow while embedding the
+        tool descriptions at router-build time must be recorded (not raised out of
+        the build, which previously left the hook unregistered and filtering
+        silently disabled) and must fail subsequent filtering closed.
+        """
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticToolFilterContextWindowError,
+        )
+    
+        state = {"raise_context_error": True}
+        filter_instance = _make_context_window_filter(state)
+    
+        tools = [
+            MCPTool(name=f"tool_{i}", description=f"Tool {i}", inputSchema={"type": "object"})
+            for i in range(5)
+        ]
+>       filter_instance._build_router(tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:1721: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d9277c50>
+tools = [Tool(name='tool_0', title=None, description='Tool 0', input_schema={'type': 'object'}, execution=None, output_schema=...Tool 4', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None)]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+_____________________ test_semantic_filter_top_k_limiting ______________________
+[gw0] linux -- Python 3.12.16 /venv/bin/python
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_semantic_filter_top_k_limiting():
+        """
+        Test that the filter respects top_k parameter.
+    
+        Given: 20 tools
+        When: top_k=5
+        Then: Should return at most 5 tools
+        """
+        from litellm.proxy.mcp_server.semantic_tool_filter import (
+            SemanticMCPToolFilter,
+        )
+    
+        # Create 20 tools
+        tools = [
+            MCPTool(
+                name=f"tool_{i}",
+                description=f"Tool number {i} for testing",
+                inputSchema={"type": "object"},
+            )
+            for i in range(20)
+        ]
+    
+        # Mock router
+        from litellm.types.utils import Embedding, EmbeddingResponse
+    
+        mock_router = Mock()
+    
+        def mock_embedding_sync(*args, **kwargs):
+            return EmbeddingResponse(
+                data=[Embedding(embedding=[0.1] * 1536, index=0, object="embedding")],
+                model="text-embedding-3-small",
+                object="list",
+                usage={"prompt_tokens": 10, "total_tokens": 10},
+            )
+    
+        async def mock_embedding_async(*args, **kwargs):
+            return mock_embedding_sync()
+    
+        mock_router.embedding = mock_embedding_sync
+        mock_router.aembedding = mock_embedding_async
+    
+        # Create filter with top_k=5
+        filter_instance = SemanticMCPToolFilter(
+            embedding_model="text-embedding-3-small",
+            litellm_router_instance=mock_router,
+            top_k=5,
+            similarity_threshold=0.3,
+            enabled=True,
+        )
+    
+        # Build router with the tools before filtering
+>       filter_instance._build_router(tools)
+
+tests/unit/proxy/mcp_server/test_semantic_tool_filter.py:206: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <litellm.proxy.mcp_server.semantic_tool_filter.SemanticMCPToolFilter object at 0x7eb0d9200d70>
+tools = [Tool(name='tool_0', title=None, description='Tool number 0 for testing', input_schema={'type': 'object'}, execution=N...g', input_schema={'type': 'object'}, execution=None, output_schema=None, icons=None, annotations=None, meta=None), ...]
+
+    def _build_router(self, tools: Sequence[object]) -> None:
+        """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
+>       from semantic_router.routers import SemanticRouter
+E       ModuleNotFoundError: No module named 'semantic_router'
+
+litellm/proxy/mcp_server/semantic_tool_filter.py:144: ModuleNotFoundError
+=============================== warnings summary ===============================
+tests/unit/proxy/mcp_server/test_mcp_logging.py:370
+tests/unit/proxy/mcp_server/test_mcp_logging.py:370
+tests/unit/proxy/mcp_server/test_mcp_logging.py:370
+tests/unit/proxy/mcp_server/test_mcp_logging.py:370
+  /src/tests/unit/proxy/mcp_server/test_mcp_logging.py:370: PytestCollectionWarning: cannot collect test class 'TestMCPLogger' because it has a __init__ constructor (from: tests/unit/proxy/mcp_server/test_mcp_logging.py)
+    class TestMCPLogger(CustomLogger):
+
+../venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: 4 warnings
+tests/unit/proxy/mcp_server/test_mcp_partial_update.py: 3 warnings
+tests/unit/proxy/mcp_server/test_mcp_env_vars.py: 2 warnings
+tests/unit/proxy/mcp_server/outbound_credentials/test_login_assertion_exchange.py: 1 warning
+tests/unit/proxy/mcp_server/test_mcp_sigv4_auth.py: 1 warning
+tests/unit/proxy/mcp_server/test_rest_endpoints.py: 2 warnings
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py: 1 warning
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'dcr_issuer', 'dcr_server_url', 'id_jag_subject_source', 'id_jag_resource_client_id' on TypedDict class 'MCPCredentials' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py: 1 warning
+tests/unit/proxy/mcp_server/test_mcp_chat_completions.py: 13 warnings
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'index' on TypedDict class 'ChatCompletionThinkingBlock' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py: 1 warning
+tests/unit/proxy/mcp_server/test_mcp_chat_completions.py: 13 warnings
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'index' on TypedDict class 'ChatCompletionRedactedThinkingBlock' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py: 1 warning
+tests/unit/proxy/mcp_server/test_mcp_chat_completions.py: 13 warnings
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'summary' on TypedDict class 'ChatCompletionReasoningItem' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_blocked_description_alert_fires_once_per_distinct_finding
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::test_cold_guarded_call_uses_the_callers_stored_legacy_oauth_token[alice-None]
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_description_override_is_scanned_before_it_is_served
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'text' on TypedDict class '_SSETextDelta' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_blocked_description_alert_fires_once_per_distinct_finding
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::test_cold_guarded_call_uses_the_callers_stored_legacy_oauth_token[alice-None]
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_description_override_is_scanned_before_it_is_served
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'delta' on TypedDict class '_SSETextDeltaEvent' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_blocked_description_alert_fires_once_per_distinct_finding
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::test_cold_guarded_call_uses_the_callers_stored_legacy_oauth_token[alice-None]
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_description_override_is_scanned_before_it_is_served
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'stop_reason' on TypedDict class '_SSEStopDelta' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_blocked_description_alert_fires_once_per_distinct_finding
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::test_cold_guarded_call_uses_the_callers_stored_legacy_oauth_token[alice-None]
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_description_override_is_scanned_before_it_is_served
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'delta' on TypedDict class '_SSEStopDeltaEvent' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_accepts_cookie_with_live_session_key
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_accepts_ui_session_cookie
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_cookie_missing_login_method
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_cookie_with_revoked_session_key
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_cookie_without_exp
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_expired_cookie
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_replayed_byok_session_token
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 15 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py: 8 warnings
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py: 2 warnings
+  /venv/lib/python3.12/site-packages/starlette/testclient.py:454: DeprecationWarning: Setting per-request cookies=<...> is being deprecated, because the expected behaviour on cookie persistence is ambiguous. Set cookies directly on the client instance instead.
+    return super().request(
+
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_accepts_cookie_with_live_session_key
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_accepts_ui_session_cookie
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_cookie_missing_login_method
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_cookie_signed_with_wrong_key
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_cookie_with_revoked_session_key
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_cookie_without_exp
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_expired_cookie
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_replayed_byok_session_token
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 15 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    decoded = self.decode_complete(
+
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_authorize_post_rejects_cookie_signed_with_wrong_key
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 12 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/test_mcp_chat_completions.py::test_acompletion_mcp_auto_exec
+tests/unit/proxy/mcp_server/test_mcp_chat_completions.py::test_completion_mcp_with_streaming_no_timeout_error
+tests/unit/proxy/mcp_server/test_mcp_chat_completions.py::test_mcp_streaming_metadata_ordering
+tests/unit/proxy/mcp_server/test_mcp_chat_completions.py::test_mcp_metadata_in_streaming_final_chunk
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'category' on TypedDict class '_RefusalStopDetails' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_jwt_from_unconfigured_issuer_is_forwarded_without_jwt_auth
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_jwt_is_forwarded_as_granted_user_or_anonymously[granted-user]
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_jwt_is_forwarded_as_granted_user_or_anonymously[signature-rejected]
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_jwt_is_forwarded_as_granted_user_or_anonymously[user-not-granted]
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_jwt_is_forwarded_as_granted_user_or_anonymously[user-unknown-to-litellm]
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_jwt_refusal_after_valid_signature_propagates[blocked-team]
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_jwt_refusal_after_valid_signature_propagates[over-budget]
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 19 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_master_key_signed_jwt_is_never_forwarded[master-key-signed-expired]
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_master_key_signed_jwt_is_never_forwarded[master-key-signed]
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 16 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_master_key_signed_jwt_is_never_forwarded[master-key-signed-expired]
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_master_key_signed_jwt_is_never_forwarded[master-key-signed]
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_master_key_signed_jwt_is_never_forwarded[signed-elsewhere]
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 16 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    decoded = self.decode_complete(
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_delegate_master_key_signed_jwt_is_never_forwarded[signed-elsewhere]
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 27 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py: 48 warnings
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 25 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py: 43 warnings
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 25 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    decoded = self.decode_complete(
+
+tests/unit/proxy/mcp_server/test_mcp_stale_session.py::test_admitted_subject_missing_stored_token_challenged_with_resource_metadata
+tests/unit/proxy/mcp_server/test_mcp_stale_session.py::test_per_user_oauth_missing_stored_token_returns_preemptive_401
+tests/unit/proxy/mcp_server/test_mcp_stale_session.py::test_stale_mcp_session_id_is_stripped
+tests/unit/proxy/mcp_server/test_mcp_stale_session.py::test_valid_mcp_session_id_is_preserved
+tests/unit/proxy/mcp_server/test_mcp_stale_session.py::test_no_mcp_session_id_header_works_normally
+  /src/litellm/proxy/mcp_server/server.py:1671: RuntimeWarning: coroutine 'AsyncMockMixin._execute_mock_call' was never awaited
+    if message.get("type") != "http.request":
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestAggregateGatewayDcrChallenge::test_challenge_target_excludes_every_non_gateway_managed_mode
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:8492: PytestWarning: The test <Function test_challenge_target_excludes_every_non_gateway_managed_mode> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    def test_challenge_target_excludes_every_non_gateway_managed_mode(self):
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  /venv/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "172.66.147.243" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  /venv/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "2606:4700:10::6814:179a" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  /venv/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "104.20.23.154" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  /venv/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "2606:4700:10::ac42:93f3" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_build_mcp_server_table_preserves_delegate_auth_to_upstream
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:2577: PytestWarning: The test <Function test_build_mcp_server_table_preserves_delegate_auth_to_upstream> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    def test_build_mcp_server_table_preserves_delegate_auth_to_upstream(self):
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_build_mcp_server_table_preserves_oauth_passthrough
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:2599: PytestWarning: The test <Function test_build_mcp_server_table_preserves_oauth_passthrough> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    def test_build_mcp_server_table_preserves_oauth_passthrough(self):
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPRequestHandler::test_duplicate_authorization_header_is_rejected
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:1625: PytestWarning: The test <Function test_duplicate_authorization_header_is_rejected> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    def test_duplicate_authorization_header_is_rejected(self):
+
+tests/unit/proxy/mcp_server/test_mcp_server.py::test_get_tools_from_mcp_servers
+  /src/litellm/proxy/mcp_server/catalog.py:967: RuntimeWarning: coroutine 'AsyncMockMixin._execute_mock_call' was never awaited
+    record()
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::test_get_tools_from_mcp_servers_continues_when_one_server_fails
+  /src/litellm/proxy/mcp_server/utils.py:398: RuntimeWarning: coroutine 'AsyncMockMixin._execute_mock_call' was never awaited
+    return any(requested == known.lower() for known in iter_known_server_prefixes(server) if known)
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_forwarding_marker_cannot_be_forged_from_input
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:3150: PytestWarning: The test <Function test_forwarding_marker_cannot_be_forged_from_input> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    def test_forwarding_marker_cannot_be_forged_from_input(self) -> None:
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_extract_target_server_names_matches_routing_parser
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:3699: PytestWarning: The test <Function test_extract_target_server_names_matches_routing_parser> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    def test_extract_target_server_names_matches_routing_parser(self):
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPDelegateAuthToUpstream::test_legacy_delegate_cold_start_fails_closed_without_targets
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:2570: PytestWarning: The test <Function test_legacy_delegate_cold_start_fails_closed_without_targets> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    def test_legacy_delegate_cold_start_fails_closed_without_targets(self):
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::TestMCPServerManagerReload::test_rebuilds_server_when_updated_at_changes
+  /src/tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py:5647: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    timestamp = datetime.utcnow()
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::test_progress_text_obeys_request_output_guardrails[False--BLOCK]
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'name', 'display_name', 'pattern', 'category', 'description', 'streaming_holdback_chars' on TypedDict class '_PatternEntry' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::test_progress_text_obeys_request_output_guardrails[False--BLOCK]
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'patterns' on TypedDict class '_PatternsFile' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::test_progress_text_obeys_request_output_guardrails[False--BLOCK]
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'keyword_pattern', 'allow_word_numbers' on TypedDict class '_PatternExtraConfig' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::TestMCPServerManagerReload::test_reuses_existing_server_when_updated_at_matches
+  /src/tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py:5610: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    timestamp = datetime.utcnow()
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestScopedSessionAdmission::test_scope_field_cannot_be_forged_through_construction
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:10958: PytestWarning: The test <Function test_scope_field_cannot_be_forged_through_construction> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    def test_scope_field_cannot_be_forged_through_construction(self):
+
+tests/unit/proxy/mcp_server/test_jwt_mcp_simple.py::test_simple_jwt_mcp_permissions_enforced
+  /src/litellm/proxy/mcp_server/auth/user_api_key_auth_mcp.py:2101: RuntimeWarning: coroutine 'AsyncMockMixin._execute_mock_call' was never awaited
+    allowed_mcp_servers_for_key = await MCPRequestHandler._get_allowed_mcp_servers_for_key(user_api_key_auth)
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+
+tests/unit/proxy/mcp_server/test_jwt_mcp_simple.py::test_simple_jwt_team_id_required_for_mcp_permissions
+  /usr/local/lib/python3.12/unittest/mock.py:2217: RuntimeWarning: coroutine 'AsyncMockMixin._execute_mock_call' was never awaited
+    def __init__(self, name, parent):
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPRequestHandler::test_single_authorization_header_is_forwarded_verbatim
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:1644: PytestWarning: The test <Function test_single_authorization_header_is_forwarded_verbatim> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    def test_single_authorization_header_is_forwarded_verbatim(self):
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::TestMCPServerManagerReload::test_skips_server_when_build_from_database_fails
+  /src/tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py:5695: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    timestamp = datetime.utcnow()
+
+tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::TestMCPServerManagerReload::test_skips_server_when_openapi_registration_fails
+  /src/tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py:5756: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    timestamp = datetime.utcnow()
+
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_token_endpoint_accepts_oauth21_client_omitting_redirect_uri
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_token_endpoint_accepts_spec_compliant_client_id
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 11 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_token_endpoint_success
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 21 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/test_byok_oauth_endpoints.py::test_token_endpoint_success
+  /venv/lib/python3.12/site-packages/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 21 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    decoded = self.decode_complete(
+
+tests/unit/proxy/mcp_server/test_operations.py::test_resource_read_uri_match_policy[default-database]
+tests/unit/proxy/mcp_server/test_operations.py::test_resource_read_uri_match_policy[distinct-authority-database]
+tests/unit/proxy/mcp_server/test_operations.py::test_resource_read_uri_match_policy[strict-database]
+  /src/litellm/proxy/db/db_transaction_queue/spend_update_queue.py:23: RuntimeWarning: coroutine 'StreamableHTTPTransport.handle_get_stream' was never awaited
+    def __init__(self):
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+
+tests/unit/proxy/mcp_server/test_operations.py::test_resource_read_uri_match_policy[distinct-fragment-database]
+tests/unit/proxy/mcp_server/test_operations.py::test_resource_read_uri_match_policy[strict-server-never-selected-via-path-database]
+  /src/litellm/proxy/db/db_transaction_queue/redis_update_buffer.py:184: RuntimeWarning: coroutine 'StreamableHTTPTransport.handle_get_stream' was never awaited
+    def __init__(
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+
+tests/unit/proxy/mcp_server/test_operations.py::test_resource_read_uri_match_policy[failed-listing-database]
+  /venv/lib/python3.12/site-packages/httpx/_urls.py:77: RuntimeWarning: coroutine 'StreamableHTTPTransport.handle_get_stream' was never awaited
+    def __init__(self, url: URL | str = "", **kwargs: typing.Any) -> None:
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPRequestHandler::test_union_tool_grants_wildcard_and_union_cases[direct0-None-None]
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:558: PytestWarning: The test <Function test_union_tool_grants_wildcard_and_union_cases[direct0-None-None]> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    @pytest.mark.parametrize(
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPRequestHandler::test_union_tool_grants_wildcard_and_union_cases[direct1-via_toolsets1-None]
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:558: PytestWarning: The test <Function test_union_tool_grants_wildcard_and_union_cases[direct1-via_toolsets1-None]> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    @pytest.mark.parametrize(
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPRequestHandler::test_union_tool_grants_wildcard_and_union_cases[direct3-None-expected3]
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:558: PytestWarning: The test <Function test_union_tool_grants_wildcard_and_union_cases[direct3-None-expected3]> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    @pytest.mark.parametrize(
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPRequestHandler::test_union_tool_grants_unions_two_concrete_lists
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:580: PytestWarning: The test <Function test_union_tool_grants_unions_two_concrete_lists> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    def test_union_tool_grants_unions_two_concrete_lists(self):
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPRequestHandler::test_union_tool_grants_wildcard_and_union_cases[None-None-None]
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:558: PytestWarning: The test <Function test_union_tool_grants_wildcard_and_union_cases[None-None-None]> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    @pytest.mark.parametrize(
+
+tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py::TestMCPRequestHandler::test_union_tool_grants_wildcard_and_union_cases[None-via_toolsets4-expected4]
+  tests/unit/proxy/mcp_server/auth/test_user_api_key_auth_mcp.py:558: PytestWarning: The test <Function test_union_tool_grants_wildcard_and_union_cases[None-via_toolsets4-expected4]> is marked with '@pytest.mark.asyncio' but it is not an async function. Please remove the asyncio mark. If the test is not marked explicitly, check for global marks applied via 'pytestmark'.
+    @pytest.mark.parametrize(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/unit/proxy/mcp_server/test_mcp_tool_search.py::test_cold_concurrent_schema_validation_accepts_valid_arguments
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_filter_fails_open_when_matches_are_not_in_available_tools
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_filter_indexes_request_tools_when_startup_index_is_empty
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_filter_indexes_tools_missing_from_partial_index
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_foreign_index_routes_cannot_displace_available_tools
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_request_time_context_window_error_is_request_scoped
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_basic_filtering
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_fails_closed_on_query_time_context_window_error
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_all_native_tools
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_fails_closed_on_context_window_error
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_fails_closed_on_expanded_tools_context_window_error
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_filters_expanded_litellm_proxy_tools
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_filters_expanded_tools_with_string_input
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_ignores_build_error_for_native_only_tools
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_narrows_mcp_reference_for_chat_completions20:18:07 - LiteLLM Proxy:ERROR: proxy_server.py:3053 - Packaged UI at /src/litellm/proxy/_experimental/out is invalid or incomplete. UI may not function correctly.
+20:18:07 - LiteLLM Proxy:ERROR: proxy_server.py:3109 - Selected UI path /src/litellm/proxy/_experimental/out is invalid or incomplete. UI may not work correctly.
+
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_preserves_native_tools
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_preserves_tool_order
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_responses_api_name_collision
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_triggers_on_completion
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_hook_zero_matches_exposes_all_tools_on_both_paths
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_records_build_time_context_window_error
+FAILED tests/unit/proxy/mcp_server/test_semantic_tool_filter.py::test_semantic_filter_top_k_limiting
+22 failed, 7988 passed, 1 skipped, 263 warnings in 100.34s (0:01:40)

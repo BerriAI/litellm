@@ -1,0 +1,41 @@
+# gateway source 0d9ceb2be78f491cd50030755399633931548876, 2 workers + Redis, local fixture provider. Signed-in user's grant after the first sign-in:
+   stored grant: scopes ['offline_access', 'read:base', 'read:prompts', 'read:resources', 'read:tools', 'write:tools'] | grant_id set True | refresh token True | needs_scopes None
+# 1. all operations with the current grant
+initialize 200 www-authenticate: None
+tools/list                 http 200 | result {'tools': 2} | error None | challenge None
+tools/call                 http 200 | result {'content': 1} | error None | challenge None
+prompts/list               http 200 | result {'prompts': 1} | error None | challenge None
+prompts/get                http 200 | result {'messages': 1} | error None | challenge None
+resources/list             http 200 | result {'resources': 1} | error None | challenge None
+resources/templates/list   http 200 | result {'resourceTemplates': 1} | error None | challenge None
+resources/read             http 200 | result {'contents': 1} | error None | challenge None
+# 2. fixture refuses resources/read unless the token carries admin:x
+resources/read             http 200 | result None | error {"code": 0, "message": "Client error '403 Forbidden' for url 'http://127.0.0.1:4430/mcp'\nFor more information check: https://developer.mozi |
+   stored grant: scopes ['offline_access', 'read:base', 'read:prompts', 'read:resources', 'read:tools', 'write:tools'] | grant_id set True | refresh token True | needs_scopes ['admin:x']
+# 3. next manual sign-in (claude mcp login), driven over the gateway HTTP routes
+Authenticated with "fixture".
+   {"step": "POST /v2/login", "status": 200, "session_token_present": true, "response_keys": ["redirect_url", "token"]}
+   {"step": "client authorize url -> connect page", "navigations": ["303 GET 127.0.0.1:4422/authorize/mcp-session", "404 GET 127.0.0.1:4422/ui/connect"]}
+   {"step": "GET /authorize/flow", "status": 200, "state": "interactive", "connected": false, "server_name": "scope_fixture", "requested_scopes": ["read:base", "read:tools", "write:tools", "read:prompts", "read:resources"]}
+   {"step": "POST /v1/mcp/server/oauth/{id}/register", "status": 200, "client_id_present": true}
+   {"step": "GET /v1/mcp/server/oauth/{id}/authorize -> provider -> callback", "navigations": ["307 GET 127.0.0.1:4422/v1/mcp/server/oauth/5600c6eac05ac9691fdb75149033853e/authorize", "302 GET 127.0.0.1:4430/authorize", "302 GET 127.0.0.1:4422/callback", "404 GET 127.0.0.1:4422/ui/mcp/oauth/callback"], "provider_authorize_requests": [{"host_path": "127.0.0.1:4430/authorize", "scope": "read:base read:tools write:tools read:prompts read:resources offline_access admin:x"}], "callback_path": "127.0.0.1:4422/ui/mcp/oauth/c
+   {"step": "POST /v1/mcp/server/oauth/{id}/token", "status": 200, "response_keys": ["access_token", "expires_in", "refresh_token", "scope", "token_type"], "scope": "read:base read:tools write:tools read:prompts read:resources offline_access admin:x", "error": null}
+   {"step": "POST /v1/mcp/server/{id}/oauth-user-credential", "status": 200, "error": null}
+   {"step": "GET /authorize/flow (after connect)", "status": 200, "state": "interactive", "connected": true}
+   {"step": "POST /authorize/complete", "status": 303, "location_host_path": "localhost:<port>/callback", "location_params": ["code", "state"]}
+   {"step": "deliver code to CLI loopback", "status": 200}
+# fixture authorization server log for this sign-in
+{"t": 1796156422.438, "ev": "authorize", "requested": ["read:base", "read:tools", "write:tools", "read:prompts", "read:resources", "offline_access", "admin:x"], "granted": ["read:base", "read:tools", "write:tools", "read:prompts", "read:resources", "offline_access", "admin:x"]}
+{"t": 1796156422.491, "ev": "token", "grant_type": "authorization_code", "ok": true, "scopes": ["read:base", "read:tools", "write:tools", "read:prompts", "read:resources", "offline_access", "admin:x"]}
+# 4. stored grant after the sign-in
+   stored grant: scopes ['admin:x', 'offline_access', 'read:base', 'read:prompts', 'read:resources', 'read:tools', 'write:tools'] | grant_id set True | refresh token True | needs_scopes None
+# 5. operations with the new grant (resources/read still requires admin:x at the fixture)
+initialize 200 www-authenticate: None
+tools/list                 http 200 | result {'tools': 2} | error None | challenge None
+tools/call                 http 200 | result {'content': 1} | error None | challenge None
+prompts/list               http 200 | result {'prompts': 1} | error None | challenge None
+prompts/get                http 200 | result {'messages': 1} | error None | challenge None
+resources/list             http 200 | result {'resources': 1} | error None | challenge None
+resources/templates/list   http 200 | result {'resourceTemplates': 1} | error None | challenge None
+resources/read             http 200 | result {'contents': 1} | error None | challenge None
+DONE

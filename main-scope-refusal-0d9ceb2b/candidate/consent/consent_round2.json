@@ -1,0 +1,111 @@
+{
+ "steps": [
+  {
+   "step": "POST /v2/login",
+   "status": 200,
+   "session_token_present": true,
+   "response_keys": [
+    "redirect_url",
+    "token"
+   ]
+  },
+  {
+   "step": "client authorize url -> connect page",
+   "navigations": [
+    "303 GET 127.0.0.1:4422/authorize/mcp-session",
+    "404 GET 127.0.0.1:4422/ui/connect"
+   ]
+  },
+  {
+   "step": "GET /authorize/flow",
+   "status": 200,
+   "state": "interactive",
+   "connected": false,
+   "server_name": "scope_fixture",
+   "requested_scopes": [
+    "read:base",
+    "read:tools",
+    "write:tools",
+    "read:prompts",
+    "read:resources"
+   ]
+  },
+  {
+   "step": "POST /v1/mcp/server/oauth/{id}/register",
+   "status": 200,
+   "client_id_present": true
+  },
+  {
+   "step": "GET /v1/mcp/server/oauth/{id}/authorize -> provider -> callback",
+   "navigations": [
+    "307 GET 127.0.0.1:4422/v1/mcp/server/oauth/5600c6eac05ac9691fdb75149033853e/authorize",
+    "302 GET 127.0.0.1:4430/authorize",
+    "302 GET 127.0.0.1:4422/callback",
+    "404 GET 127.0.0.1:4422/ui/mcp/oauth/callback"
+   ],
+   "provider_authorize_requests": [
+    {
+     "host_path": "127.0.0.1:4430/authorize",
+     "scope": "read:base read:tools write:tools read:prompts read:resources offline_access admin:x"
+    }
+   ],
+   "callback_path": "127.0.0.1:4422/ui/mcp/oauth/callback",
+   "callback_params": [
+    "code",
+    "state"
+   ],
+   "state_matches": true
+  },
+  {
+   "step": "POST /v1/mcp/server/oauth/{id}/token",
+   "status": 200,
+   "response_keys": [
+    "access_token",
+    "expires_in",
+    "refresh_token",
+    "scope",
+    "token_type"
+   ],
+   "scope": "read:base read:tools write:tools read:prompts read:resources offline_access admin:x",
+   "error": null
+  },
+  {
+   "step": "POST /v1/mcp/server/{id}/oauth-user-credential",
+   "status": 200,
+   "error": null
+  },
+  {
+   "step": "GET /authorize/flow (after connect)",
+   "status": 200,
+   "state": "interactive",
+   "connected": true
+  },
+  {
+   "step": "POST /authorize/complete",
+   "status": 303,
+   "location_host_path": "localhost:<port>/callback",
+   "location_params": [
+    "code",
+    "state"
+   ]
+  },
+  {
+   "step": "deliver code to CLI loopback",
+   "status": 200
+  }
+ ],
+ "session_claim_names": [
+  "auth_header_name",
+  "disabled_non_admin_personal_key_creation",
+  "exp",
+  "key",
+  "login_method",
+  "password_reset_required",
+  "premium_user",
+  "server_root_path",
+  "user_email",
+  "user_id",
+  "user_role"
+ ],
+ "session_user_id": "default_user_id"
+}
