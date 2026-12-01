@@ -784,9 +784,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .cloned()
             .collect();
         if E::stream(req)
-            && bindings
-                .iter()
-                .any(|binding| binding.requires_full_response)
+            && bindings.iter().any(|binding| {
+                binding.requires_full_response && !bound.buffers_response_for(binding.plugin.id())
+            })
         {
             return Err(invalid(
                 "a configured plugin needs the complete response, which a stream does not have",

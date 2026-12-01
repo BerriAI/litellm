@@ -32,6 +32,7 @@ use super::view::{
     AssembledToolCall, ChunkText, GuardrailProtocolUnsupported, GuardrailView, require_view,
     tool_calls_input,
 };
+use crate::policy::pipeline::PipelinePlugin;
 
 /// The most choices, candidates or outputs one stream may carry text for.
 pub const MAX_LANES: usize = 64;
@@ -56,6 +57,9 @@ pub enum StageSpec {
         holdback_chars: u32,
         vault: PiiVault,
     },
+    /// Holds the whole message, up to the buffer limit, and runs a policy's `post_call` pipeline
+    /// over it before any of it is sent.
+    Pipeline { plugin: Arc<PipelinePlugin> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +269,10 @@ impl Env {
                 }
                 Ok(Plan::Restore { keep, vault })
             }
+            StageSpec::Pipeline { plugin } => Ok(Plan::Pipeline {
+                plugin,
+                cap: self.limits.max_buffer,
+            }),
             StageSpec::Checked {
                 set,
                 policy,

@@ -32,6 +32,7 @@ use litellm_ports::guardrail::{
     GuardrailVerdict, MAX_TOKEN_CHARS, Metering, ModelCallError, ModelCallReply, ModelCallRequest,
     ModelCaller, PiiVault, PolicyFacts, ResolveCtx, ResolvedGuardrail, RoutePins,
 };
+use litellm_ports::plugin::Plugin;
 use litellm_ports::provider::Protocol;
 use serde_json::{Map, Value};
 use url::Url;
@@ -117,6 +118,8 @@ pub struct BoundGuardrails {
     pinned: Option<ModelGroupId>,
     session: Option<SessionPin>,
     stream: Mutex<Option<StreamGuard>>,
+    /// The ids of the `post_call` pipelines the stream guard runs over the buffered response.
+    buffered: BTreeSet<String>,
     recorder: Option<VerdictRecorder>,
 }
 
@@ -147,6 +150,7 @@ impl BoundGuardrails {
             pinned: None,
             session: None,
             stream: Mutex::new(None),
+            buffered: BTreeSet::new(),
             recorder: None,
         }
     }
@@ -201,6 +205,12 @@ impl BoundGuardrails {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    /// Whether the stream guard holds the response of a stream until the plugin `plugin_id`, a
+    /// `post_call` pipeline, has checked all of it, so the stream cannot skip the plugin.
+    pub fn buffers_response_for(&self, plugin_id: &str) -> bool {
+        self.buffered.contains(plugin_id)
     }
 
     /// The error a stream the guard stopped ends with. A stop no guardrail's check caused, or one
@@ -667,18 +677,26 @@ impl SnapshotGuardrailBinder {
         }))
     }
 
+    /// The guard of a stream. A guardrail a pipeline names is run by the pipeline and by nothing
+    /// else, and a `post_call` pipeline gets a stage that holds the whole response.
     fn stream_guard(
         &self,
         ctx: &BindCtx<'_>,
-        plugins: &[Bound],
+        (plugins, managed): (&[Bound], &BTreeSet<GuardrailId>),
+        pipelines: &[Arc<PipelinePlugin>],
         vault: &PiiVault,
     ) -> Result<Option<StreamGuard>, GuardrailBindError> {
         let checked: Vec<(&Bound, StreamPolicy)> = plugins
             .iter()
+            .filter(|bound| !managed.contains(&bound.plugin.guardrail()))
             .filter_map(|bound| bound.stream.map(|policy| (bound, policy)))
             .collect();
+        let buffered: Vec<&Arc<PipelinePlugin>> = pipelines
+            .iter()
+            .filter(|plugin| ctx.stream && plugin.checks_response())
+            .collect();
         let restores = ctx.stream && plugins.iter().any(|bound| bound.restores);
-        if checked.is_empty() && !restores {
+        if checked.is_empty() && buffered.is_empty() && !restores {
             return Ok(None);
         }
         let instances: BTreeMap<GuardrailId, GuardrailInstance> = checked
@@ -698,6 +716,9 @@ impl SnapshotGuardrailBinder {
                 requires_full_response: false,
                 full_buffer_limit: None,
             })
+            .chain(buffered.iter().map(|plugin| StageSpec::Pipeline {
+                plugin: Arc::clone(plugin),
+            }))
             .chain(restores.then(|| StageSpec::Reversible {
                 holdback_chars: u32::try_from(MAX_TOKEN_CHARS).unwrap_or(u32::MAX),
                 vault: vault.clone(),
@@ -756,14 +777,25 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                 ttl: self.pin_ttl,
             });
             let pinned = self.pinned(session.as_ref()).await;
-            let stream = Mutex::new(self.stream_guard(ctx, &plugins, &vault)?);
+            let pipelines = self.pipeline_plugins(&resolved, &plugins)?;
+            let stream = Mutex::new(self.stream_guard(
+                ctx,
+                (&plugins, &resolved.managed),
+                &pipelines,
+                &vault,
+            )?);
+            let buffered = pipelines
+                .iter()
+                .filter(|plugin| ctx.stream && plugin.checks_response())
+                .map(|plugin| plugin.id().to_owned())
+                .collect();
             let recorder = self
                 .verdicts
                 .as_ref()
                 .map(|sink| sink.recorder(ctx.request_id, ctx.principal.org, ctx.principal.team));
-            let pipelines = self.pipeline_plugins(&resolved, &plugins)?;
             Ok(BoundGuardrails {
                 stream,
+                buffered,
                 recorder,
                 bindings: plugins
                     .iter()

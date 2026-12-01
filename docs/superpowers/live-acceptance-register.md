@@ -1201,3 +1201,7 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 ## 95. P10 控制台脚手架（2026-11-30）
 
 欠账：(1) `playground::key_obeys_budgets_and_rate_limits`（超预算 402、限流）需要带上游的数据面，未写；(2) Playwright 端到端（Task 45）未做，浏览器安装未获确认；(3) `console/openapi/admin.json` 与生成的 `schema.d.ts` 待 Task 7；(4) 生产嵌入（rust-embed）待获准下载该 crate，当前由 `[console] dist_dir` 目录提供；(5) `/ui/v1/logo`、`/ui/v1/favicon` 待 Task 33；(6) `/admin/v1/me` 的 `permissions` 与 `features` 待 Task 3 与 14，Aria 许可路径在测试里补丁 `/me`；(7) 数据面角色下 `/ui` 为 404 未用数据面进程验证；(8) `npm audit` 需要 `LITELLM_TEST_NETWORK=1`。
+
+## 96. post_call pipeline 的流式缓冲阶段（2026-12-01）
+
+`StageSpec::Pipeline` 只看流的文本：整条消息缓冲到 `StreamLimits.max_buffer`，消息结束时对完整文本运行 pipeline，所以流式 tool call 的参数不经 pipeline（非流式时 pipeline 的 guardrail 看到的是含 tool call 的整个响应体）；只返回 tool call、没有文本的流因此没有文本可检查，pipeline 不运行。补齐需要让缓冲阶段持有 tool call 并把它们交给步骤，留作后续，不需要凭证。流式缓冲上限由网关的 `StreamLimits` 给出，pipeline 阶段不单独配置；超过上限的消息一律以 503 `guardrail_unavailable` 结束（失败关闭）。本节没有实机项：用例只用本地驱动与 stub 上游。
