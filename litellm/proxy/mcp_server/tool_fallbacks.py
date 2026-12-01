@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from litellm.proxy.mcp_server.tool_search import MCP_PROXY_TOOL_NAMES, VIRTUAL_TOOL_NAMES
 
+_SCHEMA_PROPERTIES: Final = TypeAdapter(Mapping[str, object])
+
 
 class ToolFallback(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -19,6 +21,28 @@ class ToolFallback(BaseModel):
         if self.arg_map is None:
             return dict(arguments)
         return {target: arguments[source] for source, target in self.arg_map.items() if source in arguments}
+
+    def virtual_input_schema(self, schema: Mapping[str, object]) -> Mapping[str, object]:
+        if self.arg_map is None:
+            return schema
+        properties: Final = schema.get("properties")
+        required: Final = schema.get("required")
+        upstream_properties: Final[Mapping[str, object]] = (
+            _SCHEMA_PROPERTIES.validate_python(properties) if isinstance(properties, dict) else {}
+        )
+        return {
+            **schema,
+            "properties": {
+                source: upstream_properties[target]
+                for source, target in self.arg_map.items()
+                if target in upstream_properties
+            },
+            **(
+                {"required": [source for source, target in self.arg_map.items() if target in required]}
+                if isinstance(required, list)
+                else {}
+            ),
+        }
 
 
 @dataclass(frozen=True)

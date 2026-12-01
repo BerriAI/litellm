@@ -68,6 +68,10 @@ def test_virtual_tool_uses_primary_schema_and_falls_back_with_mapped_arguments(t
                                 {"server": "offline", "tool": "search"},
                                 {"server": "backup", "tool": "find", "arg_map": {"query": "q"}},
                             ],
+                            "mapped_search": [
+                                {"server": "primary", "tool": "search", "arg_map": {"term": "query"}},
+                                {"server": "backup", "tool": "find", "arg_map": {"term": "q"}},
+                            ],
                         }
                     },
                 }
@@ -106,12 +110,25 @@ def test_virtual_tool_uses_primary_schema_and_falls_back_with_mapped_arguments(t
             cold_result: Final = _rpc(proxy.gateway, with_offline, "tools/call", {**params, "name": "cold_search"})
             assert cold_result == success, cold_result
             assert "initialize" in unavailable_requests[before:], unavailable_requests
+            mapped_schema: Final = tools["mapped_search"]["inputSchema"]
+            assert mapped_schema == {
+                "type": "object",
+                "properties": {"term": {"type": "string"}},
+                "required": ["term"],
+            }, listing
+            mapped_params: Final = {
+                "name": "mapped_search",
+                "arguments": {field: "from listing" for field in mapped_schema["required"]},
+            }
+            assert _rpc(proxy.gateway, both, "tools/call", mapped_params) == success
         assert [call["body"]["params"]["arguments"] for call in tool_calls(primary.drain())] == [
             {"query": "mcp", "limit": 3},
             {"query": "mcp", "limit": 3},
+            {"query": "from listing"},
         ]
         assert [call["body"]["params"]["arguments"] for call in tool_calls(backup.drain())] == [
             {"q": "mcp"},
             {"q": "mcp"},
             {"q": "mcp"},
+            {"q": "from listing"},
         ]

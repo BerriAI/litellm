@@ -3736,7 +3736,13 @@ async def _list_fallback_tools(context: OperationContext) -> Sequence[MCPTool]:
             wire_name = published.get(primary.tool, add_server_prefix_to_name(primary.tool, get_server_prefix(server)))
             source = next((tool for tool in listings[server.server_id].tools if tool.name == wire_name), None)
             if source is not None:
-                result.append(MCPTool(name=name, description=source.description, input_schema=source.input_schema))
+                result.append(
+                    MCPTool(
+                        name=name,
+                        description=source.description,
+                        input_schema=dict(primary.virtual_input_schema(source.input_schema)),
+                    )
+                )
     return result
 
 
