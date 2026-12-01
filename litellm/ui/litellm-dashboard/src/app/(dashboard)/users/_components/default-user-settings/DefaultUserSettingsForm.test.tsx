@@ -75,7 +75,7 @@ const renderForm = (overrides?: {
   possibleUIRoles?: typeof POSSIBLE_UI_ROLES | null;
 }) => {
   const fetchSettings = overrides?.fetchSettings ?? vi.fn().mockResolvedValue(SETTINGS);
-  const updateSettings = overrides?.updateSettings ?? vi.fn().mockResolvedValue(undefined);
+  const updateSettings = overrides?.updateSettings ?? vi.fn((body) => Promise.resolve(body));
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
   render(
@@ -318,6 +318,28 @@ describe("DefaultUserSettingsForm", () => {
     expect(toast.success).toHaveBeenCalledWith("Default user settings updated successfully");
 
     await enterEditMode(user);
+    expect(await saveButton()).toBeDisabled();
+  });
+
+  it("shows the saved rate limits even when a settings read still returns the previous values", async () => {
+    const user = userEvent.setup();
+    renderForm({
+      fetchSettings: vi.fn().mockResolvedValue(SETTINGS),
+      updateSettings: vi.fn().mockResolvedValue({ ...SAVED_BODY, tpm_limit: 24000, rpm_limit: 0 }),
+    });
+
+    await enterEditMode(user);
+    fireEvent.change(screen.getByRole("spinbutton", { name: "TPM Limit" }), { target: { value: "24000" } });
+    fireEvent.change(screen.getByRole("spinbutton", { name: "RPM Limit" }), { target: { value: "0" } });
+    await user.click(await saveButton());
+
+    expect(await screen.findByRole("button", { name: "Edit Settings" })).toBeInTheDocument();
+    expect(screen.getByText("24000")).toBeInTheDocument();
+    expect(screen.getByText("0")).toBeInTheDocument();
+
+    await enterEditMode(user);
+    expect(screen.getByRole("spinbutton", { name: "TPM Limit" })).toHaveValue(24000);
+    expect(screen.getByRole("spinbutton", { name: "RPM Limit" })).toHaveValue(0);
     expect(await saveButton()).toBeDisabled();
   });
 

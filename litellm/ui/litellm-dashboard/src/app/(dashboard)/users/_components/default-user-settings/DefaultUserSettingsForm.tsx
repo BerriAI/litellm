@@ -6,6 +6,7 @@ import type { ParseKeys } from "i18next";
 import * as React from "react";
 import { useFieldArray, type Control } from "react-hook-form";
 import { useTranslation } from "react-i18next";
+import { z } from "zod";
 
 import { useInfiniteTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { ModelSelect, MODEL_SENTINEL_OPTIONS } from "@/components/ModelSelect/ModelSelect";
@@ -76,8 +77,11 @@ const defaultFetchSettings = async (): Promise<InternalUserSettings> => {
   return data;
 };
 
-const defaultUpdateSettings = async (body: DefaultInternalUserParams): Promise<void> => {
-  await fetchClient.PATCH("/update/internal_user_settings", { body });
+const savedSettingsSchema = z.object({ settings: z.record(z.string(), z.unknown()) });
+
+const defaultUpdateSettings = async (body: DefaultInternalUserParams): Promise<InternalUserSettings["values"]> => {
+  const { data } = await fetchClient.PATCH("/update/internal_user_settings", { body });
+  return savedSettingsSchema.parse(data).settings;
 };
 
 interface RoleOption {
@@ -279,7 +283,7 @@ const SettingsView = ({ values, roleOptions }: SettingsViewProps) => {
 interface SettingsFormProps {
   initialValues: DefaultUserSettingsFormValues;
   roleOptions: readonly RoleOption[];
-  updateSettings: (body: DefaultInternalUserParams) => Promise<void>;
+  updateSettings: NonNullable<DefaultUserSettingsFormProps["updateSettings"]>;
   onCancel: () => void;
   onSaved: () => void;
 }
@@ -296,10 +300,12 @@ const SettingsForm = ({ initialValues, roleOptions, updateSettings, onCancel, on
 
   const mutation = useMutation({
     mutationFn: (values: DefaultUserSettingsSubmitValues) => updateSettings(buildBody(values)),
-    onSuccess: (_result, values) => {
+    onSuccess: async (savedValues) => {
+      await queryClient.cancelQueries({ queryKey: SETTINGS_QUERY_KEY });
+      queryClient.setQueryData<InternalUserSettings>(SETTINGS_QUERY_KEY, (current) =>
+        current === undefined ? undefined : { ...current, values: savedValues },
+      );
       toast.success(t("users.defaultSettings.toasts.updated"));
-      queryClient.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY });
-      form.reset(values);
       onSaved();
     },
     onError: (error: unknown) =>
@@ -437,7 +443,7 @@ const SettingsCard = ({ action, children }: { action?: React.ReactNode; children
 export interface DefaultUserSettingsFormProps {
   possibleUIRoles?: Record<string, Record<string, string>> | null;
   fetchSettings?: () => Promise<InternalUserSettings>;
-  updateSettings?: (body: DefaultInternalUserParams) => Promise<void>;
+  updateSettings?: (body: DefaultInternalUserParams) => Promise<InternalUserSettings["values"]>;
 }
 
 export const DefaultUserSettingsForm = ({
