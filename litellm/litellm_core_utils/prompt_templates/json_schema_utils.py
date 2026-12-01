@@ -620,10 +620,12 @@ def _node_without_rejected_regex(
     dropped_pattern_properties: Final = _dropped_pattern_properties(node, kept, rebuilt)
     if not dropped_pattern_properties:
         return kept
-    additional_properties: Final = kept.get("additionalProperties")
-    if additional_properties is False:
+    if kept.get("additionalProperties") is False:
         return {**kept, "additionalProperties": _any_of(dropped_pattern_properties)}
-    if widen_typed_additional_properties and isinstance(additional_properties, dict):
+    if (
+        widen_typed_additional_properties
+        and (additional_properties := _schema_at(kept, "additionalProperties")) is not None
+    ):
         return {**kept, "additionalProperties": _any_of((additional_properties, *dropped_pattern_properties))}
     return kept
 
