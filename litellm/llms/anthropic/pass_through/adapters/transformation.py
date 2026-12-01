@@ -468,8 +468,9 @@ _BlockT: Final = TypeVar("_BlockT", bound=Mapping[str, object])
 
 
 class LiteLLMAnthropicMessagesAdapter:
-    def __init__(self, *, keep_cache_control: bool = False) -> None:
+    def __init__(self, *, keep_cache_control: bool = False, only_claude_code_billing_fields: bool = False) -> None:
         self.keep_cache_control: Final = keep_cache_control
+        self.only_claude_code_billing_fields: Final = only_claude_code_billing_fields
 
     ### FOR [BETA] `/v1/messages` endpoint support
 
@@ -1059,7 +1060,9 @@ class LiteLLMAnthropicMessagesAdapter:
         """Add system message to messages list if present in request."""
         if "system" not in anthropic_message_request:
             return
-        system_content: Final = system_without_claude_code_billing_header(anthropic_message_request["system"])
+        system_content: Final = system_without_claude_code_billing_header(
+            anthropic_message_request["system"], only_claude_code_fields=self.only_claude_code_billing_fields
+        )
         if not system_content:
             return
         # Handle system as string or array of content blocks

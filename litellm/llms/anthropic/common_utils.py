@@ -124,6 +124,8 @@ _INFERENCE_PROFILE_MINOR_RE: Final = re.compile(r":\d+$")
 _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
+_CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
+_CLAUDE_CODE_BILLING_KEYS: Final = _CLAUDE_CODE_BILLING_REQUIRED_KEYS | {"cch", "cc_is_subagent"}
 OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(dict[object, object])
 OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -307,29 +309,45 @@ def _claude_code_billing_fields(text: str) -> tuple[tuple[str, str], ...] | None
     return parsed_fields
 
 
-def is_claude_code_billing_header(text: object) -> bool:
+def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool = False) -> bool:
     if not isinstance(text, str):
         return False
     fields: Final = _claude_code_billing_fields(text)
-    return fields is not None and {"cc_version", "cc_entrypoint"} <= {key for key, _ in fields}
+    if fields is None:
+        return False
+    keys: Final = frozenset(key for key, _ in fields)
+    return _CLAUDE_CODE_BILLING_REQUIRED_KEYS <= keys and (
+        not only_claude_code_fields or keys <= _CLAUDE_CODE_BILLING_KEYS
+    )
 
 
-def claude_code_billing_header_text(system: object) -> str | None:
+def claude_code_billing_header_text(system: object, *, only_claude_code_fields: bool = False) -> str | None:
     if isinstance(system, str):
         first_line: Final = system.partition("\n")[0]
-        return first_line if is_claude_code_billing_header(first_line) else None
+        return (
+            first_line
+            if is_claude_code_billing_header(first_line, only_claude_code_fields=only_claude_code_fields)
+            else None
+        )
     blocks: Final = as_object_list(system)
     first_block: Final = as_str_mapping(blocks[0]) if blocks else None
     if first_block is None or first_block.get("type") != "text":
         return None
     first_text: Final = first_block.get("text")
-    return first_text if isinstance(first_text, str) and is_claude_code_billing_header(first_text) else None
+    return (
+        first_text
+        if isinstance(first_text, str)
+        and is_claude_code_billing_header(first_text, only_claude_code_fields=only_claude_code_fields)
+        else None
+    )
 
 
 def system_without_claude_code_billing_header(
-    system: object,
+    system: object, *, only_claude_code_fields: bool = False
 ) -> str | list[object] | None:  # mutable-ok: translated API system blocks
-    has_billing_header: Final = claude_code_billing_header_text(system) is not None
+    has_billing_header: Final = (
+        claude_code_billing_header_text(system, only_claude_code_fields=only_claude_code_fields) is not None
+    )
     if isinstance(system, str):
         return system.partition("\n")[2] if has_billing_header else system
     blocks: Final = as_object_list(system)
