@@ -811,4 +811,39 @@ fn a_family_is_priced_by_its_own_metered_units() {
     ] {
         assert!(family_priced(&none, free), "{free:?} meters nothing");
     }
+
+    // Prices with rates: a family is priced by the units it bills and by no other.
+    let priced = |entry: serde_json::Value| {
+        litellm_domain::cost::lower::lower_override_entry(entry.as_object().unwrap())
+            .unwrap()
+            .prices
+    };
+    let tokens =
+        priced(json!({"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}));
+    for family in [
+        EndpointFamily::Chat,
+        EndpointFamily::Messages,
+        EndpointFamily::Embeddings,
+        EndpointFamily::Rerank,
+    ] {
+        assert!(family_priced(&tokens, family), "{family:?} bills tokens");
+    }
+    for unrelated in [
+        EndpointFamily::Images,
+        EndpointFamily::Ocr,
+        EndpointFamily::Video,
+    ] {
+        assert!(
+            !family_priced(&tokens, unrelated),
+            "{unrelated:?} bills units other than tokens"
+        );
+    }
+    let images = priced(json!({"output_cost_per_image": 0.02}));
+    assert!(family_priced(&images, EndpointFamily::Images));
+    assert!(!family_priced(&images, EndpointFamily::Chat));
+    let pages = priced(json!({"ocr_cost_per_page": 0.001}));
+    assert!(family_priced(&pages, EndpointFamily::Ocr));
+    assert!(!family_priced(&pages, EndpointFamily::Chat));
+    // A family that bills nothing is priced whatever the entry holds.
+    assert!(family_priced(&tokens, EndpointFamily::Files));
 }
