@@ -248,11 +248,9 @@ async def _authorize_hosted_caller(
     from litellm.proxy.mcp_server.bridge_token_flow import (
         _resolve_request_auth,  # pyright: ignore[reportPrivateUsage]  # shared MCP bearer identity validation
     )
-    from litellm.proxy.proxy_server import master_key, prisma_client
+    from litellm.proxy.proxy_server import prisma_client
 
     try:
-        if master_key and secrets.compare_digest(master_key.encode(), credential.encode()):
-            raise AdminError("Use a personal or service credential for hosted MCP.", 403)
         resolved: Final = await _resolve_request_auth(request)
         if isinstance(resolved, proxy_jwt.JwtIdentity):
             auth = UserAPIKeyAuth(
@@ -293,7 +291,9 @@ async def _authorize_hosted_caller(
                 for membership in stored.organization_memberships or ()
             )
         )
-        permissions: Final = get_admin_mcp_permissions(auth, request, tool, path, scoped=True, org_admin=is_org_admin)
+        permissions: Final = get_admin_mcp_permissions(
+            auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin
+        )
         if tool is not None and permissions.action_allowed is not True:
             raise AdminError("This credential cannot access this operation.", 403)
         return Authorization(
@@ -306,7 +306,8 @@ async def _authorize_hosted_caller(
         raise
     except Exception as exc:  # noqa: BLE001  # the connector must not expose exceptions from auth backends
         status: Final = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-        raise AdminError("Gateway could not authorize this request.", status if status in (401, 403) else 503) from None
+        code: Final = {"401": 401, "403": 403}.get(str(status), 503)
+        raise AdminError("Gateway could not authorize this request.", code) from None
 
 
 class _CallerContext:
@@ -414,6 +415,9 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         async def hosted_authorizer(credential: str, tool: str | None, path: str | None) -> "Authorization":
             settings: Final = _gateway_settings()
+            master: Final = proxy_server.master_key
+            if master and secrets.compare_digest(master.encode(), credential.encode()):
+                return await gateway.authorize_admin(credential, tool=tool, path=path)
             if (
                 is_no_auth_dev_mode(proxy_server.master_key, settings)
                 or custom_auth_configured()
