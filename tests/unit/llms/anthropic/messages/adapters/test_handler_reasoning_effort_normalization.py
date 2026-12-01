@@ -22,7 +22,6 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
-    DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
@@ -655,8 +654,8 @@ def _lowest_accepted_level(model: str, *, drop_params: bool, between_tools: bool
 
 class TestAnOpenAIChatRouteRequestGetsTheResponsesBridgeThinkingControls:
     @pytest.mark.parametrize("model", OPENAI_CHAT_TARGETS)
-    @pytest.mark.parametrize("output_config, tier", [(None, "medium"), ({"effort": "high"}, "high")])
-    def test_between_tools_reasons_after_a_tool_result_at_the_declared_tier_or_medium(
+    @pytest.mark.parametrize("output_config, tier", [(None, "high"), ({"effort": "low"}, "low")])
+    def test_between_tools_reasons_after_a_tool_result_at_the_declared_tier_or_high(
         self, local_model_cost_map: None, model: str, output_config: dict[str, str] | None, tier: str
     ) -> None:
         sent: Final = _chat_completion_kwargs(
@@ -754,23 +753,26 @@ class TestAnOpenAIChatRouteRequestGetsTheResponsesBridgeThinkingControls:
 
     @pytest.mark.parametrize("model, provider", OTHER_PROVIDER_CHAT_TARGETS)
     @pytest.mark.parametrize(
-        "thinking, messages",
-        [(None, MESSAGES), ({"type": "between_tools"}, TOOL_RESULT_TURN), ({"type": "between_tools"}, MESSAGES)],
-        ids=["bare-effort", "between_tools-after-a-tool-result", "between_tools-first-turn"],
+        "messages", [TOOL_RESULT_TURN, MESSAGES], ids=["after-a-tool-result", "first-turn"]
     )
-    def test_another_provider_keeps_ignoring_between_tools_and_a_bare_effort(
-        self,
-        local_model_cost_map: None,
-        model: str,
-        provider: str,
-        thinking: dict[str, object] | None,
-        messages: list[dict[str, object]],
+    def test_another_provider_keeps_ignoring_between_tools(
+        self, local_model_cost_map: None, model: str, provider: str, messages: list[dict[str, object]]
     ) -> None:
         sent: Final = _chat_completion_kwargs(
-            model, provider, thinking=thinking, messages=messages, output_config={"effort": "high"}
+            model, provider, thinking={"type": "between_tools"}, messages=messages, output_config={"effort": "high"}
         )
 
         assert "reasoning_effort" not in sent
+
+    @pytest.mark.parametrize("model, provider", OTHER_PROVIDER_CHAT_TARGETS)
+    def test_a_bare_output_effort_reaches_another_provider_that_takes_reasoning_effort(
+        self, local_model_cost_map: None, model: str, provider: str
+    ) -> None:
+        sent: Final = _chat_completion_kwargs(
+            model, provider, thinking=None, messages=MESSAGES, output_config={"effort": "high"}
+        )
+
+        assert sent.get("reasoning_effort") == "high"
 
     @pytest.mark.parametrize(
         "thinking, messages",
@@ -1135,20 +1137,24 @@ class TestTheOffSwitchUsesMinimalOnlyWhereTheDeploymentConfirmsIt:
 
 
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
-def test_an_explicit_effort_the_model_raises_never_outranks_what_the_thinking_budget_alone_sends(
+def test_an_explicit_effort_the_model_raises_beside_a_thinking_budget_is_sent_as_beside_adaptive_thinking(
     azure_model_without_low_tiers: str, drop_params: bool
 ) -> None:
-    def sent_effort(output_config: Mapping[str, object]) -> object:
+    def sent_effort(thinking: Mapping[str, object]) -> object:
         completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
             max_tokens=6000,
             messages=MESSAGES,
             model=azure_model_without_low_tiers,
-            thinking={"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET},
-            extra_kwargs={"drop_params": drop_params, **output_config},
+            thinking=dict(thinking),
+            extra_kwargs={"drop_params": drop_params, "output_config": {"effort": "minimal"}},
         )
         return completion_kwargs.get("reasoning_effort")
 
-    assert sent_effort({"output_config": {"effort": "minimal"}}) == sent_effort({})
+    beside_a_budget: Final = sent_effort(
+        {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET}
+    )
+    assert beside_a_budget is not None
+    assert beside_a_budget == sent_effort({"type": "adaptive"})
 
 
 def test_drop_params_rounds_an_explicit_effort_the_model_can_take_instead_of_sending_the_budgets(
@@ -1199,6 +1205,7 @@ _GEMINI_RESPONSE: Final = {
     "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
 }
 _EVERY_LEVEL: Final = {"reasoning_effort_levels": ["minimal", "low", "medium", "high", "xhigh", "max"]}
+_CLAUDE_CODE_MAX_THINKING_TOKENS: Final = 31999
 _EFFORT_TARGETS: Final = [
     pytest.param(_SELF_HOSTED, {}, _VLLM_CHAT_URL, _CHAT_COMPLETION, id="hosted_vllm"),
     pytest.param(_SELF_HOSTED, _EVERY_LEVEL, _VLLM_CHAT_URL, _CHAT_COMPLETION, id="hosted_vllm-declaring-every-level"),
@@ -1341,18 +1348,17 @@ class TestTheEffortBesideThinkingReachesTheTarget:
     @pytest.mark.parametrize(
         "litellm_params, model_info, upstream_url, upstream_body", [*_EFFORT_TARGETS, _MAX_EFFORT_TARGET]
     )
+    @pytest.mark.parametrize("effort", ["high", "xhigh", "max"])
     @pytest.mark.parametrize(
-        "budget_tokens, effort, effort_the_budget_reaches",
+        "budget_tokens",
         [
-            pytest.param(
-                DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET, "xhigh", "xhigh", id="xhigh-within-the-xhigh-budget"
-            ),
-            pytest.param(DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET - 1, "max", "xhigh", id="max-capped-at-xhigh"),
-            pytest.param(DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET, "max", "max", id="max-within-the-max-budget"),
-            pytest.param(DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET, "high", "medium", id="high-capped-at-medium"),
+            DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+            DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET - 1,
+            DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
+            _CLAUDE_CODE_MAX_THINKING_TOKENS,
         ],
     )
-    async def test_an_explicit_effort_beside_a_thinking_budget_reaches_the_level_the_budget_reaches(
+    async def test_an_explicit_effort_beside_a_thinking_budget_is_sent_as_beside_adaptive_thinking(
         self,
         respx_mock: respx.MockRouter,
         litellm_params: Mapping[str, object],
@@ -1361,9 +1367,8 @@ class TestTheEffortBesideThinkingReachesTheTarget:
         upstream_body: Mapping[str, object],
         budget_tokens: int,
         effort: str,
-        effort_the_budget_reaches: str,
     ) -> None:
-        async def sent(thinking: Mapping[str, object], output_effort: str) -> object:
+        async def sent(thinking: Mapping[str, object]) -> object:
             body: Final = await _body_sent_upstream(
                 respx_mock,
                 litellm_params,
@@ -1371,10 +1376,76 @@ class TestTheEffortBesideThinkingReachesTheTarget:
                 upstream_url,
                 upstream_body,
                 thinking=thinking,
-                output_config={"effort": output_effort},
+                output_config={"effort": effort},
             )
             return _reasoning_in(body)
 
-        assert await sent({"type": "enabled", "budget_tokens": budget_tokens}, effort) == await sent(
-            {"type": "adaptive"}, effort_the_budget_reaches
-        )
+        assert await sent({"type": "enabled", "budget_tokens": budget_tokens}) == await sent({"type": "adaptive"})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)
+    async def test_a_stronger_effort_beside_a_small_thinking_budget_changes_what_the_target_receives(
+        self,
+        respx_mock: respx.MockRouter,
+        litellm_params: Mapping[str, object],
+        model_info: Mapping[str, object],
+        upstream_url: str,
+        upstream_body: Mapping[str, object],
+    ) -> None:
+        async def sent(**messages_params: object) -> object:
+            body: Final = await _body_sent_upstream(
+                respx_mock,
+                litellm_params,
+                model_info,
+                upstream_url,
+                upstream_body,
+                thinking={"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET},
+                **messages_params,
+            )
+            return _reasoning_in(body)
+
+        assert await sent(output_config={"effort": "high"}) != await sent()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)
+    async def test_effortless_adaptive_thinking_without_a_deployment_effort_gets_anthropics_high_default(
+        self,
+        respx_mock: respx.MockRouter,
+        litellm_params: Mapping[str, object],
+        model_info: Mapping[str, object],
+        upstream_url: str,
+        upstream_body: Mapping[str, object],
+    ) -> None:
+        async def sent(**messages_params: object) -> object:
+            body: Final = await _body_sent_upstream(
+                respx_mock,
+                litellm_params,
+                model_info,
+                upstream_url,
+                upstream_body,
+                thinking={"type": "adaptive"},
+                **messages_params,
+            )
+            return _reasoning_in(body)
+
+        assert await sent() == await sent(output_config={"effort": "high"})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("deployment_effort", ["turbo", "none"])
+    async def test_drop_params_drops_a_deployment_effort_the_model_cannot_take_for_anthropics_default(
+        self, respx_mock: respx.MockRouter, deployment_effort: str
+    ) -> None:
+        deployment: Final = {"model": "gemini/gemini-2.5-pro", "api_key": "fake-key", "drop_params": True}
+
+        async def sent(litellm_params: Mapping[str, object]) -> object:
+            body: Final = await _body_sent_upstream(
+                respx_mock,
+                litellm_params,
+                {},
+                r"https://generativelanguage\.googleapis\.com/.*",
+                _GEMINI_RESPONSE,
+                thinking={"type": "adaptive"},
+            )
+            return _reasoning_in(body)
+
+        assert await sent({**deployment, "reasoning_effort": deployment_effort}) == await sent(deployment)

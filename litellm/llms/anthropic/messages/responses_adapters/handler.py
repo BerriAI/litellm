@@ -31,12 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     prompt_cache_breakpoint_with_readable_mode,
     with_prompt_cache_breakpoint,
 )
-from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_RANK
-from litellm.litellm_core_utils.reasoning_effort_utils import (
-    reasoning_effort_from_thinking_silently,
-    reasoning_effort_level,
-    strongest_reasoning_effort_within_thinking_budget,
-)
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -425,23 +420,13 @@ def _reasoning_for_target(
     return reasoning if normalized == effort else {**reasoning_params, "effort": normalized}
 
 
-def _effort_rank(reasoning: object) -> int | None:
-    reasoning_params: Final = as_str_mapping(reasoning)
-    effort: Final = reasoning_params.get("effort") if reasoning_params is not None else None
-    return REASONING_EFFORT_STRENGTH_RANK.get(effort) if isinstance(effort, str) else None
-
-
-def _falls_back_to_budget(requested_reasoning: object, thinking: object, *, drop_params: bool) -> bool:
+def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool:
     thinking_params: Final = as_str_mapping(thinking)
-    if requested_reasoning is None or thinking_params is None or thinking_params.get("type") != "enabled":
-        return False
-    if requested_reasoning is ClientEffort.DROPPED:
-        return True
-    budget_effort: Final = reasoning_effort_from_thinking_silently(thinking, drop_params=drop_params)
-    ceiling: Final = strongest_reasoning_effort_within_thinking_budget(thinking) if budget_effort else None
-    requested_rank: Final = _effort_rank(requested_reasoning)
-    ceiling_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(ceiling) if ceiling else None
-    return requested_rank is not None and ceiling_rank is not None and requested_rank > ceiling_rank
+    return (
+        requested_reasoning is ClientEffort.DROPPED
+        and thinking_params is not None
+        and thinking_params.get("type") == "enabled"
+    )
 
 
 def _responses_api_refuses_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
@@ -695,7 +680,7 @@ def _build_responses_kwargs(
         _ADAPTER.translate_thinking_to_reasoning(
             thinking, None, auto_summary_level, model=model, drop_params=drop_params
         )
-        if _falls_back_to_budget(requested_reasoning, thinking, drop_params=drop_params)
+        if _falls_back_to_budget(requested_reasoning, thinking)
         else None
     )
     target_reasoning: Final = (

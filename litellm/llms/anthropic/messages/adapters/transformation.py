@@ -26,6 +26,7 @@ from litellm.llms.anthropic.messages.utils import (
     REASONING_EFFORT_OFF,
     RESPONSES_API_PROVIDERS,
     ClientEffort,
+    deployment_reasoning_efforts,
     is_between_tool_calls,
     is_reasoning_auto_summary_enabled,
     json_copy_or_original,
@@ -170,10 +171,10 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
     anthropic_image_source_to_openai_url,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    ANTHROPIC_DEFAULT_EFFORT,
     reasoning_effort_from_thinking,
     reasoning_effort_from_thinking_silently,
-    reasoning_effort_within_thinking_budget,
-    strongest_reasoning_effort_within_thinking_budget,
+    requested_reasoning_effort_or,
     warn_dropped_reasoning,
 )
 from litellm.llms.anthropic.common_utils import (
@@ -836,10 +837,7 @@ class LiteLLMAnthropicMessagesAdapter:
                 return reasoning_effort_from_thinking(thinking, model=model, drop_params=drop_params)
             return reasoning_effort_from_thinking_silently(thinking, drop_params=drop_params)
         elif thinking_type == "adaptive":
-            # Adaptive thinking: effort is controlled by output_config.effort,
-            # not budget_tokens. Return a default; caller should override with
-            # output_config.effort when available.
-            return "medium"
+            return ANTHROPIC_DEFAULT_EFFORT
 
         return None
 
@@ -1262,24 +1260,30 @@ class LiteLLMAnthropicMessagesAdapter:
         return (
             output_effort
             if isinstance(output_effort, str)
-            and maps_bare_output_effort(model, custom_llm_provider, deployment_model_info=deployment_model_info)
+            and (
+                maps_bare_output_effort(model, custom_llm_provider, deployment_model_info=deployment_model_info)
+                or (
+                    custom_llm_provider not in RESPONSES_API_PROVIDERS
+                    and deployment_reasoning_efforts(model, custom_llm_provider, deployment_model_info) is None
+                )
+            )
             else None
         )
 
     @staticmethod
-    def _effort_within_thinking_budget(
-        output_effort: object,
-        budget_effort: str | None,
-        strongest_effort: str | None,
+    def _supported_effort_or(
+        fallback: str | None,
+        requested: object,
+        *,
+        param: str,
         model: str,
         excludes_effort: Callable[[str], bool],
         normalize_effort: Callable[[str], str],
-        *,
         drop_params: bool,
         report_drops: bool,
     ) -> str | None:
-        effort: Final = reasoning_effort_within_thinking_budget(output_effort, budget_effort, strongest_effort)
-        if effort is None or effort == budget_effort:
+        effort: Final = requested_reasoning_effort_or(fallback, requested)
+        if effort is None or effort == fallback:
             return effort
         normalized: Final = normalize_effort(effort)
         drop_reason: Final = (
@@ -1292,16 +1296,14 @@ class LiteLLMAnthropicMessagesAdapter:
             else None
         )
         if drop_reason is not None and report_drops:
-            warn_dropped_reasoning("output_config.effort", normalized, model, drop_reason, drop_params_gated=True)
-        if drop_reason is not None:
-            return budget_effort
-        return reasoning_effort_within_thinking_budget(normalized, budget_effort, strongest_effort)
+            warn_dropped_reasoning(param, normalized, model, drop_reason, drop_params_gated=True)
+        return fallback if drop_reason is not None else normalized
 
     @staticmethod
     def _between_tools_reasoning_effort(anthropic_message_request: Mapping[str, object], output_effort: object) -> str:
         if not is_between_tool_calls(anthropic_message_request):
             return REASONING_EFFORT_OFF
-        return output_effort if isinstance(output_effort, str) and output_effort else "medium"
+        return output_effort if isinstance(output_effort, str) and output_effort else ANTHROPIC_DEFAULT_EFFORT
 
     def _translate_thinking_to_openai(
         self,
@@ -1366,41 +1368,52 @@ class LiteLLMAnthropicMessagesAdapter:
             return
 
         mirrors_responses_bridge: Final = custom_llm_provider in RESPONSES_API_PROVIDERS
-        thinking_param: Final = cast(AnthropicThinkingParam, thinking)
-        reasoning_effort: Final = declared_effort or (
-            self._between_tools_reasoning_effort(anthropic_message_request, output_effort or default_effort)
-            if is_between_tools and mirrors_responses_bridge
-            else default_effort
-            if thinking_type == "adaptive" and default_effort
-            else self._effort_within_thinking_budget(
-                output_effort,
-                self.translate_anthropic_thinking_to_reasoning_effort(
-                    thinking_param,
-                    model=model,
-                    drop_params=drop_params,
-                    report_reasoning_drops=report_reasoning_drops,
-                ),
-                strongest_reasoning_effort_within_thinking_budget(thinking_param),
-                model,
-                partial(
-                    model_excludes_effort,
-                    model=model,
-                    custom_llm_provider=custom_llm_provider,
-                    deployment_model_info=deployment_model_info,
-                ),
-                partial(
-                    normalize_reasoning_effort_value,
-                    model=model,
-                    custom_llm_provider=custom_llm_provider,
-                    deployment_model_info=deployment_model_info,
-                ),
+        supported_effort_or: Final = partial(
+            self._supported_effort_or,
+            model=model,
+            excludes_effort=partial(
+                model_excludes_effort,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                deployment_model_info=deployment_model_info,
+            ),
+            normalize_effort=partial(
+                normalize_reasoning_effort_value,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                deployment_model_info=deployment_model_info,
+            ),
+            drop_params=drop_params,
+            report_drops=report_reasoning_drops,
+        )
+        unset_effort: Final = partial(
+            supported_effort_or, ANTHROPIC_DEFAULT_EFFORT, default_effort, param="reasoning_effort"
+        )
+        thinking_effort: Final = (
+            self.translate_anthropic_thinking_to_reasoning_effort(
+                cast(AnthropicThinkingParam, thinking),
+                model=model,
                 drop_params=drop_params,
-                report_drops=report_reasoning_drops,
+                report_reasoning_drops=report_reasoning_drops,
             )
+            if thinking and thinking_type not in ("adaptive", "between_tools")
+            else None
+        )
+        reasoning_effort: Final = declared_effort or (
+            self._between_tools_reasoning_effort(anthropic_message_request, output_effort or unset_effort())
+            if is_between_tools and mirrors_responses_bridge
+            else unset_effort()
+            if thinking_type == "adaptive"
+            else supported_effort_or(thinking_effort, output_effort, param="output_config.effort")
+            if thinking_type == "enabled"
+            else thinking_effort
             if thinking
-            else self._bare_output_effort(output_effort, model, custom_llm_provider, deployment_model_info)
+            else supported_effort_or(
+                None,
+                self._bare_output_effort(output_effort, model, custom_llm_provider, deployment_model_info),
+                param="output_config.effort",
+            )
             if translate_bare_output_effort
-            and mirrors_responses_bridge
             and self._target_declares_reasoning_effort(
                 local_model_name(model, custom_llm_provider), custom_llm_provider
             )

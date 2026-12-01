@@ -10,18 +10,15 @@ from litellm._logging import verbose_logger
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
-    DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
-    DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.reasoning_effort_strength import (
-    DEFAULT_REASONING_EFFORT,
-    REASONING_EFFORT_STRENGTH_RANK,
-)
+from litellm.litellm_core_utils.reasoning_effort_strength import DEFAULT_REASONING_EFFORT
 
 OpenAIStyleReasoningEffort = Literal["minimal", "low", "medium", "high"]
+
+ANTHROPIC_DEFAULT_EFFORT: Final = "high"
 
 _DROP_WARNING: Final = "Dropping %s=%s for model=%r because %s"
 _DROP_PARAMS_DROP_WARNING: Final = "Dropping %s=%s for model=%r (drop_params=True) because %s"
@@ -120,27 +117,8 @@ def reasoning_effort_from_thinking_silently(
     return None if isinstance(effort, DroppedThinkingBudget) else effort
 
 
-def strongest_reasoning_effort_within_thinking_budget(thinking: object) -> str | None:
-    fields: Final = as_str_mapping(thinking)
-    budget: Final = fields.get("budget_tokens", 0) if fields is not None and fields.get("type") == "enabled" else None
-    if not isinstance(budget, (int, float)) or isinstance(budget, bool):
-        return None
-    if budget >= DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET:
-        return "max"
-    if budget >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET:
-        return "xhigh"
-    return reasoning_effort_from_thinking_budget(budget)
-
-
-def reasoning_effort_within_thinking_budget(
-    requested: object, budget_effort: str | None, strongest_effort: str | None = None
-) -> str | None:
-    ceiling: Final = strongest_effort or budget_effort
-    ceiling_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(ceiling) if budget_effort and ceiling else None
-    if ceiling_rank is None or not isinstance(requested, str) or requested in ("", DEFAULT_REASONING_EFFORT):
-        return budget_effort
-    requested_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(requested)
-    return ceiling if requested_rank is not None and requested_rank > ceiling_rank else requested
+def requested_reasoning_effort_or(fallback: str | None, requested: object) -> str | None:
+    return requested if isinstance(requested, str) and requested not in ("", DEFAULT_REASONING_EFFORT) else fallback
 
 
 def reasoning_effort_level(reasoning_effort: object) -> str | None:
