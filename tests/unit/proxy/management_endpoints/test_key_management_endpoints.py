@@ -115,7 +115,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
 from litellm.proxy.proxy_server import app, budget_windows_absent_cache_key
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.cache_invalidation import PythonCaches
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 
 @pytest.mark.parametrize("value", ("false", 0, 1, [], {}))
@@ -24426,7 +24426,7 @@ async def test_invalidate_cached_object_permissions_broadcasts_to_other_workers(
         invalidate_cached_object_permissions,
     )
 
-    user_api_key_cache, _ = shared_cache(FakeAuthCache(fail=NativeRedisStoreError("transport", "redis down")))
+    user_api_key_cache, _ = shared_cache(FakeAuthCache(fail=RedisStoreError("transport", "redis down")))
 
     with patch(
         "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",

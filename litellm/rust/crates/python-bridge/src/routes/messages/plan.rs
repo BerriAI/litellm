@@ -19,7 +19,7 @@ impl MessagesPlan {
             transport: self.transport.hosted,
             pre_request_hooks: self.pre_request_hooks,
             safeguards: self.safeguards,
-            answer: true,
+            respond: true,
             cache_namespace: self.cache.namespace.clone(),
         }
     }

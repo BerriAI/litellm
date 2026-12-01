@@ -47,7 +47,7 @@ build-backend = "maturin"
 
 [tool.maturin]
 manifest-path = "litellm/rust/crates/python-bridge/Cargo.toml"
-module-name = "litellm.rust_bridge._native"
+module-name = "litellm.rust_bridge._rust"
 python-source = "."
 bindings = "pyo3"
 features = ["extension-module"]

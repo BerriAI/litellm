@@ -15,7 +15,7 @@ use litellm_host::{
     machine::{CallMachine, HostFailure, Interrupted, Machine, MachineFault, Step},
     protocol::{Protocol, Reply},
 };
-use litellm_host_native::{
+use litellm_host_rust::{
     Boundary, Driver,
     in_process::{Host, StreamConsumer, run, run_hosted},
     services::HostCallHandler,
@@ -546,8 +546,8 @@ fn scripted(
     CallMachine::new(None, move |host| {
         Box::pin(async move {
             for op in ops {
-                let answered = host.services.call(|reply| reply).await?;
-                assert_eq!(answered, *op);
+                let response = host.services.call(|reply| reply).await?;
+                assert_eq!(response, *op);
             }
             outcome
         })
