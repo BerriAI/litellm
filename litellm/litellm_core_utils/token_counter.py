@@ -2206,6 +2206,19 @@ def has_only_text_content(messages: Sequence[object]) -> bool:
     return all(_has_only_text_content(message) for message in messages)
 
 
+_ContentBlock = (
+    str
+    | OpenAIMessageContentListBlock
+    | ChatCompletionThinkingBlock
+    | ChatCompletionRedactedThinkingBlock
+    | AnthropicMessagesTextParam
+    | AnthropicMessagesImageParam
+    | AnthropicMessagesDocumentParam
+    | AnthropicSearchResultParam
+    | CompactionBlock
+)
+
+
 def _count_content_list(
     count_function: TokenCounterFunction,
     content_list: str
@@ -2225,67 +2238,12 @@ def _count_content_list(
 ) -> int:
     """Recursively count tokens from a list of content blocks."""
     try:
-        num_tokens = 0
-        for c in content_list:
-            if isinstance(c, str):
-                num_tokens += count_function(c)
-            elif c["type"] in _TEXT_FIELD_BY_BLOCK_TYPE:
-                block_text = str(c.get(_TEXT_FIELD_BY_BLOCK_TYPE[c["type"]]) or "")
-                if block_text:
-                    num_tokens += count_function(block_text)
-            elif c["type"] == "image_url":
-                image_url = c.get("image_url")
-                num_tokens += _count_image_tokens(image_url, use_default_image_token_count)
-            elif c["type"] == "image":
-                num_tokens += calculate_img_tokens(
-                    data=_anthropic_image_source_data(c["source"]),
-                    mode="auto",
-                    use_default_image_token_count=use_default_image_token_count,
-                )
-            elif c["type"] == "document":
-                num_tokens += _count_document_tokens(
-                    c,
-                    count_function,
-                    use_default_image_token_count,
-                    default_token_count,
-                    pdf_pricing,
-                )
-            elif c["type"] == "file":
-                num_tokens += _count_file_tokens(
-                    c.get("file"),
-                    count_function,
-                    use_default_image_token_count,
-                    pdf_pricing,
-                )
-            elif (
-                c["type"] in ("tool_use", "tool_result", "search_result") or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS
-            ):
-                num_tokens += _count_anthropic_content(
-                    c,
-                    count_function,
-                    use_default_image_token_count,
-                    default_token_count,
-                    pdf_pricing,
-                )
-            elif c["type"] == "tool_reference":
-                # Anthropic tool-search reference block: a lightweight pointer to
-                # a deferred tool, e.g. {"type": "tool_reference", "tool_name": ...}.
-                # The full tool definition is counted via the `tools` param, so we
-                # only count the referenced name here. Without this branch,
-                # token_counter raises on tool-search traffic; on the streaming
-                # anthropic_messages path that nulls response_cost and causes the
-                # proxy to drop the SpendLogs row entirely (silent cost undercount).
-                tool_name = str(c.get("tool_name") or "")
-                if tool_name:
-                    num_tokens += count_function(tool_name)
-            elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
-                num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
-            else:
-                content_type = c.get("type", type(c).__name__) if isinstance(c, dict) else type(c).__name__
-                raise UnsupportedContentTypeError(
-                    f"The token counter can't count content blocks of type {content_type}"
-                )
-        return num_tokens
+        return sum(
+            _content_block_tokens_or_default(
+                count_function, c, use_default_image_token_count, default_token_count, pdf_pricing
+            )
+            for c in content_list
+        )
     except Exception as e:
         if default_token_count is not None:
             return default_token_count
@@ -2296,6 +2254,80 @@ def _count_content_list(
                 f"Error getting number of tokens from content list: {e}, default_token_count={default_token_count}"
             )
         )
+
+
+def _content_block_tokens_or_default(
+    count_function: TokenCounterFunction,
+    c: _ContentBlock,
+    use_default_image_token_count: bool,
+    default_token_count: int | None,
+    pdf_pricing: PdfPagePricing,
+) -> int:
+    try:
+        return _content_block_tokens(count_function, c, use_default_image_token_count, default_token_count, pdf_pricing)
+    except Exception:
+        if default_token_count is None:
+            raise
+        return default_token_count
+
+
+def _content_block_tokens(
+    count_function: TokenCounterFunction,
+    c: _ContentBlock,
+    use_default_image_token_count: bool,
+    default_token_count: int | None,
+    pdf_pricing: PdfPagePricing,
+) -> int:
+    if isinstance(c, str):
+        return count_function(c)
+    if c["type"] in _TEXT_FIELD_BY_BLOCK_TYPE:
+        block_text: Final = str(c.get(_TEXT_FIELD_BY_BLOCK_TYPE[c["type"]]) or "")
+        return count_function(block_text) if block_text else 0
+    if c["type"] == "image_url":
+        return _count_image_tokens(c.get("image_url"), use_default_image_token_count)
+    if c["type"] == "image":
+        return calculate_img_tokens(
+            data=_anthropic_image_source_data(c["source"]),
+            mode="auto",
+            use_default_image_token_count=use_default_image_token_count,
+        )
+    if c["type"] == "document":
+        return _count_document_tokens(
+            c,
+            count_function,
+            use_default_image_token_count,
+            default_token_count,
+            pdf_pricing,
+        )
+    if c["type"] == "file":
+        return _count_file_tokens(
+            c.get("file"),
+            count_function,
+            use_default_image_token_count,
+            pdf_pricing,
+        )
+    if c["type"] in ("tool_use", "tool_result", "search_result") or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS:
+        return _count_anthropic_content(
+            c,
+            count_function,
+            use_default_image_token_count,
+            default_token_count,
+            pdf_pricing,
+        )
+    if c["type"] == "tool_reference":
+        # Anthropic tool-search reference block: a lightweight pointer to
+        # a deferred tool, e.g. {"type": "tool_reference", "tool_name": ...}.
+        # The full tool definition is counted via the `tools` param, so we
+        # only count the referenced name here. Without this branch,
+        # token_counter raises on tool-search traffic; on the streaming
+        # anthropic_messages path that nulls response_cost and causes the
+        # proxy to drop the SpendLogs row entirely (silent cost undercount).
+        tool_name: Final = str(c.get("tool_name") or "")
+        return count_function(tool_name) if tool_name else 0
+    if (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
+        return _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
+    content_type: Final = c.get("type", type(c).__name__) if isinstance(c, dict) else type(c).__name__
+    raise UnsupportedContentTypeError(f"The token counter can't count content blocks of type {content_type}")
 
 
 def _tool_change_tokens(count_function: TokenCounterFunction, tool: Mapping[str, object] | None) -> int:

@@ -6,9 +6,10 @@ Why separate file? Make it easy to see how transformation works
 
 import os
 import re
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
 
@@ -336,11 +337,7 @@ def openai_messages_may_need_sync_media_fetch(
     model: str | None = None,
 ) -> bool:
     """Check media left after async prefetch for synchronous downloads or GCS metadata reads."""
-    from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
-
-    nested_inline_only: Final = custom_llm_provider == "gemini" and (
-        model is None or VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
-    )
+    nested_inline_only: Final = _tool_results_inline_only(custom_llm_provider, model)
     for raw in messages:
         if (msg := _message_fields(raw)) is None:
             continue
@@ -362,15 +359,53 @@ def openai_messages_may_need_sync_media_fetch(
                 continue
             if not source.format and _gs_uri_requires_content_type_metadata(source.url):
                 return True
-            if msg.get("role") in ("tool", "function") and gemini_tool_media_needs_download(source):
-                return True
-            if source.url.startswith(("http://", "https://")) and (
-                _ai_studio_inlines
-                if nested_inline_only and msg.get("role") in ("tool", "function")
-                else process_gemini_media_downloads
-            )(RemoteMedia(source.url, {"format": source.format}, "file")):
+            if _downloads_web_media(source, msg.get("role"), nested_inline_only):
                 return True
     return False
+
+
+def _tool_results_inline_only(custom_llm_provider: str, model: str | None) -> bool:
+    from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    return custom_llm_provider == "gemini" and (
+        model is None or VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
+    )
+
+
+def _downloads_web_media(source: GeminiMediaSource, role: object, nested_inline_only: bool) -> bool:
+    is_tool_result: Final = role in ("tool", "function")
+    if is_tool_result and gemini_tool_media_needs_download(source):
+        return True
+    downloads: Final = _ai_studio_inlines if nested_inline_only and is_tool_result else _vertex_inlines
+    return source.url.startswith(("http://", "https://")) and downloads(
+        RemoteMedia(source.url, {"format": source.format}, "file")
+    )
+
+
+def _message_media_sources(msg: Mapping[object, object]) -> Iterator[tuple[object, GeminiMediaSource]]:
+    content: Final = msg.get("content")
+    if not isinstance(content, list):
+        return
+    prefer_file_id: Final = msg.get("role") in ("user", "system")
+    parts: Final = (as_str_mapping(item) for item in _MESSAGE_PARTS.validate_python(content))
+    sources: Final = (gemini_media_source(part, prefer_file_id=prefer_file_id) for part in parts if part is not None)
+    yield from ((msg.get("role"), source) for source in sources if source is not None)
+
+
+def _media_sources(messages: Sequence[object]) -> Iterator[tuple[object, GeminiMediaSource]]:
+    fields: Final = (_message_fields(raw) for raw in messages)
+    return chain.from_iterable(_message_media_sources(msg) for msg in fields if msg is not None)
+
+
+def web_media_gemini_fetches(
+    messages: Sequence[object], custom_llm_provider: str, model: str | None
+) -> tuple[str, ...]:
+    nested_inline_only: Final = _tool_results_inline_only(custom_llm_provider, model)
+    return tuple(
+        source.url
+        for role, source in _media_sources(messages)
+        if source.url.startswith(("http://", "https://")) and not _downloads_web_media(source, role, nested_inline_only)
+    )
 
 
 _openai_messages_may_need_sync_gcs_metadata_fetch: Final = openai_messages_may_need_sync_media_fetch
@@ -1784,7 +1819,7 @@ def _ai_studio_inlines(media: RemoteMedia) -> bool:
     return not gemini_fetches_url_itself(media.url)
 
 
-def process_gemini_media_downloads(media: RemoteMedia) -> bool:
+def _vertex_inlines(media: RemoteMedia) -> bool:
     if gemini_fetches_url_itself(media.url):
         return False
     return media.url.startswith("http://") or (
@@ -1793,7 +1828,7 @@ def process_gemini_media_downloads(media: RemoteMedia) -> bool:
 
 
 def should_inline_remote_media(custom_llm_provider: str) -> Callable[[RemoteMedia], bool]:
-    return _ai_studio_inlines if custom_llm_provider == "gemini" else process_gemini_media_downloads
+    return _ai_studio_inlines if custom_llm_provider == "gemini" else _vertex_inlines
 
 
 async def async_transform_request_body(

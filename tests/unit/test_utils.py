@@ -11418,18 +11418,25 @@ def test_is_prompt_caching_enabled_error_handling():
         assert result is False
 
 
-def test_is_prompt_caching_valid_prompt_counts_past_audio_it_cannot_read():
+_NOTES = {"role": "user", "content": [{"type": "text", "text": "Background notes. " * 600}]}
+_AUDIO_PART = {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "user", "content": [_AUDIO_PART]}, _NOTES],
+        [{"role": "user", "content": [*_NOTES["content"], _AUDIO_PART]}],
+    ],
+    ids=["audio-turn-before-the-text", "audio-beside-the-text"],
+)
+def test_is_prompt_caching_valid_prompt_counts_past_audio_it_cannot_read(messages):
     model = "anthropic/claude-sonnet-5-5"
-    notes = {"role": "user", "content": "Background notes. " * 600}
-    audio_turn = {
-        "role": "user",
-        "content": [{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}],
-    }
 
     assert litellm.utils.is_prompt_caching_valid_prompt(
         model=model,
-        messages=[audio_turn, notes],
-        min_token_count=litellm.token_counter(model=model, messages=[notes]),
+        messages=messages,
+        min_token_count=litellm.token_counter(model=model, messages=[_NOTES]),
     )
 
 
