@@ -25,6 +25,7 @@ import openai
 import pytest
 import responses
 import respx
+import tiktoken
 import time_machine
 from fastapi import HTTPException
 from pypdf import PdfWriter
@@ -5233,6 +5234,32 @@ def test_embedding_rejects_a_batch_with_one_input_over_the_context_window():
 
     with pytest.raises(litellm.ContextWindowExceededError):
         router.embedding(model="embed", input=["one", " ".join(["word"] * 20)])
+
+
+def _long_text_and_its_token_count() -> tuple[str, int]:
+    words: Final = ("quarterly", "revenue", "guidance", "semiconductor", "the", "board", "approved", "a", "plan")
+    text: Final = " ".join(words[(index * index) % len(words)] for index in range(8_000))
+    return text, len(tiktoken.get_encoding("cl100k_base").encode_ordinary(text))
+
+
+@pytest.mark.asyncio
+async def test_aembedding_accepts_a_long_text_of_exactly_the_context_window():
+    text, token_count = _long_text_and_its_token_count()
+    assert len(text) > 10 * litellm.constants.TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS
+    router: Final = _embedding_router(max_input_tokens=token_count)
+
+    response: Final = await router.aembedding(model="embed", input=[text])
+
+    assert response.data
+
+
+@pytest.mark.asyncio
+async def test_aembedding_rejects_a_long_text_one_token_over_the_context_window_with_its_exact_count():
+    text, token_count = _long_text_and_its_token_count()
+    router: Final = _embedding_router(max_input_tokens=token_count - 1)
+
+    with pytest.raises(litellm.ContextWindowExceededError, match=f"Got={token_count}\\b"):
+        await router.aembedding(model="embed", input=[text])
 
 
 @pytest.mark.asyncio
