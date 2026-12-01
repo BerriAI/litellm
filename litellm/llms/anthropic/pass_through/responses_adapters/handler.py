@@ -27,6 +27,10 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import cache_control_as_prompt_cache_breakpoint
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    reasoning_effort_level,
+    strongest_reasoning_effort_within_thinking_budget,
+)
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.stored_system_prompt import awithout_stored_instructions, without_stored_instructions
@@ -301,9 +305,10 @@ def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool
         return False
     if requested_reasoning is ClientEffort.DROPPED:
         return True
+    ceiling: Final = strongest_reasoning_effort_within_thinking_budget(thinking)
     requested_rank: Final = _effort_rank(requested_reasoning)
-    budget_rank: Final = _effort_rank(_ADAPTER.translate_thinking_to_reasoning(thinking))
-    return requested_rank is not None and budget_rank is not None and requested_rank > budget_rank
+    ceiling_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(ceiling) if ceiling else None
+    return requested_rank is not None and ceiling_rank is not None and requested_rank > ceiling_rank
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,6 +513,7 @@ def _build_responses_kwargs(
         deferred_tools=usable_deferred_tools_mode(
             forwarded_kwargs.get("model_info"), optional_str(forwarded_kwargs.get("custom_llm_provider"))
         ),
+        default_effort=reasoning_effort_level(forwarded_kwargs.get("reasoning_effort")),
     )
     system_instructions: Final = responses_kwargs.get("instructions")
 

@@ -129,6 +129,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_from_thinking_budget,
+    strongest_reasoning_effort_within_thinking_budget,
 )
 from litellm.llms.anthropic.common_utils import (
     eager_input_streaming_flag,
@@ -354,6 +355,7 @@ class AnthropicAdapter:
         base_model: str | None = None,
         drop_params: bool = True,
         translate_bare_output_effort: bool = False,
+        default_effort: str | None = None,
     ) -> tuple[ChatCompletionRequest | None, dict[str, str]]:
         """
         Translate Anthropic request params to OpenAI format, returning tool name mapping.
@@ -394,6 +396,7 @@ class AnthropicAdapter:
             drop_params=drop_params,
             report_reasoning_drops=True,
             translate_bare_output_effort=translate_bare_output_effort,
+            default_effort=default_effort,
         )
 
         return translated_body, tool_name_mapping
@@ -1223,6 +1226,7 @@ class LiteLLMAnthropicMessagesAdapter:
     def _effort_within_thinking_budget(
         output_effort: object,
         budget_effort: str | None,
+        strongest_effort: str | None,
         model: str,
         excludes_effort: Callable[[str], bool],
         normalize_effort: Callable[[str], str],
@@ -1230,7 +1234,7 @@ class LiteLLMAnthropicMessagesAdapter:
         drop_params: bool,
         report_drops: bool,
     ) -> str | None:
-        effort: Final = reasoning_effort_within_thinking_budget(output_effort, budget_effort)
+        effort: Final = reasoning_effort_within_thinking_budget(output_effort, budget_effort, strongest_effort)
         if effort is None or effort == budget_effort:
             return effort
         normalized: Final = normalize_effort(effort)
@@ -1252,7 +1256,9 @@ class LiteLLMAnthropicMessagesAdapter:
             )
         if drop_reason is not None:
             return budget_effort
-        normalized_within_budget: Final = reasoning_effort_within_thinking_budget(normalized, budget_effort)
+        normalized_within_budget: Final = reasoning_effort_within_thinking_budget(
+            normalized, budget_effort, strongest_effort
+        )
         return budget_effort if normalized_within_budget == budget_effort else effort
 
     @staticmethod
@@ -1272,6 +1278,7 @@ class LiteLLMAnthropicMessagesAdapter:
         translate_bare_output_effort: bool = False,
         deployment_model_info: object = None,
         base_model: str | None = None,
+        default_effort: str | None = None,
     ) -> None:
         """Translate Anthropic thinking to either thinking or reasoning_effort.
 
@@ -1328,12 +1335,16 @@ class LiteLLMAnthropicMessagesAdapter:
             if base_model is None
             else {**(as_str_mapping(deployment_model_info) or {}), "base_model": base_model}
         )
+        thinking_param: Final = cast(AnthropicThinkingParam, thinking)
         reasoning_effort: Final = declared_effort or (
-            self._between_tools_reasoning_effort(anthropic_message_request, output_effort)
+            self._between_tools_reasoning_effort(anthropic_message_request, output_effort or default_effort)
             if is_between_tools and mirrors_responses_bridge
+            else default_effort
+            if thinking_type == "adaptive" and default_effort
             else self._effort_within_thinking_budget(
                 output_effort,
-                self.translate_anthropic_thinking_to_reasoning_effort(cast(AnthropicThinkingParam, thinking)),
+                self.translate_anthropic_thinking_to_reasoning_effort(thinking_param),
+                strongest_reasoning_effort_within_thinking_budget(thinking_param),
                 model,
                 partial(
                     model_excludes_effort,
@@ -1435,6 +1446,7 @@ class LiteLLMAnthropicMessagesAdapter:
         drop_params: bool = True,
         report_reasoning_drops: bool = False,
         translate_bare_output_effort: bool = False,
+        default_effort: str | None = None,
     ) -> tuple[ChatCompletionRequest, dict[str, str]]:
         """
         This is used by the beta Anthropic Adapter, for translating anthropic `/v1/messages` requests to the openai format.
@@ -1488,6 +1500,7 @@ class LiteLLMAnthropicMessagesAdapter:
             translate_bare_output_effort=translate_bare_output_effort,
             deployment_model_info=deployment_model_info,
             base_model=base_model,
+            default_effort=default_effort,
         )
         ## CONVERT ANTHROPIC MESSAGES TO OPENAI, after tools and thinking pick the route
         new_messages: Final = self.translate_anthropic_messages_to_openai(
