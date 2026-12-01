@@ -42387,6 +42387,14 @@
         "output_cost_per_token": 4e-07,
         "supports_tool_choice": true
     },
+    "jina-reranker-v3": {
+        "input_cost_per_token": 5e-08,
+        "litellm_provider": "jina_ai",
+        "max_input_tokens": 131072,
+        "mode": "rerank",
+        "output_cost_per_token": 0.0,
+        "source": "https://jina.ai/reranker/"
+    },
     "jina-reranker-v3.5": {
         "input_cost_per_token": 5e-08,
         "litellm_provider": "jina_ai",
@@ -76510,6 +76518,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.6-sol": {
+        "cache_creation_input_token_cost": 5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1e-05,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_web_search": true,
@@ -76523,6 +76533,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.6-terra": {
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_web_search": true,
@@ -76536,6 +76548,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.6-luna": {
+        "cache_creation_input_token_cost": 2.5e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_web_search": true,
@@ -82230,6 +82244,7 @@
         "supports_tool_schema_defs": true
     },
     "perplexity/anthropic/claude-sonnet-5-5": {
+        "cache_creation_input_token_cost": 2.5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_adaptive_thinking": true,
@@ -82241,6 +82256,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/anthropic/claude-fable-5-2": {
+        "cache_creation_input_token_cost": 1e-05,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82259,6 +82275,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/anthropic/claude-opus-5-5": {
+        "cache_creation_input_token_cost": 5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82310,6 +82327,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6.1-sol": {
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82322,6 +82341,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6-sol": {
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82334,6 +82355,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6-astra": {
+        "cache_creation_input_token_cost_above_272k_tokens": 2.5e-05,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82347,6 +82369,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6-luna": {
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 2.5e-07,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -83467,6 +83491,36 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "perplexity_orchestrator/google/gemini-4-neon": {
+        "cache_read_input_token_cost": 1.5e-07,
+        "input_cost_per_token": 3e-06,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-05,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ]
+    },
+    "perplexity_orchestrator/google/gemini-4-hydrogen": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 1.5e-06,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 7.5e-06,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ]
     },
     "perplexity_orchestrator/google/gemini-3.8-flash": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -85270,6 +85324,8 @@
         "supports_tool_schema_defs": true
     },
     "perplexity/anthropic/claude-haiku-5-5": {
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_adaptive_thinking": true,
@@ -126854,6 +126910,23 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
+    "jina-embeddings-v3": {
+        "input_cost_per_token": 5e-08,
+        "litellm_provider": "jina_ai",
+        "max_input_tokens": 8192,
+        "mode": "embedding",
+        "output_cost_per_token": 0.0,
+        "source": "https://api.jina.ai/v1/models"
+    },
+    "jina-clip-v2": {
+        "input_cost_per_token": 5e-08,
+        "litellm_provider": "jina_ai",
+        "max_input_tokens": 8192,
+        "mode": "embedding",
+        "output_cost_per_token": 0.0,
+        "source": "https://api.jina.ai/v1/models",
+        "supports_embedding_image_input": true
+    },
     "jina-embeddings-v5-text-small": {
         "input_cost_per_token": 5e-08,
         "litellm_provider": "jina_ai",
@@ -126876,6 +126949,7 @@
         "max_input_tokens": 32768,
         "mode": "embedding",
         "output_cost_per_token": 0.0,
+        "output_vector_size": 1024,
         "source": "https://api.jina.ai/v1/models",
         "supports_embedding_image_input": true
     },
@@ -126885,6 +126959,7 @@
         "max_input_tokens": 8192,
         "mode": "embedding",
         "output_cost_per_token": 0.0,
+        "output_vector_size": 768,
         "source": "https://api.jina.ai/v1/models",
         "supports_embedding_image_input": true
     },
