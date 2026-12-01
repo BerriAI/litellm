@@ -1,6 +1,13 @@
+import { productNames } from "@/i18n/untranslated/productNames";
 import type { components } from "@/lib/http/schema";
 
 export type CaptureRateReport = components["schemas"]["CaptureRateReport"];
+export type CaptureRateProvider = CaptureRateReport["provider"];
+export const CAPTURE_RATE_PROVIDERS = ["openai", "bedrock"] as const satisfies readonly CaptureRateProvider[];
+export const CAPTURE_RATE_PROVIDER_NAMES: Record<CaptureRateProvider, string> = {
+  openai: productNames.openAI,
+  bedrock: productNames.amazonBedrock,
+};
 export type CaptureRateStatus = "healthy" | "below" | "above" | "no_bill";
 
 export const DEFAULT_THRESHOLD = 0.9;
@@ -47,6 +54,7 @@ export const spendGap = (report: Pick<CaptureRateReport, "captured_spend" | "pro
 };
 
 export interface CaptureRateQuery {
+  provider: CaptureRateProvider;
   start_date: string;
   end_date: string;
   threshold: number;
@@ -54,6 +62,7 @@ export interface CaptureRateQuery {
 }
 
 export const toCaptureRateQuery = (input: {
+  provider: CaptureRateProvider;
   start: string;
   end: string;
   threshold: number;
@@ -63,6 +72,7 @@ export const toCaptureRateQuery = (input: {
   if (!(input.threshold > 0 && input.threshold <= 1)) return null;
   if (input.upper !== null && !(input.upper > 1)) return null;
   return {
+    provider: input.provider,
     start_date: input.start,
     end_date: input.end,
     threshold: input.threshold,

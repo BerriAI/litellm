@@ -2,7 +2,7 @@
 
 import type { ParseKeys } from "i18next";
 import { Scale } from "lucide-react";
-import { parseAsFloat, parseAsString, useQueryStates } from "nuqs";
+import { parseAsFloat, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   NUMERIC_CELL_CLASS,
   Table,
@@ -22,6 +23,8 @@ import {
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { proxyAdminTierRoles } from "@/utils/roles";
 import {
+  CAPTURE_RATE_PROVIDERS,
+  CAPTURE_RATE_PROVIDER_NAMES,
   DEFAULT_THRESHOLD,
   captureRateStatus,
   dayStatus,
@@ -30,17 +33,24 @@ import {
   formatUsd,
   spendGap,
   toCaptureRateQuery,
+  type CaptureRateProvider,
   type CaptureRateReport,
   type CaptureRateStatus,
 } from "./captureRate";
 import { useSpendCaptureRate } from "./useSpendCaptureRate";
 
 const FILTERS = {
+  provider: parseAsStringLiteral(CAPTURE_RATE_PROVIDERS).withDefault("openai"),
   start: parseAsString,
   end: parseAsString,
   threshold: parseAsFloat.withDefault(DEFAULT_THRESHOLD),
   upper: parseAsFloat,
 };
+
+const PROVIDER_ITEMS = CAPTURE_RATE_PROVIDERS.map((provider) => ({
+  value: provider,
+  label: CAPTURE_RATE_PROVIDER_NAMES[provider],
+}));
 
 const STATUS_LABELS: Record<CaptureRateStatus, ParseKeys> = {
   healthy: "spendCaptureRate.status.healthy",
@@ -125,8 +135,8 @@ export default function SpendCaptureRatePage() {
   const [filters, setFilters] = useQueryStates(FILTERS);
   const start = filters.start ?? initial.start;
   const end = filters.end ?? initial.end;
-  const bounds = { start, end, threshold: filters.threshold, upper: filters.upper };
-  const query = toCaptureRateQuery(bounds);
+  const query = toCaptureRateQuery({ ...filters, start, end });
+  const providerName = CAPTURE_RATE_PROVIDER_NAMES[filters.provider];
   const { data: report, isLoading, error } = useSpendCaptureRate(query);
   const numberOrNull = (value: string) => (value === "" ? null : Number(value));
 
@@ -140,9 +150,30 @@ export default function SpendCaptureRatePage() {
           <Scale />
           {t("spendCaptureRate.page.title")}
         </PageHeaderTitle>
-        <PageHeaderDescription>{t("spendCaptureRate.page.description")}</PageHeaderDescription>
+        <PageHeaderDescription>
+          {t("spendCaptureRate.page.description", { provider: providerName })}
+        </PageHeaderDescription>
       </PageHeader>
       <div className="flex flex-wrap items-end gap-4">
+        <div className="space-y-1">
+          <Label htmlFor="capture-rate-provider">{t("spendCaptureRate.filters.provider")}</Label>
+          <Select
+            items={PROVIDER_ITEMS}
+            value={filters.provider}
+            onValueChange={(value: CaptureRateProvider | null) => void setFilters({ provider: value })}
+          >
+            <SelectTrigger id="capture-rate-provider" className="w-44">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {PROVIDER_ITEMS.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
         <div className="space-y-1">
           <Label htmlFor="capture-rate-start">{t("spendCaptureRate.filters.start")}</Label>
           <Input

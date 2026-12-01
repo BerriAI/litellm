@@ -21,6 +21,8 @@ export const productNames = {
   cyberArkConjur: "CyberArk Conjur",
   hashicorpVault: "Hashicorp Vault",
   agentControlPlane: "Agent Control Plane",
+  openAI: "OpenAI",
+  amazonBedrock: "Amazon Bedrock",
   openAIApi: "OpenAI API",
   openAISdk: "OpenAI SDK",
   openAIPythonSdk: "OpenAI Python SDK",

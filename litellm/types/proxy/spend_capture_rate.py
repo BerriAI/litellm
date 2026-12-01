@@ -10,10 +10,14 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field
 
-from litellm.constants import SPEND_CAPTURE_RATE_MAX_RANGE_DAYS, SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS
+from litellm.constants import (
+    BEDROCK_COST_EXPLORER_DEFAULT_SERVICES,
+    SPEND_CAPTURE_RATE_MAX_RANGE_DAYS,
+    SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS,
+)
 from litellm.types.llms.base import LiteLLMBaseModel
 
-SpendCaptureProvider = Literal["openai"]
+SpendCaptureProvider = Literal["openai", "bedrock"]
 
 
 class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
@@ -38,6 +42,21 @@ class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
         description=(
             "Scope the OpenAI bill to these project ids; empty compares against the whole organization. Captured "
             "spend is never scoped, so list every project LiteLLM's OpenAI keys belong to"
+        ),
+    )
+    bedrock_cost_explorer_services: tuple[str, ...] = Field(
+        BEDROCK_COST_EXPLORER_DEFAULT_SERVICES,
+        min_length=1,
+        description=(
+            "AWS Cost Explorer SERVICE names summed as the Bedrock bill. Models sold through AWS Marketplace are billed "
+            "under their own service name, so list each one LiteLLM calls"
+        ),
+    )
+    bedrock_linked_account_ids: tuple[str, ...] = Field(
+        (),
+        description=(
+            "Scope the Bedrock bill to these AWS account ids; empty compares against every account the billing "
+            "credential can see. Captured spend is never scoped, so list every account LiteLLM's Bedrock traffic uses"
         ),
     )
 

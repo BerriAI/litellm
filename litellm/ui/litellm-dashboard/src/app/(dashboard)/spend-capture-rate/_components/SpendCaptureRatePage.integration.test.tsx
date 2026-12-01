@@ -69,6 +69,16 @@ describe("SpendCaptureRatePage", () => {
     await waitFor(() => expect(requestedUrls(fetchSpy).at(-1)?.searchParams.get("threshold")).toBe("0.5"));
   });
 
+  it("reads the bill of the provider named in the URL and names it in the description", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(() => Promise.resolve(jsonResponse({ ...REPORT, provider: "bedrock" })));
+    renderPage("?provider=bedrock&start=2026-03-01&end=2026-03-02");
+
+    expect(await screen.findByText(/tracked for Amazon Bedrock divided by what Amazon Bedrock billed/)).toBeVisible();
+    await waitFor(() => expect(requestedUrls(fetchSpy)[0]?.searchParams.get("provider")).toBe("bedrock"));
+  });
+
   it("shows the proxy's reason when the provider bill cannot be read", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(() =>
       Promise.resolve(jsonResponse({ detail: "OPENAI_ADMIN_KEY is not set on the proxy" }, 503)),

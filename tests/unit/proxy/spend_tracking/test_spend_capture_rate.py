@@ -16,6 +16,8 @@ from litellm.constants import (
 )
 from litellm.llms.openai.organization_costs import OPENAI_ADMIN_API_BASE_ENV_VAR, OPENAI_ADMIN_KEY_ENV_VAR
 from litellm.proxy.spend_tracking.spend_capture_rate import (
+    BEDROCK_BILLED_LITELLM_PROVIDERS,
+    AwsBillingTransport,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     alert_message,
@@ -425,3 +427,70 @@ def test_settings_reject_typos_and_out_of_range_values():
         json.loads('{"providers": ["openai"], "threshold": 0.8, "lookback_days": 3, "openai_project_ids": ["p"]}')
     )
     assert (parsed.threshold, parsed.lookback_days, parsed.openai_project_ids) == (0.8, 3, ("p",))
+
+
+@pytest.mark.asyncio
+async def test_check_compares_bedrock_spend_against_the_scoped_cost_explorer_bill():
+    requests: list[dict[str, object]] = []
+
+    async def sign(url, body, headers):
+        return headers
+
+    async def post(url, body, headers):
+        requests.append(json.loads(body))
+        day = {"TimePeriod": {"Start": "2026-09-20"}, "Total": {"UnblendedCost": {"Amount": "200", "Unit": "USD"}}}
+        return httpx.Response(200, json={"ResultsByTime": [day]})
+
+    prisma = _fake_prisma([{"date": "2026-09-20", "spend": 100.0}])
+    alert = AsyncMock()
+    publish = MagicMock()
+
+    (report,) = await run_spend_capture_rate_check(
+        prisma,
+        SpendCaptureRateCheckSettings(
+            providers=("bedrock",),
+            lookback_days=1,
+            settle_days=3,
+            bedrock_cost_explorer_services=("Amazon Bedrock", "Claude (Amazon Bedrock Edition)"),
+            bedrock_linked_account_ids=("111122223333",),
+        ),
+        alert=alert,
+        publish=publish,
+        today=date(2026, 9, 23),
+        aws_transport=AwsBillingTransport(sign=sign, http_post=post),
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert (report.provider, report.start_date, report.capture_rate) == ("bedrock", "2026-09-20", 0.5)
+    assert requests[0]["TimePeriod"] == {"Start": "2026-09-20", "End": "2026-09-21"}
+    assert requests[0]["Filter"] == {
+        "And": [
+            {"Dimensions": {"Key": "SERVICE", "Values": ["Amazon Bedrock", "Claude (Amazon Bedrock Edition)"]}},
+            {"Dimensions": {"Key": "LINKED_ACCOUNT", "Values": ["111122223333"]}},
+        ]
+    }
+    assert prisma.db.query_raw.await_args.args[3] == BEDROCK_BILLED_LITELLM_PROVIDERS
+    publish.assert_called_once_with("bedrock", 0.5)
+    assert "bedrock" in alert.await_args.args[0] and "50.0%" in alert.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_bedrock_bill_alerts_instead_of_reporting_a_rate():
+    async def sign(url, body, headers):
+        raise RuntimeError("Unable to locate credentials")
+
+    alert = AsyncMock()
+    publish = MagicMock()
+
+    (result,) = await run_spend_capture_rate_check(
+        _fake_prisma([]),
+        SpendCaptureRateCheckSettings(providers=("bedrock",)),
+        alert=alert,
+        publish=publish,
+        today=date(2026, 9, 23),
+        aws_transport=AwsBillingTransport(sign=sign),
+    )
+
+    assert isinstance(result, ProviderBillingRequestFailed)
+    publish.assert_called_once_with("bedrock", None)
+    assert "could not read the bedrock bill" in alert.await_args.args[0]
