@@ -1,0 +1,9 @@
+06:18:05 - LiteLLM:WARNING: mcp_server_manager.py:5654 - Error listing tools from repro-server-findings: HTTPStatusError
+source_sha e8e5d2d3c6fe5498012358876f007a7ada3894b7 package litellm.proxy._experimental.mcp_server
+FINDING4 tools/list (control)       upstream 403 insufficient_scope -> raised MCPUpstreamAuthError status=403       | needs_scopes ['read:x']
+FINDING4 prompts/list               upstream 403 insufficient_scope -> returned list len=0                          | needs_scopes None
+FINDING4 resources/list             upstream 403 insufficient_scope -> returned list len=0                          | needs_scopes None
+FINDING4 resources/templates/list   upstream 403 insufficient_scope -> returned list len=0                          | needs_scopes None
+FINDING4 resources/read             upstream 403 insufficient_scope -> raised HTTPStatusError status=403            | needs_scopes None
+FINDING4 prompts/get                upstream 403 insufficient_scope -> raised HTTPStatusError status=403            | needs_scopes None
+cleanup synthetic row present: False

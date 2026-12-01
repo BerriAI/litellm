@@ -1,0 +1,6 @@
+source_sha 64fb53241c3244010178bfb34249eb592b0cc813 module litellm.proxy.mcp_server.db
+FINDING2 note_before_refresh ['write:b'] | refresh_succeeded True | access_rotated True | note_after_refresh None | REPRODUCED
+FINDING3 control sequential -> ['write:b', 'write:c']
+FINDING3 concurrent (both read the same row version) -> ['write:c'] | REPRODUCED: one scope lost
+FINDING3 ungated asyncio.gather, rounds losing a scope: 20 of 20
+cleanup synthetic row present: False

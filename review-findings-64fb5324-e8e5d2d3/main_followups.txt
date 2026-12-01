@@ -1,0 +1,10 @@
+23129b0f035 in 64fb53241c3244010178bfb34249eb592b0cc813: exit 1
+23129b0f035 in e8e5d2d3c6fe5498012358876f007a7ada3894b7: exit 1
+23129b0f035 in origin/main: exit 0
+23129b0f03586bfc7bbceccd72056d5df22fdedd fix(mcp): preserve concurrent OAuth scope refusals (#52809)
+ 4 files changed, 75 insertions(+), 10 deletions(-)
+db902088ba6 in 64fb53241c3244010178bfb34249eb592b0cc813: exit 1
+db902088ba6 in e8e5d2d3c6fe5498012358876f007a7ada3894b7: exit 1
+db902088ba6 in origin/main: exit 0
+db902088ba63899b7a04f630f99f56ff62fa521e fix(mcp): preserve OAuth scope refusals during token refresh (#53200)
+ 10 files changed, 218 insertions(+), 29 deletions(-)
