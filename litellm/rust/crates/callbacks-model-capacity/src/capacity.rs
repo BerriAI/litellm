@@ -101,7 +101,7 @@ pub struct BorrowingShare {
 }
 
 impl BorrowingShare {
-    pub fn enforced(&self, saturated: bool) -> Option<&Descriptor> {
+    pub fn enforced_share(&self, saturated: bool) -> Option<&Descriptor> {
         saturated.then_some(&self.share)
     }
 
@@ -153,7 +153,7 @@ fn held_shares(borrowing: &[BorrowingShare], saturated: bool, reservation: i64) 
         .map(|share| HeldShare {
             kind: share.kind(),
             share: share.share.clone(),
-            enforced: share.enforced(saturated).cloned(),
+            enforced: share.enforced_share(saturated).cloned(),
             cap: share.ceiling.clone(),
             reservation: if (saturated || share.ceiling.is_some())
                 && share.share.tokens_per_unit().is_some()
@@ -611,7 +611,7 @@ impl Engine {
             .touch(model, &member, &class, settings.window_size)
         {
             Ok(Touched::Members(members)) => Ok(members),
-            Ok(Touched::Pending(pending)) => self.host.touched(pending).await,
+            Ok(Touched::Pending(pending)) => self.host.finish_touch(pending).await,
             Err(error) => Err(error),
         };
         let members = match touched {
@@ -949,7 +949,9 @@ impl Engine {
         for kind in BORROWER_KINDS {
             let share = borrower_of(borrowing, kind);
             let state = stash.share_mut(kind);
-            let enforced = share.and_then(|share| share.enforced(saturated)).cloned();
+            let enforced = share
+                .and_then(|share| share.enforced_share(saturated))
+                .cloned();
             if admitting || enforced.is_some() || state.reserved_tokens == 0 {
                 state.limit = enforced;
             }
@@ -1028,7 +1030,7 @@ impl Engine {
         match self.admit(request, model, group).await {
             Ok(published) => PreCall::Allow(Some(published)),
             Err(AdmitError::Refused(refusal)) => {
-                self.throttled(&refusal, model, request).await;
+                self.report_throttle(&refusal, model, request).await;
                 PreCall::Refuse(refusal)
             }
             Err(AdmitError::Failed(error)) if error.is_http() => PreCall::Raise(error),
@@ -1043,7 +1045,7 @@ impl Engine {
     }
 
     /// Count a refusal that reaches the caller under the reason its `rate_limited_by` header carries.
-    async fn throttled(&self, refusal: &Refusal, model: &str, request: &Request<'_>) {
+    async fn report_throttle(&self, refusal: &Refusal, model: &str, request: &Request<'_>) {
         let Some(reason) = refusal.header("rate_limited_by").map(loaded_str) else {
             return;
         };
@@ -1063,7 +1065,7 @@ impl Engine {
             rate_limit_type: loaded_str(&or_default(refusal.header("rate_limit_type"), "tokens")),
             reason,
         };
-        let _ = self.host.throttled(&event).await;
+        let _ = self.host.record_throttle(&event).await;
     }
 
     pub async fn enforce_frame(
@@ -1112,7 +1114,7 @@ impl Engine {
             Vec::new()
         };
         for share in &borrowing {
-            descriptors.extend(share.enforced(saturated).cloned());
+            descriptors.extend(share.enforced_share(saturated).cloned());
             descriptors.extend(share.ceiling.clone());
         }
         if descriptors.is_empty() {
@@ -1148,7 +1150,7 @@ impl Engine {
             (_, Some(borrower)) => context.team_share(over_limit, &borrower.borrower),
             _ => return Ok(Frame::Refuse(context.unknown(Some(over_limit)))),
         };
-        self.throttled(&refusal, model, request).await;
+        self.report_throttle(&refusal, model, request).await;
         Ok(Frame::Refuse(refusal))
     }
 
@@ -1728,7 +1730,7 @@ mod tests {
             _skip_parallel_check: bool,
             _ctx: Ctx<'a>,
         ) -> SeamFuture<'a, LimiterResponse> {
-            Box::pin(async move { Ok(answer("OK", Vec::new())) })
+            Box::pin(async move { Ok(limiter_response("OK", Vec::new())) })
         }
 
         fn apply<'a>(
@@ -1747,7 +1749,7 @@ mod tests {
     struct Lines(Arc<Mutex<Vec<(Level, String)>>>);
 
     impl Sink for Lines {
-        fn enabled(&self, _: &Metadata<'_>) -> bool {
+        fn is_enabled(&self, _: &Metadata<'_>) -> bool {
             true
         }
 
@@ -1773,7 +1775,7 @@ mod tests {
             Ok(Touched::Members(Vec::new()))
         }
 
-        fn touched(&self, _pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
+        fn finish_touch(&self, _pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
             done(Vec::new())
         }
 
@@ -1781,7 +1783,7 @@ mod tests {
             done(false)
         }
 
-        fn throttled<'a>(&'a self, _event: &'a Throttle) -> SeamFuture<'a, ()> {
+        fn record_throttle<'a>(&'a self, _event: &'a Throttle) -> SeamFuture<'a, ()> {
             done(())
         }
 
@@ -1833,7 +1835,7 @@ mod tests {
         }
     }
 
-    fn answer(code: &str, statuses: Vec<Status>) -> LimiterResponse {
+    fn limiter_response(code: &str, statuses: Vec<Status>) -> LimiterResponse {
         LimiterResponse {
             overall_code: code.into(),
             statuses,
@@ -1923,7 +1925,11 @@ mod tests {
     #[tokio::test]
     async fn saturation_check_cache_ttl_configuration_backfills_each_read_for_its_ttl_like_python()
     {
-        let limiter = Arc::new(FakeLimiter::new(Ok(None), None, answer("OK", Vec::new())));
+        let limiter = Arc::new(FakeLimiter::new(
+            Ok(None),
+            None,
+            limiter_response("OK", Vec::new()),
+        ));
         let host = Arc::new(FakeHost);
         let engine = engine(&limiter, &host);
         let model_group = group(Some(1000), Some(100));
@@ -1953,7 +1959,7 @@ mod tests {
         let limiter = Arc::new(FakeLimiter::new(
             Err("redis down".into()),
             Some(json!(3)),
-            answer("OK", Vec::new()),
+            limiter_response("OK", Vec::new()),
         ));
         let host = Arc::new(FakeHost);
         let lines = Lines::default();
@@ -2015,7 +2021,7 @@ mod tests {
         let limiter = Arc::new(FakeLimiter::new(
             Ok(None),
             None,
-            answer("OVER_LIMIT", vec![unknown]),
+            limiter_response("OVER_LIMIT", vec![unknown]),
         ));
         let host = Arc::new(FakeHost);
         let PreCall::Refuse(refusal) = pre_call(
@@ -2065,12 +2071,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_priority_counter_is_reported_and_the_rest_are_still_counted_without_it() {
-        let limiter = Arc::new(FakeLimiter::new(Ok(None), None, answer("OK", Vec::new())));
+        let limiter = Arc::new(FakeLimiter::new(
+            Ok(None),
+            None,
+            limiter_response("OK", Vec::new()),
+        ));
         let full = status("OVER_LIMIT", PRIORITY_MODEL, "m:high", "tokens");
         let counted = status("OK", PRIORITY_MODEL, "m:high", "requests");
         limiter.script.lock().extend([
-            answer("OVER_LIMIT", vec![counted.clone(), full.clone()]),
-            answer("OK", vec![counted.clone()]),
+            limiter_response("OVER_LIMIT", vec![counted.clone(), full.clone()]),
+            limiter_response("OK", vec![counted.clone()]),
         ]);
         let host = Arc::new(FakeHost);
         let engine = engine(&limiter, &host);

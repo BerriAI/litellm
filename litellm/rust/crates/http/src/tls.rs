@@ -38,14 +38,14 @@ fn base_provider() -> CryptoProvider {
 }
 
 /// Settings the FIPS provider cannot honour, which fall back to its approved defaults
-pub(crate) fn unapproved(config: &HttpClientConfig) -> Vec<Unsupported> {
+pub(crate) fn fips_unsupported_settings(config: &HttpClientConfig) -> Vec<Unsupported> {
     let base = base_provider();
     if !base.fips() {
         return Vec::new();
     }
     let curve = config
         .key_exchange_group
-        .filter(|group| !group.supported().fips())
+        .filter(|group| !group.to_kx_group().fips())
         .map(|group| Unsupported::NotFipsApproved(format!("ssl_ecdh_curve {group:?}")));
     let suites = config.tls12_cipher_suites.iter().flatten().filter(|suite| {
         !base
@@ -60,7 +60,9 @@ pub(crate) fn unapproved(config: &HttpClientConfig) -> Vec<Unsupported> {
 }
 
 /// The FIPS provider's share of a TLS 1.2 allowlist, or its approved defaults when it shares none
-pub(crate) fn approved(selected: Option<Vec<Tls12CipherSuite>>) -> Option<Vec<Tls12CipherSuite>> {
+pub(crate) fn fips_approved_suites(
+    selected: Option<Vec<Tls12CipherSuite>>,
+) -> Option<Vec<Tls12CipherSuite>> {
     let base = base_provider();
     let selected = selected?;
     if !base.fips() || selected.is_empty() {
@@ -78,7 +80,7 @@ pub(crate) fn approved(selected: Option<Vec<Tls12CipherSuite>>) -> Option<Vec<Tl
 }
 
 impl KeyExchangeGroup {
-    fn supported(self) -> &'static dyn SupportedKxGroup {
+    fn to_kx_group(self) -> &'static dyn SupportedKxGroup {
         match self {
             Self::X25519 => backend::kx_group::X25519,
             Self::Secp256r1 => backend::kx_group::SECP256R1,
@@ -233,7 +235,7 @@ impl TryFrom<&HttpClientConfig> for ClientConfig {
         let provider = Arc::new(CryptoProvider {
             kx_groups: config
                 .key_exchange_group
-                .map(KeyExchangeGroup::supported)
+                .map(KeyExchangeGroup::to_kx_group)
                 .filter(|group| base.fips() <= group.fips())
                 .map_or_else(|| base.kx_groups.clone(), |group| vec![group]),
             cipher_suites: base

@@ -184,7 +184,7 @@ from litellm.repositories.verification_token_repository import VerificationToken
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.router import Router
 from litellm.router_api import RegistryReader
-from litellm.rust_bridge._native import NativeDatabaseFailure, NativeRateCard
+from litellm.rust_bridge._rust import RateCard, RustDatabaseFailure
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
@@ -721,13 +721,13 @@ def _is_cost_explicitly_configured(deployments: Sequence[DeploymentTypedDict]) -
     )
 
 
-def _deployment_rate_card(deployment: DeploymentTypedDict) -> NativeRateCard | None:
+def _deployment_rate_card(deployment: DeploymentTypedDict) -> RateCard | None:
     """The rate card of the cost map row a deployment registered under its id."""
     model_id: Final = (deployment.get("model_info") or _EMPTY_COST_ENTRY).get("id")
     return rate_card(model_id) if isinstance(model_id, str) else None
 
 
-def _prices_tokens_above_zero(card: NativeRateCard | None) -> bool:
+def _prices_tokens_above_zero(card: RateCard | None) -> bool:
     return card is not None and any(
         rate is not None and rate > 0 for rate in (card.input_cost_per_token, card.output_cost_per_token)
     )
@@ -3732,7 +3732,7 @@ async def _find_team_retrying_a_lost_connection(
     teams: Final = TeamRepository(prisma_client)
     try:
         return await teams.find_with_model_aliases(team_id, use_writer=use_writer)
-    except NativeDatabaseFailure as error:
+    except RustDatabaseFailure as error:
         if error.kind != "unreachable":
             raise
         verbose_proxy_logger.warning("Team read lost its database connection, retrying once: %s", error)
@@ -4476,7 +4476,7 @@ async def _fetch_key(
     async with db_lookup_gate.current():
         try:
             return await VerificationTokenRepository(prisma_client).find_for_auth(hashed_token, use_writer=use_writer)
-        except NativeDatabaseFailure as e:
+        except RustDatabaseFailure as e:
             if proxy_logging_obj is not None:
                 _ = asyncio.create_task(
                     proxy_logging_obj.failure_handler(original_exception=e, duration=0.0, call_type="get_data")

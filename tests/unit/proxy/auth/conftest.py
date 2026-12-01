@@ -12,7 +12,7 @@ from litellm.proxy.auth.host.python import HttpCall, NoRegisteredAgents, PythonA
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
 from litellm.proxy.utils import ProxyLogging
-from litellm.rust_bridge._native import RustIdentity
+from litellm.rust_bridge._rust import RustIdentity
 
 
 @pytest.fixture
