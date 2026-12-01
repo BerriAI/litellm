@@ -48,30 +48,28 @@ impl Served {
     }
 
     async fn admit(self: Arc<Self>, request: Request) -> Result<Request, (Box<Request>, Refused)> {
-        self.admit_for(request, false).await
+        let Some(admit) = self.admit.clone() else {
+            return Err((Box::new(request), Refused::Configuration));
+        };
+        let mut admitted = admit
+            .admit(request)
+            .await
+            .map_err(|(request, reason)| (request, reason.why))?;
+        admitted.extensions_mut().insert(AdmittedBy(self));
+        Ok(admitted)
     }
 
     async fn admit_rust(
         self: Arc<Self>,
         request: Request,
     ) -> Result<Request, (Box<Request>, Refused)> {
-        self.admit_for(request, true).await
-    }
-
-    async fn admit_for(
-        self: Arc<Self>,
-        request: Request,
-        native_decisions: bool,
-    ) -> Result<Request, (Box<Request>, Refused)> {
         let Some(admit) = self.admit.clone() else {
             return Err((Box::new(request), Refused::Configuration));
         };
-        let admitted = if native_decisions {
-            admit.admit_rust(request).await
-        } else {
-            admit.admit(request).await
-        };
-        let mut admitted = admitted.map_err(|(request, reason)| (request, reason.why))?;
+        let mut admitted = admit
+            .admit_rust(request)
+            .await
+            .map_err(|(request, reason)| (request, reason.why))?;
         admitted.extensions_mut().insert(AdmittedBy(self));
         Ok(admitted)
     }

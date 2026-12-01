@@ -10,7 +10,7 @@
 mod body;
 mod checks;
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
@@ -29,6 +29,9 @@ use crate::{
 };
 use checks::Fields;
 pub use checks::Reason;
+
+#[derive(Clone, Copy)]
+struct RustDecisionRoutes;
 
 /// Why the gateway does not serve a request the way the Python proxy would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
@@ -310,24 +313,9 @@ impl Admit {
         self: Arc<Self>,
         request: Request,
     ) -> Result<Request, (Box<Request>, Reason)> {
-        self.admit_for(request, false).await
-    }
-
-    /// Admits the decisions routes for the standalone Rust host.
-    pub async fn admit_rust(
-        self: Arc<Self>,
-        request: Request,
-    ) -> Result<Request, (Box<Request>, Reason)> {
-        self.admit_for(request, true).await
-    }
-
-    async fn admit_for(
-        self: Arc<Self>,
-        request: Request,
-        native_decisions: bool,
-    ) -> Result<Request, (Box<Request>, Reason)> {
         let (mut parts, body) = request.into_parts();
-        let head = if native_decisions {
+        let rust_decisions = parts.extensions.remove::<RustDecisionRoutes>().is_some();
+        let head = if rust_decisions {
             checks::HEAD_NATIVE
         } else {
             checks::HEAD
@@ -369,7 +357,7 @@ impl Admit {
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
-        if !(native_decisions && checks::is_decision_path(parts.uri.path()))
+        if !(rust_decisions && checks::is_decision_path(parts.uri.path()))
             && let Some(reason) = checks::body_fields(&self, &fields)
         {
             return Err(refused(parts, body, reason));
@@ -418,6 +406,15 @@ impl Admit {
         }
         parts.extensions.insert(JsonObject(fields));
         Ok(Request::from_parts(parts, body))
+    }
+
+    /// Admits the decisions routes for the standalone Rust host.
+    pub fn admit_rust(
+        self: Arc<Self>,
+        mut request: Request,
+    ) -> impl Future<Output = Result<Request, (Box<Request>, Reason)>> + Send + 'static {
+        request.extensions_mut().insert(RustDecisionRoutes);
+        self.admit(request)
     }
 }
 
