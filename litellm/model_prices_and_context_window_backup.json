@@ -86704,9 +86704,9 @@
         "supported_endpoints": [
             "/v1beta/models"
         ],
-        "input_cost_per_token": 2e-06,
-        "output_cost_per_token": 1e-05,
-        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 4e-06,
+        "output_cost_per_token": 2e-05,
+        "cache_read_input_token_cost": 2e-07,
         "max_output_tokens": 65536,
         "max_input_tokens": 1048576,
         "supports_function_calling": true,
@@ -95628,13 +95628,13 @@
         "web_search_billing_unit": "per_query"
     },
     "github_copilot/gemini-4-carbon": {
-        "cache_read_input_token_cost": 1e-07,
-        "input_cost_per_token": 2e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token": 4e-06,
         "litellm_provider": "github_copilot",
         "max_input_tokens": 200000,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 1e-05,
+        "output_cost_per_token": 2e-05,
         "source": "https://github.blog/changelog/2026-11-09-gemini-4-carbon-in-github-copilot",
         "supported_endpoints": [
             "/v1/chat/completions"
@@ -107356,13 +107356,13 @@
         "thinking_always_on": true
     },
     "replicate/google/gemini-4-carbon": {
-        "input_cost_per_token": 2e-06,
+        "input_cost_per_token": 4e-06,
         "litellm_provider": "replicate",
         "max_input_tokens": 1048576,
         "max_output_tokens": 65535,
         "mode": "chat",
-        "output_cost_per_reasoning_token": 1e-05,
-        "output_cost_per_token": 1e-05,
+        "output_cost_per_reasoning_token": 2e-05,
+        "output_cost_per_token": 2e-05,
         "source": "https://replicate.com/google/gemini-4-carbon",
         "supports_audio_input": true,
         "supports_function_calling": false,
