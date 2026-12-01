@@ -142,6 +142,28 @@ def test_a_request_price_override_keeps_the_deployment_rates_it_does_not_set_on_
     assert (after["input_cost_per_token"], after["cache_read_input_token_cost"]) == (3.0, 0.5)
 
 
+def test_a_rate_the_deployment_schedule_removed_is_not_refilled_from_the_cost_map_row() -> None:
+    deployment_id: Final = "lit-table-deployment"
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {**_row(1.0), "cache_read_input_token_cost": 0.75},
+            deployment_id: {
+                **_row(1.0),
+                "cache_read_input_token_cost": 0.25,
+                "scheduled_pricing": [{"effective_at": "2026-12-01", "cache_read_input_token_cost": None}],
+            },
+        }
+    )
+    call: Final = {"metadata": {"model_info": {"id": deployment_id}}, "input_cost_per_token": 3.0}
+
+    with pinned_billing_time(_SWITCH + timedelta(hours=1)):
+        after: Final = per_call_model_info(_MODEL, "openai", call, "chat")
+
+    assert after is not None
+    assert after.get("cache_read_input_token_cost") is None
+
+
 def test_a_price_read_before_the_switch_is_not_served_after_it() -> None:
     publish({**litellm.model_cost, _MODEL: _scheduled_row()})
     with pinned_billing_time(_SWITCH - timedelta(hours=1)):
