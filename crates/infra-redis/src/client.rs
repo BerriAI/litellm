@@ -590,3 +590,22 @@ impl BlockingReader {
         }
     }
 }
+
+impl RedisClient {
+    /// The text of `INFO <section>` (in cluster mode, of the node that answers).
+    pub async fn info(&self, section: &str) -> Result<String, RedisError> {
+        let (mut connection, generation) = self.connection()?;
+        let reply: RedisResult<String> = redis::cmd("INFO")
+            .arg(section)
+            .query_async(&mut connection)
+            .await;
+        reply.map_err(|error| self.fail(&error, generation))
+    }
+
+    /// Number of keys of the database (`DBSIZE`; in cluster mode, of the node that answers).
+    pub async fn db_size(&self) -> Result<u64, RedisError> {
+        let (mut connection, generation) = self.connection()?;
+        let reply: RedisResult<u64> = redis::cmd("DBSIZE").query_async(&mut connection).await;
+        reply.map_err(|error| self.fail(&error, generation))
+    }
+}

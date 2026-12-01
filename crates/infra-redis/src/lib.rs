@@ -7,6 +7,7 @@
 pub mod alert_windows;
 pub mod background_wake;
 pub mod cache;
+pub mod cache_admin;
 pub mod client;
 pub mod config;
 pub mod embedding_index;
@@ -28,6 +29,7 @@ pub mod token_lock;
 pub use alert_windows::RedisAlertWindows;
 pub use background_wake::RedisEventWake;
 pub use cache::RedisCache;
+pub use cache_admin::RedisCacheAdmin;
 pub use client::{RedisClient, RedisStatus};
 pub use config::{RedisConfig, RedisMode, check_url};
 pub use embedding_index::RedisEmbeddingIndex;
