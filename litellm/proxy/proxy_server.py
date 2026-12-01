@@ -3206,9 +3206,6 @@ app.add_middleware(
 )
 
 app.add_middleware(PrometheusAuthMiddleware)
-# Added before InFlightRequestsMiddleware so it nests *inside* it: Starlette
-# makes the last-added middleware outermost. The billable count is recorded
-# after the inner app returns, while the in-flight count still covers it.
 app.add_middleware(
     BillableRequestMetricsMiddleware,
     # Factory, not an instance: the recorder is resolved on the first request so

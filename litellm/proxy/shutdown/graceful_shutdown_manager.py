@@ -11,7 +11,7 @@ requests so callback draining can subtract the preceding connection drain.
 A fixed ``preStop`` sleep can not solve this: it has to be sized for the
 *worst-case* request, so it either wastes time on every routine shutdown or is
 too short for a long-running request. This manager instead waits until no
-request the worker received is still open, and never longer than
+request other than the waiting drain calls is still open, and never longer than
 ``GRACEFUL_SHUTDOWN_TIMEOUT``. ``DrainConnectionCloseMiddleware``, outside every
 other middleware layer, counts an HTTP request until its app returns (after its
 answer when a background task runs) and a websocket until its handshake is
@@ -238,10 +238,9 @@ class GracefulShutdownManager:
 
         Args:
             timeout: Max seconds to wait. Defaults to the remaining shutdown budget.
-            exclude_self: When the caller is itself an open HTTP request
-                (the /health/drain endpoint), set this so waiting drain calls
-                are excluded from the open-request target and join an in-progress
-                drain instead of returning 0.
+            exclude_self: Set when the caller is itself a /health/drain request:
+                the drain does not wait for the drain calls that wait on it, and
+                this call joins a running drain instead of returning 0.
             count_fn: Source of the current open-request count. Defaults to the
                 larger of ``open_requests()`` and ``get_in_flight_requests()``;
                 injectable for tests.

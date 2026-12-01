@@ -8017,9 +8017,10 @@ export interface paths {
          *
          *     An authorized call marks the worker as shutting down (so /health/readiness
          *     and /health/liveliness immediately start returning 503, removing the pod
-         *     from service) and blocks until no other request is open. Each HTTP/1.x
-         *     response that starts during the drain carries ``Connection: close``, so
-         *     clients open a new connection elsewhere. The
+         *     from service) and blocks until no request other than the waiting drain
+         *     calls is open, where a websocket counts only until its handshake is
+         *     answered. Each HTTP/1.x response that starts during the drain carries
+         *     ``Connection: close``, so clients open a new connection elsewhere. The
          *     drain also waits at least ``GRACEFUL_SHUTDOWN_MIN_SECONDS`` (default 0)
          *     after it starts and after the last response sent without that header
          *     ended. ``GRACEFUL_SHUTDOWN_TIMEOUT`` bounds the whole wait. A call that
