@@ -29,8 +29,8 @@ pub enum Error {
     #[error(transparent)]
     Secrets(#[from] litellm_secrets::Error),
     #[error(
-        "the config sets {0}, which only the Python proxy enforces and which are not ported to Rust yet, so the \
-         gateway cannot run without the Python proxy"
+        "the config sets {0}, which only the Python process enforces, so the gateway cannot run without the Python \
+         proxy"
     )]
     PythonEnforced(crate::admit::PythonEnforcedSettings),
 }

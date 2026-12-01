@@ -26,16 +26,16 @@ pub enum PythonEnforced {
     SpendLogsRetentionInterval,
 }
 
-/// What enforces a [`PythonEnforced`] setting, and where porting it to Rust is tracked.
+/// What enforces a [`PythonEnforced`] setting, and how far porting it to Rust has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Enforcement {
     pub by: &'static str,
-    pub tracking: &'static str,
+    pub port: &'static str,
 }
 
 const SPEND_LOG_CLEANUP: Enforcement = Enforcement {
     by: "the Python job scheduler, litellm/proxy/db/db_transaction_queue/spend_log_cleanup.py",
-    tracking: "https://github.com/BerriAI/litellm/issues/55371",
+    port: "not yet ported to Rust",
 };
 
 impl PythonEnforced {
@@ -93,11 +93,11 @@ pub struct Settings(Box<[PythonEnforced]>);
 impl fmt::Display for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.iter().enumerate().try_for_each(|(index, setting)| {
-            let Enforcement { by, tracking } = setting.enforcement();
+            let Enforcement { by, port } = setting.enforcement();
             let separator = if index == 0 { "" } else { ", " };
             write!(
                 f,
-                "{separator}{} (enforced by {by}, porting tracked in {tracking})",
+                "{separator}{} (enforced by {by}, {port})",
                 <&str>::from(*setting)
             )
         })
@@ -115,17 +115,12 @@ mod tests {
                         maximum_spend_logs_retention_interval: 1d\n";
 
     #[rstest]
-    fn every_setting_names_what_enforces_it_and_where_its_port_is_tracked() {
+    fn every_setting_names_what_enforces_it_and_how_far_its_port_has_come() {
         let lacking: Vec<_> = <PythonEnforced as strum::VariantArray>::VARIANTS
             .iter()
             .filter(|setting| {
-                let Enforcement { by, tracking } = setting.enforcement();
-                by.trim().is_empty()
-                    || !tracking.starts_with("https://github.com/BerriAI/litellm/issues/")
-                    || !tracking
-                        .trim_start_matches("https://github.com/BerriAI/litellm/issues/")
-                        .parse::<u32>()
-                        .is_ok_and(|issue| issue > 0)
+                let Enforcement { by, port } = setting.enforcement();
+                by.trim().is_empty() || port.trim().is_empty()
             })
             .collect();
 
@@ -163,12 +158,11 @@ mod tests {
         assert_eq!(
             Report::new(&refused).to_string(),
             format!(
-                "the config sets general_settings.maximum_spend_logs_retention_period (enforced by {by}, porting \
-                 tracked in {tracking}), general_settings.maximum_spend_logs_retention_interval (enforced by {by}, \
-                 porting tracked in {tracking}), which only the Python proxy enforces and which are not ported to \
-                 Rust yet, so the gateway cannot run without the Python proxy",
+                "the config sets general_settings.maximum_spend_logs_retention_period (enforced by {by}, {port}), \
+                 general_settings.maximum_spend_logs_retention_interval (enforced by {by}, {port}), which only the \
+                 Python process enforces, so the gateway cannot run without the Python proxy",
                 by = SPEND_LOG_CLEANUP.by,
-                tracking = SPEND_LOG_CLEANUP.tracking,
+                port = SPEND_LOG_CLEANUP.port,
             )
         );
     }
