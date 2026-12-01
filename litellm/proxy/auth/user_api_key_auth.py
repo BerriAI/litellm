@@ -68,6 +68,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     _virtual_key_max_budget_check,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _virtual_key_soft_budget_check,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     cache_key_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
+    can_agent_call_model,
     can_customer_access_model,
     can_key_call_model,
     can_key_call_resolved_model,
@@ -115,6 +116,7 @@ from litellm.proxy.auth.auth_object_prefetch import (
     prefetch_auth_objects,
 )
 from litellm.proxy.auth.auth_utils import (
+    GOOGLE_NATIVE_MODEL_PATH_PARAM,
     abbreviate_api_key,
     bearer_credential,
     checks_team_s3_buckets_in_handler,
@@ -123,6 +125,7 @@ from litellm.proxy.auth.auth_utils import (
     get_model_from_request,
     get_request_route,
     get_request_route_template,
+    google_native_path_model,
     is_invalid_virtual_key_error,
     is_request_body_safe,
     iter_request_fallback_targets,
@@ -537,10 +540,15 @@ async def _resolve_latest_alias_model(
 
     if request is None or llm_router is None or not RouteChecks.is_llm_api_route(route=route):
         return
-    requested: Final = request_data.get("model")
     if request_dispatched_to_pass_through_endpoint(request) or request_dispatched_to_provider_pass_through(request):
         return
+    path_model: Final = google_native_path_model(request, route)
+    requested: Final = path_model or request_data.get("model")
     if not isinstance(requested, str) or request_data.get("user_config") is not None:
+        return
+    if path_model is not None and (
+        get_model_from_request_context(request_data, route, request, llm_router, valid_token.team_id) != path_model
+    ):
         return
     candidates: Final = latest_alias_versioned_models(requested, llm_router, valid_token.team_id)
     if not candidates or await read_raw_json_body(request=request) is None:
@@ -551,14 +559,21 @@ async def _resolve_latest_alias_model(
             valid_token.key_alias or valid_token.key_name, valid_token.team_id, requested, target
         )
     _rewrite_model_keeping_client_name(request_data, request, requested, target)
+    if path_model is not None:
+        request.path_params.update({GOOGLE_NATIVE_MODEL_PATH_PARAM: target})
 
 
 async def _first_callable_model(
     candidates: Sequence[str], valid_token: UserAPIKeyAuth, llm_router: litellm.Router
 ) -> str:
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
     for candidate in candidates[:-1]:
         try:
             await can_key_call_resolved_model(candidate, None, valid_token, llm_router)
+            await can_agent_call_model(
+                candidate, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+            )
             await _can_personal_key_owner_call_model(candidate, valid_token, llm_router)
         except (ProxyException, HTTPException):
             continue

@@ -7,11 +7,13 @@ from starlette.requests import Request
 import litellm
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import get_model_from_request
 from litellm.proxy.auth.user_api_key_auth import normalize_model_for_auth
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.agents import AgentResponse
 
 ALIAS = "anthropic/claude-opus-latest"
 VERSIONED = expand_model_latest_alias(ALIAS)[1]
@@ -155,6 +157,53 @@ async def test_a_key_whose_owner_cannot_be_read_is_served_by_the_first_config_mo
     router = _router(("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED), ("c", VERSIONED))
     key = UserAPIKeyAuth(token="t", user_id="owner-1", models=["b", "c"])
     assert await _model_auth_sees(monkeypatch, router, "flash-latest", key) == "b"
+
+
+@pytest.mark.asyncio
+async def test_an_agent_key_is_served_by_the_first_config_model_its_agent_may_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    router = _router(("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED), ("c", VERSIONED))
+    agent = AgentResponse(
+        agent_id="agent-1", agent_name="agent", agent_card_params={}, object_permission={"models": ["b"]}
+    )
+    key = UserAPIKeyAuth(token="t", agent_id="agent-1", models=["a", "b", "c"])
+    key.managed_agent_policy = agent
+    assert await _model_auth_sees(monkeypatch, router, "flash-latest", key) == "b"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["generateContent", "streamGenerateContent", "countTokens"])
+async def test_a_latest_alias_in_a_google_native_url_is_authorized_and_served_as_the_versioned_config_model(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _router(("flash-latest", ALIAS), ("a", VERSIONED)))
+    body: dict[str, object] = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+    raw = orjson.dumps(body)
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    route = f"/v1beta/models/flash-latest:{action}"
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "path_params": {"model_name": "flash-latest"},
+            "parsed_body": (tuple(body), body),
+        },
+        receive,
+    )
+    await normalize_model_for_auth(body, UserAPIKeyAuth(token="t", models=["a"]), request, route)
+    assert (
+        get_model_from_request(body, route, request=request),
+        request.path_params["model_name"],
+        (await request.json())["contents"],
+    ) == ("a", "a", body["contents"])
 
 
 @pytest.mark.asyncio
