@@ -9,9 +9,9 @@ import unicodedata
 from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from types import MappingProxyType
-from typing import IO, Final, TypedDict
+from typing import IO, Final, TypeAlias, TypedDict, TypeVar
 from urllib.parse import quote, unquote
 
 import httpx
@@ -142,6 +142,9 @@ _JSON_SCHEMA_NAMED_SCHEMA_KEYWORDS: Final = frozenset(
 )
 _INLINABLE_JSON_SCHEMA_REF: Final = re.compile(r"#/(\$defs|definitions)/[^/]+")
 _INLINED_REF_SIBLINGS: Final = JSON_SCHEMA_KEPT_REF_SIBLINGS | frozenset({"$ref", "$defs", "definitions"})
+_JSON_SCHEMA_REF_KEYS: Final = frozenset({"$ref", "$defs"})
+_JSON_SCHEMA_INLINING_KEYS: Final = _JSON_SCHEMA_REF_KEYS | frozenset({"definitions"})
+_EMPTY_JSON_SCHEMA: Final[Mapping[str, object]] = MappingProxyType({})
 _BIGQUERY_COLUMN_NAME_SYMBOLS: Final = frozenset("&%=+:'<>#|")
 _BIGQUERY_COLUMN_NAME_CATEGORIES: Final = frozenset({"Pc", "Pd"})
 _BIGQUERY_COLUMN_NAME_CATEGORY_GROUPS: Final = frozenset({"L", "M", "N"})
@@ -154,7 +157,13 @@ _BIGQUERY_RESERVED_COLUMN_NAME_PREFIXES: Final = (
     "__ROOT__",
     "_COLIDENTIFIER",
     "__DREMEL_PK_MERGED_STRUCT_",
+    "_CHANGE_TYPE",
+    "_CHANGE_TIMESTAMP",
+    "_ADJUSTED_CHANGE_TIMESTAMP",
+    "_CHANGE_SEQUENCE_NUMBER",
 )
+_Node = TypeVar("_Node")
+_JsonAt: TypeAlias = tuple[tuple[str, ...], object]
 
 
 class _GcsObjectMetadataJson(TypedDict, total=False):
@@ -937,22 +946,12 @@ def _schema_object(pairs: Sequence[tuple[str, object]]) -> _SchemaObject:
     return _SchemaObject(tuple(pairs))
 
 
-def _decoded_schema_object(node: _SchemaObject) -> Mapping[str, object]:
-    return dict(node.pairs)
-
-
 def _bigquery_loadable_literal(value: object) -> object:
     items: Final = as_object_list(value)
     if items is not None:
         return tuple(_SchemaLiteral(item) for item in items)
     if not isinstance(value, _SchemaObject):
         return value
-    refused: Final = sorted(key for key, _ in value.pairs if "$" in key)
-    if refused:
-        raise ValueError(
-            f"json_schema keys {refused} inside a const, default, enum, or example value cannot go in a Vertex AI "
-            "batch, because BigQuery column names cannot hold '$'"
-        )
     return {key: _SchemaLiteral(child) for key, child in value.pairs}
 
 
@@ -968,24 +967,14 @@ def _schema_child(key: str, value: object) -> object:
     return value
 
 
-def _inlinable_schema_object(pairs: tuple[tuple[str, object], ...], drop_params: bool) -> Mapping[str, object]:
-    node: Final = dict(pairs)
-    if "$ref" not in node:
-        return {key: _schema_child(key, value) for key, value in pairs}
-    ref: Final = node["$ref"]
-    if not (isinstance(ref, str) and _INLINABLE_JSON_SCHEMA_REF.fullmatch(ref)):
-        shown: Final = ref if isinstance(ref, str) else json.dumps(ref, default=_decoded_schema_object)
-        raise ValueError(
-            f"json_schema refs {[shown]} cannot go in a Vertex AI batch, because only refs of the form "
-            "#/$defs/<name> are inlined and BigQuery column names cannot hold '$'"
-        )
-    dropped: Final = sorted(key for key in node if key not in _INLINED_REF_SIBLINGS)
-    if dropped and not drop_params:
-        raise ValueError(
-            f"json_schema keys {dropped} next to a $ref cannot go in a Vertex AI batch, because the ref is inlined "
-            "and only annotations and required carry over to its target. Remove them, or set drop_params to drop them"
-        )
-    return {key: _schema_child(key, value) for key, value in pairs}
+def _is_inlinable_json_schema_ref(ref: object) -> bool:
+    return isinstance(ref, str) and _INLINABLE_JSON_SCHEMA_REF.fullmatch(ref) is not None
+
+
+def _inlinable_schema_object(pairs: tuple[tuple[str, object], ...]) -> Mapping[str, object]:
+    return {
+        key: _schema_child(key, value) for key, value in pairs if key != "$ref" or _is_inlinable_json_schema_ref(value)
+    }
 
 
 def _bigquery_loadable_schema_object(pairs: tuple[tuple[str, object], ...], drop_params: bool) -> Mapping[str, object]:
@@ -1008,11 +997,9 @@ def _walked_schema_node(
 
 
 def _walked_schema(
-    json_schema: Mapping[str, object], schema_object: Callable[[tuple[tuple[str, object], ...]], Mapping[str, object]]
+    schema_json: str, schema_object: Callable[[tuple[tuple[str, object], ...]], Mapping[str, object]]
 ) -> Mapping[str, object]:
-    schema_tree: Final = _DECODED_JSON.validate_python(
-        json.loads(json.dumps(json_schema), object_pairs_hook=_schema_object)
-    )
+    schema_tree: Final = _DECODED_JSON.validate_python(json.loads(schema_json, object_pairs_hook=_schema_object))
     return _JSON_OBJECT.validate_python(
         json.loads(json.dumps(schema_tree, default=partial(_walked_schema_node, schema_object=schema_object)))
     )
@@ -1021,62 +1008,200 @@ def _walked_schema(
 def _is_bigquery_column_name_character(character: str) -> bool:
     category: Final = unicodedata.category(character)
     return (
-        character.isspace()
+        character == " "
         or character in _BIGQUERY_COLUMN_NAME_SYMBOLS
         or category in _BIGQUERY_COLUMN_NAME_CATEGORIES
         or category[0] in _BIGQUERY_COLUMN_NAME_CATEGORY_GROUPS
     )
 
 
+@lru_cache(maxsize=4096)
 def _is_bigquery_column_name(name: str) -> bool:
     return (
-        len(name) <= _BIGQUERY_COLUMN_NAME_MAX_LENGTH
+        0 < len(name) <= _BIGQUERY_COLUMN_NAME_MAX_LENGTH
         and all(map(_is_bigquery_column_name_character, name))
         and not name.upper().startswith(_BIGQUERY_RESERVED_COLUMN_NAME_PREFIXES)
     )
 
 
-def _json_children(node: object) -> Sequence[object]:
-    mapping: Final = as_str_mapping(node)
+def _next_level(level: tuple[_Node, ...], _: None, children: Callable[[_Node], Sequence[_Node]]) -> tuple[_Node, ...]:
+    return tuple(itertools.chain.from_iterable(map(children, level)))
+
+
+def _breadth_first(root: _Node, children: Callable[[_Node], Sequence[_Node]]) -> Iterator[_Node]:
+    levels: Final = itertools.accumulate(
+        itertools.repeat(None), partial(_next_level, children=children), initial=(root,)
+    )
+    return itertools.chain.from_iterable(itertools.takewhile(bool, levels))
+
+
+def _json_children_at(node: _JsonAt) -> Sequence[_JsonAt]:
+    path, value = node
+    mapping: Final = as_str_mapping(value)
     if mapping is not None:
-        return tuple(mapping.values())
-    return as_object_list(node) or ()
+        return tuple(((*path, key), child) for key, child in mapping.items())
+    return tuple((path, item) for item in as_object_list(value) or ())
 
 
-def _next_json_level(level: tuple[object, ...], _: None) -> tuple[object, ...]:
-    return tuple(itertools.chain.from_iterable(map(_json_children, level)))
+def _keys_at(node: _JsonAt) -> Iterator[tuple[tuple[str, ...], str]]:
+    path, value = node
+    return ((path, key) for key in as_str_mapping(value) or ())
 
 
-def _json_objects(node: object) -> Iterator[Mapping[str, object]]:
-    levels: Final = itertools.accumulate(itertools.repeat(None), _next_json_level, initial=(node,))
-    nodes: Final = itertools.chain.from_iterable(itertools.takewhile(bool, levels))
-    return (mapping for mapping in map(as_str_mapping, nodes) if mapping is not None)
+def _case_insensitive_key_at(key_at: tuple[tuple[str, ...], str]) -> tuple[tuple[str, ...], str]:
+    path, key = key_at
+    return path, key.lower()
 
 
-def _keys_differing_only_in_case(mapping: Mapping[str, object]) -> Iterator[str]:
-    groups: Final = (tuple(group) for _, group in itertools.groupby(sorted(mapping, key=str.lower), key=str.lower))
-    return itertools.chain.from_iterable(group for group in groups if len(group) > 1)
+@dataclass(frozen=True, slots=True)
+class _RefusedKeys:
+    unnamable: frozenset[str]
+    case_duplicates: frozenset[str]
 
 
-def _keys_bigquery_cannot_name(loadable: Mapping[str, object]) -> Sequence[str]:
-    keys: Final = itertools.chain.from_iterable(_json_objects(loadable))
-    return sorted(frozenset(key for key in keys if not _is_bigquery_column_name(key)))
+def _case_duplicate_keys(keys_at: frozenset[tuple[tuple[str, ...], str]]) -> frozenset[str]:
+    if len(frozenset(map(_case_insensitive_key_at, keys_at))) == len(keys_at):
+        return frozenset()
+    groups: Final = (
+        tuple(group)
+        for _, group in itertools.groupby(sorted(keys_at, key=_case_insensitive_key_at), key=_case_insensitive_key_at)
+    )
+    clashes: Final = itertools.chain.from_iterable(group for group in groups if len(group) > 1)
+    return frozenset(key for _, key in clashes)
 
 
-def _bigquery_refused_keys_message(
-    unnamable: Sequence[str], case_duplicates: Sequence[str], droppable: Sequence[str]
-) -> str:
+def _bigquery_refused_keys(node: object) -> _RefusedKeys:
+    root: Final[_JsonAt] = ((), node)
+    keys_at: Final = frozenset(itertools.chain.from_iterable(map(_keys_at, _breadth_first(root, _json_children_at))))
+    return _RefusedKeys(
+        unnamable=frozenset(key for _, key in keys_at if not _is_bigquery_column_name(key)),
+        case_duplicates=_case_duplicate_keys(keys_at),
+    )
+
+
+def _schema_keyword_children(key: str, value: object) -> Sequence[object]:
+    if key in _JSON_SCHEMA_LITERAL_KEYWORDS:
+        return ()
+    named: Final = as_str_mapping(value) if key in _JSON_SCHEMA_NAMED_SCHEMA_KEYWORDS else None
+    return (value,) if named is None else tuple(named.values())
+
+
+def _schema_position_children(node: object) -> Sequence[object]:
+    mapping: Final = as_str_mapping(node)
+    if mapping is None:
+        return as_object_list(node) or ()
+    return tuple(itertools.chain.from_iterable(itertools.starmap(_schema_keyword_children, mapping.items())))
+
+
+def _schema_objects(json_schema: object) -> tuple[Mapping[str, object], ...]:
+    nodes: Final = _breadth_first(json_schema, _schema_position_children)
+    return tuple(mapping for mapping in map(as_str_mapping, nodes) if mapping is not None)
+
+
+def _literal_values(schema_object: Mapping[str, object]) -> Iterator[object]:
+    return (value for key, value in schema_object.items() if key in _JSON_SCHEMA_LITERAL_KEYWORDS)
+
+
+def _shown_ref(ref: object) -> str:
+    return ref if isinstance(ref, str) else json.dumps(ref)
+
+
+def _keys_dropped_beside_a_ref(schema_object: Mapping[str, object]) -> Iterator[str]:
+    return (key for key in schema_object if key not in _INLINED_REF_SIBLINGS)
+
+
+def _json_schema_ref_problems(schema_objects: Sequence[Mapping[str, object]], drop_params: bool) -> tuple[str, ...]:
+    with_refs: Final = tuple(schema_object for schema_object in schema_objects if "$ref" in schema_object)
+    refused_refs: Final = sorted(
+        frozenset(_shown_ref(node["$ref"]) for node in with_refs if not _is_inlinable_json_schema_ref(node["$ref"]))
+    )
+    inlined: Final = (node for node in with_refs if _is_inlinable_json_schema_ref(node["$ref"]))
+    dropped: Final = (
+        ()
+        if drop_params
+        else sorted(frozenset(itertools.chain.from_iterable(map(_keys_dropped_beside_a_ref, inlined))))
+    )
+    problems: Final = (
+        (
+            f"json_schema refs {refused_refs} cannot go in a Vertex AI batch, because only refs of the form "
+            "#/$defs/<name> are inlined and BigQuery column names cannot hold '$'"
+            if refused_refs
+            else ""
+        ),
+        (
+            f"json_schema keys {dropped} next to a $ref cannot go in a Vertex AI batch, because the ref is inlined "
+            "and only annotations and required carry over to its target. Remove them, or set drop_params to drop them"
+            if dropped
+            else ""
+        ),
+    )
+    return tuple(problem for problem in problems if problem)
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadableJsonSchema:
+    schema_json: str
+    refused: _RefusedKeys
+    droppable: frozenset[str]
+    problems: tuple[str, ...]
+
+
+_NO_JSON_SCHEMA: Final = _LoadableJsonSchema(
+    schema_json="{}", refused=_RefusedKeys(frozenset(), frozenset()), droppable=frozenset(), problems=()
+)
+
+
+def _bigquery_loadable_schema_tree(schema_json: str, drop_params: bool, inlines_refs: bool) -> Mapping[str, object]:
+    inlined_json: Final = (
+        json.dumps(defs_unpacked(_walked_schema(schema_json, _inlinable_schema_object), keep_ref_siblings=True))
+        if inlines_refs
+        else schema_json
+    )
+    return _walked_schema(inlined_json, partial(_bigquery_loadable_schema_object, drop_params=drop_params))
+
+
+def _loadable_json_schema(schema_json: str, drop_params: bool) -> _LoadableJsonSchema:
+    schema_objects: Final = _schema_objects(_DECODED_JSON.validate_python(json.loads(schema_json)))
+    literals: Final = itertools.chain.from_iterable(map(_literal_values, schema_objects))
+    literal_keys: Final = frozenset(
+        itertools.chain.from_iterable(_bigquery_refused_keys(literal).unnamable for literal in literals)
+    )
+    inlines_refs: Final = any(not _JSON_SCHEMA_INLINING_KEYS.isdisjoint(node) for node in schema_objects)
+    loadable: Final = _bigquery_loadable_schema_tree(schema_json, drop_params, inlines_refs)
+    refused: Final = _bigquery_refused_keys(loadable)
+    unnamable: Final = refused.unnamable | literal_keys
+    droppable: Final[frozenset[str]] = (
+        frozenset()
+        if drop_params or not unnamable
+        else unnamable
+        - literal_keys
+        - _bigquery_refused_keys(_bigquery_loadable_schema_tree(schema_json, True, inlines_refs)).unnamable
+    )
+    return _LoadableJsonSchema(
+        schema_json=json.dumps(loadable),
+        refused=_RefusedKeys(unnamable=unnamable, case_duplicates=refused.case_duplicates),
+        droppable=droppable,
+        problems=_json_schema_ref_problems(schema_objects, drop_params),
+    )
+
+
+def _bigquery_refused_keys_message(row: _RefusedKeys, json_schema: _LoadableJsonSchema) -> str:
+    unnamable: Final = sorted(row.unnamable | json_schema.refused.unnamable)
+    case_duplicates: Final = sorted(row.case_duplicates | json_schema.refused.case_duplicates)
     refs_hint: Final = (
-        ". Refs into $defs are inlined, so a $ref or $defs left is a recursive ref, a ref to a name no $defs block "
-        "defines, or a nested $defs block"
-        if "$ref" in unnamable or "$defs" in unnamable
+        ". Refs into $defs are inlined, so a $ref or $defs left in a json_schema is a recursive ref, a ref to a name "
+        "no $defs block defines, a nested $defs block, or a key inside a const, default, enum, or example value"
+        if not _JSON_SCHEMA_REF_KEYS.isdisjoint(json_schema.refused.unnamable)
         else ""
     )
-    drop_params_hint: Final = f". Remove {list(droppable)}, or set drop_params to drop them" if droppable else ""
+    drop_params_hint: Final = (
+        f". Remove {sorted(json_schema.droppable)}, or set drop_params to drop them" if json_schema.droppable else ""
+    )
     reasons: Final = (
+        *json_schema.problems,
         (
-            f"json_schema keys {list(unnamable)} cannot go in a Vertex AI batch, because BigQuery column names take "
-            "only letters, marks, numbers, underscores, dashes, whitespace and & % = + : ' < > # |, at most "
+            f"keys {unnamable} cannot go in a Vertex AI batch, because BigQuery column names take only letters, "
+            "marks, numbers, underscores, dashes, spaces and & % = + : ' < > # |, 1 to "
             f"{_BIGQUERY_COLUMN_NAME_MAX_LENGTH} of them, and no prefix in "
             f"{list(_BIGQUERY_RESERVED_COLUMN_NAME_PREFIXES)} in any case "
             f"(https://cloud.google.com/bigquery/docs/schemas#column_names){refs_hint}{drop_params_hint}"
@@ -1084,8 +1209,8 @@ def _bigquery_refused_keys_message(
             else ""
         ),
         (
-            f"json_schema keys {list(case_duplicates)} cannot go in a Vertex AI batch, because BigQuery column names "
-            "in one object must differ by more than case"
+            f"keys {case_duplicates} cannot go in a Vertex AI batch, because BigQuery column names in one object, "
+            "or across the objects of one array, must differ by more than case"
             if case_duplicates
             else ""
         ),
@@ -1093,61 +1218,54 @@ def _bigquery_refused_keys_message(
     return ". ".join(reason for reason in reasons if reason)
 
 
-def _bigquery_loadable_schema_tree(json_schema: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
-    inlinable: Final = _walked_schema(json_schema, partial(_inlinable_schema_object, drop_params=drop_params))
-    return _walked_schema(
-        defs_unpacked(inlinable, keep_ref_siblings=True),
-        partial(_bigquery_loadable_schema_object, drop_params=drop_params),
-    )
-
-
-def _bigquery_loadable_schema(json_schema: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
-    loadable: Final = _bigquery_loadable_schema_tree(json_schema, drop_params)
-    unnamable: Final = _keys_bigquery_cannot_name(loadable)
-    case_duplicates: Final = sorted(
-        frozenset(itertools.chain.from_iterable(map(_keys_differing_only_in_case, _json_objects(loadable))))
-    )
-    if not unnamable and not case_duplicates:
-        return loadable
-    droppable: Final = (
-        ()
-        if drop_params
-        else sorted(
-            frozenset(unnamable).difference(
-                _keys_bigquery_cannot_name(_bigquery_loadable_schema_tree(json_schema, drop_params=True))
-            )
-        )
-    )
-    raise ValueError(_bigquery_refused_keys_message(unnamable, case_duplicates, droppable))
+def _response_json_schema(vertex_request_body: Mapping[str, object]) -> Mapping[str, object] | None:
+    generation_config: Final = as_str_mapping(vertex_request_body.get("generationConfig"))
+    return None if generation_config is None else as_str_mapping(generation_config.get("response_json_schema"))
 
 
 def _with_json_schema_config_in_its_own_column(
-    vertex_request_body: Mapping[str, object], drop_params: bool
+    vertex_request_body: Mapping[str, object], json_schema: Mapping[str, object] | None
 ) -> Mapping[str, object]:
-    """
-    Vertex loads a batch file into one BigQuery table, so each row's `generationConfig` gains a null for every key
-    another row sets. `response_json_schema` is a `google.protobuf.Value`, so its null counts as set and fails the
-    row. Proto JSON takes both spellings of the field, so a row with a schema uses the one no other row shares.
-    BigQuery column names take only some characters, so the schema's `$defs` are inlined, its `$` annotations are
-    dropped under drop_params, and a schema still holding a key BigQuery cannot name answers 400 naming every such
-    key. Keys next to a `$ref` that do not carry over to its inlined target follow the same drop_params rule.
-    """
     generation_config: Final = vertex_request_body.get("generationConfig")
     if not isinstance(generation_config, Mapping) or "response_json_schema" not in generation_config:
         return vertex_request_body
     schema_config: Final = _JSON_OBJECT.validate_python(generation_config)
-    json_schema: Final = schema_config["response_json_schema"]
     return {
         **{key: value for key, value in vertex_request_body.items() if key != "generationConfig"},
         "generation_config": {
             **schema_config,
-            "response_json_schema": (
-                _bigquery_loadable_schema(_JSON_OBJECT.validate_python(json_schema), drop_params)
-                if isinstance(json_schema, Mapping)
-                else json_schema
-            ),
+            "response_json_schema": schema_config["response_json_schema"] if json_schema is None else json_schema,
         },
     }
+
+
+def _bigquery_loadable_gemini_request(
+    vertex_request_body: Mapping[str, object],
+    drop_params: bool,
+    loadable_json_schema: Callable[[str, bool], _LoadableJsonSchema],
+) -> Mapping[str, object]:
+    """
+    Vertex loads a batch file into one BigQuery table where every key of every row is a column, so one key BigQuery
+    cannot name fails the whole batch with no error, and the row answers 400 naming every such key instead. Each
+    row's `generationConfig` also gains a null for every key another row sets, and `response_json_schema` is a
+    `google.protobuf.Value` whose null counts as set and fails the row, so a row with a schema uses the field's
+    other proto JSON spelling. The schema's `$defs` are inlined first and its `$` annotations, and keys next to a
+    `$ref` that do not carry over to its target, are dropped under drop_params.
+    """
+    json_schema: Final = _response_json_schema(vertex_request_body)
+    loadable: Final = (
+        _NO_JSON_SCHEMA if json_schema is None else loadable_json_schema(json.dumps(json_schema), drop_params)
+    )
+    without_json_schema: Final = _with_json_schema_config_in_its_own_column(
+        vertex_request_body, None if json_schema is None else _EMPTY_JSON_SCHEMA
+    )
+    message: Final = _bigquery_refused_keys_message(_bigquery_refused_keys(without_json_schema), loadable)
+    if message:
+        raise ValueError(message)
+    return _with_json_schema_config_in_its_own_column(
+        vertex_request_body,
+        None if json_schema is None else _JSON_OBJECT.validate_python(json.loads(loadable.schema_json)),
+    )
 
 
 def _openai_batch_jsonl_entry_to_vertex_rows(
@@ -1155,6 +1273,7 @@ def _openai_batch_jsonl_entry_to_vertex_rows(
     map_openai_to_vertex_params: Callable[[dict[str, object]], dict[str, object]],
     batch_model: str | None = None,
     deployment_params: Mapping[str, object] = MappingProxyType({}),
+    loadable_json_schema: Callable[[str, bool], _LoadableJsonSchema] = _loadable_json_schema,
 ) -> tuple[Mapping[str, object], ...]:
     """
     Transforms a single OpenAI JSONL batch entry into the Vertex rows it maps to.
@@ -1220,7 +1339,7 @@ def _openai_batch_jsonl_entry_to_vertex_rows(
             vertex_request_body["labels"] = {}
         _set_litellm_batch_custom_id_labels(vertex_request_body["labels"], custom_id)
 
-    return ({"request": _with_json_schema_config_in_its_own_column(vertex_request_body, drop_params=drop_params)},)
+    return ({"request": _bigquery_loadable_gemini_request(vertex_request_body, drop_params, loadable_json_schema)},)
 
 
 def _decode_batch_input_line(lineno: int, raw: str | bytes | bytearray) -> str:
@@ -1365,6 +1484,7 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
         self._map_openai_to_vertex_params = map_openai_to_vertex_params
         self._batch_model = batch_model
         self._deployment_params = deployment_params
+        self._loadable_json_schema = lru_cache(maxsize=16)(_loadable_json_schema)
 
     def _iter_vertex_jsonl_chunks(self) -> Iterator[bytes]:
         first = True
@@ -1375,6 +1495,7 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
                     self._map_openai_to_vertex_params,
                     batch_model=self._batch_model,
                     deployment_params=self._deployment_params,
+                    loadable_json_schema=self._loadable_json_schema,
                 )
             except Exception as e:
                 raise VertexAIError(
