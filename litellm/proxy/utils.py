@@ -4209,7 +4209,7 @@ class ProxyLogging:
             nonlocal evaluations
             evaluations += (evaluation,)  # rebind-ok: each guardrail verdict is counted
 
-        observe: Final = run.call_type == CallTypes.pass_through.value and data is not live_request
+        observe: Final = data is not live_request
         failure: BaseException | None = None  # rebind-ok: the finally block needs the failure's request data
         try:
             with observe_guardrail_evaluations(record) if observe else contextlib.nullcontext():

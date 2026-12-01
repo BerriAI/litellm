@@ -35,14 +35,17 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 
 class TurnGuardrail(CustomGuardrail):
     can_block = True
+    record_on_copy = False
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         blocks = [block for item in data.get("input") or [] for block in item.get("content") or []]
         words = sum(len(block["text"].split()) for block in blocks)
         blocked = self.can_block and any({_BLOCKED_WORD!r} in block["text"] for block in blocks)
+        metadata_key = "litellm_metadata" if "litellm_metadata" in data else "metadata"
+        verdict_data = {{**data, metadata_key: {{**data.get(metadata_key, {{}})}}}} if self.record_on_copy else data
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response={{"words": words}},
-            request_data=data,
+            request_data=verdict_data,
             guardrail_status="guardrail_intervened" if blocked else "success",
             tracing_detail={{"guardrail_cost": round({_COST_PER_WORD} * words, 10)}},
         )
@@ -59,6 +62,10 @@ class TurnGuardrail(CustomGuardrail):
 
 class PassingTurnGuardrail(TurnGuardrail):
     can_block = False
+
+
+class CopiedVerdictTurnGuardrail(TurnGuardrail):
+    record_on_copy = True
 
 
 class RewritingTurnGuardrail(CustomGuardrail):
@@ -81,6 +88,7 @@ def _config(
     scan_raw_request: bool = False,
     rewrite_request: bool = False,
     block_during_call: bool = False,
+    copy_verdict_request: bool = False,
 ) -> Path:
     (directory / "turn_guardrail.py").write_text(_GUARDRAIL_MODULE)
     configuration: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
@@ -96,6 +104,7 @@ def _config(
                 },
             }
         ]
+    blocking_class: Final = "CopiedVerdictTurnGuardrail" if copy_verdict_request else "TurnGuardrail"
     configuration["guardrails"] = [
         *(
             [
@@ -129,7 +138,7 @@ def _config(
         {
             "guardrail_name": "turn-guardrail",
             "litellm_params": {
-                "guardrail": "turn_guardrail.TurnGuardrail",
+                "guardrail": f"turn_guardrail.{blocking_class}",
                 "mode": "during_call" if block_during_call else "pre_call",
                 "default_on": True,
                 "scan_raw_request": scan_raw_request and not block_during_call,
@@ -239,12 +248,18 @@ def test_every_turn_runs_the_pre_call_guardrail_and_bills_only_its_own_guardrail
 
 
 @pytest.mark.parametrize(
-    ("scan_raw_request", "rewrite_request", "block_during_call"),
-    [(False, False, False), (True, False, False), (False, True, False), (True, False, True)],
-    ids=["normal-input", "raw-input", "rewritten-input", "during-call-block-after-raw-pass"],
+    ("scan_raw_request", "rewrite_request", "block_during_call", "copy_verdict_request"),
+    [
+        (False, False, False, False),
+        (True, False, False, False),
+        (False, True, False, False),
+        (True, False, True, False),
+        (True, False, False, True),
+    ],
+    ids=["normal-input", "raw-input", "rewritten-input", "during-call-block-after-raw-pass", "copied-raw-input"],
 )
 def test_rejected_turn_updates_guardrail_metrics_with_error_logs_disabled(
-    tmp_path: Path, scan_raw_request: bool, rewrite_request: bool, block_during_call: bool
+    tmp_path: Path, scan_raw_request: bool, rewrite_request: bool, block_during_call: bool, copy_verdict_request: bool
 ) -> None:
     cert: Final = write_self_signed_cert(tmp_path)
     today: Final = datetime.now(timezone.utc).date()
@@ -266,6 +281,7 @@ def test_rejected_turn_updates_guardrail_metrics_with_error_logs_disabled(
                 scan_raw_request=scan_raw_request,
                 rewrite_request=rewrite_request,
                 block_during_call=block_during_call,
+                copy_verdict_request=copy_verdict_request,
             ),
         ) as proxy,
     ):

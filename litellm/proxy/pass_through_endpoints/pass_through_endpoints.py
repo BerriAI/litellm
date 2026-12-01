@@ -1634,21 +1634,26 @@ async def _opaque_passthrough_response(
     )
 
 
+def _observed_failure_evaluations(
+    request: Mapping[str, object], observed: Sequence[StandardLoggingGuardrailInformation]
+) -> tuple[StandardLoggingGuardrailInformation, ...] | None:
+    if not observed:
+        return None
+    return merge_guardrail_evaluation_copies(observed, recorded_guardrail_information(request))
+
+
 async def _queue_passthrough_guardrail_block(
     error: "ModifyResponseException",
     logging_obj: LiteLLMLoggingObj,
     payload: Mapping[str, object],
     post_call_data: Mapping[str, object] | None,
-    post_call_evaluations: Sequence[StandardLoggingGuardrailInformation],
+    observed_evaluations: Sequence[StandardLoggingGuardrailInformation],
 ) -> None:
     live_raw_evaluations: Final = error.raw_scan_live_evaluations
-    evaluations: Final = (
+    carried_evaluations: Final = (
         merge_guardrail_evaluation_copies(
-            post_call_evaluations,
-            merge_guardrail_evaluation_copies(
-                recorded_guardrail_information(post_call_data or {}),
-                recorded_guardrail_information(payload),
-            ),
+            recorded_guardrail_information(post_call_data or {}),
+            recorded_guardrail_information(payload),
         )
         if live_raw_evaluations is None
         else live_raw_evaluations
@@ -1657,7 +1662,7 @@ async def _queue_passthrough_guardrail_block(
         {**payload, "litellm_logging_obj": logging_obj},
         logging_obj.start_time,
         error,
-        request_evaluations=evaluations,
+        request_evaluations=merge_guardrail_evaluation_copies(observed_evaluations, carried_evaluations),
     )
 
 
@@ -1736,11 +1741,11 @@ async def pass_through_request(
     # the dict post-call guardrails wrote their logging info into; the failure
     # handler reuses it so a guardrail block still surfaces its span/logs
     post_call_guardrail_data: dict[str, object] | None = None
-    post_call_evaluations: tuple[StandardLoggingGuardrailInformation, ...] = ()  # rebind-ok: retain copied verdicts
+    observed_evaluations: tuple[StandardLoggingGuardrailInformation, ...] = ()  # rebind-ok: retain copied verdicts
 
-    def record_post_call_evaluation(evaluation: StandardLoggingGuardrailInformation) -> None:
-        nonlocal post_call_evaluations
-        post_call_evaluations += (evaluation,)  # rebind-ok: each guardrail verdict is counted
+    def record_guardrail_evaluation(evaluation: StandardLoggingGuardrailInformation) -> None:
+        nonlocal observed_evaluations
+        observed_evaluations += (evaluation,)  # rebind-ok: each guardrail verdict is counted
 
     #########################################################
     try:
@@ -1853,12 +1858,13 @@ async def pass_through_request(
         _check_opaque_content(raw_response)
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
-        _parsed_body = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=_parsed_body,
-            call_type="pass_through_endpoint",
-            endpoint_type=endpoint_type,
-        )
+        with observe_guardrail_evaluations(record_guardrail_evaluation):
+            _parsed_body = await proxy_logging_obj.pre_call_hook(  # rebind-ok: pre-call hooks can replace the request
+                user_api_key_dict=user_api_key_dict,
+                data=_parsed_body,
+                call_type="pass_through_endpoint",
+                endpoint_type=endpoint_type,
+            )
         _check_customer_passthrough_model_access(
             request, TypeAdapter(Mapping[str, object]).validate_python(_parsed_body), user_api_key_dict, llm_router
         )
@@ -2397,8 +2403,10 @@ async def pass_through_request(
                 "guardrails": guardrails_to_run,
             }
             post_call_guardrail_data = hook_data
-            post_call_evaluations = tuple(recorded_guardrail_information(hook_data))  # rebind-ok: seed before hooks
-            with observe_guardrail_evaluations(record_post_call_evaluation):
+            observed_evaluations = merge_guardrail_evaluation_copies(  # rebind-ok: retain prior metadata
+                observed_evaluations, recorded_guardrail_information(hook_data)
+            )
+            with observe_guardrail_evaluations(record_guardrail_evaluation):
                 response_body = await proxy_logging_obj.post_call_success_hook(  # rebind-ok: hook can replace body
                     data=hook_data,
                     user_api_key_dict=user_api_key_dict,
@@ -2566,7 +2574,7 @@ async def pass_through_request(
                     logging_obj,
                     modified_response_payload,
                     post_call_guardrail_data,
-                    post_call_evaluations,
+                    observed_evaluations,
                 )
             await proxy_logging_obj.post_call_failure_hook(
                 user_api_key_dict=user_api_key_dict,
@@ -2632,13 +2640,7 @@ async def pass_through_request(
             traceback_str=traceback.format_exc(
                 limit=MAXIMUM_TRACEBACK_LINES_TO_LOG,
             ),
-            guardrail_evaluations=(
-                merge_guardrail_evaluation_copies(
-                    post_call_evaluations, recorded_guardrail_information(request_payload)
-                )
-                if post_call_evaluations
-                else None
-            ),
+            guardrail_evaluations=_observed_failure_evaluations(request_payload, observed_evaluations),
         )
 
         #########################################################

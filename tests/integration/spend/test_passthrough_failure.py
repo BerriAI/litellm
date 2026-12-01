@@ -65,6 +65,7 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
         ("copied-http-post-call", 1),
         ("split-post-call", 2),
         ("raw-pre-call", 1),
+        ("copied-http-pre-call", 1),
         ("copied-raw-pre-call", 1),
         ("split-raw-pre-call", 2),
         ("repeated-copied-raw-pre-call", 2),
@@ -92,6 +93,8 @@ class BlockingGuardrail(CustomGuardrail):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         if data["search"] == "rewritten-pre-call":
             assert data["metadata"]["rewritten"]
+        if data["search"] == "copied-http-pre-call":
+            self.block_copied_request_with_http_error(data)
         if data["search"] == "split-raw-pre-call":
             copy = {**data, "metadata": deepcopy(data["metadata"])}
             self.record_block(data)
@@ -104,8 +107,7 @@ class BlockingGuardrail(CustomGuardrail):
         if data["search"] == "copied-post-call":
             data = {**data, "metadata": deepcopy(data["metadata"])}
         if data["search"] == "copied-http-post-call":
-            self.record_block({**data, "metadata": deepcopy(data["metadata"])})
-            raise HTTPException(status_code=400, detail="Response blocked by policy.")
+            self.block_copied_request_with_http_error(data)
         if data["search"] == "split-post-call":
             copy = {**data, "metadata": deepcopy(data["metadata"])}
             self.record_block(data)
@@ -118,6 +120,10 @@ class BlockingGuardrail(CustomGuardrail):
             request_data=data,
             guardrail_status="guardrail_intervened",
         )
+
+    def block_copied_request_with_http_error(self, data):
+        self.record_block({**data, "metadata": deepcopy(data["metadata"])})
+        raise HTTPException(status_code=400, detail="Response blocked by policy.")
 
     def block(self, data):
         for _ in range(2 if data["search"] == "repeated-copied-raw-pre-call" else 1):
@@ -174,7 +180,7 @@ class BlockingGuardrail(CustomGuardrail):
         )
         with owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.PRIVATE) as candidate:
             response: Final = candidate.request("POST", "/moderated-search", {"search": scenario})
-            assert response.status_code == (400 if scenario == "copied-http-post-call" else 200), response.text
+            assert response.status_code == (400 if scenario.startswith("copied-http-") else 200), response.text
             assert "Response blocked by policy." in response.text, response.text
             today: Final = datetime.now(timezone.utc).date()
             window: Final = {
