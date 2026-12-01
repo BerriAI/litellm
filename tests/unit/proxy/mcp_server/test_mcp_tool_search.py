@@ -41,6 +41,7 @@ from litellm.proxy.mcp_server.tool_search import (
     get_virtual_tool_definitions,
     handle_mcp_tool_search,
     rank_mcp_tools,
+    resolved_mcp_tool_search_settings,
     search_mcp_tools,
     search_tools,
 )
@@ -1473,3 +1474,88 @@ async def test_cold_concurrent_schema_validation_accepts_valid_arguments() -> No
             os.sched_setaffinity(0, original_affinity)
 
 
+
+
+# --- resolved_mcp_tool_search_settings ---
+
+
+def _base() -> MCPToolSearchSettings:
+    return MCPToolSearchSettings(embedding_model="text-embed-global", top_k=10, similarity_threshold=0.5)
+
+
+def _user(key_perm: LiteLLM_ObjectPermissionTable | None, team_perm: LiteLLM_ObjectPermissionTable | None) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key="test",
+        object_permission=key_perm,
+        team_object_permission=team_perm,
+    )
+
+
+def test_resolved_settings_no_overrides_returns_base() -> None:
+    result = resolved_mcp_tool_search_settings(_user(None, None), _base())
+    assert result.embedding_model == "text-embed-global"
+
+
+def test_resolved_settings_key_ranking_keyword_forces_no_embedding() -> None:
+    key_perm = LiteLLM_ObjectPermissionTable(
+        object_permission_id="kp1",
+        mcp_tool_search_ranking="keyword",
+        mcp_tool_search_embedding_model="text-embed-key",
+    )
+    result = resolved_mcp_tool_search_settings(_user(key_perm, None), _base())
+    assert result.embedding_model is None, "keyword ranking must disable embedding even when embedding_model is set"
+
+
+def test_resolved_settings_key_ranking_embedding_uses_key_model() -> None:
+    key_perm = LiteLLM_ObjectPermissionTable(
+        object_permission_id="kp2",
+        mcp_tool_search_ranking="embedding",
+        mcp_tool_search_embedding_model="text-embed-key",
+    )
+    result = resolved_mcp_tool_search_settings(_user(key_perm, None), _base())
+    assert result.embedding_model == "text-embed-key"
+
+
+def test_resolved_settings_team_ranking_keyword_forces_no_embedding() -> None:
+    team_perm = LiteLLM_ObjectPermissionTable(
+        object_permission_id="tp1",
+        mcp_tool_search_ranking="keyword",
+    )
+    result = resolved_mcp_tool_search_settings(_user(None, team_perm), _base())
+    assert result.embedding_model is None
+
+
+def test_resolved_settings_key_model_overrides_team_model() -> None:
+    key_perm = LiteLLM_ObjectPermissionTable(
+        object_permission_id="kp3",
+        mcp_tool_search_embedding_model="text-embed-key",
+    )
+    team_perm = LiteLLM_ObjectPermissionTable(
+        object_permission_id="tp2",
+        mcp_tool_search_embedding_model="text-embed-team",
+    )
+    result = resolved_mcp_tool_search_settings(_user(key_perm, team_perm), _base())
+    assert result.embedding_model == "text-embed-key"
+
+
+def test_resolved_settings_team_model_used_when_no_key_model() -> None:
+    team_perm = LiteLLM_ObjectPermissionTable(
+        object_permission_id="tp3",
+        mcp_tool_search_embedding_model="text-embed-team",
+    )
+    result = resolved_mcp_tool_search_settings(_user(None, team_perm), _base())
+    assert result.embedding_model == "text-embed-team"
+
+
+def test_resolved_settings_key_ranking_takes_priority_over_team_ranking() -> None:
+    key_perm = LiteLLM_ObjectPermissionTable(
+        object_permission_id="kp4",
+        mcp_tool_search_ranking="embedding",
+        mcp_tool_search_embedding_model="text-embed-key",
+    )
+    team_perm = LiteLLM_ObjectPermissionTable(
+        object_permission_id="tp4",
+        mcp_tool_search_ranking="keyword",
+    )
+    result = resolved_mcp_tool_search_settings(_user(key_perm, team_perm), _base())
+    assert result.embedding_model == "text-embed-key", "key ranking wins over team ranking"

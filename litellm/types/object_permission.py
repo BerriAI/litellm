@@ -25,5 +25,7 @@ class ObjectPermissionDict(TypedDict, total=False):
     models: list[str] | None
     search_tools: list[str] | None
     mcp_tool_search_enabled: bool | None
+    mcp_tool_search_ranking: str | None
+    mcp_tool_search_embedding_model: str | None
     skills: ReadOnly[list[str] | None]
     apps: ReadOnly[Sequence[str] | None]
