@@ -64,7 +64,12 @@ def per_call_model_info(
         "supported_openai_params": None,
     }
     row: Final = _catalog_row(model, custom_llm_provider) or unmapped
-    withdrawn: Final = frozenset(stored) - frozenset(registered) if isinstance(stored, dict) and registered else ()
+    withdrawn: Final[frozenset[str]] = (
+        frozenset(stored)  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
+        - frozenset(registered)
+        if isinstance(stored, dict) and registered
+        else frozenset()
+    )
     catalog: Final = (
         {
             **row,
