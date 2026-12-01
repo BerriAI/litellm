@@ -90,6 +90,7 @@ fn view(ns: Namespace, setting: &SettingView) -> Response {
     resp
 }
 
+#[utoipa::path(get, path = "/admin/v1/settings/{namespace}", tag = "settings", params(("namespace" = String, Path, description = "pricing, routing-defaults, request-logging, websearch-interception, observability, release-check, ui-settings, hub")), responses((status = 200, body = crate::admin::openapi::SettingReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn read<Au: AdminAuthority, S: SettingsFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
@@ -125,6 +126,7 @@ async fn put_value<Au: AdminAuthority, S: SettingsFlows>(
     Ok(view(ns, &stored))
 }
 
+#[utoipa::path(put, path = "/admin/v1/settings/{namespace}", tag = "settings", request_body = Object, params(("namespace" = String, Path), ("If-Match" = Option<String>, Header)), responses((status = 200, body = crate::admin::openapi::SettingReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 409, body = crate::admin::openapi::ErrorEnvelope), (status = 428, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn write<Au: AdminAuthority, S: SettingsFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
@@ -161,6 +163,7 @@ async fn upload<Au: AdminAuthority, S: SettingsFlows>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+#[utoipa::path(put, path = "/admin/v1/ui-settings/logo", tag = "settings", request_body(content = Vec<u8>, content_type = "application/octet-stream"), responses((status = 204, description = "Stored"), (status = 413, body = crate::admin::openapi::ErrorEnvelope), (status = 415, description = "Not a bitmap", body = crate::admin::openapi::ErrorEnvelope), (status = 403, description = "forbidden or license_required", body = crate::admin::openapi::ErrorEnvelope)))]
 async fn upload_logo<Au: AdminAuthority, S: SettingsFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
@@ -169,6 +172,7 @@ async fn upload_logo<Au: AdminAuthority, S: SettingsFlows>(
     upload(st, caller, AssetKind::Logo, req).await
 }
 
+#[utoipa::path(put, path = "/admin/v1/ui-settings/favicon", tag = "settings", request_body(content = Vec<u8>, content_type = "application/octet-stream"), responses((status = 204, description = "Stored"), (status = 413, body = crate::admin::openapi::ErrorEnvelope), (status = 415, body = crate::admin::openapi::ErrorEnvelope), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn upload_favicon<Au: AdminAuthority, S: SettingsFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
@@ -213,10 +217,12 @@ async fn public<S: SettingsFlows>(service: &S, kind: AssetKind, headers: &Header
     resp
 }
 
+#[utoipa::path(get, path = "/ui/v1/logo", tag = "console", responses((status = 200, description = "The logo image", content_type = "image/png"), (status = 404, description = "None set")))]
 async fn public_logo<S: SettingsFlows>(State(s): State<Arc<S>>, headers: HeaderMap) -> Response {
     public(s.as_ref(), AssetKind::Logo, &headers).await
 }
 
+#[utoipa::path(get, path = "/ui/v1/favicon", tag = "console", responses((status = 200, description = "The favicon image", content_type = "image/png"), (status = 404, description = "None set")))]
 async fn public_favicon<S: SettingsFlows>(State(s): State<Arc<S>>, headers: HeaderMap) -> Response {
     public(s.as_ref(), AssetKind::Favicon, &headers).await
 }

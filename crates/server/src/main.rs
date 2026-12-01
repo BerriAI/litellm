@@ -31,6 +31,16 @@ fn main() -> ExitCode {
             println!("{SCHEMA_SHA256}");
             ExitCode::SUCCESS
         }
+        Some(Command::Openapi) => match litellm_api_http::admin::openapi::admin_document() {
+            Ok(document) => {
+                print!("{document}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("cannot render the OpenAPI document: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Some(Command::CheckConfig { file, seed }) => startup::check_config(&file, seed.as_deref()),
         None => match tokio::runtime::Builder::new_multi_thread()
             .enable_all()

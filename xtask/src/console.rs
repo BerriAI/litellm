@@ -403,3 +403,37 @@ pub fn build(dir: &Path) -> Result<(), XtaskError> {
     npm(dir, &["ci", "--ignore-scripts", "--no-audit", "--no-fund"])?;
     npm(dir, &["run", "build"])
 }
+
+/// The console's committed OpenAPI document of the management API.
+pub const ADMIN_OPENAPI: &str = "openapi/admin.json";
+
+/// `xtask openapi`: asks the built server binary for the management API document and writes it
+/// to `console/openapi/admin.json`; with `check` it only compares and fails when the committed
+/// file differs. `server` is the `litellm-server` executable.
+pub fn openapi(dir: &Path, server: &Path, check: bool) -> Result<(), XtaskError> {
+    let output = Command::new(server).arg("openapi").output()?;
+    if !output.status.success() {
+        return Err(XtaskError::Command {
+            program: "litellm-server",
+            status: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    let fresh = String::from_utf8(output.stdout)?;
+    let target = dir.join(ADMIN_OPENAPI);
+    if check {
+        let committed = std::fs::read_to_string(&target)?;
+        if committed == fresh {
+            return Ok(());
+        }
+        return Err(XtaskError::Release(format!(
+            "{} is stale: run `xtask openapi`",
+            target.display()
+        )));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&target, fresh)?;
+    Ok(())
+}

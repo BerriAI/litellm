@@ -43,14 +43,14 @@ where
         })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct Owner {
     user_id: Option<String>,
     service_account_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct CreateBody {
     team_id: String,
@@ -74,12 +74,15 @@ struct CreateBody {
     #[serde(default)]
     default_tags: Vec<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     limit_policy: Option<LimitPolicy>,
     #[serde(default)]
+    #[schema(value_type = Option<String>, format = DateTime)]
     expires_at: Option<Timestamp>,
     #[serde(default)]
     rotation_interval_seconds: Option<u64>,
     #[serde(default)]
+    #[schema(value_type = Option<Vec<String>>)]
     allowed_cidrs: Option<Vec<IpNet>>,
     #[serde(default)]
     allowed_routes: Option<Vec<String>>,
@@ -153,6 +156,7 @@ fn issued(key: ApiKeyId, secret: &str) -> Response {
     created(&json!({"key_id": key, "secret": secret}))
 }
 
+#[utoipa::path(post, path = "/admin/v1/keys", tag = "keys", request_body = CreateBody, params(("Idempotency-Key" = String, Header, description = "1 to 255 bytes; required")), responses((status = 201, description = "The key; its secret is in this response only", body = crate::admin::openapi::IssuedSecret), (status = 409, description = "secret_already_issued, with the key id", body = crate::admin::openapi::ErrorEnvelope), (status = 422, description = "idempotency_mismatch or validation_failed", body = crate::admin::openapi::ErrorEnvelope), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn create<Au: AdminAuthority, K: KeyFlows>(
     State(st): State<Group<Au, K>>,
     caller: AdminCaller,
@@ -189,6 +193,7 @@ async fn empty_body(req: Request) -> Result<Value, AdminError> {
     }
 }
 
+#[utoipa::path(post, path = "/admin/v1/keys/{id}/rotate", tag = "keys", params(("id" = String, Path), ("Idempotency-Key" = String, Header)), responses((status = 201, description = "The successor key and its secret, once", body = crate::admin::openapi::IssuedSecret), (status = 409, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn rotate<Au: AdminAuthority, K: KeyFlows>(
     State(st): State<Group<Au, K>>,
     caller: AdminCaller,
@@ -203,6 +208,7 @@ async fn rotate<Au: AdminAuthority, K: KeyFlows>(
     Ok(issued(made.key, made.secret.expose()))
 }
 
+#[utoipa::path(post, path = "/admin/v1/keys/{id}/claim", tag = "keys", params(("id" = String, Path), ("Idempotency-Key" = String, Header)), responses((status = 201, description = "The claimed key and its secret, once", body = crate::admin::openapi::IssuedSecret), (status = 409, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn claim<Au: AdminAuthority, K: KeyFlows>(
     State(st): State<Group<Au, K>>,
     caller: AdminCaller,
@@ -217,6 +223,7 @@ async fn claim<Au: AdminAuthority, K: KeyFlows>(
     Ok(issued(made.key, made.secret.expose()))
 }
 
+#[utoipa::path(post, path = "/admin/v1/keys/{id}/revoke", tag = "keys", params(("id" = String, Path)), responses((status = 204, description = "Revoked"), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn revoke<Au: AdminAuthority, K: KeyFlows>(
     State(st): State<Group<Au, K>>,
     caller: AdminCaller,
@@ -226,6 +233,7 @@ async fn revoke<Au: AdminAuthority, K: KeyFlows>(
     Ok(no_content())
 }
 
+#[utoipa::path(post, path = "/admin/v1/keys/{id}/block", tag = "keys", params(("id" = String, Path)), responses((status = 204, description = "Blocked"), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn block<Au: AdminAuthority, K: KeyFlows>(
     State(st): State<Group<Au, K>>,
     caller: AdminCaller,
@@ -235,6 +243,7 @@ async fn block<Au: AdminAuthority, K: KeyFlows>(
     Ok(no_content())
 }
 
+#[utoipa::path(post, path = "/admin/v1/keys/{id}/unblock", tag = "keys", params(("id" = String, Path)), responses((status = 204, description = "Unblocked"), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn unblock<Au: AdminAuthority, K: KeyFlows>(
     State(st): State<Group<Au, K>>,
     caller: AdminCaller,
@@ -292,6 +301,7 @@ fn key_json(key: &KeyRow) -> Value {
     })
 }
 
+#[utoipa::path(get, path = "/admin/v1/keys", tag = "keys", params(("q" = Option<String>, Query), ("state" = Option<String>, Query, description = "deleted"), ("owner" = Option<String>, Query, description = "me"), ("project_id" = Option<String>, Query), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::KeyPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn list<Au: AdminAuthority, V: KeyViewFlows>(
     State(st): State<Group<Au, V>>,
     caller: AdminCaller,
@@ -337,6 +347,7 @@ async fn list<Au: AdminAuthority, V: KeyViewFlows>(
     })))
 }
 
+#[utoipa::path(get, path = "/admin/v1/keys/{id}", tag = "keys", params(("id" = String, Path)), responses((status = 200, description = "The key; ETag is its version", body = crate::admin::openapi::KeyView), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn read<Au: AdminAuthority, V: KeyViewFlows>(
     State(st): State<Group<Au, V>>,
     caller: AdminCaller,
@@ -350,7 +361,7 @@ async fn read<Au: AdminAuthority, V: KeyViewFlows>(
     Ok(resp)
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct PatchBody {
     name: Option<String>,
@@ -376,6 +387,7 @@ impl From<PatchBody> for KeyPatch {
     }
 }
 
+#[utoipa::path(patch, path = "/admin/v1/keys/{id}", tag = "keys", request_body = PatchBody, params(("id" = String, Path), ("If-Match" = String, Header, description = "the quoted version last read")), responses((status = 200, body = crate::admin::openapi::VersionReply), (status = 409, description = "version_conflict", body = crate::admin::openapi::ErrorEnvelope), (status = 428, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn update<Au: AdminAuthority, V: KeyViewFlows>(
     State(st): State<Group<Au, V>>,
     caller: AdminCaller,
@@ -397,7 +409,7 @@ async fn update<Au: AdminAuthority, V: KeyViewFlows>(
     Ok(resp)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct BulkItem {
     id: String,
@@ -406,7 +418,7 @@ struct BulkItem {
     patch: PatchBody,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct BulkBody {
     items: Vec<BulkItem>,
@@ -417,6 +429,7 @@ const BULK_MAX: usize = 100;
 /// Edits up to 100 keys, each in its own transaction at the version the caller read: one that
 /// fails does not stop the rest, and a retry of the same request finds every applied item at a
 /// newer version and refuses it, so it cannot apply twice. The reply lists each item's result.
+#[utoipa::path(post, path = "/admin/v1/keys/bulk-update", tag = "keys", request_body = BulkBody, params(("Idempotency-Key" = String, Header)), responses((status = 200, description = "One result per item; a replay returns the original", body = crate::admin::openapi::BulkReply), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn bulk_update<Au: AdminAuthority, V: KeyViewFlows>(
     State(st): State<Group<Au, V>>,
     caller: AdminCaller,

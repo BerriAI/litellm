@@ -60,6 +60,7 @@ pub fn router<U: UiConfigSource>(source: Arc<U>) -> Router {
         .with_state(source)
 }
 
+#[utoipa::path(get, path = "/ui/v1/config", tag = "console", responses((status = 200, description = "The public view the login page needs", body = crate::admin::openapi::UiConfigReply), (status = 503, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn config<U: UiConfigSource>(State(source): State<Arc<U>>) -> Response {
     let Ok(view) = source.view().await else {
         return json_reply(

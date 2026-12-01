@@ -20,6 +20,7 @@ pub mod invitations;
 pub mod keys;
 pub mod mcp_settings;
 pub mod mcp_stdio;
+pub mod openapi;
 pub mod license;
 pub mod me;
 pub mod policies;

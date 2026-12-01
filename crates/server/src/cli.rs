@@ -30,6 +30,8 @@ pub(crate) enum Command {
     },
     /// Prints the hash of the database schema this binary was built for.
     SchemaHash,
+    /// Prints the OpenAPI document of the management API (`xtask openapi` writes it for the console).
+    Openapi,
 }
 
 fn parse_role(raw: &str) -> Result<Role, String> {

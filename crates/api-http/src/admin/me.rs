@@ -55,6 +55,7 @@ fn caller_kind(caller: &Caller) -> &'static str {
     }
 }
 
+#[utoipa::path(get, path = "/admin/v1/me", tag = "me", responses((status = 200, body = crate::admin::openapi::MeReply), (status = 401, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn me<Au: AdminAuthority, Lo: LocalFlows>(
     State(_): State<Group<Au, Lo>>,
     caller: AdminCaller,
@@ -157,12 +158,13 @@ where
         })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct PlaygroundKeyBody {
     team_id: String,
 }
 
+#[utoipa::path(post, path = "/admin/v1/me/playground-keys", tag = "me", request_body = PlaygroundKeyBody, responses((status = 201, description = "A one-hour key with scopes inference and mcp; no-store", body = crate::admin::openapi::PlaygroundKeyReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn playground_key<Au: AdminAuthority, P: PlaygroundFlows>(
     State(st): State<Group<Au, P>>,
     caller: AdminCaller,
