@@ -622,6 +622,22 @@ def test_bedrock_converse_drops_a_non_object_extra_body_under_drop_params() -> N
     assert _converse_body_sent(extra_body="not an object", drop_params=True) == _converse_body_sent(drop_params=True)
 
 
+@pytest.mark.parametrize("drop_params", [True, "true"])
+def test_bedrock_converse_transform_request_drops_a_non_object_extra_body_under_drop_params(
+    drop_params: object,
+) -> None:
+    def request(optional_params: dict[str, object]) -> Mapping[str, object]:
+        return AmazonConverseConfig().transform_request(
+            "global.openai.gpt-6.1-sol",
+            [{"role": "user", "content": "Weather in Paris?"}],
+            optional_params,
+            {"drop_params": drop_params},
+            {},
+        )
+
+    assert request({"extra_body": "not an object"}) == request({})
+
+
 def test_bedrock_converse_rejects_a_non_object_extra_body_without_drop_params() -> None:
     with pytest.raises(litellm.BadRequestError, match="extra_body must be a JSON object"):
         _converse_body_sent(extra_body="not an object")
@@ -651,6 +667,18 @@ def test_bedrock_converse_rejects_malformed_tools_or_config_blocks_before_callin
 
 def test_bedrock_converse_treats_null_extra_body_tools_as_no_tools() -> None:
     assert _converse_body_sent(extra_body={"tools": None}) == _converse_body_sent()
+
+
+@pytest.mark.parametrize("neutralizes_orphaned_tool_blocks", [True, False])
+def test_bedrock_converse_null_extra_body_tools_get_the_orphaned_tool_block_handling_of_no_tools(
+    neutralizes_orphaned_tool_blocks: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    monkeypatch.setattr(litellm, "bedrock_neutralize_orphaned_tool_blocks", neutralizes_orphaned_tool_blocks)
+
+    assert _converse_body_sent(messages=_TOOL_FOLLOW_UP, extra_body={"tools": None}) == _converse_body_sent(
+        messages=_TOOL_FOLLOW_UP
+    )
 
 
 def test_bedrock_converse_extra_body_tools_keep_the_response_format_tool_like_top_level_tools() -> None:

@@ -560,7 +560,7 @@ class AmazonConverseConfig(BaseConfig):
                 messages, optional_params, guards_tool_results=guards_tool_results
             )
 
-        if "tools" in optional_params or not has_tool_call_blocks(messages):
+        if optional_params.get("tools") is not None or not has_tool_call_blocks(messages):
             return messages
 
         if litellm.modify_params:
@@ -2564,9 +2564,7 @@ class AmazonConverseConfig(BaseConfig):
         litellm_params: Mapping[str, object],
     ) -> dict[str, object]:  # mutable-ok: the tool block and thinking checks edit the params they are given
         request_params: Final = dict(
-            _with_extra_body_fields(
-                optional_params, drops_unsupported_params(litellm_params.get("drop_params") is True)
-            )
+            _with_extra_body_fields(optional_params, drops_unsupported_params(litellm_params.get("drop_params")))
         )
         optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, None)
         return request_params
