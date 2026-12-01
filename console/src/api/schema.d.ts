@@ -2519,6 +2519,493 @@ export interface paths {
         patch: operations["patch_admin_v1_limit_policy_templates_id"];
         trace?: never;
     };
+    "/admin/v1/mcp-catalog/discover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-catalog: discover */
+        get: operations["get_admin_v1_mcp_catalog_discover"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-catalog/openapi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-catalog: openapi */
+        get: operations["get_admin_v1_mcp_catalog_openapi"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-grants: list grants */
+        get: operations["get_admin_v1_mcp_grants"];
+        put?: never;
+        /** mcp-grants: create grant */
+        post: operations["post_admin_v1_mcp_grants"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-grants/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** mcp-grants: remove grant */
+        delete: operations["delete_admin_v1_mcp_grants_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-openapi-specs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-openapi-specs: list specs */
+        get: operations["get_admin_v1_mcp_openapi_specs"];
+        put?: never;
+        /** mcp-openapi-specs: create spec */
+        post: operations["post_admin_v1_mcp_openapi_specs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-openapi-specs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-openapi-specs: read spec */
+        get: operations["get_admin_v1_mcp_openapi_specs_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-openapi-specs/{id}/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-openapi-specs: refresh spec */
+        post: operations["post_admin_v1_mcp_openapi_specs_id_refresh"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-openapi-specs/{id}/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-openapi-specs: preview spec */
+        get: operations["get_admin_v1_mcp_openapi_specs_id_tools"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-permissions/{subject_kind}/{subject_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-permissions: read permissions */
+        get: operations["get_admin_v1_mcp_permissions_subject_kind_subject_id"];
+        /** mcp-permissions: put permissions */
+        put: operations["put_admin_v1_mcp_permissions_subject_kind_subject_id"];
+        post?: never;
+        /** mcp-permissions: remove permissions */
+        delete: operations["delete_admin_v1_mcp_permissions_subject_kind_subject_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-server-drafts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: create draft */
+        post: operations["post_admin_v1_mcp_server_drafts"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-server-drafts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-servers: read draft */
+        get: operations["get_admin_v1_mcp_server_drafts_id"];
+        put?: never;
+        post?: never;
+        /** mcp-servers: discard draft */
+        delete: operations["delete_admin_v1_mcp_server_drafts_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-server-drafts/{id}/oauth/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: authorize draft */
+        post: operations["post_admin_v1_mcp_server_drafts_id_oauth_authorize"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-server-drafts/{id}/oauth/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: register draft client */
+        post: operations["post_admin_v1_mcp_server_drafts_id_oauth_register"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-server-drafts/{id}/save": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: save draft */
+        post: operations["post_admin_v1_mcp_server_drafts_id_save"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-server-submissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: submit */
+        post: operations["post_admin_v1_mcp_server_submissions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-server-submissions/{id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: approve */
+        post: operations["post_admin_v1_mcp_server_submissions_id_approve"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-server-submissions/{id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: reject */
+        post: operations["post_admin_v1_mcp_server_submissions_id_reject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-servers: list */
+        get: operations["get_admin_v1_mcp_servers"];
+        put?: never;
+        /** mcp-servers: create server */
+        post: operations["post_admin_v1_mcp_servers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-servers: read */
+        get: operations["get_admin_v1_mcp_servers_id"];
+        /** mcp-servers: update */
+        put: operations["put_admin_v1_mcp_servers_id"];
+        post?: never;
+        /** mcp-servers: remove */
+        delete: operations["delete_admin_v1_mcp_servers_id"];
+        options?: never;
+        head?: never;
+        /** mcp-servers: patch server */
+        patch: operations["patch_admin_v1_mcp_servers_id"];
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers/{id}/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-servers: health */
+        get: operations["get_admin_v1_mcp_servers_id_health"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers/{id}/pin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: pin */
+        post: operations["post_admin_v1_mcp_servers_id_pin"];
+        /** mcp-servers: unpin */
+        delete: operations["delete_admin_v1_mcp_servers_id_pin"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers/{id}/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-servers: tools */
+        get: operations["get_admin_v1_mcp_servers_id_tools"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers/{id}/user-credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-me: list user credentials */
+        get: operations["get_admin_v1_mcp_servers_id_user_credentials"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers/{id}/user-credentials/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** mcp-me: revoke user credentials */
+        delete: operations["delete_admin_v1_mcp_servers_id_user_credentials_user_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers:import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: import */
+        post: operations["post_admin_v1_mcp_servers_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers:test-connection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: test connection */
+        post: operations["post_admin_v1_mcp_servers_test_connection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-servers:test-list-tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** mcp-servers: test list tools */
+        post: operations["post_admin_v1_mcp_servers_test_list_tools"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-sessions: list */
+        get: operations["get_admin_v1_mcp_sessions"];
+        put?: never;
+        post?: never;
+        /** mcp-sessions: terminate */
+        delete: operations["delete_admin_v1_mcp_sessions"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/mcp-settings/semantic-filter": {
         parameters: {
             query?: never;
@@ -2530,6 +3017,24 @@ export interface paths {
         get: operations["get_admin_v1_mcp_settings_semantic_filter"];
         /** mcp-settings: write platform */
         put: operations["put_admin_v1_mcp_settings_semantic_filter"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-settings/{section}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-settings: read section */
+        get: operations["get_admin_v1_mcp_settings_section"];
+        /** mcp-settings: write section */
+        put: operations["put_admin_v1_mcp_settings_section"];
         post?: never;
         delete?: never;
         options?: never;
@@ -2589,6 +3094,79 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/mcp-tool-prices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-tool-prices: list prices */
+        get: operations["get_admin_v1_mcp_tool_prices"];
+        /** mcp-tool-prices: put price */
+        put: operations["put_admin_v1_mcp_tool_prices"];
+        post?: never;
+        /** mcp-tool-prices: remove price */
+        delete: operations["delete_admin_v1_mcp_tool_prices"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** tools: mcp tools */
+        get: operations["get_admin_v1_mcp_tools"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-toolsets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-toolsets: list */
+        get: operations["get_admin_v1_mcp_toolsets"];
+        put?: never;
+        /** mcp-toolsets: create toolset */
+        post: operations["post_admin_v1_mcp_toolsets"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp-toolsets/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-toolsets: read */
+        get: operations["get_admin_v1_mcp_toolsets_id"];
+        /** mcp-toolsets: replace */
+        put: operations["put_admin_v1_mcp_toolsets_id"];
+        post?: never;
+        /** mcp-toolsets: remove */
+        delete: operations["delete_admin_v1_mcp_toolsets_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/me": {
         parameters: {
             query?: never;
@@ -2616,6 +3194,128 @@ export interface paths {
         put?: never;
         /** me: accept invitation */
         post: operations["post_admin_v1_me_invitations_accept"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/me/mcp-credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-me: own credentials */
+        get: operations["get_admin_v1_me_mcp_credentials"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/me/mcp-servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-me: visible servers */
+        get: operations["get_admin_v1_me_mcp_servers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/me/mcp-servers/{id}/credential": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** mcp-me: store key */
+        put: operations["put_admin_v1_me_mcp_servers_id_credential"];
+        post?: never;
+        /** mcp-me: remove key */
+        delete: operations["delete_admin_v1_me_mcp_servers_id_credential"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/me/mcp-servers/{id}/oauth-credential": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** mcp-me: remove authorization */
+        delete: operations["delete_admin_v1_me_mcp_servers_id_oauth_credential"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/me/mcp-servers/{id}/oauth-credential/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-me: authorization status */
+        get: operations["get_admin_v1_me_mcp_servers_id_oauth_credential_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/me/mcp-servers/{id}/variables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-me: variables */
+        get: operations["get_admin_v1_me_mcp_servers_id_variables"];
+        /** mcp-me: store variables */
+        put: operations["put_admin_v1_me_mcp_servers_id_variables"];
+        post?: never;
+        /** mcp-me: clear variables */
+        delete: operations["delete_admin_v1_me_mcp_servers_id_variables"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/me/mcp-variables/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-me: variable status */
+        get: operations["get_admin_v1_me_mcp_variables_status"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2916,6 +3616,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/network/client-ip": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** network: client ip */
+        get: operations["get_admin_v1_network_client_ip"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/org-email-domains": {
         parameters: {
             query?: never;
@@ -3068,6 +3785,24 @@ export interface paths {
         get: operations["get_admin_v1_organizations_id_mcp_settings_semantic_filter"];
         /** organizations: write org */
         put: operations["put_admin_v1_organizations_id_mcp_settings_semantic_filter"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/organizations/{id}/mcp-settings/{section}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** mcp-settings: read org section */
+        get: operations["get_admin_v1_organizations_id_mcp_settings_section"];
+        /** mcp-settings: write org section */
+        put: operations["put_admin_v1_organizations_id_mcp_settings_section"];
         post?: never;
         delete?: never;
         options?: never;
@@ -4790,6 +5525,144 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** tools: list */
+        get: operations["get_admin_v1_tools"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/tools/policy-options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** tools: policy options */
+        get: operations["get_admin_v1_tools_policy_options"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/tools/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** tools: read */
+        get: operations["get_admin_v1_tools_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/tools/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** tools: logs */
+        get: operations["get_admin_v1_tools_id_logs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/tools/{id}/overrides": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** tools: list overrides */
+        get: operations["get_admin_v1_tools_id_overrides"];
+        put?: never;
+        /** tools: put override */
+        post: operations["post_admin_v1_tools_id_overrides"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/tools/{id}/overrides/{override_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** tools: remove override */
+        delete: operations["delete_admin_v1_tools_id_overrides_override_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/tools/{id}/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** tools: read policy */
+        get: operations["get_admin_v1_tools_id_policy"];
+        /** tools: set policy */
+        put: operations["put_admin_v1_tools_id_policy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/tools/{id}/spend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** tools: spend */
+        get: operations["get_admin_v1_tools_id_spend"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/ui-settings": {
         parameters: {
             query?: never;
@@ -5514,6 +6387,15 @@ export interface components {
         ClaimBody: {
             domain: string;
             org_id: string;
+        };
+        /**
+         * @description The client address the gateway resolved for the request, whether it lies in the configured
+         *     internal ranges, and whether the peer is a trusted proxy.
+         */
+        ClientIpReply: {
+            client_ip: string;
+            internal: boolean;
+            trusted_peer: boolean;
         };
         /** @description A built-in file: its `content` is a JSON document in text form. */
         ContentFilterFileReply: {
@@ -6677,6 +7559,462 @@ export interface components {
             matched_via: string;
             policy: string;
         };
+        /** @description Whether the user has authorized an OAuth server, and the credential's metadata. */
+        McpAuthorizationStatus: {
+            authorized: boolean;
+            credential?: components["schemas"]["McpCredentialInfoView"] | null;
+        };
+        /** @description A tool of a server that is blocked. */
+        McpBlockedTool: {
+            server: string;
+            tool: string;
+        };
+        /** @description An entry of the built-in MCP server catalog. */
+        McpCatalogEntryView: {
+            auth: string;
+            category: string;
+            description: string;
+            homepage: string;
+            id: string;
+            title: string;
+            transport: string;
+            url: string;
+        };
+        McpCatalogList: {
+            items: components["schemas"]["McpCatalogEntryView"][];
+        };
+        /**
+         * @description The result of a connection test: `tool_count` when the upstream answered, `error_class` (never
+         *     the upstream's text) when it did not.
+         */
+        McpConnectionTestReply: {
+            error_class?: string | null;
+            ok: boolean;
+            /** Format: int64 */
+            tool_count?: number | null;
+        };
+        /** @description What a stored credential is, never what it holds: `kind` is `api_key` or `oauth`. */
+        McpCredentialInfoView: {
+            expires_at?: string | null;
+            kind: string;
+            scopes: string[];
+            updated_at: string;
+        };
+        /** @description The reviewer's note on an approval or a rejection. */
+        McpDecisionBody: {
+            /** @default null */
+            notes: string | null;
+        };
+        /**
+         * @description The parameters of a draft's authorization: an optional `client_id` (otherwise the registered
+         *     one), the scopes, and the console path the browser returns to.
+         */
+        McpDraftAuthorizeBody: {
+            client_id?: string | null;
+            return_to: string;
+            scopes?: string[];
+        };
+        /** @description Where the browser goes to authorize a draft. */
+        McpDraftAuthorizeReply: {
+            authorization_url: string;
+        };
+        /** @description What a draft's creator says about the client to register (RFC 7591 members). */
+        McpDraftClientBody: {
+            application_type?: string | null;
+            client_name?: string | null;
+            token_endpoint_auth_method?: string | null;
+        };
+        /** @description The registered client as the creator sees it: never the secret. */
+        McpDraftClientView: {
+            client_id: string;
+            has_client_secret: boolean;
+            issuer: string;
+            redirect_uris: string[];
+            token_endpoint_auth_method?: string | null;
+        };
+        /** @description A draft's creation: its id and how long it lives. */
+        McpDraftCreated: {
+            /** Format: int64 */
+            expires_in_secs: number;
+            id: string;
+        };
+        /** @description The client a draft's OAuth relay registered or was given. */
+        McpDraftOAuthClientView: {
+            client_id: string;
+            issuer: string;
+            redirect_uris: string[];
+        };
+        /**
+         * @description A draft as its creator sees it: the server body with the values of its static headers reduced
+         *     to their names, the OAuth client and whether a token is parked; never the token.
+         */
+        McpDraftView: {
+            has_oauth_token: boolean;
+            id: string;
+            oauth_client?: components["schemas"]["McpDraftOAuthClientView"] | null;
+            server: Record<string, never>;
+        };
+        /** @description The resource and grantee a grant body names; each side names exactly one. */
+        McpGrantBody: {
+            access_group_id?: string | null;
+            mcp_server_id?: string | null;
+            mcp_toolset_id?: string | null;
+            org_id?: string | null;
+            project_id?: string | null;
+            team_id?: string | null;
+        };
+        /**
+         * @description What a grant names on either side: `kind` is `mcp_server`, `mcp_toolset` or `access_group` for
+         *     a resource, `org`, `team` or `project` for a grantee.
+         */
+        McpGrantTargetView: {
+            id: string;
+            kind: string;
+        };
+        /** @description A grant of an MCP server, toolset or access group to an organization, team or project. */
+        McpGrantView: {
+            grantee: components["schemas"]["McpGrantTargetView"];
+            grantee_org: string;
+            id: string;
+            resource: components["schemas"]["McpGrantTargetView"];
+            resource_owner?: string | null;
+        };
+        McpGrantViewPage: {
+            items: components["schemas"]["McpGrantView"][];
+            next_cursor: string | null;
+        };
+        /** @description The health of a server: `status`, the class of the last failure and when it was checked. */
+        McpHealthView: {
+            checked_at?: string | null;
+            error_class?: string | null;
+            status: string;
+        };
+        /** @description The servers of an import, written all or none. */
+        McpImportBody: {
+            servers: components["schemas"]["McpServerBody"][];
+        };
+        /**
+         * @description Why one server of an import was not written: `forbidden`, `invalid_server` (with `reason`),
+         *     `name_taken`, `short_prefix_taken`, `not_applied` or `unavailable`.
+         */
+        McpImportError: {
+            code: string;
+            reason?: string | null;
+        };
+        /**
+         * @description The per-item results of an import; `committed` is false when nothing was written (the reply
+         *     then answers `422`).
+         */
+        McpImportReply: {
+            committed: boolean;
+            results: components["schemas"]["McpImportResult"][];
+        };
+        /** @description The outcome of one server of an import: `created` with its `id`, or `failed` with its `error`. */
+        McpImportResult: {
+            error?: components["schemas"]["McpImportError"] | null;
+            id?: string | null;
+            /** Format: int64 */
+            index: number;
+            status: string;
+        };
+        /** @description The body that stores a user's own key for a BYOK server; write-only. */
+        McpKeyBody: {
+            key: string;
+        };
+        /** @description Whether the server shows in the public catalog. */
+        McpListingBody: {
+            public_listing: boolean;
+        };
+        McpMissingVariablesList: {
+            items: components["schemas"]["McpMissingVariablesView"][];
+        };
+        /** @description The variables of a server the user has not set. */
+        McpMissingVariablesView: {
+            missing: string[];
+            server_id: string;
+        };
+        /** @description A spec to store: exactly one of `url` (fetched now and on refresh) and `content` (inline). */
+        McpOpenapiSpecBody: {
+            content?: string | null;
+            name: string;
+            owner_org?: string | null;
+            url?: string | null;
+        };
+        /** @description The specs a caller may see. */
+        McpOpenapiSpecList: {
+            items: components["schemas"]["McpOpenapiSpecView"][];
+        };
+        /** @description A stored OpenAPI spec of an OpenAPI-backed server, without its text. */
+        McpOpenapiSpecView: {
+            content_sha256: string;
+            fetched_at?: string | null;
+            id: string;
+            name: string;
+            owner_org?: string | null;
+            source_url?: string | null;
+            /** Format: int64 */
+            version: number;
+        };
+        /** @description The tools a spec would give a server. */
+        McpOpenapiToolList: {
+            tools: components["schemas"]["McpToolDefView"][];
+        };
+        McpOwnServerList: {
+            items: components["schemas"]["McpOwnServerView"][];
+        };
+        /**
+         * @description One server of the user's own credential view: how it authenticates the user (`byok`, `oauth`
+         *     or `none`), the credential if the user has one, and the user variables still unset.
+         */
+        McpOwnServerView: {
+            auth: string;
+            credential?: components["schemas"]["McpCredentialInfoView"] | null;
+            missing_variables: string[];
+            name: string;
+            server_id: string;
+        };
+        /**
+         * @description A permission row as written: an absent or null whitelist inherits the layer above. `tool_allow`
+         *     maps a server id to its allowed tool names; `tool_search` is on, off or (absent) inherited.
+         */
+        McpPermissionsBody: {
+            servers?: string[] | null;
+            tool_allow?: {
+                [key: string]: string[];
+            } | null;
+            tool_block?: components["schemas"]["McpBlockedTool"][];
+            tool_search?: boolean | null;
+            toolsets?: string[] | null;
+        };
+        /** @description A permission row as stored; `null` members inherit the layer above. */
+        McpPermissionsView: {
+            servers?: string[] | null;
+            tool_allow?: {
+                [key: string]: string[];
+            } | null;
+            tool_block: components["schemas"]["McpBlockedTool"][];
+            tool_search?: boolean | null;
+            toolsets?: string[] | null;
+            /** Format: int64 */
+            version: number;
+        };
+        /** @description The tools a server is pinned to. */
+        McpPinReply: {
+            pinned: boolean;
+            tools: components["schemas"]["McpToolDefView"][];
+        };
+        /** @description What a test is about: a definition in the body, a draft, or a saved server (exactly one). */
+        McpProbeBody: {
+            draft_id?: string | null;
+            server?: components["schemas"]["McpServerBody"] | null;
+            server_id?: string | null;
+        };
+        /**
+         * @description One section (`tool-search`, `client-allowlist` or `public-catalog`) of the platform document or
+         *     of an organization's: `value` is what is stored (an organization's override, `null` when it has
+         *     none), `effective` what the scope runs under, `version` the version of the whole document to
+         *     send back as `If-Match`. The members of the documents depend on the section.
+         */
+        McpSectionReply: {
+            effective: Record<string, never> | null;
+            value: Record<string, never> | null;
+            /** Format: int64 */
+            version?: number | null;
+        };
+        /**
+         * @description The definition of an MCP server as written. `auth` is the `kind`-tagged authentication document
+         *     of the domain (`none`, `static`, `aws_sigv4`, `oauth2_*`, `byok`, ...), validated on write; a
+         *     secret-named key anywhere in it is refused.
+         */
+        McpServerBody: {
+            alias?: string | null;
+            auth: Record<string, never>;
+            forward_headers?: string[];
+            name: string;
+            network_exposure?: string | null;
+            openapi_spec_id?: string | null;
+            owner_org?: string | null;
+            protocol_version?: string | null;
+            short_prefix?: string | null;
+            static_headers?: {
+                [key: string]: string;
+            };
+            stdio_spec_id?: string | null;
+            transport: string;
+            url?: string | null;
+            visibility?: string | null;
+        };
+        /**
+         * @description The reply of a submission: the pending row's id and its status; the submitter may not be able to
+         *     read the row back.
+         */
+        McpServerSubmitted: {
+            approval_status: string;
+            id: string;
+        };
+        /**
+         * @description A server as listed and shown: the names of its static headers, never their values.
+         *     `public_listing` is there only in the reply of the listing flag's update.
+         */
+        McpServerView: {
+            alias?: string | null;
+            approval_status: string;
+            auth: Record<string, never>;
+            forward_headers: string[];
+            id: string;
+            name: string;
+            network_exposure: string;
+            openapi_spec_id?: string | null;
+            owner_org?: string | null;
+            protocol_version: string;
+            public_listing?: boolean | null;
+            short_prefix?: string | null;
+            static_header_names: string[];
+            stdio_spec_id?: string | null;
+            transport: string;
+            url?: string | null;
+            /** Format: int64 */
+            version: number;
+            visibility: string;
+        };
+        McpServerViewPage: {
+            items: components["schemas"]["McpServerView"][];
+            next_cursor: string | null;
+        };
+        /**
+         * @description A page of the live sessions of an organization with the count of sessions per client name and
+         *     per user.
+         */
+        McpSessionPage: {
+            by_client: {
+                [key: string]: number;
+            };
+            by_user: {
+                [key: string]: number;
+            };
+            items: components["schemas"]["McpSessionView"][];
+            next_cursor?: string | null;
+        };
+        /** @description A live downstream session: only the prefix of its id, who holds it and how idle it is. */
+        McpSessionView: {
+            client_ip: string;
+            client_name?: string | null;
+            client_version?: string | null;
+            /** Format: int64 */
+            idle_seconds: number;
+            /** Format: int32 */
+            in_flight: number;
+            instance_ids: string[];
+            key_alias?: string | null;
+            session_id_prefix: string;
+            team_id?: string | null;
+            user_id?: string | null;
+        };
+        /** @description The sessions a termination ended. */
+        McpSessionsTerminated: {
+            terminated: components["schemas"]["McpSessionView"][];
+        };
+        /** @description A tool of an upstream server: its name, description and JSON Schema of the arguments. */
+        McpToolDefView: {
+            description?: string | null;
+            input_schema: Record<string, never>;
+            name: string;
+        };
+        /** @description What the upstream lists: `tools` when it answered, `error_class` when it did not. */
+        McpToolListReply: {
+            error_class?: string | null;
+            ok: boolean;
+            tools?: components["schemas"]["McpToolDefView"][] | null;
+        };
+        /** @description The price of one call of a tool (`*` names every tool of the server without its own price). */
+        McpToolPriceBody: {
+            server_id: string;
+            tool: string;
+            /** @description The price of one call as a decimal string, so no precision is lost. */
+            unit_price: string;
+        };
+        /** @description A tool price; the amount is a decimal string. */
+        McpToolPriceView: {
+            server_id: string;
+            tool: string;
+            unit_price: string;
+        };
+        McpToolPriceViewPage: {
+            items: components["schemas"]["McpToolPriceView"][];
+            next_cursor: string | null;
+        };
+        /** @description A toolset to create; `tools` maps a server id to the names of its tools in the set. */
+        McpToolsetCreateBody: {
+            name: string;
+            owner_org?: string | null;
+            tools?: {
+                [key: string]: string[];
+            };
+        };
+        /** @description The tools a toolset has from now on, by server id. */
+        McpToolsetReplaceBody: {
+            tools: {
+                [key: string]: string[];
+            };
+        };
+        /** @description A toolset: a named set of tools per server. */
+        McpToolsetView: {
+            id: string;
+            name: string;
+            owner_org?: string | null;
+            tools: {
+                [key: string]: string[];
+            };
+            /** Format: int64 */
+            version: number;
+        };
+        McpToolsetViewPage: {
+            items: components["schemas"]["McpToolsetView"][];
+            next_cursor: string | null;
+        };
+        McpUserCredentialList: {
+            items: components["schemas"]["McpUserCredentialView"][];
+        };
+        /** @description The credential of one user for a server, as an administrator sees it. */
+        McpUserCredentialView: {
+            expires_at?: string | null;
+            kind: string;
+            org_id: string;
+            scopes: string[];
+            updated_at: string;
+            user_id: string;
+        };
+        McpVariableStateList: {
+            items: components["schemas"]["McpVariableStateView"][];
+        };
+        /**
+         * @description A user variable of a server: whether it is secret and whether the user has set it; never the
+         *     value.
+         */
+        McpVariableStateView: {
+            description?: string | null;
+            name: string;
+            secret: boolean;
+            set: boolean;
+        };
+        /** @description The values of the user variables a server declares; write-only. */
+        McpVariablesBody: {
+            values: {
+                [key: string]: string;
+            };
+        };
+        McpVisibleServerList: {
+            items: components["schemas"]["McpVisibleServerView"][];
+        };
+        /** @description A server the user may see and how the user stands with it. */
+        McpVisibleServerView: {
+            auth: string;
+            credential?: components["schemas"]["McpCredentialInfoView"] | null;
+            missing_variables: string[];
+            name: string;
+            server_id: string;
+            transport: string;
+        };
         MeReply: {
             caller: string;
             features: {
@@ -6812,6 +8150,18 @@ export interface components {
             /** Format: double */
             output_cost_per_token?: number | null;
             supports: Record<string, never>;
+        };
+        /** @description An entry of the built-in catalog of OpenAPI specs. */
+        OpenapiCatalogEntryView: {
+            category: string;
+            description: string;
+            homepage: string;
+            id: string;
+            spec_url: string;
+            title: string;
+        };
+        OpenapiCatalogList: {
+            items: components["schemas"]["OpenapiCatalogEntryView"][];
         };
         /** @description The request body of the same route; both members default (the open policy). */
         OrgAuthPolicyBody: {
@@ -7394,6 +8744,23 @@ export interface components {
             /** @enum {string} */
             type: "cel";
         };
+        /**
+         * @description A tool of the registry: an MCP tool seen on a server (`kind` `mcp`) or a function tool. The
+         *     detail also lists its `overrides`.
+         */
+        RegistryToolView: {
+            id: string;
+            kind: string;
+            name: string;
+            overrides?: components["schemas"]["ToolOverrideView"][] | null;
+            owner_org?: string | null;
+            policy?: components["schemas"]["ToolPolicyState"] | null;
+            server_id?: string | null;
+        };
+        RegistryToolViewPage: {
+            items: components["schemas"]["RegistryToolView"][];
+            next_cursor: string | null;
+        };
         RequestedVersionBody: {
             catalog_version_id?: string | null;
             /** Format: int64 */
@@ -7704,6 +9071,17 @@ export interface components {
         };
         SearchToolViewPage: {
             items: components["schemas"]["SearchToolView"][];
+            next_cursor: string | null;
+        };
+        /** @description An MCP tool seen on a live server. */
+        SeenMcpToolView: {
+            id: string;
+            name: string;
+            server_id: string;
+            server_owner_org?: string | null;
+        };
+        SeenMcpToolViewPage: {
+            items: components["schemas"]["SeenMcpToolView"][];
             next_cursor: string | null;
         };
         SelectedTemplateView: {
@@ -8121,6 +9499,61 @@ export interface components {
             details: string;
             guardrail_name: string;
             output_text: string;
+        };
+        /** @description The request logs of a tool; empty, and `source` says why. */
+        ToolLogsReply: {
+            items: Record<string, never>[];
+            next_cursor?: string | null;
+            source: string;
+        };
+        /** @description An override of a tool's policy for exactly one of a key (`key_id`) and a team (`team_id`). */
+        ToolOverrideBody: {
+            key_id?: string | null;
+            policy: string;
+            team_id?: string | null;
+        };
+        /** @description What the override of a key or a team applies to: `kind` is `key` or `team`. */
+        ToolOverrideTargetView: {
+            id: string;
+            kind: string;
+        };
+        /** @description The policy a key or a team has for a tool in place of the tool's own. */
+        ToolOverrideView: {
+            id: string;
+            policy: string;
+            target: components["schemas"]["ToolOverrideTargetView"];
+            /** Format: int64 */
+            version: number;
+        };
+        ToolOverrideViewPage: {
+            items: components["schemas"]["ToolOverrideView"][];
+            next_cursor: string | null;
+        };
+        /** @description A tool policy by name (see `GET /admin/v1/tools/policy-options`). */
+        ToolPolicyBody: {
+            policy: string;
+        };
+        /** @description The values a tool policy takes. */
+        ToolPolicyOptionsReply: {
+            options: string[];
+        };
+        /** @description The policy of a tool, `null` while none is set. */
+        ToolPolicyReply: {
+            policy?: string | null;
+            /** Format: int64 */
+            version?: number | null;
+        };
+        /** @description The policy a tool carries and the version a later write sends in `If-Match`. */
+        ToolPolicyState: {
+            policy: string;
+            /** Format: int64 */
+            version: number;
+        };
+        /** @description What a tool has cost: a decimal string and the number of requests. */
+        ToolSpendReply: {
+            cost: string;
+            /** Format: int64 */
+            requests: number;
         };
         UiConfigReply: {
             bootstrap: Record<string, never>;
@@ -14991,6 +16424,1280 @@ export interface operations {
             };
         };
     };
+    get_admin_v1_mcp_catalog_discover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpCatalogList"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_catalog_openapi: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenapiCatalogList"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_grants: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpGrantViewPage"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_grants: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpGrantBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpGrantView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_mcp_grants_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_openapi_specs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpOpenapiSpecList"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_openapi_specs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpOpenapiSpecBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpOpenapiSpecView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_openapi_specs_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpOpenapiSpecView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_openapi_specs_id_refresh: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description the version last read, as the number or quoted */
+                "If-Match": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpOpenapiSpecView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_openapi_specs_id_tools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpOpenapiToolList"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_permissions_subject_kind_subject_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subject_kind: string;
+                subject_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpPermissionsView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_admin_v1_mcp_permissions_subject_kind_subject_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description the version last read, as the number or quoted */
+                "If-Match"?: string;
+            };
+            path: {
+                subject_kind: string;
+                subject_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpPermissionsBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpPermissionsView"];
+                };
+            };
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpPermissionsView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_mcp_permissions_subject_kind_subject_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subject_kind: string;
+                subject_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_server_drafts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpServerBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpDraftCreated"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_server_drafts_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpDraftView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_mcp_server_drafts_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_server_drafts_id_oauth_authorize: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpDraftAuthorizeBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpDraftAuthorizeReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_server_drafts_id_oauth_register: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpDraftClientBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpDraftClientView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_server_drafts_id_save: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 1 to 255 visible ASCII bytes; a retry with the same key and body replays the first answer */
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpServerBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_server_submissions: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 1 to 255 visible ASCII bytes; a retry with the same key and body replays the first answer */
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpServerBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerSubmitted"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_server_submissions_id_approve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpDecisionBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_server_submissions_id_reject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpDecisionBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_servers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerViewPage"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_servers: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 1 to 255 visible ASCII bytes; a retry with the same key and body replays the first answer */
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpServerBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_servers_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_admin_v1_mcp_servers_id: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description the version last read, as the number or quoted */
+                "If-Match": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpServerBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_mcp_servers_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    patch_admin_v1_mcp_servers_id: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description the version last read, as the number or quoted */
+                "If-Match": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpListingBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_servers_id_health: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpHealthView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_servers_id_pin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpPinReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_mcp_servers_id_pin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_servers_id_tools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolListReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_servers_id_user_credentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpUserCredentialList"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_mcp_servers_id_user_credentials_user_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_servers_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpImportBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpImportReply"];
+                };
+            };
+            /** @description Success */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpImportReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_servers_test_connection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpProbeBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConnectionTestReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_servers_test_list_tools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpProbeBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolListReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_sessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpSessionPage"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_mcp_sessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpSessionsTerminated"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_admin_v1_mcp_settings_semantic_filter: {
         parameters: {
             query?: never;
@@ -15043,6 +17750,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlatformSemanticReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_settings_section: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                section: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpSectionReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_admin_v1_mcp_settings_section: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description the version last read, as the number or quoted */
+                "If-Match"?: string;
+            };
+            path: {
+                section: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpSectionReply"];
                 };
             };
             /** @description Error */
@@ -15180,6 +17956,284 @@ export interface operations {
             };
         };
     };
+    get_admin_v1_mcp_tool_prices: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolPriceViewPage"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_admin_v1_mcp_tool_prices: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpToolPriceBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolPriceView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_mcp_tool_prices: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_tools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeenMcpToolViewPage"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_toolsets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolsetViewPage"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp_toolsets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpToolsetCreateBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolsetView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_mcp_toolsets_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolsetView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_admin_v1_mcp_toolsets_id: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description the version last read, as the number or quoted */
+                "If-Match": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpToolsetReplaceBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolsetView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_mcp_toolsets_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     me: {
         parameters: {
             query?: never;
@@ -15226,6 +18280,308 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_me_mcp_credentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpOwnServerList"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_me_mcp_servers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpVisibleServerList"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_admin_v1_me_mcp_servers_id_credential: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpKeyBody"];
+            };
+        };
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_me_mcp_servers_id_credential: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_me_mcp_servers_id_oauth_credential: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_me_mcp_servers_id_oauth_credential_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpAuthorizationStatus"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_me_mcp_servers_id_variables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpVariableStateList"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_admin_v1_me_mcp_servers_id_variables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpVariablesBody"];
+            };
+        };
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_me_mcp_servers_id_variables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_me_mcp_variables_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpMissingVariablesList"];
+                };
             };
             /** @description Error */
             default: {
@@ -15997,6 +19353,35 @@ export interface operations {
             };
         };
     };
+    get_admin_v1_network_client_ip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientIpReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_admin_v1_org_email_domains: {
         parameters: {
             query?: never;
@@ -16471,6 +19856,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OrgSemanticReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_organizations_id_mcp_settings_section: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                section: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpSectionReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_admin_v1_organizations_id_mcp_settings_section: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description the version last read, as the number or quoted */
+                "If-Match"?: string;
+            };
+            path: {
+                id: string;
+                section: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpSectionReply"];
                 };
             };
             /** @description Error */
@@ -21730,6 +25186,331 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SettingReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_tools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegistryToolViewPage"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_tools_policy_options: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolPolicyOptionsReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_tools_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegistryToolView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_tools_id_logs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolLogsReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_tools_id_overrides: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolOverrideViewPage"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_tools_id_overrides: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ToolOverrideBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolOverrideView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_tools_id_overrides_override_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                override_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_tools_id_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolPolicyReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_admin_v1_tools_id_policy: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description the version last read, as the number or quoted */
+                "If-Match"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ToolPolicyBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolPolicyReply"];
+                };
+            };
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolPolicyReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_tools_id_spend: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolSpendReply"];
                 };
             };
             /** @description Error */
