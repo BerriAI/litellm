@@ -163,15 +163,11 @@ def observe_guardrail_evaluations(
     *,
     request: Mapping[str, object] | None = None,
 ) -> Generator[None]:
-    request_identity: Final = id(request) if request is not None else None
     call_id: Final = request.get("litellm_call_id") if request is not None else None
 
     def notify(entry: StandardLoggingGuardrailInformation, source: Mapping[str, object]) -> None:
-        if (
-            request_identity is None
-            or id(source) == request_identity
-            or (call_id and call_id in (source.get("litellm_call_id"), source.get("parent_request_id")))
-        ):
+        related_call: Final = call_id and call_id in (source.get("litellm_call_id"), source.get("parent_request_id"))
+        if request is None or source is request or related_call:
             observer(entry)
 
     token: Final = _guardrail_evaluation_observer.set(notify)
