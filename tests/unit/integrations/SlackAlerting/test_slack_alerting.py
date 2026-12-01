@@ -1437,12 +1437,43 @@ async def test_each_configured_threshold_alerts_once_as_spend_grows():
 
 
 @pytest.mark.asyncio
-async def test_spend_jump_alerts_only_the_highest_crossed_threshold():
+async def test_spend_jump_alerts_every_crossed_threshold_once():
     slack_alerting = _configured_thresholds_alerting([50, 75, 90])
 
     messages = await _alert_messages_for_spends(slack_alerting, [_key_budget_call(91), _key_budget_call(93)])
 
-    assert messages == ["Key Budget: 90% or more of budget used"]
+    assert messages == [
+        "Key Budget: 50% or more of budget used",
+        "Key Budget: 75% or more of budget used",
+        "Key Budget: 90% or more of budget used",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_checks_send_each_threshold_alert_once():
+    slack_alerting = _configured_thresholds_alerting([50])
+
+    with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
+        _ = await asyncio.gather(
+            *(slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60)) for _ in range(10))
+        )
+
+    assert mock_send_alert.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_threshold_alert_is_retried_on_the_next_check():
+    slack_alerting = _configured_thresholds_alerting([50])
+
+    with patch.object(
+        slack_alerting, "send_alert", new=AsyncMock(side_effect=[httpx.ConnectError("down"), None])
+    ) as mock_send_alert:
+        with pytest.raises(httpx.ConnectError):
+            await slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60))
+        await slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60))
+        await slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60))
+
+    assert mock_send_alert.await_count == 2
 
 
 @pytest.mark.asyncio

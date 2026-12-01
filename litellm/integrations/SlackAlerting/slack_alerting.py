@@ -594,7 +594,7 @@ class SlackAlerting(CustomBatchLogger):
         budget_alert_class: Final = get_budget_alert_type(type)
         _id: Final = budget_alert_class.get_id(user_info)
         user_info_str: Final = self._get_user_info_str(user_info)
-        event_message = (
+        message_prefix: Final = (
             "Team Member Budget: "
             if user_info.event_group == Litellm_EntityType.TEAM_MEMBER
             else budget_alert_class.get_event_message()
@@ -604,8 +604,6 @@ class SlackAlerting(CustomBatchLogger):
         event: (
             Literal["budget_crossed", "threshold_crossed", "projected_limit_exceeded", "soft_budget_crossed"] | None
         ) = "projected_limit_exceeded" if type == "projected_limit_exceeded" else None
-
-        webhook_event: WebhookEvent | None = None
 
         # percent of max_budget left to spend
         if user_info.max_budget is None and user_info.soft_budget is None:
@@ -621,71 +619,94 @@ class SlackAlerting(CustomBatchLogger):
         event, event_message = self._get_event_and_event_message(
             event=event,
             user_info=user_info,
-            event_message=event_message,
+            event_message=message_prefix,
             thresholds=thresholds,
         )
 
         # send alert
-        if event is not None and user_info.event_group is not None:
-            crossed_threshold: Final = (
-                self._highest_crossed_threshold(user_info=user_info, thresholds=thresholds)
-                if event == "threshold_crossed" and thresholds is not None
-                else None
-            )
-            _cache_key: Final = (
-                f"budget_alerts:{event}:{_id}"
-                if crossed_threshold is None
-                else self._threshold_alert_cache_key(
-                    threshold=crossed_threshold, entity_id=_id, budget_reset_at=user_info.budget_reset_at
-                )
-            )
-            result: Final = await _cache.async_get_cache(key=_cache_key)
-            if result is None:
-                webhook_event = WebhookEvent(
-                    event=event,
-                    event_message=event_message,
-                    spend=user_info.spend,
-                    max_budget=user_info.max_budget,
-                    soft_budget=user_info.soft_budget,
-                    token=user_info.token,
-                    customer_id=user_info.customer_id,
-                    user_id=user_info.user_id,
-                    team_id=user_info.team_id,
-                    team_alias=user_info.team_alias,
-                    organization_id=user_info.organization_id,
-                    user_email=user_info.user_email,
-                    key_alias=user_info.key_alias,
-                    projected_exceeded_date=user_info.projected_exceeded_date,
-                    projected_spend=user_info.projected_spend,
-                    event_group=user_info.event_group,
-                    alert_emails=user_info.alert_emails,
-                    max_budget_alert_emails=user_info.max_budget_alert_emails,
-                )
-                await self.send_alert(
-                    message=event_message + "\n\n" + user_info_str,
-                    level="High",
-                    alert_type=AlertType.budget_alerts,
-                    user_info=webhook_event,
-                    alerting_metadata={},
-                )
-                await _cache.async_set_cache(
-                    key=_cache_key,
-                    value="SENT",
-                    ttl=(
-                        self.alerting_args.budget_alert_ttl
-                        if crossed_threshold is None
-                        else self._threshold_alert_ttl(budget_reset_at=user_info.budget_reset_at)
-                    ),
-                )
-
+        if event is None or user_info.event_group is None:
             return
-        return
+        crossed_thresholds: Final = (
+            self._crossed_thresholds(user_info=user_info, thresholds=thresholds)
+            if event == "threshold_crossed" and thresholds is not None
+            else ()
+        )
+        if not crossed_thresholds:
+            _cache_key: Final = f"budget_alerts:{event}:{_id}"
+            if await _cache.async_get_cache(key=_cache_key) is None:
+                await self._send_budget_alert(
+                    event=event, event_message=event_message, user_info=user_info, user_info_str=user_info_str
+                )
+                await _cache.async_set_cache(key=_cache_key, value="SENT", ttl=self.alerting_args.budget_alert_ttl)
+            return
+        for threshold in crossed_thresholds:
+            await self._send_threshold_alert_once(
+                threshold=threshold,
+                entity_id=_id,
+                event_message=f"{message_prefix}{threshold}% or more of budget used",
+                user_info=user_info,
+                user_info_str=user_info_str,
+            )
 
-    def _highest_crossed_threshold(self, user_info: CallInfo, thresholds: tuple[int, ...]) -> int | None:
+    async def _send_threshold_alert_once(
+        self, threshold: int, entity_id: str, event_message: str, user_info: CallInfo, user_info_str: str
+    ) -> None:
+        cache_key: Final = self._threshold_alert_cache_key(
+            threshold=threshold, entity_id=entity_id, budget_reset_at=user_info.budget_reset_at
+        )
+        claims: Final = await self.internal_usage_cache.async_increment_cache(
+            key=cache_key, value=1, ttl=self._threshold_alert_ttl(budget_reset_at=user_info.budget_reset_at)
+        )
+        if claims is not None and claims > 1:
+            return
+        try:
+            await self._send_budget_alert(
+                event="threshold_crossed", event_message=event_message, user_info=user_info, user_info_str=user_info_str
+            )
+        except Exception:
+            await self.internal_usage_cache.async_delete_cache(key=cache_key)
+            raise
+
+    async def _send_budget_alert(
+        self,
+        event: Literal["budget_crossed", "threshold_crossed", "soft_budget_crossed", "projected_limit_exceeded"],
+        event_message: str,
+        user_info: CallInfo,
+        user_info_str: str,
+    ) -> None:
+        webhook_event: Final = WebhookEvent(
+            event=event,
+            event_message=event_message,
+            spend=user_info.spend,
+            max_budget=user_info.max_budget,
+            soft_budget=user_info.soft_budget,
+            token=user_info.token,
+            customer_id=user_info.customer_id,
+            user_id=user_info.user_id,
+            team_id=user_info.team_id,
+            team_alias=user_info.team_alias,
+            organization_id=user_info.organization_id,
+            user_email=user_info.user_email,
+            key_alias=user_info.key_alias,
+            projected_exceeded_date=user_info.projected_exceeded_date,
+            projected_spend=user_info.projected_spend,
+            event_group=user_info.event_group,
+            alert_emails=user_info.alert_emails,
+            max_budget_alert_emails=user_info.max_budget_alert_emails,
+        )
+        await self.send_alert(
+            message=event_message + "\n\n" + user_info_str,
+            level="High",
+            alert_type=AlertType.budget_alerts,
+            user_info=webhook_event,
+            alerting_metadata={},
+        )
+
+    def _crossed_thresholds(self, user_info: CallInfo, thresholds: tuple[int, ...]) -> tuple[int, ...]:
         if user_info.max_budget is None or user_info.max_budget <= 0:
-            return None
+            return ()
         percent_used: Final = user_info.spend / user_info.max_budget * 100
-        return max((threshold for threshold in thresholds if percent_used >= threshold), default=None)
+        return tuple(threshold for threshold in thresholds if percent_used >= threshold)
 
     def _threshold_alert_cache_key(
         self, threshold: int, entity_id: str, budget_reset_at: datetime.datetime | None
@@ -740,8 +761,9 @@ class SlackAlerting(CustomBatchLogger):
                 event = "budget_crossed"
                 event_message += f"Budget Crossed\n Total Budget:`{user_info.max_budget}`"
             elif thresholds is not None:
-                crossed_threshold: Final = self._highest_crossed_threshold(user_info=user_info, thresholds=thresholds)
-                if crossed_threshold is not None:
+                crossed_thresholds: Final = self._crossed_thresholds(user_info=user_info, thresholds=thresholds)
+                if crossed_thresholds:
+                    crossed_threshold: Final = crossed_thresholds[-1]
                     event = "threshold_crossed"  # rebind-ok: the branch chain picks one event per call
                     event_message += f"{crossed_threshold}% or more of budget used"  # rebind-ok: as above
             elif percent_left <= SLACK_ALERTING_THRESHOLD_5_PERCENT:
