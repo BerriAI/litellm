@@ -89,7 +89,7 @@ def signoz_dynamic_endpoint(params: Mapping[str, object]) -> str | None:
 def signoz_dynamic_headers(
     params: Mapping[str, object],
 ) -> dict[str, str]:  # mutable-ok: DYNAMIC_HEADERS_BY_CALLBACK returns a dict
-    key: Final = dynamic_param_text(params, "signoz_ingestion_key")
-    if _tenant_endpoint_is_unusable(params) or not key:
+    if _tenant_endpoint_is_unusable(params):
         return {}
-    return {"signoz-ingestion-key": key}
+    key: Final = dynamic_param_text(params, "signoz_ingestion_key")
+    return {"signoz-ingestion-key": key} if key else {}

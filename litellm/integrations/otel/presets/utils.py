@@ -1,6 +1,6 @@
 """Shared helpers for the integration presets."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Hashable, Iterable, Mapping
 from typing import Final
 
 from litellm.integrations.otel.model.config import ExporterOwner, ExporterSpec, is_unconfigured_placeholder
@@ -19,13 +19,17 @@ def ensure_mappers(mapper_names: Iterable[str], *names: str) -> list[str]:
     return result
 
 
+class UnhashableDynamicParamError(TypeError):
+    pass
+
+
 def dynamic_param_text(params: Mapping[str, object], key: str) -> str | None:
     value: Final = params.get(key)
     if not value:
         return None
-    if isinstance(value, (str, int, float)):
+    if isinstance(value, Hashable):
         return str(value)
-    raise TypeError(f"{key} must be text or a number, got {type(value).__name__}")
+    raise UnhashableDynamicParamError(f"{key} must be a hashable value, got {type(value).__name__}")
 
 
 def dynamic_param_str_or_raise(params: Mapping[str, object], key: str) -> str | None:
