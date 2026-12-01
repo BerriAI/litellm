@@ -114,7 +114,7 @@ mod tests {
         value.to_owned()
     }
 
-    // Expected values are main's DeploymentAffinityCheck.get_affinity_cache_key and
+    // Expected values are Python's DeploymentAffinityCheck.get_affinity_cache_key and
     // get_session_affinity_cache_key, and ComplexityRouter's session and tier model keys
     #[rstest]
     #[case::caller_hashed(

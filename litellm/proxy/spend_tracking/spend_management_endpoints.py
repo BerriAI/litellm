@@ -897,7 +897,7 @@ async def get_global_activity(
 
         sum_api_requests = 0
         sum_total_tokens = 0
-        daily_data = []
+        daily_data: list[_ActivityRow] = []
         for row in db_response:
             # cast date to datetime
             _date_obj = datetime.fromisoformat(row["date"])
@@ -1337,7 +1337,7 @@ async def get_global_activity_exceptions(
             return []
 
         sum_num_rate_limit_exceptions = 0
-        daily_data = []
+        daily_data: list[_ExceptionsRow] = []
         for row in db_response:
             # cast date to datetime
             _date_obj = datetime.fromisoformat(row["date"])
@@ -3168,16 +3168,32 @@ async def ui_view_spend_logs(
         total_is_capped: Final = raw_total > SPEND_LOGS_PAGINATION_COUNT_CAP
         total_records: Final = SPEND_LOGS_PAGINATION_COUNT_CAP if total_is_capped else raw_total
 
+        session_total_join: Final = (
+            f"""
+                LEFT JOIN LATERAL (
+                    SELECT SUM(spend) AS session_sort_spend
+                    FROM "LiteLLM_SpendLogs" AS session_calls
+                    WHERE session_calls.session_id = session_representatives.session_id
+                      AND session_calls.api_key = session_representatives.api_key
+                      {"AND session_calls.organization_id = ANY($1::text[])" if organization_ids is not None else ""}
+                ) AS session_totals ON session_representatives.session_id <> ''
+            """
+            if order_column == "spend"
+            else ""
+        )
+        session_order_expr: Final = (
+            "COALESCE(session_sort_spend, session_representatives.spend)" if session_total_join else _order_expr
+        )
         sql_query: Final = (
             f"""
-                SELECT * FROM (
+                SELECT session_representatives.* FROM (
                     SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
                         {_SPEND_LOG_LIST_COLUMNS}
                     FROM "LiteLLM_SpendLogs"
                     WHERE {joined_conditions}
                     ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
-                ) AS session_representatives
-                ORDER BY {exact_request_id_first}{_order_expr} {_sql_dir}{_nulls_clause}, request_id
+                ) AS session_representatives{session_total_join}
+                ORDER BY {exact_request_id_first}{session_order_expr} {_sql_dir}{_nulls_clause}, request_id
                 LIMIT ${p} OFFSET ${p + 1}
             """
             if session_grouping
@@ -4563,7 +4579,7 @@ async def ui_get_spend_by_tags(
     end_date: str,
     prisma_client: PrismaClient | None = None,
     tags_str: str | None = None,
-):
+) -> Mapping[str, object]:
     """
     Should cover 2 cases:
     1. When user is getting spend for all_tags. "all_tags" in tags_list
@@ -4573,7 +4589,7 @@ async def ui_get_spend_by_tags(
     # tags_str is a list of strings csv of tags
     # tags_str = tag1,tag2,tag3
     # convert to list if it's not None
-    tags_list: list[str] | None = None
+    tags_list: Sequence[str] | None = None
     if tags_str is not None and len(tags_str) > 0:
         tags_list = tags_str.split(",")
 
@@ -4903,7 +4919,7 @@ async def _build_ui_spend_logs_response(
             )
 
     if enrich_session_counts:
-        enriched: Final[list[dict]] = []
+        enriched: Final[list[dict[str, object]]] = []
         for row in data:
             row_dict = dict(row) if isinstance(row, dict) else row.model_dump()
             sid = row_dict.get("session_id")

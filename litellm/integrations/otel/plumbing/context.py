@@ -2,13 +2,13 @@
 
 import os
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from opentelemetry import baggage
-from opentelemetry.context import Context, get_current
+from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.trace import (
     INVALID_SPAN,
     Link,
@@ -23,7 +23,8 @@ from opentelemetry.trace.propagation.tracecontext import (
 )
 
 from litellm._internal_context import in_post_response_phase
-from litellm.integrations.otel.model.semconv import HTTP
+from litellm.integrations.otel.model.metadata import usable_user_id
+from litellm.integrations.otel.model.semconv import HTTP, User
 
 if TYPE_CHECKING:
     from litellm.integrations.otel.model.destination import OtelDestination
@@ -413,6 +414,40 @@ def extract_traceparent(headers: Mapping[str, str]) -> Context | None:
     return _PROPAGATOR.extract(carrier)
 
 
+@contextmanager
+def _attached_context(context: Context) -> Generator[None]:
+    token: Final = attach(context)
+    try:
+        yield
+    finally:
+        detach(token)
+
+
+def mcp_operation_trace_scope(*, queued: bool) -> AbstractContextManager[None]:
+    """Capture the submitting message's parent before a persistent worker takes ownership."""
+    current: Final = get_current_span()
+    message: Final = mcp_message_transport_span()
+    root: Final = request_root_span() if message is None and not current.get_span_context().is_valid else None
+    anchor: Final = root if root is not None and root.is_recording() else message
+    parent: Final = getattr(current, "parent", None)
+    span: Final = (
+        anchor
+        if anchor is not None and anchor.get_span_context() not in (current.get_span_context(), parent)
+        else current
+    )
+    if not queued and span is current:
+        return nullcontext()
+    return _attached_context(set_span_in_context(span, Context() if queued else get_current()))
+
+
+def mcp_trace_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    span: Final = get_current_span()
+    if not span.get_span_context().is_valid:
+        return {}
+    propagated: Final = inject_trace_context(headers, parent_span=span)
+    return {key: propagated[key] for key in _W3C_TRACE_HEADERS if key in propagated}
+
+
 def _outgoing_trace_context(parent_span: object) -> Context | None:
     if isinstance(parent_span, Span) and is_recordable_span(parent_span):
         return context_from_span(parent_span)
@@ -475,6 +510,25 @@ def set_request_destinations(destinations: 'tuple["OtelDestination", ...]') -> "
 
 def reset_request_destinations(token: "Token[tuple[OtelDestination, ...]]") -> None:
     _request_destinations.reset(token)
+
+
+_request_user_id: Final[ContextVar[str | None]] = ContextVar("litellm_otel_request_user_id", default=None)
+
+
+def set_request_user_id(user_id: str | None) -> None:
+    """Name the caller, inside the ``auth`` span so that span carries the id too. Each span reads the id as it ends,
+    on the task that ended it, so a request's id never labels another request's span."""
+    _request_user_id.set(user_id)
+
+
+def request_user_id() -> str | None:
+    return _request_user_id.get()
+
+
+def inbound_user_id() -> str | None:
+    """The ``user.id`` in the W3C Baggage around this call, which an unauthenticated caller can write too, so it is
+    read only once the request has passed auth."""
+    return usable_user_id(baggage.get_baggage(User.ID))
 
 
 def request_destinations() -> 'tuple["OtelDestination", ...]':

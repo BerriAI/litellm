@@ -16,7 +16,7 @@ from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
-from litellm.constants import REALTIME_METERED_USAGE_KEY
+from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY
 from litellm.cost_calculator import BaseTokenUsageProcessor, RealtimeAPITokenUsageProcessor, ResponsesWebSocketTokenUsageProcessor, batch_cost_calculator, completion_cost, cost_per_token, handle_realtime_stream_cost_calculation, response_cost_calculator
 from litellm.litellm_core_utils.llm_cost_calc.utils import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
@@ -2142,6 +2142,62 @@ def test_completion_cost_image_generation_registered_deployment_price_keeps_map_
         usage.input_tokens * row["input_cost_per_token"] + usage.output_tokens * row["output_cost_per_image_token"]
     )
     assert cost == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "call_type", "token_priced"),
+    [
+        ("gpt-image-2.6-sunburst", "openai", "aimage_generation", True),
+        ("gpt-image-2.6-sunburst", "openai", "aimage_edit", True),
+        ("gemini-3.1-flash-lite-image", "vertex_ai", "aimage_generation", True),
+        ("gemini-3.1-flash-lite-image", "gemini", "aimage_edit", True),
+        ("dall-e-3", "azure", "aimage_generation", False),
+    ],
+)
+def test_image_cost_records_the_input_and_output_costs(
+    model: str, provider: str, call_type: Literal["aimage_generation", "aimage_edit"], token_priced: bool
+) -> None:
+    usage: Final = (
+        ImageUsage(
+            input_tokens=12,
+            input_tokens_details=ImageUsageInputTokensDetails(text_tokens=12, image_tokens=0),
+            output_tokens=345,
+            total_tokens=357,
+        )
+        if token_priced
+        else None
+    )
+    response: Final = ImageResponse(created=1000, data=[ImageObject(b64_json="aW1hZ2U=")], usage=usage)
+    logger: Final = Logging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="image-cost-test",
+        function_id="image-cost-test",
+    )
+    if token_priced:
+        prices: Final = model_cost[model if provider == "openai" else f"{provider}/{model}"]
+        expected_input, expected_output = 12 * prices["input_cost_per_token"], 345 * prices["output_cost_per_image_token"]
+    else:
+        flat_prices: Final = model_cost[f"{provider}/standard/1024-x-1024/{model}"]
+        expected_input, expected_output = 0.0, 1024 * 1024 * flat_prices["input_cost_per_pixel"]
+
+    cost: Final = completion_cost(
+        model=model,
+        custom_llm_provider=provider,
+        completion_response=response,
+        call_type=call_type,
+        litellm_logging_obj=logger,
+    )
+
+    assert cost == pytest.approx(expected_input + expected_output)
+    breakdown: Final = logger.cost_breakdown
+    assert breakdown is not None
+    assert breakdown.get("total_cost") == cost
+    assert breakdown.get("input_cost") == pytest.approx(expected_input)
+    assert breakdown.get("output_cost") == pytest.approx(expected_output)
 
 
 def test_completion_cost_image_generation_ignores_deployment_model_info_without_custom_pricing(
@@ -6740,6 +6796,28 @@ def test_decisions_cost_uses_mapped_model_when_vendor_echo_is_unmapped(
     assert cost == pytest.approx(100 * 0.000002 + 50 * 0.000004)
 
 
+@pytest.mark.parametrize("region", ("us", "eu", "apac"))
+@pytest.mark.parametrize("call_type", ("adecisions", "asystemone"))
+def test_foundry_decision_data_zone_uses_regional_input_price(
+    _local_model_cost_map: None, region: str, call_type: Literal["adecisions", "asystemone"]
+) -> None:
+    global_key: Final = "azure_ai/Microsoft-Decision-1.1"
+    regional_key: Final = f"azure_ai/{region}/Microsoft-Decision-1.1"
+    usage: Final = DecisionsUsage(input_tokens=100, output_tokens=50)
+    response: Final = DecisionsResponse(model="Microsoft-Decision-1.1", answers={}, usage=usage)
+    response.set_hidden_params({"provider_response_model": global_key})
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="azure_ai/my-data-zone-deployment",
+        custom_llm_provider="azure_ai",
+        base_model=regional_key,
+        call_type=call_type,
+    )
+
+    assert cost == pytest.approx(usage.input_tokens * litellm.model_cost[regional_key]["input_cost_per_token"])
+
+
 def test_completion_cost_prefers_private_provider_response_model(
     _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -9049,7 +9127,7 @@ def test_together_ai_qwen_completion_cost():
         "custom_cost_per_second": None,
     }
 
-    response = litellm.cost_calculator.get_model_params_and_category(
+    response = get_model_params_and_category(
         model_name="qwen/Qwen2-72B-Instruct", call_type=CallTypes.completion
     )
 
@@ -11431,6 +11509,48 @@ def _live_logging_object(
     return cast(Logging, SimpleNamespace(model_call_details=model_call_details))
 
 
+_SCRIBE_CLIP_SECONDS: Final = (60.0, 30.0)
+_SCRIBE_KEYTERMS_ADDON: Final = "elevenlabs/scribe_v2_realtime/keyterms"
+
+
+def _scribe_session_cost(addon_models: tuple[str, ...]) -> float:
+    return handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {
+                "type": "session.created",
+                "session": {
+                    "type": "transcription",
+                    "audio": {"input": {"transcription": {"model": "scribe_v2_realtime"}}},
+                },
+            },
+            *(
+                {
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "usage": {"type": "duration", "seconds": seconds},
+                }
+                for seconds in _SCRIBE_CLIP_SECONDS
+            ),
+        ),
+        combined_usage_object=Usage(),
+        custom_llm_provider="elevenlabs",
+        litellm_model_name="scribe_v2_realtime",
+        litellm_logging_obj=cast(
+            Logging, SimpleNamespace(model_call_details={REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY: addon_models})
+        ),
+    )
+
+
+def test_realtime_transcription_addons_bill_their_rate_on_every_transcribed_second(_local_model_cost_map: None) -> None:
+    addon_rate: Final = litellm.get_model_info(_SCRIBE_KEYTERMS_ADDON)["input_cost_per_second"] or 0.0
+    base_cost: Final = _scribe_session_cost(())
+
+    assert addon_rate > 0
+    assert base_cost > 0
+    assert _scribe_session_cost((_SCRIBE_KEYTERMS_ADDON,)) - base_cost == pytest.approx(
+        sum(_SCRIBE_CLIP_SECONDS) * addon_rate
+    )
+
+
 def test_realtime_keeps_first_reported_session_model_for_pricing(_local_model_cost_map: None) -> None:
     first_model: Final = "gpt-realtime-2"
     later_model: Final = "gpt-realtime-mini"
@@ -12922,6 +13042,88 @@ def test_per_call_custom_prices_keep_the_regional_and_speed_multipliers(
     assert response._hidden_params["response_cost"] == pytest.approx((1000 * 2e-06 + 1000 * 4e-06) * multiplier)
 
 
+_FOUNDRY_RESPONSES_API_BASE: Final = "https://myproject.services.ai.azure.com"
+
+
+def _bridged_foundry_response_cost(base_model: str) -> float:
+    with respx.mock(assert_all_called=True) as foundry:
+        foundry.post(f"{_FOUNDRY_RESPONSES_API_BASE}/openai/v1/responses").respond(
+            json={
+                "id": "resp_foundry",
+                "object": "response",
+                "created_at": 1789852145,
+                "status": "completed",
+                "model": "qa-prod-reasoner",
+                "output": [
+                    {
+                        "id": "fc_1",
+                        "type": "function_call",
+                        "status": "completed",
+                        "arguments": '{"city":"Paris"}',
+                        "call_id": "call_1",
+                        "name": "get_weather",
+                    }
+                ],
+                "usage": {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500},
+            }
+        )
+        response: Final = litellm.completion(
+            model="azure_ai/qa-prod-reasoner",
+            messages=[{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
+            tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+            reasoning_effort="high",
+            api_base=_FOUNDRY_RESPONSES_API_BASE,
+            api_key="fake-foundry-key",
+            model_info={"base_model": base_model},
+        )
+    response_cost: Final = response._hidden_params["response_cost"]
+    assert isinstance(response_cost, float)
+    return response_cost
+
+
+def test_a_nested_base_model_prices_a_bridged_foundry_request_like_the_plain_form(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    nested_cost: Final = _bridged_foundry_response_cost("azure_ai/openai/gpt-5.6-terra")
+
+    assert nested_cost > 0
+    assert nested_cost == pytest.approx(_bridged_foundry_response_cost("azure_ai/gpt-5.6-terra"))
+
+
+def test_a_nested_base_model_with_its_own_cost_map_row_keeps_that_rows_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    input_rate: Final = 1e-06
+    output_rate: Final = 2e-06
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure_ai/openai/lit-nested-row",
+        {
+            "litellm_provider": "azure_ai",
+            "mode": "chat",
+            "input_cost_per_token": input_rate,
+            "output_cost_per_token": output_rate,
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "lit-nested-row",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 5e-06, "output_cost_per_token": 7e-06},
+    )
+    publish(litellm.model_cost)
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(
+            model="qa-prod-reasoner", usage=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+        ),
+        model="azure_ai/qa-prod-reasoner",
+        custom_llm_provider="azure_ai",
+        base_model="azure_ai/openai/lit-nested-row",
+    )
+
+    assert cost == pytest.approx(1000 * input_rate + 500 * output_rate)
+
+
 @pytest.mark.parametrize(
     ("message_logging_off", "query_image", "echoes_response"),
     [
@@ -13510,3 +13712,146 @@ def test_completion_cost_leaves_to_python_a_claude_call_main_prices_another_way(
     reported_cost_applies: bool,
 ) -> None:
     assert _rust_priced(response, tools_params, reported_cost_applies) is None
+
+
+def _anthropic_refusal_usage(output_tokens: int) -> Usage:
+    return Usage(
+        prompt_tokens=6192,
+        completion_tokens=output_tokens,
+        total_tokens=6192 + output_tokens,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            cached_tokens=0,
+            cache_creation_tokens=6179,
+            cache_creation_token_details=CacheCreationTokenDetails(
+                ephemeral_5m_input_tokens=0, ephemeral_1h_input_tokens=6179
+            ),
+        ),
+    )
+
+
+def _refusal_stop_fields(category: str | None) -> dict[str, object]:
+    return {"stop_reason": "refusal", "stop_details": {"type": "refusal", "category": category, "explanation": None}}
+
+
+def _refused_chat_completion(stop_fields: Mapping[str, object], output_tokens: int) -> ModelResponse:
+    return ModelResponse(
+        model="claude-fable-5-1",
+        choices=[
+            Choices(
+                finish_reason="content_filter",
+                message=Message(role="assistant", content=None, provider_specific_fields=dict(stop_fields)),
+            )
+        ],
+        usage=_anthropic_refusal_usage(output_tokens),
+    )
+
+
+def _refused_chat_completion_dict(stop_fields: Mapping[str, object], output_tokens: int) -> dict[str, object]:
+    return _refused_chat_completion(stop_fields, output_tokens).model_dump()
+
+
+def _refused_messages_body(stop_fields: Mapping[str, object], output_tokens: int) -> dict[str, object]:
+    return {
+        "id": "msg_01",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-fable-5-1",
+        "content": [],
+        **stop_fields,
+        "usage": {
+            "input_tokens": 13,
+            "cache_creation_input_tokens": 6179,
+            "cache_read_input_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 6179},
+            "output_tokens": output_tokens,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("routed_provider", "billed"),
+    [
+        pytest.param("azure_ai", True, id="another-platform-priced-as-anthropic"),
+        pytest.param("anthropic", False, id="anthropic-priced-as-anthropic"),
+    ],
+)
+def test_completion_cost_reads_a_refusal_by_the_routed_provider_not_the_pricing_provider(
+    local_model_cost_map: None, routed_provider: str, billed: bool
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_refused_messages_body(_refusal_stop_fields("cyber"), 0),
+        model="claude-fable-5-1",
+        custom_llm_provider=routed_provider,
+        pricing_provider="anthropic",
+        call_type="anthropic_messages",
+    )
+
+    assert (cost > 0) == billed
+
+
+def test_completion_cost_charges_a_refusal_that_followed_another_attempt(local_model_cost_map: None) -> None:
+    attempt: Final = {"input_tokens": 13, "cache_creation_input_tokens": 6179, "output_tokens": 0}
+    body: Final = _refused_messages_body(_refusal_stop_fields("cyber"), 0)
+    usage: Final = body["usage"]
+    assert isinstance(usage, dict)
+
+    cost: Final = completion_cost(
+        completion_response={
+            **body,
+            "usage": {
+                **usage,
+                "iterations": [{"type": "message", **attempt}, {"type": "fallback_message", **attempt}],
+            },
+        },
+        model="claude-fable-5-1",
+        custom_llm_provider="anthropic",
+        call_type="anthropic_messages",
+    )
+
+    assert cost > 0
+
+
+# Billed categories per https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback#how-refusals-are-billed
+# as read on 2026-11-26: a refusal before any output is billed only for bio, frontier_llm and reasoning_extraction.
+@pytest.mark.parametrize(
+    ("stop_fields", "output_tokens", "provider", "billed"),
+    [
+        pytest.param(_refusal_stop_fields("cyber"), 0, "anthropic", False, id="cyber"),
+        pytest.param(_refusal_stop_fields("general_harms"), 0, "anthropic", False, id="general-harms"),
+        pytest.param(_refusal_stop_fields(None), 0, "anthropic", False, id="no-named-category"),
+        pytest.param({"stop_reason": "refusal"}, 0, "anthropic", False, id="no-stop-details"),
+        pytest.param(_refusal_stop_fields("bio"), 0, "anthropic", True, id="bio"),
+        pytest.param(_refusal_stop_fields("frontier_llm"), 0, "anthropic", True, id="frontier-llm"),
+        pytest.param(_refusal_stop_fields("reasoning_extraction"), 0, "anthropic", True, id="reasoning-extraction"),
+        pytest.param(_refusal_stop_fields("cyber"), 7, "anthropic", True, id="after-partial-output"),
+        pytest.param({}, 0, "anthropic", True, id="not-a-refusal"),
+        pytest.param(_refusal_stop_fields("cyber"), 0, "bedrock", True, id="another-platform"),
+        pytest.param(_refusal_stop_fields("cyber"), 0, None, False, id="provider-read-from-the-model"),
+        pytest.param(_refusal_stop_fields("bio"), 0, None, True, id="bio-with-provider-read-from-the-model"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("build_response", "call_type"),
+    [
+        pytest.param(_refused_chat_completion, "acompletion", id="chat-completion"),
+        pytest.param(_refused_chat_completion_dict, "acompletion", id="chat-completion-as-a-dict"),
+        pytest.param(_refused_messages_body, "anthropic_messages", id="messages-body"),
+    ],
+)
+def test_completion_cost_charges_an_anthropic_refusal_only_where_anthropic_bills_it(
+    local_model_cost_map: None,
+    build_response: Callable[[Mapping[str, object], int], object],
+    call_type: Literal["acompletion", "anthropic_messages"],
+    stop_fields: Mapping[str, object],
+    output_tokens: int,
+    provider: str | None,
+    billed: bool,
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=build_response(stop_fields, output_tokens),
+        model="anthropic.claude-fable-5-1" if provider == "bedrock" else "claude-fable-5-1",
+        custom_llm_provider=provider,
+        call_type=call_type,
+    )
+
+    assert (cost > 0) == billed

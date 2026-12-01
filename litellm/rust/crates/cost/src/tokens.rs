@@ -1,7 +1,7 @@
 //! The `tokens` kind: a chat, Messages or Responses call billed by its prompt and completion tokens, a port of the
 //! token path of `completion_cost` (`cost_calculator.py`) for the P1 providers. The first candidate with a row
-//! prices the call, as main's candidate loop moves on only when pricing raises. A rate the row lacks is billed at
-//! 0.0 and listed in `defaulted_to_zero`, as main's `get_model_info` defaults it. Providers and cases not ported
+//! prices the call, as Python's candidate loop moves on only when pricing raises. A rate the row lacks is billed at
+//! 0.0 and listed in `defaulted_to_zero`, as Python's `get_model_info` defaults it. Providers and cases not ported
 //! yet answer `NotPorted`, so the caller prices them the old way
 
 mod breakdown;
@@ -61,7 +61,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutco
     }
 }
 
-/// Prices the call under one candidate's row. `None` where main's pricing raises, so the next candidate is tried
+/// Prices the call under one candidate's row. `None` where Python's pricing raises, so the next candidate is tried
 fn attempt<S: RowSource>(
     source: &S,
     query: &TokensQuery,
@@ -193,10 +193,10 @@ fn adjusted<S: RowSource>(
 
 #[cfg(test)]
 mod parity {
-    //! Parity with main's `completion_cost` on the P1 providers' Claude rows. `fixtures/tokens_parity.json` was captured
-    //! once from main's Python (f631dbd13213, `LITELLM_LOCAL_MODEL_COST_MAP=True`): each case holds the row it priced,
+    //! Parity with Python's `completion_cost` on the P1 providers' Claude rows. `fixtures/tokens_parity.json` was captured
+    //! once from Python (f631dbd13213, `LITELLM_LOCAL_MODEL_COST_MAP=True`): each case holds the row it priced,
     //! the billed usage the adapter hands over, and the total, the stored cost breakdown and the prompt-caching savings
-    //! main computed. Every value must match to the last bit
+    //! Python computed. Every value must match to the last bit
 
     use rstest::rstest;
     use serde_json::Value;

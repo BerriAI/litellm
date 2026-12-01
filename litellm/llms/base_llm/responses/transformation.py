@@ -133,6 +133,9 @@ class BaseResponsesAPIConfig(ABC):
     def deployment_names_wrap_openai_models(self) -> bool:
         return False
 
+    def starts_background_runs(self, model: str, api_base: str | None) -> bool:
+        return False
+
     def unresolved_model_reasoning_field_values(self, model: str) -> ReasoningFieldValues | None:
         return None
 
@@ -149,7 +152,9 @@ class BaseResponsesAPIConfig(ABC):
         pass
 
     @abstractmethod
-    def validate_environment(self, headers: dict, model: str, litellm_params: GenericLiteLLMParams | None) -> dict:
+    def validate_environment(
+        self, headers: dict[str, object], model: str, litellm_params: GenericLiteLLMParams | None
+    ) -> dict[str, str]:
         return {}
 
     @abstractmethod
@@ -186,7 +191,7 @@ class BaseResponsesAPIConfig(ABC):
         input: str | ResponseInputParam,
         response_api_optional_request_params: dict[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
+        headers: dict[str, object],
     ) -> dict[str, object]:
         return self.transform_responses_api_request(
             model=model,
