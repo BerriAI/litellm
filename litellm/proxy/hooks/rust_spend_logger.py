@@ -29,6 +29,7 @@ from litellm.proxy.db.db_spend_update_writer import (
     _turn_chains_through_the_db,  # pyright: ignore[reportPrivateUsage]  # the writer's own Responses chaining check
     debitable_model_access_groups,
     get_llm_router,
+    is_failure_spend_log,
 )
 from litellm.proxy.db.rust_spend_log_writer import rust_spend_log_writer
 from litellm.proxy.hooks.proxy_track_cost_callback import (
@@ -253,7 +254,7 @@ class SpendLogHost:
         payload: Final = _payload(_written_row(request))
         kept: Final = request.get("spend_logs_kept") is True
         kwargs: Final = _row_kwargs(request.get("position"))
-        if kept and payload.get("status") == "failure":
+        if kept and is_failure_spend_log(payload):
             note_kept_failure_spend_log(kwargs, payload)
         _spawn(
             proxy_logging_obj.db_spend_update_writer.record_after_ledger_row(

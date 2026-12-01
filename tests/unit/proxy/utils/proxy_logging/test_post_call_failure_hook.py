@@ -1264,6 +1264,13 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
         ),
         pytest.param(
             True,
+            "old-id",
+            "reverse-blocks-and-drop-pass",
+            [("canonical-0", 1, 1), ("canonical-1", 1, 1), ("old-pass", 1, 0)],
+            id="reverse-blocks-and-drop-pass",
+        ),
+        pytest.param(
+            True,
             "local-block",
             "replace",
             [("canonical-block", 1, 1), ("local-block", 2, 2)],
@@ -1298,11 +1305,16 @@ async def test_failure_callback_preserves_monitor_blocks(
                     evaluation["guardrail_id"] = "canonical-block"
                     if callback == "annotate-rebuilt":
                         evaluation["guardrail_response"]["annotation"] = "reviewed"
-            elif callback == "reverse-annotated-verdicts":
-                for index, evaluation in enumerate(json.loads(json.dumps(evaluations))):
+            elif callback in {"reverse-annotated-verdicts", "reverse-blocks-and-drop-pass"}:
+                evaluations[:] = [
+                    evaluation
+                    for evaluation in json.loads(json.dumps(evaluations))
+                    if evaluation["guardrail_status"] == "guardrail_intervened"
+                ]
+                for index, evaluation in enumerate(evaluations):
                     evaluation["guardrail_id"] = f"canonical-{index}"
                     evaluation["guardrail_response"][f"annotation-{index}"] = "reviewed"
-                    evaluations[-1 - index] = evaluation
+                evaluations.reverse()
             elif callback == "action":
                 evaluations[:] = deepcopy(evaluations)
                 for evaluation in evaluations:
@@ -1359,18 +1371,23 @@ async def test_failure_callback_preserves_monitor_blocks(
         metadata={},
     )
     guardrail = CustomGuardrail(guardrail_name="local-block")
-    for index in range(2):
+    for index in range(3 if callback == "reverse-blocks-and-drop-pass" else 2):
+        is_pass = index == 1 and callback in {
+            "keep-rebuilt-pass",
+            "rename-rebuilt-pass",
+            "reverse-blocks-and-drop-pass",
+        }
+        has_detail = (callback == "reverse-annotated-verdicts" and index == 1) or index == 2
+        guardrail_id = "old-pass" if is_pass and callback == "reverse-blocks-and-drop-pass" else original_id
         guardrail.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response={
                 "source": "guardrail",
-                **({"detail": "second verdict"} if callback == "reverse-annotated-verdicts" and index else {}),
+                **({"detail": "second verdict"} if has_detail else {}),
                 **({"detail": OpaqueResponseDetail()} if callback == "opaque-response" else {}),
             },
             request_data=request,
-            guardrail_status="success"
-            if callback in {"keep-rebuilt-pass", "rename-rebuilt-pass"} and index == 1
-            else "guardrail_intervened",
-            tracing_detail={"guardrail_id": original_id} if original_id else None,
+            guardrail_status="success" if is_pass else "guardrail_intervened",
+            tracing_detail={"guardrail_id": guardrail_id} if guardrail_id else None,
         )
     request["litellm_logging_obj"] = logging_obj
 

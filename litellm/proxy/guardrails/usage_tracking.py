@@ -595,8 +595,7 @@ def spend_log_guardrail_actions(payload: Mapping[str, object]) -> tuple[tuple[st
 def _snapshot_guardrail_response(response: object) -> object:
     try:
         return deepcopy(response)
-    except Exception:
-        # Opaque response details can still be matched by evaluation identity.
+    except Exception:  # noqa: BLE001  # custom response copy hooks may raise arbitrary exceptions
         return object()
 
 
@@ -651,10 +650,10 @@ def covered_guardrail_actions(
                         i
                         for i, original in originals.items()
                         if original.rebuild_key == snapshot.rebuild_key
+                        and original.action[1] == snapshot.action[1]
                         and guardrail_response_matches_annotation(original.response, snapshot.response)
                     ),
                     key=lambda i: (
-                        originals[i].action[1] != snapshot.action[1],
                         originals[i].response != snapshot.response,
                         originals[i].action[0] != snapshot.action[0],
                     ),

@@ -134,12 +134,12 @@ class GuardrailEvaluationMatches:
         pending: Final = deque((evaluation,))
         visited: Final[dict[int, int]] = {}  # mutable-ok: track the path to each compatible original
         while pending:
-            current: Final = pending.popleft()
+            current = pending.popleft()  # rebind-ok: visit the next evaluation in the search
             for original in self._candidates[current]:
                 if original in visited:
                     continue
                 visited[original] = current
-                owner: Final = self._owners.get(original)
+                owner = self._owners.get(original)  # rebind-ok: look up each candidate original
                 if owner is None:
                     self._assign_path(original, visited)
                     return True
@@ -149,8 +149,8 @@ class GuardrailEvaluationMatches:
     def _assign_path(self, original: int, visited: Mapping[int, int]) -> None:
         available: int | None = original  # rebind-ok: walk the alternating path back to its start
         while available is not None:
-            evaluation: Final = visited[available]
-            previous: Final = self._originals.get(evaluation)
+            evaluation = visited[available]  # rebind-ok: follow each edge of the path
+            previous = self._originals.get(evaluation)  # rebind-ok: free a new original on each step
             self._originals[evaluation] = available
             self._owners[available] = evaluation
             available = previous

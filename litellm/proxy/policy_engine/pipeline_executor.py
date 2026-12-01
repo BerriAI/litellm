@@ -879,8 +879,8 @@ def merge_guardrail_evaluation_copies(
 
 
 def _guardrail_evaluation_could_be_copy(
-    observed: StandardLoggingGuardrailInformation,
-    carried: StandardLoggingGuardrailInformation,
+    observed: Mapping[str, object],
+    carried: Mapping[str, object],
     allow_response_annotation: bool,
 ) -> bool:
     observed_plain: Final = isinstance(guardrail_evaluation_identity(observed), int)

@@ -216,6 +216,10 @@ async def _track_guardrail_usage_of_cost_row(
         )
 
 
+def is_failure_spend_log(payload: Mapping[str, object]) -> bool:
+    return payload.get("status") == "failure"
+
+
 def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
     """A poll of a job whose cost is charged once, by the first poll that sees it, however often it is polled.
 
@@ -1016,7 +1020,7 @@ class DBSpendUpdateWriter:
                 if columns["accounting_delivery_id"] is not None:
                     payload["accounting_delivery_id"] = columns["accounting_delivery_id"]
                 payload["accounting_payload"] = columns["accounting_payload"]
-            is_failure: Final = payload.get("status") == "failure"
+            is_failure: Final = is_failure_spend_log(payload)
             keep_spend_logs: Final = disable_spend_logs is False and not (
                 is_failure and proxy_settings.get("disable_error_logs") is True
             )
