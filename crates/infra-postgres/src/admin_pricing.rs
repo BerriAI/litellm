@@ -2,8 +2,9 @@
 //! (design §8.8, §8.11.4). Each write is one transaction: the change, the audit row with its
 //! outbox event and the bump of the global configuration revision.
 
+use litellm_domain::cost::backfill::ORG_PRICES_KEY;
 use litellm_domain::cost::catalog::CatalogDocument;
-use litellm_domain::ids::{CatalogVersionId, ModelGroupId};
+use litellm_domain::ids::{CatalogVersionId, ModelGroupId, OrgId};
 use litellm_ports::catalog::{CatalogOrigin, DocKind, StoredSpec};
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
@@ -14,7 +15,7 @@ use litellm_ports::pricing_admin::{
 };
 use litellm_ports::tenancy::AuditEntry;
 use rust_decimal::Decimal;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};
 use std::sync::Arc;
 use ulid::Ulid;
@@ -71,6 +72,19 @@ async fn audit(
     target_id: String,
     details: &Value,
 ) -> Result<(), PricingAdminError> {
+    audit_in(conn, entry, None, action, target_kind, target_id, details).await
+}
+
+/// [`audit`] of a write inside `org`, which the organization's own audit view then lists.
+async fn audit_in(
+    conn: &mut PgConnection,
+    entry: &AuditEntry,
+    org: Option<OrgId>,
+    action: &str,
+    target_kind: &str,
+    target_id: String,
+    details: &Value,
+) -> Result<(), PricingAdminError> {
     write_audit_details(
         conn,
         entry,
@@ -78,7 +92,7 @@ async fn audit(
             action,
             target_kind,
             target_id,
-            org: None,
+            org,
             team: None,
         },
         details,
@@ -107,6 +121,46 @@ async fn newest(conn: &mut PgConnection) -> Result<(i64, Value), PricingAdminErr
     .await
     .map_err(db)?;
     Ok((row.revision, row.content))
+}
+
+/// The entries of `org`, or the gateway-wide ones when `None`, created when absent; `None` when
+/// the content holds something else where a map belongs.
+fn entries_of(
+    root: &mut Map<String, Value>,
+    org: Option<OrgId>,
+) -> Option<&mut Map<String, Value>> {
+    match org {
+        None => root
+            .entry(OVERRIDES_KEY.to_owned())
+            .or_insert_with(|| json!({}))
+            .as_object_mut(),
+        Some(org) => root
+            .entry(ORG_PRICES_KEY.to_owned())
+            .or_insert_with(|| json!({}))
+            .as_object_mut()?
+            .entry(org.to_string())
+            .or_insert_with(|| json!({}))
+            .as_object_mut(),
+    }
+}
+
+/// Drops the maps of `org` that hold no entry, so that an organization without entries has none
+/// in the version.
+fn prune_org(root: &mut Map<String, Value>, org: OrgId) {
+    let Some(Value::Object(orgs)) = root.get_mut(ORG_PRICES_KEY) else {
+        return;
+    };
+    let key = org.to_string();
+    if orgs
+        .get(&key)
+        .and_then(Value::as_object)
+        .is_some_and(Map::is_empty)
+    {
+        orgs.remove(&key);
+    }
+    if orgs.is_empty() {
+        root.remove(ORG_PRICES_KEY);
+    }
 }
 
 /// Inserts the revision after `revision` with `content` and returns it.
@@ -169,6 +223,7 @@ impl PriceOverrideRepo for PgPricingAdminRepo {
     async fn change_entry(
         &self,
         entry: &AuditEntry,
+        org: Option<OrgId>,
         key: &str,
         change: EntryChange,
         check: EntryCheck<'_>,
@@ -182,58 +237,79 @@ impl PriceOverrideRepo for PgPricingAdminRepo {
             )
         };
         let root = content.as_object_mut().ok_or_else(shape)?;
-        let models = root
-            .entry(OVERRIDES_KEY.to_owned())
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or_else(shape)?;
         let invalid = |reason: String| PricingAdminError::Invalid {
             path: "price",
             reason,
         };
-        let (action, fields) = match change {
-            EntryChange::Create(fields) => {
-                if models.contains_key(key) {
-                    return Err(PricingAdminError::AlreadyExists);
-                }
-                check(&fields).map_err(invalid)?;
-                let names: Vec<String> = fields.keys().cloned().collect();
-                models.insert(key.to_owned(), Value::Object(fields));
-                ("price_override.create", names)
-            }
-            EntryChange::Merge(fields) => {
-                let Some(Value::Object(existing)) = models.get_mut(key) else {
-                    return Err(PricingAdminError::NotFound);
-                };
-                let names: Vec<String> = fields.keys().cloned().collect();
-                for (name, value) in fields {
-                    if value.is_null() {
-                        existing.remove(&name);
-                    } else {
-                        existing.insert(name, value);
+        let (action, fields) = {
+            let models = entries_of(root, org).ok_or_else(shape)?;
+            match change {
+                EntryChange::Create(fields) => {
+                    if models.contains_key(key) {
+                        return Err(PricingAdminError::AlreadyExists);
                     }
+                    check(&fields).map_err(invalid)?;
+                    let names: Vec<String> = fields.keys().cloned().collect();
+                    models.insert(key.to_owned(), Value::Object(fields));
+                    ("price_override.create", names)
                 }
-                check(existing).map_err(invalid)?;
-                ("price_override.update", names)
-            }
-            EntryChange::Remove => {
-                models.remove(key).ok_or(PricingAdminError::NotFound)?;
-                ("price_override.delete", Vec::new())
+                EntryChange::Merge(fields) => {
+                    let Some(Value::Object(existing)) = models.get_mut(key) else {
+                        return Err(PricingAdminError::NotFound);
+                    };
+                    let names: Vec<String> = fields.keys().cloned().collect();
+                    for (name, value) in fields {
+                        if value.is_null() {
+                            existing.remove(&name);
+                        } else {
+                            existing.insert(name, value);
+                        }
+                    }
+                    check(existing).map_err(invalid)?;
+                    ("price_override.update", names)
+                }
+                EntryChange::Remove => {
+                    models.remove(key).ok_or(PricingAdminError::NotFound)?;
+                    ("price_override.delete", Vec::new())
+                }
             }
         };
+        if let Some(org) = org {
+            prune_org(root, org);
+        }
         let next = publish(&mut tx, revision, &content).await?;
-        audit(
+        audit_in(
             &mut tx,
             entry,
+            org,
             action,
             "price_override",
             key.to_owned(),
-            &json!({"revision": next, "fields": fields}),
+            &json!({"revision": next, "fields": fields, "org": org.map(|org| org.to_string())}),
         )
         .await?;
         bump(&mut tx, &ConfigScope::Global).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         to_u64(next)
+    }
+
+    async fn org_deployment_priced_by(
+        &self,
+        org: OrgId,
+        key: &str,
+    ) -> Result<bool, PricingAdminError> {
+        sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                 SELECT 1 FROM deployments
+                  WHERE owner_org = $1 AND deleted_at IS NULL
+                    AND (upstream_model = $2 OR provider || '/' || upstream_model = $2)
+               ) AS "found!""#,
+            to_uuid(org.ulid()),
+            key
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)
     }
 }
 

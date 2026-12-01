@@ -477,3 +477,46 @@ fn legacy_pricing_and_catalog_route_parity() {
         }
     }
 }
+
+#[tokio::test]
+async fn org_scoped_price_overrides_take_an_org_id_and_refuse_a_model_the_org_does_not_serve() {
+    let rig = AdminRig::new("pricing_org_overrides_http").await;
+    let admin = platform_admin(&rig).await;
+    let org = litellm_domain::ids::OrgId::new(ulid::Ulid::new()).to_string();
+    // The gateway-wide list is unchanged; an organization's list is its own, here empty.
+    let listed = admin
+        .get(&format!("/admin/v1/price-overrides?org_id={org}"))
+        .send(&rig.app)
+        .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    assert!(
+        body_json(listed).await["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // An organization's entry must price a model one of its private deployments serves.
+    let refused = admin
+        .write(Method::POST, "/admin/v1/price-overrides")
+        .json(&json!({"key": "gpt-x", "org_id": org, "price": price()}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let malformed = admin
+        .write(Method::POST, "/admin/v1/price-overrides")
+        .json(&json!({"key": "gpt-x", "org_id": "not-an-org", "price": price()}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    for method in [Method::PATCH, Method::DELETE] {
+        let missing = admin
+            .write(
+                method,
+                &format!("/admin/v1/price-overrides/gpt-x?org_id={org}"),
+            )
+            .json(&json!({"price": price()}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+}

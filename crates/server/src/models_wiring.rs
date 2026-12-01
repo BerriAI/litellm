@@ -64,15 +64,16 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Router {
         aliases.providers(),
     ));
     let prices_snapshot = snapshot.clone();
-    // The snapshot catalog already has the price overrides laid over it.
+    // The snapshot catalog already has the price overrides laid over it, an organization's own
+    // over the catalog it prices its private deployments from.
     let prices = Arc::new(
-        move |provider: &str,
+        move |owner: Option<litellm_domain::ids::OrgId>,
+              provider: &str,
               model: &str,
               family: litellm_domain::usage::detail::EndpointFamily| {
             prices_snapshot
                 .load()
-                .catalog
-                .as_deref()
+                .catalog_for(owner)
                 .is_some_and(|catalog| {
                     lookup(catalog, provider, model)
                         .is_some_and(|entry| family_priced(&entry.lowered.prices, family))
@@ -131,10 +132,16 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Router {
 /// The catalog entry of a model as the group listing shows it: text token rates and capabilities.
 fn catalog_info(
     snapshot: SnapshotHandle,
-) -> impl Fn(&str, &str) -> Option<litellm_app::admin::models::ModelInfo> + Send + Sync {
-    move |provider, model| {
+) -> impl Fn(
+    Option<litellm_domain::ids::OrgId>,
+    &str,
+    &str,
+) -> Option<litellm_app::admin::models::ModelInfo>
++ Send
++ Sync {
+    move |owner, provider, model| {
         let loaded = snapshot.load();
-        let entry = lookup(loaded.catalog.as_deref()?, provider, model)?;
+        let entry = lookup(loaded.catalog_for(owner)?, provider, model)?;
         let rate = |meter: litellm_domain::cost::meter::Meter| {
             entry
                 .lowered

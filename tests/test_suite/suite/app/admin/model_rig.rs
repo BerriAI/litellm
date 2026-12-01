@@ -206,7 +206,8 @@ impl Rig {
             UlidGen,
             Arc::new(Directory),
             Arc::new(
-                move |_provider: &str,
+                move |_owner: Option<OrgId>,
+                      _provider: &str,
                       _model: &str,
                       _family: litellm_domain::usage::detail::EndpointFamily| {
                     priced
@@ -283,6 +284,10 @@ impl Rig {
             .await
             .unwrap()
             .id
+    }
+
+    pub(super) fn url(&self) -> String {
+        self.db_url.clone()
     }
 
     /// The configuration the data plane would load now, read from the database.

@@ -1,19 +1,20 @@
 //! `/admin/v1/price-overrides`, `/admin/v1/cost-adjustments` and `/admin/v1/pricing/estimate`
-//! (design §8.11.4, §8.8). Overrides and adjustments are the platform's; the estimate writes
-//! nothing and answers any signed-in caller.
+//! (design §8.11.4, §8.8). Gateway-wide overrides and adjustments are the platform's; an
+//! organization's overrides are addressed with `org_id` and written by its own administrators; the
+//! estimate writes nothing and answers any signed-in caller.
 
 use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
 use litellm_app::admin::pricing::{
     AdjustmentDraft, AdjustmentTarget, CostAdjustment, CostAdjustmentPatch, EstimateRequest,
     PricingFlows, RequestedVersion,
 };
-use litellm_domain::ids::{CatalogVersionId, ModelGroupId};
+use litellm_domain::ids::{CatalogVersionId, ModelGroupId, OrgId};
 use litellm_domain::usage::Usage;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
@@ -22,7 +23,7 @@ use ulid::Ulid;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
-use super::{created, ok, parsed, path_id};
+use super::{created, ok, parsed, path_id, query_param};
 use crate::session::PublicEdge;
 
 pub fn router<Au, P>(auth: Au, service: Arc<P>, edge: PublicEdge) -> Router
@@ -65,6 +66,9 @@ struct CreateOverrideBody {
     /// Catalog price fields, such as `input_cost_per_token`.
     #[schema(value_type = Object)]
     price: Map<String, Value>,
+    /// The organization whose private deployments the entry prices; absent for a gateway-wide
+    /// entry, which only the platform writes.
+    org_id: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -75,15 +79,17 @@ struct PatchOverrideBody {
     price: Map<String, Value>,
 }
 
-#[utoipa::path(get, path = "/admin/v1/price-overrides", tag = "pricing", operation_id = "price_overrides_list", params(("cursor" = Option<String>, Query, description = "the last key of the previous page"), ("limit" = Option<u32>, Query)), responses((status = 200, description = "`{items: [{key, price}], next_cursor, revision}` of the newest revision", body = Object), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(get, path = "/admin/v1/price-overrides", tag = "pricing", operation_id = "price_overrides_list", params(("cursor" = Option<String>, Query, description = "the last key of the previous page"), ("limit" = Option<u32>, Query), ("org_id" = Option<String>, Query, description = "list the entries of this organization instead of the gateway-wide ones")), responses((status = 200, description = "`{items: [{key, price}], next_cursor, revision}` of the newest revision", body = Object), (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 404, description = "an organization the caller cannot read prices of", body = crate::admin::openapi::ErrorEnvelope)))]
 async fn list_overrides<Au: AdminAuthority, P: PricingFlows>(
     State(st): State<Group<Au, P>>,
     caller: AdminCaller,
     page: Page,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, AdminError> {
+    let org: Option<OrgId> = query_param(&query, "org_id")?;
     let mut found = st
         .service
-        .list_overrides(&caller.actor, page.cursor.as_deref(), page.limit + 1)
+        .list_overrides(&caller.actor, org, page.cursor.as_deref(), page.limit + 1)
         .await?;
     let more = found.items.len() > page.limit;
     found.items.truncate(page.limit);
@@ -111,36 +117,45 @@ async fn create_override<Au: AdminAuthority, P: PricingFlows>(
 ) -> Result<Response, AdminError> {
     let (parts, body) = req.into_parts();
     let body: CreateOverrideBody = json_body(&parts.headers, body).await?;
+    let org = body
+        .org_id
+        .as_deref()
+        .map(|raw| parsed::<OrgId>(raw, "org_id"))
+        .transpose()?;
     let revision = st
         .service
-        .create_override(&caller.actor, &body.key, body.price)
+        .create_override(&caller.actor, org, &body.key, body.price)
         .await?;
     Ok(created(&json!({"key": body.key, "revision": revision})))
 }
 
-#[utoipa::path(patch, path = "/admin/v1/price-overrides/{key}", tag = "pricing", operation_id = "price_overrides_update", request_body = PatchOverrideBody, params(("key" = String, Path, description = "the entry key, percent-encoded")), responses((status = 200, description = "`{key, revision}`", body = Object), (status = 404, body = crate::admin::openapi::ErrorEnvelope), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(patch, path = "/admin/v1/price-overrides/{key}", tag = "pricing", operation_id = "price_overrides_update", request_body = PatchOverrideBody, params(("key" = String, Path, description = "the entry key, percent-encoded"), ("org_id" = Option<String>, Query, description = "the organization whose entry it is; absent for a gateway-wide entry")), responses((status = 200, description = "`{key, revision}`", body = Object), (status = 404, body = crate::admin::openapi::ErrorEnvelope), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn update_override<Au: AdminAuthority, P: PricingFlows>(
     State(st): State<Group<Au, P>>,
     caller: AdminCaller,
     Path(key): Path<String>,
+    RawQuery(query): RawQuery,
     req: Request,
 ) -> Result<Response, AdminError> {
+    let org: Option<OrgId> = query_param(&query, "org_id")?;
     let (parts, body) = req.into_parts();
     let body: PatchOverrideBody = json_body(&parts.headers, body).await?;
     let revision = st
         .service
-        .update_override(&caller.actor, &key, body.price)
+        .update_override(&caller.actor, org, &key, body.price)
         .await?;
     Ok(ok(&json!({"key": key, "revision": revision})))
 }
 
-#[utoipa::path(delete, path = "/admin/v1/price-overrides/{key}", tag = "pricing", operation_id = "price_overrides_delete", params(("key" = String, Path, description = "the entry key, percent-encoded")), responses((status = 200, description = "`{key, revision}`", body = Object), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(delete, path = "/admin/v1/price-overrides/{key}", tag = "pricing", operation_id = "price_overrides_delete", params(("key" = String, Path, description = "the entry key, percent-encoded"), ("org_id" = Option<String>, Query, description = "the organization whose entry it is; absent for a gateway-wide entry")), responses((status = 200, description = "`{key, revision}`", body = Object), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn delete_override<Au: AdminAuthority, P: PricingFlows>(
     State(st): State<Group<Au, P>>,
     caller: AdminCaller,
     Path(key): Path<String>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, AdminError> {
-    let revision = st.service.delete_override(&caller.actor, &key).await?;
+    let org: Option<OrgId> = query_param(&query, "org_id")?;
+    let revision = st.service.delete_override(&caller.actor, org, &key).await?;
     Ok(ok(&json!({"key": key, "revision": revision})))
 }
 
@@ -356,6 +371,10 @@ struct EstimateBody {
     /// The catalog name of the model, or its name under `provider`.
     model: String,
     provider: Option<String>,
+    /// The model group the call would go to; a cost adjustment of the group applies when set.
+    model_group_id: Option<String>,
+    /// Prices a private deployment of this organization under its own price overrides.
+    org_id: Option<String>,
     /// Metered usage, as the gateway records it (token counts including cache reads and writes).
     #[schema(value_type = Object)]
     usage: Value,
@@ -398,9 +417,29 @@ async fn estimate<Au: AdminAuthority, P: PricingFlows>(
             .map(|raw| timestamp(raw, "at"))
             .transpose()?,
         version,
+        model_group: body
+            .model_group_id
+            .as_deref()
+            .map(|raw| parsed::<ModelGroupId>(raw, "model_group_id"))
+            .transpose()?,
+        org: body
+            .org_id
+            .as_deref()
+            .map(|raw| parsed::<OrgId>(raw, "org_id"))
+            .transpose()?,
     };
     let estimate = st.service.estimate(&caller.actor, request).await?;
-    let breakdown =
+    let mut breakdown =
         serde_json::to_value(&estimate.breakdown).map_err(|e| AdminError::internal(&e))?;
+    if let (Some(fields), Some(markup)) = (breakdown.as_object_mut(), &estimate.adjustment) {
+        fields.insert(
+            "cost_adjustment".to_owned(),
+            json!({
+                "id": markup.id,
+                "margin": markup.margin.to_string(),
+                "discount": markup.discount.to_string(),
+            }),
+        );
+    }
     Ok(ok(&breakdown))
 }

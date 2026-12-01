@@ -3,23 +3,36 @@
 
 use std::time::Duration;
 
+use jiff::Timestamp;
 use litellm_app::admin::failure::{AdminFailure, FieldError};
 use litellm_app::admin::pricing::{
     AdjustmentDraft, CostAdjustmentPatch, EstimateRequest, PricingAdmin, RequestedVersion,
 };
+use litellm_app::billing::{Pricing as SettlePricing, settle_item_for_end};
+use litellm_app::catalog::SnapshotPrices;
+use litellm_app::config::{ReloadConfig, Reloader, SnapshotHandle};
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::cost::catalog::parse_document;
-use litellm_domain::ids::{CatalogVersionId, OrgId, UserId};
+use litellm_domain::billing::CallEnd;
+use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::cost::catalog::{CatalogEntry, parse_document};
+use litellm_domain::cost::meter::Meter;
+use litellm_domain::cost::price::{Price, When};
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{CatalogVersionId, ModelGroupId, OperationId, OrgId, UserId};
 use litellm_domain::usage::Usage;
+use litellm_domain::usage::detail::UsageDetail;
 use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
 use litellm_infra_postgres::admin_pricing::PgPricingAdminRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::pricing::PgPricingRepo;
+use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_ports::billing::PricingRepo;
 use litellm_ports::catalog::{CatalogStore, DocKind};
+use litellm_ports::config::DeploymentRow;
 use litellm_ports::pricing_admin::PriceOverrideRepo;
+use litellm_ports::provider::{PriceLookup, ProviderId};
 use litellm_ports::tenancy::Actor;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
@@ -28,6 +41,8 @@ use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use std::sync::Arc;
 use ulid::Ulid;
+
+use super::model_rig::{Rig, deployment_draft};
 
 pub(super) struct Env {
     _db: TestDb,
@@ -152,6 +167,8 @@ fn request(model: &str, version: RequestedVersion) -> EstimateRequest {
         usage: usage_1000_in_500_out(),
         at: None,
         version,
+        model_group: None,
+        org: None,
     }
 }
 
@@ -182,6 +199,7 @@ async fn override_write_creates_the_next_revision_and_backfill_sees_it() {
     let revision = admin
         .create_override(
             &platform_admin(),
+            None,
             "gpt-4o",
             fields(json!({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002})),
         )
@@ -189,7 +207,7 @@ async fn override_write_creates_the_next_revision_and_backfill_sees_it() {
         .unwrap();
     assert_eq!(revision, before.revision + 1);
     let page = admin
-        .list_overrides(&platform_viewer(), None, 50)
+        .list_overrides(&platform_viewer(), None, None, 50)
         .await
         .unwrap();
     assert_eq!(page.revision, revision);
@@ -231,6 +249,7 @@ async fn an_entry_that_does_not_lower_is_refused_and_publishes_nothing() {
     let bad = admin
         .create_override(
             &platform_admin(),
+            None,
             "gpt-4o",
             fields(json!({"input_cost_per_token": "not a number"})),
         )
@@ -238,13 +257,14 @@ async fn an_entry_that_does_not_lower_is_refused_and_publishes_nothing() {
         .unwrap_err();
     assert_eq!(validation_path(&bad), "price");
     let empty = admin
-        .create_override(&platform_admin(), "gpt-4o", Map::new())
+        .create_override(&platform_admin(), None, "gpt-4o", Map::new())
         .await
         .unwrap_err();
     assert_eq!(validation_path(&empty), "price");
     let reserved = admin
         .create_override(
             &platform_admin(),
+            None,
             "sandbox_profile/01",
             fields(json!({"input_cost_per_token": 0.1})),
         )
@@ -264,37 +284,53 @@ async fn create_twice_conflicts_and_merge_and_remove_need_the_entry() {
     let admin = pricing(&env);
     let root = platform_admin();
     let price = || fields(json!({"input_cost_per_token": 0.001}));
-    admin.create_override(&root, "m1", price()).await.unwrap();
+    admin
+        .create_override(&root, None, "m1", price())
+        .await
+        .unwrap();
     let twice = admin
-        .create_override(&root, "m1", price())
+        .create_override(&root, None, "m1", price())
         .await
         .unwrap_err();
     assert_eq!(validation_path(&twice), "key");
     assert_eq!(
         admin
-            .update_override(&root, "absent", price())
+            .update_override(&root, None, "absent", price())
             .await
             .unwrap_err(),
         AdminFailure::NotFound
     );
     assert_eq!(
-        admin.delete_override(&root, "absent").await.unwrap_err(),
+        admin
+            .delete_override(&root, None, "absent")
+            .await
+            .unwrap_err(),
         AdminFailure::NotFound
     );
     // A merge keeps the fields it does not name and `null` removes one.
     admin
-        .update_override(&root, "m1", fields(json!({"output_cost_per_token": 0.002})))
+        .update_override(
+            &root,
+            None,
+            "m1",
+            fields(json!({"output_cost_per_token": 0.002})),
+        )
         .await
         .unwrap();
     admin
-        .update_override(&root, "m1", fields(json!({"input_cost_per_token": null})))
+        .update_override(
+            &root,
+            None,
+            "m1",
+            fields(json!({"input_cost_per_token": null})),
+        )
         .await
         .unwrap();
-    let page = admin.list_overrides(&root, None, 50).await.unwrap();
+    let page = admin.list_overrides(&root, None, None, 50).await.unwrap();
     let entry = page.items.iter().find(|e| e.key == "m1").unwrap();
     assert_eq!(entry.price, fields(json!({"output_cost_per_token": 0.002})));
-    admin.delete_override(&root, "m1").await.unwrap();
-    let page = admin.list_overrides(&root, None, 50).await.unwrap();
+    admin.delete_override(&root, None, "m1").await.unwrap();
+    let page = admin.list_overrides(&root, None, None, 50).await.unwrap();
     assert!(page.items.iter().all(|e| e.key != "m1"));
 }
 
@@ -309,6 +345,7 @@ async fn concurrent_writers_never_lose_each_others_entries() {
             admin
                 .create_override(
                     &platform_admin(),
+                    None,
                     key,
                     fields(json!({"input_cost_per_token": 0.001})),
                 )
@@ -321,7 +358,7 @@ async fn concurrent_writers_never_lose_each_others_entries() {
     revisions.sort_unstable();
     assert_eq!(revisions, [before.revision + 1, before.revision + 2]);
     let page = admin
-        .list_overrides(&platform_admin(), None, 100)
+        .list_overrides(&platform_admin(), None, None, 100)
         .await
         .unwrap();
     for key in ["model-a", "model-b"] {
@@ -338,6 +375,7 @@ async fn estimate_does_not_write_and_honors_the_requested_price_version() {
     let revision = admin
         .create_override(
             &platform_admin(),
+            None,
             "gpt-4o",
             fields(json!({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002})),
         )
@@ -602,30 +640,36 @@ async fn org_admin_can_estimate_but_not_write_overrides() {
     for who in [org_admin(), member(), platform_viewer()] {
         assert_eq!(
             admin
-                .create_override(&who, "gpt-4o", price())
+                .create_override(&who, None, "gpt-4o", price())
                 .await
                 .unwrap_err(),
             AdminFailure::Forbidden
         );
         assert_eq!(
             admin
-                .update_override(&who, "gpt-4o", price())
+                .update_override(&who, None, "gpt-4o", price())
                 .await
                 .unwrap_err(),
             AdminFailure::Forbidden
         );
         assert_eq!(
-            admin.delete_override(&who, "gpt-4o").await.unwrap_err(),
+            admin
+                .delete_override(&who, None, "gpt-4o")
+                .await
+                .unwrap_err(),
             AdminFailure::Forbidden
         );
     }
     assert_eq!(
-        admin.list_overrides(&org, None, 10).await.unwrap_err(),
+        admin
+            .list_overrides(&org, None, None, 10)
+            .await
+            .unwrap_err(),
         AdminFailure::Forbidden
     );
     assert!(
         admin
-            .list_overrides(&platform_viewer(), None, 10)
+            .list_overrides(&platform_viewer(), None, None, 10)
             .await
             .is_ok()
     );
@@ -634,4 +678,575 @@ async fn org_admin_can_estimate_but_not_write_overrides() {
         count,
         "no refusal wrote anything"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Organization-scoped price overrides and cost adjustments applied at runtime (design §8.8).
+// ---------------------------------------------------------------------------------------------
+
+fn dec(raw: &str) -> Decimal {
+    raw.parse().unwrap()
+}
+
+fn rig_pricing(rig: &Rig) -> Pricing {
+    PricingAdmin::new(
+        PgPricingAdminRepo::new(&rig.pools),
+        PgPricingAdminRepo::new(&rig.pools),
+        PgCatalogStore::new(&rig.pools, Arc::new(UlidGen)),
+        SystemClock,
+        UlidGen,
+    )
+}
+
+/// The embedded catalog as the active version, as after a first start.
+async fn seed_embedded_catalog(rig: &Rig) -> CatalogVersionId {
+    let store = PgCatalogStore::new(&rig.pools, Arc::new(UlidGen));
+    let document = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+    store
+        .upsert_embedded(
+            DocKind::PriceCatalog,
+            EMBEDDED_PRICE_CATALOG,
+            &document,
+            &[],
+        )
+        .await
+        .unwrap();
+    store
+        .active(DocKind::PriceCatalog)
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+/// The snapshot a data plane instance holds after loading the database as it is now.
+async fn loaded(rig: &Rig) -> SnapshotHandle {
+    let (mut reloader, handle) = Reloader::new(
+        PgSnapshotSource::new(
+            &rig.pools,
+            SecretValue::new(rig.url()),
+            format!("litellm-test-pricing-{}", Ulid::new()),
+        ),
+        PgCatalogStore::new(&rig.pools, Arc::new(UlidGen)),
+        SystemClock,
+        ReloadConfig {
+            check_interval: Duration::from_secs(3600),
+            deadline: Duration::from_secs(120),
+        },
+    );
+    reloader.start().await.unwrap();
+    handle
+}
+
+/// A `gpt-4o` deployment of `group`, written by `by`.
+async fn gpt4o_deployment(rig: &Rig, by: &Actor, group: ModelGroupId) {
+    let mut draft = deployment_draft(group, "https://unused.example.com");
+    draft.upstream_model = "gpt-4o".to_owned();
+    rig.models.create_deployment(by, draft).await.unwrap();
+}
+
+fn gpt4o_row(rows: &[DeploymentRow]) -> DeploymentRow {
+    rows.iter()
+        .find(|row| row.upstream_model == "gpt-4o")
+        .unwrap()
+        .clone()
+}
+
+fn input_rate(entry: &CatalogEntry) -> Decimal {
+    entry
+        .lowered
+        .prices
+        .get(&Price::online(Meter::TEXT_INPUT, When::default()))
+        .unwrap()
+        .per_unit()
+}
+
+fn catalog_input_rate() -> Decimal {
+    let document = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+    input_rate(document.entry("gpt-4o").unwrap())
+}
+
+const CHEAP_RATES: &str =
+    r#"{"input_cost_per_token": 0.0000001, "output_cost_per_token": 0.0000002}"#;
+
+fn cheap() -> Map<String, Value> {
+    fields(serde_json::from_str(CHEAP_RATES).unwrap())
+}
+
+#[tokio::test]
+async fn org_admin_cannot_write_or_change_a_global_override() {
+    let rig = Rig::new("pricing_org_global_refused", true).await;
+    seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    admin
+        .create_override(&rig.root, None, "gpt-4o", cheap())
+        .await
+        .unwrap();
+    let count = revision_count(&rig.pool).await;
+    // An organization administrator holds the pricing permission for its own organization and
+    // for nothing gateway-wide: create, change and remove of a global entry are all refused.
+    assert_eq!(
+        admin
+            .create_override(&rig.admin_a, None, "gpt-4o-mini", cheap())
+            .await
+            .unwrap_err(),
+        AdminFailure::Forbidden
+    );
+    assert_eq!(
+        admin
+            .update_override(&rig.admin_a, None, "gpt-4o", cheap())
+            .await
+            .unwrap_err(),
+        AdminFailure::Forbidden
+    );
+    assert_eq!(
+        admin
+            .delete_override(&rig.admin_a, None, "gpt-4o")
+            .await
+            .unwrap_err(),
+        AdminFailure::Forbidden
+    );
+    assert_eq!(
+        admin
+            .list_overrides(&rig.admin_a, None, None, 10)
+            .await
+            .unwrap_err(),
+        AdminFailure::Forbidden
+    );
+    assert_eq!(
+        revision_count(&rig.pool).await,
+        count,
+        "no refusal wrote anything"
+    );
+}
+
+#[tokio::test]
+async fn an_org_override_prices_its_own_private_deployment_and_no_other() {
+    let rig = Rig::new("pricing_org_override_scope", true).await;
+    let catalog = seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let global = rig.group(&rig.root, None, "global-gpt").await;
+    let private_a = rig.group(&rig.admin_a, Some(rig.org_a), "a-gpt").await;
+    let private_b = rig.group(&rig.admin_b, Some(rig.org_b), "b-gpt").await;
+    gpt4o_deployment(&rig, &rig.root, global.id).await;
+    gpt4o_deployment(&rig, &rig.admin_a, private_a.id).await;
+    gpt4o_deployment(&rig, &rig.admin_b, private_b.id).await;
+    let before = revision_count(&rig.pool).await;
+    let revision = admin
+        .create_override(&rig.admin_a, Some(rig.org_a), "gpt-4o", cheap())
+        .await
+        .unwrap();
+    assert_eq!(revision_count(&rig.pool).await, before + 1);
+
+    let handle = loaded(&rig).await;
+    let snapshot = handle.load();
+    let at = Timestamp::now();
+    let global_row = gpt4o_row(&snapshot.global.deployments);
+    let row_a = gpt4o_row(&snapshot.orgs[&rig.org_a].deployments);
+    let row_b = gpt4o_row(&snapshot.orgs[&rig.org_b].deployments);
+    let rate = |row: &DeploymentRow| input_rate(&snapshot.priced_entry(row, "gpt-4o", at).unwrap());
+    assert_eq!(rate(&row_a), dec("0.0000001"), "its own deployment");
+    assert_eq!(
+        rate(&global_row),
+        catalog_input_rate(),
+        "a global deployment keeps the catalog price: an organization never lowers what it pays on platform models"
+    );
+    assert_eq!(
+        rate(&row_b),
+        catalog_input_rate(),
+        "another organization's deployment never sees the entry"
+    );
+    assert_ne!(rate(&row_a), rate(&global_row));
+
+    // The admission bound looks the price up through the same snapshot, per deployment.
+    let version = PriceVersion {
+        catalog,
+        overrides: OverridesRevision(revision),
+    };
+    let prices = SnapshotPrices::new(handle.clone());
+    let provider = ProviderId("openai".to_owned());
+    let bound_rate = |row: &DeploymentRow| {
+        input_rate(
+            &prices
+                .model_for(&version, row, &provider, "gpt-4o")
+                .unwrap(),
+        )
+    };
+    assert_eq!(bound_rate(&row_a), dec("0.0000001"));
+    assert_eq!(bound_rate(&global_row), catalog_input_rate());
+    assert_eq!(bound_rate(&row_b), catalog_input_rate());
+
+    // The estimate of the organization's own administrator prices the same way.
+    let own = admin
+        .estimate(
+            &rig.admin_a,
+            EstimateRequest {
+                org: Some(rig.org_a),
+                ..request("gpt-4o", LATEST)
+            },
+        )
+        .await
+        .unwrap();
+    let settled = snapshot.priced_entry(&row_a, "gpt-4o", at).unwrap();
+    assert_eq!(
+        own.breakdown.total.amount(),
+        dec("0.0000001") * Decimal::from(1000) + dec("0.0000002") * Decimal::from(500)
+    );
+    assert_eq!(own.breakdown.total.amount(), {
+        let cost = litellm_domain::cost::apply::apply(
+            &settled.lowered.prices,
+            &settled.lowered.adjustments,
+            &usage_1000_in_500_out(),
+            &PricingContext {
+                at,
+                explicit_cache: false,
+                price_version: version,
+            },
+        )
+        .unwrap();
+        cost.total.amount()
+    });
+    let plain = admin
+        .estimate(&rig.admin_a, request("gpt-4o", LATEST))
+        .await
+        .unwrap();
+    assert_ne!(
+        plain.breakdown.total, own.breakdown.total,
+        "without the organization the estimate is the catalog's"
+    );
+}
+
+#[tokio::test]
+async fn another_orgs_override_is_invisible_and_never_applies() {
+    let rig = Rig::new("pricing_org_override_foreign", true).await;
+    seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let private_a = rig.group(&rig.admin_a, Some(rig.org_a), "a-gpt").await;
+    let private_b = rig.group(&rig.admin_b, Some(rig.org_b), "b-gpt").await;
+    gpt4o_deployment(&rig, &rig.admin_a, private_a.id).await;
+    gpt4o_deployment(&rig, &rig.admin_b, private_b.id).await;
+    admin
+        .create_override(&rig.admin_a, Some(rig.org_a), "gpt-4o", cheap())
+        .await
+        .unwrap();
+    let count = revision_count(&rig.pool).await;
+    // Organization B's administrator addresses organization A's entries: there is nothing to see.
+    assert_eq!(
+        admin
+            .list_overrides(&rig.admin_b, Some(rig.org_a), None, 10)
+            .await
+            .unwrap_err(),
+        AdminFailure::NotFound
+    );
+    assert_eq!(
+        admin
+            .update_override(&rig.admin_b, Some(rig.org_a), "gpt-4o", cheap())
+            .await
+            .unwrap_err(),
+        AdminFailure::NotFound
+    );
+    assert_eq!(
+        admin
+            .delete_override(&rig.admin_b, Some(rig.org_a), "gpt-4o")
+            .await
+            .unwrap_err(),
+        AdminFailure::NotFound
+    );
+    assert_eq!(
+        admin
+            .create_override(&rig.admin_b, Some(rig.org_a), "gpt-4o-mini", cheap())
+            .await
+            .unwrap_err(),
+        AdminFailure::NotFound
+    );
+    assert_eq!(
+        admin
+            .estimate(
+                &rig.admin_b,
+                EstimateRequest {
+                    org: Some(rig.org_a),
+                    ..request("gpt-4o", LATEST)
+                }
+            )
+            .await
+            .unwrap_err(),
+        AdminFailure::NotFound
+    );
+    // Its own listing holds nothing of A's, and A sees the entry.
+    assert!(
+        admin
+            .list_overrides(&rig.admin_b, Some(rig.org_b), None, 10)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let seen = admin
+        .list_overrides(&rig.admin_a, Some(rig.org_a), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(seen.items.len(), 1);
+    assert_eq!(seen.items[0].key, "gpt-4o");
+    assert_eq!(
+        revision_count(&rig.pool).await,
+        count,
+        "no refusal wrote anything"
+    );
+
+    let handle = loaded(&rig).await;
+    let snapshot = handle.load();
+    let row_b = gpt4o_row(&snapshot.orgs[&rig.org_b].deployments);
+    assert_eq!(
+        input_rate(
+            &snapshot
+                .priced_entry(&row_b, "gpt-4o", Timestamp::now())
+                .unwrap()
+        ),
+        catalog_input_rate()
+    );
+}
+
+#[tokio::test]
+async fn an_org_override_must_name_a_model_of_its_own_private_deployments() {
+    let rig = Rig::new("pricing_org_override_target", true).await;
+    seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let global = rig.group(&rig.root, None, "global-gpt").await;
+    gpt4o_deployment(&rig, &rig.root, global.id).await;
+    let before = revision_count(&rig.pool).await;
+    // The model exists only as a platform deployment: the organization has nothing to price.
+    let refused = admin
+        .create_override(&rig.admin_a, Some(rig.org_a), "gpt-4o", cheap())
+        .await
+        .unwrap_err();
+    assert_eq!(validation_path(&refused), "key");
+    // A platform administrator writing for an organization is held to the same rule.
+    let refused = admin
+        .create_override(&rig.root, Some(rig.org_a), "gpt-4o", cheap())
+        .await
+        .unwrap_err();
+    assert_eq!(validation_path(&refused), "key");
+    assert_eq!(revision_count(&rig.pool).await, before);
+    // A member of the organization cannot write its entries.
+    let private_a = rig.group(&rig.admin_a, Some(rig.org_a), "a-gpt").await;
+    gpt4o_deployment(&rig, &rig.admin_a, private_a.id).await;
+    assert!(matches!(
+        admin
+            .create_override(&rig.member, Some(rig.org_a), "gpt-4o", cheap())
+            .await
+            .unwrap_err(),
+        AdminFailure::NotFound | AdminFailure::Forbidden
+    ));
+    admin
+        .create_override(&rig.admin_a, Some(rig.org_a), "gpt-4o", cheap())
+        .await
+        .unwrap();
+    // Removing the last entry leaves no empty map of the organization in the version.
+    admin
+        .delete_override(&rig.admin_a, Some(rig.org_a), "gpt-4o")
+        .await
+        .unwrap();
+    let latest = PgPricingAdminRepo::new(&rig.pools).latest().await.unwrap();
+    assert!(latest.content.get("org_price_overrides").is_none());
+}
+
+fn adjustment(
+    provider: Option<&str>,
+    group: Option<ModelGroupId>,
+    margin: &str,
+    discount: &str,
+) -> AdjustmentDraft {
+    AdjustmentDraft {
+        provider: provider.map(str::to_owned),
+        model_group: group,
+        margin: dec(margin),
+        discount: dec(discount),
+        effective_from: Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_secs(3600))
+            .unwrap(),
+        effective_to: None,
+    }
+}
+
+/// What a `gpt-4o` call of 1000 input and 500 output tokens costs when settled under the
+/// snapshot a data plane instance holds now, and what the estimate says for the same call.
+struct Priced {
+    settled: Decimal,
+    estimated: Decimal,
+    evidence: Option<Value>,
+    estimate_adjustment: Option<String>,
+}
+
+async fn price_gpt4o_call(rig: &Rig, admin: &Pricing, group: ModelGroupId) -> Priced {
+    let handle = loaded(rig).await;
+    let snapshot = handle.load();
+    let at = Timestamp::now();
+    let row = gpt4o_row(&snapshot.global.deployments);
+    let entry = snapshot.priced_entry(&row, "gpt-4o", at).unwrap();
+    let version = PriceVersion {
+        catalog: snapshot.global.active_catalog.as_ref().unwrap().id,
+        overrides: OverridesRevision(snapshot.global.overrides_revision),
+    };
+    let pricing = SettlePricing {
+        prices: &entry.lowered.prices,
+        adjustments: &entry.lowered.adjustments,
+        ctx: PricingContext {
+            at,
+            explicit_cache: false,
+            price_version: version,
+        },
+    };
+    let detail = UsageDetail::Llm {
+        requested_group: group,
+        served_group: group,
+        deployment: row.id,
+        provider: "openai".to_owned(),
+        captured_model: None,
+        usage: usage_1000_in_500_out(),
+        cache_hit: false,
+    };
+    let item = settle_item_for_end(
+        OperationId::new(Ulid::new()),
+        CallEnd::CompletedWithUsage,
+        detail,
+        &pricing,
+    )
+    .unwrap();
+    let estimate = admin
+        .estimate(
+            &member(),
+            EstimateRequest {
+                provider: Some("openai".to_owned()),
+                at: Some(at),
+                model_group: Some(group),
+                ..request("gpt-4o", LATEST)
+            },
+        )
+        .await
+        .unwrap();
+    Priced {
+        settled: item.cost.total.amount(),
+        estimated: estimate.breakdown.total.amount(),
+        evidence: item.evidence,
+        estimate_adjustment: estimate.adjustment.map(|markup| markup.id),
+    }
+}
+
+fn applied_id(evidence: &Option<Value>) -> Option<&str> {
+    evidence
+        .as_ref()?
+        .get("cost_adjustment")?
+        .get("id")?
+        .as_str()
+}
+
+#[tokio::test]
+async fn a_cost_adjustment_changes_the_settled_cost_and_the_estimate_identically() {
+    let rig = Rig::new("pricing_adjustment_applied", true).await;
+    seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let group = rig.group(&rig.root, None, "global-gpt").await;
+    gpt4o_deployment(&rig, &rig.root, group.id).await;
+
+    // With no adjustment both are the base price, and the settlement records none.
+    let base = price_gpt4o_call(&rig, &admin, group.id).await;
+    assert!(base.settled > Decimal::ZERO);
+    assert_eq!(base.settled, base.estimated);
+    assert_eq!(base.evidence, None);
+    assert_eq!(base.estimate_adjustment, None);
+
+    // A margin raises both by the same amount and the settlement says which adjustment did it.
+    let margin = admin
+        .create_adjustment(&rig.root, adjustment(Some("openai"), None, "0.25", "0"))
+        .await
+        .unwrap();
+    let marked_up = price_gpt4o_call(&rig, &admin, group.id).await;
+    assert_eq!(marked_up.settled, base.settled * dec("1.25"));
+    assert_eq!(marked_up.settled, marked_up.estimated);
+    assert_eq!(
+        applied_id(&marked_up.evidence),
+        Some(margin.id.to_string().as_str())
+    );
+    assert_eq!(
+        marked_up.estimate_adjustment.as_deref(),
+        Some(margin.id.to_string().as_str())
+    );
+
+    // A discount lowers both.
+    admin.delete_adjustment(&rig.root, margin.id).await.unwrap();
+    let discount = admin
+        .create_adjustment(&rig.root, adjustment(Some("openai"), None, "0", "0.5"))
+        .await
+        .unwrap();
+    let discounted = price_gpt4o_call(&rig, &admin, group.id).await;
+    assert_eq!(discounted.settled, base.settled * dec("0.5"));
+    assert_eq!(discounted.settled, discounted.estimated);
+    assert_eq!(
+        applied_id(&discounted.evidence),
+        Some(discount.id.to_string().as_str())
+    );
+
+    // Margin and discount of one adjustment compound: (1 + margin) x (1 - discount).
+    admin
+        .delete_adjustment(&rig.root, discount.id)
+        .await
+        .unwrap();
+    admin
+        .create_adjustment(&rig.root, adjustment(Some("openai"), None, "0.5", "0.2"))
+        .await
+        .unwrap();
+    let both = price_gpt4o_call(&rig, &admin, group.id).await;
+    assert_eq!(both.settled, base.settled * dec("1.2"));
+    assert_eq!(both.settled, both.estimated);
+
+    // The model group's own adjustment wins over the provider's; they never stack.
+    admin
+        .create_adjustment(&rig.root, adjustment(None, Some(group.id), "1", "0"))
+        .await
+        .unwrap();
+    let grouped = price_gpt4o_call(&rig, &admin, group.id).await;
+    assert_eq!(grouped.settled, base.settled * dec("2"));
+    assert_eq!(grouped.settled, grouped.estimated);
+}
+
+#[tokio::test]
+async fn a_cost_adjustment_applies_only_inside_its_interval_and_to_its_target() {
+    let rig = Rig::new("pricing_adjustment_scope", true).await;
+    seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let group = rig.group(&rig.root, None, "global-gpt").await;
+    gpt4o_deployment(&rig, &rig.root, group.id).await;
+    let base = price_gpt4o_call(&rig, &admin, group.id).await;
+    // Not yet in force.
+    let mut later = adjustment(Some("openai"), None, "1", "0");
+    later.effective_from = Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_secs(3600))
+        .unwrap();
+    let pending = admin.create_adjustment(&rig.root, later).await.unwrap();
+    let priced = price_gpt4o_call(&rig, &admin, group.id).await;
+    assert_eq!(priced.settled, base.settled);
+    assert_eq!(priced.estimated, base.estimated);
+    admin
+        .delete_adjustment(&rig.root, pending.id)
+        .await
+        .unwrap();
+    // Already over.
+    let mut over = adjustment(Some("openai"), None, "1", "0");
+    over.effective_to = Some(
+        Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_secs(60))
+            .unwrap(),
+    );
+    admin.create_adjustment(&rig.root, over).await.unwrap();
+    let priced = price_gpt4o_call(&rig, &admin, group.id).await;
+    assert_eq!(priced.settled, base.settled);
+    assert_eq!(priced.estimated, base.estimated);
+    // Another provider's adjustment does not touch this deployment.
+    admin
+        .create_adjustment(&rig.root, adjustment(Some("anthropic"), None, "1", "0"))
+        .await
+        .unwrap();
+    let priced = price_gpt4o_call(&rig, &admin, group.id).await;
+    assert_eq!(priced.settled, base.settled);
+    assert_eq!(priced.estimated, base.estimated);
 }
