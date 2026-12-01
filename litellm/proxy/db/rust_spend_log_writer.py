@@ -3,6 +3,7 @@ import json
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
 _ROW: Final = TypeAdapter(dict[str, object])
+_ROWS: Final = TypeAdapter(list[dict[str, object]])
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +103,7 @@ async def flush_in_rust(
     """Write one pass from the Rust queue, park a failed pass in Redis when the buffer is on, and run the
     guardrail usage rollup on the written logs."""
     from litellm.proxy.guardrails.usage_tracking import (
+        pending_guardrail_metrics_count,
         process_spend_logs_guardrail_usage,
         retry_pending_guardrail_usage,
     )
@@ -110,11 +113,16 @@ async def flush_in_rust(
     taken: Final = min(limit, len(writer))
     start_time: Final = time.time()
     try:
-        written: Final = await writer.flush(
-            limit,
-            spend_log_retention(),
-            disable_spend_logs=disable_spend_logs,
-            disable_error_logs=current_general_settings().get("disable_error_logs") is True,
+        disable_error_logs: Final = current_general_settings().get("disable_error_logs") is True
+        written: Final = (
+            await _flush_with_suppressed_guardrail_usage(writer, limit)
+            if disable_error_logs and not disable_spend_logs
+            else await writer.flush(
+                limit,
+                spend_log_retention(),
+                disable_spend_logs=disable_spend_logs,
+                disable_error_logs=disable_error_logs,
+            )
         )
     except NativeDatabaseFailure as e:
         await _park_failed_pass(writer, prisma_client, proxy_logging_obj, getattr(e, "failed_spend_log_pass", None))
@@ -122,12 +130,43 @@ async def flush_in_rust(
     try:
         if written:
             await process_spend_logs_guardrail_usage(prisma_client=prisma_client, logs_to_process=written)
-        elif taken:
+        elif taken or pending_guardrail_metrics_count():
             await retry_pending_guardrail_usage(prisma_client)
     except Exception as guardrail_tracking_err:  # noqa: BLE001  # the rollup never fails the spend log job
         verbose_proxy_logger.warning(
             "Spend tracking - guardrail usage tracking failed (non-fatal): %s", guardrail_tracking_err
         )
+
+
+async def _flush_with_suppressed_guardrail_usage(
+    writer: RustSpendLogWriter, limit: int
+) -> Sequence[Mapping[str, object]]:
+    from litellm.proxy.guardrails.usage_tracking import queue_suppressed_spend_log_guardrail_metrics
+
+    async def flush() -> Sequence[Mapping[str, object]]:
+        try:
+            written, suppressed = await writer.flush(
+                limit,
+                spend_log_retention(),
+                disable_error_logs=True,
+                collect_suppressed_guardrail_usage=True,
+            )
+        except NativeDatabaseFailure as error:
+            await queue_suppressed_spend_log_guardrail_metrics(
+                _ROWS.validate_python(getattr(error, "suppressed_guardrail_usage", []))
+            )
+            raise
+        await queue_suppressed_spend_log_guardrail_metrics(suppressed)
+        return written
+
+    task: Final = asyncio.create_task(flush())
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # The Rust pass keeps running. Collect its suppressed evaluations before shutdown parks them.
+        with suppress(NativeDatabaseFailure):
+            await task
+        raise
 
 
 def _request_flush_from_any_thread(loop: asyncio.AbstractEventLoop, prisma_client: "PrismaClient") -> None:

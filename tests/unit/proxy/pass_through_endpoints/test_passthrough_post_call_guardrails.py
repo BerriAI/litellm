@@ -18,6 +18,7 @@ from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
 )
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.guardrails.usage_tracking import process_spend_logs_guardrail_usage
 
 _PT_MOD = "litellm.proxy.pass_through_endpoints.pass_through_endpoints"
 _COLLECT = "litellm.proxy.pass_through_endpoints.passthrough_guardrails.PassthroughGuardrailHandler.collect_guardrails"
@@ -160,6 +161,7 @@ class TestPassthroughPostCallGuardrails:
     async def test_modify_response_exception_returns_error(
         self,
         mock_collect,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         """ModifyResponseException from guardrail should return 200 with provider-agnostic error."""
         response_body = {
@@ -178,14 +180,26 @@ class TestPassthroughPostCallGuardrails:
 
         mock_proxy_logging = MagicMock()
         mock_proxy_logging.pre_call_hook = AsyncMock(return_value={})
-        mock_proxy_logging.post_call_success_hook = AsyncMock(
-            side_effect=ModifyResponseException(
+
+        def reject_response(*, data, user_api_key_dict, response):
+            data["metadata"]["standard_logging_guardrail_information"] = [
+                {"guardrail_name": "rubrik", "guardrail_status": "guardrail_intervened"}
+            ]
+            raise ModifyResponseException(
                 message="Tool dangerous_tool blocked by policy",
                 model="gemini-2.0-flash",
                 request_data={},
                 guardrail_name="rubrik",
             )
-        )
+
+        from litellm.proxy import proxy_server
+
+        prisma = MagicMock()
+        upsert = prisma.db.litellm_dailyguardrailmetrics.upsert = AsyncMock()
+        monkeypatch.setattr(proxy_server, "general_settings", {"disable_error_logs": True})
+        monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
+        monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+        mock_proxy_logging.post_call_success_hook = AsyncMock(side_effect=reject_response)
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
 
         with _common_patches(mock_proxy_logging, mock_response):
@@ -204,6 +218,9 @@ class TestPassthroughPostCallGuardrails:
         assert body["error"]["message"] == "Tool dangerous_tool blocked by policy"
         assert body["error"]["guardrail_name"] == "rubrik"
         assert body["error"]["model"] == "gemini-2.0-flash"
+        await process_spend_logs_guardrail_usage(prisma, [])
+        upsert.assert_awaited_once()
+        assert upsert.await_args.kwargs["data"]["create"]["blocked_count"] == 1
 
     @patch(_COLLECT, return_value=["rubrik"])
     async def test_deny_forwards_guardrail_logging_info_to_failure_hook(

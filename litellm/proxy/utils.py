@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -26,6 +27,7 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
@@ -161,7 +163,9 @@ from litellm.exceptions import (
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
+    guardrail_evaluation_identity,
     merged_guardrail_entries,
+    observe_guardrail_evaluations,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.call import CallFacts
@@ -196,6 +200,7 @@ from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_fo
 from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     coerce_token_limit,
+    get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
     has_attributes,
     independent_snapshot,
@@ -347,6 +352,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.policy_engine.pipeline_executor import (
     PipelineExecutor,
+    merge_guardrail_evaluation_copies,
     pipeline_step_is_detect_only,
     recorded_guardrail_information,
 )
@@ -385,7 +391,7 @@ from litellm.types.mcp import (
 )
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.proxy.policy_engine.pipeline_types import PipelineExecutionResult
-from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
+from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams, StandardLoggingGuardrailInformation
 from litellm.utils import (
     add_configured_callback_to_specific_event,
     get_base_model_from_metadata,
@@ -407,6 +413,7 @@ if TYPE_CHECKING:
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
     from litellm.proxy.db.spend_log_tool_index import ToolUsageTransaction
+    from litellm.proxy.guardrails.usage_tracking import GuardrailMetricSnapshot
     from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
@@ -2085,6 +2092,125 @@ def _as_str_mapping(value: object) -> Mapping[str, object]:
     )
 
 
+def _record_suppressed_guardrail_metrics() -> bool:
+    from litellm.proxy.proxy_server import current_general_settings, disable_spend_logs, prisma_client
+
+    return (
+        prisma_client is not None
+        and not disable_spend_logs
+        and current_general_settings().get("disable_error_logs") is True
+    )
+
+
+def _snapshot_guardrail_actions(entries: object) -> tuple[tuple[str, str], ...]:
+    from litellm.proxy.guardrails.usage_tracking import guardrail_metric_actions
+
+    try:
+        return guardrail_metric_actions(entries)
+    except (AttributeError, TypeError, ValueError):
+        verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
+        return ()
+
+
+async def _queue_guardrail_evaluations(entries: object, start_time: datetime) -> None:
+    from litellm.proxy.guardrails.usage_tracking import queue_unlogged_guardrail_metrics
+
+    try:
+        await queue_unlogged_guardrail_metrics(entries, start_time)
+    except (AttributeError, TypeError, ValueError):
+        verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
+
+
+@dataclass(slots=True)
+class _KeptFailureGuardrailEvaluations:
+    call_id: str
+    before: tuple["GuardrailMetricSnapshot", ...]
+    observed: tuple["GuardrailMetricSnapshot", ...] = ()
+    actions: tuple[tuple[str, str], ...] = ()
+
+    def observe(self, entry: StandardLoggingGuardrailInformation) -> None:
+        from litellm.proxy.guardrails.usage_tracking import guardrail_metric_snapshots
+
+        self.observed += guardrail_metric_snapshots((entry,))
+
+
+_kept_failure_spend_log: Final[ContextVar[_KeptFailureGuardrailEvaluations | None]] = ContextVar(
+    "kept_failure_spend_log", default=None
+)
+
+
+def note_kept_failure_spend_log(request: Mapping[str, object], payload: Mapping[str, object]) -> None:
+    kept: Final = _kept_failure_spend_log.get()
+    if kept is not None and kept.call_id in (request.get("litellm_call_id"), request.get("parent_request_id")):
+        from litellm.proxy.guardrails.usage_tracking import covered_guardrail_actions
+
+        try:
+            kept.actions += covered_guardrail_actions(
+                payload, (*kept.before, *kept.observed), recorded_guardrail_information(request, include_tuples=True)
+            )
+        except (AttributeError, TypeError, ValueError):
+            verbose_proxy_logger.warning("Skipped malformed spend-log evaluations for the Guardrails Monitor")
+
+
+@contextlib.asynccontextmanager
+async def record_suppressed_failure_guardrail_metrics(
+    request: Mapping[str, object],
+    start_time: datetime,
+    original_exception: Exception,
+    *,
+    request_evaluations: Sequence[StandardLoggingGuardrailInformation] | None = None,
+) -> AsyncGenerator[None]:
+    from litellm.proxy.auth.auth_utils import is_authentication_failure
+    from litellm.proxy.guardrails.usage_tracking import guardrail_metric_snapshots, queue_guardrail_metric_actions
+
+    if not _record_suppressed_guardrail_metrics():
+        yield
+        return
+    if (
+        is_authentication_failure(original_exception)
+        or request.get(FAILURE_ROW_ALREADY_WRITTEN_KEY) is FAILURE_ROW_ALREADY_WRITTEN
+    ):
+        yield
+        return
+    metadata: Final = _as_str_mapping(request.get(get_metadata_variable_name_from_kwargs(request)))
+    entries: Final = (
+        metadata.get("standard_logging_guardrail_information") if request_evaluations is None else request_evaluations
+    )
+    logging_obj: Final = request.get("litellm_logging_obj")
+    raw: Final = logging_obj.raw_guardrail_evaluations if isinstance(logging_obj, Logging) else ()
+    call_id: Final = request.get("litellm_call_id")
+    if not entries and not raw:
+        yield
+        return
+    recorded: Final = recorded_guardrail_information(request) if request_evaluations is None else request_evaluations
+    recorded_ids: Final = Counter(map(guardrail_evaluation_identity, recorded))
+    try:
+        before = guardrail_metric_snapshots(recorded)
+    except (AttributeError, TypeError, ValueError):
+        verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
+        before = ()
+    actions: Final = tuple(snapshot.action for snapshot in before) if recorded else _snapshot_guardrail_actions(entries)
+    raw_only: Final[list[StandardLoggingGuardrailInformation]] = []  # mutable-ok: consume overlapping occurrences
+    for entry in raw:
+        entry_id = guardrail_evaluation_identity(entry)
+        if recorded_ids[entry_id] > 0:
+            recorded_ids[entry_id] -= 1
+        else:
+            raw_only.append(entry)
+    raw_actions: Final = _snapshot_guardrail_actions(raw_only)
+    kept: Final = _KeptFailureGuardrailEvaluations(call_id if isinstance(call_id, str) else "", before)
+    token: Final = _kept_failure_spend_log.set(kept if kept.call_id else None)
+    try:
+        with observe_guardrail_evaluations(kept.observe, request=request):
+            yield
+    finally:
+        _kept_failure_spend_log.reset(token)
+        await queue_guardrail_metric_actions(
+            (*actions, *(snapshot.action for snapshot in kept.observed)), start_time, kept_row_evaluations=kept.actions
+        )
+        await queue_guardrail_metric_actions(raw_actions, start_time)
+
+
 def _proxy_only_error_logged_metadata_keys(*, authenticated: bool, past_pre_call: bool) -> frozenset[str]:
     return frozenset(
         key
@@ -2321,7 +2447,7 @@ def _request_dict(value: object) -> dict[str, object] | None:  # mutable-ok: the
     return cast("dict[str, object] | None", value)  # cast-ok: legacy hooks carry the untyped request dict
 
 
-def _parallel_input(
+def _guardrail_input(
     callback: CustomGuardrail,
     data: dict[str, object],  # mutable-ok: the live proxy request dict
     raw_request_snapshot: dict[str, object] | None,  # mutable-ok: same request-payload shape as data
@@ -2340,11 +2466,40 @@ class _PreCallRun:
     endpoint_type: EndpointType
     raw_request_snapshot: dict[str, object] | None  # mutable-ok: same request-payload shape as latest
     latest: dict[str, object] | None  # mutable-ok: the request as the callbacks have left it so far
+    started_at: datetime
+    raw_guardrail_evaluations: tuple[StandardLoggingGuardrailInformation, ...] = ()
     pipeline_managed: frozenset[str] = frozenset()
     deferred: SensitiveDataRouteException | None = None
     parallel: list[tuple[CustomGuardrail, list[object]]] = field(  # mutable-ok: parallel results in list order
         default_factory=list
     )
+
+    def add_raw_guardrail_evaluations(self, evaluations: tuple[StandardLoggingGuardrailInformation, ...]) -> None:
+        self.raw_guardrail_evaluations += evaluations
+
+    def capture_raw_guardrail_evaluations(
+        self,
+        snapshot: Mapping[str, object],
+        live_request: Mapping[str, object],
+        failure: BaseException | None,
+        evaluations: Sequence[StandardLoggingGuardrailInformation],
+    ) -> None:
+        if self.raw_request_snapshot is None or snapshot is live_request:
+            return
+        prior: Final = len(recorded_guardrail_information(self.raw_request_snapshot))
+        observed: Final = recorded_guardrail_information(snapshot)[prior:]
+        if isinstance(failure, ModifyResponseException) and self.call_type == CallTypes.pass_through.value:
+            carried: Final = recorded_guardrail_information(_as_str_mapping(failure.request_data), include_tuples=True)[
+                prior:
+            ]
+            failure.raw_scan_live_evaluations = tuple(recorded_guardrail_information(live_request))
+            self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(
+                carried,
+                merge_guardrail_evaluation_copies(evaluations, observed),
+                allow_response_annotation=True,
+            )
+        else:
+            self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(evaluations, observed)
 
     def settle_parallel(self) -> None:
         data: Final = self.latest
@@ -3409,11 +3564,9 @@ class ProxyLogging:
 
     async def _run_sequential_guardrail_callback(
         self,
+        run: _PreCallRun,
         callback: CustomGuardrail,
         data: dict[str, object],  # mutable-ok: matches _process_guardrail_callback's own request-payload typing
-        raw_request_snapshot: dict[str, object] | None,  # mutable-ok: same request-payload shape as data
-        user_api_key_dict: UserAPIKeyAuth,
-        call_type: CallTypesLiteral,
     ) -> dict:  # mutable-ok: callers reassign the loop's own data from this return value
         """
         Run one guardrail from the sequential pre_call loop and return what the
@@ -3433,8 +3586,7 @@ class ProxyLogging:
         is visible instead of silently forwarding unredacted content.
         """
         scans_raw_request: Final = callback.scan_raw_request
-        should_use_raw_snapshot: Final = scans_raw_request and raw_request_snapshot is not None
-        input_data: Final = independent_snapshot(raw_request_snapshot) if should_use_raw_snapshot else data
+        input_data: Final = _guardrail_input(callback, data, run.raw_request_snapshot)
         # _process_guardrail_callback always calls mark_pre_call_hook_ran on a
         # successful run, which unconditionally stamps bookkeeping metadata onto
         # the dict regardless of whether the guardrail's own hook mutated
@@ -3450,13 +3602,7 @@ class ProxyLogging:
         if expected_if_unmutated is not None:
             callback.mark_pre_call_hook_ran(expected_if_unmutated)
         try:
-            result: Final = await self._process_guardrail_callback(
-                callback=callback,
-                data=input_data,
-                user_api_key_dict=user_api_key_dict,
-                call_type=call_type,
-                event_type=GuardrailEventHooks.pre_call,
-            )
+            result: Final = await self._run_pre_call_guardrail(run, callback, input_data, data)
         except SensitiveDataRouteException:
             raise
         except Exception:
@@ -3614,6 +3760,7 @@ class ProxyLogging:
         event_hook: str,
         raw_request_snapshot: dict[str, object] | None = None,  # mutable-ok: same request-payload shape as data
         response: LLMResponseTypes | None = None,
+        on_copied_raw_evaluations: Callable[[tuple[StandardLoggingGuardrailInformation, ...]], None] | None = None,
     ) -> tuple[dict, LLMResponseTypes | None]:  # mutable-ok: returns the request-payload dict onward
         """
         Execute guardrail pipelines if any are configured for this request.
@@ -3652,6 +3799,7 @@ class ProxyLogging:
                 call_type=call_type,
                 policy_name=policy_name,
                 raw_request_snapshot=raw_request_snapshot,
+                on_copied_raw_evaluations=on_copied_raw_evaluations,
             )
 
             steps_that_ran = steps_that_ran | _steps_that_ran(result)
@@ -3798,6 +3946,11 @@ class ProxyLogging:
         guardrails_only: bool = False,
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
+        *,
+        on_guardrail_evaluations: Callable[
+            [Mapping[str, object], tuple[StandardLoggingGuardrailInformation, ...]], None
+        ]
+        | None = None,
     ) -> None:
         pass
 
@@ -3810,6 +3963,11 @@ class ProxyLogging:
         guardrails_only: bool = False,
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
+        *,
+        on_guardrail_evaluations: Callable[
+            [Mapping[str, object], tuple[StandardLoggingGuardrailInformation, ...]], None
+        ]
+        | None = None,
     ) -> dict:
         pass
 
@@ -3821,6 +3979,11 @@ class ProxyLogging:
         guardrails_only: bool = False,
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
+        *,
+        on_guardrail_evaluations: Callable[
+            [Mapping[str, object], tuple[StandardLoggingGuardrailInformation, ...]], None
+        ]
+        | None = None,
     ) -> dict | None:
         """
         Allows users to modify/reject the incoming request to the proxy, without having to deal with parsing Request body.
@@ -3865,6 +4028,7 @@ class ProxyLogging:
             )
 
         litellm_logging_obj: Final = cast(Optional["LiteLLMLoggingObj"], data.get("litellm_logging_obj", None))
+        request_start: Final = _as_str_mapping(data).get("start_time")
         prompt_id: Final[str | None] = data.get("prompt_id", None)
 
         ## PROMPT TEMPLATE CHECK ##
@@ -3903,17 +4067,36 @@ class ProxyLogging:
             independent_snapshot(data) if needs_raw_request_snapshot else None
         )
 
-        return await self._dispatch_pre_call(
-            _PreCallRun(
-                user_api_key_dict=user_api_key_dict,
-                call_type=call_type,
-                guardrails_only=guardrails_only,
-                skip_guardrails=skip_guardrails,
-                endpoint_type=endpoint_type,
-                raw_request_snapshot=raw_request_snapshot,
-                latest=data,
-            )
+        run: Final = _PreCallRun(
+            user_api_key_dict=user_api_key_dict,
+            call_type=call_type,
+            guardrails_only=guardrails_only,
+            skip_guardrails=skip_guardrails,
+            endpoint_type=endpoint_type,
+            raw_request_snapshot=raw_request_snapshot,
+            latest=data,
+            started_at=request_start if isinstance(request_start, datetime) else datetime.now(timezone.utc),
         )
+        try:
+            return await self._dispatch_pre_call(run)
+        except Exception as error:
+            if on_guardrail_evaluations is not None:
+                raise
+            if (
+                not isinstance(litellm_logging_obj, Logging)
+                and run.raw_guardrail_evaluations
+                and _record_suppressed_guardrail_metrics()
+            ):
+                from litellm.proxy.auth.auth_utils import is_authentication_failure
+
+                if not is_authentication_failure(error):
+                    await _queue_guardrail_evaluations(run.raw_guardrail_evaluations, run.started_at)
+            raise
+        finally:
+            if on_guardrail_evaluations is not None and run.latest is not None:
+                on_guardrail_evaluations(run.latest, run.raw_guardrail_evaluations)
+            elif isinstance(litellm_logging_obj, Logging) and run.raw_guardrail_evaluations:
+                litellm_logging_obj.raw_guardrail_evaluations += run.raw_guardrail_evaluations
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict
         try:
@@ -3924,6 +4107,7 @@ class ProxyLogging:
                     call_type=run.call_type,
                     event_hook="pre_call",
                     raw_request_snapshot=run.raw_request_snapshot,
+                    on_copied_raw_evaluations=run.add_raw_guardrail_evaluations,
                 )
             if not run.skip_guardrails and run.latest is not None:
                 run.pipeline_managed = pipeline_managed_guardrail_names(run.latest, "pre_call")
@@ -3999,11 +4183,9 @@ class ProxyLogging:
                 if callback.guardrail_name and callback.guardrail_name in run.pipeline_managed:
                     return None
                 updated = await self._run_sequential_guardrail_callback(  # rebind-ok: see above
+                    run=run,
                     callback=callback,
                     data=data,
-                    raw_request_snapshot=run.raw_request_snapshot,
-                    user_api_key_dict=run.user_api_key_dict,
-                    call_type=run.call_type,
                 )
             elif (
                 isinstance(callback, CustomLogger)
@@ -4061,8 +4243,9 @@ class ProxyLogging:
         if callback.guardrail_name and callback.guardrail_name in run.pipeline_managed:
             return None
         slot: Final[list[object]] = []  # mutable-ok: filled with this guardrail's result or exception
+        input_data: Final = _guardrail_input(callback, data, run.raw_request_snapshot)
         run.parallel.append((callback, slot))
-        return self._pre_call_parallel(run, callback, _parallel_input(callback, data, run.raw_request_snapshot), slot)
+        return self._pre_call_parallel(run, callback, input_data, slot, data)
 
     async def _pre_call_parallel(
         self,
@@ -4070,21 +4253,46 @@ class ProxyLogging:
         callback: CustomGuardrail,
         data: dict[str, object],  # mutable-ok: the live request or a raw-request snapshot
         slot: list[object],  # mutable-ok: see _pre_call_start_parallel
+        live_request: Mapping[str, object],
     ) -> None:
         try:
-            result: Final = await self._process_guardrail_callback(
-                callback=callback,
-                data=data,
-                user_api_key_dict=run.user_api_key_dict,
-                call_type=run.call_type,
-                event_type=GuardrailEventHooks.pre_call,
-            )
+            result: Final = await self._run_pre_call_guardrail(run, callback, data, live_request)
         except BaseException as e:
             slot.append(e)
             if _exception_changes_request_flow(e):
                 return
             raise
         slot.append(result)
+
+    async def _run_pre_call_guardrail(
+        self,
+        run: _PreCallRun,
+        callback: CustomGuardrail,
+        data: dict[str, object],  # mutable-ok: the guardrail can write verdicts to this request
+        live_request: Mapping[str, object],
+    ) -> dict[str, object] | None:  # mutable-ok: returns the guardrail's request dict when the hook runs
+        evaluations: tuple[StandardLoggingGuardrailInformation, ...] = ()  # rebind-ok: retain copied verdicts
+
+        def record(evaluation: StandardLoggingGuardrailInformation) -> None:
+            nonlocal evaluations
+            evaluations += (evaluation,)  # rebind-ok: each guardrail verdict is counted
+
+        observe: Final = data is not live_request
+        failure: BaseException | None = None  # rebind-ok: the finally block needs the failure's request data
+        try:
+            with observe_guardrail_evaluations(record) if observe else contextlib.nullcontext():
+                return await self._process_guardrail_callback(
+                    callback=callback,
+                    data=data,
+                    user_api_key_dict=run.user_api_key_dict,
+                    call_type=run.call_type,
+                    event_type=GuardrailEventHooks.pre_call,
+                )
+        except BaseException as error:
+            failure = error  # rebind-ok: capture request data carried by the failure
+            raise
+        finally:
+            run.capture_raw_guardrail_evaluations(data, live_request, failure, evaluations)
 
     async def _handle_sensitive_data_route_exception(
         self,
@@ -4653,6 +4861,8 @@ class ProxyLogging:
         traceback_str: str | None = None,
         dispatched_call_type: str | None = None,
         reply_logs_success: bool = False,
+        record_guardrail_metrics: bool = True,
+        guardrail_evaluations: Sequence[StandardLoggingGuardrailInformation] | None = None,
     ) -> HTTPException | None:
         """
         Allows users to raise custom exceptions/log when a call fails, without having to deal with parsing Request body.
@@ -4671,6 +4881,7 @@ class ProxyLogging:
             - route: Optional[str] - The route.
             - traceback_str: Optional[str] - The traceback string, sometimes upstream endpoints might need to send the upstream traceback. In which case we use this
             - reply_logs_success: bool - True when the caller answers a guardrail's reply-style block through a stream that logs the reply as a success event, so the block is not also logged as a failure.
+            - record_guardrail_metrics: bool - False when the caller handles aggregate guardrail metrics.
 
         Returns:
             - Optional[HTTPException]: If any callback returns or raises an HTTPException, the first one found is returned.
@@ -4737,6 +4948,31 @@ class ProxyLogging:
             )
         )
 
+        record_suppressed_metrics: Final = record_guardrail_metrics and not reply_logs_success
+        async with (
+            record_suppressed_failure_guardrail_metrics(
+                cast(Mapping[str, object], request_data),  # cast-ok: proxy request bodies have string keys
+                logging_obj.start_time,
+                original_exception,
+                request_evaluations=guardrail_evaluations,
+            )
+            if isinstance(logging_obj, Logging)
+            and record_suppressed_metrics
+            and error_type != ProxyErrorTypes.auth_error
+            else contextlib.nullcontext()
+        ):
+            return await self._dispatch_post_call_failure_hooks(
+                request_data, original_exception, user_api_key_dict, traceback_str, logging_obj
+            )
+
+    async def _dispatch_post_call_failure_hooks(
+        self,
+        request_data: dict[str, object],  # mutable-ok: failure callbacks use the shared request
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None,
+        logging_obj: object,
+    ) -> HTTPException | None:
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
 
@@ -4757,7 +4993,7 @@ class ProxyLogging:
                 DERIVED_POST_CALL_FAILURE_PROXY_FIELDS,
                 HookArgs(
                     auth=user_api_key_dict,
-                    request=request_data,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
+                    request=request_data,
                     result=original_exception,
                     traceback_str=redacted_traceback_str,
                 ),
@@ -9525,6 +9761,7 @@ async def update_spend(
 
     ### UPDATE SPEND LOGS ###
     await recover_parked_spend_logs(prisma_client, proxy_logging_obj)
+    await _recover_guardrail_metrics(proxy_logging_obj)
     # Check queue size with lock protection
     queue_size: Final = await _total_queued_spend_transactions(prisma_client)
     verbose_proxy_logger.debug("Spend Logs transactions: %s", queue_size)
@@ -9587,7 +9824,26 @@ async def recover_parked_spend_logs(
     return len(rows)
 
 
-async def _total_queued_spend_transactions(prisma_client: PrismaClient) -> int:
+def _guardrail_metrics_redis(proxy_logging_obj: ProxyLogging) -> RedisCache | None:
+    buffer: Final = proxy_logging_obj.db_spend_update_writer.redis_update_buffer
+    return buffer.redis_cache if buffer.should_commit_spend_updates_to_redis() else None
+
+
+async def _recover_guardrail_metrics(proxy_logging_obj: ProxyLogging) -> None:
+    from litellm.proxy.guardrails.usage_tracking import recover_parked_guardrail_metrics
+
+    redis: Final = _guardrail_metrics_redis(proxy_logging_obj)
+    if redis is None:
+        return
+    try:
+        await recover_parked_guardrail_metrics(redis)
+    except Exception as e:  # noqa: BLE001  # Redis outages do not block local spend or metrics writes
+        verbose_proxy_logger.warning("Could not recover parked guardrail metrics: %s", e)
+
+
+async def _total_queued_spend_transactions(
+    prisma_client: PrismaClient, *, include_guardrail_metrics: bool = True
+) -> int:
     """Pending entries across every request-time spend queue, sized under each queue's
     lock. Every drain trigger reads this one owner, so a queue added later joins the
     direct path, the batch job's emptiness check and the monitor at once."""
@@ -9600,6 +9856,7 @@ async def _total_queued_spend_transactions(prisma_client: PrismaClient) -> int:
     async with prisma_client._autorouter_turn_transactions_lock:
         autorouter_queue_size: Final = len(prisma_client.autorouter_turn_transactions)
     from litellm.proxy.db.shadow_eval_funnel import pending_shadow_eval_funnel_events
+    from litellm.proxy.guardrails.usage_tracking import pending_guardrail_metrics_count
 
     async with prisma_client.baseline_accounting_lock:
         baseline_queue_size: Final = len(prisma_client.baseline_accounting_transactions)
@@ -9611,6 +9868,7 @@ async def _total_queued_spend_transactions(prisma_client: PrismaClient) -> int:
         + autorouter_queue_size
         + baseline_queue_size
         + pending_shadow_eval_funnel_events()
+        + (pending_guardrail_metrics_count() if include_guardrail_metrics else 0)
     )
 
 
@@ -9706,9 +9964,27 @@ async def _write_spend_logs_in_python(
 ) -> None:
     n_retry_times: Final = 3
 
-    logs_to_process: Final = _spend_logs_allowed_at_flush(await dequeue_spend_logs(prisma_client, max_logs))
+    from litellm.proxy.guardrails.usage_tracking import (
+        process_spend_logs_guardrail_usage,
+        queue_suppressed_spend_log_guardrail_metrics,
+    )
+    from litellm.proxy.proxy_server import current_general_settings, disable_spend_logs
+
+    queued: Final = await dequeue_spend_logs(prisma_client, max_logs)
+    disable_error_logs: Final = current_general_settings().get("disable_error_logs") is True
+    logs_to_process: Final = _spend_logs_allowed_at_flush(
+        queued, disable_spend_logs=disable_spend_logs, disable_error_logs=disable_error_logs
+    )
 
     try:
+        if disable_error_logs and not disable_spend_logs:
+            await queue_suppressed_spend_log_guardrail_metrics(
+                tuple(
+                    row
+                    for row in queued
+                    if row.get("status") == "failure" and row.get("accounting_log_disabled") is not True
+                )
+            )
         await ProxyUpdateSpend.update_spend_logs(
             n_retry_times=n_retry_times,
             prisma_client=prisma_client,
@@ -9726,10 +10002,6 @@ async def _write_spend_logs_in_python(
 
     # Guardrail/policy usage tracking (same batch, outside spend-logs update)
     try:
-        from litellm.proxy.guardrails.usage_tracking import (
-            process_spend_logs_guardrail_usage,
-        )
-
         await process_spend_logs_guardrail_usage(
             prisma_client=prisma_client,
             logs_to_process=logs_to_process,
@@ -9894,7 +10166,33 @@ async def drain_spend_logs_queue(
         try:
             await _drain_spend_logs_queue_to_db(prisma_client, db_writer_client, proxy_logging_obj)
         finally:
-            await _park_remaining_spend_logs(prisma_client, proxy_logging_obj)
+            try:
+                await _park_remaining_spend_logs(prisma_client, proxy_logging_obj)
+            finally:
+                await _drain_guardrail_metrics(prisma_client, proxy_logging_obj)
+
+
+async def _drain_guardrail_metrics(prisma_client: PrismaClient, proxy_logging_obj: ProxyLogging) -> None:
+    from litellm.proxy.guardrails.usage_tracking import (
+        park_pending_guardrail_metrics,
+        pending_guardrail_metrics_count,
+        retry_pending_guardrail_usage,
+    )
+
+    if not pending_guardrail_metrics_count():
+        return
+    try:
+        async with asyncio.timeout(5):
+            await retry_pending_guardrail_usage(prisma_client)
+    except Exception as e:  # noqa: BLE001  # try Redis even when the final database flush fails
+        verbose_proxy_logger.warning("Could not flush pending guardrail metrics during shutdown: %s", e)
+    redis: Final = _guardrail_metrics_redis(proxy_logging_obj)
+    if redis is not None and pending_guardrail_metrics_count():
+        try:
+            async with asyncio.timeout(5):
+                await park_pending_guardrail_metrics(redis)
+        except Exception as e:  # noqa: BLE001  # shutdown continues if the Redis buffer is unavailable
+            verbose_proxy_logger.warning("Could not park guardrail metrics during shutdown: %s", e)
 
 
 async def _drain_spend_logs_queue_to_db(
@@ -9903,11 +10201,11 @@ async def _drain_spend_logs_queue_to_db(
     proxy_logging_obj: ProxyLogging,
 ) -> None:
     for _ in range(MAX_SPEND_LOG_DRAIN_ITERATIONS):
-        if await _total_queued_spend_transactions(prisma_client) == 0:
+        if await _total_queued_spend_transactions(prisma_client, include_guardrail_metrics=False) == 0:
             return
         await _run_spend_logs_job(prisma_client, db_writer_client, proxy_logging_obj)
 
-    remaining: Final = await _total_queued_spend_transactions(prisma_client)
+    remaining: Final = await _total_queued_spend_transactions(prisma_client, include_guardrail_metrics=False)
     if remaining > 0:
         spend_log_error(
             "Spend tracking - %d spend log rows still queued after %d drain passes",
@@ -9962,6 +10260,7 @@ async def monitor_spend_logs_queue(
     while True:
         try:
             await recover_parked_spend_logs(prisma_client, proxy_logging_obj)
+            await _recover_guardrail_metrics(proxy_logging_obj)
             # Check queue sizes with lock protection; the tool usage queue keeps
             # the monitor firing when a prior failed run left it nonempty.
             queue_size = await _total_queued_spend_transactions(prisma_client)
@@ -10033,10 +10332,9 @@ def accounting_only_spend_log(row: Mapping[str, object]) -> Mapping[str, object]
     }
 
 
-def _spend_logs_allowed_at_flush(rows: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
-    from litellm.proxy.proxy_server import current_general_settings, disable_spend_logs
-
-    disable_error_logs: Final = current_general_settings().get("disable_error_logs") is True
+def _spend_logs_allowed_at_flush(
+    rows: Sequence[Mapping[str, object]], *, disable_spend_logs: bool, disable_error_logs: bool
+) -> Sequence[Mapping[str, object]]:
     if not disable_spend_logs and not disable_error_logs:
         return rows
 

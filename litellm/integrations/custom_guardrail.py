@@ -5,7 +5,8 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections import deque
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
@@ -16,9 +17,11 @@ from pydantic import BaseModel, TypeAdapter
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
+from litellm._uuid import uuid
 from litellm.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
     redact_nested_match_and_regex_keys,
@@ -91,6 +94,88 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
 _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_self_recorded", default=False
 )
+_guardrail_evaluation_observer: Final[
+    contextvars.ContextVar[Callable[[StandardLoggingGuardrailInformation, Mapping[str, object]], None] | None]
+] = contextvars.ContextVar("litellm_guardrail_evaluation_observer", default=None)
+
+
+class _GuardrailEvaluation(dict[str, object]):
+    __slots__ = ("evaluation_id",)
+
+    def __init__(self, fields: Mapping[str, object]) -> None:
+        super().__init__(fields)
+        self.evaluation_id: Final = str(uuid.uuid4())
+
+
+def guardrail_evaluation_identity(entry: Mapping[str, object]) -> str | int:
+    # The slot survives deepcopy without becoming part of the logging payload.
+    return entry.evaluation_id if isinstance(entry, _GuardrailEvaluation) else id(entry)
+
+
+def guardrail_response_matches_annotation(original: object, rebuilt: object) -> bool:
+    previous: Final = as_str_mapping(original)
+    current: Final = as_str_mapping(rebuilt)
+    if previous is None or current is None:
+        return original == rebuilt
+    return all(key in current and current[key] == value for key, value in previous.items())
+
+
+class GuardrailEvaluationMatches:
+    def __init__(self) -> None:
+        self._originals: Final[dict[int, int]] = {}  # mutable-ok: update assignments along an augmenting path
+        self._owners: Final[dict[int, int]] = {}  # mutable-ok: index the same assignments by original position
+
+    @property
+    def matched_originals(self) -> tuple[int, ...]:
+        return tuple(self._originals.values())
+
+    def match(self, evaluation: int, candidates: Sequence[Sequence[int]]) -> bool:
+        if evaluation in self._originals:
+            return False
+        pending: Final = deque((evaluation,))
+        visited: Final[dict[int, int]] = {}  # mutable-ok: track the path to each compatible original
+        while pending:
+            current = pending.popleft()
+            for original in candidates[current]:
+                if original in visited:
+                    continue
+                visited[original] = current
+                owner = self._owners.get(original)
+                if owner is None:
+                    self._assign_path(original, visited)
+                    return True
+                pending.append(owner)
+        return False
+
+    def _assign_path(self, original: int, visited: Mapping[int, int]) -> None:
+        available: int | None = original  # rebind-ok: walk the alternating path back to its start
+        while available is not None:
+            evaluation = visited[available]
+            previous = self._originals.get(evaluation)
+            self._originals[evaluation] = available
+            self._owners[available] = evaluation
+            available = previous
+
+
+@contextlib.contextmanager
+def observe_guardrail_evaluations(
+    observer: Callable[[StandardLoggingGuardrailInformation], None],
+    *,
+    request: Mapping[str, object] | None = None,
+) -> Generator[None]:
+    call_id: Final = request.get("litellm_call_id") if request is not None else None
+
+    def notify(entry: StandardLoggingGuardrailInformation, source: Mapping[str, object]) -> None:
+        related_call: Final = call_id and call_id in (source.get("litellm_call_id"), source.get("parent_request_id"))
+        if request is None or source is request or related_call:
+            observer(entry)
+
+    token: Final = _guardrail_evaluation_observer.set(notify)
+    try:
+        yield
+    finally:
+        _guardrail_evaluation_observer.reset(token)
+
 
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
 
@@ -1725,20 +1810,27 @@ class CustomGuardrail(CustomLogger):
             masked_entity_count=masked_entity_count,
             **(tracing_detail or {}),
         )
+        evaluation: Final = cast(  # cast-ok: the dict subclass preserves the TypedDict's keys and values
+            StandardLoggingGuardrailInformation,
+            _GuardrailEvaluation(slg),
+        )
 
         def _append_guardrail_info(container: dict[str, object]) -> None:
             key: Final = "standard_logging_guardrail_information"
             existing: Final = container.get(key)
             if existing is None:
-                container[key] = [slg]
+                container[key] = [evaluation]
             elif isinstance(existing, list):
-                existing.append(slg)
+                existing.append(evaluation)
             else:
                 # should not happen
-                container[key] = [existing, slg]
+                container[key] = [existing, evaluation]
 
         _, metadata_bucket = get_or_create_metadata_bucket(request_data)
         _append_guardrail_info(metadata_bucket)
+        observer: Final = _guardrail_evaluation_observer.get()
+        if observer is not None:
+            observer(evaluation, request_data)
         _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"))
 
         _guardrail_self_recorded.set(True)
@@ -1749,7 +1841,7 @@ class CustomGuardrail(CustomLogger):
         try:
             from litellm.integrations.otel.logger import emit_guardrail_span
 
-            emit_guardrail_span(slg)
+            emit_guardrail_span(evaluation)
         except Exception:
             pass
 

@@ -6,7 +6,8 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
-from datetime import datetime
+from copy import deepcopy
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -800,9 +801,10 @@ async def test_handle_logging_proxy_only_path_attributes_with_read_only_metadata
     update_kwargs = logging_obj.update_environment_variables.call_args.kwargs
     assert update_kwargs["custom_llm_provider"] == "openai"
     assert update_kwargs["litellm_params"]["custom_llm_provider"] == "openai"
-    assert {
-        key: update_kwargs["litellm_params"]["metadata"][key] for key in ("preexisting", "user_api_key_alias")
-    } == {"preexisting": "logged", "user_api_key_alias": "frozen"}
+    assert {key: update_kwargs["litellm_params"]["metadata"][key] for key in ("preexisting", "user_api_key_alias")} == {
+        "preexisting": "logged",
+        "user_api_key_alias": "frozen",
+    }
     assert update_kwargs["litellm_params"]["metadata"]["tags"] == ["checkout"]
     assert update_kwargs["litellm_params"]["metadata"]["standard_logging_guardrail_information"] == guardrail_info
 
@@ -1224,6 +1226,296 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     assert recorded == ["failure"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enable_error_logs", "original_id", "callback", "expected_counts"),
+    [
+        pytest.param(True, None, "keep", [("local-block", 2, 2)], id="enable-error-logs"),
+        pytest.param(True, None, "enrich", [("canonical-block", 2, 2)], id="enable-error-logs-and-set-guardrail-id"),
+        pytest.param(True, "old-id", "enrich", [("canonical-block", 2, 2)], id="replace-guardrail-id"),
+        pytest.param(True, "old-id", "enrich-child", [("canonical-block", 2, 2)], id="replace-child-guardrail-id"),
+        pytest.param(True, "old-id", "copy", [("canonical-block", 2, 2)], id="replace-copied-guardrail-id"),
+        pytest.param(True, "old-id", "rebuild", [("canonical-block", 2, 2)], id="replace-rebuilt-guardrail-id"),
+        pytest.param(True, "old-id", "json", [("canonical-block", 2, 2)], id="replace-serialized-guardrail-id"),
+        pytest.param(True, "old-id", "action", [("old-id", 2, 0)], id="replace-guardrail-action"),
+        pytest.param(True, "old-id", "rebuilt-action", [("old-id", 2, 0)], id="replace-rebuilt-guardrail-action"),
+        pytest.param(
+            True,
+            "old-id",
+            "annotated-outcome-change",
+            [("canonical-block", 1, 0), ("old-id", 1, 1)],
+            id="annotated-outcome-change",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "exact-outcome-change-and-drop-pass",
+            [("canonical-block", 1, 0), ("old-id", 1, 0)],
+            id="exact-outcome-change-and-drop-pass",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "exact-outcome-change-with-shared-id",
+            [("old-id", 2, 0)],
+            id="exact-outcome-change-with-shared-id",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "annotate-block-to-match-pass-response",
+            [("old-id", 1, 1), ("old-pass", 1, 0)],
+            id="annotate-block-to-match-pass-response",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "rebuild-independent-pass",
+            [("canonical-pass", 1, 0), ("old-id", 2, 2)],
+            id="rebuild-independent-pass",
+        ),
+        pytest.param(
+            False,
+            "old-id",
+            "rebuild-independent-pass",
+            [("canonical-pass", 1, 0), ("old-id", 2, 2)],
+            id="rebuild-independent-pass-with-error-logs-disabled",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "changed-outcome-then-annotated-pass",
+            [("canonical-0", 1, 0), ("canonical-1", 1, 0)],
+            id="changed-outcome-then-annotated-pass",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "annotated-pass-then-changed-outcome",
+            [("canonical-0", 1, 0), ("canonical-1", 1, 0)],
+            id="annotated-pass-then-changed-outcome",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "replace-with-plain-verdict",
+            [("canonical-block", 1, 1), ("old-id", 2, 2)],
+            id="independent-plain-verdict-with-same-name",
+        ),
+        pytest.param(True, "old-id", "keep-rebuilt-pass", [("old-id", 2, 1)], id="keep-rebuilt-pass"),
+        pytest.param(
+            True,
+            "old-id",
+            "rename-rebuilt-pass",
+            [("canonical-pass", 1, 0), ("old-id", 1, 1)],
+            id="rename-rebuilt-pass",
+        ),
+        pytest.param(True, "old-id", "annotate-rebuilt", [("canonical-block", 2, 2)], id="annotate-rebuilt"),
+        pytest.param(
+            True,
+            "old-id",
+            "reverse-annotated-verdicts",
+            [("canonical-0", 1, 1), ("canonical-1", 1, 1)],
+            id="reverse-annotated-verdicts",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "reverse-blocks-and-drop-pass",
+            [("canonical-0", 1, 1), ("canonical-1", 1, 1), ("old-pass", 1, 0)],
+            id="reverse-blocks-and-drop-pass",
+        ),
+        pytest.param(
+            True,
+            "local-block",
+            "replace",
+            [("canonical-block", 1, 1), ("local-block", 2, 2)],
+            id="independent-evaluator-with-same-name",
+        ),
+        pytest.param(False, None, "clear", [("local-block", 2, 2)], id="clear-verdicts"),
+        pytest.param(False, None, "opaque-response", [("local-block", 2, 2)], id="opaque-verdict-response"),
+    ],
+)
+async def test_failure_callback_preserves_monitor_blocks(
+    proxy_logging, make_user_api_key_auth, monkeypatch, enable_error_logs, original_id, callback, expected_counts
+):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails import usage_tracking
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import dequeue_spend_logs
+
+    mixed_outcome_rebuild = callback in {"changed-outcome-then-annotated-pass", "annotated-pass-then-changed-outcome"}
+    exact_outcome_rebuild = callback in {"exact-outcome-change-and-drop-pass", "exact-outcome-change-with-shared-id"}
+
+    class UpdateFailure(CustomLogger):
+        async def async_post_call_failure_hook(self, request_data, **kwargs):
+            evaluations = request_data["metadata"]["standard_logging_guardrail_information"]
+            if callback == "copy":
+                evaluations[:] = deepcopy(evaluations)
+            if callback in {"enrich", "copy", "enrich-child"}:
+                for evaluation in evaluations:
+                    evaluation["guardrail_id"] = "canonical-block"
+            elif callback == "rebuild":
+                evaluations[:] = [{**evaluation, "guardrail_id": "canonical-block"} for evaluation in evaluations]
+            elif callback in {"json", "annotate-rebuilt"}:
+                evaluations[:] = json.loads(json.dumps(evaluations))
+                for evaluation in evaluations:
+                    evaluation["guardrail_id"] = "canonical-block"
+                    if callback == "annotate-rebuilt":
+                        evaluation["guardrail_response"]["annotation"] = "reviewed"
+            elif callback in {"reverse-annotated-verdicts", "reverse-blocks-and-drop-pass"}:
+                evaluations[:] = [
+                    evaluation
+                    for evaluation in json.loads(json.dumps(evaluations))
+                    if evaluation["guardrail_status"] == "guardrail_intervened"
+                ]
+                for index, evaluation in enumerate(evaluations):
+                    evaluation["guardrail_id"] = f"canonical-{index}"
+                    evaluation["guardrail_response"][f"annotation-{index}"] = "reviewed"
+                evaluations.reverse()
+            elif callback in {"action", "rebuilt-action"}:
+                evaluations[:] = (
+                    json.loads(json.dumps(evaluations)) if callback == "rebuilt-action" else deepcopy(evaluations)
+                )
+                for evaluation in evaluations:
+                    evaluation["guardrail_status"] = "success"
+            elif exact_outcome_rebuild or callback == "annotated-outcome-change":
+                evaluations[:] = json.loads(json.dumps(evaluations[:1]))
+                evaluation = evaluations[0]
+                if callback != "exact-outcome-change-with-shared-id":
+                    evaluation["guardrail_id"] = "canonical-block"
+                evaluation["guardrail_status"] = "success"
+                if callback == "annotated-outcome-change":
+                    evaluation["guardrail_response"]["annotation"] = "reviewed"
+            elif callback == "annotate-block-to-match-pass-response":
+                evaluations[:] = json.loads(json.dumps(evaluations[:1]))
+                evaluations[0]["guardrail_response"]["detail"] = "second verdict"
+            elif callback == "rebuild-independent-pass":
+                callback_guardrail = CustomGuardrail(guardrail_name="local-block")
+                callback_guardrail.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response={"source": "guardrail", "annotation": "new result"},
+                    request_data=request_data,
+                    guardrail_status="success",
+                    tracing_detail={"guardrail_id": "canonical-pass"},
+                )
+                callback_guardrail.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response={"source": "other request"},
+                    request_data={"litellm_call_id": "unrelated-request", "metadata": {}},
+                    guardrail_status="guardrail_intervened",
+                    tracing_detail={"guardrail_id": "unrelated-block"},
+                )
+                evaluations[:] = json.loads(json.dumps(evaluations[-1:]))
+            elif mixed_outcome_rebuild:
+                evaluations[:] = json.loads(json.dumps(evaluations))
+                for index, evaluation in enumerate(evaluations):
+                    evaluation["guardrail_id"] = f"canonical-{index}"
+                evaluations[0]["guardrail_status"] = "success"
+                evaluations[1]["guardrail_response"]["annotation"] = "reviewed"
+                if callback == "annotated-pass-then-changed-outcome":
+                    evaluations.reverse()
+            elif callback == "replace-with-plain-verdict":
+                evaluations[:] = [
+                    {
+                        **evaluations[0],
+                        "guardrail_id": "canonical-block",
+                        "guardrail_response": {"source": "independent"},
+                    }
+                ]
+            elif callback in {"keep-rebuilt-pass", "rename-rebuilt-pass"}:
+                evaluations[:] = json.loads(json.dumps(evaluations[1:]))
+                if callback == "rename-rebuilt-pass":
+                    evaluations[0]["guardrail_id"] = "canonical-pass"
+            elif callback == "replace":
+                evaluations.clear()
+                guardrail.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response={},
+                    request_data=request_data,
+                    guardrail_status="guardrail_intervened",
+                    tracing_detail={"guardrail_id": "canonical-block"},
+                )
+            elif callback == "clear":
+                evaluations.clear()
+            if enable_error_logs:
+                proxy_server.general_settings["disable_error_logs"] = False
+
+    class OpaqueResponseDetail:
+        def __deepcopy__(self, memo):
+            raise RuntimeError("response detail cannot be copied")
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"disable_error_logs": True, "use_spend_logs_ledger": False})
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
+    prisma = MagicMock()
+    prisma.spend_log_transactions = []
+    prisma._spend_log_transactions_lock = asyncio.Lock()
+    prisma.db.litellm_dailyguardrailmetrics.upsert = AsyncMock()
+    prisma.db.litellm_spendlogguardrailindex.create_many = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [UpdateFailure(), ProxyDBLogger(spend_writer=lambda: proxy_logging.db_spend_update_writer)],
+    )
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime(2026, 1, 2, tzinfo=timezone.utc),
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "blocked"}],
+        litellm_call_id="blocked-during-error-log-reload",
+        metadata={},
+    )
+    if callback == "enrich-child":
+        request["parent_request_id"] = "outer-request"
+    guardrail = CustomGuardrail(guardrail_name="local-block")
+    for index in range(3 if callback == "reverse-blocks-and-drop-pass" else 2):
+        is_pass = index == 1 and (
+            mixed_outcome_rebuild
+            or exact_outcome_rebuild
+            or callback
+            in {
+                "keep-rebuilt-pass",
+                "rename-rebuilt-pass",
+                "reverse-blocks-and-drop-pass",
+                "annotate-block-to-match-pass-response",
+            }
+        )
+        has_detail = (
+            ((mixed_outcome_rebuild or exact_outcome_rebuild) and index == 0)
+            or (callback in {"reverse-annotated-verdicts", "annotate-block-to-match-pass-response"} and index == 1)
+            or index == 2
+        )
+        distinct_pass = callback in {"reverse-blocks-and-drop-pass", "annotate-block-to-match-pass-response"}
+        guardrail_id = "old-pass" if is_pass and distinct_pass else original_id
+        guardrail.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={
+                "source": "guardrail",
+                **({"detail": "second verdict"} if has_detail else {}),
+                **({"detail": OpaqueResponseDetail()} if callback == "opaque-response" else {}),
+            },
+            request_data=request,
+            guardrail_status="success" if is_pass else "guardrail_intervened",
+            tracing_detail={"guardrail_id": guardrail_id} if guardrail_id else None,
+        )
+    request["litellm_logging_obj"] = logging_obj
+
+    await proxy_logging.post_call_failure_hook(
+        request_data=request,
+        original_exception=GuardrailRaisedException(guardrail_name="local-block", message="blocked"),
+        user_api_key_dict=make_user_api_key_auth(request_route="/chat/completions"),
+    )
+
+    spend_logs = await dequeue_spend_logs(prisma, len(prisma.spend_log_transactions))
+    assert [row["status"] for row in spend_logs] == (["failure"] if enable_error_logs else [])
+    await usage_tracking.process_spend_logs_guardrail_usage(prisma, spend_logs)
+    counts = [
+        (create["guardrail_id"], create["requests_evaluated"], create["blocked_count"])
+        for call in prisma.db.litellm_dailyguardrailmetrics.upsert.call_args_list
+        for create in (call.kwargs["data"]["create"],)
+    ]
+    assert sorted(counts) == expected_counts
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,7 @@ from collections.abc import (
     MutableMapping,
     Sequence,
 )
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import reduce
@@ -70,7 +70,9 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
+    guardrail_evaluation_identity,
     guardrail_request_data_with_streaming,
+    observe_guardrail_evaluations,
     without_server_streaming_classification,
 )
 from litellm.integrations.custom_logger import CustomLogger
@@ -177,6 +179,10 @@ from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     VectorStorePassthroughPlan,
     send_with_vector_store_fallbacks,
 )
+from litellm.proxy.policy_engine.pipeline_executor import (
+    merge_guardrail_evaluation_copies,
+    recorded_guardrail_information,
+)
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.route_priority import (
@@ -185,7 +191,10 @@ from litellm.proxy.route_priority import (
     shadowed_by_builtin_claim,
 )
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
-from litellm.proxy.utils import normalize_route_for_root_path
+from litellm.proxy.utils import (
+    normalize_route_for_root_path,
+    record_suppressed_failure_guardrail_metrics,
+)
 from litellm.repositories.team_repository import TeamRepository
 from litellm.secret_managers.main import get_secret_str
 from litellm.types import utils as types_utils
@@ -206,7 +215,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 )
 from litellm.types.proxy.auth.user_api_key_auth import COMMITTED_BUDGET_SPEND_PARAM
 from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend
-from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, Usage
+from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, StandardLoggingGuardrailInformation, Usage
 
 from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
     is_tinyfish_agent_url,
@@ -222,6 +231,7 @@ from .upstream_usage_headers import (
 )
 
 if TYPE_CHECKING:
+    from litellm.exceptions import ModifyResponseException
     from litellm.proxy.proxy_server import ProxyConfig
 
 router: Final = APIRouter()
@@ -1627,6 +1637,52 @@ async def _opaque_passthrough_response(
     )
 
 
+def _observed_failure_evaluations(
+    request: Mapping[str, object], observed: Sequence[StandardLoggingGuardrailInformation]
+) -> tuple[StandardLoggingGuardrailInformation, ...] | None:
+    if not observed:
+        return None
+    return merge_guardrail_evaluation_copies(observed, recorded_guardrail_information(request, include_tuples=True))
+
+
+def _record_passthrough_guardrail_block(
+    error: "ModifyResponseException",
+    logging_obj: LiteLLMLoggingObj,
+    payload: Mapping[str, object],
+    post_call_data: Mapping[str, object] | None,
+    observed_evaluations: Sequence[StandardLoggingGuardrailInformation],
+) -> AbstractAsyncContextManager[None]:
+    live_raw_evaluations: Final = error.raw_scan_live_evaluations
+    payload_evaluations: Final = recorded_guardrail_information(payload, include_tuples=True)
+    carried_evaluations: Final = (
+        merge_guardrail_evaluation_copies(
+            recorded_guardrail_information(post_call_data or {}),
+            payload_evaluations,
+        )
+        if live_raw_evaluations is None
+        else live_raw_evaluations
+    )
+    raw_evaluation_ids: Final = (
+        frozenset(map(guardrail_evaluation_identity, logging_obj.raw_guardrail_evaluations))
+        if live_raw_evaluations is not None
+        else frozenset()
+    )
+    raw_in_failure_payload: Final = tuple(
+        evaluation
+        for evaluation in payload_evaluations
+        if guardrail_evaluation_identity(evaluation) in raw_evaluation_ids
+    )
+    return record_suppressed_failure_guardrail_metrics(
+        {**payload, "litellm_logging_obj": logging_obj},
+        logging_obj.start_time,
+        error,
+        request_evaluations=(
+            *merge_guardrail_evaluation_copies(observed_evaluations, carried_evaluations),
+            *raw_in_failure_payload,
+        ),
+    )
+
+
 async def pass_through_request(
     request: Request,
     target: str,
@@ -1702,6 +1758,11 @@ async def pass_through_request(
     # the dict post-call guardrails wrote their logging info into; the failure
     # handler reuses it so a guardrail block still surfaces its span/logs
     post_call_guardrail_data: dict[str, object] | None = None
+    observed_evaluations: tuple[StandardLoggingGuardrailInformation, ...] = ()  # rebind-ok: retain copied verdicts
+
+    def record_guardrail_evaluation(evaluation: StandardLoggingGuardrailInformation) -> None:
+        nonlocal observed_evaluations
+        observed_evaluations += (evaluation,)  # rebind-ok: each guardrail verdict is counted
 
     #########################################################
     try:
@@ -1814,12 +1875,13 @@ async def pass_through_request(
         _check_opaque_content(raw_response)
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
-        _parsed_body = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=_parsed_body,
-            call_type="pass_through_endpoint",
-            endpoint_type=endpoint_type,
-        )
+        with observe_guardrail_evaluations(record_guardrail_evaluation):
+            _parsed_body = await proxy_logging_obj.pre_call_hook(  # rebind-ok: pre-call hooks can replace the request
+                user_api_key_dict=user_api_key_dict,
+                data=_parsed_body,
+                call_type="pass_through_endpoint",
+                endpoint_type=endpoint_type,
+            )
         _check_customer_passthrough_model_access(
             request, TypeAdapter(Mapping[str, object]).validate_python(_parsed_body), user_api_key_dict, llm_router
         )
@@ -2358,11 +2420,15 @@ async def pass_through_request(
                 "guardrails": guardrails_to_run,
             }
             post_call_guardrail_data = hook_data
-            response_body = await proxy_logging_obj.post_call_success_hook(
-                data=hook_data,
-                user_api_key_dict=user_api_key_dict,
-                response=response_body,
+            observed_evaluations = merge_guardrail_evaluation_copies(  # rebind-ok: retain prior metadata
+                observed_evaluations, recorded_guardrail_information(hook_data)
             )
+            with observe_guardrail_evaluations(record_guardrail_evaluation):
+                response_body = await proxy_logging_obj.post_call_success_hook(  # rebind-ok: hook can replace body
+                    data=hook_data,
+                    user_api_key_dict=user_api_key_dict,
+                    response=response_body,
+                )
             if isinstance(response_body, dict):
                 content = json.dumps(response_body).encode("utf-8")
                 _content_modified = True
@@ -2511,18 +2577,31 @@ async def pass_through_request(
             str(e.message or "")[:200],
         )
         try:
-            await proxy_logging_obj.post_call_failure_hook(
-                user_api_key_dict=user_api_key_dict,
-                original_exception=e,
-                request_data=_build_passthrough_failure_request_payload(
-                    parsed_body=e.request_data,
-                    kwargs={"call_type": CallTypes.pass_through.value, "litellm_call_id": litellm_call_id},
-                    logging_obj=None,
-                    custom_llm_provider=custom_llm_provider,
-                    url=url,
-                    builtin_provider_route=builtin_provider_route,
-                ),
+            modified_response_payload: Final = _build_passthrough_failure_request_payload(
+                parsed_body=e.request_data,
+                kwargs={"call_type": CallTypes.pass_through.value, "litellm_call_id": litellm_call_id},
+                logging_obj=None,
+                custom_llm_provider=custom_llm_provider,
+                url=url,
+                builtin_provider_route=builtin_provider_route,
             )
+            async with (
+                _record_passthrough_guardrail_block(
+                    e,
+                    logging_obj,
+                    modified_response_payload,
+                    post_call_guardrail_data,
+                    observed_evaluations,
+                )
+                if logging_obj is not None
+                else nullcontext()
+            ):
+                await proxy_logging_obj.post_call_failure_hook(
+                    user_api_key_dict=user_api_key_dict,
+                    original_exception=e,
+                    request_data=modified_response_payload,
+                    record_guardrail_metrics=False,
+                )
         except Exception:
             verbose_proxy_logger.warning(
                 "pass_through_endpoint: post_call_failure_hook raised during guardrail block",
@@ -2581,6 +2660,7 @@ async def pass_through_request(
             traceback_str=traceback.format_exc(
                 limit=MAXIMUM_TRACEBACK_LINES_TO_LOG,
             ),
+            guardrail_evaluations=_observed_failure_evaluations(request_payload, observed_evaluations),
         )
 
         #########################################################

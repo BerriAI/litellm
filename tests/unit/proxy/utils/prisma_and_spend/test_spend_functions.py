@@ -455,6 +455,25 @@ async def test_drain_spend_logs_queue_gives_up_after_max_passes(
 
 
 @pytest.mark.asyncio
+async def test_shutdown_attempts_pending_guardrail_metrics_once_when_no_spend_rows_remain(
+    mock_prisma_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import utils as proxy_utils
+    from litellm.proxy.guardrails import usage_tracking
+
+    full_flush = AsyncMock()
+    metrics_flush = AsyncMock()
+    monkeypatch.setattr(proxy_utils, "_run_spend_logs_job", full_flush)
+    monkeypatch.setattr(usage_tracking, "pending_guardrail_metrics_count", lambda: 1)
+    monkeypatch.setattr(usage_tracking, "retry_pending_guardrail_usage", metrics_flush)
+
+    await drain_spend_logs_queue(mock_prisma_client, None, MagicMock())
+
+    full_flush.assert_not_awaited()
+    metrics_flush.assert_awaited_once_with(mock_prisma_client)
+
+
+@pytest.mark.asyncio
 async def test_monitor_spend_logs_queue_invokes_job_when_queue_nonempty(
     mock_prisma_client: Any,
     make_spend_log_row: Any,
@@ -730,10 +749,30 @@ def _parked_request_ids(fake_redis: Any) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_drain_spend_logs_queue_parks_unwritable_rows_in_redis_on_shutdown(
-    mock_prisma_client: Any, make_spend_log_row: Any, proxy_logging_with_redis: MagicMock, fake_redis: Any
+    mock_prisma_client: Any,
+    make_spend_log_row: Any,
+    proxy_logging_with_redis: MagicMock,
+    fake_redis: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from prisma.errors import TableNotFoundError
 
+    from litellm.proxy.guardrails import usage_tracking
+
+    pending: Final = usage_tracking.PendingRollups()
+    await usage_tracking.queue_unlogged_guardrail_metrics(
+        [{"guardrail_id": "input-filter", "guardrail_status": "guardrail_intervened"}],
+        datetime(2026, 8, 17, tzinfo=timezone.utc),
+        pending=pending,
+    )
+    monkeypatch.setattr(usage_tracking, "pending_guardrail_metrics_count", lambda: len(pending.metrics))
+    monkeypatch.setattr(usage_tracking, "retry_pending_guardrail_usage", AsyncMock(side_effect=_table_gone_error()))
+
+    async def park_metrics(redis: Any) -> None:
+        await usage_tracking_park(redis, pending=pending)
+
+    usage_tracking_park: Final = usage_tracking.park_pending_guardrail_metrics
+    monkeypatch.setattr(usage_tracking, "park_pending_guardrail_metrics", park_metrics)
     mock_prisma_client.spend_log_transactions = [
         make_spend_log_row(request_id="r1"),
         make_spend_log_row(request_id="r2"),
@@ -749,6 +788,12 @@ async def test_drain_spend_logs_queue_parks_unwritable_rows_in_redis_on_shutdown
 
     assert mock_prisma_client.spend_log_transactions == []
     assert sorted(_parked_request_ids(fake_redis)) == ["r1", "r2"]
+    assert [json.loads(row) for row in fake_redis.items["litellm_guardrail_metrics_buffer"]] == [
+        [
+            ["input-filter", "2026-08-17"],
+            {"requests_evaluated": 1, "passed_count": 0, "blocked_count": 1, "flagged_count": 0},
+        ]
+    ]
 
 
 @pytest.mark.asyncio

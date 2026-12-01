@@ -216,6 +216,10 @@ async def _track_guardrail_usage_of_cost_row(
         )
 
 
+def is_failure_spend_log(payload: Mapping[str, object]) -> bool:
+    return payload.get("status") == "failure"
+
+
 def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
     """A poll of a job whose cost is charged once, by the first poll that sees it, however often it is polled.
 
@@ -921,7 +925,7 @@ class DBSpendUpdateWriter:
             litellm_proxy_budget_name,
             prisma_client,
         )
-        from litellm.proxy.utils import ProxyUpdateSpend, hash_token
+        from litellm.proxy.utils import ProxyUpdateSpend, hash_token, note_kept_failure_spend_log
 
         proxy_settings: Final = cast(  # cast-ok: proxy settings use string keys
             Mapping[str, object], general_settings
@@ -1016,10 +1020,9 @@ class DBSpendUpdateWriter:
                 if columns["accounting_delivery_id"] is not None:
                     payload["accounting_delivery_id"] = columns["accounting_delivery_id"]
                 payload["accounting_payload"] = columns["accounting_payload"]
+            is_failure: Final = is_failure_spend_log(payload)
             keep_spend_logs: Final = disable_spend_logs is False and not (
-                "status" in payload
-                and payload["status"] == "failure"
-                and proxy_settings.get("disable_error_logs") is True
+                is_failure and proxy_settings.get("disable_error_logs") is True
             )
             if not await self._record_spend_log(
                 payload=payload,
@@ -1028,6 +1031,8 @@ class DBSpendUpdateWriter:
                 llm_router=llm_router,
             ):
                 return False
+            if keep_spend_logs and is_failure:
+                note_kept_failure_spend_log(request_fields, payload)
 
             # The auto-router router-day rollup is an aggregate like the daily spend tables, so it is
             # written whether or not per-request spend logs are kept; per-session rows are not.
