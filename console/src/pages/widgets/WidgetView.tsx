@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useMe } from '../../auth/AuthProvider';
 import type { WidgetPanel } from '../kit/types';
 import { ApiReference } from './ApiReference';
+import { ProviderConnections } from './ProviderConnections';
 import { ReleaseNotes } from './ReleaseNotes';
 import { SpendExport } from './SpendExport';
 import { TraceLink } from './TraceLink';
@@ -18,6 +19,8 @@ function Body({ name }: { name: WidgetPanel['name'] }) {
       return <TransformRequest />;
     case 'release_notes':
       return <ReleaseNotes />;
+    case 'provider_connections':
+      return <ProviderConnections />;
     case 'trace_link':
       return <TraceLink />;
   }

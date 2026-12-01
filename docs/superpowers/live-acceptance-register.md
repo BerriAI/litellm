@@ -1233,6 +1233,9 @@ pangea、crowdstrike_aidr 更正（2026-12-01，用户裁定覆盖上一段）�
 ## 102. MCP 授权服务器：ID-JAG、token exchange、BYOK 与上游授权（2026-12-01，未联网）
 
 `app::oauth::exchange` 只经本地替身（`AssertionVerifier`、`PrincipalDirectory`、`ReplayGuard`）验证，没有对 Keycloak、Okta、Entra 的真实核对：ID-JAG 的 `aud` 取值（网关基址与 `{base}/mcp`）、`client_id` 声明是否必带、`cnf` 的出现形态、各 IdP 对 RFC 8693 `subject_token_type` 的接受范围，都按 RFC 7523、RFC 8693 与设计 §8.10.12 实现，待凭证到位后逐家核对。`/token` 的 HTTP Basic 客户端认证按 RFC 6749 §2.3.1（用户名与密码先做 form 编码），各客户端库的实际编码未核。`UpstreamConnect` 经 `AuthorizationCodeClient` 的授权码流在真实上游（带 DCR 或预注册客户端）上未跑过；CIMD（`client_id` 为 URL）只验证了本网关发布的文档形态与拉取侧的 URL 策略，没有对真实支持 CIMD 的授权服务器联调。
+## (number at merge) P10 数据页批（p10-pages-data，Tasks 40、41，2026-12-01）
+
+这批页面按 feature/p10-models、p10-spend、p10-reqlogs、p10-ops、p10-tenancy 的路由处理器和 DTO 编写，那些分支合并前没有任何一页在真实网关上跑过，合并后要整批重跑 `console::pages_models`、`console::pages_usage` 与四个 Playwright 用例。欠账：(1) `pages_usage::request_body_viewer_requires_the_read_body_permission_and_renders_as_text` 与 `logs.spec.ts` 靠一次被网关拒绝的数据面请求（未知模型）产生带正文的请求日志，该请求是否进入请求日志、正文模式 `all` 下是否保存，只有合并后才能确认。(2) `spend-export.spec.ts` 等待后台任务把导出做成 `succeeded`，要求测试进程里的任务运行器在跑 `spend_export_build`。(3) `auto_router`、`passthrough_route_acl` 里只有后者有控件（key 的 `allowed_passthrough_routes`）；`router-profiles`、`tools`、`compliance-checks`、`subscription-accounts`、guardrail 评估设置在任何分支都没有路由，对应功能键显示“尚不可用”并列出设计里的路由名，`cost-optimization` 与 `models-and-endpoints` 的 `gated` 里因此不含 `auto_router`。(4) 价格覆盖的 PATCH 没有 If-Match（以 `revision` 为版本线），If-Match 的编辑路径由成本调整 `cost-adjustments` 承担。(5) 首页发行说明读 `console/src/pages/widgets/releaseNotes.json`，当前无条目，条目由发布流程写入。(6) `/utils/transform_request` 是数据面实际路由（设计写的是 `/v1/utils/transform_request`），能力 `transform_debug` 由网关判定。
 
 ## 103. P10 数据页批（p10-pages-data，Tasks 40、41，2026-12-01）
 

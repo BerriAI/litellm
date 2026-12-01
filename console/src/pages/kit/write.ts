@@ -59,6 +59,7 @@ function typed(field: Field, raw: string): unknown {
 /** The body a form makes: its typed, non-empty fields over the fixed body. Path fields stay out. */
 export function bodyOf(submit: Submit, values: Values): Record<string, unknown> | undefined {
   const inPath = new Set(pathParams(submit.path));
+  if (submit.ifMatchFrom !== undefined) inPath.add(submit.ifMatchFrom);
   const body: Record<string, unknown> = { ...(submit.body ?? {}) };
   for (const field of submit.fields ?? []) {
     if (inPath.has(field.name)) continue;
@@ -105,6 +106,13 @@ export async function perform(
   if (submit.etagFrom !== undefined) {
     const read = await request<unknown>('GET', fillPath(submit.etagFrom, source));
     if (read.etag !== undefined) ifMatch = read.etag;
+  }
+  if (submit.ifMatchFrom !== undefined) {
+    const held = source[submit.ifMatchFrom];
+    if (typeof held !== 'string' && typeof held !== 'number') throw new FieldError(submit.ifMatchFrom);
+    const version = String(held).trim();
+    if (!/^\d+$/.test(version)) throw new FieldError(submit.ifMatchFrom);
+    ifMatch = `"${version}"`;
   }
   const opts: RequestOptions = {};
   if (body !== undefined) opts.body = body;
