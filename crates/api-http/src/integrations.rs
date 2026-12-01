@@ -36,6 +36,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use crate::admin::{data_page_reply, data_reply, shape};
 use crate::auth::credentials;
 use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::ErrorProtocol;
@@ -293,36 +294,48 @@ fn timestamp(at: Timestamp) -> String {
     at.to_string()
 }
 
-fn scope_json(scope: &IntegrationScope) -> Value {
-    match scope {
-        IntegrationScope::Global => json!({ "type": "global" }),
-        IntegrationScope::Org(org) => json!({ "type": "org", "org_id": org.to_string() }),
-        IntegrationScope::Team { org, team } => {
-            json!({ "type": "team", "org_id": org.to_string(), "team_id": team.to_string() })
+fn scope_view(scope: &IntegrationScope) -> IntegrationScopeView {
+    let view = |kind: &str, org: Option<String>, team: Option<String>, key: Option<String>| {
+        IntegrationScopeView {
+            kind: kind.to_owned(),
+            org_id: org,
+            team_id: team,
+            key_id: key,
         }
-        IntegrationScope::Key { org, team, key } => json!({
-            "type": "key",
-            "org_id": org.to_string(),
-            "team_id": team.to_string(),
-            "key_id": key.to_string(),
-        }),
+    };
+    match scope {
+        IntegrationScope::Global => view("global", None, None, None),
+        IntegrationScope::Org(org) => view("org", Some(org.to_string()), None, None),
+        IntegrationScope::Team { org, team } => {
+            view("team", Some(org.to_string()), Some(team.to_string()), None)
+        }
+        IntegrationScope::Key { org, team, key } => view(
+            "key",
+            Some(org.to_string()),
+            Some(team.to_string()),
+            Some(key.to_string()),
+        ),
     }
 }
 
 fn record_json(rec: &IntegrationRecord) -> Value {
-    json!({
-        "id": rec.id.to_string(),
-        "kind": rec.kind.id(),
-        "scope": scope_json(&rec.scope),
-        "name": rec.name,
-        "enabled": rec.enabled,
-        "config": rec.config,
-        "credential_id": rec.credential_id.map(|c| c.to_string()),
-        "event_kinds": rec.event_kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
-        "suppress_inherited": rec.suppress_inherited,
-        "content": rec.content,
-        "version": rec.version,
-        "created_by": rec.created_by,
+    shape(&IntegrationView {
+        id: rec.id.to_string(),
+        kind: rec.kind.id().to_owned(),
+        scope: scope_view(&rec.scope),
+        name: rec.name.clone(),
+        enabled: rec.enabled,
+        config: rec.config.clone(),
+        credential_id: rec.credential_id.map(|c| c.to_string()),
+        event_kinds: rec
+            .event_kinds
+            .iter()
+            .map(|k| k.as_str().to_owned())
+            .collect(),
+        suppress_inherited: rec.suppress_inherited,
+        content: shape(&rec.content),
+        version: rec.version,
+        created_by: shape(&rec.created_by),
     })
 }
 
@@ -352,52 +365,60 @@ fn breaker_name(state: BreakerState) -> &'static str {
 }
 
 fn status_json(status: &IntegrationStatus) -> Value {
-    json!({
-        "enabled": status.enabled,
-        "state": state_name(status.state),
-        "cursor_seq": status.cursor_seq,
-        "watermark": status.watermark,
-        "lag": status.watermark.saturating_sub(status.cursor_seq),
-        "consecutive_failures": status.consecutive_failures,
-        "breaker": breaker_name(status.breaker),
-        "next_attempt_at": timestamp(status.next_attempt_at),
-        "last_error": status.last_error,
-        "dlq_depth": status.dlq_depth,
-        "gaps": status.gaps,
+    shape(&IntegrationStatusView {
+        enabled: status.enabled,
+        state: state_name(status.state).to_owned(),
+        cursor_seq: status.cursor_seq,
+        watermark: status.watermark,
+        lag: status.watermark.saturating_sub(status.cursor_seq),
+        consecutive_failures: status.consecutive_failures,
+        breaker: breaker_name(status.breaker).to_owned(),
+        next_attempt_at: timestamp(status.next_attempt_at),
+        last_error: status.last_error.clone(),
+        dlq_depth: status.dlq_depth,
+        gaps: status.gaps,
     })
 }
 
 fn kind_json(info: &KindInfo) -> Value {
-    json!({
-        "id": info.id,
-        "aliases": info.aliases,
-        "family": info.family,
-        "delivery": info.delivery,
-        "license_feature": info.feature,
-        "schema": info.schema,
+    shape(&IntegrationKindView {
+        id: info.id.to_owned(),
+        aliases: info
+            .aliases
+            .iter()
+            .map(|alias| (*alias).to_owned())
+            .collect(),
+        family: info.family.to_owned(),
+        delivery: info.delivery.to_owned(),
+        license_feature: info.feature.map(str::to_owned),
+        schema: info.schema.clone(),
     })
 }
 
 fn export_json(run: &ExportRun) -> Value {
-    json!({
-        "integration_id": run.integration_id.to_string(),
-        "window_start": timestamp(run.window_start),
-        "window_end": timestamp(run.window_end),
-        "status": run.status,
-        "rows": run.rows,
-        "started_at": timestamp(run.started_at),
-        "finished_at": run.finished_at.map(timestamp),
+    shape(&ExportRunView {
+        integration_id: run.integration_id.to_string(),
+        window_start: timestamp(run.window_start),
+        window_end: timestamp(run.window_end),
+        status: run.status.clone(),
+        rows: run.rows,
+        started_at: timestamp(run.started_at),
+        finished_at: run.finished_at.map(timestamp),
     })
 }
 
 fn consent_json(consent: &Consent) -> Value {
-    json!({
-        "org_id": consent.org.to_string(),
-        "target_kind": consent.target_kind.as_str(),
-        "target_id": consent.target_id.to_string(),
-        "data_categories": consent.data_categories.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-        "consented_at": timestamp(consent.consented_at),
-        "consented_by": consent.consented_by,
+    shape(&PluginConsentView {
+        org_id: consent.org.to_string(),
+        target_kind: consent.target_kind.as_str().to_owned(),
+        target_id: consent.target_id.to_string(),
+        data_categories: consent
+            .data_categories
+            .iter()
+            .map(|c| c.as_str().to_owned())
+            .collect(),
+        consented_at: timestamp(consent.consented_at),
+        consented_by: shape(&consent.consented_by),
     })
 }
 
@@ -538,10 +559,10 @@ where
         let page = call.admin.list(&call.actor, after, query.limit).await?;
         Ok(json_response(
             StatusCode::OK,
-            &json!({
-                "data": page.items.iter().map(record_json).collect::<Vec<_>>(),
-                "next_cursor": page.next.map(|id| id.to_string()),
-            }),
+            &data_page_reply(
+                page.items.iter().map(record_json).collect(),
+                page.next.map(|id| id.to_string()),
+            ),
         ))
     })
     .await
@@ -690,12 +711,12 @@ where
             };
             Ok(json_response(
                 StatusCode::OK,
-                &json!({
-                    "delivered": delivered,
-                    "phase": phase,
-                    "status": summary.status,
-                    "elapsed_ms": u64::try_from(summary.elapsed.as_millis()).unwrap_or(u64::MAX),
-                    "body": summary.body,
+                &shape(&IntegrationTestReply {
+                    delivered,
+                    phase: shape(&phase),
+                    status: summary.status,
+                    elapsed_ms: u64::try_from(summary.elapsed.as_millis()).unwrap_or(u64::MAX),
+                    body: summary.body,
                 }),
             ))
         },
@@ -785,7 +806,9 @@ where
             call.admin.rewind(&call.actor, id, body.to_seq).await?;
             Ok(json_response(
                 StatusCode::OK,
-                &json!({ "cursor_seq": body.to_seq }),
+                &shape(&IntegrationRewindReply {
+                    cursor_seq: body.to_seq,
+                }),
             ))
         },
     )
@@ -815,18 +838,18 @@ where
             let data: Vec<Value> = entries
                 .iter()
                 .map(|view| {
-                    json!({
-                        "seq": view.seq,
-                        "event_id": view.entry.event.event_id.to_string(),
-                        "kind": view.entry.event.kind.as_str(),
-                        "reason": view.entry.reason,
-                        "attempts": view.entry.attempts,
-                        "parked_at": timestamp(view.entry.parked_at),
-                        "had_content": view.entry.had_content,
+                    shape(&DeadLetterEntryView {
+                        seq: view.seq,
+                        event_id: view.entry.event.event_id.to_string(),
+                        kind: view.entry.event.kind.as_str().to_owned(),
+                        reason: shape(&view.entry.reason),
+                        attempts: shape(&view.entry.attempts),
+                        parked_at: timestamp(view.entry.parked_at),
+                        had_content: view.entry.had_content,
                     })
                 })
                 .collect();
-            Ok(json_response(StatusCode::OK, &json!({ "data": data })))
+            Ok(json_response(StatusCode::OK, &data_reply(data)))
         },
     )
     .await
@@ -852,7 +875,10 @@ where
                 .await?;
             Ok(json_response(
                 StatusCode::OK,
-                &json!({ "replayed": true, "content_expired": outcome.content_expired }),
+                &shape(&DeadLetterReplayReply {
+                    replayed: true,
+                    content_expired: outcome.content_expired,
+                }),
             ))
         },
     )
@@ -893,7 +919,7 @@ where
         "/admin/v1/integration-kinds",
         |call| async move {
             let kinds: Vec<Value> = call.admin.kinds().iter().map(kind_json).collect();
-            Ok(json_response(StatusCode::OK, &json!({ "data": kinds })))
+            Ok(json_response(StatusCode::OK, &data_reply(kinds)))
         },
     )
     .await
@@ -913,10 +939,10 @@ where
             .await?;
         Ok(json_response(
             StatusCode::OK,
-            &json!({
-                "data": page.items.iter().map(export_json).collect::<Vec<_>>(),
-                "next_cursor": page.next.map(export_cursor_text),
-            }),
+            &data_page_reply(
+                page.items.iter().map(export_json).collect(),
+                page.next.map(export_cursor_text),
+            ),
         ))
     })
     .await
@@ -968,7 +994,12 @@ where
         |call| async move {
             let owner = policy_ref(call.parts.uri.path(), &id)?;
             let policy = call.admin.logging_policy(&call.actor, owner).await?;
-            Ok(json_response(StatusCode::OK, &json!({ "policy": policy })))
+            Ok(json_response(
+                StatusCode::OK,
+                &shape(&LoggingPolicyReply {
+                    policy: shape(&policy),
+                }),
+            ))
         },
     )
     .await
@@ -993,7 +1024,12 @@ where
             call.admin
                 .put_logging_policy(&call.actor, owner, policy.clone())
                 .await?;
-            Ok(json_response(StatusCode::OK, &json!({ "policy": policy })))
+            Ok(json_response(
+                StatusCode::OK,
+                &shape(&LoggingPolicyReply {
+                    policy: shape(&policy),
+                }),
+            ))
         },
     )
     .await
@@ -1008,7 +1044,7 @@ where
         let consents = call.admin.consents(&call.actor).await?;
         Ok(json_response(
             StatusCode::OK,
-            &json!({ "data": consents.iter().map(consent_json).collect::<Vec<_>>() }),
+            &data_reply(consents.iter().map(consent_json).collect()),
         ))
     })
     .await
@@ -1146,8 +1182,11 @@ where
 pub struct IntegrationScopeView {
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub team_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
 }
 
@@ -1164,16 +1203,19 @@ pub struct IntegrationView {
     pub credential_id: Option<String>,
     pub event_kinds: Vec<String>,
     pub suppress_inherited: bool,
-    pub content: String,
+    #[schema(value_type = String)]
+    pub content: Value,
     pub version: u64,
-    pub created_by: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub created_by: Value,
 }
 
 /// The result of sending a test event; `phase` names where a failed delivery stopped.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct IntegrationTestReply {
     pub delivered: bool,
-    pub phase: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub phase: Value,
     pub status: Option<u16>,
     pub elapsed_ms: u64,
     pub body: String,
@@ -1207,8 +1249,10 @@ pub struct DeadLetterEntryView {
     pub seq: u64,
     pub event_id: String,
     pub kind: String,
-    pub reason: String,
-    pub attempts: u32,
+    #[schema(value_type = String)]
+    pub reason: Value,
+    #[schema(value_type = u32)]
+    pub attempts: Value,
     pub parked_at: String,
     pub had_content: bool,
 }
@@ -1284,7 +1328,8 @@ pub struct LoggingPolicyView {
 /// The policy an organization, team or key sets itself; `policy` is null when it sets none.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct LoggingPolicyReply {
-    pub policy: Option<LoggingPolicyView>,
+    #[schema(value_type = Option<LoggingPolicyView>)]
+    pub policy: Value,
 }
 
 /// An organization's consent to share data categories with a plugin target.
@@ -1295,5 +1340,6 @@ pub struct PluginConsentView {
     pub target_id: String,
     pub data_categories: Vec<String>,
     pub consented_at: String,
-    pub consented_by: String,
+    #[schema(value_type = String)]
+    pub consented_by: Value,
 }

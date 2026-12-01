@@ -13,11 +13,11 @@ use litellm_app::identity::onboarding::{InvitationAdminFlows, InvitationRow, Inv
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{InvitationId, OrgId, TeamId};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, Page, json_body};
-use super::{created, no_content, parsed, path_id, query_param};
+use super::{created, no_content, parsed, path_id, query_param, shape};
 use crate::session::PublicEdge;
 
 /// Whether `POST /admin/v1/invitations` is mounted. An invitation link may only reach the invited
@@ -56,17 +56,17 @@ where
 }
 
 fn invitation_json(row: &InvitationRow) -> Value {
-    json!({
-        "id": row.id,
-        "org_id": row.org,
-        "team_id": row.team,
-        "email": row.email,
-        "role": row.role.name(),
-        "expires_at": row.expires_at.to_string(),
-        "accepted_at": row.accepted_at.map(|at| at.to_string()),
-        "revoked_at": row.revoked_at.map(|at| at.to_string()),
-        "created_by": row.created_by,
-        "created_at": row.created_at.to_string(),
+    shape(&InvitationView {
+        id: row.id.to_string(),
+        org_id: row.org.to_string(),
+        team_id: row.team.map(|team| team.to_string()),
+        email: row.email.clone(),
+        role: row.role.name().to_owned(),
+        expires_at: row.expires_at.to_string(),
+        accepted_at: row.accepted_at.map(|at| at.to_string()),
+        revoked_at: row.revoked_at.map(|at| at.to_string()),
+        created_by: shape(&row.created_by),
+        created_at: row.created_at.to_string(),
     })
 }
 
@@ -107,13 +107,13 @@ async fn create<Au: AdminAuthority, In: InvitationAdminFlows>(
         role: parsed(&body.role, "role")?,
     };
     let invitation = st.service.invite(&caller.actor, request).await?;
-    Ok(created(&json!({
-        "id": invitation.invitation,
-        "org_id": invitation.org,
-        "team_id": invitation.team,
-        "role": invitation.role.name(),
-        "email": invitation.email,
-        "expires_at": invitation.expires_at.to_string(),
+    Ok(created(&shape(&InvitationCreated {
+        id: invitation.invitation.to_string(),
+        org_id: invitation.org.to_string(),
+        team_id: invitation.team.map(|team| team.to_string()),
+        role: invitation.role.name().to_owned(),
+        email: invitation.email,
+        expires_at: invitation.expires_at.to_string(),
     })))
 }
 
@@ -162,7 +162,8 @@ pub struct InvitationView {
     pub expires_at: String,
     pub accepted_at: Option<String>,
     pub revoked_at: Option<String>,
-    pub created_by: String,
+    #[schema(value_type = String)]
+    pub created_by: Value,
     pub created_at: String,
 }
 

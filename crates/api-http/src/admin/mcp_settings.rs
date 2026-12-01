@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, json_body};
-use super::{ok, path_id};
+use super::{ok, path_id, shape};
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
 where
@@ -70,11 +70,18 @@ impl From<SettingsError> for AdminError {
 }
 
 fn platform_json(view: &PlatformSemanticSettings) -> Value {
-    json!({"settings": view.settings, "version": view.version})
+    shape(&PlatformSemanticReply {
+        settings: shape(&view.settings),
+        version: view.version,
+    })
 }
 
 fn org_json(view: &OrgSemanticSettings) -> Value {
-    json!({"override": view.over, "effective": view.effective, "version": view.version})
+    shape(&OrgSemanticReply {
+        over: shape(&view.over),
+        effective: shape(&view.effective),
+        version: view.version,
+    })
 }
 
 async fn read_platform<Au: AdminAuthority, S: SettingsFlows>(
@@ -152,7 +159,8 @@ pub struct SemanticFilterOverrideBody {
 /// write).
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct PlatformSemanticReply {
-    pub settings: SemanticFilterSettingsBody,
+    #[schema(value_type = SemanticFilterSettingsBody)]
+    pub settings: Value,
     pub version: Option<u64>,
 }
 
@@ -160,7 +168,9 @@ pub struct PlatformSemanticReply {
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct OrgSemanticReply {
     #[serde(rename = "override")]
-    pub over: SemanticFilterOverrideBody,
-    pub effective: SemanticFilterSettingsBody,
+    #[schema(value_type = SemanticFilterOverrideBody)]
+    pub over: Value,
+    #[schema(value_type = SemanticFilterSettingsBody)]
+    pub effective: Value,
     pub version: Option<u64>,
 }

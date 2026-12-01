@@ -33,6 +33,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use crate::admin::{data_reply, shape};
 use crate::auth::credentials;
 use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::ErrorProtocol;
@@ -266,77 +267,86 @@ fn pattern_name(pattern: AlertPattern) -> &'static str {
     }
 }
 
-fn scope_json(scope: &RouteScope) -> Value {
+fn scope_view(scope: &RouteScope) -> AlertScopeView {
+    let view = |kind: &str, org: Option<String>, team: Option<String>| AlertScopeView {
+        kind: kind.to_owned(),
+        org_id: org,
+        team_id: team,
+    };
     match scope {
-        RouteScope::Global => json!({ "type": "global" }),
-        RouteScope::Org(org) => json!({ "type": "org", "org_id": org.to_string() }),
+        RouteScope::Global => view("global", None, None),
+        RouteScope::Org(org) => view("org", Some(org.to_string()), None),
         RouteScope::Team { org, team } => {
-            json!({ "type": "team", "org_id": org.to_string(), "team_id": team.to_string() })
+            view("team", Some(org.to_string()), Some(team.to_string()))
         }
     }
 }
 
 fn channel_json(row: &ChannelRow) -> Value {
-    json!({
-        "id": row.id.to_string(),
-        "kind": row.kind.name(),
-        "owner_org": row.owner_org.map(|org| org.to_string()),
-        "config": row.config,
-        "credential_id": row.credential.map(|c| c.to_string()),
-        "active": row.active,
+    shape(&AlertChannelView {
+        id: row.id.to_string(),
+        kind: row.kind.name().to_owned(),
+        owner_org: row.owner_org.map(|org| org.to_string()),
+        config: row.config.clone(),
+        credential_id: row.credential.map(|c| c.to_string()),
+        active: row.active,
     })
 }
 
 fn route_json(stored: &StoredRoute) -> Value {
     let route = &stored.route;
-    json!({
-        "id": stored.id.to_string(),
-        "alert_type": pattern_name(route.pattern),
-        "scope": scope_json(&route.scope),
-        "min_level": level_name(route.min_level),
-        "channel_id": route.channel.to_string(),
-        "filter": route.filter,
-        "enabled": route.enabled,
-        "digest_interval_s": route.digest_interval.map(|d| d.as_secs()),
+    shape(&AlertRouteView {
+        id: stored.id.to_string(),
+        alert_type: pattern_name(route.pattern).to_owned(),
+        scope: scope_view(&route.scope),
+        min_level: level_name(route.min_level).to_owned(),
+        channel_id: route.channel.to_string(),
+        filter: route.filter.clone(),
+        enabled: route.enabled,
+        digest_interval_s: route.digest_interval.map(|d| d.as_secs()),
     })
 }
 
 fn silence_json(stored: &StoredSilence) -> Value {
     let silence = &stored.silence;
-    json!({
-        "id": stored.id.to_string(),
-        "alert_type": pattern_name(silence.pattern),
-        "scope": scope_json(&silence.scope),
-        "filter": silence.filter,
-        "starts_at": timestamp(silence.starts_at),
-        "ends_at": timestamp(silence.ends_at),
-        "created_by": stored.created_by,
-        "reason": stored.reason,
+    shape(&AlertSilenceView {
+        id: stored.id.to_string(),
+        alert_type: pattern_name(silence.pattern).to_owned(),
+        scope: scope_view(&silence.scope),
+        filter: silence.filter.clone(),
+        starts_at: timestamp(silence.starts_at),
+        ends_at: timestamp(silence.ends_at),
+        created_by: stored.created_by.clone(),
+        reason: stored.reason.clone(),
     })
 }
 
 fn history_json(row: &HistoryRow) -> Value {
-    json!({
-        "alert_type": row.alert_type,
-        "dedup_key": row.dedup_key,
-        "channel_id": row.channel.to_string(),
-        "template": row.template,
-        "result": row.result,
-        "attempted_at": timestamp(row.attempted_at),
-        "count": row.count,
+    shape(&AlertHistoryView {
+        alert_type: row.alert_type.clone(),
+        dedup_key: row.dedup_key.clone(),
+        channel_id: row.channel.to_string(),
+        template: row.template.clone(),
+        result: row.result.clone(),
+        attempted_at: timestamp(row.attempted_at),
+        count: row.count,
     })
 }
 
 fn detector_json(setting: &DetectorSetting) -> Value {
-    json!({
-        "detector": setting.detector,
-        "org_id": setting.org.map(|org| org.to_string()),
-        "settings": setting.settings,
+    shape(&AlertDetectorView {
+        detector: setting.detector.clone(),
+        org_id: setting.org.map(|org| org.to_string()),
+        settings: setting.settings.clone(),
     })
 }
 
 fn email_event_json(row: &EmailEventRow) -> Value {
-    json!({ "event": row.event, "enabled": row.enabled, "template": row.template })
+    shape(&EmailEventSettingView {
+        event: row.event.clone(),
+        enabled: row.enabled,
+        template: row.template.clone(),
+    })
 }
 
 fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -501,7 +511,7 @@ pub(crate) struct ResetBody {
 type Api<A> = Arc<AlertingApi<A>>;
 
 fn data(items: Vec<Value>) -> Response {
-    json_response(StatusCode::OK, &json!({ "data": items }))
+    json_response(StatusCode::OK, &data_reply(items))
 }
 
 async fn list_channels<A: ApiAuthentication + 'static>(
@@ -618,9 +628,9 @@ async fn test_channel<A: ApiAuthentication + 'static>(
             let result = call.admin.test_channel(&call.actor, parse_id(&id)?).await?;
             Ok(json_response(
                 StatusCode::OK,
-                &json!({
-                    "delivered": result == TestResult::Delivered,
-                    "result": result.code(),
+                &shape(&AlertChannelTestReply {
+                    delivered: result == TestResult::Delivered,
+                    result: result.code().to_owned(),
                 }),
             ))
         },
@@ -895,7 +905,9 @@ where
 pub struct AlertScopeView {
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub team_id: Option<String>,
 }
 
@@ -938,7 +950,7 @@ pub struct AlertSilenceView {
     pub filter: Option<String>,
     pub starts_at: String,
     pub ends_at: String,
-    pub created_by: Option<String>,
+    pub created_by: String,
     pub reason: Option<String>,
 }
 
@@ -948,10 +960,10 @@ pub struct AlertHistoryView {
     pub alert_type: String,
     pub dedup_key: String,
     pub channel_id: String,
-    pub template: String,
+    pub template: Option<String>,
     pub result: String,
     pub attempted_at: String,
-    pub count: u64,
+    pub count: i64,
 }
 
 /// The settings of an alert detector, platform-wide or of one organization.

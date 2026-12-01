@@ -4,6 +4,7 @@
 //! route-coverage test; the helper below also documents the admin routes that carry no
 //! `#[utoipa::path]` of their own.
 
+use utoipa::openapi::header::Header;
 use utoipa::openapi::path::{HttpMethod, OperationBuilder, ParameterBuilder, ParameterIn};
 use utoipa::openapi::request_body::RequestBodyBuilder;
 use utoipa::openapi::response::ResponseBuilder;
@@ -38,6 +39,31 @@ pub(crate) enum Success<'a> {
     },
 }
 
+/// Whether a request header is needed by a route.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    No,
+    Optional,
+    Required,
+}
+
+/// The headers a route reads and writes: `Idempotency-Key` and `If-Match` of the request, `ETag`
+/// of the reply.
+#[derive(Clone, Copy)]
+pub(crate) struct Headers {
+    pub idempotency: Need,
+    pub if_match: Need,
+    pub etag: bool,
+}
+
+impl Headers {
+    pub(crate) const NONE: Headers = Headers {
+        idempotency: Need::No,
+        if_match: Need::No,
+        etag: false,
+    };
+}
+
 /// One route of a document that is built from a table: `method` is `GET`, `POST`, `PUT`, `PATCH`
 /// or `DELETE`; `path` uses the router's own `{name}` / `{*name}` segments.
 pub(crate) struct RouteDoc<'a> {
@@ -47,6 +73,7 @@ pub(crate) struct RouteDoc<'a> {
     pub summary: &'a str,
     pub body: Body<'a>,
     pub success: Success<'a>,
+    pub headers: Headers,
 }
 
 /// Prefixes that carry the same operations (`/v1/x`, `/x`, `/openai/v1/x`).
@@ -488,7 +515,7 @@ pub(crate) fn document_routes<'a>(
         {
             continue;
         }
-        let (status, success) = success_reply(&route.success);
+        let (status, success) = success_reply(&route.success, route.headers.etag);
         let mut operation = OperationBuilder::new()
             .tag(route.tag)
             .summary(Some(route.summary))
@@ -503,6 +530,33 @@ pub(crate) fn document_routes<'a>(
                     .required(Required::True)
                     .schema(Some(ObjectBuilder::new().schema_type(Type::String))),
             );
+        }
+        for (name, need, description) in [
+            (
+                "Idempotency-Key",
+                route.headers.idempotency,
+                "1 to 255 visible ASCII bytes; a retry with the same key and body replays the first answer",
+            ),
+            (
+                "If-Match",
+                route.headers.if_match,
+                "the version last read, as the number or quoted",
+            ),
+        ] {
+            if need != Need::No {
+                operation = operation.parameter(
+                    ParameterBuilder::new()
+                        .name(name)
+                        .parameter_in(ParameterIn::Header)
+                        .required(if need == Need::Required {
+                            Required::True
+                        } else {
+                            Required::False
+                        })
+                        .description(Some(description))
+                        .schema(Some(ObjectBuilder::new().schema_type(Type::String))),
+                );
+            }
         }
         let writes = matches!(
             method,
@@ -535,7 +589,21 @@ pub(crate) fn document_routes<'a>(
 }
 
 /// The status and description of a route's success reply.
-fn success_reply(success: &Success<'_>) -> (&'static str, utoipa::openapi::response::Response) {
+fn success_reply(
+    success: &Success<'_>,
+    etag: bool,
+) -> (&'static str, utoipa::openapi::response::Response) {
+    let (status, mut response) = success_status(success);
+    if etag {
+        response.headers.insert(
+            "ETag".to_owned(),
+            Header::new(ObjectBuilder::new().schema_type(Type::String)).into(),
+        );
+    }
+    (status, response)
+}
+
+fn success_status(success: &Success<'_>) -> (&'static str, utoipa::openapi::response::Response) {
     match success {
         Success::Generic => ("200", ResponseBuilder::new().description("Success").build()),
         Success::NoContent => (
@@ -610,6 +678,7 @@ pub fn data_plane_document() -> Result<String, serde_json::Error> {
             summary,
             body: Body::Generic,
             success: Success::Generic,
+            headers: Headers::NONE,
         }),
         None,
     );

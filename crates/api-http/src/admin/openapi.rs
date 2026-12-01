@@ -8,7 +8,8 @@ use utoipa::openapi::schema::{Array, Object, ObjectBuilder, SchemaType, Type};
 use utoipa::openapi::{Ref, RefOr, Schema};
 use utoipa::{OpenApi, ToSchema};
 
-use crate::data_plane_openapi::{Body, RouteDoc, Success, document_routes};
+use crate::data_plane_openapi::{Body, Headers, Need, RouteDoc, Success, document_routes};
+use Need::{No, Optional, Required};
 
 /// `{"error": {"code", "message", "details"}}`, the one error shape of the API.
 #[derive(Serialize, ToSchema)]
@@ -181,6 +182,12 @@ pub struct GranteeView {
 pub struct GrantView {
     pub id: String,
     pub grantee: GranteeView,
+}
+
+/// The grants of an agent, a sandbox profile or a search tool.
+#[derive(Serialize, ToSchema)]
+pub struct GrantList {
+    pub items: Vec<GrantView>,
 }
 
 /// The body of a grant: `kind` is `org`, `team` or `project`, `id` the grantee's id.
@@ -437,15 +444,14 @@ enum Request {
     Schema(&'static str),
 }
 
-/// The success reply of a table route. `Page(item)` is `{"items": [item], "next_cursor"}`,
-/// `Items(item)` is `{"items": [item]}`, `DataPage(item)` is `{"data": [item], "next_cursor"}` and
-/// `Data(item)` is `{"data": [item]}`.
+/// The success reply of a table route. `Page(item)` is `{"items": [item], "next_cursor"}` (made by
+/// `Page::reply`), `DataPage(item)` is `{"data": [item], "next_cursor"}` and `Data(item)` is
+/// `{"data": [item]}` (made by `data_page_reply` and `data_reply`).
 #[derive(Clone, Copy)]
 enum Reply {
     Ok(&'static str),
     Created(&'static str),
     Page(&'static str),
-    Items(&'static str),
     DataPage(&'static str),
     Data(&'static str),
     NoContent,
@@ -468,7 +474,6 @@ impl Reply {
         match self {
             Reply::Ok(name) | Reply::Created(name) => Some(name.to_owned()),
             Reply::Page(item) => Some(format!("{item}Page")),
-            Reply::Items(item) => Some(format!("{item}Items")),
             Reply::DataPage(item) => Some(format!("{item}DataPage")),
             Reply::Data(item) => Some(format!("{item}Data")),
             Reply::NoContent | Reply::Accepted => None,
@@ -500,7 +505,6 @@ impl Reply {
     fn list_schema(self) -> Option<(String, Object)> {
         let (item, member, cursor) = match self {
             Reply::Page(item) => (item, "items", true),
-            Reply::Items(item) => (item, "items", false),
             Reply::DataPage(item) => (item, "data", true),
             Reply::Data(item) => (item, "data", false),
             _ => return None,
@@ -521,7 +525,7 @@ impl Reply {
     }
 }
 
-/// `(method, path, tag, handler, request body, success reply)`.
+/// `(method, path, tag, handler, request body, success reply, headers)`.
 type TableRoute = (
     &'static str,
     &'static str,
@@ -529,7 +533,18 @@ type TableRoute = (
     &'static str,
     Request,
     Reply,
+    Headers,
 );
+
+const NO_HEADERS: Headers = Headers::NONE;
+
+const fn headers(idempotency: Need, if_match: Need, etag: bool) -> Headers {
+    Headers {
+        idempotency,
+        if_match,
+        etag,
+    }
+}
 
 /// The admin routes whose handlers carry no `#[utoipa::path]` of their own. A route test keeps this
 /// table and the routers equal, and another keeps every row typed.
@@ -541,6 +556,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list",
         Request::None,
         Reply::Page("AgentView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -549,6 +565,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create",
         Request::Schema("AgentBody"),
         Reply::Created("AgentView"),
+        headers(Optional, No, false),
     ),
     (
         "POST",
@@ -557,6 +574,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "discover",
         Request::Schema("DiscoverBody"),
         Reply::Ok("AgentDiscoverReply"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -565,6 +583,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "remove",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -573,6 +592,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read",
         Request::None,
         Reply::Ok("AgentView"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -581,6 +601,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "update",
         Request::Schema("AgentBody"),
         Reply::Ok("AgentView"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -588,7 +609,8 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "agents",
         "grants",
         Request::None,
-        Reply::Items("GrantView"),
+        Reply::Ok("GrantList"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -597,6 +619,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "grant",
         Request::Schema("GrantBody"),
         Reply::Created("GrantView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -605,6 +628,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "revoke",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -613,6 +637,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "kill_switch",
         Request::None,
         Reply::Ok("AgentKillSwitchFired"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -621,6 +646,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "make_public",
         Request::None,
         Reply::Ok("AgentView"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -629,6 +655,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_channels",
         Request::None,
         Reply::Data("AlertChannelView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -637,6 +664,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_channel",
         Request::Schema("AlertChannelBody"),
         Reply::Created("AlertChannelView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -645,6 +673,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_channel",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -653,6 +682,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_channel",
         Request::None,
         Reply::Ok("AlertChannelView"),
+        NO_HEADERS,
     ),
     (
         "PATCH",
@@ -661,6 +691,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "patch_channel",
         Request::Schema("AlertChannelPatchBody"),
         Reply::Ok("AlertChannelView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -669,6 +700,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "test_channel",
         Request::None,
         Reply::Ok("AlertChannelTestReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -677,6 +709,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_detectors",
         Request::None,
         Reply::Data("AlertDetectorView"),
+        NO_HEADERS,
     ),
     (
         "PATCH",
@@ -685,6 +718,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "patch_detector",
         Request::Schema("AlertDetectorBody"),
         Reply::Ok("AlertDetectorView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -693,6 +727,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_routes",
         Request::None,
         Reply::Data("AlertRouteView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -701,6 +736,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_route",
         Request::Schema("AlertRouteBody"),
         Reply::Created("AlertRouteView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -709,6 +745,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_route",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -717,6 +754,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_silences",
         Request::None,
         Reply::Data("AlertSilenceView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -725,6 +763,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_silence",
         Request::Schema("AlertSilenceBody"),
         Reply::Created("AlertSilenceView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -733,6 +772,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_silence",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -741,6 +781,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "alert_history",
         Request::None,
         Reply::Data("AlertHistoryView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -749,6 +790,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "bootstrap",
         Request::Schema("BootstrapBody"),
         Reply::Created("BootstrapReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -757,6 +799,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_lists",
         Request::None,
         Reply::DataPage("ContentFilterListMeta"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -765,6 +808,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_list",
         Request::Schema("ContentFilterListCreateBody"),
         Reply::Created("ContentFilterListMeta"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -773,6 +817,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "builtin_categories",
         Request::None,
         Reply::Ok("ContentFilterNamesReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -781,6 +826,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "builtin_category",
         Request::None,
         Reply::Ok("ContentFilterFileReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -789,6 +835,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "builtin_airlines",
         Request::None,
         Reply::Ok("ContentFilterFileReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -797,6 +844,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "builtin_templates",
         Request::None,
         Reply::Ok("ContentFilterNamesReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -805,6 +853,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "builtin_template",
         Request::None,
         Reply::Ok("ContentFilterFileReply"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -813,6 +862,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "validate_list",
         Request::Schema("ContentFilterListValidateBody"),
         Reply::Ok("ContentFilterValidationReply"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -821,6 +871,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_list",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -829,6 +880,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_list",
         Request::None,
         Reply::Ok("ContentFilterListFull"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -837,6 +889,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "deployment_identity",
         Request::None,
         Reply::Ok("DeploymentIdentityReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -845,6 +898,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_email_events",
         Request::None,
         Reply::Data("EmailEventSettingView"),
+        NO_HEADERS,
     ),
     (
         "PATCH",
@@ -853,6 +907,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "patch_email_event",
         Request::Schema("EmailEventSettingBody"),
         Reply::Ok("EmailEventSettingView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -861,6 +916,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "reset_email_events",
         Request::Schema("EmailEventResetBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -869,6 +925,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_exports",
         Request::None,
         Reply::DataPage("ExportRunView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -877,6 +934,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "run_export",
         Request::None,
         Reply::Accepted,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -885,6 +943,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_drivers",
         Request::None,
         Reply::Ok("GuardrailDriversReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -893,6 +952,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "usage_logs",
         Request::None,
         Reply::DataPage("GuardrailResultLogView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -901,6 +961,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "usage_overview",
         Request::None,
         Reply::Data("GuardrailUsageBucketView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -909,6 +970,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "usage_detail",
         Request::None,
         Reply::Ok("GuardrailUsageDetailReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -917,6 +979,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_guardrails",
         Request::None,
         Reply::DataPage("GuardrailView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -925,6 +988,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_guardrail",
         Request::Schema("GuardrailCreateBody"),
         Reply::Created("GuardrailView"),
+        headers(Optional, No, true),
     ),
     (
         "POST",
@@ -933,6 +997,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "trial_guardrail",
         Request::Schema("GuardrailTrialBody"),
         Reply::Ok("GuardrailTrialReply"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -941,6 +1006,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_guardrail",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -949,6 +1015,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_guardrail",
         Request::None,
         Reply::Ok("GuardrailView"),
+        headers(No, No, true),
     ),
     (
         "PATCH",
@@ -957,6 +1024,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "patch_guardrail",
         Request::Schema("GuardrailPatchBody"),
         Reply::Ok("GuardrailView"),
+        headers(No, Required, true),
     ),
     (
         "POST",
@@ -965,6 +1033,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "approve_guardrail",
         Request::None,
         Reply::Ok("GuardrailView"),
+        headers(No, No, true),
     ),
     (
         "GET",
@@ -973,6 +1042,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_mounts",
         Request::None,
         Reply::Ok("GuardrailMountsReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -981,6 +1051,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "put_mounts",
         Request::Schema("GuardrailMountBody"),
         Reply::Ok("GuardrailMountsReply"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -989,6 +1060,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "reject_guardrail",
         Request::None,
         Reply::Ok("GuardrailView"),
+        headers(No, No, true),
     ),
     (
         "GET",
@@ -997,6 +1069,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_fixed",
         Request::None,
         Reply::Ok("SettingReply"),
+        headers(No, No, true),
     ),
     (
         "PUT",
@@ -1005,6 +1078,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "write_fixed",
         Request::Free,
         Reply::Ok("SettingReply"),
+        headers(No, Optional, true),
     ),
     (
         "GET",
@@ -1013,6 +1087,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_providers",
         Request::None,
         Reply::Page("IdentityProviderView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1021,6 +1096,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_provider",
         Request::Schema("ProviderBody"),
         Reply::Created("IdReply"),
+        headers(Required, No, false),
     ),
     (
         "DELETE",
@@ -1029,6 +1105,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_provider",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1037,6 +1114,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_provider",
         Request::None,
         Reply::Ok("IdentityProviderView"),
+        NO_HEADERS,
     ),
     (
         "PATCH",
@@ -1045,6 +1123,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "update_provider",
         Request::Schema("ProviderPatchBody"),
         Reply::Ok("VersionReply"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -1053,6 +1132,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "debug_login",
         Request::None,
         Reply::Ok("DebugLoginReply"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1061,6 +1141,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "refresh",
         Request::None,
         Reply::Ok("IdentityCheckView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1069,6 +1150,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_mappings",
         Request::None,
         Reply::Page("RoleMappingView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1077,6 +1159,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_mapping",
         Request::Schema("MappingBody"),
         Reply::Created("IdReply"),
+        headers(Required, No, false),
     ),
     (
         "DELETE",
@@ -1085,6 +1168,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_mapping",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1093,6 +1177,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_group_links",
         Request::None,
         Reply::Page("ScimGroupLinkView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1101,6 +1186,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_group_link",
         Request::Schema("CreateGroupLinkBody"),
         Reply::Created("ScimGroupLinkView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -1109,6 +1195,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_group_link",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1117,6 +1204,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_group_link",
         Request::None,
         Reply::Ok("ScimGroupLinkView"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1125,6 +1213,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "update_group_link",
         Request::Schema("UpdateGroupLinkBody"),
         Reply::Ok("ScimGroupLinkView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1133,6 +1222,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "scim_guard",
         Request::None,
         Reply::Ok("ScimGuardView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1141,6 +1231,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "approve_scim_guard",
         Request::Schema("ApproveBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1149,6 +1240,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "reset_scim_guard",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1157,6 +1249,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_scim_tokens",
         Request::None,
         Reply::Page("ScimTokenView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1165,6 +1258,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_scim_token",
         Request::Schema("ScimTokenBody"),
         Reply::Created("ScimTokenIssued"),
+        headers(Required, No, false),
     ),
     (
         "DELETE",
@@ -1173,6 +1267,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "revoke_scim_token",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1181,6 +1276,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "rotate_scim_token",
         Request::None,
         Reply::Created("ScimTokenIssued"),
+        headers(Required, No, false),
     ),
     (
         "POST",
@@ -1189,6 +1285,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "test",
         Request::None,
         Reply::Ok("IdentityChecksReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1197,6 +1294,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "integration_kinds",
         Request::None,
         Reply::Data("IntegrationKindView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1205,6 +1303,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_integrations",
         Request::None,
         Reply::DataPage("IntegrationView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1213,6 +1312,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_integration",
         Request::Schema("IntegrationCreateBody"),
         Reply::Created("IntegrationView"),
+        headers(Optional, No, true),
     ),
     (
         "DELETE",
@@ -1221,6 +1321,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_integration",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1229,6 +1330,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_integration",
         Request::None,
         Reply::Ok("IntegrationView"),
+        headers(No, No, true),
     ),
     (
         "PATCH",
@@ -1237,6 +1339,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "patch_integration",
         Request::Schema("IntegrationPatchBody"),
         Reply::Ok("IntegrationView"),
+        headers(No, Required, true),
     ),
     (
         "GET",
@@ -1245,6 +1348,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_dead_letters",
         Request::None,
         Reply::Data("DeadLetterEntryView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1253,6 +1357,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "discard_dead_letter",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1261,6 +1366,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "replay_dead_letter",
         Request::None,
         Reply::Ok("DeadLetterReplayReply"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1269,6 +1375,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "pause_integration",
         Request::None,
         Reply::Ok("IntegrationView"),
+        headers(No, No, true),
     ),
     (
         "POST",
@@ -1277,6 +1384,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "resume_integration",
         Request::None,
         Reply::Ok("IntegrationView"),
+        headers(No, No, true),
     ),
     (
         "POST",
@@ -1285,6 +1393,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "rewind_integration",
         Request::Schema("RewindBody"),
         Reply::Ok("IntegrationRewindReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1293,6 +1402,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "integration_status",
         Request::None,
         Reply::Ok("IntegrationStatusView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1301,6 +1411,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "test_integration",
         Request::None,
         Reply::Ok("IntegrationTestReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1309,6 +1420,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list",
         Request::None,
         Reply::Page("InvitationView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1317,6 +1429,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create",
         Request::Schema("InviteBody"),
         Reply::Created("InvitationCreated"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -1325,6 +1438,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "revoke",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "PATCH",
@@ -1333,6 +1447,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "update",
         Request::Schema("UpdateBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1341,6 +1456,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_jwt_mappings",
         Request::None,
         Reply::Page("JwtKeyMappingView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1349,6 +1465,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_jwt_mapping",
         Request::Schema("JwtMappingBody"),
         Reply::Created("IdReply"),
+        headers(Required, No, false),
     ),
     (
         "DELETE",
@@ -1357,6 +1474,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_jwt_mapping",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "PATCH",
@@ -1365,6 +1483,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "update_jwt_mapping",
         Request::Schema("JwtMappingPatchBody"),
         Reply::Ok("VersionReply"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -1373,6 +1492,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_policy",
         Request::None,
         Reply::Ok("LoggingPolicyReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1381,6 +1501,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "put_policy",
         Request::Schema("LoggingPolicyBody"),
         Reply::Ok("LoggingPolicyReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1389,6 +1510,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "view",
         Request::None,
         Reply::Ok("LicenseStateView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1397,6 +1519,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "revocations",
         Request::None,
         Reply::Ok("RevocationsReply"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1405,6 +1528,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "import_revocation",
         Request::Schema("RevocationBody"),
         Reply::Created("RevocationImportReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1413,6 +1537,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "entitlements",
         Request::None,
         Reply::Ok("LicenseEntitlementsReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1421,6 +1546,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "gated_configs",
         Request::None,
         Reply::Page("GatedConfigView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1429,6 +1555,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_licenses",
         Request::None,
         Reply::Page("LicenseSummaryView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1437,6 +1564,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "import_licenses",
         Request::Schema("ImportBody"),
         Reply::Created("LicenseImportReply"),
+        headers(Required, No, false),
     ),
     (
         "DELETE",
@@ -1445,6 +1573,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "remove_license",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1453,6 +1582,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_license",
         Request::None,
         Reply::Ok("LicenseSummaryView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1461,6 +1591,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_platform",
         Request::None,
         Reply::Ok("PlatformSemanticReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1469,6 +1600,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "write_platform",
         Request::Schema("SemanticFilterSettingsBody"),
         Reply::Ok("PlatformSemanticReply"),
+        headers(No, Optional, false),
     ),
     (
         "GET",
@@ -1477,6 +1609,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_specs",
         Request::None,
         Reply::Page("StdioSpecView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1485,6 +1618,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_spec",
         Request::Schema("StdioSpecBody"),
         Reply::Created("StdioSpecView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1493,6 +1627,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_spec",
         Request::None,
         Reply::Ok("StdioSpecView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1501,6 +1636,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "deprecate_spec",
         Request::None,
         Reply::Ok("StdioSpecView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1509,6 +1645,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "change_password",
         Request::Schema("PasswordBody"),
         Reply::Ok("PasswordChangeReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1517,6 +1654,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_claims",
         Request::None,
         Reply::Page("DomainClaimView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1525,6 +1663,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "open_claim",
         Request::Schema("ClaimBody"),
         Reply::Created("DomainClaimOpened"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1533,6 +1672,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "approve_claim",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1541,6 +1681,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "revoke_claim",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1549,6 +1690,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "verify_claim",
         Request::None,
         Reply::Ok("DomainVerifyReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1557,6 +1699,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_auth_policy",
         Request::None,
         Reply::Ok("OrgAuthPolicyView"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1565,6 +1708,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "put_auth_policy",
         Request::Schema("OrgAuthPolicyBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1573,6 +1717,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_org",
         Request::None,
         Reply::Ok("OrgSemanticReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1581,6 +1726,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "write_org",
         Request::Schema("SemanticFilterOverrideBody"),
         Reply::Ok("OrgSemanticReply"),
+        headers(No, Optional, false),
     ),
     (
         "GET",
@@ -1589,6 +1735,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_deny",
         Request::None,
         Reply::Ok("SearchDenyByDefaultReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1597,6 +1744,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "set_deny",
         Request::Schema("SearchToolDenyBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1605,6 +1753,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_policy",
         Request::None,
         Reply::Ok("LoggingPolicyReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1613,6 +1762,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "put_policy",
         Request::Schema("LoggingPolicyBody"),
         Reply::Ok("LoggingPolicyReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1621,6 +1771,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_auth_settings",
         Request::None,
         Reply::Ok("AuthSettingsReply"),
+        NO_HEADERS,
     ),
     (
         "PATCH",
@@ -1629,6 +1780,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "patch_auth_settings",
         Request::Free,
         Reply::Ok("VersionReply"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -1637,6 +1789,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_consents",
         Request::None,
         Reply::Data("PluginConsentView"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1645,6 +1798,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "put_consent",
         Request::Schema("PluginConsentBody"),
         Reply::Ok("PluginConsentView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -1653,6 +1807,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "delete_consent",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1661,6 +1816,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list",
         Request::None,
         Reply::Page("PolicyView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1669,6 +1825,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create",
         Request::Schema("PolicyCreateBody"),
         Reply::Created("PolicySavedReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1677,6 +1834,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "compare",
         Request::None,
         Reply::Ok("PolicyComparisonReply"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1685,6 +1843,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "resolve",
         Request::Schema("PolicyResolveBody"),
         Reply::Ok("PolicyPreviewReply"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1693,6 +1852,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "test_pipeline",
         Request::Schema("PolicyPipelineBody"),
         Reply::Ok("PipelineDryRunReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1701,6 +1861,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "overview",
         Request::None,
         Reply::Ok("PolicyOverviewReply"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -1709,6 +1870,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "remove",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1717,6 +1879,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read",
         Request::None,
         Reply::Ok("PolicyView"),
+        NO_HEADERS,
     ),
     (
         "PATCH",
@@ -1725,6 +1888,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "patch",
         Request::Schema("PolicyPatchBody"),
         Reply::Ok("PolicySavedReply"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -1733,6 +1897,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "resolved",
         Request::None,
         Reply::Ok("PolicyResolvedReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1741,6 +1906,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "status",
         Request::Schema("PolicyStatusBody"),
         Reply::Ok("PolicyView"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -1749,6 +1915,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "versions",
         Request::None,
         Reply::Page("PolicyView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1757,6 +1924,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_attachments",
         Request::None,
         Reply::Page("PolicyAttachmentView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1765,6 +1933,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_attachment",
         Request::Schema("PolicyAttachmentBody"),
         Reply::Created("PolicyAttachmentView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1773,6 +1942,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "estimate",
         Request::Schema("PolicyAttachmentBody"),
         Reply::Ok("AttachmentImpactReply"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -1781,6 +1951,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "remove_attachment",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1789,6 +1960,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_attachment",
         Request::None,
         Reply::Ok("PolicyAttachmentView"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1797,6 +1969,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "update_attachment",
         Request::Schema("PolicyAttachmentBody"),
         Reply::Ok("PolicyAttachmentView"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -1805,6 +1978,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list",
         Request::None,
         Reply::Ok("PolicyTemplateList"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1813,6 +1987,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "enrich",
         Request::Schema("EnrichBody"),
         Reply::Ok("PolicyTemplateEnrichReply"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1821,6 +1996,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "suggest",
         Request::Schema("SuggestBody"),
         Reply::Ok("PolicyTemplateSuggestReply"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1829,6 +2005,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "test",
         Request::Schema("PolicyTemplateTestBody"),
         Reply::Ok("PolicyTemplateTestReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1837,6 +2014,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read",
         Request::None,
         Reply::Ok("PolicyTemplateView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1845,6 +2023,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_binding",
         Request::None,
         Reply::Ok("PolicyBindingReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1853,6 +2032,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "set_binding",
         Request::Schema("PolicyBindingBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1861,6 +2041,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_allowance",
         Request::None,
         Reply::Ok("SearchAllowanceReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1869,6 +2050,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "set_allowance",
         Request::Schema("SearchToolAllowanceBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1877,6 +2059,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list",
         Request::None,
         Reply::Page("PromptView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1885,6 +2068,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create",
         Request::Schema("PromptCreateBody"),
         Reply::Created("PromptCreatedReply"),
+        headers(Optional, No, false),
     ),
     (
         "POST",
@@ -1893,6 +2077,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "convert",
         Request::Schema("ConvertBody"),
         Reply::Ok("PromptConvertReply"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1901,6 +2086,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "test",
         Request::Schema("PromptTestBody"),
         Reply::Ok("PromptTestReply"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -1909,6 +2095,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "remove",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1917,6 +2104,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read",
         Request::None,
         Reply::Ok("PromptView"),
+        NO_HEADERS,
     ),
     (
         "PATCH",
@@ -1925,6 +2113,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "patch",
         Request::Schema("VersionBody"),
         Reply::Ok("PromptVersionView"),
+        headers(No, Required, false),
     ),
     (
         "PUT",
@@ -1933,6 +2122,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "put",
         Request::Schema("VersionBody"),
         Reply::Created("PromptVersionView"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -1941,6 +2131,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "versions",
         Request::None,
         Reply::Page("PromptVersionView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1949,6 +2140,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_instances",
         Request::None,
         Reply::Page("SandboxInstanceView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -1957,6 +2149,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "recycle_instance",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1965,6 +2158,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_profiles",
         Request::None,
         Reply::Page("SandboxProfileView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -1973,6 +2167,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_profile",
         Request::Schema("SandboxProfileCreateBody"),
         Reply::Created("SandboxProfileView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -1981,6 +2176,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "remove_profile",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -1989,6 +2185,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_profile",
         Request::None,
         Reply::Ok("SandboxProfileView"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -1997,6 +2194,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "put_profile",
         Request::Schema("SandboxProfilePutBody"),
         Reply::Ok("SandboxProfileView"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -2004,7 +2202,8 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "sandbox-profiles",
         "grants",
         Request::None,
-        Reply::Items("GrantView"),
+        Reply::Ok("GrantList"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -2013,6 +2212,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "grant",
         Request::Schema("GrantBody"),
         Reply::Created("GrantView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -2021,6 +2221,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "revoke",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2029,6 +2230,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_tools",
         Request::None,
         Reply::Page("SandboxToolView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -2037,6 +2239,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_tool",
         Request::Schema("SandboxToolCreateBody"),
         Reply::Created("SandboxToolView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -2045,6 +2248,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "remove_tool",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2053,6 +2257,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_tool",
         Request::None,
         Reply::Ok("SandboxToolView"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -2061,6 +2266,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "put_tool",
         Request::Schema("SandboxToolPutBody"),
         Reply::Ok("SandboxToolView"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -2069,6 +2275,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list",
         Request::None,
         Reply::Page("SearchToolView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -2077,6 +2284,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_tool",
         Request::Schema("SearchToolCreateBody"),
         Reply::Created("SearchToolView"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2085,6 +2293,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "providers",
         Request::None,
         Reply::Ok("SearchToolProvidersReply"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -2093,6 +2302,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "remove",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2101,6 +2311,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read",
         Request::None,
         Reply::Ok("SearchToolView"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -2109,6 +2320,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "put",
         Request::Schema("SearchToolPutBody"),
         Reply::Ok("SearchToolView"),
+        headers(No, Required, false),
     ),
     (
         "GET",
@@ -2116,7 +2328,8 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "search-tools",
         "grants",
         Request::None,
-        Reply::Items("GrantView"),
+        Reply::Ok("GrantList"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -2125,6 +2338,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "grant",
         Request::Schema("GrantBody"),
         Reply::Created("GrantView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -2133,6 +2347,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "revoke",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -2141,6 +2356,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "test_connection",
         Request::None,
         Reply::Ok("SearchProbeReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2149,6 +2365,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_sessions",
         Request::None,
         Reply::Page("SessionView"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -2157,6 +2374,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "revoke_session",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2165,6 +2383,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "get_policy",
         Request::None,
         Reply::Ok("LoggingPolicyReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -2173,6 +2392,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "put_policy",
         Request::Schema("LoggingPolicyBody"),
         Reply::Ok("LoggingPolicyReply"),
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2181,6 +2401,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_binding",
         Request::None,
         Reply::Ok("PolicyBindingReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -2189,6 +2410,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "set_binding",
         Request::Schema("PolicyBindingBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2197,6 +2419,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_allowance",
         Request::None,
         Reply::Ok("SearchAllowanceReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -2205,6 +2428,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "set_allowance",
         Request::Schema("SearchToolAllowanceBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2213,6 +2437,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_fixed",
         Request::None,
         Reply::Ok("SettingReply"),
+        headers(No, No, true),
     ),
     (
         "PUT",
@@ -2221,6 +2446,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "write_fixed",
         Request::Free,
         Reply::Ok("SettingReply"),
+        headers(No, Optional, true),
     ),
     (
         "GET",
@@ -2229,6 +2455,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_links",
         Request::None,
         Reply::Page("UserIdentityView"),
+        NO_HEADERS,
     ),
     (
         "POST",
@@ -2237,6 +2464,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "merge_users",
         Request::Schema("MergeBody"),
         Reply::Ok("UserMergeReply"),
+        NO_HEADERS,
     ),
     (
         "DELETE",
@@ -2245,6 +2473,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "unlink",
         Request::None,
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2253,6 +2482,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_binding",
         Request::None,
         Reply::Ok("PolicyBindingReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -2261,6 +2491,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "set_binding",
         Request::Schema("PolicyBindingBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
     (
         "GET",
@@ -2269,6 +2500,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "read_allowance",
         Request::None,
         Reply::Ok("SearchAllowanceReply"),
+        NO_HEADERS,
     ),
     (
         "PUT",
@@ -2277,14 +2509,15 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "set_allowance",
         Request::Schema("SearchToolAllowanceBody"),
         Reply::NoContent,
+        NO_HEADERS,
     ),
 ];
 
-/// The list components (`<item>Page`, `<item>Items`, `<item>DataPage`, `<item>Data`) the table's
+/// The list components (`<item>Page`, `<item>DataPage`, `<item>Data`) the table's
 /// list replies refer to.
 fn add_list_schemas(api: &mut OpenApi) {
     let components = api.components.get_or_insert_with(Default::default);
-    for (.., reply) in TABLE_ROUTES {
+    for (.., reply, _) in TABLE_ROUTES {
         if let Some((name, schema)) = reply.list_schema() {
             components
                 .schemas
@@ -2299,7 +2532,7 @@ pub fn admin_document() -> Result<String, serde_json::Error> {
     add_list_schemas(&mut api);
     let docs: Vec<(String, Option<String>)> = TABLE_ROUTES
         .iter()
-        .map(|(_, _, tag, handler, _, reply)| {
+        .map(|(_, _, tag, handler, _, reply, _)| {
             (
                 format!("{tag}: {}", handler.replace('_', " ")),
                 reply.component(),
@@ -2309,13 +2542,14 @@ pub fn admin_document() -> Result<String, serde_json::Error> {
     document_routes(
         &mut api,
         TABLE_ROUTES.iter().zip(&docs).map(
-            |((method, path, tag, _, request, reply), (summary, component))| RouteDoc {
+            |((method, path, tag, _, request, reply, headers), (summary, component))| RouteDoc {
                 method,
                 path,
                 tag,
                 summary,
                 body: request.body(),
                 success: reply.success(component.as_deref()),
+                headers: *headers,
             },
         ),
         Some("ErrorEnvelope"),
