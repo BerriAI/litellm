@@ -12025,3 +12025,31 @@ def test_converse_never_blames_thinking_blocks_for_another_fields_type_error(
 ):
     with pytest.raises(TypeError):
         _thinking_blocks_request(messages, optional_params={"tools": [_CONVERSE_WEATHER_TOOL]})
+
+
+def test_bedrock_converse_tool_schema_keeps_null_defaults_and_null_enum_values() -> None:
+    parameters: Final = {
+        "type": "object",
+        "properties": {
+            "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+            "status": {"enum": ["open", "closed", None]},
+        },
+        "required": ["status"],
+    }
+
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "File the ticket"}],
+        optional_params={
+            "tools": [
+                {"type": "function", "function": {"name": "file_ticket", "parameters": copy.deepcopy(parameters)}}
+            ]
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    sent_schema: Final = request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+    assert sent_schema["properties"] == parameters["properties"], (
+        f"null values in the tool schema must reach Bedrock unchanged, got {sent_schema!r}"
+    )

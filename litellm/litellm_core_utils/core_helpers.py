@@ -818,7 +818,7 @@ def filter_exceptions_from_params(data: object, max_depth: int = 20) -> Any:
                 continue
             try:
                 filtered = filter_exceptions_from_params(v, max_depth - 1)
-                if filtered is not None:
+                if filtered is not None or v is None:
                     result[k] = filtered
             except Exception:
                 # Skip values that cause errors during filtering
@@ -832,7 +832,7 @@ def filter_exceptions_from_params(data: object, max_depth: int = 20) -> Any:
                 continue
             try:
                 filtered = filter_exceptions_from_params(item, max_depth - 1)
-                if filtered is not None:
+                if filtered is not None or item is None:
                     result_list.append(filtered)
             except Exception:
                 # Skip items that cause errors during filtering

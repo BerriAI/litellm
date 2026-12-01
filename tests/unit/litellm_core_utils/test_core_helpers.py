@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.core_helpers import (
     budget_reservation_from_metadata,
     drop_params_env_flag,
     drop_params_flag,
+    filter_exceptions_from_params,
     filter_internal_params,
     get_litellm_metadata_from_kwargs,
     get_parent_otel_span_from_kwargs,
@@ -169,6 +170,22 @@ def test_filter_internal_params_drops_only_the_mcp_handler_keys() -> None:
     )
 
     assert filtered == rest_of_the_call
+
+
+def test_filter_exceptions_from_params_keeps_none_values_and_drops_exceptions() -> None:
+    nullable_field: Final = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}
+
+    filtered: Final = filter_exceptions_from_params(
+        {
+            "tools": [{"properties": {"note": nullable_field, "status": {"enum": ["open", None]}}}],
+            "leaked_error": ValueError("must not survive"),
+            "leaked_callback": print,
+        }
+    )
+
+    assert filtered == {"tools": [{"properties": {"note": nullable_field, "status": {"enum": ["open", None]}}}]}, (
+        f"None values must be kept and only exceptions/callables dropped, got {filtered!r}"
+    )
 
 
 def test_reconstruct_model_name_prefers_deployment_value():
