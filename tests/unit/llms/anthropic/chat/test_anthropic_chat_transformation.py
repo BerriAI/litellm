@@ -10805,6 +10805,10 @@ def _thinking_blocks_signed_with(signature: object) -> Mapping[str, object]:
     )
 
 
+def _inline_thinking_signed_with(signature: object) -> Mapping[str, object]:
+    return MappingProxyType({"content": [{"type": "thinking", "thinking": _EARLIER_REASONING, "signature": signature}]})
+
+
 @pytest.mark.parametrize(
     "reasoning",
     [
@@ -10813,6 +10817,12 @@ def _thinking_blocks_signed_with(signature: object) -> Mapping[str, object]:
         pytest.param(_thinking_blocks_signed_with(""), id="empty_signature"),
         pytest.param(_thinking_blocks_signed_with(123), id="int_signature"),
         pytest.param(_thinking_blocks_signed_with(["sig"]), id="list_signature"),
+        pytest.param(
+            MappingProxyType({"content": [{"type": "thinking", "thinking": _EARLIER_REASONING}]}),
+            id="inline_without_signature",
+        ),
+        pytest.param(_inline_thinking_signed_with(None), id="inline_null_signature"),
+        pytest.param(_inline_thinking_signed_with(123), id="inline_int_signature"),
     ],
 )
 def test_non_claude_anthropic_protocol_host_gets_the_earlier_turns_reasoning_without_an_unusable_signature(

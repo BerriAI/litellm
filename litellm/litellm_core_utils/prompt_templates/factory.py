@@ -2832,6 +2832,16 @@ def with_reasoning_content_as_thinking_block(message: AllMessageValues) -> AllMe
             return message
 
 
+def _replayable_inline_thinking_blocks(
+    block: ChatCompletionThinkingBlock, *, keeps_unsigned_thinking: bool
+) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+    if not _is_replayable_thinking_block(block, keeps_unsigned_thinking=keeps_unsigned_thinking):
+        return ()
+    if not is_unsignable_thinking_block(block):
+        return (block,)
+    return (_without_keys(block, _UNSIGNED_REPLAY_DROPPED_KEYS),)
+
+
 def _keys_to_drop_on_replay(block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock) -> frozenset[str]:
     return _UNSIGNED_REPLAY_DROPPED_KEYS if is_unsignable_thinking_block(block) else _STREAM_ONLY_THINKING_KEYS
 
@@ -3271,13 +3281,13 @@ def anthropic_messages_pt(
                             continue
                         # handle thinking blocks
                         text_block = cast(str, m.get("text", ""))
-                        if m.get("type", "") == "thinking" and _is_replayable_thinking_block(
-                            m, keeps_unsigned_thinking=keeps_unsigned_thinking
-                        ):
-                            anthropic_message: ChatCompletionThinkingBlock | AnthropicMessagesTextParam = cast(
-                                ChatCompletionThinkingBlock, m
+                        if m.get("type", "") == "thinking":
+                            assistant_content.extend(
+                                _replayable_inline_thinking_blocks(
+                                    cast(ChatCompletionThinkingBlock, m),
+                                    keeps_unsigned_thinking=keeps_unsigned_thinking,
+                                )
                             )
-                            assistant_content.append(anthropic_message)
                         # handle text
                         elif (
                             m.get("type", "") == "text" and len(text_block) > 0
