@@ -51,7 +51,14 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.types.integrations.datadog_llm_obs import *
-from litellm.types.logged_response import LoggedChatResponse, parse_logged_response
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedChoice,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedTextResponse,
+    parse_logged_response,
+)
 from litellm.types.utils import (
     AUDIT_GUARDRAIL_FIELDS,
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -853,15 +860,19 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         ]:
             try:
                 # Safely extract message from response_obj, handle failure cases
-                logged: Final = parse_logged_response(response_obj)
-                first_choice: Final = (
-                    logged.choices[0] if isinstance(logged, LoggedChatResponse) and logged.choices else None
-                )
-                if first_choice is not None and first_choice.message is not None:
-                    return _to_dd_messages([first_choice.message])
-                if first_choice is not None and "message" in first_choice.extra:
-                    return _to_dd_messages([first_choice.extra["message"]])
-                return ()
+                match parse_logged_response(response_obj):
+                    case LoggedChatResponse(choices=(LoggedChoice(message=message, extra=extra), *_)):
+                        if message is not None:
+                            return _to_dd_messages([message])
+                        return _to_dd_messages([extra["message"]]) if "message" in extra else ()
+                    case (
+                        LoggedChatResponse()
+                        | LoggedTextResponse()
+                        | LoggedItemsResponse()
+                        | LoggedOtherResponse()
+                        | None
+                    ):
+                        return ()
             except (KeyError, IndexError, TypeError):
                 # In case of any error accessing the response structure, return empty list
                 return ()

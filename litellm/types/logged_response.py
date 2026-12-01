@@ -6,7 +6,7 @@ them back into the flat value.
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
@@ -15,11 +15,15 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+def _empty() -> Mapping[str, object]:
+    return _EMPTY
+
+
 @dataclass(frozen=True, slots=True)
 class LoggedChoice:
     message: Mapping[str, object] | None = None
     finish_reason: str | None = None
-    extra: Mapping[str, object] = _EMPTY
+    extra: Mapping[str, object] = field(default_factory=_empty)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,7 +33,7 @@ class LoggedChatResponse:
     model: str | None = None
     service_tier: str | None = None
     usage: Mapping[str, object] | None = None
-    extra: Mapping[str, object] = _EMPTY
+    extra: Mapping[str, object] = field(default_factory=_empty)
     kind: Literal["chat"] = "chat"
 
 
@@ -124,21 +128,23 @@ def _choice_to_wire(choice: LoggedChoice) -> Mapping[str, object]:
 
 def logged_response_to_wire(response: LoggedResponse) -> str | Sequence[object] | Mapping[str, object]:
     """The flat value `parse_logged_response` was given, with `extra` splatted back beside the typed keys."""
-    if isinstance(response, LoggedTextResponse):
-        return response.text
-    if isinstance(response, LoggedItemsResponse):
-        return list(response.items)
-    if isinstance(response, LoggedOtherResponse):
-        return response.extra
-    return {
-        "choices": [_choice_to_wire(choice) for choice in response.choices],
-        **_present(
-            {
-                "id": response.id,
-                "model": response.model,
-                "service_tier": response.service_tier,
-                "usage": response.usage,
+    match response:
+        case LoggedTextResponse(text=text):
+            return text
+        case LoggedItemsResponse(items=items):
+            return list(items)
+        case LoggedOtherResponse(extra=extra):
+            return extra
+        case LoggedChatResponse():
+            return {
+                "choices": [_choice_to_wire(choice) for choice in response.choices],
+                **_present(
+                    {
+                        "id": response.id,
+                        "model": response.model,
+                        "service_tier": response.service_tier,
+                        "usage": response.usage,
+                    }
+                ),
+                **response.extra,
             }
-        ),
-        **response.extra,
-    }

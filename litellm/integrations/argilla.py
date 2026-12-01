@@ -29,6 +29,7 @@ from litellm.types.integrations.argilla import (
 )
 from litellm.types.logged_response import (
     LoggedChatResponse,
+    LoggedItemsResponse,
     LoggedOtherResponse,
     LoggedTextResponse,
     parse_logged_response,
@@ -163,15 +164,15 @@ class ArgillaLogger(CustomBatchLogger):
         if response is None:
             raise Exception("No response found in payload.")
 
-        logged: Final = parse_logged_response(response)
-        if isinstance(logged, LoggedTextResponse):
-            return logged.text
-        if isinstance(logged, LoggedOtherResponse) and "choices" not in logged.extra:
-            return ""
-        first_choice: Final = logged.choices[0] if isinstance(logged, LoggedChatResponse) and logged.choices else None
-        if first_choice is None or "message" in first_choice.extra:
-            raise Exception(f"Invalid response format: {response}")
-        return first_choice.message.get("content", "") if first_choice.message is not None else ""
+        match parse_logged_response(response):
+            case LoggedTextResponse(text=text):
+                return text
+            case LoggedOtherResponse(extra=extra) if "choices" not in extra:
+                return ""
+            case LoggedChatResponse(choices=(first_choice, *_)) if "message" not in first_choice.extra:
+                return first_choice.message.get("content", "") if first_choice.message is not None else ""
+            case LoggedChatResponse() | LoggedOtherResponse() | LoggedItemsResponse() | None:
+                raise Exception(f"Invalid response format: {response}")
 
     def _prepare_log_data(
         self, kwargs: _ArgillaLoggingKwargs, response_obj: object, start_time: object, end_time: object

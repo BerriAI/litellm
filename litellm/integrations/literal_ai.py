@@ -18,7 +18,13 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-from litellm.types.logged_response import LoggedChatResponse, parse_logged_response
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedTextResponse,
+    parse_logged_response,
+)
 from litellm.types.utils import StandardLoggingPayload
 
 
@@ -191,15 +197,13 @@ class LiteralAILogger(CustomBatchLogger):
         settings: Final = logging_payload["model_parameters"]
         messages: Final = logging_payload["messages"]
         response: Final = logging_payload["response"]
-        logged: Final = parse_logged_response(response)
-        first_choice: Final = logged.choices[0] if isinstance(logged, LoggedChatResponse) and logged.choices else None
-        message_completion: Final = (
-            None
-            if first_choice is None
-            else first_choice.message
-            if first_choice.message is not None
-            else first_choice.extra["message"]
-        )
+        match parse_logged_response(response):
+            case LoggedChatResponse(choices=(first_choice, *_)):
+                message_completion = (
+                    first_choice.message if first_choice.message is not None else first_choice.extra["message"]
+                )
+            case LoggedChatResponse() | LoggedTextResponse() | LoggedItemsResponse() | LoggedOtherResponse() | None:
+                message_completion = None
         prompt_id = None
         variables = None
 
