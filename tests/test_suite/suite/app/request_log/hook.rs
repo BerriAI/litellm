@@ -495,6 +495,7 @@ fn a_refusal_before_the_plugin_stage_keeps_its_body_by_the_policy_of_the_team() 
         let ctx = begin(&hook);
         ctx.set_principal(&principal());
         ctx.set_early_request(bytes::Bytes::from(RAW));
+        ctx.set_guardrails_free();
         assert!(ctx.finish(end(404, Some(id()), false)));
         assert_eq!(kept(&sink).is_some(), stored, "{mode:?}");
     }
@@ -510,6 +511,7 @@ fn errors_only_keeps_no_body_of_a_success() {
     let ctx = begin(&hook);
     ctx.set_principal(&principal());
     ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.set_guardrails_free();
     assert!(ctx.finish(end(200, Some(id()), false)));
     assert_eq!(kept(&sink), None);
 }
@@ -576,6 +578,7 @@ fn under_a_masked_only_policy_the_raw_body_is_never_kept() {
     let ctx = begin(&hook_with_policy(sink.clone(), keeping_masked_only()));
     ctx.set_principal(&principal());
     ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.set_guardrails_free();
     ctx.finish(end(404, Some(id()), false));
     assert_eq!(kept(&sink), None, "early copy, no guardrail");
 
@@ -623,4 +626,74 @@ fn a_body_handed_over_without_a_guardrail_edit_is_not_taken_for_a_masked_one() {
     ctx.set_bodies(Some(bytes::Bytes::from(RAW)), None);
     ctx.finish(end(502, Some(id()), false));
     assert_eq!(kept(&sink), None);
+}
+
+#[test]
+fn a_body_is_kept_only_once_the_guardrails_of_the_request_are_known() {
+    // The request was refused before its guardrails were resolved: unknown is not none.
+    let sink = Arc::new(Recorder::default());
+    let ctx = begin(&hook_with_policy(
+        sink.clone(),
+        keeping(litellm_domain::admin::settings::BodyMode::All),
+    ));
+    ctx.set_principal(&principal());
+    ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.finish(end(404, Some(id()), false));
+    assert_eq!(kept(&sink), None, "resolution never completed");
+
+    // Once it completed with none, the same request keeps its body.
+    let sink = Arc::new(Recorder::default());
+    let ctx = begin(&hook_with_policy(
+        sink.clone(),
+        keeping(litellm_domain::admin::settings::BodyMode::All),
+    ));
+    ctx.set_principal(&principal());
+    ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.set_guardrails_free();
+    ctx.finish(end(404, Some(id()), false));
+    assert_eq!(kept(&sink).as_deref(), Some(RAW));
+
+    // A guardrail found later takes it back: bound is never undone by a later "free".
+    let sink = Arc::new(Recorder::default());
+    let ctx = begin(&hook_with_policy(
+        sink.clone(),
+        keeping(litellm_domain::admin::settings::BodyMode::All),
+    ));
+    ctx.set_principal(&principal());
+    ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.set_guardrails_bound();
+    ctx.set_guardrails_free();
+    ctx.finish(end(404, Some(id()), false));
+    assert_eq!(kept(&sink), None);
+}
+
+#[test]
+fn a_body_that_lacks_a_later_guardrail_edit_is_not_kept_as_masked() {
+    let edited_twice = |hand_over_again: bool| {
+        let sink = Arc::new(Recorder::default());
+        let ctx = begin(&hook_with_policy(sink.clone(), keeping_masked_only()));
+        ctx.set_principal(&principal());
+        ctx.set_guardrails_bound();
+        ctx.add_guardrails(vec![decision("mask")]);
+        ctx.note_guardrail_edit();
+        ctx.set_bodies(Some(bytes::Bytes::from(MASKED)), None);
+        // A second edit, after the body was handed over.
+        ctx.add_guardrails(vec![decision("mask")]);
+        ctx.note_guardrail_edit();
+        if hand_over_again {
+            ctx.set_bodies(Some(bytes::Bytes::from(MASKED)), None);
+        }
+        ctx.finish(end(502, Some(id()), false));
+        kept(&sink)
+    };
+    assert_eq!(
+        edited_twice(false),
+        None,
+        "the body predates the second edit"
+    );
+    let body = edited_twice(true).expect("the re-masked body is kept");
+    assert!(
+        body.contains("[REDACTED]") && !body.contains("RAWSECRET"),
+        "{body}"
+    );
 }

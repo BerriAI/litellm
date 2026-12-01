@@ -517,6 +517,43 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 
     /// Steps 2: resolve the model, judge the controls, run the `pre_call` plugins and freeze the
     /// request and its bound (§4.2, §8.4).
+    /// Tells the request log that the guardrails of this request are known to be none, which is what
+    /// lets it keep the body read before the plugin stage if the request is refused before the guardrails
+    /// are bound. The scopes known by now are resolved (the principal's own, the model group when the
+    /// name resolves to one); a resolution that fails or finds anything leaves the state unknown, and
+    /// the body is then not kept. Only a request whose policy keeps bodies pays for it.
+    async fn note_guardrails_free(
+        &self,
+        principal: &Principal,
+        controls: &RequestControls,
+        model: &str,
+        resolution: &Resolution,
+    ) {
+        let mut wants = false;
+        crate::request_log::RequestLogContext::with_current(|log| wants = log.wants_bodies());
+        if !wants {
+            return;
+        }
+        let group = match resolution {
+            Resolution::Resolved(resolved) => Some(resolved.group),
+            Resolution::Unavailable(group) => Some(*group),
+            Resolution::NotFound => None,
+        };
+        let none = self
+            .svc
+            .guardrails
+            .none_apply(&crate::guardrails::binder::EarlyBindCtx {
+                principal,
+                group,
+                controls,
+                model: Some(model),
+            })
+            .await;
+        if none {
+            crate::request_log::RequestLogContext::with_current(|log| log.set_guardrails_free());
+        }
+    }
+
     pub(super) async fn freeze(
         &self,
         origin: FreezeOrigin<'_>,
@@ -545,8 +582,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         // this with the version the guardrails left, and a policy that keeps only masked bodies keeps
         // nothing of this one.
         log_body(|log, body| log.set_early_request(body), &req);
+        let resolution = resolve_requested_model(&snapshot, &principal, E::model(&req));
+        self.note_guardrails_free(&principal, &controls, E::model(&req), &resolution)
+            .await;
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
-        let requested = match resolve_requested_model(&snapshot, &principal, E::model(&req)) {
+        let requested = match resolution {
             Resolution::Resolved(resolved) => resolved,
             Resolution::Unavailable(group) => return Err(AppError::ModelUnavailable { group }),
             Resolution::NotFound => return Err(AppError::ModelNotFound),
@@ -590,9 +630,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 })
                 .await?
         };
-        if guardrails.is_bound() {
-            crate::request_log::RequestLogContext::with_current(|log| log.set_guardrails_bound());
-        }
+        crate::request_log::RequestLogContext::with_current(|log| {
+            if guardrails.is_bound() {
+                log.set_guardrails_bound();
+            } else {
+                log.set_guardrails_free();
+            }
+        });
         let (chain, view) = self
             .run_pre_call(&principal, &row, &mut req, &controls, &guardrails)
             .await?;
