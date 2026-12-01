@@ -216,6 +216,7 @@ from litellm.litellm_core_utils.litellm_logging import (
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
@@ -374,6 +375,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.router_attempt import for_requested_model
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -1689,10 +1691,12 @@ def _estimated_input_cost(
     """A rerank model the provider prices per query bills the one query sent, the way the success path
     bills one search unit per query; every other estimate is priced per token."""
     priced_base_model: Final = base_model_for_pricing(base_model)
-    if str(model_call_details.get("call_type")) not in _RERANK_CALL_TYPES:
-        return _estimated_token_input_cost(model_call_details, prompt_tokens, deployment_id, priced_base_model)
     pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
-    query_rate: Final = _input_cost_per_query(pricing_details, deployment_id, priced_base_model)
+    query_rate: Final = (
+        _input_cost_per_query(pricing_details, deployment_id, priced_base_model)
+        if str(model_call_details.get("call_type")) in _RERANK_CALL_TYPES
+        else None
+    )
     if query_rate is not None:
         return query_rate
     return _estimated_token_input_cost(pricing_details, prompt_tokens, deployment_id, priced_base_model)
@@ -1702,15 +1706,34 @@ def _routed_deployment_pricing_details(
     model_call_details: Mapping[str, object], deployment_id: str | None
 ) -> Mapping[str, object]:
     """The failure handler logs the model group as the model, so price the deployment the router picked,
-    inferring its provider from that deployment's model as ``_record_pricing`` does."""
+    a wildcard deployment at the model the request named through it, under the provider its params declare.
+    A logged model the deployment already serves (an earlier attempt's own model) is priced as logged."""
     from litellm.proxy.proxy_server import llm_router
 
     deployment: Final = (
-        llm_router.registry().deployment(deployment_id) if llm_router is not None and deployment_id else None
+        llm_router.registry().deployment_dict(deployment_id) if llm_router is not None and deployment_id else None
     )
-    if deployment is None or deployment.litellm_params.model == model_call_details.get("model"):
+    if deployment is None:
         return model_call_details
-    return {**model_call_details, "model": deployment.litellm_params.model, "custom_llm_provider": None}
+    logged_model: Final = model_call_details.get("model")
+    deployment_model: Final = _as_str_mapping(deployment.get("litellm_params")).get("model")
+    if isinstance(logged_model, str) and isinstance(deployment_model, str) and _serves(deployment_model, logged_model):
+        return model_call_details
+    routed_params: Final = _as_str_mapping(
+        for_requested_model(deployment, logged_model if isinstance(logged_model, str) else None).get("litellm_params")
+    )
+    routed_model: Final = routed_params.get("model")
+    if not isinstance(routed_model, str) or "*" in routed_model:
+        return model_call_details
+    return {
+        **model_call_details,
+        "model": routed_model,
+        "custom_llm_provider": routed_params.get("custom_llm_provider"),
+    }
+
+
+def _serves(deployment_model: str, model: str) -> bool:
+    return re.fullmatch(PatternMatchRouter().pattern_to_regex(deployment_model), model) is not None
 
 
 def _input_cost_per_query(
