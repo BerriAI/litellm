@@ -1359,7 +1359,12 @@ pub fn family_priced(
         | F::Realtime
         | F::WsResponses
         | F::RagQuery
-        | F::RagIngest => any(|m| matches!(m, Meter::Input(_) | Meter::Output(_))),
+        | F::RagIngest => any(|m| {
+            matches!(
+                m,
+                Meter::Input(InputUnit::Token(_)) | Meter::Output(OutputUnit::Token(_))
+            )
+        }),
         F::Images => any(|m| {
             matches!(
                 m,

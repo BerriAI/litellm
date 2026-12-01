@@ -474,7 +474,7 @@ async fn clear_contract_pause_lifts_the_pause_audits_and_requires_idempotency_ke
             .await
             .expect("a retry replays");
         let audited = sqlx::query_scalar!(
-            r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'billing.contract_pause_cleared'"#
+            r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'contract_pause.clear'"#
         )
         .fetch_one(&rig.fx.h.pool)
         .await

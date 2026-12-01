@@ -75,7 +75,8 @@ const CHAT: &str = "/v1/chat/completions";
 #[serial_test::serial(pg_heavy)]
 async fn a_served_call_and_a_bad_key_each_produce_exactly_one_record() {
     bounded(async {
-        let site = Site::open("rl_mw_classes", Setup::default(), 100).await;
+        let mut site = Site::open("rl_mw_classes", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
         let sink = Arc::new(Recorder::default());
         let app = site.app_with_request_log(hook(sink.clone(), 20));
         let bad = app
@@ -131,7 +132,8 @@ async fn a_served_call_and_a_bad_key_each_produce_exactly_one_record() {
 #[serial_test::serial(pg_heavy)]
 async fn enqueue_happens_after_the_last_response_byte() {
     bounded(async {
-        let site = Site::open("rl_mw_after_bytes", Setup::default(), 100).await;
+        let mut site = Site::open("rl_mw_after_bytes", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
         let sink = Arc::new(Recorder::default());
         let app = site.app_with_request_log(hook(sink.clone(), 20));
         let resp = app
@@ -165,7 +167,8 @@ impl RequestLogMetrics for Counting {
 #[serial_test::serial(pg_heavy)]
 async fn a_full_queue_never_fails_or_delays_the_request() {
     bounded(async {
-        let site = Site::open("rl_mw_full_queue", Setup::default(), 100).await;
+        let mut site = Site::open("rl_mw_full_queue", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
         let metrics = Arc::new(Counting::default());
         let (sink, _rx) =
             RequestLogQueue::new(1, metrics.clone(), Arc::new(RollupAccumulator::new()));
@@ -363,7 +366,8 @@ async fn bodies_are_stored_only_under_a_policy_that_keeps_them_and_a_masked_only
     use litellm_domain::admin::settings::BodyMode;
     use litellm_domain::request_log::RetentionPolicy;
     bounded(async {
-        let site = Site::open("rl_mw_bodies", Setup::default(), 100).await;
+        let mut site = Site::open("rl_mw_bodies", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
         let sink = Arc::new(Bodies::default());
         let off = one_call_with(
             &site,
@@ -434,7 +438,8 @@ async fn the_real_team_sealer_seals_a_served_calls_bodies_and_opens_them_again()
     use litellm_util::secret::SecretValue;
     use rand::RngCore;
     bounded(async {
-        let site = Site::open("rl_mw_real_sealer", Setup::default(), 100).await;
+        let mut site = Site::open("rl_mw_real_sealer", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
         let mut material = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut material);
         let ring = KeyRing::from_material(
@@ -629,7 +634,8 @@ impl RequestLogSink for Stamped {
 #[serial_test::serial(pg_heavy)]
 async fn the_record_is_enqueued_after_the_ledger_settled_the_call() {
     bounded(async {
-        let site = Site::open("rl_mw_step_order", Setup::default(), 100).await;
+        let mut site = Site::open("rl_mw_step_order", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
         let sink = Arc::new(Stamped::default());
         let app = site.app_with_request_log(hook(sink.clone(), 20));
         let resp = app

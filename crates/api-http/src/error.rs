@@ -98,6 +98,7 @@ pub const RESERVED_CODES: &[&str] = &[
     "request_timeout",
     "rate_limiter_unavailable",
     "shutting_down",
+    "maintenance",
     "previous_response_not_found",
     "previous_response_not_completed",
     "batch_input_changed",
