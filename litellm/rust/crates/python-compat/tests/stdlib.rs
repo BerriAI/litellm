@@ -17,6 +17,7 @@ struct Fixtures {
     fromisoformat: Vec<FromIsoFormat>,
     fixed: Vec<Fixed>,
     number_str: Vec<NumberStr>,
+    int_of_float_text: Vec<IntOfFloatText>,
     isspace: Vec<u32>,
 }
 
@@ -56,6 +57,12 @@ struct NumberStr {
     value: Option<PyNumber>,
     float: Option<String>,
     str: String,
+}
+
+#[derive(Deserialize)]
+struct IntOfFloatText {
+    text: String,
+    int: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -181,4 +188,12 @@ fn isspace_matches_str_isspace() {
         .map(u32::from)
         .collect();
     assert_eq!(ours, fixtures().isspace);
+}
+
+#[test]
+fn int_of_float_text_matches_int_of_float() {
+    for row in fixtures().int_of_float_text {
+        let read = number::int_of_float_text(&row.text).map(|value| value.to_string());
+        assert_eq!(read, row.int, "{:?}", row.text);
+    }
 }

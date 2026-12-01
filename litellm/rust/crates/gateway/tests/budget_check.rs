@@ -32,7 +32,7 @@ const NO_SEARCH_PRICE: &str = "anthropic/claude-haiku-4-5-20251001";
 
 /// Who answered a request: Python, over the reason `admit` gave, or the native app.
 #[derive(Debug, PartialEq)]
-enum Answered {
+enum Outcome {
     Python(String),
     Native(u16, String),
 }
@@ -68,10 +68,10 @@ struct Gateway {
 
 impl Gateway {
     async fn start(columns: Value, model: &str, usage: Value, reservation_disabled: bool) -> Self {
-        Self::answering(columns, model, text(), usage, reservation_disabled).await
+        Self::serving(columns, model, text(), usage, reservation_disabled).await
     }
 
-    async fn answering(
+    async fn serving(
         columns: Value,
         model: &str,
         content: Value,
@@ -103,7 +103,7 @@ impl Gateway {
     }
 
     /// What one call from [`KEY`] gets when its body also carries each field of `extra`.
-    async fn send_with(&self, extra: Value) -> Answered {
+    async fn send_with(&self, extra: Value) -> Outcome {
         let body = json!({"model": self.group, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
             .as_object()
             .into_iter()
@@ -117,7 +117,7 @@ impl Gateway {
             .body(Body::from(Value::Object(body).to_string()))
             .unwrap();
         match self.admit.clone().admit(request).await {
-            Err((_, reason)) => Answered::Python(<&str>::from(reason.why).to_owned()),
+            Err((_, reason)) => Outcome::Python(<&str>::from(reason.why).to_owned()),
             Ok(admitted) => {
                 let response = litellm_gateway::router(self.state.clone(), &self.config)
                     .oneshot(admitted)
@@ -125,7 +125,7 @@ impl Gateway {
                     .unwrap();
                 let status = response.status().as_u16();
                 let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                Answered::Native(status, String::from_utf8(body.to_vec()).unwrap())
+                Outcome::Native(status, String::from_utf8(body.to_vec()).unwrap())
             }
         }
     }
@@ -143,17 +143,17 @@ impl Gateway {
 
 /// What a call from [`KEY`], holding `columns`, to the model group named for `model` gets from a
 /// gateway in front of Python, and how many calls reached the provider.
-async fn answered(columns: Value, model: &str, reservation_disabled: bool) -> (Answered, usize) {
-    answered_with(columns, model, reservation_disabled, json!({})).await
+async fn outcome_of(columns: Value, model: &str, reservation_disabled: bool) -> (Outcome, usize) {
+    outcome_with(columns, model, reservation_disabled, json!({})).await
 }
 
-/// [`answered`] for a call whose body also carries each field of `extra`.
-async fn answered_with(
+/// [`outcome_of`] for a call whose body also carries each field of `extra`.
+async fn outcome_with(
     columns: Value,
     model: &str,
     reservation_disabled: bool,
     extra: Value,
-) -> (Answered, usize) {
+) -> (Outcome, usize) {
     let gateway = Gateway::start(
         columns,
         model,
@@ -161,13 +161,13 @@ async fn answered_with(
         reservation_disabled,
     )
     .await;
-    let answered = gateway.send_with(extra).await;
-    (answered, gateway.close().await)
+    let outcome = gateway.send_with(extra).await;
+    (outcome, gateway.close().await)
 }
 
 /// The status and `litellm_error_type` of a native answer, or `None` for an answer from Python.
-fn refusal(answered: &Answered) -> Option<(u16, Option<String>)> {
-    let Answered::Native(status, body) = answered else {
+fn refusal(outcome: &Outcome) -> Option<(u16, Option<String>)> {
+    let Outcome::Native(status, body) = outcome else {
         return None;
     };
     let error_type = serde_json::from_str::<Value>(body).ok().and_then(|body| {
@@ -201,8 +201,8 @@ async fn a_key_at_or_over_its_budget_is_refused_natively_with_pythons_error(
     #[case] spend: &str,
 ) {
     assert_eq!(
-        answered(columns, model, true).await,
-        (Answered::Native(422, over_budget(spend)), 0)
+        outcome_of(columns, model, true).await,
+        (Outcome::Native(422, over_budget(spend)), 0)
     );
 }
 
@@ -238,12 +238,12 @@ async fn a_key_under_its_budget_is_served_natively(
     #[case] model: &str,
     #[case] extra: Value,
 ) {
-    let (answered, sent) = answered_with(columns, model, true, extra).await;
+    let (outcome, sent) = outcome_with(columns, model, true, extra).await;
 
     assert_eq!(
-        (matches!(answered, Answered::Native(200, _)), sent),
+        (matches!(outcome, Outcome::Native(200, _)), sent),
         (true, 1),
-        "{answered:?}"
+        "{outcome:?}"
     );
 }
 
@@ -272,8 +272,8 @@ async fn a_budgeted_keys_call_the_gateway_cannot_price_goes_to_python(
     #[case] reason: &str,
 ) {
     assert_eq!(
-        answered_with(columns, model, true, extra).await,
-        (Answered::Python(reason.to_owned()), 0)
+        outcome_with(columns, model, true, extra).await,
+        (Outcome::Python(reason.to_owned()), 0)
     );
 }
 
@@ -283,18 +283,18 @@ async fn a_budgeted_keys_call_the_gateway_cannot_price_goes_to_python(
 #[tokio::test(flavor = "multi_thread")]
 async fn with_the_reservation_on_a_key_with_a_budget_goes_to_python(#[case] columns: Value) {
     assert_eq!(
-        answered(columns, PRICED, false).await,
-        (Answered::Python("credential".to_owned()), 0)
+        outcome_of(columns, PRICED, false).await,
+        (Outcome::Python("credential".to_owned()), 0)
     );
 }
 
 /// The calls a gateway serves before it answers one any other way, and that answer. The spend log
 /// charges a served call after its answer is sent, so a call right behind it can still be served.
-async fn served_until_refused(gateway: &Gateway, extra: &Value) -> (usize, Option<Answered>) {
+async fn served_until_refused(gateway: &Gateway, extra: &Value) -> (usize, Option<Outcome>) {
     for served in 0..100 {
-        let answered = gateway.send_with(extra.clone()).await;
-        if !matches!(answered, Answered::Native(200, _)) {
-            return (served, Some(answered));
+        let outcome = gateway.send_with(extra.clone()).await;
+        if !matches!(outcome, Outcome::Native(200, _)) {
+            return (served, Some(outcome));
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
@@ -426,7 +426,7 @@ fn text_block() -> Vec<String> {
 }
 
 /// The end of an answer that reports `output_tokens` in its final usage.
-fn answer_end(output_tokens: u64) -> Vec<String> {
+fn response_end(output_tokens: u64) -> Vec<String> {
     vec![
         frame(
             "content_block_stop",
@@ -445,7 +445,7 @@ fn whole(output_tokens: u64) -> Vec<String> {
     [
         vec![message_start()],
         text_block(),
-        answer_end(output_tokens),
+        response_end(output_tokens),
     ]
     .concat()
 }
@@ -504,7 +504,7 @@ enum Reading {
     /// It drops the answer once it read a frame holding the text.
     DroppedAfter(&'static str),
     /// It drops the call before the answer's head arrives.
-    DroppedBeforeTheAnswer,
+    DroppedBeforeTheResponse,
 }
 
 /// What a probe of the key's budget found: Python's budget error, which names what the key was
@@ -540,7 +540,7 @@ impl StreamingGateway {
             group(
                 PROBE,
                 streaming_provider(Streamed::ending(
-                    [vec![started_with(0, 0)], text_block(), answer_end(0)].concat()
+                    [vec![started_with(0, 0)], text_block(), response_end(0)].concat()
                 ))
                 .await
             ),
@@ -574,18 +574,18 @@ impl StreamingGateway {
             Ok(admitted) => admitted,
             Err((_, reason)) => return Err((0, <&str>::from(reason.why).to_owned())),
         };
-        let answered = litellm_gateway::router(self.state.clone(), &self.config).oneshot(admitted);
+        let outcome = litellm_gateway::router(self.state.clone(), &self.config).oneshot(admitted);
         let response = match reading {
-            Reading::DroppedBeforeTheAnswer => {
+            Reading::DroppedBeforeTheResponse => {
                 let timed_out =
-                    tokio::time::timeout(std::time::Duration::from_millis(300), answered).await;
+                    tokio::time::timeout(std::time::Duration::from_millis(300), outcome).await;
                 assert!(
                     timed_out.is_err(),
                     "the answer arrived before it was dropped"
                 );
                 return Ok(());
             }
-            Reading::ToTheEnd | Reading::DroppedAfter(_) => answered.await.unwrap(),
+            Reading::ToTheEnd | Reading::DroppedAfter(_) => outcome.await.unwrap(),
         };
         let status = response.status().as_u16();
         if status != 200 {
@@ -641,8 +641,8 @@ async fn charged(streamed: Streamed, reading: Reading) -> Probed {
 )]
 #[case::dropped_while_held_before_any_content(
     Streamed::stalling(vec![message_start()]),
-    Reading::DroppedBeforeTheAnswer,
-    [vec![message_start()], answer_end(0)].concat()
+    Reading::DroppedBeforeTheResponse,
+    [vec![message_start()], response_end(0)].concat()
 )]
 #[case::cut_short_by_its_provider_after_its_text(
     Streamed::ending([vec![message_start()], text_block()].concat()),
@@ -666,7 +666,7 @@ async fn a_streamed_call_cut_short_charges_the_key_what_python_charges(
 }
 
 /// What one whole answer of [`PRICED`] costs, at the bundled cost map's rates.
-fn whole_answer_cost() -> f64 {
+fn whole_response_cost() -> f64 {
     let cost_map = litellm_model_catalog::CostMap::bundled();
     let row = cost_map.catalog().get("claude-haiku-5-5").unwrap();
     let rate = |key: &str| row[key].as_f64().unwrap();
@@ -684,7 +684,7 @@ fn whole_answer_cost() -> f64 {
 async fn a_streamed_call_charges_the_key_once_however_its_client_leaves(#[case] reading: Reading) {
     let gateway = StreamingGateway::start(
         Streamed::ending(whole(CUT_TEXT_TOKENS)),
-        1.5 * whole_answer_cost(),
+        1.5 * whole_response_cost(),
     )
     .await;
 
@@ -706,7 +706,7 @@ async fn a_streamed_call_charges_the_key_once_however_its_client_leaves(#[case] 
 #[rstest]
 #[case::dropped_before_anything_was_read(
     Streamed::stalling(Vec::new()),
-    Reading::DroppedBeforeTheAnswer
+    Reading::DroppedBeforeTheResponse
 )]
 #[case::dropped_after_the_providers_error(
     Streamed::stalling(
@@ -728,8 +728,8 @@ async fn a_streamed_call_dropped_before_it_was_read_or_after_its_failure_charges
 }
 
 /// The spend a native refusal says the key holds.
-fn current_cost(answered: &Answered) -> Option<f64> {
-    let Answered::Native(_, body) = answered else {
+fn current_cost(outcome: &Outcome) -> Option<f64> {
+    let Outcome::Native(_, body) = outcome else {
         return None;
     };
     current_cost_in(body)
@@ -774,7 +774,7 @@ async fn a_budgeted_key_is_charged_for_thinking_and_web_search_and_refused_past_
     #[case] usage: Value,
     #[case] cost: f64,
 ) {
-    let gateway = Gateway::answering(
+    let gateway = Gateway::serving(
         json!({"max_budget": 0.000001, "spend": 0.0}),
         PRICED,
         content,

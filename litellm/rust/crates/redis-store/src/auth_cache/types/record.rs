@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use litellm_python_compat::{
     Value,
     datetime::IsoDateTime,
-    pydantic::{lax_bool, lax_datetime, lax_float, lax_int},
+    pydantic::{validate_bool, validate_datetime, validate_float, validate_int},
 };
 
 use crate::{DecodeError, codec::python_value};
@@ -74,7 +74,7 @@ impl Field for String {
 /// A `bool` field, read as pydantic's lax `bool` reads it, so `"true"`, `"yes"` and `1` are true.
 impl Field for bool {
     fn read(value: &Value) -> Option<Self> {
-        lax_bool(value)
+        validate_bool(value)
     }
 
     fn write(self) -> Value {
@@ -85,7 +85,7 @@ impl Field for bool {
 /// An `int` field, read as pydantic's lax `int` reads it, so `3.0` and `"3"` are `3`.
 impl Field for i64 {
     fn read(value: &Value) -> Option<Self> {
-        i64::try_from(lax_int(value)?).ok()
+        i64::try_from(validate_int(value)?).ok()
     }
 
     fn write(self) -> Value {
@@ -96,7 +96,7 @@ impl Field for i64 {
 /// A `float` field, read as pydantic's lax `float` reads it, so `1` and `"1.5"` are floats.
 impl Field for f64 {
     fn read(value: &Value) -> Option<Self> {
-        lax_float(value)
+        validate_float(value)
     }
 
     fn write(self) -> Value {
@@ -108,7 +108,7 @@ impl Field for f64 {
 /// naive time stays naive and an offset is kept.
 impl Field for IsoDateTime {
     fn read(value: &Value) -> Option<Self> {
-        lax_datetime(value)
+        validate_datetime(value)
     }
 
     fn write(self) -> Value {

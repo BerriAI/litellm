@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 pub enum ConfigError {
     /// The config reached a host step its host does not answer.
     #[error("the host does not answer {step}")]
-    Unanswered { step: &'static str },
+    NoResponse { step: &'static str },
     #[error("deployment `{model_name}` has invalid litellm_params")]
     InvalidDeployment {
         model_name: String,
@@ -471,7 +471,7 @@ pub struct AttemptError {
     /// The failure counts against no per-minute requests: `async_deployment_callback_on_failure`
     /// does not run for a sync call, and returns at once for a batch retrieve.
     pub uncounted_request: bool,
-    pub answered_tokens: u32,
+    pub billed_response_tokens: u32,
 }
 
 impl AttemptError {
@@ -492,7 +492,7 @@ impl AttemptError {
             caller_scoped: false,
             status_absent: false,
             uncounted_request: false,
-            answered_tokens: 0,
+            billed_response_tokens: 0,
         }
     }
 

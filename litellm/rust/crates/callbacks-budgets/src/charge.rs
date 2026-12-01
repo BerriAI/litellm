@@ -923,7 +923,7 @@ async fn seed(store: &SpendCounters, unit: &Unit, spend: Option<f64>) -> Seeded 
         (Unit::Counter { .. }, None) => Seeded::Fallback,
         (Unit::Counter { counter, .. }, Some(spend)) => Seeded::Done(
             match store
-                .seed(counter, Number::Float(spend), LostSeed::Answer)
+                .seed(counter, Number::Float(spend), LostSeed::ReturnSeed)
                 .await
             {
                 Ok(_) => Warmed::Charge,
@@ -954,7 +954,7 @@ async fn seed(store: &SpendCounters, unit: &Unit, spend: Option<f64>) -> Seeded 
         ),
         (Unit::Customer { counter, spend }, _) => Seeded::Done(
             match store
-                .seed(counter, Number::Float(*spend), LostSeed::Answer)
+                .seed(counter, Number::Float(*spend), LostSeed::ReturnSeed)
                 .await
             {
                 Ok(_) => Warmed::Charge,
@@ -964,7 +964,7 @@ async fn seed(store: &SpendCounters, unit: &Unit, spend: Option<f64>) -> Seeded 
         (Unit::Committed { .. }, None) => Seeded::Done(Warmed::Skip),
         (Unit::Committed { twin, .. }, Some(spend)) => Seeded::Done(
             match store
-                .seed(twin, Number::Float(spend), LostSeed::Answer)
+                .seed(twin, Number::Float(spend), LostSeed::ReturnSeed)
                 .await
             {
                 Ok(_) => Warmed::Charge,

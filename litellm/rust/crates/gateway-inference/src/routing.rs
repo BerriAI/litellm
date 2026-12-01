@@ -14,14 +14,14 @@ use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
     AuthzDenial, Rows, StoredKey,
-    authz::{self, Layer, ModelAsk},
+    authz::{self, Layer, RequestedModel},
     body::Credentials,
     record::Record,
 };
 use litellm_inference::Error as InferenceError;
 use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, CallError, Deployment, FailureKind, Op, Router,
-    RouterHost, RouterRequest, RouterResponse, Served, call::Unanswered, resolve,
+    RouterHost, RouterRequest, RouterResponse, Served, call::NoResponse, resolve,
 };
 use litellm_router_types::Spelled;
 use serde_json::{Map, Value};
@@ -208,12 +208,12 @@ pub fn reaches<'a>(
     let access_groups: Vec<String> = resolve::model_access_groups(&registry, name, team_id)
         .into_iter()
         .collect();
-    let ask = ModelAsk {
+    let requested = RequestedModel {
         name,
         candidates: &authz::candidates(name, registry.alias_of(name)),
         access_groups: &access_groups,
     };
-    authz::authorize(layers, &ask)
+    authz::authorize(layers, &requested)
 }
 
 fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
@@ -225,15 +225,15 @@ fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
 
 /// A call the provider never answered. The route reports it as a 500, and Python's router reads
 /// it as an `InternalServerError`: retried, and counted toward the deployment's cooldown.
-fn unanswered() -> AttemptError {
+fn no_response_error() -> AttemptError {
     AttemptError::new(FailureKind::InternalServer, Some(500))
 }
 
 /// What a route's failure says about the deployment it called, `None` for one that says
-/// nothing about it. `unanswered` is what a call that got no answer says where it happened.
+/// nothing about it. `no_response_error` is what a call that got no answer says where it happened.
 pub(crate) fn route_failure(
     route: &InferenceError,
-    unanswered: fn() -> AttemptError,
+    no_response_error: AttemptError,
 ) -> Option<AttemptError> {
     match route.upstream_response() {
         Some((status, body)) => Some(AttemptError::from_provider(
@@ -249,7 +249,7 @@ pub(crate) fn route_failure(
         }
         None if route.declined().is_some() => None,
         None if route.is_request() => Some(AttemptError::new(FailureKind::BadRequest, Some(400))),
-        None => Some(unanswered()),
+        None => Some(no_response_error),
     }
 }
 
@@ -258,10 +258,10 @@ pub(crate) fn route_failure(
 /// retry budget when the request names none.
 pub fn attempt_failure(attempt: &Attempt, error: Error) -> AttemptFailure<Error> {
     let facts = match &error {
-        Error::Route(route) => route_failure(route, unanswered),
+        Error::Route(route) => route_failure(route, no_response_error()),
         Error::Ocr(ocr) => ocr
             .upstream_response()
-            .map(|(status, body, ..)| AttemptError::from_provider(status, body, None)),
+            .map(|response| AttemptError::from_provider(response.status, response.body, None)),
         _ => None,
     };
     match facts {
@@ -332,12 +332,12 @@ pub(crate) async fn call<H: Host, A: RouteAttempt>(
         .router
         .call(&host, op.clone(), request.clone())
         .await;
-    let routed = answered(gateway, path, ended).await?;
+    let routed = routed_or_ended(gateway, path, ended).await?;
     taken_over_while_held::<A, _>(&gateway.router, &host, &op, &request, routed).await
 }
 
 /// How a call the router ran ended, as its route answers it.
-async fn answered<H: Host, O>(
+async fn routed_or_ended<H: Host, O>(
     gateway: &Gateway<H>,
     path: &'static str,
     ended: Result<RouterResponse<O>, Box<CallError<Error>>>,
@@ -447,13 +447,13 @@ where
             entries.failed_attempts.push(closed);
         });
         let routing = Some(Routing::served(&routed));
-        let answered = match take_over {
+        let taken = match take_over {
             Some(take_over) => take_over.run(host, op.clone()).await,
-            None => Err(Unanswered { raised: None }),
+            None => Err(NoResponse { raised: None }),
         };
-        match answered {
-            Ok(answer) => routed = answer,
-            Err(Unanswered { raised }) => {
+        match taken {
+            Ok(taken_over) => routed = taken_over,
+            Err(NoResponse { raised }) => {
                 let (error, raised_on) = match raised {
                     Some(raised) => (raised.failure, raised.deployment_id),
                     None => (own, Some(routed.deployment_id.clone())),
@@ -471,9 +471,7 @@ where
 /// How a held stream failed, as router-core reads it to decide what may take the stream over.
 fn failure(cause: &Cause<litellm_host_http::Error<InferenceError>>) -> AttemptError {
     match cause {
-        Cause::ErrorEvent { status, answer, .. } => {
-            AttemptError::from_provider(*status, answer, None)
-        }
+        Cause::ErrorEvent { status, data, .. } => AttemptError::from_provider(*status, data, None),
         Cause::Broke(error) => stream_outcome::broke(error),
     }
 }
@@ -482,8 +480,8 @@ fn failure(cause: &Cause<litellm_host_http::Error<InferenceError>>) -> AttemptEr
 /// and none raised an error of its own (`_raise_stream_failure`).
 fn ended_on(cause: Cause<litellm_host_http::Error<InferenceError>>) -> Error {
     match cause {
-        Cause::ErrorEvent { status, answer, .. } => {
-            Error::Route(litellm_http::Error::upstream(status, answer).into())
+        Cause::ErrorEvent { status, data, .. } => {
+            Error::Route(litellm_http::Error::upstream(status, data).into())
         }
         Cause::Broke(error) => error.into(),
     }
@@ -840,7 +838,7 @@ mod tests {
 
     /// How a stream of `route` that `router` served for `primary` was answered once it failed
     /// before content, and how many failed attempts the call's record kept.
-    async fn answered_after_failing(
+    async fn taken_over_after_failing(
         router: &Router,
         route: &Failing,
     ) -> (Result<RouterResponse<Attempted<RouteChunks>>, Ended>, usize) {
@@ -858,10 +856,10 @@ mod tests {
             .await
             .unwrap();
         let held = async {
-            let answered =
+            let taken =
                 taken_over_while_held::<Failing, _>(router, &host, &op, &request, first).await;
             let failed = record::read(|state| state.failed_attempts.len());
-            (answered, failed.unwrap_or_default())
+            (taken, failed.unwrap_or_default())
         };
         record::scope(record::CallRecord::new(), held).await
     }
@@ -873,7 +871,7 @@ mod tests {
         let router = lone_primary(json!(null), 2);
         let route = Failing::default();
 
-        let last = answered_after_failing(&router, &route).await.0.unwrap();
+        let last = taken_over_after_failing(&router, &route).await.0.unwrap();
 
         assert_eq!(
             (
@@ -894,7 +892,7 @@ mod tests {
             ..Failing::default()
         };
 
-        let (ended, _) = answered_after_failing(&router, &route).await;
+        let (ended, _) = taken_over_after_failing(&router, &route).await;
 
         assert_eq!(
             (
@@ -925,7 +923,7 @@ mod tests {
             ..Failing::default()
         };
 
-        let (_, failed) = answered_after_failing(&router, &route).await;
+        let (_, failed) = taken_over_after_failing(&router, &route).await;
 
         assert_eq!(failed, expected);
     }

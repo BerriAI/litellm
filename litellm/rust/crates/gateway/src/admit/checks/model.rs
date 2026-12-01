@@ -85,7 +85,7 @@ pub(in crate::admit) fn model(
 fn unserved(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
     let group = reached.group.as_str();
     super::router::group(&admit.config.router_settings, group)
-        .or_else(|| admit.host.unanswered(reached))
+        .or_else(|| admit.host.unhandled_step(reached))
         .or_else(|| {
             admit
                 .config

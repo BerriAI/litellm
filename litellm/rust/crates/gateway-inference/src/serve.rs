@@ -146,7 +146,7 @@ where
             }
         });
         let post_call = hooks::post_call::<E, _>(&hooks, &mut output, served).await?;
-        Ok(post_call.answer(E::render(output, reported)?))
+        Ok(post_call.respond(E::render(output, reported)?))
     };
     record::write(|entries| {
         entries.call_type = Some(E::CALL_TYPE);

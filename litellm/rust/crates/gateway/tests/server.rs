@@ -501,7 +501,7 @@ async fn a_deployments_own_num_retries_retries_its_failed_call() {
 #[tokio::test]
 async fn a_retry_policy_retries_an_overloaded_provider_by_its_error_class(
     #[case] retried_class: &str,
-    #[case] answered: u16,
+    #[case] expected_status: u16,
 ) {
     let (failing, healthy) = (MockServer::start().await, MockServer::start().await);
     Mock::given(method("POST"))
@@ -525,7 +525,7 @@ async fn a_retry_policy_retries_an_overloaded_provider_by_its_error_class(
     )
     .await;
 
-    assert_eq!(response.status().as_u16(), answered);
+    assert_eq!(response.status().as_u16(), expected_status);
 }
 
 #[tokio::test]
@@ -743,7 +743,7 @@ async fn a_strategy_the_native_host_does_not_pick_by_fails_the_call() {
     assert!(provider.received_requests().await.unwrap().is_empty());
 }
 
-async fn answering() -> MockServer {
+async fn upstream_server() -> MockServer {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(served_message())
@@ -788,7 +788,7 @@ fn prompt(words: usize) -> Value {
 #[case::a_deployment_its_estimate_overflows_by_less_than_twice_when_none_fits(1500, (false, true))]
 #[tokio::test]
 async fn a_prompt_reaches(#[case] words: usize, #[case] expected: (bool, bool)) {
-    let (small, large) = (answering().await, answering().await);
+    let (small, large) = (upstream_server().await, upstream_server().await);
     let app = app(&two_windows(&small, &large, UNLISTED)).await;
 
     for _ in 0..30 {
@@ -807,7 +807,7 @@ async fn a_prompt_no_deployment_fits_is_refused_before_any_provider_call(
     #[case] words: usize,
     #[case] large_model: &str,
 ) {
-    let (small, large) = (answering().await, answering().await);
+    let (small, large) = (upstream_server().await, upstream_server().await);
     let app = app(&two_windows(&small, &large, large_model)).await;
 
     let response = app.oneshot(asking(&prompt(words))).await.unwrap();
@@ -816,11 +816,11 @@ async fn a_prompt_no_deployment_fits_is_refused_before_any_provider_call(
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let answer: Value = serde_json::from_slice(&body).unwrap();
+    let error_body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         (
             status,
-            answer["error"]["type"].as_str(),
+            error_body["error"]["type"].as_str(),
             reached(&small).await,
             reached(&large).await
         ),
@@ -857,7 +857,7 @@ async fn stream_read_to_its_end(app: &axum::Router, model: &str) -> (u16, String
 #[tokio::test]
 async fn a_stream_that_goes_out_with_the_providers_error_counts_against_its_deployment_by_that_error(
     #[case] error: &str,
-    #[case] answered: [u16; 3],
+    #[case] expected_statuses: [u16; 3],
     #[case] asked: usize,
 ) {
     let upstream = MockServer::start().await;
@@ -884,7 +884,7 @@ async fn a_stream_that_goes_out_with_the_providers_error_counts_against_its_depl
 
     assert_eq!(
         (statuses, upstream.received_requests().await.unwrap().len()),
-        (answered, asked)
+        (expected_statuses, asked)
     );
 }
 
@@ -979,8 +979,8 @@ async fn streamed_app(
     second_group: &str,
     settings: &str,
 ) -> (axum::Router, MockServer, MockServer) {
-    let answering = [MESSAGE_START, TEXT, MESSAGE_END].concat();
-    streamed_pair(failing, &answering, second_group, settings).await
+    let succeeding = [MESSAGE_START, TEXT, MESSAGE_END].concat();
+    streamed_pair(failing, &succeeding, second_group, settings).await
 }
 
 /// A router whose `primary` group is first served by a deployment that answers a stream with
@@ -1161,7 +1161,7 @@ async fn a_stream_whose_take_over_serves_nothing_answers_the_providers_error(
 
     let response = app.oneshot(stream_of("primary")).await.unwrap();
 
-    let answered = response.status().as_u16();
+    let status_code = response.status().as_u16();
     assert_eq!(
         routing_headers(&response),
         [
@@ -1175,7 +1175,7 @@ async fn a_stream_whose_take_over_serves_nothing_answers_the_providers_error(
         .await
         .unwrap();
     assert_eq!(
-        (answered, serde_json::from_slice::<Value>(&body).unwrap()),
+        (status_code, serde_json::from_slice::<Value>(&body).unwrap()),
         (
             status,
             json!({"type": "error", "error": {"type": error_type, "message": message}})

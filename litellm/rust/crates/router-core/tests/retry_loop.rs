@@ -65,11 +65,11 @@ impl RouterHost for SleepingHost {
         Ok(candidates)
     }
 
-    async fn pre_route(&self, ask: &PreRoute<'_>) -> Result<Option<PreRouted>, Error> {
+    async fn pre_route(&self, pre_route: &PreRoute<'_>) -> Result<Option<PreRouted>, Error> {
         Ok(self
             .pre_routes
             .as_ref()
-            .filter(|(name, _)| *name == ask.name)
+            .filter(|(name, _)| *name == pre_route.name)
             .map(|(_, routed)| routed.clone()))
     }
 
@@ -260,7 +260,7 @@ async fn a_retry_policy_retries_a_stream_nothing_else_would(
     };
     let router = router(config, json!({"num_retries": 1}), Arc::default());
     let origin = stream_from_solo();
-    let answer = router
+    let outcome = router
         .retry_stream(
             &host,
             Op::from("acompletion"),
@@ -270,7 +270,7 @@ async fn a_retry_policy_retries_a_stream_nothing_else_would(
         )
         .await
         .map(|response| response.attempted_retries);
-    assert_eq!(answer.ok(), retried);
+    assert_eq!(outcome.ok(), retried);
 }
 
 /// A hook reroutes `context` to `solo`, whose chain names itself first: the level skips the group

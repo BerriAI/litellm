@@ -9321,3 +9321,103 @@ def test_spend_calculate_rejection_body_is_openai_shaped(client):
     assert error["type"] == "invalid_request_error"
     assert error["param"] is None
     assert error["code"] == "400"
+
+
+_ACTIVITY_ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user")
+
+
+def _activity_prisma(rows: Sequence[Mapping[str, object]]) -> SimpleNamespace:
+    return SimpleNamespace(db=SimpleNamespace(query_raw=AsyncMock(return_value=[dict(row) for row in rows])))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "rows", "expected"),
+    [
+        pytest.param(
+            partial(spend_management_endpoints.get_global_activity, user_api_key_dict=_ACTIVITY_ADMIN),
+            (
+                {"date": "2024-01-23T00:00:00+00:00", "api_requests": 3, "total_tokens": 30},
+                {"date": "2024-01-22T00:00:00+00:00", "api_requests": 2, "total_tokens": 20},
+            ),
+            {
+                "daily_data": [
+                    {"date": "Jan 22", "api_requests": 2, "total_tokens": 20},
+                    {"date": "Jan 23", "api_requests": 3, "total_tokens": 30},
+                ],
+                "sum_api_requests": 5,
+                "sum_total_tokens": 50,
+            },
+            id="activity",
+        ),
+        pytest.param(
+            partial(spend_management_endpoints.get_global_activity_model, user_api_key_dict=_ACTIVITY_ADMIN),
+            (
+                {"model_group": "gpt-a", "date": "2024-01-23T00:00:00+00:00", "api_requests": 1, "total_tokens": 10},
+                {"model_group": "gpt-b", "date": "2024-01-22T00:00:00+00:00", "api_requests": 4, "total_tokens": 40},
+                {"model_group": "gpt-a", "date": "2024-01-22T00:00:00+00:00", "api_requests": 1, "total_tokens": 5},
+            ),
+            [
+                {
+                    "model": "gpt-b",
+                    "daily_data": [{"model_group": "gpt-b", "date": "Jan 22", "api_requests": 4, "total_tokens": 40}],
+                    "sum_api_requests": 4,
+                    "sum_total_tokens": 40,
+                },
+                {
+                    "model": "gpt-a",
+                    "daily_data": [
+                        {"model_group": "gpt-a", "date": "Jan 22", "api_requests": 1, "total_tokens": 5},
+                        {"model_group": "gpt-a", "date": "Jan 23", "api_requests": 1, "total_tokens": 10},
+                    ],
+                    "sum_api_requests": 2,
+                    "sum_total_tokens": 15,
+                },
+            ],
+            id="activity-model",
+        ),
+        pytest.param(
+            partial(spend_management_endpoints.get_global_activity_exceptions, model_group="gpt-a"),
+            (
+                {"date": "2024-01-23", "num_rate_limit_exceptions": 4},
+                {"date": "2024-01-22", "num_rate_limit_exceptions": 1},
+            ),
+            {
+                "daily_data": [
+                    {"date": "Jan 22", "num_rate_limit_exceptions": 1},
+                    {"date": "Jan 23", "num_rate_limit_exceptions": 4},
+                ],
+                "sum_num_rate_limit_exceptions": 5,
+            },
+            id="exceptions",
+        ),
+        pytest.param(
+            partial(spend_management_endpoints.get_global_activity_exceptions_per_deployment, model_group="gpt-a"),
+            (
+                {"api_base": "https://a.example", "date": "2024-01-23", "num_rate_limit_exceptions": 1},
+                {"api_base": "https://b.example", "date": "2024-01-22", "num_rate_limit_exceptions": 3},
+                {"api_base": "https://a.example", "date": "2024-01-22", "num_rate_limit_exceptions": 1},
+            ),
+            [
+                {
+                    "api_base": "https://b.example",
+                    "daily_data": [{"api_base": "https://b.example", "date": "Jan 22", "num_rate_limit_exceptions": 3}],
+                    "sum_num_rate_limit_exceptions": 3,
+                },
+                {
+                    "api_base": "https://a.example",
+                    "daily_data": [
+                        {"api_base": "https://a.example", "date": "Jan 22", "num_rate_limit_exceptions": 1},
+                        {"api_base": "https://a.example", "date": "Jan 23", "num_rate_limit_exceptions": 1},
+                    ],
+                    "sum_num_rate_limit_exceptions": 2,
+                },
+            ],
+            id="exceptions-per-deployment",
+        ),
+    ],
+)
+async def test_global_activity_routes_return_display_dated_daily_rows_and_totals(monkeypatch, route, rows, expected):
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _activity_prisma(rows))
+
+    assert await route(start_date="2024-01-22", end_date="2024-01-23") == expected
