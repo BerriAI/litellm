@@ -5,7 +5,6 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mappin
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast
@@ -1210,37 +1209,15 @@ async def test_auto_execute_bills_every_round_when_the_proxy_classifies_the_fina
         assert "safeguard_results" in served.body
 
 
-@contextmanager
-def _upstream_answering(rounds: Sequence[Mapping[str, object]]) -> Iterator[str]:
-    bodies: Final = iter(tuple(json.dumps(body, default=dict).encode() for body in rounds))
-
-    class _Upstream(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            _ = self.rfile.read(int(self.headers["Content-Length"]))
-            body: Final = next(bodies)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            _ = self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}"
-    finally:
-        server.shutdown()
-
-
-async def _proxy_cost_headers(rounds: Sequence[Mapping[str, object]], stream: bool) -> Mapping[str, str]:
+async def _proxy_cost_headers(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, rounds: Sequence[Mapping[str, object]], stream: bool
+) -> Mapping[str, str]:
     from litellm.proxy.proxy_server import ProxyConfig
     from litellm.router import Router
 
     fastapi_response: Final = Response()
-    with _upstream_answering(rounds) as api_base, _add_tool_served(AsyncMock(return_value=list(_ADDED))):
+    _ = _serve_rounds(respx_mock, monkeypatch, _ROUNDS_HOST, tuple(_ok(body) for body in rounds))
+    with _add_tool_served(AsyncMock(return_value=list(_ADDED))):
         result: Final = await ProxyBaseLLMRequestProcessing(
             data={
                 "model": "claude-haiku-5-5",
@@ -1269,7 +1246,11 @@ async def _proxy_cost_headers(rounds: Sequence[Mapping[str, object]], stream: bo
                 model_list=[
                     {
                         "model_name": "claude-haiku-5-5",
-                        "litellm_params": {"model": _ROUNDS_MODEL, "api_key": "sk-mcp-rounds", "api_base": api_base},
+                        "litellm_params": {
+                            "model": _ROUNDS_MODEL,
+                            "api_key": "sk-mcp-rounds",
+                            "api_base": f"https://{_ROUNDS_HOST}",
+                        },
                     }
                 ]
             ),
@@ -1293,8 +1274,7 @@ async def test_auto_execute_cost_headers_price_every_round(
     stream: bool,
     rounds: Sequence[Mapping[str, object]],
 ):
-    _ = respx_mock.route(host="127.0.0.1").pass_through()
-    headers: Final = await _proxy_cost_headers(rounds, stream)
+    headers: Final = await _proxy_cost_headers(respx_mock, monkeypatch, rounds, stream)
     await _settled()
     plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, rounds)
 
@@ -1568,6 +1548,27 @@ _RESPONSES_FINAL: Final = _responses_round(
     611,
     57,
 )
+_GEMINI_MODEL: Final = "gemini/gemini-3.8-flash"
+
+
+def _gemini_round(part: Mapping[str, object], prompt_tokens: int, completion_tokens: int) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            "candidates": [{"content": {"role": "model", "parts": [dict(part)]}, "finishReason": "STOP", "index": 0}],
+            "usageMetadata": {
+                "promptTokenCount": prompt_tokens,
+                "candidatesTokenCount": completion_tokens,
+                "totalTokenCount": prompt_tokens + completion_tokens,
+            },
+            "modelVersion": "gemini-3.8-flash",
+        }
+    )
+
+
+_GEMINI_SEARCHES: Final = _gemini_round(
+    {"functionCall": {"name": "litellm_web_search", "args": {"query": "apples"}}}, 117, 19
+)
+_GEMINI_ANSWERS: Final = _gemini_round({"text": "Five apples sat in a row"}, 492, 432)
 _SEARCH_HOST: Final = "api.perplexity.ai"
 _BRIDGED_PRICING: Final = MappingProxyType({"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6})
 
@@ -1578,6 +1579,14 @@ _BRIDGED_PRICING: Final = MappingProxyType({"input_cost_per_token": 1e-6, "outpu
         pytest.param(_ROUNDS_MODEL, (_SEARCHES, _ANSWERS), MappingProxyType({}), False, id="search-answers"),
         pytest.param(
             _ROUNDS_MODEL, (_SEARCHES, _ASKS_FOR_ADD, _ANSWERS), MappingProxyType({}), False, id="search-then-mcp-round"
+        ),
+        pytest.param(_ROUNDS_MODEL, (_SEARCHES, _ANSWERS), MappingProxyType({}), True, id="search-answers-streamed"),
+        pytest.param(
+            _ROUNDS_MODEL,
+            (_SEARCHES, _ASKS_FOR_ADD, _ANSWERS),
+            MappingProxyType({}),
+            True,
+            id="search-then-mcp-round-streamed",
         ),
         pytest.param(
             _RESPONSES_MODEL,
@@ -1599,6 +1608,9 @@ _BRIDGED_PRICING: Final = MappingProxyType({"input_cost_per_token": 1e-6, "outpu
             _BRIDGED_PRICING,
             False,
             id="responses-model-searches-then-mcp-round",
+        ),
+        pytest.param(
+            _GEMINI_MODEL, (_GEMINI_SEARCHES, _GEMINI_ANSWERS), MappingProxyType({}), False, id="chat-model-searches"
         ),
     ],
 )
@@ -1623,7 +1635,7 @@ async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
     monkeypatch.setattr(
         litellm,
         "callbacks",
-        [WebSearchInterceptionLogger(enabled_providers=["anthropic", "openai"]), recorder],
+        [WebSearchInterceptionLogger(enabled_providers=["anthropic", "openai", "gemini"]), recorder],
     )
     _serve_rounds(respx_mock, monkeypatch, _ROUNDS_HOST, tuple(_ok(body) for body in rounds))
     with _add_tool_served(AsyncMock(return_value=list(_ADDED))):
@@ -1656,15 +1668,17 @@ async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
     assert sum(row["response_cost"] for row in model_rows) == pytest.approx(
         sum(plain["response_cost"] for plain in plain_rows)
     )
-    if model == _RESPONSES_MODEL:
+    if model != _ROUNDS_MODEL:
         assert len({row["request_id"] for row in spend_rows if row["call_type"] != "asearch"}) == len(model_rows)
 
 
+@pytest.mark.parametrize("fixed_margin", [0.0, 0.25])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.asyncio
 async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, fixed_margin: float
 ):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": {"fixed_amount": fixed_margin}})
     served_rounds: Final = (_ASKS_FOR_ADD, _ASKS_FOR_ADD, _ANSWERS)
     _serve_rounds(
         respx_mock,
@@ -1706,4 +1720,10 @@ async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
     plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, served_rounds)
 
     assert len(recorder.logged) == 1
-    _assert_bills(recorder.logged[0], plain_rows)
+    assert (recorder.logged[0]["prompt_tokens"], recorder.logged[0]["completion_tokens"]) == (
+        sum(plain["prompt_tokens"] for plain in plain_rows),
+        sum(plain["completion_tokens"] for plain in plain_rows),
+    )
+    assert recorder.logged[0]["response_cost"] == pytest.approx(
+        sum(plain["response_cost"] for plain in plain_rows) - fixed_margin * (len(plain_rows) - 1)
+    )

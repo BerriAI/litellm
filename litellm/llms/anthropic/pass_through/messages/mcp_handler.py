@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any, Final, NamedTuple
 
 from litellm._logging import verbose_logger
+from litellm.llms.anthropic.pass_through.messages.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.responses.mcp.request_context import MCPRequestContext
 from litellm.types.llms.anthropic import (
     AnthropicMessagesTool,
@@ -52,6 +53,8 @@ async def _messages_round(
     response: Final = await call
     if isinstance(response, dict):
         return response
+    if isinstance(response, FakeAnthropicMessagesStreamIterator):
+        return response.response
     raise TypeError("A non-streaming MCP tool loop round returned a stream")
 
 

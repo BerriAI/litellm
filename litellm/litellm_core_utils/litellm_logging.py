@@ -596,6 +596,16 @@ class A2AAgentBilling:
     price_entry: ModelInfo | None
 
 
+def _fixed_margin(cost_breakdown: CostBreakdown | None) -> float:
+    return 0.0 if cost_breakdown is None else cost_breakdown.get("margin_fixed_amount") or 0.0
+
+
+class _OwedAttempt(NamedTuple):
+    usage: Usage
+    cost: float
+    fixed_margin: float
+
+
 @dataclass(frozen=True, slots=True)
 class EveryRoundSpend:
     usage: Usage | None
@@ -851,7 +861,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.cost_breakdown: CostBreakdown | None = None
         self.billed_token_rates: BilledTokenRates | None = None
         self._provider_reported_cost: float | None = None
-        self._failed_attempts_owed_on_success: tuple[tuple[Usage, float], ...] = ()
+        self._failed_attempts_owed_on_success: tuple[_OwedAttempt, ...] = ()
+        self._failed_rounds_fixed_margin: float = 0.0
         self._image_answers_billed_on_failure: float = 0.0
         self._image_answer_tokens_counted_on_failure: int = 0
         self._last_failure_counted_for_image_answers: object = None
@@ -2564,16 +2575,31 @@ class Logging(LiteLLMLoggingBaseClass):
             spend.usage if spend.usage is not None else Usage(), spend.cost if spend.cost is not None else 0.0
         )
         self.cost_breakdown = spend.cost_breakdown
+        self._failed_rounds_fixed_margin = _fixed_margin(spend.cost_breakdown)
 
     def owe_failed_attempt_on_success(self, usage: Usage, response_cost: float) -> None:
         """A failed attempt the router falls back from stays owed by the attempt that serves the request."""
-        self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, (usage, response_cost))
+        self._failed_attempts_owed_on_success = (
+            *self._failed_attempts_owed_on_success,
+            _OwedAttempt(usage, response_cost, self._failed_rounds_fixed_margin),
+        )
+        self._failed_rounds_fixed_margin = 0.0
 
     def withdraw_failed_attempt_owed_on_success(self) -> None:
         self._failed_attempts_owed_on_success = self._failed_attempts_owed_on_success[:-1]
 
     def with_failed_attempts_owed(self, own_cost: float) -> float:
-        return own_cost + sum(cost for _, cost in self._failed_attempts_owed_on_success)
+        return (
+            own_cost
+            + sum(attempt.cost for attempt in self._failed_attempts_owed_on_success)
+            - self._fixed_margin_owed_twice()
+        )
+
+    def _fixed_margin_owed_twice(self) -> float:
+        """The fixed margin is a per-request fee, so a failed attempt's margin is dropped when the attempt that served
+        the request already charged one."""
+        served_fixed_margin: Final = _fixed_margin(self.cost_breakdown)
+        return sum(min(served_fixed_margin, attempt.fixed_margin) for attempt in self._failed_attempts_owed_on_success)
 
     def bill_failed_attempts_owed_on_failure(self) -> None:
         """A request cancelled before any attempt served it still owes the attempts it set aside."""
@@ -2588,7 +2614,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._failed_attempts_owed_on_success = ()
         self.record_partial_usage_for_failure(
             BaseTokenUsageProcessor.combine_usage_objects(
-                usage_objects=[*later_attempts, *(usage for usage, _ in failed_attempts)]
+                usage_objects=[*later_attempts, *(attempt.usage for attempt in failed_attempts)]
             ),
             total_cost,
         )
@@ -2610,12 +2636,12 @@ class Logging(LiteLLMLoggingBaseClass):
             return
         stored_cost: Final = self.model_call_details.get("response_cost")
         own_cost: Final = stored_cost if isinstance(stored_cost, (int, float)) else 0.0
-        failed_attempts_cost: Final = sum(cost for _, cost in failed_attempts)
+        failed_attempts_cost: Final = sum(attempt.cost for attempt in failed_attempts) - self._fixed_margin_owed_twice()
         self.model_call_details["failed_attempts_billed_on_success"] = failed_attempts
         self.model_call_details[IMAGE_ANSWERS_BILLED_ON_FAILURE] = self._image_answers_billed_on_failure
         self.model_call_details[IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE] = self._image_answer_tokens_counted_on_failure
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
-            usage_objects=[own_usage, *(usage for usage, _ in failed_attempts)]
+            usage_objects=[own_usage, *(attempt.usage for attempt in failed_attempts)]
         )
         self.model_call_details["response_cost"] = own_cost + failed_attempts_cost
         if self.cost_breakdown is not None:

@@ -469,12 +469,7 @@ async def test_execute_tool_calls_passes_litellm_call_id_and_trace_id_to_functio
 async def test_execute_tool_calls_can_log_each_tool_call_under_its_own_id(monkeypatch):
     _setup_proxy_logging(monkeypatch)
     _setup_mcp_call_environment(monkeypatch)
-    logged_call_ids: list[object] = []
-
-    def fake_function_setup(*_args, **kwargs):
-        logged_call_ids.append(kwargs.get("litellm_call_id"))
-        return None, None
-
+    fake_function_setup = MagicMock(return_value=(None, None))
     handler_module = importlib.import_module("litellm.responses.mcp.litellm_proxy_mcp_handler")
     monkeypatch.setattr(handler_module, "function_setup", fake_function_setup)
     tool_name = "deepwiki-read_wiki_structure"
@@ -491,7 +486,10 @@ async def test_execute_tool_calls_can_log_each_tool_call_under_its_own_id(monkey
         log_each_tool_call_under_its_own_id=True,
     )
 
-    assert logged_call_ids == ["cid_call-1", "cid_call-2"]
+    assert [call.kwargs["litellm_call_id"] for call in fake_function_setup.call_args_list] == [
+        "cid_call-1",
+        "cid_call-2",
+    ]
 
 
 @pytest.mark.asyncio
