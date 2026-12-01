@@ -86,6 +86,8 @@ struct Fake {
     scripts: Mutex<HashMap<String, Script>>,
     connects: Mutex<HashMap<String, usize>>,
     seen_headers: Mutex<SeenHeaders>,
+    /// The user and gateway session each connect was made for.
+    seen_callers: Mutex<Vec<(Option<UserId>, Option<String>)>>,
 }
 
 impl Fake {
@@ -119,9 +121,14 @@ impl UpstreamConnector for FakeConnector {
         server: &'a McpServerDef,
         cred: &'a ResolvedCredential,
         _session: Option<&'a UpstreamRef>,
-        _ctx: &'a CallContext,
+        ctx: &'a CallContext,
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>> {
         Box::pin(async move {
+            self.0
+                .seen_callers
+                .lock()
+                .unwrap()
+                .push((ctx.caller.user, ctx.caller.session.clone()));
             let name = server.name.clone();
             *self
                 .0
@@ -897,6 +904,29 @@ async fn per_user_credential_catalogs_are_cached_per_user() {
     }
     assert_eq!(rig.fake.connects("srv"), 2);
     rig.close().await;
+}
+
+#[tokio::test]
+async fn a_listing_connects_for_the_calling_user_and_session() {
+    let rig = Rig::new(
+        "catalog_caller_scope",
+        vec![spec("srv", vec![tools(&["x"])])],
+    )
+    .await;
+    let alice = UserId::new(Ulid::new());
+    let mut principal = rig.user(alice);
+    principal.headers.insert(
+        http::HeaderName::from_static("mcp-session-id"),
+        http::HeaderValue::from_static("sess-4"),
+    );
+    rig.svc
+        .list_tools(&principal, &RouteScope::Aggregate, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        *rig.fake.seen_callers.lock().unwrap(),
+        [(Some(alice), Some("sess-4".to_owned()))]
+    );
 }
 
 #[tokio::test]

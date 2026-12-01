@@ -10,7 +10,7 @@ use std::sync::Arc;
 use litellm_domain::credential::CredentialPayload;
 use litellm_domain::ids::UserId;
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
-use litellm_domain::mcp::server::McpServerDef;
+use litellm_domain::mcp::server::{McpServerDef, UpstreamTransport};
 use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_ports::config::McpServerRow;
@@ -258,7 +258,10 @@ fn idp_of(method: &AuthMethod) -> Option<litellm_domain::ids::IdentityProviderId
         | AuthMethod::Introspection { provider }
         | AuthMethod::Webhook { provider }
         | AuthMethod::TrustedHeader { provider } => Some(*provider),
-        AuthMethod::VirtualKey | AuthMethod::GatewayOAuth { .. } | AuthMethod::System => None,
+        AuthMethod::VirtualKey
+        | AuthMethod::GatewayOAuth { .. }
+        | AuthMethod::BridgeEnvelope { .. }
+        | AuthMethod::System => None,
     }
 }
 
@@ -726,7 +729,10 @@ fn scope_of(principal: &Caller<'_>, row: &McpServerRow, user: Option<UserId>) ->
             | UpstreamAuth::Oauth2AuthorizationCode { .. }
             | UpstreamAuth::Oauth2IdJag { .. }
             | UpstreamAuth::Oauth2TokenExchange { .. }
-    ) || row.variables.iter().any(|var| var.scope == VarScope::User);
+    ) || row.variables.iter().any(|var| var.scope == VarScope::User)
+        // A stdio launch depends on the caller (per user and per session specs, request headers),
+        // and the spec that decides is not known here: a catalog is never shared across callers.
+        || def.transport == UpstreamTransport::Stdio;
     let caller_dependent = def.auth.forwards_caller_credential()
         || !def.forward_headers.is_empty()
         || row.allow_caller_credential_override;
