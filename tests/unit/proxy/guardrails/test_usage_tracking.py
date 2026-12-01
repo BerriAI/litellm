@@ -11,8 +11,31 @@ from litellm.proxy.guardrails.usage_tracking import (
     _MAX_PENDING_ROWS,
     PendingRollups,
     _capped,
+    _guardrail_latency_ms,
     process_spend_logs_guardrail_usage,
 )
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ({}, None),
+        ({"duration": None}, None),
+        ({"duration": False}, None),
+        ({"duration": True}, None),
+        ({"duration": "1.5"}, None),
+        ({"duration": -1}, None),
+        ({"duration": float("nan")}, None),
+        ({"duration": float("inf")}, None),
+        ({"duration": 1e308}, None),
+        ({"duration": 0}, 0),
+        ({"duration": 1.5}, 1500),
+    ],
+)
+def test_guardrail_latency_only_counts_finite_nonnegative_timings(
+    entry: dict[str, object], expected: float | None
+) -> None:
+    assert _guardrail_latency_ms(entry) == expected
 
 
 def _prisma() -> MagicMock:
@@ -201,6 +224,8 @@ async def test_persistent_upsert_failure_stops_after_three_retries():
             "passed_count": 1,
             "blocked_count": 0,
             "flagged_count": 0,
+            "latency_total_ms": 0.0,
+            "latency_samples": 0,
         }
     }
 

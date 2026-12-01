@@ -82,8 +82,12 @@ def test_config_yaml_guardrail_is_served_by_usage_detail_and_overview(gateway: G
         assert missing.status_code == 404, missing.text
 
 
-def _config_file(directory: Path, guardrail: dict[str, JsonValue] | None) -> Path:
+def _config_file(
+    directory: Path, guardrail: dict[str, JsonValue] | None, *, use_spend_logs_ledger: bool = True
+) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    if not use_spend_logs_ledger:
+        config["general_settings"]["use_spend_logs_ledger"] = False
     if guardrail is not None:
         policy: Final = f"policy-{guardrail['guardrail_name']}"
         config["guardrails"] = [guardrail]
@@ -122,6 +126,45 @@ def _generic_api(guardrail_name: str, api_base: str) -> dict[str, JsonValue]:
 
 def _allows(request: Request) -> Reply:
     return Reply(body=json.dumps({"action": "NONE"}).encode())
+
+
+@pytest.mark.parametrize("use_spend_logs_ledger", [True, False], ids=["rust_writer", "python_writer"])
+def test_usage_overview_and_detail_report_measured_guardrail_latency(
+    gateway: Gateway, tmp_path: Path, use_spend_logs_ledger: bool
+) -> None:
+    name: Final = f"measured-latency-{uuid.uuid4().hex}"
+    today: Final = datetime.now(timezone.utc).date()
+    window: Final = {
+        "start_date": (today - timedelta(days=1)).isoformat(),
+        "end_date": (today + timedelta(days=1)).isoformat(),
+    }
+    with wire_server(_allows) as vendor, scratch_database("guardrail_latency") as database_url:
+        config: Final = _config_file(
+            tmp_path / "measured", _generic_api(name, vendor.url), use_spend_logs_ledger=use_spend_logs_ledger
+        )
+        with owned_proxy(gateway, config.parent, {"DATABASE_URL": database_url}, config=config) as candidate:
+            guardrail_id: Final = string_value(listed_guardrail(candidate, name)["guardrail_id"])
+            with candidate.scenario() as scenario:
+                model: Final = scenario.model()
+                candidate.chat(model, text="Check this message")
+                candidate.chat(model, text="Check another message")
+                detail_path: Final = f"/guardrails/usage/detail/{guardrail_id}"
+                detail: Final = eventually(
+                    lambda: candidate.get(detail_path, window),
+                    lambda body: body["requestsEvaluated"] == 2,
+                    seconds=70,
+                )
+                logs: Final = candidate.get("/guardrails/usage/logs", {"guardrail_id": name})["logs"]
+                assert isinstance(logs, list) and len(logs) == 2, logs
+                logged_latencies: Final = tuple(object_value(log)["latency_ms"] for log in logs)
+                assert all(isinstance(value, (int, float)) for value in logged_latencies), logs
+                expected: Final = sum(value for value in logged_latencies if isinstance(value, (int, float))) / 2
+                rows: Final = candidate.get("/guardrails/usage/overview", window)["rows"]
+                assert isinstance(rows, list), rows
+                overview: Final = next(object_value(row) for row in rows if object_value(row)["id"] == guardrail_id)
+                assert overview["avgLatency"] == pytest.approx(expected, abs=0.5), overview
+                assert detail["avgLatency"] == overview["avgLatency"], detail
+                assert candidate.get(detail_path, WINDOW)["avgLatency"] is None
 
 
 def _rows_with_runs(

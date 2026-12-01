@@ -1,0 +1,5 @@
+SET LOCAL lock_timeout = '10s';
+
+ALTER TABLE "LiteLLM_DailyGuardrailMetrics"
+ADD COLUMN IF NOT EXISTS "latency_total_ms" DOUBLE PRECISION NOT NULL DEFAULT 0,
+ADD COLUMN IF NOT EXISTS "latency_samples" BIGINT NOT NULL DEFAULT 0;
