@@ -3561,3 +3561,346 @@ async fn unstored_refresh_rotates_for_the_holder_and_reports_a_revoked_grant() {
 
     env.close().await;
 }
+
+/// The upstream half of a server draft's OAuth flow (design §8.10.15) against the fake
+/// authorization server: discovery from the server's own URL, registration forwarded, the S256
+/// authorization and a redemption that stores nothing.
+mod draft_relay {
+    use litellm_infra_mcp::oauth::DraftRelayClient;
+    use litellm_ports::mcp_server_ops::{
+        DraftUpstream, FlowClient, FlowTarget, RelayFault, UpstreamRegistration,
+    };
+
+    use super::*;
+
+    type Relay = DraftRelayClient<RedisFlowStore, FakeIdTokenVerifier, Store, Lock>;
+
+    async fn relay(env: &CodeEnv) -> Relay {
+        let client = env.client(Lock::Redis(env.rig.lock())).await;
+        DraftRelayClient::new(http(loopback()), env.rig.flows(), client)
+    }
+
+    fn draft(env: &CodeEnv, auth: UpstreamAuth) -> McpServerDef {
+        let mut def = server(
+            None,
+            "draft_server",
+            &env.fake.token_url().unwrap(),
+            ClientAuthMethod::None,
+        );
+        def.url = Some(env.fake.base().unwrap());
+        def.auth = auth;
+        def
+    }
+
+    fn registration() -> UpstreamRegistration {
+        UpstreamRegistration {
+            client_name: "Draft".to_owned(),
+            redirect_uris: vec![redirect().to_string()],
+            grant_types: vec!["authorization_code".to_owned(), "refresh_token".to_owned()],
+            response_types: vec!["code".to_owned()],
+            token_endpoint_auth_method: "none".to_owned(),
+            application_type: Some("native".to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_is_forwarded_to_the_authorization_server_the_server_names() {
+        let env = CodeEnv::new("oauth_draft_register").await;
+        let relay = relay(&env).await;
+        let def = draft(&env, UpstreamAuth::OauthDelegate { dcr_bridge: false });
+        let client = relay.register(&def, &registration()).await.unwrap();
+        assert_eq!(client.client_id, CLIENT_ID);
+        assert_eq!(client.issuer, env.fake.base().unwrap());
+        assert!(client.client_secret.is_none());
+        assert_eq!(client.token_endpoint_auth_method.as_deref(), Some("none"));
+        assert_eq!(client.redirect_uris, [redirect().to_string()]);
+        assert_eq!(
+            env.fake.registrations(),
+            vec![json!({
+                "client_name": "Draft",
+                "redirect_uris": [redirect().to_string()],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+                "application_type": "native",
+            })],
+            "the metadata goes upstream as given, with the gateway's own redirect"
+        );
+        let shown = format!("{client:?}");
+        assert!(
+            !shown.contains("registration-access-secret"),
+            "the registration management credentials are never kept: {shown}"
+        );
+        env.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_confidential_registration_keeps_its_secret_out_of_debug_output() {
+        let env = CodeEnv::new("oauth_draft_secret").await;
+        env.fake.configure_registration(|behavior| {
+            behavior.reply = Some(json!({
+                "client_id": "confidential-1",
+                "client_secret": "registered-secret-xyz",
+                "client_secret_expires_at": 1_900_000_000,
+                "token_endpoint_auth_method": "client_secret_basic",
+            }));
+        });
+        let relay = relay(&env).await;
+        let def = draft(&env, UpstreamAuth::OauthDelegate { dcr_bridge: false });
+        let client = relay.register(&def, &registration()).await.unwrap();
+        assert_eq!(
+            client.client_secret.as_ref().map(SecretValue::expose),
+            Some("registered-secret-xyz")
+        );
+        assert_eq!(
+            client.secret_expires_at,
+            Some(Timestamp::from_second(1_900_000_000).unwrap())
+        );
+        assert!(!format!("{client:?}").contains("registered-secret-xyz"));
+        env.close().await;
+    }
+
+    #[tokio::test]
+    async fn registration_refusals_are_classified_without_the_upstreams_text() {
+        let cases: [(u16, serde_json::Value, RelayFault); 6] = [
+            (
+                400,
+                json!({"error": "invalid_redirect_uri", "error_description": "bad uri"}),
+                RelayFault::Rejected {
+                    code: "invalid_redirect_uri".to_owned(),
+                    description: Some("bad uri".to_owned()),
+                },
+            ),
+            (403, json!({}), RelayFault::Refused(403)),
+            (401, json!("nope"), RelayFault::Refused(401)),
+            (
+                500,
+                json!({"error": "server_error"}),
+                RelayFault::UpstreamFault("server_error".to_owned()),
+            ),
+            (
+                400,
+                json!({"error": "invalid_target"}),
+                RelayFault::UpstreamFault("invalid_target".to_owned()),
+            ),
+            (
+                201,
+                json!({"client_secret": "x"}),
+                RelayFault::UpstreamFault("the registration reply has no client_id".to_owned()),
+            ),
+        ];
+        for (status, reply, expected) in cases {
+            let env = CodeEnv::new("oauth_draft_refusals").await;
+            env.fake.configure_registration(|behavior| {
+                behavior.status = status;
+                behavior.reply = Some(reply.clone());
+            });
+            let def = draft(&env, UpstreamAuth::OauthDelegate { dcr_bridge: false });
+            let refused = relay(&env).await.register(&def, &registration()).await;
+            assert_eq!(refused.unwrap_err(), expected, "status {status}");
+            env.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn no_registration_endpoint_and_hostile_endpoints_register_nothing() {
+        let env = CodeEnv::new("oauth_draft_no_endpoint").await;
+        let def = draft(&env, UpstreamAuth::OauthDelegate { dcr_bridge: false });
+        env.fake.configure(|c| {
+            c.metadata_overrides
+                .insert("registration_endpoint".to_owned(), serde_json::Value::Null);
+        });
+        assert_eq!(
+            relay(&env)
+                .await
+                .register(&def, &registration())
+                .await
+                .unwrap_err(),
+            RelayFault::NoRegistration
+        );
+        env.close().await;
+
+        let hostile = CodeEnv::new("oauth_draft_hostile").await;
+        hostile.fake.configure(|c| {
+            c.metadata_overrides.insert(
+                "registration_endpoint".to_owned(),
+                json!("https://evil.example/register"),
+            );
+        });
+        let def = draft(&hostile, UpstreamAuth::OauthDelegate { dcr_bridge: false });
+        assert!(matches!(
+            relay(&hostile)
+                .await
+                .register(&def, &registration())
+                .await
+                .unwrap_err(),
+            RelayFault::UpstreamFault(_)
+        ));
+        assert!(hostile.fake.registrations().is_empty());
+        hostile.close().await;
+
+        let not_oauth = CodeEnv::new("oauth_draft_not_oauth").await;
+        let def = draft(&not_oauth, UpstreamAuth::None);
+        assert_eq!(
+            relay(&not_oauth)
+                .await
+                .register(&def, &registration())
+                .await
+                .unwrap_err(),
+            RelayFault::NotOAuth
+        );
+        assert_eq!(not_oauth.fake.metadata_requests(), 0);
+        not_oauth.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_authorization_runs_s256_and_redeems_once_without_storing_anything() {
+        let env = CodeEnv::new("oauth_draft_flow").await;
+        env.fake.configure(|c| c.require_client_auth = false);
+        let relay = relay(&env).await;
+        let def = draft(&env, UpstreamAuth::OauthDelegate { dcr_bridge: false });
+        let registered = relay.register(&def, &registration()).await.unwrap();
+        let alice = env.user(ALICE).await;
+        let bob = env.user("bob@example.com").await;
+        let draft_id = McpServerId::new(Ulid::new());
+        let target = |user: &GatewayUser| FlowTarget {
+            draft: draft_id,
+            user: user.id,
+            org: user.org,
+            email: user.email.as_deref(),
+            def: &def,
+        };
+        let client = FlowClient {
+            issuer: &registered.issuer,
+            client_id: &registered.client_id,
+            secret: None,
+            auth_method: Some("none"),
+        };
+        let scopes = vec!["mcp.read".to_owned()];
+        let url = relay
+            .authorize(&target(&alice), &client, &redirect(), &scopes)
+            .await
+            .unwrap();
+        let sent = query_of(&url);
+        assert_eq!(param(&sent, "client_id"), Some(CLIENT_ID));
+        assert_eq!(param(&sent, "code_challenge_method"), Some("S256"));
+        assert_eq!(param(&sent, "redirect_uri"), Some(redirect().as_str()));
+        let callback = env.visit(&url).await;
+        // Another user cannot redeem it, and a refused attempt still consumes the state.
+        assert!(
+            relay
+                .redeem(
+                    &target(&bob),
+                    &client,
+                    &callback.code,
+                    &callback.state,
+                    callback.iss.as_deref()
+                )
+                .await
+                .is_err()
+        );
+        let url = relay
+            .authorize(&target(&alice), &client, &redirect(), &scopes)
+            .await
+            .unwrap();
+        let callback = env.visit(&url).await;
+        let grant = relay
+            .redeem(
+                &target(&alice),
+                &client,
+                &callback.code,
+                &callback.state,
+                callback.iss.as_deref(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grant.access.expose(), FIRST_TOKEN);
+        assert_eq!(grant.scopes, ["mcp.read"]);
+        let replay = relay
+            .redeem(
+                &target(&alice),
+                &client,
+                &callback.code,
+                &callback.state,
+                callback.iss.as_deref(),
+            )
+            .await;
+        assert!(replay.is_err(), "the state is single use");
+        let stored = env
+            .store()
+            .await
+            .get(alice.id, draft_id, UserCredentialKind::OAuth)
+            .await
+            .unwrap();
+        assert!(stored.is_none(), "a draft's flow stores no credential");
+        env.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_issuer_on_the_callback_is_refused_and_s256_is_required() {
+        let env = CodeEnv::new("oauth_draft_issuer").await;
+        env.fake.configure(|c| c.require_client_auth = false);
+        let relay = relay(&env).await;
+        let def = draft(&env, UpstreamAuth::TruePassthrough);
+        let registered = relay.register(&def, &registration()).await.unwrap();
+        let alice = env.user(ALICE).await;
+        let target = FlowTarget {
+            draft: McpServerId::new(Ulid::new()),
+            user: alice.id,
+            org: alice.org,
+            email: None,
+            def: &def,
+        };
+        let client = FlowClient {
+            issuer: &registered.issuer,
+            client_id: &registered.client_id,
+            secret: None,
+            auth_method: None,
+        };
+        let url = relay
+            .authorize(&target, &client, &redirect(), &[])
+            .await
+            .unwrap();
+        let callback = env.visit(&url).await;
+        assert!(
+            relay
+                .redeem(&target, &client, &callback.code, &callback.state, None)
+                .await
+                .is_err()
+        );
+        let weak = CodeEnv::new("oauth_draft_weak_pkce").await;
+        weak.fake.configure(|c| {
+            c.metadata_overrides.insert(
+                "code_challenge_methods_supported".to_owned(),
+                json!(["plain"]),
+            );
+        });
+        let weak_def = draft(&weak, UpstreamAuth::OauthDelegate { dcr_bridge: false });
+        let weak_relay = self::relay(&weak).await;
+        let weak_user = weak.user(ALICE).await;
+        let weak_target = FlowTarget {
+            draft: McpServerId::new(Ulid::new()),
+            user: weak_user.id,
+            org: weak_user.org,
+            email: None,
+            def: &weak_def,
+        };
+        let weak_issuer = weak.fake.base().unwrap();
+        let weak_client = FlowClient {
+            issuer: &weak_issuer,
+            client_id: "any",
+            secret: None,
+            auth_method: None,
+        };
+        assert_eq!(
+            weak_relay
+                .authorize(&weak_target, &weak_client, &redirect(), &[])
+                .await
+                .unwrap_err(),
+            RelayFault::Unsupported("S256 PKCE support")
+        );
+        assert!(weak.fake.authorizations().is_empty());
+        weak.close().await;
+        env.close().await;
+    }
+}

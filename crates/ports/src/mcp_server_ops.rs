@@ -9,6 +9,8 @@ use jiff::Timestamp;
 use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::McpServerDef;
+use litellm_util::secret::SecretValue;
+use url::Url;
 
 use crate::config::McpServerRow;
 use crate::mcp::ServerRepoError;
@@ -227,4 +229,122 @@ pub trait OpenApiSpecRepo: Send + Sync {
         fetched_at: Timestamp,
         expected_version: u64,
     ) -> impl Future<Output = Result<StoredOpenApiSpec, OpenApiSpecRepoError>> + Send;
+}
+
+/// The RFC 7591 client metadata the OAuth relay of a draft registers at an upstream authorization
+/// server. The redirect URIs are the gateway's own callback; nothing the caller wrote goes
+/// upstream as a redirect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamRegistration {
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub grant_types: Vec<String>,
+    pub response_types: Vec<String>,
+    pub token_endpoint_auth_method: String,
+    pub application_type: Option<String>,
+}
+
+/// The client an upstream authorization server registered. The secret is `None` for a public
+/// client; the registration management fields of the reply are never kept.
+#[derive(Debug, Clone)]
+pub struct UpstreamClient {
+    pub issuer: Url,
+    pub client_id: String,
+    pub client_secret: Option<SecretValue>,
+    pub token_endpoint_auth_method: Option<String>,
+    pub redirect_uris: Vec<String>,
+    pub secret_expires_at: Option<Timestamp>,
+}
+
+/// Why the upstream side of a draft's OAuth flow did not answer, without the upstream's own text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RelayFault {
+    /// The authorization server refused the metadata with an RFC 7591 error: the caller's to fix.
+    #[error("the authorization server rejected the request: {code}")]
+    Rejected {
+        code: String,
+        description: Option<String>,
+    },
+    /// A bare 401 or 403: the authorization server does not register this caller.
+    #[error("the authorization server refused to register a client (HTTP {0})")]
+    Refused(u16),
+    /// The authorization server failed, answered out of contract, or blames the gateway.
+    #[error("the authorization server failed: {0}")]
+    UpstreamFault(String),
+    #[error("the authorization server has no {0}")]
+    Unsupported(&'static str),
+    /// The authorization server publishes no registration endpoint: no client can be minted.
+    #[error("the authorization server has no registration endpoint")]
+    NoRegistration,
+    #[error("the authorization server cannot be reached")]
+    Unavailable,
+    #[error("destination refused by the egress policy")]
+    Blocked,
+    #[error("the server does not authorize with an authorization code")]
+    NotOAuth,
+}
+
+/// Who a draft's OAuth flow runs for. `draft` is the draft's id as the pseudo server id the flow
+/// state is bound to: a draft has no server row.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowTarget<'a> {
+    pub draft: McpServerId,
+    pub user: UserId,
+    pub org: OrgId,
+    pub email: Option<&'a str>,
+    pub def: &'a McpServerDef,
+}
+
+/// The client a flow runs as. Only the draft's own client, a client id the caller supplied or an
+/// ephemeral client ever appear here; there is no other source of client credentials.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowClient<'a> {
+    pub issuer: &'a Url,
+    pub client_id: &'a str,
+    pub secret: Option<&'a SecretValue>,
+    pub auth_method: Option<&'a str>,
+}
+
+/// The tokens an upstream issued to a draft's flow; nothing of them is stored by the flow.
+#[derive(Debug, Clone)]
+pub struct DraftGrant {
+    pub access: SecretValue,
+    pub expires_at: Timestamp,
+    pub scopes: Vec<String>,
+}
+
+/// The upstream half of a draft's OAuth flow: discovery from the server's own URL, RFC 7591
+/// registration, the S256 authorization URL and the code redemption. Every request leaves through
+/// the outbound OAuth policy; an upstream that does not corroborate its own endpoints is refused.
+pub trait DraftUpstream: Send + Sync {
+    /// The issuer of the authorization server of the server `def` describes (RFC 9728).
+    fn issuer(&self, def: &McpServerDef) -> impl Future<Output = Result<Url, RelayFault>> + Send;
+
+    /// Registers a client at that authorization server and returns what it registered.
+    fn register(
+        &self,
+        def: &McpServerDef,
+        request: &UpstreamRegistration,
+    ) -> impl Future<Output = Result<UpstreamClient, RelayFault>> + Send;
+
+    /// The upstream authorization URL of one flow, whose redirect URI is `redirect`. The flow
+    /// state and the PKCE verifier stay with the upstream side, under the `state` of the URL.
+    fn authorize(
+        &self,
+        target: &FlowTarget<'_>,
+        client: &FlowClient<'_>,
+        redirect: &Url,
+        scopes: &[String],
+    ) -> impl Future<Output = Result<Url, RelayFault>> + Send;
+
+    /// Redeems the code of the callback. The state, the issuer and the verifier are checked, and
+    /// the tokens go back to the caller instead of being stored.
+    fn redeem(
+        &self,
+        target: &FlowTarget<'_>,
+        client: &FlowClient<'_>,
+        code: &str,
+        state: &str,
+        issuer: Option<&str>,
+    ) -> impl Future<Output = Result<DraftGrant, RelayFault>> + Send;
 }

@@ -228,6 +228,12 @@ pub(super) fn definition_from_value(value: &Value) -> Result<McpServerDef, Admin
     definition(body)
 }
 
+/// The definition of a draft's stored body, for the OAuth relay that reads the draft back at the
+/// upstream's callback.
+pub fn draft_definition(body: &Value) -> Option<McpServerDef> {
+    definition_from_value(body).ok()
+}
+
 pub(super) fn row_json(row: &McpServerRow) -> Result<Value, AdminError> {
     let def = &row.def;
     let protocol = match def.protocol {
