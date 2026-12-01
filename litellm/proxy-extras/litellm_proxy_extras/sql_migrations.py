@@ -2,31 +2,29 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
 from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.migration_lock import MigrationConnectionError, MissingDatabase
-from litellm_proxy_extras.migration_policy import matches_migration_checksum, pending_names
-from litellm_proxy_extras.prisma_toolchain import MIGRATION_LOCK_TIMEOUT_ENV_VAR, migration_lock_timeout
+from litellm_proxy_extras.prisma_toolchain import (
+    MIGRATION_LOCK_TIMEOUT_ENV_VAR,
+    migration_data_check_timeout,
+    migration_lock_timeout,
+)
 
 if TYPE_CHECKING:
-    import psycopg
-
     from litellm.rust_bridge.database import NativeClientIdentity
 
 
-BASELINE_REQUIRED: Final = (
-    "The database has LiteLLM tables but no migration history, and LiteLLM no longer baselines a database on its "
-    "own. Confirm the schema matches this release, then record every migration this release ships as applied, "
-    "for example with `prisma migrate resolve --applied <name>` for each folder in "
-    "litellm_proxy_extras/migrations, and start the proxy again."
-)
+def baseline_required() -> str:
+    from litellm.rust_bridge import _native
+
+    return _native.MIGRATION_BASELINE_REQUIRED
 
 
 class ExistingSchema(RuntimeError):
@@ -51,85 +49,6 @@ class MigrationFailed(RuntimeError):
         self.name = name
         self.sqlstate = sqlstate
         self.detail = detail
-
-
-def create_ledger(connection: psycopg.Connection[tuple[object, ...]], schema: str) -> None:
-    from psycopg import sql
-
-    connection.execute(
-        sql.SQL(
-            "CREATE TABLE {} (id varchar(36) PRIMARY KEY NOT NULL, checksum varchar(64) NOT NULL, "
-            "finished_at timestamptz, migration_name varchar(255) NOT NULL, logs text, rolled_back_at timestamptz, "
-            "started_at timestamptz NOT NULL DEFAULT now(), applied_steps_count integer NOT NULL DEFAULT 0)"
-        ).format(sql.Identifier(schema, "_prisma_migrations"))
-    )
-
-
-def ledger_state(
-    connection: psycopg.Connection[tuple[object, ...]], schema: str
-) -> Literal["missing", "empty", "populated"]:
-    from psycopg import sql
-
-    with connection.transaction():
-        connection.execute("SET LOCAL row_security = off")
-        ledger: Final = sql.Identifier(schema, "_prisma_migrations")
-        exists: Final = connection.execute("SELECT to_regclass(%s)", (ledger.as_string(connection),)).fetchone()
-        if exists is None or exists[0] is None:
-            return "missing"
-        row: Final = connection.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(ledger)).fetchone()
-        return "populated" if row is not None else "empty"
-
-
-def _has_user_tables(connection: psycopg.Connection[tuple[object, ...]], schema: str) -> bool:
-    tables: Final = connection.execute(
-        "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE n.nspname = %s AND c.relkind IN ('r', 'p') AND c.relname <> '_prisma_migrations' "
-        "AND lower(c.relname) NOT IN ('spatial_ref_sys', 'geometry_columns', 'geography_columns', "
-        "'raster_columns', 'raster_overviews') LIMIT 1",
-        (schema,),
-    ).fetchone()
-    return tables is not None
-
-
-def schema_needs_baseline(connection: psycopg.Connection[tuple[object, ...]], schema: str) -> bool:
-    return ledger_state(connection, schema) != "populated" and _has_user_tables(connection, schema)
-
-
-def execute_atomically(connection: psycopg.Connection[tuple[object, ...]], script: str) -> None:
-    """Execute SQL under PostgreSQL's prohibition on transaction control inside a function."""
-    from psycopg import sql
-
-    body: Final = sql.SQL("BEGIN EXECUTE {}; END").format(sql.Literal(script)).as_string(connection)
-    connection.execute(sql.SQL("DO LANGUAGE plpgsql {}").format(sql.Literal(body)))
-
-
-def pending_scripts(
-    connection: psycopg.Connection[tuple[object, ...]], schema: str, migrations_dir: Path, *, has_history: bool
-) -> tuple[Path, ...]:
-    from psycopg import sql
-
-    query: Final = sql.SQL(
-        "SELECT migration_name, checksum FROM {} WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL"
-    ).format(sql.Identifier(schema, "_prisma_migrations"))
-    applied: Final = connection.execute(query).fetchall() if has_history else ()
-    scripts: Final = {p.name: p / "migration.sql" for p in migrations_dir.iterdir() if p.is_dir()}
-    for script in scripts.values():
-        if not script.is_file():
-            raise FileNotFoundError(f"Missing migration SQL file: {script}")
-    for name, checksum in applied:
-        if (path := scripts.get(str(name))) is not None:
-            _verify_finished_script(path, str(checksum))
-    return tuple(scripts[name] for name in pending_names(scripts, (str(row[0]) for row in applied)))
-
-
-def _verify_finished_script(path: Path, checksum: str) -> None:
-    source: Final = path.read_bytes()
-    if not matches_migration_checksum(path.parent.name, source, checksum):
-        raise InvalidMigrationHistory(
-            f"Migration {path.parent.name} has an unrecognized checksum. "
-            f"History records {checksum}, but {path} has SHA-256 {hashlib.sha256(source).hexdigest()}. "
-            "Verify the applied SQL and restore the matching migration file before retrying."
-        )
 
 
 _FAILURE: Final = TypeAdapter(tuple[str, str, str | None, str | None, str | None, str | None, str | None])
@@ -234,5 +153,35 @@ def recover(
             name,
             started_at,
             migration_lock_timeout(),
+            _client_identity(direct_url or database_url),
+        )
+
+
+def dry_run(
+    database_url: str, migrations_dir: Path, timeout: float, *, direct_url: str | None = None
+) -> tuple[bool, str]:
+    from litellm.rust_bridge import _native
+
+    with _migration_errors():
+        return _native.migration_dry_run(
+            database_url, direct_url, str(migrations_dir), timeout, _client_identity(direct_url or database_url)
+        )
+
+
+def index_entries_report(
+    database_url: str, direct_url: str | None, schema: str, table: str, index: str, columns: tuple[str, ...]
+) -> str | None:
+    """Why existing rows would make building `index` fail, or None when every row's entry fits."""
+    from litellm.rust_bridge import _native
+
+    with _migration_errors():
+        return _native.migration_index_entries_report(
+            database_url,
+            direct_url,
+            schema,
+            table,
+            index,
+            columns,
+            migration_data_check_timeout(),
             _client_identity(direct_url or database_url),
         )

@@ -15,16 +15,12 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from functools import partial
+from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm_proxy_extras._logging import logger
-from litellm_proxy_extras.migration_data_checks import (
-    checks_for_index,
-    find_blockers,
-    migration_data_check_timeout_seconds,
-    report,
-)
 from litellm_proxy_extras.migration_lock import PSYCOPG_UNAVAILABLE_HINT, held_migration_lock
+from litellm_proxy_extras.sql_migrations import index_entries_report
 
 if TYPE_CHECKING:
     import psycopg
@@ -186,9 +182,16 @@ def _connect(database_url: str) -> "psycopg.Connection[tuple[object, ...]]":
     return psycopg.connect(database_url, connect_timeout=10, autocommit=True, client_encoding="utf8")
 
 
+class EntriesReport(Protocol):
+    """Why existing rows would make building `index` on `schema.table` fail, or None when every row fits."""
+
+    def __call__(self, schema: str, table: str, index: str, columns: tuple[str, ...]) -> "str | None": ...
+
+
 def ensure_request_log_indexes(
     database_url: str,
     schema: str,
+    entries_report: "EntriesReport | None" = None,
     indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
     connect: "Callable[[str], psycopg.Connection[tuple[object, ...]]]" = _connect,
 ) -> bool:
@@ -208,11 +211,12 @@ def ensure_request_log_indexes(
         )
         return True
 
+    report: Final = entries_report or partial(index_entries_report, database_url, None)
     try:
         with connect(database_url) as connection:
             connection.execute("SET statement_timeout = 0")
-            results: Final = tuple(_ensure_index(connection, schema, index) for index in indexes)
-    except psycopg.Error as exc:
+            results: Final = tuple(_ensure_index(connection, schema, index, report) for index in indexes)
+    except (psycopg.Error, RuntimeError, OSError, ValueError) as exc:
         logger.warning("Could not build the request-log indexes, leaving them for the next index build: %s", exc)
         return False
     if not all(results):
@@ -258,7 +262,9 @@ def _with_bounded_lock(
     return False
 
 
-def _ensure_index(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: RequestLogIndex) -> bool:
+def _ensure_index(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: RequestLogIndex, report: EntriesReport
+) -> bool:
     from psycopg.rows import class_row
 
     with connection.cursor(row_factory=class_row(_TableKind)) as cursor:
@@ -267,8 +273,8 @@ def _ensure_index(connection: "psycopg.Connection[tuple[object, ...]]", schema: 
         logger.info("Table %s does not exist yet, skipping index %s", index.table, index.name)
         return True
     if table.partitioned:
-        return build_index_on_partitioned_table(connection, schema, index)
-    return _build_leaf_index(connection, schema, index.table, index.name, index)
+        return build_index_on_partitioned_table(connection, schema, index, report)
+    return _build_leaf_index(connection, schema, index.table, index.name, index, report)
 
 
 def _regclass_name(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, name: str) -> str:
@@ -381,6 +387,7 @@ def _build_leaf_index(
     table: str,
     name: str,
     index: RequestLogIndex,
+    report: EntriesReport,
 ) -> bool:
     """Build one plain table's or partition's index with CONCURRENTLY so writes keep
     flowing. The catalog is read under the migration lock, so a replica that saw an
@@ -405,11 +412,9 @@ def _build_leaf_index(
             connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
         elif _adopt_equivalent_index(connection, schema, table, name, index):
             return True
-        blockers: Final = find_blockers(
-            connection, schema, checks_for_index(table, name, index.columns), migration_data_check_timeout_seconds()
-        )
-        if blockers:
-            logger.warning("Not building index %s on %s. %s", name, table, report(blockers))
+        refusal: Final = report(schema, table, name, index.columns)
+        if refusal is not None:
+            logger.warning("Not building index %s on %s. %s", name, table, refusal)
             return False
         logger.info("Building index %s on %s concurrently", name, table)
         prefix: Final = sql.SQL("CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ").format(
@@ -432,6 +437,7 @@ def build_index_on_partitioned_table(
     connection: "psycopg.Connection[tuple[object, ...]]",
     schema: str,
     index: RequestLogIndex,
+    report: EntriesReport,
     table: "str | None" = None,
     name: "str | None" = None,
 ) -> bool:
@@ -462,7 +468,7 @@ def build_index_on_partitioned_table(
     ):
         return False
     children: Final = _children_without_the_index(connection, schema, parent_table, parent_index)
-    if not all(_attach_child_index(connection, schema, parent_index, child, index) for child in children):
+    if not all(_attach_child_index(connection, schema, parent_index, child, index, report) for child in children):
         return False
     final: Final = _index_state(connection, schema, parent_index)
     if final is None or not final.valid:
@@ -495,14 +501,15 @@ def _attach_child_index(
     parent_index: str,
     child: _Relation,
     index: RequestLogIndex,
+    report: EntriesReport,
 ) -> bool:
     from psycopg import sql
 
     child_index: Final = index.partition_index_name(child.name)
     built: Final = (
-        build_index_on_partitioned_table(connection, child.schema, index, child.name, child_index)
+        build_index_on_partitioned_table(connection, child.schema, index, report, child.name, child_index)
         if child.partitioned
-        else _build_leaf_index(connection, child.schema, child.name, child_index, index)
+        else _build_leaf_index(connection, child.schema, child.name, child_index, index, report)
     )
     if not built:
         return False

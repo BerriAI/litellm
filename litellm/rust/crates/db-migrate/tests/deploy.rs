@@ -1,45 +1,14 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::time::Duration;
 
 use litellm_db_migrate::{
-    Connector, DbError, Error, MigrationSource, Resolution, Session, SqlState, SqlxConnector,
-    SqlxSession, TRANSACTION_ROLLED_BACK_LOG, Target, WriterRoute, deploy, recover, resolve,
+    Connector, DbError, Error, Resolution, Session, SqlState, SqlxConnector, SqlxSession,
+    TRANSACTION_ROLLED_BACK_LOG, Target, WriterRoute, deploy, recover, resolve,
 };
-use litellm_db_testing::EmptyPostgres;
 use rstest::rstest;
-use sha2::{Digest, Sha256};
 
-const TIMEOUT: Duration = Duration::from_secs(60);
+mod support;
 
-struct Database {
-    postgres: EmptyPostgres,
-    connector: SqlxConnector,
-}
-
-impl Database {
-    async fn start() -> Self {
-        let postgres = EmptyPostgres::start().await.unwrap();
-        let connector = SqlxConnector::new(postgres.url().parse().unwrap());
-        Self {
-            postgres,
-            connector,
-        }
-    }
-
-    async fn session(&self) -> SqlxSession {
-        self.connector.coordinator().await.unwrap()
-    }
-
-    async fn rows(&self, sql: &str) -> Vec<Vec<Option<String>>> {
-        self.session().await.query(sql, &[]).await.unwrap()
-    }
-
-    async fn run(&self, sql: &str) {
-        self.session().await.batch(sql).await.unwrap();
-    }
-}
+use support::{Database, Scripts, TIMEOUT, checksum, row, target};
 
 /// A writer that lost the startup settings the engine asked for, as behind a pooler.
 struct WithoutRoute(SqlxConnector);
@@ -54,56 +23,6 @@ impl Connector for WithoutRoute {
     async fn writer(&self, _: &WriterRoute) -> Result<SqlxSession, DbError> {
         self.0.coordinator().await
     }
-}
-
-/// The migrations a test ships, held in memory.
-#[derive(Clone)]
-struct Scripts(BTreeMap<String, String>);
-
-impl Scripts {
-    fn new(scripts: &[(&str, &str)]) -> Self {
-        Self(
-            scripts
-                .iter()
-                .map(|(name, sql)| ((*name).to_owned(), (*sql).to_owned()))
-                .collect(),
-        )
-    }
-
-    /// The same migrations with `name` added or its SQL replaced, as the next build ships them.
-    fn with(&self, name: &str, sql: &str) -> Self {
-        let mut scripts = self.0.clone();
-        scripts.insert(name.to_owned(), sql.to_owned());
-        Self(scripts)
-    }
-}
-
-impl MigrationSource for Scripts {
-    fn names(&self) -> Result<BTreeSet<String>, Error> {
-        Ok(self.0.keys().cloned().collect())
-    }
-
-    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, Error> {
-        Ok(self.0.get(name).map(|sql| sql.clone().into_bytes()))
-    }
-}
-
-fn target(schema: &str) -> Target<'_> {
-    Target {
-        schema,
-        lock_timeout: TIMEOUT,
-    }
-}
-
-fn row(values: &[Option<&str>]) -> Vec<Option<String>> {
-    values
-        .iter()
-        .map(|value| value.map(str::to_owned))
-        .collect()
-}
-
-fn checksum(sql: &str) -> String {
-    hex::encode(Sha256::digest(sql))
 }
 
 #[rstest]
