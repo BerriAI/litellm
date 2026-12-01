@@ -207,10 +207,34 @@ def coerce_numeric_form_fields(
     }
 
 
+_ASCII_DIGIT_MASK: Final = bytes(48 <= byte <= 57 for byte in range(256))
+_DIGIT_RUN_OF_AN_INTEGER_ORJSON_ROUNDS: Final = b"\x01" * 19
+
+
+def _decode_json(body: bytes) -> object:
+    """``orjson`` reads an integer below -2**63 or above 2**64-1 as a float. Such a literal has at least 19 digits
+    in a row, so only a body holding a run that long is decoded a second time, by the exact stdlib parser."""
+    decoded: Final[object] = orjson.loads(body)
+    if _DIGIT_RUN_OF_AN_INTEGER_ORJSON_ROUNDS not in body.translate(_ASCII_DIGIT_MASK):
+        return decoded
+    try:
+        exact: Final[object] = json.loads(body)
+    except (ValueError, RecursionError):
+        return decoded
+    return exact
+
+
+def _encode_json(body: Mapping[str, object]) -> bytes:
+    try:
+        return orjson.dumps(body)
+    except orjson.JSONEncodeError:
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
-        return dict(_JSON_REQUEST_BODY.validate_python(orjson.loads(body)))
+        return dict(_JSON_REQUEST_BODY.validate_python(_decode_json(body)))
     except (orjson.JSONDecodeError, ValidationError):
         pass
     return {}
@@ -354,7 +378,7 @@ async def read_request_body(request: Request | None) -> dict:
                 parsed_body = {}
             else:
                 try:
-                    parsed_body = dict(_JSON_REQUEST_BODY.validate_python(orjson.loads(body)))
+                    parsed_body = dict(_JSON_REQUEST_BODY.validate_python(_decode_json(body)))
                 except orjson.JSONDecodeError as e:
                     # The surrogate-repair fallback below runs two full-body re.sub
                     # passes, which block the event loop on multi-MB malformed bodies.
@@ -548,7 +572,7 @@ def rewrite_request_model(
     )
     safe_set_request_parsed_body(request=request, parsed_body=body)
     request._json = body  # pyright: ignore[reportPrivateUsage]  # Starlette JSON cache
-    request._body = orjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    request._body = _encode_json(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
 
 
 def safe_get_request_headers(request: Request | None) -> dict:
