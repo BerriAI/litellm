@@ -225,10 +225,7 @@ migrationJob:
   # Extra init containers and sidecars on the Job pod, rendered through `tpl`.
   extraInitContainers: []
   extraContainers: []
-  # Extra env appended to the migration container. The migration entrypoint
-  # uses the v2 resolver by default (no diff-and-force recovery — avoids the
-  # schema thrashing seen during rolling deploys). To opt back into the v1
-  # resolver, append `- name: USE_V2_MIGRATION_RESOLVER` / `value: "false"`.
+  # Extra env appended to the migration container.
   extraEnv: []
 
 # Master key used by the proxy to mint and verify virtual keys. Reference an

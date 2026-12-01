@@ -423,7 +423,6 @@ async fn recovers_only_an_attempt_whose_sql_committed() {
             &target,
             name,
             Some(started_at),
-            false,
         )
     };
 
@@ -540,16 +539,9 @@ async fn interrupted_completion_does_not_replay_independently_committed_sql(
         .run("DROP TRIGGER interrupt_finish ON _prisma_migrations")
         .await;
     assert!(
-        recover(
-            &database.connector,
-            &scripts,
-            &target,
-            "020_change",
-            None,
-            false
-        )
-        .await
-        .unwrap()
+        recover(&database.connector, &scripts, &target, "020_change", None)
+            .await
+            .unwrap()
     );
     assert_eq!(
         deploy(&database.connector, &scripts, &target, TIMEOUT)

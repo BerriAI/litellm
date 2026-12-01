@@ -2824,78 +2824,42 @@ class TestQueryEngineReaperWiring:
 class TestRunServerDbSetup:
     """Tests for run_server's prisma setup_database behavior."""
 
-    @patch("subprocess.run")
+    @pytest.mark.parametrize(
+        ("arguments", "environment", "named"),
+        (
+            (("--use_prisma_db_push",), {}, "--use_prisma_db_push"),
+            (("--use_legacy_migration_resolver",), {}, "--use_legacy_migration_resolver"),
+            ((), {"USE_V2_MIGRATION_RESOLVER": "false"}, "USE_V2_MIGRATION_RESOLVER=false"),
+        ),
+        ids=("db-push-flag", "legacy-resolver-flag", "legacy-resolver-env"),
+    )
     @patch("atexit.register")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
-    @patch("litellm.proxy.db.prisma_client.PrismaManager.build_request_log_indexes")
-    @patch("litellm.proxy.db.check_migration.check_prisma_schema_diff")
-    @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema")
-    def test_use_prisma_db_push_flag_behavior(
+    def test_a_removed_migration_option_stops_startup_before_touching_the_database(
         self,
-        mock_should_update_schema,
-        mock_check_schema_diff,
-        mock_build_indexes,
         mock_setup_database,
         mock_atexit_register,
-        mock_subprocess_run,
+        arguments,
+        environment,
+        named,
     ):
-        """Test that use_prisma_db_push flag correctly controls PrismaManager.setup_database use_migrate parameter"""
         from litellm.proxy.proxy_cli import run_server
 
-        # Mock subprocess.run to simulate prisma being available
-        mock_subprocess_run.return_value = MagicMock(returncode=0)
-
-        # Mock should_update_prisma_schema to return True (so setup_database gets called)
-        mock_should_update_schema.return_value = True
-
-        mock_proxy_module = MagicMock(
-            app=MagicMock(),
-            ProxyConfig=MagicMock(),
-            KeyManagementSettings=MagicMock(),
-            save_worker_config=MagicMock(),
-        )
-
-        clean_env: Final = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")}
-        clean_env["DATABASE_URL"] = "postgresql://test:test@localhost:5432/test"
-
+        clean_env: Final = {
+            k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL", "USE_V2_MIGRATION_RESOLVER")
+        }
         with (
-            patch.dict(os.environ, clean_env, clear=True),
             patch.dict(
-                "sys.modules",
-                {
-                    "proxy_server": mock_proxy_module,
-                    "litellm.proxy.proxy_server": mock_proxy_module,
-                },
+                os.environ,
+                {**clean_env, "DATABASE_URL": "postgresql://test:test@localhost:5432/test", **environment},
+                clear=True,
             ),
-            patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.get_default_unvicorn_init_args") as mock_get_args,
+            pytest.raises(click.UsageError) as refused,
         ):
-            mock_get_args.return_value = {
-                "app": "litellm.proxy.proxy_server:app",
-                "host": "localhost",
-                "port": 8000,
-            }
+            run_server.main(["--local", "--skip_server_startup", *arguments], standalone_mode=False)
 
-            # Use standalone_mode=False to bypass Click's CliRunner stream
-            # isolation which causes flaky "I/O operation on closed file"
-            # errors in CI environments (Click 8.3.x stream lifecycle issue).
-
-            # Test 1: Without --use_prisma_db_push flag (default behavior)
-            # use_prisma_db_push should be False (default), so use_migrate should be True
-            run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
-            mock_setup_database.assert_called_with(use_migrate=True, use_v2_resolver=True)
-
-            # Reset mocks
-            mock_setup_database.reset_mock()
-            mock_should_update_schema.reset_mock()
-            mock_should_update_schema.return_value = True
-
-            # Test 2: With --use_prisma_db_push flag set
-            # use_prisma_db_push should be True, so use_migrate should be False
-            run_server.main(
-                ["--local", "--skip_server_startup", "--use_prisma_db_push"],
-                standalone_mode=False,
-            )
-            mock_setup_database.assert_called_with(use_migrate=False, use_v2_resolver=True)
+        assert named in refused.value.message
+        mock_setup_database.assert_not_called()
 
     @patch("atexit.register")
     @patch(
@@ -2905,15 +2869,11 @@ class TestRunServerDbSetup:
         "litellm.proxy.db.prisma_client.PrismaManager.build_request_log_indexes"
     )  # test-quality-ok: run_server always wires the DB; same isolation as the sibling CLI tests above
     @patch(
-        "litellm.proxy.db.check_migration.check_prisma_schema_diff"
-    )  # test-quality-ok: run_server always wires the DB; same isolation as the sibling CLI tests above
-    @patch(
         "litellm.proxy.db.prisma_client.should_update_prisma_schema"
     )  # test-quality-ok: run_server always wires the DB; same isolation as the sibling CLI tests above
     def test_migrations_run_without_the_prisma_toolchain(
         self,
         mock_should_update_schema,
-        mock_check_schema_diff,
         mock_build_indexes,
         mock_setup_database,
         mock_atexit_register,
@@ -2960,65 +2920,7 @@ class TestRunServerDbSetup:
             run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
 
         assert "prisma CLI is neither on PATH" not in capsys.readouterr().out
-        mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=True)
-
-    @pytest.mark.parametrize(
-        ("database_url", "exits"),
-        (("postgresql://test:test@localhost:5432/test", True), (None, False)),
-        ids=("database-url-set", "no-database-url"),
-    )
-    @patch("atexit.register")
-    def test_db_push_requires_the_prisma_toolchain_only_if_a_database_is_configured(
-        self,
-        mock_atexit_register,
-        database_url,
-        exits,
-        tmp_path,
-        capsys,
-    ):
-        """Explicit db push needs the Prisma CLI when a database is configured."""
-        from litellm_proxy_extras import prisma_toolchain
-
-        from litellm.proxy.proxy_cli import run_server
-
-        empty_bin = tmp_path / "emptybin"
-        empty_bin.mkdir()
-        real_find_spec = prisma_toolchain.importlib.util.find_spec
-
-        def hide_prisma(name, package=None):
-            return None if name == "prisma" else real_find_spec(name, package)
-
-        mock_proxy_module = MagicMock(
-            app=MagicMock(),
-            ProxyConfig=MagicMock(),
-            KeyManagementSettings=MagicMock(),
-            save_worker_config=MagicMock(),
-        )
-        clean_env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")}
-        clean_env["PATH"] = str(empty_bin)
-        if database_url is not None:
-            clean_env["DATABASE_URL"] = database_url
-
-        with (
-            patch.dict(os.environ, clean_env, clear=True),
-            patch.dict(
-                "sys.modules",
-                {"proxy_server": mock_proxy_module, "litellm.proxy.proxy_server": mock_proxy_module},
-            ),
-            patch.object(prisma_toolchain.importlib.util, "find_spec", side_effect=hide_prisma),
-            pytest.raises(SystemExit) if exits else nullcontext() as exit_info,
-        ):
-            run_server.main(["--local", "--skip_server_startup", "--use_prisma_db_push"], standalone_mode=False)
-
-        out = capsys.readouterr().out
-        if exits:
-            assert exit_info.value.code == 1
-            assert "a database URL is set but the prisma CLI is neither on PATH nor importable" in out
-            assert "pip install 'litellm[extra_proxy]'" in out
-            assert "\x1b[" not in out
-        else:
-            assert "prisma CLI" not in out
-            assert "Setup complete" in out
+        mock_setup_database.assert_called_once_with()
 
     @patch("atexit.register")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database", return_value=True)
@@ -3069,12 +2971,10 @@ class TestRunServerDbSetup:
     @patch("atexit.register")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.build_request_log_indexes")
-    @patch("litellm.proxy.db.check_migration.check_prisma_schema_diff")
     @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema")
     def test_startup_fails_when_db_setup_fails(
         self,
         mock_should_update_schema,
-        mock_check_schema_diff,
         mock_build_indexes,
         mock_setup_database,
         mock_atexit_register,
@@ -3117,18 +3017,16 @@ class TestRunServerDbSetup:
             with pytest.raises(SystemExit) as exc_info:
                 run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
             assert exc_info.value.code == 1
-            mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=True)
+            mock_setup_database.assert_called_once_with()
 
     @patch("subprocess.run")
     @patch("atexit.register")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.build_request_log_indexes")
-    @patch("litellm.proxy.db.check_migration.check_prisma_schema_diff")
     @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema")
     def test_startup_exits_on_non_postgres_database_url(
         self,
         mock_should_update_schema,
-        mock_check_schema_diff,
         mock_build_indexes,
         mock_setup_database,
         mock_atexit_register,
@@ -3174,12 +3072,10 @@ class TestRunServerDbSetup:
     @patch("atexit.register")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.build_request_log_indexes")
-    @patch("litellm.proxy.db.check_migration.check_prisma_schema_diff")
     @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema")
     def test_v2_migration_resolver_opts_in_via_env_var(
         self,
         mock_should_update_schema,
-        mock_check_schema_diff,
         mock_build_indexes,
         mock_setup_database,
         mock_atexit_register,
@@ -3221,7 +3117,7 @@ class TestRunServerDbSetup:
         ):
             run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
 
-        mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=True)
+        mock_setup_database.assert_called_once_with()
         assert "--use_v2_migration_resolver is deprecated" not in capsys.readouterr().out
 
     @patch("subprocess.run", return_value=MagicMock(returncode=0))
@@ -3264,7 +3160,7 @@ class TestRunServerDbSetup:
         ):
             run_server.main(["--local", "--skip_server_startup", "--use_v2_migration_resolver"], standalone_mode=False)
 
-        mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=True)
+        mock_setup_database.assert_called_once_with()
         assert "--use_v2_migration_resolver is deprecated and has no effect" in capsys.readouterr().out
 
     @pytest.mark.parametrize(
@@ -3280,12 +3176,10 @@ class TestRunServerDbSetup:
     @patch("atexit.register")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database", return_value=True)
     @patch("litellm.proxy.db.prisma_client.PrismaManager.build_request_log_indexes", return_value=True)
-    @patch("litellm.proxy.db.check_migration.check_prisma_schema_diff")
     @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=True)
     def test_the_retired_enforce_prisma_migration_check_opt_in_still_parses_and_changes_nothing(
         self,
         mock_should_update_schema,
-        mock_check_schema_diff,
         mock_build_indexes,
         mock_setup_database,
         mock_atexit_register,
@@ -3318,7 +3212,7 @@ class TestRunServerDbSetup:
         ):
             run_server.main(list(arguments), standalone_mode=False)
 
-        mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=True)
+        mock_setup_database.assert_called_once_with()
         assert ("--enforce_prisma_migration_check is deprecated and has no effect" in capsys.readouterr().out) is warned
 
     def test_the_retired_enforce_prisma_migration_check_opt_in_warns_on_health(
@@ -3381,91 +3275,10 @@ class TestRunServerDbSetup:
         mock_setup_database.assert_not_called()
         assert "--enforce_prisma_migration_check is deprecated and has no effect" in capsys.readouterr().out
 
-    @pytest.mark.parametrize(
-        "use_legacy_flag, env_value, expected",
-        [
-            (False, None, True),
-            (False, "true", True),
-            (False, "false", False),
-            (True, None, False),
-            (True, "true", False),
-        ],
-        ids=[
-            "unset-env-defaults-to-v2",
-            "env-true-selects-v2",
-            "env-false-selects-v1",
-            "legacy-flag-selects-v1",
-            "legacy-flag-beats-env-true",
-        ],
-    )
-    def test_resolve_v2_migration_resolver(self, use_legacy_flag, env_value, expected):
-        from litellm.proxy.proxy_cli import resolve_v2_migration_resolver
-
-        assert resolve_v2_migration_resolver(use_legacy_flag=use_legacy_flag, env_value=env_value) is expected
-
     def test_deprecated_v2_flag_not_reported_outside_a_cli_invocation(self):
         from litellm.proxy.proxy_cli import deprecated_v2_flag_passed_on_cli
 
         assert deprecated_v2_flag_passed_on_cli() is False
-
-    @patch("subprocess.run")
-    @patch("atexit.register")
-    @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
-    @patch("litellm.proxy.db.prisma_client.PrismaManager.build_request_log_indexes")
-    @patch("litellm.proxy.db.check_migration.check_prisma_schema_diff")
-    @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema")
-    def test_legacy_resolver_flag_reaches_database_setup(
-        self,
-        mock_should_update_schema,
-        mock_check_schema_diff,
-        mock_build_indexes,
-        mock_setup_database,
-        mock_atexit_register,
-        mock_subprocess_run,
-    ):
-        """--use_legacy_migration_resolver must reach the database setup call.
-
-        The resolver decision itself is covered mock-free above; this is the
-        one wiring check that the flag is threaded through run_server.
-        """
-        from litellm.proxy.proxy_cli import run_server
-
-        mock_subprocess_run.return_value = MagicMock(returncode=0)
-        mock_should_update_schema.return_value = True
-        mock_setup_database.return_value = True
-
-        mock_proxy_module = MagicMock(
-            app=MagicMock(),
-            ProxyConfig=MagicMock(),
-            KeyManagementSettings=MagicMock(),
-            save_worker_config=MagicMock(),
-        )
-
-        clean_env = {
-            k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL", "USE_V2_MIGRATION_RESOLVER")
-        }
-        clean_env["DATABASE_URL"] = "postgresql://test:test@localhost:5432/test"
-
-        with (
-            patch.dict(os.environ, clean_env, clear=True),
-            patch.dict(
-                "sys.modules",
-                {
-                    "proxy_server": mock_proxy_module,
-                    "litellm.proxy.proxy_server": mock_proxy_module,
-                },
-            ),
-        ):
-            run_server.main(
-                [
-                    "--local",
-                    "--skip_server_startup",
-                    "--use_legacy_migration_resolver",
-                ],
-                standalone_mode=False,
-            )
-
-        mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=False)
 
     @pytest.mark.parametrize(
         ("arguments", "migrated", "exits", "waits_for_the_build"),
@@ -3482,12 +3295,10 @@ class TestRunServerDbSetup:
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database", return_value=True)
     @patch("litellm.proxy.db.prisma_client.PrismaManager.build_request_log_indexes", return_value=False)
     @patch("litellm.proxy.db.prisma_client.PrismaManager.start_request_log_index_build")
-    @patch("litellm.proxy.db.check_migration.check_prisma_schema_diff")
     @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=True)
     def test_the_migration_job_waits_for_the_index_build_and_a_serving_proxy_starts_it_in_the_background(
         self,
         mock_should_update_schema,
-        mock_check_schema_diff,
         mock_start_build,
         mock_build_indexes,
         mock_setup_database,
@@ -3530,7 +3341,7 @@ class TestRunServerDbSetup:
             run_server.main(list(arguments), standalone_mode=False)
 
         assert (exc_info is not None and exc_info.value.code == 1) is exits
-        mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=True)
+        mock_setup_database.assert_called_once_with()
         assert mock_build_indexes.call_count == int(migrated and waits_for_the_build)
         assert mock_start_build.call_count == int(migrated and not waits_for_the_build)
 
@@ -3892,7 +3703,6 @@ def _run_server_and_capture_urls(
         patch("subprocess.run", return_value=MagicMock(returncode=0)),
         patch("atexit.register"),
         patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=False),
-        patch("litellm.proxy.db.check_migration.check_prisma_schema_diff"),
     ):
         run_server.main(
             ["--config", config_path, "--local", "--skip_server_startup", *extra_args],
@@ -4985,21 +4795,11 @@ def test_granian_flag_notices_are_json_records_in_json_mode(
     assert [record["level"] for record in records] == ["INFO", "WARNING", "WARNING"]
 
 
-def test_migration_data_check_exits_zero_when_there_is_nothing_to_dry_run(monkeypatch, capfd):
-    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@db.example/litellm")
-
-    assert ProxyInitializationHelpers.run_migration_data_check(use_migrate=False) == 0
-
-    out, err = capfd.readouterr()
-    assert out == "LiteLLM Proxy: The schema is pushed rather than migrated, there is nothing to dry-run.\n"
-    assert err == ""
-
-
 def test_migration_data_check_requires_database_url(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
 
     with pytest.raises(click.UsageError, match="requires DATABASE_URL"):
-        ProxyInitializationHelpers.run_migration_data_check(use_migrate=True)
+        ProxyInitializationHelpers.run_migration_data_check()
 
 
 class TestRustForwardServer:

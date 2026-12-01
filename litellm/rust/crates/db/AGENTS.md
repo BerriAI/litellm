@@ -46,7 +46,7 @@ Python and SQLx run side by side until every repository operation is native, so 
 | Auth lookup gate, fail open on DB outage, reader choice per query | `db_lookup_gate.py`, `allow_requests_on_db_unavailable` | The Python caller keeps the gate and deadline around each Python repository call over `litellm-repositories`; reads use `Pools::read` and `check_db_only` reads `read_after_write`; `NativeDatabaseFailure.unavailable` drives the fail-open check |
 | Connect at boot, so a database that cannot be reached is reported before traffic | `PrismaClient.connect` | The pool stays lazy and never fails boot. `Database.open` pings it once in the background and logs a warning when it cannot connect, so a mistranslated endpoint is not first found by a ported query |
 | Health watchdog, engine reaper, drain tracker, engine recreation | `utils.py`, `query_engine_reaper.py`, `prisma_client.py` | Not needed: SQLx pools reconnect per connection and `close` waits for checked-out connections |
-| Migrations, `check_migration`, views | `prisma_client.py`, `create_views.py` | Prisma keeps them until the SQLx cutover |
+| Migrations, views | `prisma_client.py`, `create_views.py` | Prisma keeps them until the SQLx cutover |
 
 ## DB event names a Rust host sink must match
 

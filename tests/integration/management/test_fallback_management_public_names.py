@@ -23,7 +23,6 @@ from tests.integration._support.client import (
 )
 from tests.integration._support.database import read_rows
 from tests.integration._support.process import (
-    MIGRATE_DEPLOY,
     OwnedProxy,
     owned_proxy_process,
     setup_only_proxy_run,
@@ -47,7 +46,6 @@ def migrated_database(tmp_path_factory: pytest.TempPathFactory) -> None:
             {},
             config=worker_configuration(PROXY_CONFIG, tmp_path_factory.mktemp("migrate")),
             workers=1,
-            database_setup=MIGRATE_DEPLOY,
         )
     assert completed.returncode == 0, completed.stdout[-3000:] + completed.stderr[-3000:]
 
@@ -431,7 +429,7 @@ def test_context_window_and_content_policy_types_persist(gateway: Gateway) -> No
 def test_fallback_write_survives_a_redis_outage(gateway: Gateway, tmp_path: Path) -> None:
     with owned_redis(tmp_path) as cache:
         overrides: Final = {"REDIS_HOST": cache.host, "REDIS_PORT": str(cache.port)}
-        with owned_proxy_process(gateway, tmp_path, overrides, workers=2, database_setup=()) as owned:
+        with owned_proxy_process(gateway, tmp_path, overrides, workers=2) as owned:
             with owned.gateway.scenario() as scenario:
                 target: Final = scenario.model(model=f"openai/x1t-{uuid.uuid4().hex}")
                 first: Final = scenario.model(model=f"openai/x1a-{uuid.uuid4().hex}")
@@ -467,7 +465,7 @@ def test_consecutive_creates_keep_every_rule_when_redis_refuses_the_cache_evicti
 ) -> None:
     with owned_redis(tmp_path) as cache:
         overrides: Final = {"REDIS_HOST": cache.host, "REDIS_PORT": str(cache.port)}
-        with owned_proxy_process(gateway, tmp_path, overrides, database_setup=()) as owned:
+        with owned_proxy_process(gateway, tmp_path, overrides) as owned:
             with owned.gateway.scenario() as scenario:
                 target: Final = scenario.model(model=f"openai/x3t-{uuid.uuid4().hex}")
                 first: Final = scenario.model(model=f"openai/x3a-{uuid.uuid4().hex}")
@@ -486,7 +484,7 @@ def test_consecutive_creates_keep_every_rule_when_redis_refuses_the_cache_evicti
 
 @pytest.mark.usefixtures("migrated_database")
 def test_fallback_write_survives_a_worker_kill(gateway: Gateway, tmp_path: Path) -> None:
-    with owned_proxy_process(gateway, tmp_path, {}, workers=2, database_setup=()) as owned:
+    with owned_proxy_process(gateway, tmp_path, {}, workers=2) as owned:
         with owned.gateway.scenario() as scenario:
             target: Final = scenario.model(model=f"openai/x2t-{uuid.uuid4().hex}")
             before: Final = scenario.model(model=f"openai/x2a-{uuid.uuid4().hex}")

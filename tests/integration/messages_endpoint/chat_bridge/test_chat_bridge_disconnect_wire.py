@@ -121,7 +121,6 @@ async def proxy(backend: _Backend, tmp_path: Path) -> AsyncIterator[OwnedProxy]:
             tmp_path,
             {"STORE_MODEL_IN_DB": "False"},
             config=config,
-            database_setup=(),
             remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "REDIS_HOST", "REDIS_PORT"),
         ) as owned:
             try:

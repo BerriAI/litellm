@@ -8,9 +8,6 @@ use std::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// The name `prisma migrate resolve` gave the schema snapshot of a database baselined by older releases.
-const LEGACY_BASELINE: &str = "0_init";
-
 /// A released attempt of this migration that never applied may be rolled back, since the shipped file replaced it.
 const SUPERSEDED: (&str, &str) = (
     "20260226120000_add_spend_log_tool_index",
@@ -98,18 +95,6 @@ pub fn pending_names(bundled: &[String], finished: &[String]) -> Vec<String> {
     bundled
         .iter()
         .filter(|name| !finished.contains(name))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .cloned()
-        .collect()
-}
-
-/// Active history entries this build does not ship, other than the legacy baseline.
-pub fn unrecognized_history(bundled: &[String], active: &[String]) -> Vec<String> {
-    let bundled: BTreeSet<&String> = bundled.iter().collect();
-    active
-        .iter()
-        .filter(|name| !bundled.contains(name) && *name != LEGACY_BASELINE)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .cloned()
@@ -237,20 +222,6 @@ mod tests {
     ) {
         assert_eq!(
             pending_names(&names(bundled), &names(finished)),
-            names(expected)
-        );
-    }
-
-    #[rstest]
-    #[case::unknown(&["020_a"], &["020_a", "030_b", "030_b"], &["030_b"])]
-    #[case::legacy_baseline(&["020_a"], &["0_init", "020_a"], &[])]
-    fn lists_history_this_build_does_not_ship(
-        #[case] bundled: &[&str],
-        #[case] active: &[&str],
-        #[case] expected: &[&str],
-    ) {
-        assert_eq!(
-            unrecognized_history(&names(bundled), &names(active)),
             names(expected)
         );
     }

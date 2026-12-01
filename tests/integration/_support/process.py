@@ -40,9 +40,6 @@ from tests.integration._support.workers import gateway_profile, replica_urls
 if TYPE_CHECKING:
     import pytest
 
-DB_PUSH: Final = ("--use_prisma_db_push",)
-MIGRATE_DEPLOY: Final = ()
-LEGACY_MIGRATE_DEPLOY: Final = ("--use_legacy_migration_resolver",)
 CONFIGURATION: Final = TypeAdapter(dict[str, object])
 _DEPLOYMENT_IDS: Final = TypeAdapter(dict[str, list[str]])
 MCP_COVERAGE_CONFIG: Final = Path(__file__).resolve().parents[1] / "mcp_coverage.toml"
@@ -442,7 +439,6 @@ def owned_proxy(
     config: Path | None = None,
     remove_environment: tuple[str, ...] = (),
     workers: int = 1,
-    database_setup: tuple[str, ...] = DB_PUSH,
     coverage_file: Path | None = None,
     inherited: Mapping[str, str] = os.environ,
     state: OwnedState | None = None,
@@ -454,7 +450,6 @@ def owned_proxy(
         config=config,
         remove_environment=remove_environment,
         workers=workers,
-        database_setup=database_setup,
         coverage_file=coverage_file,
         inherited=inherited,
         state=state,
@@ -836,7 +831,6 @@ def setup_only_proxy_run(
     *,
     config: Path,
     workers: int,
-    database_setup: tuple[str, ...] = DB_PUSH,
 ) -> subprocess.CompletedProcess[str]:
     """The proxy CLI's `--skip_server_startup` pass (the image's setup step), run to completion with the
     environment an owned proxy gets."""
@@ -849,7 +843,6 @@ def setup_only_proxy_run(
             str(config),
             "--num_workers",
             str(workers),
-            *database_setup,
             "--skip_server_startup",
         ),
         cwd=_proxy_root(),
@@ -870,7 +863,6 @@ def owned_proxy_process(
     config: Path | None = None,
     remove_environment: tuple[str, ...] = (),
     workers: int = 1,
-    database_setup: tuple[str, ...] = DB_PUSH,
     extra_arguments: tuple[str, ...] = (),
     coverage_file: Path | None = None,
     healthcheck: WorkerHealthcheck = WorkerHealthcheck.STRICT,
@@ -908,7 +900,6 @@ def owned_proxy_process(
             str(workers),
             "--timeout_worker_healthcheck",
             str(healthcheck_seconds(healthcheck)),
-            *database_setup,
             *extra_arguments,
         )
         launch: Final = _launch_until_ready(command, root, environment, output, workers)
@@ -957,7 +948,6 @@ def configless_proxy_process(
         str(workers),
         "--timeout_worker_healthcheck",
         str(healthcheck_seconds(WorkerHealthcheck.STRICT)),
-        *DB_PUSH,
     )
     launch: Final = _launch_until_ready(command, _proxy_root(), environment, output, workers)
     try:
@@ -1041,7 +1031,6 @@ def refused_boot_log(
         "127.0.0.1",
         "--num_workers",
         "1",
-        *DB_PUSH,
         *extra_arguments,
     )
     launch: Final = _launch(command, root, environment, output)

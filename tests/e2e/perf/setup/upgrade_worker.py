@@ -115,9 +115,7 @@ def main() -> int:
         assert initial.required_migrations and initial.required_indexes, "Target schema requirements are missing"
         write_state(connection, initial)
         try:
-            assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True), (
-                "Schema migration failed"
-            )
+            assert ProxyExtrasDBManager.setup_database(), "Schema migration failed"
             ready: Final = initial.model_copy(
                 update={
                     "phase": "schema_ready",

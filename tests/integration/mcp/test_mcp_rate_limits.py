@@ -153,7 +153,6 @@ def test_shared_redis_enforces_paginated_tools_and_rest_listings(
         }
         options: Final = {
             "config": config,
-            "database_setup": (),
             "remove_environment": REMOVE_DATABASE,
         }
         with (
@@ -226,7 +225,7 @@ def test_mcp_key_team_and_server_rpm_limits_share_redis(tmp_path: Path, monkeypa
             key_four: Final = scenario.key(rpm_limit=1, object_permission=permission)
 
             with owned_proxy(
-                seed, tmp_path / "second", second_environment, database_setup=(), **options
+                seed, tmp_path / "second", second_environment, **options
             ) as second_replica:
                 first_call: Final = _call_tool(first_replica, key_one, server_id, "rpm-add")
                 assert first_call.status_code == 200, first_call.text

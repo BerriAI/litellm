@@ -3,11 +3,11 @@ from __future__ import annotations
 import random
 import re
 import time
-from collections.abc import Generator, Mapping
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
@@ -54,22 +54,6 @@ PRISMA_LOCK: Final = AdvisoryLock(
 
 if TYPE_CHECKING:
     import psycopg
-
-
-def _migration_url(database_url: str, direct_url: str | None) -> str:
-    if not direct_url:
-        return database_url
-    schema: Final = next((value for key, value in parse_qsl(urlsplit(database_url).query) if key == "schema"), "public")
-    direct: Final = urlsplit(direct_url)
-    parameters: Final = tuple((key, value) for key, value in parse_qsl(direct.query) if key != "schema")
-    return urlunsplit(direct._replace(query=urlencode((*parameters, ("schema", schema)))))
-
-
-def migration_environment(environment: Mapping[str, str]) -> Mapping[str, str]:
-    database_url: Final = environment.get("DATABASE_URL")
-    if not database_url:
-        return environment
-    return {**environment, "DATABASE_URL": _migration_url(database_url, environment.get("DIRECT_URL"))}
 
 
 @dataclass(frozen=True)
@@ -122,23 +106,6 @@ class MigrationCoordinator:
 
     def check_connection(self) -> None:
         self.connection.execute("SELECT 1", prepare=False)
-
-    def release_statement_snapshot(self) -> None:
-        # a parameterized statement leaves its portal snapshot registered on the backend until the
-        # next statement, and CREATE INDEX CONCURRENTLY waits for every such snapshot to go away
-        self.connection.execute("SELECT 1", prepare=False)
-
-    def acquire_prisma_lock(self) -> None:
-        deadline: Final = time.monotonic() + migration_lock_timeout()
-        while time.monotonic() < deadline:
-            if _try_lock(self.connection, PRISMA_ADVISORY_LOCK_KEY):
-                return
-            time.sleep(min(random.uniform(0.5, 1.5), max(0.0, deadline - time.monotonic())))
-        raise RuntimeError(
-            "Timed out waiting for Prisma's lock to recover migration history. LiteLLM startup has stopped. "
-            "Another migration or a pooled database session may still hold the lock. Check the database lock holder. "
-            "When using a transaction pooler, configure DIRECT_URL to reach the same database without the pooler."
-        )
 
 
 @contextmanager

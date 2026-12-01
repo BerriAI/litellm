@@ -6,7 +6,7 @@ description: >-
 test_paths:
   - reason: ran only in CircleCI, removed
     paths:
-      - tests/e2e/migrations/test_legacy.py
+      - tests/e2e/migrations/test_without_history.py
       - tests/e2e/migrations/test_pooling.py
       - tests/e2e/migrations/test_recovery.py
       - tests/e2e/migrations/test_rolling_upgrade.py

@@ -15,7 +15,7 @@ import psycopg
 import pytest
 from integration._support.client import Gateway, eventually
 from integration._support.database import scratch_database
-from integration._support.process import LEGACY_MIGRATE_DEPLOY, MIGRATE_DEPLOY, owned_proxy_process
+from integration._support.process import owned_proxy_process
 from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES
 from psycopg import sql
 from psycopg.rows import class_row
@@ -108,20 +108,6 @@ ROWS_PER_PARTITION: Final = 500
 PARTITIONED_PARENT_ERROR: Final = 'cannot create index on partitioned table "LiteLLM_SpendLogs" concurrently'
 
 
-@dataclass(frozen=True, slots=True)
-class Resolver:
-    """One migration resolver as the serving proxy selects it (CLI flags) and as the
-    migration job selects it (environment)."""
-
-    proxy_flags: tuple[str, ...]
-    job_environment: Mapping[str, str]
-
-
-V2: Final = Resolver(MIGRATE_DEPLOY, MappingProxyType({"USE_V2_MIGRATION_RESOLVER": "true"}))
-LEGACY: Final = Resolver(LEGACY_MIGRATE_DEPLOY, MappingProxyType({"USE_V2_MIGRATION_RESOLVER": "false"}))
-RESOLVERS: Final = pytest.mark.parametrize("resolver", (V2, LEGACY), ids=("v2", "legacy"))
-
-
 def release_layout(directory: Path, migrations: tuple[str, ...]) -> Path:
     """The Prisma layout of the release that shipped `migrations`: the two index migrations
     carry the SQL they shipped with, not the inert files of this build."""
@@ -146,7 +132,7 @@ def migrate_deploy(database_url: str, schema: Path) -> subprocess.CompletedProce
     )
 
 
-def migration_job(database_url: str, resolver: Resolver) -> subprocess.CompletedProcess[str]:
+def migration_job(database_url: str) -> subprocess.CompletedProcess[str]:
     """The migrations image entrypoint, as the helm migration Job runs it."""
     return subprocess.run(
         [sys.executable, "-I", str(REPO_ROOT / "litellm/runtime/migrations" / "run.py")],
@@ -154,11 +140,11 @@ def migration_job(database_url: str, resolver: Resolver) -> subprocess.Completed
         text=True,
         timeout=MIGRATION_JOB_SECONDS,
         cwd=REPO_ROOT,
-        env={**os.environ, "DATABASE_URL": database_url, **resolver.job_environment},
+        env={**os.environ, "DATABASE_URL": database_url},
     )
 
 
-def migration_cli(database_url: str, gateway: Gateway, resolver: Resolver) -> subprocess.CompletedProcess[str]:
+def migration_cli(database_url: str, gateway: Gateway) -> subprocess.CompletedProcess[str]:
     """The proxy CLI as a migration job: `--skip_server_startup` migrates, builds the
     indexes and exits by their result."""
     return subprocess.run(
@@ -169,7 +155,6 @@ def migration_cli(database_url: str, gateway: Gateway, resolver: Resolver) -> su
             "integration._support.proxy",
             "--config",
             "tests/integration/proxy_config.yaml",
-            *resolver.proxy_flags,
             "--skip_server_startup",
         ],
         capture_output=True,
@@ -325,14 +310,12 @@ def assert_all_indexes_cover_every_partition(database_url: str) -> None:
 
 
 def assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(
-    gateway: Gateway, directory: Path, database_url: str, resolver: Resolver
+    gateway: Gateway, directory: Path, database_url: str
 ) -> None:
     """The serving proxy applies the inert files, reports ready, and its background build
     finds every index already there, so it builds nothing and the catalog is untouched."""
     oids: Final = index_oids(database_url)
-    with owned_proxy_process(
-        gateway, directory, {"DATABASE_URL": database_url}, database_setup=resolver.proxy_flags
-    ) as booted:
+    with owned_proxy_process(gateway, directory, {"DATABASE_URL": database_url}) as booted:
         assert_ready(booted.gateway)
         log: Final = eventually(
             lambda: booted.log.read_text(errors="replace"), lambda text: INDEXES_IN_PLACE in text, seconds=BUILD_SECONDS
@@ -342,37 +325,34 @@ def assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(
     assert index_oids(database_url) == oids
 
 
-@RESOLVERS
 def test_the_migration_job_gives_a_partitioned_table_at_the_pre_index_schema_all_indexes_per_partition(
-    gateway: Gateway, tmp_path: Path, resolver: Resolver
+    gateway: Gateway, tmp_path: Path
 ) -> None:
     with scratch_database() as database_url:
         deploy_schema_before_the_index_migrations(database_url, tmp_path)
         partition_spend_logs(database_url)
-        job: Final = migration_job(database_url, resolver)
+        job: Final = migration_job(database_url)
         assert job.returncode == 0, job.stdout + job.stderr
         assert INDEXES_IN_PLACE in job.stderr + job.stdout, job.stdout + job.stderr
         assert_all_indexes_cover_every_partition(database_url)
-        assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url, resolver)
+        assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url)
 
 
-@RESOLVERS
 def test_the_migration_job_heals_a_partitioned_table_left_with_the_failed_call_id_ledger_row(
-    gateway: Gateway, tmp_path: Path, resolver: Resolver
+    gateway: Gateway, tmp_path: Path
 ) -> None:
     with scratch_database() as database_url:
         deploy_schema_before_the_index_migrations(database_url, tmp_path)
         partition_spend_logs(database_url)
         fail_the_call_id_index_migration_like_the_shipped_release(database_url, tmp_path)
-        job: Final = migration_job(database_url, resolver)
+        job: Final = migration_job(database_url)
         assert job.returncode == 0, job.stdout + job.stderr
         assert_all_indexes_cover_every_partition(database_url)
-        assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url, resolver)
+        assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url)
 
 
-@RESOLVERS
 def test_the_migration_job_leaves_a_plain_table_that_applied_the_original_index_migrations_alone(
-    gateway: Gateway, tmp_path: Path, resolver: Resolver
+    gateway: Gateway, tmp_path: Path
 ) -> None:
     with scratch_database() as database_url:
         deploy_schema_before_the_index_migrations(database_url, tmp_path)
@@ -380,19 +360,18 @@ def test_the_migration_job_leaves_a_plain_table_that_applied_the_original_index_
         assert deployed.returncode == 0, deployed.stdout + deployed.stderr
         before: Final = index_oids(database_url)
         assert set(SPEND_LOGS_INDEXES) <= set(before), before
-        job: Final = migration_job(database_url, resolver)
+        job: Final = migration_job(database_url)
         assert job.returncode == 0, job.stdout + job.stderr
         assert INDEXES_IN_PLACE in job.stderr + job.stdout, job.stdout + job.stderr
         built: Final = re.findall(r"Building index (\S+) on ", job.stderr + job.stdout)
         assert built == list(JOB_ONLY_INDEXES), job.stdout + job.stderr
         assert ledger(database_url) == {name: True for name in SHIPPED_MIGRATIONS}
         assert index_oids(database_url) == before
-        assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url, resolver)
+        assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url)
 
 
-@RESOLVERS
 def test_a_serving_proxy_that_runs_the_migrations_itself_builds_all_indexes_after_it_is_ready(
-    gateway: Gateway, tmp_path: Path, resolver: Resolver
+    gateway: Gateway, tmp_path: Path
 ) -> None:
     """A deployment that runs migrate deploy from the serving proxy and never runs the
     migration job answers readiness with the inert files applied, then its background build
@@ -401,9 +380,7 @@ def test_a_serving_proxy_that_runs_the_migrations_itself_builds_all_indexes_afte
         deploy_schema_before_the_index_migrations(database_url, tmp_path)
         partition_spend_logs(database_url)
         assert "LiteLLM_SpendLogs_litellm_call_id_idx" not in parent_index_validity(database_url)
-        with owned_proxy_process(
-            gateway, tmp_path, {"DATABASE_URL": database_url}, database_setup=resolver.proxy_flags
-        ) as booted:
+        with owned_proxy_process(gateway, tmp_path, {"DATABASE_URL": database_url}) as booted:
             assert_ready(booted.gateway)
             assert ledger(database_url) == {name: True for name in SHIPPED_MIGRATIONS}
             log: Final = eventually(
@@ -419,6 +396,6 @@ def test_the_cli_run_as_a_migration_job_builds_all_indexes_before_it_exits(gatew
     with scratch_database() as database_url:
         deploy_schema_before_the_index_migrations(database_url, tmp_path)
         partition_spend_logs(database_url)
-        job: Final = migration_cli(database_url, gateway, V2)
+        job: Final = migration_cli(database_url, gateway)
         assert job.returncode == 0, job.stdout + job.stderr
         assert_all_indexes_cover_every_partition(database_url)

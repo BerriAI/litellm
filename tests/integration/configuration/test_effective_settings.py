@@ -1267,7 +1267,7 @@ def test_removing_db_environment_variables_restores_process_and_config_file_valu
         from_process_and_config_file: Final = f"config-file Bearer {process_key}"
         from_database: Final = f"database Bearer {database_key}"
         with owned_proxy(
-            gateway, tmp_path / "first", environment, config=config, database_setup=(), remove_environment=removed
+            gateway, tmp_path / "first", environment, config=config, remove_environment=removed
         ) as first:
             assert _chat_answer(first, alias) == from_process_and_config_file
 
@@ -1285,7 +1285,7 @@ def test_removing_db_environment_variables_restores_process_and_config_file_valu
             eventually(lambda: _chat_answer(first, alias), lambda value: value == from_database, seconds=30)
 
             with owned_proxy(
-                gateway, tmp_path / "peer", environment, config=config, database_setup=(), remove_environment=removed
+                gateway, tmp_path / "peer", environment, config=config, remove_environment=removed
             ) as peer_booted_with_the_row_stored:
 
                 def answers() -> tuple[str, str]:
@@ -1408,7 +1408,6 @@ def test_a_read_replica_back_on_an_older_row_does_not_bring_back_a_removed_db_en
             tmp_path / "replica-reader",
             environment,
             config=config,
-            database_setup=(),
             remove_environment=("OPENAI_API_BASE", "OPENAI_BASE_URL"),
         ) as proxy:
             assert _chat_answer(proxy, alias) == from_process_and_config_file
@@ -1529,7 +1528,6 @@ def test_a_writer_database_out_of_connections_keeps_the_applied_db_environment_v
             tmp_path / "capped-writer",
             environment,
             config=config,
-            database_setup=(),
             remove_environment=("OPENAI_API_BASE", "OPENAI_BASE_URL"),
         ) as proxy:
             stored: Final = proxy.request(
@@ -1617,10 +1615,10 @@ def test_an_sso_client_removed_from_db_environment_variables_stops_sign_in_on_ev
         )
         with (
             owned_proxy(
-                gateway, tmp_path / "first", environment, config=config, database_setup=(), remove_environment=removed
+                gateway, tmp_path / "first", environment, config=config, remove_environment=removed
             ) as first,
             owned_proxy(
-                gateway, tmp_path / "peer", environment, config=config, database_setup=(), remove_environment=removed
+                gateway, tmp_path / "peer", environment, config=config, remove_environment=removed
             ) as peer,
         ):
 
@@ -1802,7 +1800,6 @@ def test_a_stored_general_setting_no_settings_api_manages_stays_off_and_the_rest
             tmp_path / "stale-database-setting",
             {"DATABASE_URL": database_url, "DISABLE_SCHEMA_UPDATE": "true"},
             config=config,
-            database_setup=(),
         ) as owned:
             answer: Final = owned.gateway.request(
                 "POST", "/v1/chat/completions", {"model": alias, "messages": [{"role": "user", "content": "ping"}]}

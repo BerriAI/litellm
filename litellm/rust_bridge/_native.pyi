@@ -59,7 +59,6 @@ def migration_deploy(
     client_identity: NativeClientIdentity | None = None,
 ) -> int: ...
 def migration_pending_names(bundled: Sequence[str], finished: Sequence[str]) -> list[str]: ...
-def migration_unrecognized_history(bundled: Sequence[str], active: Sequence[str]) -> list[str]: ...
 def migration_newer_than_build(bundled: Sequence[str], finished: Sequence[str]) -> list[str]: ...
 def migration_accepts_checksum(name: str, source: bytes, recorded: str) -> bool: ...
 def migration_is_inert(sql: str) -> bool: ...
@@ -69,7 +68,6 @@ def migration_recover(
     migrations_dir: str,
     name: str,
     started_at: str | None,
-    legacy: bool,
     lock_timeout: float,
     client_identity: NativeClientIdentity | None = None,
 ) -> bool: ...
@@ -2937,7 +2935,6 @@ __all__ = [
     "migration_newer_than_build",
     "migration_pending_names",
     "migration_recover",
-    "migration_unrecognized_history",
     "native_redis_breaker_states",
     "ocr",
     "ocr_health_check_document",

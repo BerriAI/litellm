@@ -79,7 +79,7 @@ def test_boot_logs_the_keys_and_teams_on_the_deprecated_empty_models_defaults(
         assert database_url is not None
         _seed(seeding.gateway, database_url)
         with owned_proxy_process(
-            gateway, tmp_path / "reboot", {"DATABASE_URL": database_url}, database_setup=()
+            gateway, tmp_path / "reboot", {"DATABASE_URL": database_url}
         ) as rebooted:
             log: Final = eventually(lambda: rebooted.log.read_text(), lambda text: WARNING_HEADER in text, seconds=60)
 

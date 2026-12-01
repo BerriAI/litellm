@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Final
 
 from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.migration_data_checks import pending_migrations
-from litellm_proxy_extras.sql_migrations import execute_atomically, schema_needs_baseline
+from litellm_proxy_extras.sql_migrations import BASELINE_REQUIRED, execute_atomically, schema_needs_baseline
 
 if TYPE_CHECKING:
     import psycopg
@@ -43,27 +43,17 @@ class Rejected:
 
 
 @dataclass(frozen=True, slots=True)
-class Baseline:
-    """A database with tables but no `_prisma_migrations`: the boot baselines it instead of replaying
-    history, so the dry run asks the same question the boot does. `refusal` is None when the boot
-    will baseline, otherwise its reason (a custom migration folder, or the schema diff)."""
-
-    refusal: str | None
-
-    @property
-    def matches(self) -> bool:
-        return self.refusal is None
-
-
-@dataclass(frozen=True, slots=True)
 class DryRun:
+    """`needs_baseline` is a database with tables but no `_prisma_migrations`, which the boot refuses rather than
+    replaying every migration over existing tables."""
+
     applied: tuple[Applied, ...]
     rejected: Rejected | None
-    baseline: Baseline | None = None
+    needs_baseline: bool = False
 
     @property
     def ok(self) -> bool:
-        return self.rejected is None and (self.baseline is None or self.baseline.matches)
+        return self.rejected is None and not self.needs_baseline
 
 
 def transactional(migration_sql: str) -> str:
@@ -108,32 +98,28 @@ def _run(
     name: Final = pending[position][0]
     seconds, error = _attempt(connection, schema, (pending[position],), clock)
     if error is None:
-        return DryRun(done.applied + (Applied(name, seconds),), None, done.baseline)
+        return DryRun(done.applied + (Applied(name, seconds),), None)
     if error.sqlstate not in UNDEFINED_SQLSTATES or position == 0:
-        return DryRun(done.applied, Rejected(name, _redact_credentials(str(error)).strip(), seconds), done.baseline)
+        return DryRun(done.applied, Rejected(name, _redact_credentials(str(error)).strip(), seconds))
     earlier: Final = pending[:position]
     chained_seconds, chained_error = _attempt(connection, schema, earlier + (pending[position],), clock)
     if chained_error is None:
         replayed: Final = tuple(earlier_name for earlier_name, _ in earlier)
-        return DryRun(done.applied + (Applied(name, chained_seconds, replayed),), None, done.baseline)
-    return DryRun(
-        done.applied, Rejected(name, _redact_credentials(str(chained_error)).strip(), chained_seconds), done.baseline
-    )
+        return DryRun(done.applied + (Applied(name, chained_seconds, replayed),), None)
+    return DryRun(done.applied, Rejected(name, _redact_credentials(str(chained_error)).strip(), chained_seconds))
 
 
 def dry_run(
     connection: psycopg.Connection[tuple[object, ...]],
     schema: str,
     migrations_dir: Path,
-    baseline_check: Callable[[], str | None] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> DryRun:
     """Apply every pending migration in order, each in its own transaction that is rolled back
     before the next one starts. The first migration Postgres rejects ends the run with its error.
-    `baseline_check` (None when the boot would baseline, otherwise why it refuses) stands in for
-    the replay on a database that has tables but no migration history, which the boot baselines."""
-    if baseline_check is not None and schema_needs_baseline(connection, schema):
-        return DryRun((), None, Baseline(baseline_check()))
+    A database with tables but no migration history needs a baseline first, as at boot."""
+    if schema_needs_baseline(connection, schema):
+        return DryRun((), None, needs_baseline=True)
     pending: Final = pending_migrations(connection, schema, migrations_dir)
     return reduce(
         lambda done, position: _run(connection, schema, pending, position, done, clock),
@@ -150,13 +136,8 @@ def _timing(applied: Applied) -> str:
 def report(result: DryRun) -> str:
     """What the operator reads: the per-migration time the real upgrade will hold its locks,
     or the migration Postgres rejected with Postgres's own words. Nothing was applied either way."""
-    if result.baseline is not None:
-        if result.baseline.matches:
-            return (
-                "No migration history and the schema matches this build, "
-                "the proxy baselines it at boot, nothing to dry-run."
-            )
-        return f"No migration history and the proxy cannot baseline it at boot: {result.baseline.refusal}"
+    if result.needs_baseline:
+        return BASELINE_REQUIRED
     timings: Final = "".join(_timing(applied) for applied in result.applied)
     if result.rejected is None:
         count: Final = len(result.applied)
