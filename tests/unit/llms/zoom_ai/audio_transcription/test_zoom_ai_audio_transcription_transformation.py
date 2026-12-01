@@ -1,13 +1,17 @@
 import io
 import json
+import warnings
 from collections.abc import Iterator, Mapping
 from email.parser import BytesParser
 from email.policy import HTTP
+from itertools import chain
 from typing import Final
 
 import httpx
 import pytest
 import respx
+from openai._models import construct_type
+from openai.types.audio import TranscriptionVerbose
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
@@ -73,7 +77,6 @@ def test_transcription_sends_the_audio_and_config_to_scribe_fast(
     assert _form_fields(request)["file"] == AUDIO[1]
     assert _sent_config(request) == {"model": "zoom-scribe-en", "language": "en-US", "diarization": True}
     assert response.text == SCRIBE_RESPONSE["result"]["text_display"]
-    assert response["duration"] == SCRIBE_RESPONSE["duration_sec"]
 
 
 @pytest.mark.asyncio
@@ -111,19 +114,19 @@ def test_api_base_override_keeps_the_scribe_route(zoom_ai_env: None, respx_mock:
 def test_spend_is_the_billed_seconds_times_the_model_rate(
     zoom_ai_env: None, local_model_cost_map: None, respx_mock: respx.MockRouter
 ) -> None:
-    respx_mock.post(ZOOM_AI_FAST_URL).respond(
-        json={**SCRIBE_RESPONSE, "model": "zoom-scribe-multilingual", "duration_sec": 6.0}
-    )
+    respx_mock.post(ZOOM_AI_FAST_URL).respond(json={**SCRIBE_RESPONSE, "model": "zoom-scribe-en", "duration_sec": 6.0})
 
-    response: Final = litellm.transcription(model="zoom_ai/zoom-scribe-multilingual", file=AUDIO)
+    response: Final = litellm.transcription(model="zoom_ai/zoom-scribe-en", file=AUDIO)
 
     cost: Final = litellm.completion_cost(
-        completion_response=response, model="zoom_ai/zoom-scribe-multilingual", call_type="transcription"
+        completion_response=response, model="zoom_ai/zoom-scribe-en", call_type="transcription"
     )
-    assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * _rate("zoom-scribe-multilingual"))
+    assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * _rate("zoom-scribe-en"))
 
 
-@pytest.mark.parametrize("served_model", ["zoom-scribe-en", "zoom-scribe-fr", "zoom-scribe-multilingual", "whisper"])
+@pytest.mark.parametrize(
+    "served_model", ["zoom-scribe-en", "zoom-scribe-fr", "zoom-scribe-ko", "zoom-scribe-multilingual", "whisper"]
+)
 def test_auto_model_lets_scribe_choose_and_is_billed_at_the_model_that_ran(
     zoom_ai_env: None, local_model_cost_map: None, respx_mock: respx.MockRouter, served_model: str
 ) -> None:
@@ -134,6 +137,63 @@ def test_auto_model_lets_scribe_choose_and_is_billed_at_the_model_that_ran(
     assert "model" not in _sent_config(route.calls.last.request)
     cost: Final = litellm.completion_cost(completion_response=response, model="zoom_ai/auto", call_type="transcription")
     assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * _rate(served_model))
+
+
+def test_auto_model_bills_a_served_model_without_a_price_at_the_auto_rate(
+    zoom_ai_env: None, local_model_cost_map: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post(ZOOM_AI_FAST_URL).respond(json={**SCRIBE_RESPONSE, "model": "a-model-scribe-added-later"})
+
+    response: Final = litellm.transcription(model="zoom_ai/auto", file=AUDIO, language="nl")
+
+    cost: Final = litellm.completion_cost(completion_response=response, model="zoom_ai/auto", call_type="transcription")
+    assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * _rate("auto"))
+    assert cost > 0
+
+
+@pytest.mark.parametrize(
+    ("model", "params", "add_ons"),
+    [
+        ("zoom-scribe-en", {}, ()),
+        ("zoom-scribe-en", {"response_format": "diarized_json"}, ("diarization",)),
+        ("zoom-scribe-en", {"diarization": "false", "response_format": "diarized_json"}, ()),
+        ("zoom-scribe-en", {"text_polishing": "true"}, ("text_polishing",)),
+        ("zoom-scribe-multilingual", {}, ("language_detection",)),
+        ("zoom-scribe-multilingual", {"language": "fr"}, ()),
+        ("zoom-scribe-en", {"language_detection": "once", "diarization": True}, ("diarization", "language_detection")),
+    ],
+)
+def test_spend_adds_each_add_on_zoom_bills_on_top_of_the_model_rate(
+    zoom_ai_env: None,
+    local_model_cost_map: None,
+    respx_mock: respx.MockRouter,
+    model: str,
+    params: Mapping[str, object],
+    add_ons: tuple[str, ...],
+) -> None:
+    respx_mock.post(ZOOM_AI_FAST_URL).respond(json={**SCRIBE_RESPONSE, "model": model})
+
+    response: Final = litellm.transcription(model=f"zoom_ai/{model}", file=AUDIO, **params)
+
+    cost: Final = litellm.completion_cost(
+        completion_response=response, model=f"zoom_ai/{model}", call_type="transcription"
+    )
+    rate: Final = _rate(model) + sum(_rate(f"add-on/{add_on}") for add_on in add_ons)
+    assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * rate)
+
+
+def test_an_add_on_missing_from_the_cost_map_still_bills_the_model_rate(
+    zoom_ai_env: None, local_model_cost_map: None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delitem(litellm.model_cost, "zoom_ai/add-on/diarization")
+    respx_mock.post(ZOOM_AI_FAST_URL).respond(json=SCRIBE_RESPONSE)
+
+    response: Final = litellm.transcription(model="zoom_ai/zoom-scribe-en", file=AUDIO, diarization=True)
+
+    cost: Final = litellm.completion_cost(
+        completion_response=response, model="zoom_ai/zoom-scribe-en", call_type="transcription"
+    )
+    assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * _rate("zoom-scribe-en"))
 
 
 @pytest.mark.parametrize(
@@ -196,13 +256,16 @@ async def test_missing_api_key_is_an_authentication_error(monkeypatch: pytest.Mo
         await litellm.atranscription(model="zoom_ai/zoom-scribe-en", file=AUDIO)
 
 
+UNSUPPORTED_RESPONSE_FORMAT: Final = "tsv"
+
+
 def test_unsupported_response_format_is_rejected_before_sending(
     zoom_ai_env: None, respx_mock: respx.MockRouter
 ) -> None:
     route: Final = respx_mock.post(ZOOM_AI_FAST_URL).respond(json=SCRIBE_RESPONSE)
 
     with pytest.raises(litellm.UnsupportedParamsError, match="response_format"):
-        litellm.transcription(model="zoom_ai/zoom-scribe-en", file=AUDIO, response_format="text")
+        litellm.transcription(model="zoom_ai/zoom-scribe-en", file=AUDIO, response_format=UNSUPPORTED_RESPONSE_FORMAT)
 
     assert not route.called
 
@@ -224,10 +287,11 @@ def test_unsupported_response_format_is_rejected_before_sending(
             {},
             {"model": "zoom-scribe-multilingual", "language_detection": {"mode": "continuous"}},
         ),
+        ("zoom-scribe-multilingual", {"language": "es"}, {"model": "zoom-scribe-multilingual", "language": "es-ES"}),
         (
             "zoom-scribe-multilingual",
-            {"language": "es"},
-            {"model": "zoom-scribe-multilingual", "language": "es-ES", "language_detection": {"mode": "continuous"}},
+            {"language": " "},
+            {"model": "zoom-scribe-multilingual", "language_detection": {"mode": "continuous"}},
         ),
         (
             "zoom-scribe-multilingual",
@@ -262,6 +326,19 @@ def test_recognition_config_language_and_model(
     model: str, params: Mapping[str, object], expected: Mapping[str, object]
 ) -> None:
     assert zoom_ai_recognition_config(model, params) == expected
+
+
+def test_continuous_language_detection_follows_the_cost_map_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "zoom_ai/zoom-scribe-polyglot",
+        {"litellm_provider": "zoom_ai", "mode": "audio_transcription", "supports_continuous_language_detection": True},
+    )
+
+    assert zoom_ai_recognition_config("zoom-scribe-polyglot", {}) == {
+        "model": "zoom-scribe-polyglot",
+        "language_detection": {"mode": "continuous"},
+    }
 
 
 @pytest.mark.parametrize(
@@ -318,6 +395,7 @@ def test_diarized_json_returns_scribes_speaker_segments(zoom_ai_env: None, respx
     assert [(s["speaker"], s["start"], s["end"], s["text"]) for s in response["segments"]] == [
         (s["speaker"], s["start"], s["end"], s["text"]) for s in segments
     ]
+    assert {(s["type"], type(s["id"])) for s in response["segments"]} == {("transcript.text.segment", str)}
 
 
 WORDED_SEGMENTS: Final = [
@@ -363,16 +441,54 @@ def test_verbose_json_with_word_timestamps_returns_segments_and_words(
         (s["start"], s["end"], s["text"], s["channel"]) for s in WORDED_SEGMENTS
     ]
     assert "speaker" not in response["segments"][0]
-    assert response["words"] == [word for segment in WORDED_SEGMENTS for word in segment["words"]]
+    assert [s["id"] for s in response["segments"]] == list(range(len(WORDED_SEGMENTS)))
+    assert all("type" not in s for s in response["segments"])
+    assert response["words"] == list(chain.from_iterable(segment["words"] for segment in WORDED_SEGMENTS))
+
+
+def test_the_openai_sdk_reads_verbose_json_without_a_serialization_warning(
+    zoom_ai_env: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post(ZOOM_AI_FAST_URL).respond(json=_worded_response())
+    response: Final = litellm.transcription(model="zoom_ai/zoom-scribe-en", file=AUDIO, response_format="verbose_json")
+    parsed: Final = construct_type(type_=TranscriptionVerbose, value=response.model_dump())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert parsed.model_dump()["segments"][1]["text"] == WORDED_SEGMENTS[1]["text"]
+
+
+@pytest.mark.parametrize("response_format", [None, "json", "text"])
+def test_json_and_text_return_only_the_transcript_like_openai(
+    zoom_ai_env: None, respx_mock: respx.MockRouter, response_format: str | None
+) -> None:
+    respx_mock.post(ZOOM_AI_FAST_URL).respond(
+        json={
+            **_worded_response(),
+            "result": {"text_display": "Four score and seven", "language": "en", "segments": WORDED_SEGMENTS},
+        }
+    )
+
+    response: Final = litellm.transcription(
+        model="zoom_ai/zoom-scribe-en",
+        file=AUDIO,
+        **({"response_format": response_format} if response_format is not None else {}),
+    )
+
+    assert response.text == "Four score and seven"
+    assert not {"segments", "words", "language", "task", "duration"} & set(response.model_dump())
 
 
 @pytest.mark.parametrize("response_format", ["srt", "vtt"])
+@pytest.mark.parametrize("options", [{}, {"word_time_offsets": False}])
 def test_subtitles_are_built_from_scribes_word_timings(
-    zoom_ai_env: None, respx_mock: respx.MockRouter, response_format: str
+    zoom_ai_env: None, respx_mock: respx.MockRouter, response_format: str, options: Mapping[str, object]
 ) -> None:
     route: Final = respx_mock.post(ZOOM_AI_FAST_URL).respond(json=_worded_response())
 
-    response: Final = litellm.transcription(model="zoom_ai/zoom-scribe-en", file=AUDIO, response_format=response_format)
+    response: Final = litellm.transcription(
+        model="zoom_ai/zoom-scribe-en", file=AUDIO, response_format=response_format, **options
+    )
 
     assert _sent_config(route.calls.last.request)["word_time_offsets"] is True
     assert "Four score and seven" in response.text
@@ -437,15 +553,20 @@ def test_a_failed_polish_is_not_returned_as_text() -> None:
     assert "polished_text" not in response.model_dump()
 
 
+def _verbose(body: Mapping[str, object]) -> litellm.TranscriptionResponse:
+    return ZoomAIAudioTranscriptionConfig().transform_audio_transcription_response_for_request(
+        model="zoom-scribe-multilingual",
+        raw_response=httpx.Response(200, json=body),
+        optional_params={"response_format": "verbose_json"},
+    )
+
+
 def test_segments_carry_the_language_scribe_detected() -> None:
-    response: Final = ZoomAIAudioTranscriptionConfig().transform_audio_transcription_response(
-        httpx.Response(
-            200,
-            json={
-                **SCRIBE_RESPONSE,
-                "result": {"text_display": "Hola", "language": "es", "segments": [{"text": "Hola", "language": "es"}]},
-            },
-        )
+    response: Final = _verbose(
+        {
+            **SCRIBE_RESPONSE,
+            "result": {"text_display": "Hola", "language": "es", "segments": [{"text": "Hola", "language": "es"}]},
+        }
     )
 
     assert response["language"] == "es"
@@ -466,7 +587,7 @@ def test_drop_params_drops_an_unsupported_response_format_and_still_transcribes(
     route: Final = respx_mock.post(ZOOM_AI_FAST_URL).respond(json=SCRIBE_RESPONSE)
 
     response: Final = litellm.transcription(
-        model="zoom_ai/zoom-scribe-en", file=AUDIO, response_format="text", drop_params=True
+        model="zoom_ai/zoom-scribe-en", file=AUDIO, response_format=UNSUPPORTED_RESPONSE_FORMAT, drop_params=True
     )
 
     assert route.called
@@ -502,9 +623,7 @@ def test_the_upload_names_only_the_file_not_its_directory(zoom_ai_env: None, res
 def test_response_reports_the_detected_language_only_when_scribe_returns_one(
     result: Mapping[str, object], expected_language: str | None
 ) -> None:
-    response: Final = ZoomAIAudioTranscriptionConfig().transform_audio_transcription_response(
-        httpx.Response(200, json={**SCRIBE_RESPONSE, "result": result})
-    )
+    response: Final = _verbose({**SCRIBE_RESPONSE, "result": result})
 
     assert response.text == "Hola"
     assert response.get("language") == expected_language

@@ -1154,6 +1154,7 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "supports_tool_search": {"type": "boolean"},
                 "supports_video_input": {"type": "boolean"},
                 "supports_box_questions": {"type": "boolean"},
+                "supports_continuous_language_detection": {"type": "boolean"},
                 "supports_vision": {"type": "boolean"},
                 "supports_web_search": {"type": "boolean"},
                 "supports_bedrock_native_structured_output": {"type": "boolean"},
