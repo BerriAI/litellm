@@ -9,7 +9,10 @@ use self::python::{
     Py, big_int_as_float, json_length, length, py, python_float_text, python_int_text, str_length,
     text, truncated, truthy,
 };
-use crate::{arithmetic::no_max_tokens_output_floor, limiter::CapSettings};
+use crate::{
+    arithmetic::no_max_tokens_output_floor, limiter::CapSettings,
+    logged::RESPONSES_WEBSOCKET_CALL_TYPE,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PythonServed;
@@ -24,7 +27,7 @@ const ANTHROPIC_MESSAGES: [&str; 2] = ["anthropic_messages", "aanthropic_message
 const EMBEDDING: [&str; 2] = ["aembedding", "embedding"];
 const TEXT_COMPLETION: [&str; 2] = ["atext_completion", "text_completion"];
 const EXTRACTION: [&str; 2] = ["extraction", "aextraction"];
-const REALTIME: [&str; 1] = ["_arealtime"];
+const SOCKET_OPENS: [&str; 2] = ["_arealtime", RESPONSES_WEBSOCKET_CALL_TYPE];
 const MEDIA_TYPES: [&str; 10] = [
     "file",
     "input_file",
@@ -376,7 +379,7 @@ pub fn input_and_output_tokens(
     let explicit = explicit_output_cap(request, call_type, cap)?;
     let generates_no_output = is_embedding_request(request, call_type)
         || EXTRACTION.contains(&call_type)
-        || REALTIME.contains(&call_type);
+        || SOCKET_OPENS.contains(&call_type);
     let floor = i128::from(no_max_tokens_output_floor(
         estimate.min_configured_tpm_limit,
         cap.default_max_tokens_estimate,
