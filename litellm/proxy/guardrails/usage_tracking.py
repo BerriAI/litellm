@@ -83,6 +83,7 @@ class _MetricsKey(NamedTuple):
 class GuardrailMetricSnapshot(NamedTuple):
     entry: Mapping[str, object]
     action: tuple[str, str]
+    rebuild_key: tuple[object, ...]
 
 
 _PARKED_METRICS_KEY: Final = "litellm_guardrail_metrics_buffer"
@@ -589,7 +590,11 @@ def guardrail_metric_snapshots(
     entries: Sequence[Mapping[str, object]],
 ) -> tuple[GuardrailMetricSnapshot, ...]:
     return tuple(
-        GuardrailMetricSnapshot(entry, (guardrail_id, action))
+        GuardrailMetricSnapshot(
+            entry,
+            (guardrail_id, action),
+            tuple(entry.get(field) for field in ("guardrail_name", "guardrail_provider", "start_time", "end_time")),
+        )
         for entry, guardrail_id, action, _ in _guardrail_evaluations(entries)
         if action != "not_run"
     )
@@ -601,15 +606,29 @@ def covered_guardrail_actions(
     current: Sequence[Mapping[str, object]],
 ) -> tuple[tuple[str, str], ...]:
     kept: Final = Counter(spend_log_guardrail_actions(payload))
-    original_actions: Final = {guardrail_evaluation_identity(entry): action for entry, action in before}
+    originals: Final = dict(enumerate(before))
+    current_snapshots: Final = guardrail_metric_snapshots(current)
     replaced: Final[list[tuple[str, str]]] = []  # mutable-ok: collect matched occurrences in one pass
-    for entry, action in guardrail_metric_snapshots(current):
-        original = original_actions.get(guardrail_evaluation_identity(entry))
-        if original is None or original == action:
+    rebuilt: Final[list[GuardrailMetricSnapshot]] = []  # mutable-ok: match stable identities first
+    for snapshot in current_snapshots:
+        if kept[snapshot.action] <= 0:
             continue
-        if original[1] == action[1] and kept[action] > 0:
-            kept[action] -= 1
-            replaced.append(original)
+        identity = guardrail_evaluation_identity(snapshot.entry)
+        index = next(
+            (i for i, original in originals.items() if guardrail_evaluation_identity(original.entry) == identity), None
+        )
+        if index is not None:
+            kept[snapshot.action] -= 1
+            replaced.append(originals.pop(index).action)
+        elif isinstance(identity, int):
+            rebuilt.append(snapshot)
+    for snapshot in rebuilt:
+        if kept[snapshot.action] <= 0:
+            continue
+        index = next((i for i, original in originals.items() if original.rebuild_key == snapshot.rebuild_key), None)
+        if index is not None:
+            kept[snapshot.action] -= 1
+            replaced.append(originals.pop(index).action)
     return (*kept.elements(), *replaced)
 
 

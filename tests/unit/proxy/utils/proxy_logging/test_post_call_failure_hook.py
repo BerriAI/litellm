@@ -1236,6 +1236,9 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
         pytest.param(True, None, "enrich", [("canonical-block", 2, 2)], id="enable-error-logs-and-set-guardrail-id"),
         pytest.param(True, "old-id", "enrich", [("canonical-block", 2, 2)], id="replace-guardrail-id"),
         pytest.param(True, "old-id", "copy", [("canonical-block", 2, 2)], id="replace-copied-guardrail-id"),
+        pytest.param(True, "old-id", "rebuild", [("canonical-block", 2, 2)], id="replace-rebuilt-guardrail-id"),
+        pytest.param(True, "old-id", "json", [("canonical-block", 2, 2)], id="replace-serialized-guardrail-id"),
+        pytest.param(True, "old-id", "action", [("old-id", 2, 0)], id="replace-guardrail-action"),
         pytest.param(
             True,
             "local-block",
@@ -1263,6 +1266,16 @@ async def test_failure_callback_preserves_monitor_blocks(
             if callback in {"enrich", "copy"}:
                 for evaluation in evaluations:
                     evaluation["guardrail_id"] = "canonical-block"
+            elif callback == "rebuild":
+                evaluations[:] = [{**evaluation, "guardrail_id": "canonical-block"} for evaluation in evaluations]
+            elif callback == "json":
+                evaluations[:] = json.loads(json.dumps(evaluations))
+                for evaluation in evaluations:
+                    evaluation["guardrail_id"] = "canonical-block"
+            elif callback == "action":
+                evaluations[:] = deepcopy(evaluations)
+                for evaluation in evaluations:
+                    evaluation["guardrail_status"] = "success"
             elif callback == "replace":
                 evaluations.clear()
                 guardrail.add_standard_logging_guardrail_information_to_request_data(

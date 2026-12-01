@@ -163,6 +163,7 @@ from litellm.exceptions import (
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
+    guardrail_evaluation_identity,
     merged_guardrail_entries,
     observe_guardrail_evaluations,
 )
@@ -2141,7 +2142,9 @@ def note_kept_failure_spend_log(request: Mapping[str, object], payload: Mapping[
         from litellm.proxy.guardrails.usage_tracking import covered_guardrail_actions
 
         try:
-            kept.actions += covered_guardrail_actions(payload, kept.before, recorded_guardrail_information(request))
+            kept.actions += covered_guardrail_actions(
+                payload, kept.before, recorded_guardrail_information(request, include_tuples=True)
+            )
         except (AttributeError, TypeError, ValueError):
             verbose_proxy_logger.warning("Skipped malformed spend-log evaluations for the Guardrails Monitor")
 
@@ -2177,7 +2180,7 @@ async def record_suppressed_failure_guardrail_metrics(
         yield
         return
     recorded: Final = recorded_guardrail_information(request) if request_evaluations is None else request_evaluations
-    recorded_ids: Final = Counter(map(id, recorded))
+    recorded_ids: Final = Counter(map(guardrail_evaluation_identity, recorded))
     try:
         before = guardrail_metric_snapshots(recorded)
     except (AttributeError, TypeError, ValueError):
@@ -2186,7 +2189,7 @@ async def record_suppressed_failure_guardrail_metrics(
     actions: Final = tuple(snapshot.action for snapshot in before) if recorded else _snapshot_guardrail_actions(entries)
     raw_only: Final[list[StandardLoggingGuardrailInformation]] = []  # mutable-ok: consume overlapping occurrences
     for entry in raw:
-        entry_id = id(entry)
+        entry_id = guardrail_evaluation_identity(entry)
         if recorded_ids[entry_id] > 0:
             recorded_ids[entry_id] -= 1
         else:
@@ -2480,7 +2483,9 @@ class _PreCallRun:
         prior: Final = len(recorded_guardrail_information(self.raw_request_snapshot))
         observed: Final = recorded_guardrail_information(snapshot)[prior:]
         if isinstance(failure, ModifyResponseException) and self.call_type == CallTypes.pass_through.value:
-            carried: Final = recorded_guardrail_information(_as_str_mapping(failure.request_data))[prior:]
+            carried: Final = recorded_guardrail_information(_as_str_mapping(failure.request_data), include_tuples=True)[
+                prior:
+            ]
             failure.raw_scan_live_evaluations = tuple(recorded_guardrail_information(live_request))
             self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(
                 carried, merge_guardrail_evaluation_copies(evaluations, observed)

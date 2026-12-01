@@ -70,6 +70,7 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
+    guardrail_evaluation_identity,
     guardrail_request_data_with_streaming,
     observe_guardrail_evaluations,
     without_server_streaming_classification,
@@ -1652,7 +1653,7 @@ def _record_passthrough_guardrail_block(
     observed_evaluations: Sequence[StandardLoggingGuardrailInformation],
 ) -> AbstractAsyncContextManager[None]:
     live_raw_evaluations: Final = error.raw_scan_live_evaluations
-    payload_evaluations: Final = recorded_guardrail_information(payload)
+    payload_evaluations: Final = recorded_guardrail_information(payload, include_tuples=True)
     carried_evaluations: Final = (
         merge_guardrail_evaluation_copies(
             recorded_guardrail_information(post_call_data or {}),
@@ -1662,10 +1663,14 @@ def _record_passthrough_guardrail_block(
         else live_raw_evaluations
     )
     raw_evaluation_ids: Final = (
-        frozenset(map(id, logging_obj.raw_guardrail_evaluations)) if live_raw_evaluations is not None else frozenset()
+        frozenset(map(guardrail_evaluation_identity, logging_obj.raw_guardrail_evaluations))
+        if live_raw_evaluations is not None
+        else frozenset()
     )
     raw_in_failure_payload: Final = tuple(
-        evaluation for evaluation in payload_evaluations if id(evaluation) in raw_evaluation_ids
+        evaluation
+        for evaluation in payload_evaluations
+        if guardrail_evaluation_identity(evaluation) in raw_evaluation_ids
     )
     return record_suppressed_failure_guardrail_metrics(
         {**payload, "litellm_logging_obj": logging_obj},

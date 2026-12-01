@@ -243,6 +243,8 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
         (tmp_path / "reload_logging.py").write_text(
             f"PULSE = {error_log_reload == 'pulse'}\n"
             """
+import json
+
 from fastapi import HTTPException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -267,7 +269,10 @@ class InputFilter(CustomGuardrail):
 class EnableErrorLogs(CustomLogger):
     async def async_post_call_failure_hook(self, request_data, original_exception, **kwargs):
         if "input-filter" in str(original_exception):
-            for evaluation in request_data["metadata"]["standard_logging_guardrail_information"]:
+            evaluations = request_data["metadata"]["standard_logging_guardrail_information"]
+            if not PULSE:
+                evaluations[:] = json.loads(json.dumps(evaluations))
+            for evaluation in evaluations:
                 if evaluation["guardrail_name"] == "input-filter":
                     assert "guardrail_id" not in evaluation
                     evaluation["guardrail_id"] = "canonical-input-filter"

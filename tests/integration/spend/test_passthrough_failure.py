@@ -67,6 +67,8 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
         ("raw-pre-call", 1),
         ("reload-raw-pre-call", 1),
         ("reload-split-raw-pre-call", 2),
+        ("reload-tuple-raw-pre-call", 1),
+        ("reload-annotated-copied-raw-pre-call", 1),
         ("copied-http-pre-call", 1),
         ("copied-http-pre-call-tuple", 1),
         ("copied-raw-pre-call", 1),
@@ -158,6 +160,11 @@ class BlockingGuardrail(CustomGuardrail):
             self.record_block(data)
         if "copied-raw" in data["search"]:
             data = {**data, "metadata": deepcopy(data["metadata"])}
+        evaluations = data["metadata"]["standard_logging_guardrail_information"]
+        if "annotated" in data["search"]:
+            evaluations[-1]["guardrail_response"] = {"annotation": "reviewed"}
+        if "tuple-raw" in data["search"]:
+            data["metadata"]["standard_logging_guardrail_information"] = tuple(evaluations)
         self.raise_passthrough_exception(
             violation_message="Response blocked by policy.",
             request_data=data,

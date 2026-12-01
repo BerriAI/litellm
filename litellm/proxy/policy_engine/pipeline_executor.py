@@ -20,6 +20,7 @@ from litellm.constants import LOGS_GUARDRAIL_INFORMATION_MARKER
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
+    guardrail_evaluation_identity,
     observe_guardrail_evaluations,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
@@ -841,11 +842,29 @@ def merge_guardrail_evaluation_copies(
     original: Sequence[StandardLoggingGuardrailInformation],
     copy: Sequence[StandardLoggingGuardrailInformation],
 ) -> tuple[StandardLoggingGuardrailInformation, ...]:
-    # A copy can repeat evaluations from the original. Preserve their multiplicity.
-    return (
-        *original,
-        *(entry for index, entry in enumerate(copy) if copy[: index + 1].count(entry) > original.count(entry)),
-    )
+    unmatched: Final = dict(enumerate(original))
+    additional: Final[list[StandardLoggingGuardrailInformation]] = []  # mutable-ok: collect unmatched occurrences
+    for entry in copy:
+        identity = guardrail_evaluation_identity(entry)
+        index = next(
+            (i for i, candidate in unmatched.items() if guardrail_evaluation_identity(candidate) == identity),
+            None,
+        )
+        if index is None:
+            index = next(
+                (
+                    i
+                    for i, candidate in unmatched.items()
+                    if (isinstance(identity, int) or isinstance(guardrail_evaluation_identity(candidate), int))
+                    and candidate == entry
+                ),
+                None,
+            )
+        if index is None:
+            additional.append(entry)
+        else:
+            unmatched.pop(index)
+    return (*original, *additional)
 
 
 def _append_guardrail_information(
