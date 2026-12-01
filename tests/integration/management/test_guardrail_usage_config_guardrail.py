@@ -243,19 +243,33 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
         (tmp_path / "reload_logging.py").write_text(
             f"PULSE = {error_log_reload == 'pulse'}\n"
             """
+from fastapi import HTTPException
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
 from litellm.proxy.utils import request_spend_log_flush
 
 
-class EnableErrorLogs(CustomLogger):
-    async def async_pre_call_hook(self, **kwargs):
+class InputFilter(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": True})
+        blocked = data["messages"][0]["content"] == "rejectinput"
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={"blocked": blocked},
+            request_data=data,
+            guardrail_status="guardrail_intervened" if blocked else "success",
+        )
+        if blocked:
+            raise HTTPException(400, detail="input-filter blocked the request")
+        return data
 
+
+class EnableErrorLogs(CustomLogger):
     async def async_post_call_failure_hook(self, request_data, original_exception, **kwargs):
         if "input-filter" in str(original_exception):
             for evaluation in request_data["metadata"]["standard_logging_guardrail_information"]:
                 if evaluation["guardrail_name"] == "input-filter":
+                    assert "guardrail_id" not in evaluation
                     evaluation["guardrail_id"] = "canonical-input-filter"
         if not PULSE or "input-filter" in str(original_exception):
             proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": False})
@@ -271,7 +285,11 @@ logger = EnableErrorLogs()
         {
             "guardrail_name": name,
             "litellm_params": {
-                "guardrail": "litellm_content_filter",
+                "guardrail": (
+                    "reload_logging.InputFilter"
+                    if mode == "pre_call" and error_log_reload is not None
+                    else "litellm_content_filter"
+                ),
                 "mode": mode,
                 "default_on": True,
                 "blocked_words": [{"keyword": keyword, "action": "BLOCK"}],
