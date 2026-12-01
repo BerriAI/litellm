@@ -868,7 +868,7 @@ async fn an_org_override_prices_its_own_private_deployment_and_no_other() {
     let bound_rate = |row: &DeploymentRow| {
         input_rate(
             &prices
-                .model_for(&version, row, &provider, "gpt-4o")
+                .model_for(&version, row, &provider, "gpt-4o", at)
                 .unwrap(),
         )
     };
@@ -1335,7 +1335,12 @@ async fn a_call_without_a_model_group_is_adjusted_at_the_providers_level() {
     // The price lookup the sandbox and search paths use applies the same adjustment.
     let prices = SnapshotPrices::new(handle.clone());
     let looked = prices
-        .model(&version, &ProviderId("openai".to_owned()), "gpt-4o")
+        .model_at(
+            &version,
+            &ProviderId("openai".to_owned()),
+            "gpt-4o",
+            at,
+        )
         .unwrap();
     assert_eq!(total_of(&looked, at, version), base * dec("1.5"));
     assert_eq!(markup.unwrap().margin, dec("0.5"));
@@ -1365,13 +1370,11 @@ async fn the_bound_and_the_settlement_share_one_adjustment_across_a_window_bound
     let admitted_at = end.checked_sub(jiff::SignedDuration::from_secs(1)).unwrap();
     let settled_at = end.checked_add(jiff::SignedDuration::from_secs(1)).unwrap();
     let provider = ProviderId("openai".to_owned());
-    // The bound is taken at admission, pinned at the call's priced instant.
+    // The bound is taken at admission, at the instant the operation records.
     let prices = SnapshotPrices::new(handle.clone());
-    let bound_entry = litellm_ports::provider::with_priced_at(admitted_at, || {
-        prices
-            .model_for(&version, &row, &provider, "gpt-4o")
-            .unwrap()
-    });
+    let bound_entry = prices
+        .model_for(&version, &row, &provider, "gpt-4o", admitted_at)
+        .unwrap();
     let bound = total_of(&bound_entry, admitted_at, version);
     // The settlement resolves at the same pinned instant, not at its own time.
     let settled_pinned = total_of(

@@ -832,3 +832,22 @@ async fn refresh_limit_copies_matches_domain_period_starts() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn admission_records_the_pricing_instant_and_a_replay_reads_it_back() {
+    bounded(async {
+        let l = Ledger::open("billing_pricing_instant", 2).await;
+        let priced_at = Timestamp::from_second(1_800_000_000).unwrap();
+        let mut batch = l.batch(Vec::new(), "0.50");
+        batch.ops[0].priced_at = priced_at;
+        let first = l.repo.admit(batch.clone()).await.unwrap();
+        assert_eq!(first.ops[0].priced_at, Some(priced_at));
+        assert_eq!(first.ops[0].pricing_instant(), priced_at);
+        // A replay carries a different instant in its batch, and reads the recorded one.
+        batch.ops[0].priced_at = Timestamp::from_second(1_900_000_000).unwrap();
+        let again = l.repo.admit(batch).await.unwrap();
+        assert!(again.ops[0].replayed);
+        assert_eq!(again.ops[0].priced_at, Some(priced_at));
+    })
+    .await;
+}

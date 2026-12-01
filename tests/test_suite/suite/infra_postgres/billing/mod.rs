@@ -215,6 +215,7 @@ impl Ledger {
         charge: ChargePolicy,
     ) -> OperationSpec {
         OperationSpec {
+ priced_at: jiff::Timestamp::UNIX_EPOCH,
             key: OperationKey {
                 request_id: request,
                 attempt_index: attempt,

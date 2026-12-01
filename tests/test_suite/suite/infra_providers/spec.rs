@@ -736,6 +736,7 @@ fn frozen(f: Frozen) -> FrozenRequest {
         FrozenBody::Chat(req)
     });
     FrozenRequest {
+ priced_at: jiff::Timestamp::UNIX_EPOCH,
         body,
         raw: Bytes::new(),
         input_tokens: f.input_tokens,
