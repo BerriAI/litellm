@@ -52,7 +52,14 @@ use serde_json::Value;
 use url::Url;
 
 pub const PROVIDER_ID: &str = "anthropic";
-pub const API_VERSION: &str = "2023-06-01";
+/// The `anthropic-version` a deployment without an `anthropic_version` parameter sends.
+pub const DEFAULT_API_VERSION: &str = "2023-06-01";
+/// Deployment parameter: the `anthropic-version` the deployment sends, `YYYY-MM-DD`. It is never
+/// taken from a client header.
+pub const PARAM_ANTHROPIC_VERSION: &str = "anthropic_version";
+/// The first dated `anthropic-version` that removed `temperature`, `top_p` and `top_k`.
+const FIRST_VERSION_WITHOUT_SAMPLING: &str = "2026-10-21";
+const SAMPLING_PARAMS: [&str; 3] = ["temperature", "top_p", "top_k"];
 /// Largest non-streaming response body read.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Largest error body read for classification.
@@ -315,7 +322,8 @@ impl AnthropicAdapter {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
         headers.insert(
             HeaderName::from_static(VERSION_HEADER),
-            HeaderValue::from_static(API_VERSION),
+            HeaderValue::from_str(api_version(attempt.deployment)?)
+                .map_err(|_| refused(UpstreamErrorClass::Server))?,
         );
         let requested = requested_betas(attempt);
         if let Some(betas) = self.deps.betas.header(&requested) {
@@ -426,17 +434,58 @@ impl Provider for AnthropicAdapter {
     }
 }
 
-/// The matrix of the protocol the deployment names, Messages by default.
+/// Whether `version` is a `YYYY-MM-DD` date, the only shape the API versions take.
+fn is_dated_version(version: &str) -> bool {
+    let bytes = version.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+        && matches!(version[5..7].parse::<u8>(), Ok(1..=12))
+        && matches!(version[8..10].parse::<u8>(), Ok(1..=31))
+}
+
+/// The `anthropic-version` the deployment sends: its `anthropic_version` parameter, else the
+/// default. A value that is not a date is a misconfiguration and is refused before anything is
+/// sent; a client header never reaches this value.
+pub(crate) fn api_version<'a>(d: &DeploymentView<'a>) -> Result<&'a str, UpstreamError> {
+    let Some(version) = d.provider_params.get(PARAM_ANTHROPIC_VERSION) else {
+        return Ok(DEFAULT_API_VERSION);
+    };
+    if !is_dated_version(version) {
+        tracing::error!(deployment = %d.row.id, "anthropic_version_invalid");
+        return Err(refused(UpstreamErrorClass::Server));
+    }
+    Ok(version)
+}
+
+/// Whether the deployment's version is one that removed the sampling parameters. An invalid
+/// version removes nothing here; the call itself is refused by `api_version`.
+fn removes_sampling_params(d: &DeploymentView<'_>) -> bool {
+    api_version(d).is_ok_and(|version| version >= FIRST_VERSION_WITHOUT_SAMPLING)
+}
+
+/// The matrix of the protocol the deployment names, Messages by default. A version that removed
+/// the sampling parameters takes them out, so the deployment's `unsupported_params` policy drops
+/// or refuses them before any upstream call.
 fn param_matrix(d: &DeploymentView<'_>) -> ParamMatrix {
-    if d.row.protocol.as_deref() == Some("chat") {
-        return chat::matrix();
+    let mut matrix = if d.row.protocol.as_deref() == Some("chat") {
+        chat::matrix()
+    } else {
+        ParamMatrix {
+            supported: messages_wire::Request::KNOWN_FIELDS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+        }
+    };
+    if removes_sampling_params(d) {
+        for name in SAMPLING_PARAMS {
+            matrix.supported.remove(name);
+        }
     }
-    ParamMatrix {
-        supported: messages_wire::Request::KNOWN_FIELDS
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect(),
-    }
+    matrix
 }
 
 /// The output cap a Chat call without one is sent.

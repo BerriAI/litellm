@@ -27,8 +27,6 @@ use litellm_protocol::skills;
 use url::Url;
 
 const VERSION_HEADER: &str = "anthropic-version";
-const VERSION_PARAM: &str = "anthropic_version";
-const DEFAULT_VERSION: &str = "2023-06-01";
 const FILE_FIELDS: [&str; 2] = ["files[]", "files"];
 const UPLOAD_FIELD: &str = "files[]";
 const COLLECTION: &str = "skills";
@@ -95,10 +93,7 @@ impl SkillsAdapter {
             .extend(path);
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let version = d
-            .provider_params
-            .get(VERSION_PARAM)
-            .map_or(DEFAULT_VERSION, String::as_str);
+        let version = crate::api_version(d)?;
         headers.insert(
             HeaderName::from_static(VERSION_HEADER),
             HeaderValue::from_str(version).map_err(|_| refused(UpstreamErrorClass::Server))?,
