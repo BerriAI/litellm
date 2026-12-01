@@ -79,6 +79,71 @@ class TestVolcengineResponsesAPITransformation:
         assert "unsupported_custom_param" not in request["extra_body"]
         assert request["extra_body"]["temperature"] == 0.3
 
+    def test_compaction_input_item_dropped_before_send(self):
+        """Codex remote compaction replays a ``compaction`` history item, which Volcengine's
+        Responses input has no variant for and rejects with 400 "unknown type: compaction"."""
+        config = VolcEngineResponsesAPIConfig()
+        replay = [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "gAAAAA_reasoning"},
+            {
+                "type": "compaction",
+                "id": "cmp_009fce9749f27370016b0ce0a6351087d087d4b0410109c027",
+                "encrypted_content": "gAAAAABrDOC_krBN-IETXisswoTv9Vq9Z2nmxboaIRo6PtkXHc2MHkeRi9Zmhc6rZ969sDW2aF",
+            },
+            {"type": "message", "role": "assistant", "content": "ok"},
+            {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "{}"},
+            {"type": "custom_tool_call_output", "call_id": "c1", "output": "done"},
+        ]
+
+        request = config.transform_responses_api_request(
+            model="volcengine/demo-model",
+            input=replay,
+            response_api_optional_request_params={"stream": True},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert [item["type"] for item in request["input"]] == [
+            "message",
+            "reasoning",
+            "message",
+            "custom_tool_call",
+            "custom_tool_call_output",
+        ]
+        assert request["input"][1] == replay[1]
+
+    def test_input_without_rejected_items_is_passed_through(self):
+        """Turns with no compaction item are the overwhelming majority and must survive intact."""
+        config = VolcEngineResponsesAPIConfig()
+        replay = [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "message", "role": "assistant", "content": "hello"},
+        ]
+
+        request = config.transform_responses_api_request(
+            model="volcengine/demo-model",
+            input=replay,
+            response_api_optional_request_params={"stream": True},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert request["input"] == replay
+
+    def test_string_input_is_not_rewritten(self):
+        config = VolcEngineResponsesAPIConfig()
+
+        request = config.transform_responses_api_request(
+            model="volcengine/demo-model",
+            input="hi",
+            response_api_optional_request_params={"stream": True},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert request["input"] == "hi"
+
     def test_get_complete_url_variants(self):
         """Ensure Volcengine endpoint construction handles different bases."""
         config = VolcEngineResponsesAPIConfig()
