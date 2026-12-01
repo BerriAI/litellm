@@ -624,16 +624,38 @@ where
         consume: bool,
     ) -> Result<(FlowRecord, Duration), OAuthError> {
         let key = Self::key(handle);
-        let sealed = if consume {
-            self.flows.take(FlowKind::OAuthFlow, &key).await
-        } else {
-            self.flows.peek(FlowKind::OAuthFlow, &key).await
+        let ended = || OAuthError::access_denied("the authorization flow has ended");
+        let sealed = self
+            .flows
+            .peek(FlowKind::OAuthFlow, &key)
+            .await
+            .map_err(|_| OAuthError::unavailable())?
+            .ok_or_else(ended)?;
+        let seen = self.read_flow(&key, &sealed, user)?;
+        if !consume {
+            return Ok(seen);
         }
-        .map_err(|_| OAuthError::unavailable())?
-        .ok_or_else(|| OAuthError::access_denied("the authorization flow has ended"))?;
+        // Only the owner burns the flow: another user's attempt was refused above and left it. The
+        // taken value is read again, so the flow that is consumed is the one that was checked.
+        let taken = self
+            .flows
+            .take(FlowKind::OAuthFlow, &key)
+            .await
+            .map_err(|_| OAuthError::unavailable())?
+            .ok_or_else(ended)?;
+        self.read_flow(&key, &taken, user)
+    }
+
+    /// The flow a sealed value holds, if it belongs to `user` and has not outlived its time to live.
+    fn read_flow(
+        &self,
+        key: &str,
+        sealed: &[u8],
+        user: UserId,
+    ) -> Result<(FlowRecord, Duration), OAuthError> {
         let plain = self
             .sealer
-            .open(&Self::aad(&key), &sealed)?
+            .open(&Self::aad(key), sealed)?
             .ok_or_else(|| OAuthError::access_denied("the authorization flow has ended"))?;
         let record: FlowRecord = serde_json::from_slice(&plain)
             .map_err(|_| OAuthError::access_denied("the authorization flow has ended"))?;

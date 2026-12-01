@@ -612,6 +612,12 @@ impl StreamGuard {
         if text.delta.is_empty() {
             return Ok(vec![self.carrier(text.index, &out)?, chunk]);
         }
+        // A pipeline holds the whole text until its verdict: no frame of the held text goes out
+        // before it, not even an empty one, so a refusal at the verdict can still be a status. The
+        // text is released later through the lane's template.
+        if self.pipeline && out.is_empty() && !text.finished {
+            return Ok(Vec::new());
+        }
         let rewritten = self
             .view
             .rewrite_chunk(&chunk, &out)

@@ -647,7 +647,7 @@ async fn project_deleted(rig: &AdminRig, project: ProjectId) -> bool {
 }
 
 #[tokio::test]
-async fn project_delete_is_for_platform_and_org_admins_and_refused_while_keys_are_live() {
+async fn project_delete_is_for_platform_and_org_admins_and_refused_while_active_keys_remain() {
     let rig = AdminRig::new("tenancy_http_project_delete").await;
     let base = &rig.base;
     let new_project = |name: &str| {

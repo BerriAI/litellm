@@ -879,3 +879,27 @@ async fn a_signed_in_user_of_another_organization_cannot_tell_a_private_name_fro
         Ok(AuthorizeStep::Flow { .. })
     ));
 }
+
+#[tokio::test]
+async fn two_concurrent_completions_by_the_owner_complete_the_flow_once() {
+    let rig = rig();
+    let client = register(&rig).await;
+    let alice = UserId::new(Ulid::new());
+    let AuthorizeStep::Flow { handle } = rig
+        .authorize
+        .start(request(&client), Some(alice))
+        .await
+        .unwrap()
+    else {
+        panic!("flow");
+    };
+    let (first, second) = tokio::join!(
+        rig.authorize.complete(&handle, alice, None),
+        rig.authorize.complete(&handle, alice, None)
+    );
+    assert_eq!(
+        usize::from(first.is_ok()) + usize::from(second.is_ok()),
+        1,
+        "exactly one of two concurrent completions issues a code"
+    );
+}

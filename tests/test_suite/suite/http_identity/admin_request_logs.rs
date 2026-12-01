@@ -892,15 +892,15 @@ async fn the_errors_report_ranks_deployments_by_their_failures() {
     let today = jiff::Timestamp::now()
         .to_zoned(jiff::tz::TimeZone::UTC)
         .date();
-    let report = body_json(
-        admin
-            .get(&format!(
-                "/admin/v1/analytics/errors?from={today}&to={today}"
-            ))
-            .send(&rig.app)
-            .await,
-    )
-    .await;
+    let reply = admin
+        .get(&format!(
+            "/admin/v1/analytics/errors?from={today}&to={today}"
+        ))
+        .send(&rig.app)
+        .await;
+    let status = reply.status();
+    let report = body_json(reply).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
     let ranked: Vec<(String, i64)> = report["top_deployments"]["items"]
         .as_array()
         .unwrap()

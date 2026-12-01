@@ -1149,7 +1149,7 @@ async fn pipeline_stage_ends_a_stream_with_a_tool_call_instead_of_letting_it_pas
     assert_eq!(blocked.reason, PIPELINE_TOOL_REASON);
     assert!(
         !abort.emitted,
-        "nothing was sent, so the request can still fail with a status"
+        "nothing was sent, so the request can still fail with a status; the first push handed over {held:?}"
     );
     assert_eq!(blocker.calls.load(Ordering::SeqCst), 0);
 }

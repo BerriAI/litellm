@@ -5,7 +5,6 @@ use litellm_util::redaction::{REDACTED, SecretRedactor};
 use super::outcome::Outcome;
 use super::record::{MAX_ERROR_MESSAGE_BYTES, truncate_text};
 use super::retention::{BodyMode, RetentionPolicy, compile_pattern};
-use crate::controls::is_never_forwarded;
 
 /// What a guardrail did to the content of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,16 +58,14 @@ const STORED_HEADERS: [&str; 4] = [
 ];
 const STRIPPED_HEADERS: [&str; 3] = ["authorization", "x-api-key", "cookie"];
 
-/// The request headers that may be kept: an allowlist, then everything that carries a
-/// credential or that the gateway never forwards is removed again.
+/// The request headers that may be kept: an allowlist, then the headers that carry a
+/// credential are removed again.
 pub fn stored_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
         .filter(|(name, _)| {
             let lower = name.to_ascii_lowercase();
-            STORED_HEADERS.contains(&lower.as_str())
-                && !STRIPPED_HEADERS.contains(&lower.as_str())
-                && !is_never_forwarded(&lower)
+            STORED_HEADERS.contains(&lower.as_str()) && !STRIPPED_HEADERS.contains(&lower.as_str())
         })
         .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
         .collect()

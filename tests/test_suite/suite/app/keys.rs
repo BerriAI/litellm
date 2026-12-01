@@ -371,7 +371,7 @@ async fn create_returns_plaintext_once_and_persists_only_hash() {
         assert_eq!(row.scopes, vec!["inference".to_owned()]);
 
         let idem = sqlx::query!(
-            "SELECT principal_id, completed, resource_id, response IS NULL AS \"empty!\"
+            "SELECT principal_id, completed, resource_id, COALESCE(response->'body' = 'null'::jsonb, true) AS \"empty!\"
                FROM idempotency_keys"
         )
         .fetch_one(&fx.h.pool)
@@ -380,7 +380,7 @@ async fn create_returns_plaintext_once_and_persists_only_hash() {
         assert_eq!(idem.principal_id, format!("user:{}", fx.owner));
         assert!(idem.completed);
         assert_eq!(idem.resource_id, Some(issued.key.to_string()));
-        assert!(idem.empty);
+        assert!(idem.empty, "the record keeps the status only: the plaintext key is in no stored body");
 
         let kinds = sqlx::query_scalar!(
             "SELECT kind FROM event_outbox

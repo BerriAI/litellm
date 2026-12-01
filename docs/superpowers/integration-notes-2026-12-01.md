@@ -220,3 +220,26 @@ Single phase or pinned, no change (decided from the code):
   `:632`, bounds under them (`:650`) and settles from the same `Frozen` (`attempt.rs:1136`, anchor
   `f.frozen.priced_at`). A turn is one admission and one settlement; no turn reads a later snapshot,
   and the permit release at `ws_responses.rs:477-494` settles with no items, so nothing is priced.
+
+## Full suite run 1 (9892 passed, 246 failed): classification and fixes
+
+- 217 `StaleServerBinary` and the pdf worker: the binaries were not rebuilt before the tests. The
+  checkpoint script now builds litellm-server, litellm-sandbox-runner and litellm-infra-documents
+  (with litellm-pdf-worker) before every test run.
+- Code defects: the OAuth flow was consumed before its owner was checked (another user's attempt
+  burned it); it now peeks and checks the owner, and only the owner takes it, with the atomic
+  `take` (a Lua GET+DEL) unchanged; a test pins that two concurrent owner completions issue one code.
+  `stored_headers` dropped the allowlisted `content-type` because it reused the upstream
+  forwarding floor; it now has its own allowlist and strip list, and `controls::is_never_forwarded`
+  is untouched. A held `post_call` pipeline text no longer sends an empty skeleton frame before its verdict.
+- Test defects and stale expectations: `/me` features map scanned for the word secret (names of
+  licensed features, not values); the personal rights of a user without a role (design 8.11); an
+  unlicensed create is refused by design (scim); the unset request-logging default keeps no bodies;
+  the idempotency record keeps the status and a null body; the schema seeds override revision 0;
+  `plugins` has created_at, updated_at, version; AgentCore refuses a bearer header credential;
+  the console build has bare `startsWith('https://')` guards; strict scan (console harness env
+  allowlist entry, a test name ending in `_live`); replay gate (the `+` row of 7.3.8 is the generic
+  adapter, not a sample provider; `dist_dir` wipes its directory per call).
+- Floor of the parity section test: `sections.len() >= 25`. The A.3/A.4 headings give 25 sections
+  (23 A.3 tokens, the A.4 lead and A.4.1) on feature/p12-replay too, so the earlier `> 25` could
+  never hold; the floor only guards against a parser that finds too few.

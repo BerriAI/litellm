@@ -581,6 +581,13 @@ async fn agentcore_refuses_a_runtime_that_is_not_an_official_arn_and_a_short_ses
     assert!(server.requests().is_empty());
 }
 
+/// A credential the bridge accepts: the runtime request is signed by the gateway.
+fn signed() -> BridgeCredential {
+    BridgeCredential::AwsSigV4(Arc::new(Signer {
+        signed: AtomicUsize::new(0),
+    }) as Arc<dyn AwsCredentials>)
+}
+
 #[tokio::test]
 async fn agentcore_reads_an_error_answer_as_the_agents_failure() {
     let server = RecordingServer::start().await.unwrap();
@@ -591,7 +598,7 @@ async fn agentcore_reads_an_error_answer_as_the_agents_failure() {
     let bridge = AgentCoreBridge::new(client()).with_base(Url::parse(&server.base_url()).unwrap());
     let reply = ask(
         &bridge,
-        &backend(&server, bearer()),
+        &backend(&server, signed()),
         &json!({"runtime_arn": ARN}),
         None,
     )
