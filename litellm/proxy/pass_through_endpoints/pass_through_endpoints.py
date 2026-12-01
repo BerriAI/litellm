@@ -1641,7 +1641,7 @@ def _observed_failure_evaluations(
 ) -> tuple[StandardLoggingGuardrailInformation, ...] | None:
     if not observed:
         return None
-    return merge_guardrail_evaluation_copies(observed, recorded_guardrail_information(request))
+    return merge_guardrail_evaluation_copies(observed, recorded_guardrail_information(request, include_tuples=True))
 
 
 async def _queue_passthrough_guardrail_block(

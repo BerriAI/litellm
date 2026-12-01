@@ -827,10 +827,14 @@ def _restore_request_guardrails(
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
 
 
-def recorded_guardrail_information(source: Mapping[str, object]) -> Sequence[StandardLoggingGuardrailInformation]:
+def recorded_guardrail_information(
+    source: Mapping[str, object], *, include_tuples: bool = False
+) -> Sequence[StandardLoggingGuardrailInformation]:
     bucket: Final = source.get(get_metadata_variable_name_from_kwargs(source))
     recorded: Final = bucket.get(_GUARDRAIL_INFORMATION_KEY) if isinstance(bucket, dict) else None
-    return recorded if isinstance(recorded, (list, tuple)) else ()
+    if isinstance(recorded, list) or (include_tuples and isinstance(recorded, tuple)):
+        return recorded
+    return ()
 
 
 def merge_guardrail_evaluation_copies(

@@ -436,9 +436,13 @@ def test_guardrail_rejections_before_provider_routing_count_without_failure_logs
         assert upstream.drain() == ()
 
 
-@pytest.mark.parametrize("run_in_parallel", [False, True], ids=["sequential", "parallel"])
+@pytest.mark.parametrize(
+    ("run_in_parallel", "policy_pipeline"),
+    [(False, False), (True, False), (False, True)],
+    ids=["sequential", "parallel", "policy-pipeline-tuple"],
+)
 def test_raw_request_guardrail_does_not_change_request_spend(
-    gateway: Gateway, tmp_path: Path, run_in_parallel: bool
+    gateway: Gateway, tmp_path: Path, run_in_parallel: bool, policy_pipeline: bool
 ) -> None:
     (tmp_path / "priced_filter.py").write_text(
         """
@@ -456,6 +460,10 @@ class PricedFilter(CustomGuardrail):
             guardrail_status="guardrail_intervened" if blocked else "success",
             tracing_detail={"guardrail_cost": 0.25},
         )
+        if data["messages"][0]["content"] == "pipeline request":
+            metadata = data["metadata"]
+            key = "standard_logging_guardrail_information"
+            metadata[key] = tuple(metadata[key])
         if blocked:
             raise HTTPException(status_code=400, detail="held for review")
         return data
@@ -500,14 +508,23 @@ class PricedFilter(CustomGuardrail):
                     "mode": "pre_call",
                     "scan_raw_request": True,
                     "run_in_parallel": run_in_parallel,
-                    "default_on": True,
+                    "default_on": not policy_pipeline,
                 },
             }
         ]
+        if policy_pipeline:
+            config["policies"] = {
+                "priced-policy": {
+                    "guardrails": {"add": ["priced-raw-filter"]},
+                    "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "priced-raw-filter"}]},
+                }
+            }
+            config["policy_attachments"] = [{"policy": "priced-policy", "models": [model]}]
         path: Final = tmp_path / "priced-raw-filter.yaml"
         path.write_text(yaml.safe_dump(config))
         with owned_proxy(gateway, tmp_path, {}, config=path, state=OwnedState.PRIVATE) as proxy:
-            for prompt, expected_status in (("routine request", 200), ("hold for review", 400)):
+            allowed_prompt: Final = "pipeline request" if policy_pipeline else "routine request"
+            for prompt, expected_status in ((allowed_prompt, 200), ("hold for review", 400)):
                 result: Final = proxy.request(
                     "POST",
                     "/v1/chat/completions",
