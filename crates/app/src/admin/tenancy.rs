@@ -52,7 +52,7 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         evaluation.effective_license.map(|_| evaluation.limits)
     }
 
-    fn limit_context(&self, point: LimitPoint) -> LimitContext {
+    pub(super) fn limit_context(&self, point: LimitPoint) -> LimitContext {
         let evaluation = self.license.load();
         LimitContext {
             point,
@@ -118,25 +118,7 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
     /// provisioning arrives with SSO/SCIM in P6), and a platform role must be within the
     /// actor's ceiling.
     pub async fn create_user(&self, actor: &Actor, u: NewUser) -> Result<UserId, TenancyError> {
-        if !u.email.contains('@') {
-            return Err(TenancyError::Validation(
-                "email must contain `@`".to_owned(),
-            ));
-        }
-        let target = Target::default();
-        permit(actor, AdminResource::Users, &target)?;
-        if let Some(role) = u.platform_role {
-            if !matches!(
-                role,
-                Role::PlatformAdmin | Role::PlatformViewer | Role::BillingAdmin
-            ) {
-                return Err(TenancyError::Validation(format!(
-                    "`{}` is not a platform role",
-                    role.name()
-                )));
-            }
-            ceiling(actor, role, &target)?;
-        }
+        check_new_user(actor, &u)?;
         let id = UserId::new(self.ids.ulid());
         self.repo
             .create_user(
@@ -345,6 +327,36 @@ pub(crate) fn audit_entry(actor: &Actor, id: EventId) -> AuditEntry {
     }
 }
 
+/// What creating `u` needs of `actor`: a well-formed email, platform-wide `users:write`, and a
+/// platform role within the actor's ceiling.
+pub(super) fn check_new_user(actor: &Actor, u: &NewUser) -> Result<(), TenancyError> {
+    if !u.email.contains('@') {
+        return Err(TenancyError::Validation(
+            "email must contain `@`".to_owned(),
+        ));
+    }
+    let target = Target::default();
+    permit(actor, AdminResource::Users, &target)?;
+    if let Some(role) = u.platform_role {
+        check_platform_role(actor, role)?;
+    }
+    Ok(())
+}
+
+/// `role` is a platform role and within the actor's ceiling.
+pub(super) fn check_platform_role(actor: &Actor, role: Role) -> Result<(), TenancyError> {
+    if !matches!(
+        role,
+        Role::PlatformAdmin | Role::PlatformViewer | Role::BillingAdmin
+    ) {
+        return Err(TenancyError::Validation(format!(
+            "`{}` is not a platform role",
+            role.name()
+        )));
+    }
+    ceiling(actor, role, &Target::default())
+}
+
 pub(super) fn permit(
     actor: &Actor,
     resource: AdminResource,
@@ -385,7 +397,7 @@ fn permit_group(
     }
 }
 
-fn ceiling(actor: &Actor, role: Role, target: &Target) -> Result<(), TenancyError> {
+pub(super) fn ceiling(actor: &Actor, role: Role, target: &Target) -> Result<(), TenancyError> {
     if role_ceiling_allows(&actor.subject.grants, role, target) {
         Ok(())
     } else {
@@ -395,7 +407,7 @@ fn ceiling(actor: &Actor, role: Role, target: &Target) -> Result<(), TenancyErro
 
 /// The user behind the actor (`created_by_user_id` columns); a key without an owner user
 /// cannot create user-attributed rows.
-fn acting_user(actor: &Actor) -> Result<UserId, TenancyError> {
+pub(super) fn acting_user(actor: &Actor) -> Result<UserId, TenancyError> {
     match actor.subject.caller {
         Caller::Session { user }
         | Caller::Key {
@@ -423,7 +435,7 @@ fn session_user(actor: &Actor) -> Result<UserId, TenancyError> {
     }
 }
 
-fn require_name(what: &str, name: &str) -> Result<(), TenancyError> {
+pub(super) fn require_name(what: &str, name: &str) -> Result<(), TenancyError> {
     if name.trim().is_empty() {
         Err(TenancyError::Validation(format!("{what} is empty")))
     } else {
@@ -469,7 +481,7 @@ fn validate_object_lists(
     Ok(())
 }
 
-fn validate_policy(policy: Option<&LimitPolicy>) -> Result<(), TenancyError> {
+pub(super) fn validate_policy(policy: Option<&LimitPolicy>) -> Result<(), TenancyError> {
     policy
         .map(LimitPolicy::validate)
         .transpose()

@@ -235,7 +235,7 @@ async fn lookup(
                   k.key_hash AS "key_hash!", k.state,
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_prompts, k.allowed_search_tools, k.policies,
                   k.name AS "key_name?", k.allowed_tags, k.default_tags,
-                  k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
+                  k.end_user_sources, k.priority_class, COALESCE(r.limit_policy, rt.policy) AS limit_policy, r.limit_version,
                   r.logging_policy,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
                   k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?",
@@ -249,6 +249,7 @@ async fn lookup(
                   sa.status AS "sa_status?"
              FROM api_keys k
              JOIN api_keys r ON r.id = k.lineage_root_id
+             LEFT JOIN limit_policy_templates rt ON rt.id = r.limit_template_id AND rt.deleted_at IS NULL
              JOIN organizations o ON o.id = k.org_id
              JOIN teams t ON t.id = k.team_id
              LEFT JOIN projects p ON p.id = k.project_id
@@ -270,7 +271,7 @@ async fn lookup_id(
                   k.key_hash AS "key_hash!", k.state,
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_prompts, k.allowed_search_tools, k.policies,
                   k.name AS "key_name?", k.allowed_tags, k.default_tags,
-                  k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
+                  k.end_user_sources, k.priority_class, COALESCE(r.limit_policy, rt.policy) AS limit_policy, r.limit_version,
                   r.logging_policy,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
                   k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?",
@@ -284,6 +285,7 @@ async fn lookup_id(
                   sa.status AS "sa_status?"
              FROM api_keys k
              JOIN api_keys r ON r.id = k.lineage_root_id
+             LEFT JOIN limit_policy_templates rt ON rt.id = r.limit_template_id AND rt.deleted_at IS NULL
              JOIN organizations o ON o.id = k.org_id
              JOIN teams t ON t.id = k.team_id
              LEFT JOIN projects p ON p.id = k.project_id
