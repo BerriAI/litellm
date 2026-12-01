@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 /// deployment. Which model a wildcard's pattern routed a name to and the limits a background
 /// refresh discovered are not known here, so those two answer nothing, and the group-info reads
 /// are never made by this merge.
-pub(super) struct NativeModelInfoHost<'a> {
+pub(super) struct RustModelInfoHost<'a> {
     pub(super) catalog: &'a Catalog,
     pub(super) deployment: &'a Deployment,
 }
@@ -19,7 +19,7 @@ fn unmapped(model: &str) -> Error {
     }
 }
 
-impl NativeModelInfoHost<'_> {
+impl RustModelInfoHost<'_> {
     /// `get_model_info(model=...)` over the names it tries, with whether a generalization rule
     /// made the row. The deployment's own model always has a row, since Python's router registers
     /// it into the cost map when it adds the deployment, and that row holds no window of its own.
@@ -48,7 +48,7 @@ impl NativeModelInfoHost<'_> {
     }
 }
 
-impl RegistryHost for NativeModelInfoHost<'_> {
+impl RegistryHost for RustModelInfoHost<'_> {
     async fn model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
         Ok(match lookup {
             ModelInfoLookup::ModelInfo {
@@ -77,11 +77,6 @@ impl RegistryHost for NativeModelInfoHost<'_> {
                 json!([resolved.model, resolved.custom_llm_provider])
             }
             ModelInfoLookup::UserModelInfo => Value::Object(self.deployment.model_info.raw.clone()),
-            ModelInfoLookup::BedrockBase { model_id } => Value::String(model_id.clone()),
-            ModelInfoLookup::Log { level, message } => {
-                tracing::debug!(target: "litellm::router", ?level, message, "model info");
-                Value::Null
-            }
             ModelInfoLookup::PatternModels { .. }
             | ModelInfoLookup::Discovered { .. }
             | ModelInfoLookup::GroupParams { .. }

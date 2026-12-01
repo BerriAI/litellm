@@ -12,13 +12,13 @@ use litellm_secrets::source::SecretSource;
 use pyo3::prelude::*;
 
 use super::{
-    NativeCall,
+    RustCall,
     inference::{InferenceHost, InferenceRoute, run_inference},
 };
 
 fn run_chat_completions(
     py: Python<'_>,
-    call: NativeCall<'_>,
+    call: RustCall<'_>,
     asynchronous: bool,
 ) -> PyResult<Py<PyAny>> {
     let host = InferenceHost::new(
@@ -34,12 +34,12 @@ fn run_chat_completions(
 }
 
 #[pyfunction]
-pub(crate) fn completion(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
+pub(crate) fn completion(py: Python<'_>, call: RustCall<'_>) -> PyResult<Py<PyAny>> {
     run_chat_completions(py, call, false)
 }
 
 #[pyfunction]
-pub(crate) fn acompletion(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
+pub(crate) fn acompletion(py: Python<'_>, call: RustCall<'_>) -> PyResult<Py<PyAny>> {
     run_chat_completions(py, call, true)
 }
 

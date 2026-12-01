@@ -201,11 +201,11 @@ async fn the_deadline_flush_runs_under_the_tag_given_when_its_first_op_is_declar
     let deployment = RedisDeployment::start(topology).await.unwrap();
     let (client, tags) = connect_tagged(&deployment);
     let caller = Arc::new(Mutex::new("the request before it has a span"));
-    let asked = caller.clone();
+    let tag_source = caller.clone();
     let request = RequestRedis::hosted(
         Handle::current(),
         Duration::from_millis(100),
-        Arc::new(move || Some(Arc::new(*asked.lock().unwrap()) as CallTag)),
+        Arc::new(move || Some(Arc::new(*tag_source.lock().unwrap()) as CallTag)),
         PostCallDrain::default(),
     );
     *caller.lock().unwrap() = "post_call_redis_batch";

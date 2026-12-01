@@ -170,7 +170,7 @@ impl RedisClient {
 
     /// `PUBLISH`es every payload on `channel`, sent as given, without the namespace: one alone and
     /// several as one pipeline. The circuit breaker neither refuses nor counts a publish, like the
-    /// redis-py pub/sub client main published through, so one goes out the moment Redis is back.
+    /// redis-py pub/sub client Python published through, so one goes out the moment Redis is back.
     pub async fn publish(&self, channel: &str, payloads: &[Vec<u8>]) -> Result<(), Error> {
         let operation = match payloads {
             [] => return Ok(()),
@@ -331,13 +331,13 @@ fn settle(admission: Option<Admission>, error: Option<&Error>) {
             admission.failed(Failure::Timeout, Instant::now())
         }
         Some(Error::Transport(_)) => admission.failed(Failure::Hard, Instant::now()),
-        Some(Error::Server(error)) if proves_redis_answers(error) => admission.succeeded(),
+        Some(Error::Server(error)) if proves_redis_responds(error) => admission.succeeded(),
         Some(Error::Server(_) | Error::Decode(_) | Error::BreakerOpen) => drop(admission),
     }
 }
 
 // A replica refusing a write is the old primary mid-failover, which must not reset a run of failures
-fn proves_redis_answers(error: &RedisError) -> bool {
+fn proves_redis_responds(error: &RedisError) -> bool {
     !matches!(
         error.kind(),
         ErrorKind::InvalidClientConfig | ErrorKind::Server(ServerErrorKind::ReadOnly)

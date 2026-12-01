@@ -1,5 +1,4 @@
 import asyncio
-import logging
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import nullcontext
@@ -7,7 +6,6 @@ from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import count
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # a future a host coroutine yields is untyped
 
 from fastapi import HTTPException
@@ -82,19 +80,14 @@ from litellm.types.utils import PriorityReservationSettings, Usage
 
 if TYPE_CHECKING:
     from litellm.integrations.prometheus import PrometheusLogger
-    from litellm.rust_bridge._native import NativeModelCapacity, NativeModelCapacityState, NativeRequestRedis
+    from litellm.rust_bridge._rust import ModelCapacity, ModelCapacityState, RequestRedis
 
-UNLICENSED_PRIORITY_MESSAGE: Final = (
-    "PREMIUM FEATURE: Reserving tpm/rpm by priority is a premium feature. Please add a 'LITELLM_LICENSE' to your "
-    ".env to enable this.\nGet a license: https://docs.litellm.ai/docs/enterprise."
-)
 _METADATA_BUCKETS: Final = ("metadata", "litellm_metadata")
 _TRACES: Final = frozenset({"untraced", "attempt", "key"})
 RATE_LIMIT_KIND: Final = "model_capacity_rate_limit"
 RERAISE_KIND: Final = "model_capacity_reraise"
 _TOKENS: Final = count(1)
 MediaModelResolver = Callable[[str, str | None], tuple[str, ...]]
-_LOG_LEVELS: Final = MappingProxyType({"error": logging.ERROR, "warning": logging.WARNING, "info": logging.INFO})
 _TARGETED_HOOKS: Final = frozenset({Hook.pre_call, Hook.post_call_success, Hook.post_call_failure})
 _SETTLING_HOOKS: Final = frozenset({Hook.post_call_failure.value, Hook.attempt_ended.value})
 
@@ -107,7 +100,7 @@ class LiveRequest:
     stash: RequestRateLimiterStash | None = None
     response: object = None
     kwargs: Mapping[str, object] | None = None
-    state: "NativeModelCapacityState | None" = None
+    state: "ModelCapacityState | None" = None
     raised: dict[int, BaseException] = field(default_factory=dict)  # mutable-ok: exceptions the seam re-raises
     suspended: dict[int, "_Suspended"] = field(default_factory=dict)  # mutable-ok: host calls Rust resumes
 
@@ -288,9 +281,9 @@ _PAIRS: Final = TypeAdapter(tuple[tuple[str, object], ...])
 
 
 def _registry_unavailable(error: Exception) -> bool:
-    from litellm.rust_bridge._native import NativeRedisStoreError
+    from litellm.rust_bridge._rust import RedisStoreError
 
-    if isinstance(error, RedisCircuitBreakerOpenError | ValidationError | NativeRedisStoreError):
+    if isinstance(error, RedisCircuitBreakerOpenError | ValidationError | RedisStoreError):
         return True
     try:
         from redis.exceptions import RedisError
@@ -542,20 +535,6 @@ class CapacityHost:
                 verbose_proxy_logger.warning("Dynamic rate limiter throttle metric failed: %s", metrics_error)
         return None
 
-    @_host_call_sync
-    def log(self, args: Mapping[str, object]) -> object:
-        from litellm._logging import verbose_proxy_logger
-
-        verbose_proxy_logger.log(_LOG_LEVELS[str(args["level"])], str(args["message"]))
-        return None
-
-    @_host_call_sync
-    def unlicensed_priority(self, _args: Mapping[str, object]) -> object:
-        from litellm._logging import verbose_proxy_logger
-
-        verbose_proxy_logger.error(UNLICENSED_PRIORITY_MESSAGE)
-        return None
-
     @_host_call
     async def set_share(self, args: Mapping[str, object]) -> object:
         from litellm._logging import verbose_proxy_logger
@@ -637,7 +616,7 @@ def _native_answer(answer: Mapping[str, object], live: LiveRequest) -> Mapping[s
 
 @dataclass(frozen=True, slots=True)
 class _CapacityHandle:
-    capacity: "NativeModelCapacity"
+    capacity: "ModelCapacity"
     callback: RustHandle
     delegate: CapacityHost
     rate_limits: RateLimitStore
@@ -663,7 +642,7 @@ class _CapacityHandle:
             request=self._request(hook),
         )
 
-    def _request(self, hook: str) -> "NativeRequestRedis | None":
+    def _request(self, hook: str) -> "RequestRedis | None":
         if hook == Hook.pre_call.value:
             return pre_call_request()
         if hook in _SETTLING_HOOKS and self.rate_limits.has_redis:
@@ -693,7 +672,7 @@ def _targeted(hook: Hook, view: object) -> bool:
 
 class NativeDynamicRateLimiter(RustLogger):
     delegate: CapacityHost
-    capacity: "NativeModelCapacity"
+    capacity: "ModelCapacity"
     rate_limits: RateLimitStore
     window_size: int
 
@@ -705,13 +684,13 @@ class NativeDynamicRateLimiter(RustLogger):
         rate_limits: RateLimitStore | None = None,
         media_model_resolver: MediaModelResolver | None = None,
     ) -> "NativeDynamicRateLimiter":
-        from litellm.rust_bridge._native import NativeModelCapacity, NativeRateLimits
+        from litellm.rust_bridge._rust import ModelCapacity, RateLimits
 
         register_abort_error(RATE_LIMIT_KIND, _rate_limit_error)
         register_abort_error(RERAISE_KIND, _reraise)
         store: Final = rate_limits or shared_rate_limit_store(internal_usage_cache)
         handle: Final = store.handle
-        if not isinstance(handle, NativeRateLimits):
+        if not isinstance(handle, RateLimits):
             raise TypeError(f"model capacity counts on the native rate limit store, not {type(handle).__name__}")
         window_size: Final = rate_limit_window_size()
         usage_cache: Final = InternalUsageCache(dual_cache=internal_usage_cache)
@@ -725,7 +704,7 @@ class NativeDynamicRateLimiter(RustLogger):
             memory_lock=asyncio.Lock(),
         )
         delegate: Final = CapacityHost(internal_usage_cache, post_call, window_size, media_model_resolver)
-        capacity: Final = NativeModelCapacity(
+        capacity: Final = ModelCapacity(
             delegate,
             handle,
             window_size,
@@ -755,10 +734,10 @@ class NativeDynamicRateLimiter(RustLogger):
     def update_variables(self, llm_router: Router) -> None:
         self.delegate.llm_router = llm_router
 
-    def _state(self, stash: RequestRateLimiterStash) -> "NativeModelCapacityState":
+    def _state(self, stash: RequestRateLimiterStash) -> "ModelCapacityState":
         return stash.native_capacity(self.capacity.request_state)
 
-    def _state_for(self, stash: RequestRateLimiterStash | None) -> "NativeModelCapacityState | None":
+    def _state_for(self, stash: RequestRateLimiterStash | None) -> "ModelCapacityState | None":
         return None if stash is None else self._state(stash)
 
     async def run_rust(

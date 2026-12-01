@@ -1,7 +1,7 @@
 //! The facts `enable_pre_call_checks` decides by (`litellm/router_rust/steps/precall.py`): each
 //! candidate's context window as `get_router_model_info` merges it, its own
 //! `model_info.max_input_tokens` over the cost map's, and the tokens of the prompt the route
-//! hands over, as [`prompt_estimate`](super::prompt_estimate) estimates them. router-core decides
+//! hands over, as [`prompt_estimate`](crate::prompt_estimate) estimates them. router-core decides
 //! with them, and a route that hands over no prompt is held to no window.
 //!
 //! The estimate is a stand-in for the provider's tokenizer, so router-core keeps a deployment it
@@ -29,10 +29,11 @@ use litellm_router_core::{
     precall::{DeploymentFacts, PreCallFacts},
     registry::ModelInfo,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
-use super::{model_info::NativeModelInfoHost, prompt_estimate::Countable};
+use super::model_info::RustModelInfoHost;
+use crate::prompt_estimate::Countable;
 
 /// A deployment's context window, and whether its own `model_info.max_input_tokens` caps it below
 /// the cost map's.
@@ -110,6 +111,18 @@ fn without_own_window(deployment: &Deployment) -> Option<Deployment> {
 /// `_deployment_max_input_tokens`: the merged context window, or `None` when there is none or the
 /// deployment cannot be resolved.
 async fn merged_window(catalog: &Catalog, deployment: &Deployment) -> Option<i64> {
+    merged_info(catalog, deployment)
+        .await?
+        .get("max_input_tokens")?
+        .as_i64()
+}
+
+/// `get_router_model_info` for `deployment`: its own `model_info` over the cost map's row, or
+/// `None` when the deployment cannot be resolved.
+pub(super) async fn merged_info(
+    catalog: &Catalog,
+    deployment: &Deployment,
+) -> Option<Map<String, Value>> {
     let base_model = |named: Option<&Value>| named.cloned().unwrap_or(Value::Null);
     let query = RouterModelInfoQuery {
         deployment_id: Value::String(deployment.id.clone()),
@@ -119,14 +132,14 @@ async fn merged_window(catalog: &Catalog, deployment: &Deployment) -> Option<i64
         extra_base_model: base_model(deployment.params.extra.get("base_model")),
         received_model_name: deployment.model_name.clone(),
     };
-    let host = NativeModelInfoHost {
+    let host = RustModelInfoHost {
         catalog,
         deployment,
     };
     match router_model_info(&host, &query).await {
-        Ok(merged) => merged?.info.get("max_input_tokens")?.as_i64(),
+        Ok(merged) => Some(merged?.info),
         Err(error) => {
-            tracing::debug!(%error, id = %deployment.id, "skipping the deployment's context window");
+            tracing::debug!(%error, id = %deployment.id, "the deployment's model info is not read");
             None
         }
     }
@@ -147,7 +160,7 @@ async fn tokens(prompt: &Prompt<'_>) -> Option<i64> {
 const ALLOWED_MODEL_REGION: Option<Value> = None;
 
 /// No requested param. `response_format` is the one param the check filters on, and `admit`
-/// sends a body that names it to Python, so no native call sends one.
+/// sends a body that names it to Python, so no Rust call sends one.
 const REQUESTED_PARAMS: Vec<String> = Vec::new();
 
 /// The facts for one call. Its prompt is the same on every retry and fallback, so it is counted
@@ -238,6 +251,34 @@ mod tests {
                 .await
                 .map(|window| (window.limit, window.capped)),
             expected
+        );
+    }
+
+    const BEDROCK_COST_MAP: &[u8] = br#"{
+        "anthropic.claude-x-v1:0": {"litellm_provider": "bedrock", "mode": "chat", "max_input_tokens": 5000},
+        "us.anthropic.claude-x-v1:0": {"litellm_provider": "bedrock", "mode": "chat", "max_input_tokens": 9000},
+        "anthropic.claude-y-v1:0": {"litellm_provider": "bedrock", "mode": "chat", "max_input_tokens": 9000}
+    }"#;
+
+    #[rstest]
+    #[case::widened_by_a_cross_region_profile_of_its_model("us.anthropic.claude-x-v1:0", 9000)]
+    #[case::kept_under_a_base_model_naming_another_model("anthropic.claude-y-v1:0", 5000)]
+    #[tokio::test]
+    async fn a_bedrock_deployments_window_is(#[case] base_model: &str, #[case] expected: i64) {
+        let catalog = Catalog::parse(BEDROCK_COST_MAP).unwrap().value;
+        let spec: DeploymentSpec = serde_json::from_value(json!({
+            "model_name": "claude",
+            "litellm_params": {"model": "bedrock/anthropic.claude-x-v1:0"},
+            "model_info": {"base_model": base_model},
+        }))
+        .unwrap();
+        let deployment = Deployment::from_spec(spec).unwrap();
+
+        assert_eq!(
+            window(&catalog, &deployment)
+                .await
+                .map(|window| window.limit),
+            Some(expected)
         );
     }
 }

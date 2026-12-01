@@ -168,7 +168,7 @@ class FileContentStreamingResponse:
             },
         )
         payload["hidden_params"] = merged_hidden_params
-        payload["response"] = self._build_logging_response()
+        payload["response"] = {**self._build_logging_response()}
         if self.custom_llm_provider is not None:
             payload["custom_llm_provider"] = self.custom_llm_provider
         if self.model is not None:

@@ -43,6 +43,8 @@ REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 CHECKER: Final = REPO_ROOT / "litellm/scripts" / "check_openapi_docs.py"
 TARGET: Final = "litellm"
 TERMINATION_SIGNALS: Final = (signal.SIGTERM, signal.SIGHUP)
+NATIVE_MODULE: Final = Path("litellm/rust_bridge/_rust.abi3.so")
+NATIVE_BUILD_INPUTS: Final = ("litellm/rust", "pyproject.toml")
 
 _LINE: Final = re.compile(r"^(?P<method>[A-Z]+) (?P<path>\S+) (?P<code>OA\d+)$")
 _ADDED_LINE: Final = re.compile(r"^\+(?!\+\+)(?P<text>.*)$", re.MULTILINE)
@@ -112,12 +114,32 @@ def _install_base_native(worktree: Path, repo_root: Path) -> None:
     }
     _run(
         [
-            "uv", "pip", "install", "--python", sys.executable, "--no-deps",
-            "--target", str(worktree.parent / "native-install"), "--editable", str(worktree),
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            sys.executable,
+            "--no-deps",
+            "--target",
+            str(worktree.parent / "native-install"),
+            "--editable",
+            str(worktree),
         ],
         cwd=worktree,
         env=env,
     )
+
+
+def _native_inputs_unchanged(ref: str, repo_root: Path) -> bool:
+    return subprocess.run(["git", "diff", "--quiet", ref, "--", *NATIVE_BUILD_INPUTS], cwd=repo_root).returncode == 0
+
+
+def _provide_base_native(worktree: Path, repo_root: Path, ref: str) -> None:
+    head_native: Final = repo_root / NATIVE_MODULE
+    if head_native.is_file() and _native_inputs_unchanged(ref, repo_root):
+        shutil.copy2(head_native, worktree / NATIVE_MODULE)
+        return
+    _install_base_native(worktree, repo_root)
 
 
 def base_counts(ref: str, repo_root: Path = REPO_ROOT, checker: Path = CHECKER) -> Mapping[str, int]:
@@ -130,13 +152,15 @@ def base_counts(ref: str, repo_root: Path = REPO_ROOT, checker: Path = CHECKER) 
         (worktree / "litellm/scripts").mkdir(parents=True, exist_ok=True)
         base_checker: Final = worktree / "litellm/scripts" / "check_openapi_docs.py"
         shutil.copy(checker, base_checker)
-        _install_base_native(worktree, repo_root)
+        _provide_base_native(worktree, repo_root, ref)
         return count_by_rule(_check(worktree, base_checker))
     finally:
         # Teardown must never raise, or it masks the real error when the body failed.
         subprocess.run(
             ["git", "worktree", "remove", "--force", str(worktree)],
-            cwd=repo_root, capture_output=True, text=True,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
         )
         shutil.rmtree(parent, ignore_errors=True)
 

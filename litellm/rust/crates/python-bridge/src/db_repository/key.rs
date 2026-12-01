@@ -11,11 +11,11 @@ use litellm_repositories::{KeyRepository, ObjectPermissionRepository};
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 
 use crate::{
-    db::{NativeDatabase, map_error},
+    db::{RustDatabase, map_error},
     redis::store::value::PyValue,
 };
 
-/// A database failure is `NativeDatabaseFailure`, as it is from every Rust repository, so the caller's
+/// A database failure is `RustDatabaseFailure`, as it is from every Rust repository, so the caller's
 /// fail-open check reads it the same way. A row the auth model would refuse fails the read.
 fn raised(error: Error) -> PyErr {
     match error {
@@ -34,7 +34,7 @@ pub(crate) struct RustKeyRepository(Arc<KeyDatabase>);
 #[pymethods]
 impl RustKeyRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(KeyDatabase::new(
             Arc::new(KeyRepository::new(database.repository_database()?)),
             Arc::new(ObjectPermissionRepository::new(

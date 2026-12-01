@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use litellm_redis_resolve::{Asked, Error, Handling, Kwarg, interpret, kwargs};
+use litellm_redis_resolve::{Error, Handling, Kwarg, RejectWhen, interpret, kwargs};
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::json;
@@ -26,9 +26,9 @@ struct Arg {
 // the signatures of the clients the proxy builds, where an unknown kwarg raises TypeError
 const PROXY_SIGNATURES: &[&str] = &["async", "cluster", "connection"];
 
-fn rejected() -> impl Iterator<Item = (Kwarg, Asked)> {
+fn rejected() -> impl Iterator<Item = (Kwarg, RejectWhen)> {
     Kwarg::iter().filter_map(|kwarg| match kwarg.setting().handling {
-        Handling::Reject { asked, .. } => Some((kwarg, asked)),
+        Handling::Reject { rejected_when, .. } => Some((kwarg, rejected_when)),
         Handling::Read | Handling::Warn { .. } => None,
     })
 }
@@ -88,18 +88,18 @@ fn every_warned_setting_is_reported() {
 
 #[rstest]
 fn every_rejected_setting_fails_when_asked_for_and_not_otherwise() {
-    for (kwarg, asked) in rejected() {
-        let (asking, not_asking) = match asked {
-            Asked::WhenTrue => (json!(true), json!(false)),
-            Asked::WhenSet => (json!(["VERIFY_CRL_CHECK_LEAF"]), json!([])),
+    for (kwarg, rejected_when) in rejected() {
+        let (rejected_value, accepted_value) = match rejected_when {
+            RejectWhen::WhenTrue => (json!(true), json!(false)),
+            RejectWhen::WhenSet => (json!(["VERIFY_CRL_CHECK_LEAF"]), json!([])),
         };
 
-        let error = interpret(&host_with(kwarg.name(), asking), None, None).unwrap_err();
+        let error = interpret(&host_with(kwarg.name(), rejected_value), None, None).unwrap_err();
         assert!(
             matches!(&error, Error::Unenforceable { setting: source, .. } if source == kwarg.name()),
             "{error:?}"
         );
-        assert!(interpret(&host_with(kwarg.name(), not_asking), None, None).is_ok());
+        assert!(interpret(&host_with(kwarg.name(), accepted_value), None, None).is_ok());
     }
 }
 

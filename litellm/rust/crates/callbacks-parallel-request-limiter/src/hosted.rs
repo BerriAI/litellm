@@ -192,26 +192,40 @@ impl Reservation<'_> {
     /// saturated counts and the exact values the PTU settlement compares in floating point.
     async fn estimate(
         &self,
-        answer: Option<Out<(i128, i128)>>,
+        response: Option<Out<(i128, i128)>>,
         call: MediaEstimate,
-    ) -> Result<(i64, i64, (f64, f64), bool), Stop> {
-        match answer {
-            Some(Ok((input, output))) => Ok((
-                saturated(input),
-                saturated(output),
-                (input as f64, output as f64),
-                false,
-            )),
+    ) -> Result<TokenEstimate, Stop> {
+        match response {
+            Some(Ok((input, output))) => Ok(TokenEstimate {
+                input: saturated(input),
+                output: saturated(output),
+                exact: (input as f64, output as f64),
+                counts_unpriced_media: false,
+            }),
             _ => {
                 let (
                     WideTokens(input, wide_input),
                     WideTokens(output, wide_output),
                     unpriced_media,
                 ) = self.host.call(call).await?;
-                Ok((input, output, (wide_input, wide_output), unpriced_media))
+                Ok(TokenEstimate {
+                    input,
+                    output,
+                    exact: (wide_input, wide_output),
+                    counts_unpriced_media: unpriced_media,
+                })
             }
         }
     }
+}
+
+/// A request's token estimate as saturated counts, the exact values the PTU settlement compares
+/// in floating point, and whether it counted media it has no price for.
+struct TokenEstimate {
+    input: i64,
+    output: i64,
+    exact: (f64, f64),
+    counts_unpriced_media: bool,
 }
 
 impl ParallelRequestLimiter {
@@ -286,7 +300,12 @@ impl ParallelRequestLimiter {
                 let split = reservation
                     .request(Some(min), configured, true)
                     .map(|request| estimate::input_and_output_tokens(request, &cap));
-                let (input, output, exact, counts_unpriced_media) = reservation
+                let TokenEstimate {
+                    input,
+                    output,
+                    exact,
+                    counts_unpriced_media,
+                } = reservation
                     .estimate(
                         split,
                         MediaEstimate {
@@ -336,7 +355,10 @@ impl ParallelRequestLimiter {
         let split = reservation
             .request(plan.min_otpm_limit, None, false)
             .map(|request| estimate::input_and_output_tokens(request, &cap));
-        let (_, output_tokens, _, _) = reservation
+        let TokenEstimate {
+            output: output_tokens,
+            ..
+        } = reservation
             .estimate(
                 split,
                 MediaEstimate {

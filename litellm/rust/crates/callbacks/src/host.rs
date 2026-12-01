@@ -116,7 +116,7 @@ impl Host {
         };
         let request = serde_json::to_value(&call)
             .map_err(|source| HostCallError::Request { call: name, source })?;
-        let answer = co
+        let resumed = co
             .yield_(|reply| HostRequest {
                 call: name,
                 request,
@@ -124,7 +124,7 @@ impl Host {
             })
             .await
             .map_err(|Abandoned| HostCallError::Abandoned { call: name })?;
-        match answer {
+        match resumed {
             Ok(value) => serde_json::from_value(value).map_err(|error| HostCallError::Reply {
                 call: name,
                 message: error.to_string(),
@@ -327,7 +327,7 @@ mod tests {
         let first = yielded(&mut hosted);
         assert!(matches!(
             hosted.resume().now_or_never().unwrap(),
-            Err(ResumeError::Unanswered)
+            Err(ResumeError::NoResponse)
         ));
         first.reply.send(Ok(json!({"spend": 1.0})));
         let second = yielded(&mut hosted);

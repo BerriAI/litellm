@@ -24,12 +24,12 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import (
-    NativeDatabaseFailure,
+from litellm.rust_bridge._rust import (
     RustAccessGroupRepository,
     RustAgentIdentityRepository,
     RustAuditLogRepository,
     RustBudgetRepository,
+    RustDatabaseFailure,
     RustEndUserRepository,
     RustJwtKeyMappingRepository,
     RustKeyOwnersRepository,
@@ -46,8 +46,8 @@ from litellm.rust_bridge._native import (
 )
 
 
-def native_database_failure(kind: Literal["unreachable", "capacity", "other"]) -> NativeDatabaseFailure:
-    failure: Final = NativeDatabaseFailure(f"database query failed: {kind}")
+def native_database_failure(kind: Literal["unreachable", "capacity", "other"]) -> RustDatabaseFailure:
+    failure: Final = RustDatabaseFailure(f"database query failed: {kind}")
     failure.kind = kind
     failure.unavailable = kind != "other"
     failure.requeue_safe = False
@@ -659,7 +659,8 @@ class FakeAccessGroupStore(FakeFindStore):
 
 class FakeObjectPermissionStore(FakeFindStore):
     async def find_by_object_permission_id(self, object_permission_id: str, *, use_writer: bool = False) -> str | None:
-        return await self._find(object_permission_id, use_writer=use_writer)
+        found: Final = await self._find(object_permission_id, use_writer=use_writer)
+        return None if found is None else json.dumps({"mcp_auth_profiles": None, **json.loads(found)})
 
 
 class FakeKeyReader:

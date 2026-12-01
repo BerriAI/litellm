@@ -18,8 +18,8 @@ struct State<Y, C> {
 /// own, so a single poll always reaches the next question or the end.
 pub(crate) struct Stepper<Y, C>(Mutex<State<Y, C>>);
 
-fn unexpected(answer: &str) -> PyErr {
-    PyRuntimeError::new_err(format!("auth core is not waiting for {answer}"))
+fn unexpected(kind: &str) -> PyErr {
+    PyRuntimeError::new_err(format!("auth core is not waiting for {kind}"))
 }
 
 impl<Y, C> Stepper<Y, C> {
@@ -51,26 +51,26 @@ impl<Y, C> Stepper<Y, C> {
             )),
             Poll::Ready(Err(error)) => Err(PyRuntimeError::new_err(error.to_string())),
             Poll::Ready(Ok(CoroutineState::Complete(outcome))) => Ok(Err(outcome)),
-            Poll::Ready(Ok(CoroutineState::Yielded(ask))) => {
-                let step = describe(&ask);
-                state.pending = Some(ask);
+            Poll::Ready(Ok(CoroutineState::Yielded(host_call))) => {
+                let step = describe(&host_call);
+                state.pending = Some(host_call);
                 Ok(Ok(step))
             }
         }
     }
 
-    /// Hands the pending question to `answer`, which returns it back when it is not the kind it
+    /// Hands the pending question to `handler`, which returns it back when it is not the kind it
     /// answers, so a wrong answer leaves the question pending.
-    pub(crate) fn answer(
+    pub(crate) fn respond(
         &self,
         kind: &str,
-        answer: impl FnOnce(Y) -> Result<(), Y>,
+        handler: impl FnOnce(Y) -> Result<(), Y>,
     ) -> PyResult<()> {
         let mut state = self.state();
         let Some(pending) = state.pending.take() else {
             return Err(unexpected(kind));
         };
-        answer(pending).map_err(|pending| {
+        handler(pending).map_err(|pending| {
             state.pending = Some(pending);
             unexpected(kind)
         })

@@ -137,17 +137,17 @@ fn shared_client(
     }
 }
 
-/// The Rust client for one `RedisCache`, built once and handed to every native store, so a store
+/// The Rust client for one `RedisCache`, built once and handed to every Rust store, so a store
 /// never sees the redis-py kwargs or the namespace.
-#[pyclass(frozen, name = "NativeRedisClient")]
-pub(crate) struct NativeRedisClient {
+#[pyclass(frozen, name = "RedisClient")]
+pub(crate) struct PyRedisClient {
     pub(crate) client: RedisClient,
     /// `RedisCache.default_ttl`, the TTL a store's write takes when its caller gives none.
     pub(crate) default_ttl: Duration,
 }
 
 #[pymethods]
-impl NativeRedisClient {
+impl PyRedisClient {
     /// `None` when redis-py would fail only once a command connects, which leaves every store given it on memory.
     #[staticmethod]
     fn connect(py: Python<'_>, settings: StoreSettings) -> PyResult<Option<Self>> {

@@ -283,7 +283,7 @@ fn booted_document(document: &Document, served: Option<&Fetched>) -> Document {
     document.clone().overlay(settings).0
 }
 
-/// What the stored config is layered from on each read, and what the last read the native app
+/// What the stored config is layered from on each read, and what the last read the Rust app
 /// serves found.
 pub(crate) struct Reading {
     document: Document,
@@ -310,7 +310,7 @@ pub(crate) enum Reloaded {
     /// The config the rows describe could not be built, so the current one is kept.
     Unbuilt,
     Swapped,
-    /// Boot could not tell whether `store_model_in_db` is on, and a read found it off. The native
+    /// Boot could not tell whether `store_model_in_db` is on, and a read found it off. The Rust
     /// app serves the file with only the UI settings, as the proxy does, and nothing is read again.
     Off,
 }
@@ -368,7 +368,7 @@ impl Reading {
             Err(error) => {
                 tracing::warn!(
                     error = %Report::new(&error),
-                    "could not build the native app from the changed stored config, so the gateway keeps serving the one it has"
+                    "could not build the Rust app from the changed stored config, so the gateway keeps serving the one it has"
                 );
                 Reloaded::Unbuilt
             }
@@ -434,7 +434,7 @@ impl Reading {
             Err(error) => {
                 tracing::warn!(
                     error = %Report::new(&error),
-                    "could not build the native app from the config file, so python answers every request"
+                    "could not build the Rust app from the config file, so python answers every request"
                 );
                 Reloaded::Unbuilt
             }
@@ -543,7 +543,7 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    /// From what the native app serves, nothing when boot could not read it, to `now`.
+    /// From what the Rust app serves, nothing when boot could not read it, to `now`.
     fn between(served: Option<&Fetched>, now: &Fetched) -> Self {
         let empty = Fetched::default();
         let before = served.unwrap_or(&empty);
@@ -710,7 +710,7 @@ mod tests {
         stored(models, "value", "credential-key")
     }
 
-    fn native()
+    fn rust()
     -> impl tower::Service<Request, Response = Response, Error = Infallible, Future: Send + 'static>
     + Clone
     + Send
@@ -726,7 +726,7 @@ mod tests {
     ) -> Result<Served, Error> {
         let state = current.state.next(&config).await?;
         let admit = Admit::new(&config, &state, stored);
-        Ok(Served::new(state, Some(Arc::new(admit)), native()))
+        Ok(Served::new(state, Some(Arc::new(admit)), rust()))
     }
 
     fn document() -> Document {
@@ -752,7 +752,7 @@ mod tests {
             .await
             .unwrap();
         let admit = Admit::new(&loaded.config, &state, loaded.stored);
-        let live = Live::new(Served::new(state, Some(Arc::new(admit)), native()));
+        let live = Live::new(Served::new(state, Some(Arc::new(admit)), rust()));
         let reading = Reading {
             booted: booted_document(&document, served.as_ref()),
             document,
@@ -1317,6 +1317,7 @@ mod tests {
         let (pools, database) = crate::db::connect(&config, &resources.secrets)
             .await
             .unwrap()
+            .pools()
             .unwrap();
         let (live, reading) = booted(&Rows::default()).await;
         let before = live.current();

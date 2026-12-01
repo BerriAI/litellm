@@ -35,6 +35,7 @@ from litellm.constants import (
     DEFAULT_REDIS_MAJOR_VERSION,
     REDIS_TIMEOUT_LOG_INTERVAL,
 )
+from litellm.integrations.otel.runtime import background_job_span
 from litellm.litellm_core_utils.core_helpers import as_object_list, get_parent_otel_span_from_kwargs, has_attributes
 from litellm.litellm_core_utils.coroutine_checker import coroutine_checker
 from litellm.redis.store_settings import RedisStoreSettings, breaker_settings
@@ -55,7 +56,7 @@ if TYPE_CHECKING:
     from redis.asyncio.cluster import ClusterPipeline
 
     from litellm._service_logger import ServiceLogging
-    from litellm.rust_bridge._native import NativeAdmission, NativeRedisBreaker
+    from litellm.rust_bridge._rust import RedisBreaker, RustAdmission
 
     pipeline = Pipeline[bytes | str]
     cluster_pipeline = ClusterPipeline[bytes | str]
@@ -345,10 +346,10 @@ def is_redis_timeout_failure(exc: BaseException) -> bool:
 class RedisHealth:
     """The breaker a ``RedisCache`` shares with every other cache and native client on its Redis."""
 
-    breaker: "NativeRedisBreaker"
+    breaker: "RedisBreaker"
     service_logger: "ServiceLogging"
 
-    def failed(self, settles: "NativeRedisBreaker | NativeAdmission", exc: BaseException) -> None:
+    def failed(self, settles: "RedisBreaker | RustAdmission", exc: BaseException) -> None:
         timeout: Final = is_redis_timeout_failure(exc)
         settles.failed(timeout)
         self.service_logger.redis_breaker_hook(
@@ -375,9 +376,9 @@ def redis_breaker_state_counts() -> Mapping[str, int]:
     """How many live Redis circuit breakers sit in each state, for the Prometheus services logger.
 
     Each Redis has one breaker, which every ``RedisCache`` and native client on it shares."""
-    from litellm.rust_bridge._native import native_redis_breaker_states
+    from litellm.rust_bridge._rust import redis_breaker_states
 
-    return MappingProxyType(dict(Counter(native_redis_breaker_states())))
+    return MappingProxyType(dict(Counter(redis_breaker_states())))
 
 
 class RedisCircuitBreakerOpenError(Exception):
@@ -440,7 +441,7 @@ def log_redis_failure(
 
 @dataclass(frozen=True, slots=True)
 class _BreakerAdmission:
-    admission: "NativeAdmission"
+    admission: "RustAdmission"
     swallowed_before: int
 
 
@@ -656,14 +657,14 @@ class RedisCache(BaseCache):
         except Exception:
             pass
 
-        from litellm.rust_bridge._native import NativeRedisBreaker
+        from litellm.rust_bridge._rust import RedisBreaker
 
         store_kwargs: Final = MappingProxyType(merge_redis_kwargs(redis_kwargs))
         breaker_config: Final = breaker_settings()
         self._health: Final = (
             None
             if breaker_config is None
-            else RedisHealth(NativeRedisBreaker.shared(store_kwargs, breaker_config), self.service_logger_obj)
+            else RedisHealth(RedisBreaker.shared(store_kwargs, breaker_config), self.service_logger_obj)
         )
         if self._health is not None:
             self._health.service_logger.redis_breaker_hook(transitions_to=None, failure_class=None)
@@ -1614,10 +1615,11 @@ class RedisCache(BaseCache):
             self.redis_batch_writing_buffer.clear()
         print_verbose(f"flushing to redis....reached size of buffer {len(entries)}")
         try:
-            if any(ttl is not None for _, _, ttl in entries):
-                await self.async_set_cache_pipeline_with_ttls(entries)
-            else:
-                await self.async_set_cache_pipeline(tuple((key, value) for key, value, _ in entries))
+            with background_job_span("redis_cache_flush"):
+                if any(ttl is not None for _, _, ttl in entries):
+                    await self.async_set_cache_pipeline_with_ttls(entries)
+                else:
+                    await self.async_set_cache_pipeline(tuple((key, value) for key, value, _ in entries))
         except BaseException:
             with self._batch_buffer_lock:
                 self.redis_batch_writing_buffer.extendleft(reversed(entries))

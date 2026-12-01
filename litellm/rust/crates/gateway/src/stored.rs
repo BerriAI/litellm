@@ -17,7 +17,7 @@
 //! ciphertexts.
 //!
 //! Boot never fails over the database. When `store_model_in_db` is on and the stored config
-//! cannot be read, or the settings rows that may turn it on cannot be read, the native app runs
+//! cannot be read, or the settings rows that may turn it on cannot be read, the Rust app runs
 //! the file alone and [`StoredConfig::Unread`] has `admit` refuse every request until a later read
 //! loads it.
 
@@ -50,7 +50,7 @@ const MASTER_KEY: &str = "LITELLM_MASTER_KEY";
 /// What reads every `os.environ/` reference of the config, made fresh for each resolve.
 pub(crate) type Secrets = dyn Fn() -> SecretResolver + Send + Sync;
 
-/// Whether the config the proxy stores in its database is part of the config the native app runs.
+/// Whether the config the proxy stores in its database is part of the config the Rust app runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoredConfig {
     /// `store_model_in_db` is off, so the proxy reads no config from its database.
@@ -59,17 +59,17 @@ pub enum StoredConfig {
     /// of the other objects the proxy loads with it the database holds.
     Loaded(StoredObjects),
     /// It is on, or the settings rows that may turn it on could not be read, and the database could
-    /// not be read, so the native app runs the file alone and serves nothing.
+    /// not be read, so the Rust app runs the file alone and serves nothing.
     Unread,
-    /// It is off and the UI settings could not be read or layered in, so the native app runs the
+    /// It is off and the UI settings could not be read or layered in, so the Rust app runs the
     /// file alone and serves nothing. No stored model is ever loaded for it.
     UiSettingsUnread,
 }
 
 /// Whether `objects` holds an `object` the proxy loads beside the stored config into something a
-/// request the native app serves reaches, while the native app does not read it. The stored
+/// request the Rust app serves reaches, while the Rust app does not read it. The stored
 /// `mcp_semantic_tool_filter` and `websearch_interception_params` are `litellm_settings` keys, so
-/// the settings check reads them in the layered config instead, and the native app reads the rest.
+/// the settings check reads them in the layered config instead, and the Rust app reads the rest.
 pub(crate) fn holds(objects: StoredObjects, object: DbObject) -> bool {
     let StoredObjects {
         default_on_guardrails,
@@ -102,7 +102,7 @@ pub(crate) fn holds(objects: StoredObjects, object: DbObject) -> bool {
     }
 }
 
-/// A config the native app is built from, and whether it holds the config the proxy stores in its
+/// A config the Rust app is built from, and whether it holds the config the proxy stores in its
 /// database.
 pub struct Loaded {
     pub config: Config,
@@ -167,7 +167,8 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
     let file = document.clone().resolve(secrets()).await?;
     let resources = Resources::build(&file)?;
     let environment = resources.environment.clone();
-    let Some((pools, database)) = crate::db::connect(&file, &resources.secrets).await? else {
+    let connected = crate::db::connect(&file, &resources.secrets).await?;
+    let Some((pools, database)) = connected.pools() else {
         let on = store_model_in_db(
             file.general_settings.store_model_in_db,
             &*environment,

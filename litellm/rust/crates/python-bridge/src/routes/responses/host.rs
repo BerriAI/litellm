@@ -117,7 +117,7 @@ impl PythonBinding for ResponsesPythonHost {
             .get("stream")
             .is_some_and(|value| value == &serde_json::Value::Bool(true))
         {
-            return Err(InvokeError::Native(Error::Declined(Decline::new(
+            return Err(InvokeError::Rust(Error::Declined(Decline::new(
                 "native Python responses streaming",
             ))));
         }
