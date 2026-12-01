@@ -267,8 +267,6 @@ impl Default for RequestLoggingSettings {
     }
 }
 
-const MAX_REDACTION_PATTERNS: usize = 50;
-const MAX_REDACTION_PATTERN_CHARS: usize = 500;
 const MAX_BODY_BYTES_CEILING: u32 = 1024 * 1024;
 
 impl RequestLoggingSettings {
@@ -291,15 +289,10 @@ impl RequestLoggingSettings {
                 reason: "must be between 0 and 1",
             });
         }
-        let patterns = &self.redaction.extra_patterns;
-        if patterns.len() > MAX_REDACTION_PATTERNS
-            || patterns
-                .iter()
-                .any(|p| p.is_empty() || p.chars().count() > MAX_REDACTION_PATTERN_CHARS)
-        {
+        if crate::request_log::retention::check_patterns(&self.redaction.extra_patterns).is_err() {
             return Err(SettingsError {
                 path: "redaction.extra_patterns",
-                reason: "at most 50 patterns of 1 to 500 characters",
+                reason: "at most 20 patterns of 1 to 256 bytes that compile within the size limit",
             });
         }
         Ok(())

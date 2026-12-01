@@ -58,6 +58,7 @@ pub mod passthrough;
 pub mod platform;
 pub mod rag;
 pub mod ratelimit;
+pub mod request_log;
 pub mod resilience;
 pub mod resource;
 pub mod responses;
