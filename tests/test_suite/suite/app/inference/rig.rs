@@ -2570,28 +2570,81 @@ impl Rig {
 }
 
 impl Rig {
-    /// The secret of a new inference key whose route ACL is exactly `routes`.
+    /// The secret of a new inference key whose route ACL is exactly `routes`, created through the
+    /// key service of a licence that grants `key_route_acl` (the rig's own key service has no
+    /// licence, so it refuses a route ACL).
     pub(crate) async fn routed_key(&mut self, idem: &str, routes: &[&str]) -> SecretValue {
-        use litellm_app::admin::keys::OwnerRef;
+        use jiff::{SignedDuration, Timestamp};
+        use litellm_app::admin::keys::{KeyRequest, KeyStores, Keys, OwnerRef};
+        use litellm_app::license::{
+            Gate, GateCounters, LicenseEvaluator, LicenseHandle, LicenseService,
+        };
+        use litellm_app::{OsSecretRng, UlidGen};
+        use litellm_domain::keys::RotationPolicy;
+        use litellm_infra_license::Ed25519Verifier;
+        use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
+        use litellm_infra_postgres::keys::PgKeyRepo;
+        use litellm_infra_postgres::license::PgLicenseRepo;
+        use litellm_infra_postgres::tenancy::PgTenancyRepo;
+        use litellm_license_signer::sign_license;
+        use litellm_test_suite::license_keys::TestKeys as LicenseKeys;
 
         use crate::app::keys::{body, request};
 
+        const DAY: SignedDuration = SignedDuration::from_hours(24);
         let fx = &self.stack.fx;
-        let owner = request(fx.team, OwnerRef::User(fx.owner));
-        let issued = fx
-            .keys
-            .create(&fx.member, owner, idem, &body(idem))
+        let repo = PgLicenseRepo::new(&fx.h.pools, Arc::new(UlidGen));
+        let lic_keys = LicenseKeys::load().unwrap();
+        let (handle, writer) = LicenseHandle::new();
+        let verifier = || Ed25519Verifier::new(lic_keys.trusted().unwrap());
+        let counters = Arc::new(GateCounters::default());
+        let evaluator = LicenseEvaluator::new(repo.clone(), verifier(), writer);
+        let service = LicenseService::new(
+            repo.clone(),
+            verifier(),
+            handle.clone(),
+            Arc::clone(&counters),
+            UlidGen,
+        );
+        let now = Timestamp::now();
+        let key = lic_keys.key("lic-test-a").unwrap();
+        let payload = serde_json::to_vec(&json!({
+            "license_id": Ulid::new().to_string(),
+            "licensee": {"name": "Example Licensee", "contact": "ops@example.invalid"},
+            "issued_at": (now - DAY).to_string(),
+            "not_before": (now - DAY * 200).to_string(),
+            "expires_at": (now + DAY * 100).to_string(),
+            "grace_days": 14,
+            "features": ["key_route_acl"],
+            "limits": {},
+        }))
+        .unwrap();
+        let envelope = sign_license(&payload, &key.signer(), &key.trusted_key()).unwrap();
+        service
+            .import(&fx.h.root, &[envelope], &Ulid::new().to_string())
             .await
             .unwrap();
-        let routes: Vec<String> = routes.iter().map(|route| (*route).to_owned()).collect();
-        sqlx::query!(
-            "UPDATE api_keys SET allowed_routes = $2 WHERE id = $1",
-            to_uuid(issued.key.ulid()),
-            &routes
-        )
-        .execute(&fx.h.pool)
-        .await
-        .unwrap();
+        evaluator.evaluate_once().await.unwrap();
+        let keys = Keys::new(
+            KeyStores {
+                repo: PgKeyRepo::new(&fx.h.pools),
+                idempotency: PgIdempotencyRepo::new(&fx.h.pools),
+                tenancy: PgTenancyRepo::new(&fx.h.pools),
+            },
+            OsSecretRng,
+            fx.clock.clone(),
+            UlidGen,
+            RotationPolicy::default(),
+            Gate::new(handle, repo, UlidGen, counters),
+        );
+        let owner = KeyRequest {
+            allowed_routes: Some(routes.iter().map(|route| (*route).to_owned()).collect()),
+            ..request(fx.team, OwnerRef::User(fx.owner))
+        };
+        let issued = keys
+            .create(&fx.admin, owner, idem, &body(idem))
+            .await
+            .unwrap();
         self.publish().await;
         issued.secret
     }
