@@ -21,6 +21,7 @@ from typing import (
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+from litellm._internal_context import unsent_transform
 from litellm.constants import ANTHROPIC_TOKEN_COUNTING_BETA_VERSION, DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
@@ -31,6 +32,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
+    carries_fallback_block,
     carries_signed_compaction_block,
     context_management_betas,
     context_management_with_edits,
@@ -489,18 +491,21 @@ def messages_count_options(
     kept_options: Final = without_dropped_paths(options, litellm_params.get("additional_drop_params"))
     thinking_betas: Final = AnthropicModelInfo().thinking_betas(kept_options.get("thinking"))
     try:
-        request: Final = _TRANSFORMED_REQUEST.validate_python(
-            translator.transform_anthropic_messages_request(
-                model=model,
-                messages=_COUNTED_MESSAGES.validate_python(messages),
-                anthropic_messages_optional_request_params={
-                    **kept_options,
-                    "max_tokens": _max_output_tokens(model, translator.custom_llm_provider),
-                },
-                litellm_params=GenericLiteLLMParams.model_validate({"drop_params": litellm_params.get("drop_params")}),
-                headers={"anthropic-beta": ",".join(thinking_betas)} if thinking_betas else {},
+        with unsent_transform():
+            request: Final = _TRANSFORMED_REQUEST.validate_python(
+                translator.transform_anthropic_messages_request(
+                    model=model,
+                    messages=_COUNTED_MESSAGES.validate_python(messages),
+                    anthropic_messages_optional_request_params={
+                        **kept_options,
+                        "max_tokens": _max_output_tokens(model, translator.custom_llm_provider),
+                    },
+                    litellm_params=GenericLiteLLMParams.model_validate(
+                        {"drop_params": litellm_params.get("drop_params")}
+                    ),
+                    headers={"anthropic-beta": ",".join(thinking_betas)} if thinking_betas else {},
+                )
             )
-        )
     except (AnthropicError, BadRequestError) as e:
         return ChatCountTranslationError(message=str(e.message))
     return _COUNT_REQUEST.validate_python(
@@ -632,15 +637,22 @@ class AnthropicCountTokensConfig:
         bearer for ``ANTHROPIC_AUTH_TOKEN`` and for sk-ant-oat tokens, whose mandatory oauth beta
         merges with the token-counting beta instead of replacing it. A history that carries a
         signed compaction block also needs the compaction beta, or Anthropic rejects the block
-        as an unknown content type, and ``context_management`` edits need the betas inference sends."""
+        as an unknown content type. A history that echoes a fallback block needs the fallback beta
+        the same way, and ``context_management`` edits need the betas inference sends."""
         compaction_betas: Final = (
             (ANTHROPIC_BETA_HEADER_VALUES.COMPACT_2026_09_04.value,)
             if carries_signed_compaction_block(messages)
             else ()
         )
+        fallback_betas: Final = (
+            (ANTHROPIC_BETA_HEADER_VALUES.SERVER_SIDE_FALLBACK_2026_06_01.value,)
+            if carries_fallback_block(messages)
+            else ()
+        )
         request_betas: Final = (
             ANTHROPIC_TOKEN_COUNTING_BETA_VERSION,
             *compaction_betas,
+            *fallback_betas,
             *context_management_betas(context_management),
             *AnthropicModelInfo().thinking_betas(thinking),
         )

@@ -161,7 +161,7 @@ pub enum Uplift {
     FedrampEndpoint,
     /// Anthropic `speed: fast`, from `provider_specific_entry.fast`
     Speed(Speed),
-    /// Anthropic and Bedrock geo, from `provider_specific_entry.<geo>`, lowercased as on main
+    /// Anthropic and Bedrock geo, from `provider_specific_entry.<geo>`, lowercased as in Python
     InferenceGeo(InferenceGeo),
 }
 
@@ -240,7 +240,7 @@ impl Adjustments {
         self.0.get(uplift).copied()
     }
 
-    /// The multipliers `call` picks out of the ones the row carries, in the order main applies them
+    /// The multipliers `call` picks out of the ones the row carries, in the order Python applies them
     pub fn for_call(&self, call: &CallContext) -> impl Iterator<Item = Multiplier> + '_ {
         [
             call.residency.map(Uplift::Residency),

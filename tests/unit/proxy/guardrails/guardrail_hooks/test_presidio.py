@@ -8,7 +8,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Final, Literal
@@ -36,10 +36,26 @@ from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_pr
 from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     OPTIONAL_PresidioPIIMasking,
     PresidioPerRequestConfig,
+    _classify_completed_frames,
+    _coalesce_first_sse_frame,
+    _SsePreface,
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_presidio
+from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
 from litellm.types.guardrails import LitellmParams, Mode, PiiAction, PiiEntityType
-from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.llms.openai import (
+    BaseLiteLLMOpenAIResponseObject,
+    FunctionCallArgumentsDeltaEvent,
+    OutputItemAddedEvent,
+    OutputItemDoneEvent,
+    OutputTextDeltaEvent,
+    OutputTextDoneEvent,
+    RefusalDeltaEvent,
+    RefusalDoneEvent,
+    ResponseCompletedEvent,
+    ResponsesAPIResponse,
+    ResponsesAPIStreamEvents,
+)
 from litellm.types.proxy.guardrails.guardrail_hooks.presidio import PresidioAnalyzeRequest, PresidioAnalyzeResponseItem
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
@@ -4053,20 +4069,82 @@ async def test_apply_guardrail_returns_a_response_tool_call_without_arguments_as
     assert result["tool_calls"] == [tool_call]
 
 
-@pytest.mark.asyncio
-async def test_apply_guardrail_rewrites_only_the_tool_calls_of_a_response():
-    tool_call: Final = {
-        "id": "call_1",
-        "type": "function",
-        "function": {"name": "call", "arguments": json.dumps({"to": _PHONE})},
+def _chat_request_with_a_history_tool_call(arguments: dict[str, object]) -> dict[str, object]:
+    return {
+        "messages": [
+            {"role": "user", "content": "call my number"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "call", "arguments": json.dumps(arguments)}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "done"},
+            {"role": "user", "content": "thanks"},
+        ]
     }
 
-    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
-        result: Final = await guardrail.apply_guardrail(
-            inputs={"texts": [], "tool_calls": [tool_call]}, request_data={}, input_type="request"
-        )
 
-    assert result["tool_calls"] == [tool_call]
+def _messages_request_with_a_history_tool_call(arguments: dict[str, object]) -> dict[str, object]:
+    return {
+        "messages": [
+            {"role": "user", "content": "call my number"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "call", "input": arguments}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"}]},
+        ]
+    }
+
+
+async def _chat_history_tool_arguments(guardrail: OPTIONAL_PresidioPIIMasking, arguments: dict[str, object]) -> object:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    data: Final = _chat_request_with_a_history_tool_call(arguments)
+    await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+    return json.loads(data["messages"][1]["tool_calls"][0]["function"]["arguments"])
+
+
+async def _messages_history_tool_arguments(
+    guardrail: OPTIONAL_PresidioPIIMasking, arguments: dict[str, object]
+) -> object:
+    from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+
+    data: Final = _messages_request_with_a_history_tool_call(arguments)
+    await AnthropicMessagesHandler().process_input_messages(data, guardrail)
+    return data["messages"][1]["content"][0]["input"]
+
+
+_HISTORY_TOOL_ARGUMENTS: Final = {"chat": _chat_history_tool_arguments, "messages": _messages_history_tool_arguments}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", _HISTORY_TOOL_ARGUMENTS)
+@pytest.mark.parametrize(("mode", "scope"), [("pre_call", None), ("pre_call", "input"), ("post_call", "both")])
+async def test_a_tool_call_in_the_request_history_is_masked_wherever_the_request_is_scanned(
+    endpoint: str, mode: str, scope: Literal["input", "output", "both"] | None
+):
+    async with _initialized_output_guardrail(mode, scope, _PHONE_NUMBERS_MASKED) as guardrail:
+        masked: Final = await _HISTORY_TOOL_ARGUMENTS[endpoint](guardrail, {"number": _PHONE, "retries": 2})
+
+    assert masked == {"number": "<PHONE_NUMBER>", "retries": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", _HISTORY_TOOL_ARGUMENTS)
+async def test_pii_in_a_tool_call_in_the_request_history_is_blocked(endpoint: str):
+    async with _initialized_output_guardrail("pre_call", None, {PiiEntityType.PHONE_NUMBER: PiiAction.BLOCK}) as guardrail:
+        with pytest.raises(BlockedPiiEntityError):
+            await _HISTORY_TOOL_ARGUMENTS[endpoint](guardrail, {"number": _PHONE})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entities", [None, {}], ids=["unset", "empty"])
+@pytest.mark.parametrize("endpoint", _HISTORY_TOOL_ARGUMENTS)
+async def test_a_tool_call_in_the_request_history_is_sent_as_is_where_the_config_lists_no_entities(
+    endpoint: str, entities: dict[str, str] | None
+):
+    async with _initialized_output_guardrail("pre_call", None, entities) as guardrail:
+        assert await _HISTORY_TOOL_ARGUMENTS[endpoint](guardrail, {"number": _PHONE}) == {"number": _PHONE}
 
 
 def _anthropic_sse_chunks_led_by_a_non_object_data_line(*, line_in_its_own_chunk: bool) -> tuple[bytes, ...]:
@@ -4328,6 +4406,83 @@ async def test_apply_to_output_streaming_named_error_frame_holding_a_text_delta_
     wire: Final = b"".join(collected).decode()
     assert "4111" not in wire
     assert "<CREDIT_CARD>" in wire
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_many_leading_non_object_reads_still_mask():
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        mock_testing=True,
+        apply_to_output=True,
+        mock_redacted_text={"text": "<CREDIT_CARD>"},
+    )
+    leading_reads: Final = 7000
+    byte_chunks: Final = (
+        *([b"data: 5\n\n"] * leading_reads),
+        _anthropic_sse(
+            "message_start",
+            {"type": "message_start", "message": {"id": "msg_1", "model": "claude", "content": [], "usage": {}}},
+        ),
+        _anthropic_sse(
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        _anthropic_sse(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "4111 1111 1111 1111"}},
+        ),
+        _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _anthropic_sse("message_stop", {"type": "message_stop"}),
+    )
+
+    async def mock_stream():
+        for b in byte_chunks:
+            yield b
+
+    collected: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=mock_stream(),
+            request_data={},
+        )
+    ]
+
+    assert b"4111" not in b"".join(collected)
+    assert "".join(text for _, text in _anthropic_text_deltas(collected)) == "<CREDIT_CARD>"
+
+
+@pytest.mark.asyncio
+async def test_coalesce_first_sse_frame_classifies_each_read_only_once():
+    reads: Final = (
+        b": keepalive\n\n",
+        b"data: 5\n",
+        b"\ndata: 6\r\n\r",
+        b"\ndata: 7\n\nda",
+        b"ta: 8\r\r",
+        b'data: {"type": "ping"}\n\n',
+    )
+    classified_per_read: Final[list[tuple[bytes, bytes]]] = []
+
+    def recording_classifier(pending: bytearray, classified: int, appended: int) -> tuple[bytes, bytes, int]:
+        result: Final = _classify_completed_frames(pending, classified, appended)
+        classified_per_read.append(result[:2])
+        return result
+
+    async def upstream() -> AsyncIterator[object]:
+        for chunk in reads:
+            yield chunk
+
+    forwarded: Final = [chunk async for chunk in _coalesce_first_sse_frame(upstream(), recording_classifier)]
+
+    assert classified_per_read == [
+        (b": keepalive\n\n", b""),
+        (b"", b""),
+        (b"", b"data: 5\n\n"),
+        (b"", b"data: 6\r\n\r\ndata: 7\n\n"),
+        (b"", b"data: 8\r\r"),
+        (b"", b'data: {"type": "ping"}\n\n'),
+    ]
+    assert forwarded == [_SsePreface(b": keepalive\n\n"), b"".join(reads[1:])]
 
 
 @pytest.mark.asyncio
@@ -6981,3 +7136,164 @@ async def test_the_presidio_callback_masks_reply_text_and_leaves_tool_calls_as_t
 
     assert result["texts"] == ["Call <PHONE_NUMBER>"]
     assert [call["function"]["arguments"] for call in result["tool_calls"]] == [json.dumps({"to": _PHONE})]
+
+
+_PART_POSITION: Final = {"item_id": "msg_1", "output_index": 0, "content_index": 0}
+
+
+def _email_masking_guardrail() -> OPTIONAL_PresidioPIIMasking:
+    return OPTIONAL_PresidioPIIMasking(
+        mock_testing=True,
+        apply_to_output=True,
+        mock_redacted_text={"text": "I cannot help <EMAIL_ADDRESS>"},
+    )
+
+
+def _text_part_events(part_type: str, text: str) -> tuple[Mapping[str, object], tuple[object, ...]]:
+    deltas: Final = ("I cannot help ", "alice@example.com")
+    if part_type == "refusal":
+        return {"type": "refusal", "refusal": text}, (
+            *(
+                RefusalDeltaEvent(type=ResponsesAPIStreamEvents.REFUSAL_DELTA, **_PART_POSITION, delta=delta)
+                for delta in deltas
+            ),
+            RefusalDoneEvent(type=ResponsesAPIStreamEvents.REFUSAL_DONE, **_PART_POSITION, refusal=text),
+        )
+    return {"type": "output_text", "text": text, "annotations": []}, (
+        *(
+            OutputTextDeltaEvent(type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA, **_PART_POSITION, delta=delta)
+            for delta in deltas
+        ),
+        OutputTextDoneEvent(type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DONE, **_PART_POSITION, text=text),
+    )
+
+
+def _message_stream_events(part_type: str = "refusal") -> tuple[object, ...]:
+    part, text_events = _text_part_events(part_type, "I cannot help alice@example.com")
+    message: Final = BaseLiteLLMOpenAIResponseObject(type="message", id="msg_1", role="assistant", content=[part])
+    return (
+        *text_events,
+        OutputItemDoneEvent(type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE, output_index=0, item=message),
+        ResponseCompletedEvent(
+            type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+            response=ResponsesAPIResponse.model_validate(
+                {
+                    "id": "resp_1",
+                    "created_at": 1,
+                    "model": "gpt-4o",
+                    "object": "response",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [part],
+                        }
+                    ],
+                    "parallel_tool_calls": False,
+                    "tool_choice": "auto",
+                    "tools": [],
+                }
+            ),
+        ),
+    )
+
+
+async def _drain_output_masking(guardrail: OPTIONAL_PresidioPIIMasking, events: Iterable[object]) -> list[object]:
+    async def stream():
+        for event in events:
+            yield event
+
+    return [
+        event
+        async for event in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=stream(),
+            request_data={"input": "hello"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mask_and_unmask_cover_a_chat_refusal():
+    guardrail: Final = _email_masking_guardrail()
+    response: Final = ModelResponse(
+        choices=[Choices(index=0, message=Message(role="assistant", refusal="I cannot help alice@example.com"))]
+    )
+
+    await guardrail._process_response_for_pii(response=response, request_data={}, mode="mask")
+    assert response.choices[0].message.refusal == "I cannot help <EMAIL_ADDRESS>"
+
+    await guardrail._process_response_for_pii(
+        response=response,
+        request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS>": "alice@example.com"}}},
+        mode="unmask",
+    )
+    assert response.choices[0].message.refusal == "I cannot help alice@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("part_type", ["refusal", "output_text"])
+async def test_apply_to_output_masks_every_event_of_a_responses_message_stream(part_type: str):
+    collected: Final = await _drain_output_masking(_email_masking_guardrail(), _message_stream_events(part_type))
+
+    assert len(collected) == len(_message_stream_events(part_type))
+    assert "alice@example.com" not in json.dumps([event.model_dump() for event in collected], default=str)
+    assert "".join(event.delta for event in collected[:2]) == "I cannot help <EMAIL_ADDRESS>"
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_blocks_a_responses_stream_before_any_event_is_released():
+    guardrail: Final = _email_masking_guardrail()
+    blocked: Final = BlockedPiiEntityError(entity_type="EMAIL_ADDRESS", guardrail_name="presidio")
+
+    with patch.object(guardrail, "check_pii", side_effect=blocked):
+        with pytest.raises(BlockedPiiEntityError):
+            await _drain_output_masking(guardrail, _message_stream_events())
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_ends_a_responses_stream_before_any_event_when_the_analyzer_is_unreachable():
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://127.0.0.1:9/",
+        presidio_anonymizer_api_base="http://127.0.0.1:9/",
+        apply_to_output=True,
+    )
+
+    async def stream():
+        for event in _message_stream_events():
+            yield event
+
+    released: Final = guardrail.async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+        response=stream(),
+        request_data={"input": "hello"},
+    )
+
+    with pytest.raises(Exception, match="Presidio PII analysis failed"):
+        await anext(released)
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_ends_a_responses_stream_cut_short_mid_tool_call_before_releasing_its_raw_arguments():
+    tool_call: Final = BaseLiteLLMOpenAIResponseObject(
+        type="function_call", id="fc_1", call_id="call_1", name="save", arguments="", status="in_progress"
+    )
+
+    async def cut_short_stream():
+        yield OutputItemAddedEvent(type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED, output_index=0, item=tool_call)
+        for delta in ('{"email":', '"alice@example.com"}'):
+            yield FunctionCallArgumentsDeltaEvent(
+                type=ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA, item_id="fc_1", output_index=0, delta=delta
+            )
+
+    released: Final = _email_masking_guardrail().async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+        response=cut_short_stream(),
+        request_data={"input": "hello"},
+    )
+
+    with pytest.raises(UndeliverableStreamRewrite):
+        await anext(released)

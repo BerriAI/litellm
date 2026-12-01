@@ -184,7 +184,7 @@ from litellm.repositories.verification_token_repository import VerificationToken
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.router import Router
 from litellm.router_api import RegistryReader
-from litellm.rust_bridge._native import NativeDatabaseFailure, NativeRateCard
+from litellm.rust_bridge._rust import RateCard, RustDatabaseFailure
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
@@ -200,6 +200,7 @@ from .auth_utils import (
     get_model_from_request,
     get_request_route,
     get_request_route_template,
+    mark_authentication_failure,
     request_dispatched_to_pass_through_endpoint,
     request_fallback_model_names,
 )
@@ -720,13 +721,13 @@ def _is_cost_explicitly_configured(deployments: Sequence[DeploymentTypedDict]) -
     )
 
 
-def _deployment_rate_card(deployment: DeploymentTypedDict) -> NativeRateCard | None:
+def _deployment_rate_card(deployment: DeploymentTypedDict) -> RateCard | None:
     """The rate card of the cost map row a deployment registered under its id."""
     model_id: Final = (deployment.get("model_info") or _EMPTY_COST_ENTRY).get("id")
     return rate_card(model_id) if isinstance(model_id, str) else None
 
 
-def _prices_tokens_above_zero(card: NativeRateCard | None) -> bool:
+def _prices_tokens_above_zero(card: RateCard | None) -> bool:
     return card is not None and any(
         rate is not None and rate > 0 for rate in (card.input_cost_per_token, card.output_cost_per_token)
     )
@@ -1011,7 +1012,7 @@ def require_guardrail_modification_permission(team_object: LiteLLM_TeamTable | N
 
 
 async def check_tools_allowlist(
-    request_body: dict,
+    request_body: dict[str, object],
     valid_token: UserAPIKeyAuth | None,
     team_object: LiteLLM_TeamTable | None,
     route: str,
@@ -3703,14 +3704,7 @@ class _TeamNotFoundDetail(TypedDict):
 
 
 class TeamNotFoundError(HTTPException):
-    """The team row is provably absent, as opposed to merely unreadable.
-
-    ``get_team_object`` reports every failure as a 404, so a deleted team and a
-    database that would not answer are indistinguishable to its callers. Callers
-    that must not treat a degraded read as a definitive answer, such as the
-    authorization fallback in ``user_api_key_auth``, key on this subclass. It
-    stays a 404 carrying the same detail, so every other caller is unaffected.
-    """
+    """The team row is provably absent, as opposed to merely unreadable."""
 
     def __init__(self, team_id: str) -> None:
         detail: Final[_TeamNotFoundDetail] = {
@@ -3738,7 +3732,7 @@ async def _find_team_retrying_a_lost_connection(
     teams: Final = TeamRepository(prisma_client)
     try:
         return await teams.find_with_model_aliases(team_id, use_writer=use_writer)
-    except NativeDatabaseFailure as error:
+    except RustDatabaseFailure as error:
         if error.kind != "unreachable":
             raise
         verbose_proxy_logger.warning("Team read lost its database connection, retrying once: %s", error)
@@ -3968,8 +3962,8 @@ async def get_team_object(
     )
     if isinstance(read, TeamReadFailed):
         raise HTTPException(
-            status_code=404,
-            detail={"error": f"Team doesn't exist in db. Team={team_id}. Create team via `/team/new` call."},
+            status_code=503,
+            detail="Team policy is unavailable",
         ) from read.error
     return read
 
@@ -4402,7 +4396,11 @@ class ExperimentalUIJWTToken:
         try:
             return UserAPIKeyAuth.model_validate(json.loads(decrypted_token))
         except Exception as e:
-            raise Exception(f"Invalid hash key. Hash key={hashed_token}. Decrypted token={decrypted_token}. Error: {e}")
+            undecodable: Final = Exception(
+                f"Invalid hash key. Hash key={hashed_token}. Decrypted token={decrypted_token}. Error: {e}"
+            )
+            mark_authentication_failure(undecodable)
+            raise undecodable
 
 
 async def load_key_object(
@@ -4478,7 +4476,7 @@ async def _fetch_key(
     async with db_lookup_gate.current():
         try:
             return await VerificationTokenRepository(prisma_client).find_for_auth(hashed_token, use_writer=use_writer)
-        except NativeDatabaseFailure as e:
+        except RustDatabaseFailure as e:
             if proxy_logging_obj is not None:
                 _ = asyncio.create_task(
                     proxy_logging_obj.failure_handler(original_exception=e, duration=0.0, call_type="get_data")

@@ -1,3 +1,4 @@
+import { displayTimestamp } from "@/i18n/displayDate";
 import { LensControls, LensTabTrigger } from "@/components/lens/LensControls";
 import { readLensPolicy, type LensPolicy } from "@/components/lens/lensPolicy";
 import { lensEntityHref } from "@/components/lens/entityLinks";
@@ -653,7 +654,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   onUpdate,
   framed = false,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n: locale } = useTranslation();
   const rootClassName = framed ? undefined : "p-4";
   const teamUpdateSchema = useMemo(
     () =>
@@ -751,6 +752,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
 
   const teamEditAccess = useMemo(() => parseTeamEditAccess(teamData?.team_info?.caller_edit_access), [teamData]);
   const canEditTeam = is_team_admin || is_proxy_admin || teamEditAccess.kind !== "none";
+  const canCreateMemberKeys =
+    is_team_admin ||
+    canEditAsProxyAdmin ||
+    teamEditAccess.kind === "team_admin" ||
+    teamEditAccess.kind === "team_admin_disabled";
   const visibleTabs = useMemo(() => getTeamInfoVisibleTabs(canEditTeam), [canEditTeam]);
   const defaultTabKey = useMemo(() => getTeamInfoDefaultTab(editTeam, canEditTeam), [editTeam, canEditTeam]);
   const [activeTab, setActiveTab] = useUrlTab(
@@ -1971,9 +1977,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         <TeamMembersComponent
           teamData={teamData}
           canEditTeam={canEditTeam}
+          canCreateMemberKeys={canCreateMemberKeys}
           handleMemberDelete={handleMemberDelete}
           onMemberSpendReset={refreshTeamData}
           onMemberBudgetReset={refreshTeamData}
+          onMemberKeysCreated={refreshTeamData}
           setSelectedEditMember={setSelectedEditMember}
           setIsEditMemberModalVisible={setIsEditMemberModalVisible}
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}
@@ -2702,7 +2710,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
               </div>
               <div>
                 <p className="font-medium">{t("teams.teamInfo.settingsView.createdAt")}</p>
-                <div>{new Date(info.created_at).toLocaleString()}</div>
+                <div>{displayTimestamp(new Date(info.created_at), locale.language)}</div>
               </div>
               <div>
                 <h4 className="font-medium">{t("teams.teamInfo.editForm.metadata")}</h4>
