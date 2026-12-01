@@ -232,7 +232,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             litellm_call_id: served.call_id,
         },
         kwargs: Kwargs {
-            model: deployment.served().model,
+            model: deployment.served_model().model,
             custom_llm_provider: served.provider,
             litellm_call_id: served.call_id,
             litellm_trace_id: served.trace_id,

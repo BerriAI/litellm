@@ -9,6 +9,8 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         "litellm": MappingProxyType(
             {
                 "completion_cost": (".cost_calculator", "completion_cost"),
+                "anthropic_messages": (".messages.dispatch", "anthropic_messages"),
+                "anthropic_messages_handler": (".messages.dispatch", "anthropic_messages_handler"),
                 "_arealtime": (".realtime_api.main", "_arealtime"),
                 "acreate_realtime_client_secret": (".realtime_api.main", "acreate_realtime_client_secret"),
                 "acreate_realtime_transcription_session": (

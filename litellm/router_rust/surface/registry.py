@@ -156,7 +156,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.steps.prerouting import PreRoutingStrategies
     from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.utils import ModelInfo as ModelMapInfo
 
 # The PTU share teams and the team ceilings read so far.
@@ -2203,12 +2203,12 @@ class HostRegistry(HostModelInfo):
             if deployment is not None and deployment.model_name:
                 return deployment.model_name
             return model_id
-        listed, serving, raw = handle.lookup_name_serving(model_id, self._list_scope(None))
+        serving, raw = handle.lookup_name_serving(model_id, self._list_scope(None))
         self._raise_at(raw)
-        if not listed:
+        if not serving.listed:
             return None
-        if serving is not None:
-            return serving
+        if serving.name is not None:
+            return serving.name
         if self._core_is_recognized_model(model_id):
             return model_id
         if custom_llm_provider is None:
