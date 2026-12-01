@@ -1913,9 +1913,11 @@ impl Rig {
 
 /// `seconds` before (negative: after) now.
 pub(in crate::app) fn offset_from_now(seconds: i64) -> jiff::Timestamp {
-    jiff::Timestamp::now()
+    let at = jiff::Timestamp::now()
         .checked_sub(jiff::SignedDuration::from_secs(seconds))
-        .unwrap()
+        .unwrap();
+    // The ledger stores instants in microseconds.
+    jiff::Timestamp::from_microsecond(at.as_microsecond()).unwrap()
 }
 
 /// An override version holding one margin of `provider` over `window` (start, optional end) and,
