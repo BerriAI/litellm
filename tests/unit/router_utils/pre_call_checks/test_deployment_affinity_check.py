@@ -1,13 +1,17 @@
 import asyncio
 import itertools
 import json
-from collections.abc import Sequence
-from typing import Final
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from datetime import datetime, timedelta
+from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 import litellm
+from litellm.constants import SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import (
     DeploymentAffinityCheck,
@@ -1229,3 +1233,342 @@ async def test_previous_response_id_pin_holds_even_after_its_deployment_failed()
         },
         parent_otel_span=None,
     ) == [healthy_deployments[0]]
+
+
+SESSION_GROUP: Final = "session-group"
+SESSION_DEPLOYMENTS: Final = (
+    {"model_name": SESSION_GROUP, "litellm_params": {"model": "gpt-4o"}, "model_info": {"id": "A"}},
+    {"model_name": SESSION_GROUP, "litellm_params": {"model": "gpt-4o"}, "model_info": {"id": "B"}},
+)
+
+
+_PinCheck: TypeAlias = Callable[[str, Mapping[str, object], object, Mapping[str, object]], Awaitable[bool]]
+
+
+def _admitting(admits: bool) -> _PinCheck:
+    async def session_pin_admits(
+        model_group: str,
+        deployment: Mapping[str, object],
+        messages: object,
+        request_kwargs: Mapping[str, object],
+    ) -> bool:
+        return admits
+
+    return session_pin_admits
+
+
+async def _session_affinity_check(
+    admits: bool,
+    *,
+    user_key_pin: str | None = None,
+    responses_api: bool = False,
+    session_pin: str = "A",
+    pin_check: _PinCheck | None = None,
+) -> DeploymentAffinityCheck:
+    pins: Final = memory_pins()
+    await pins.set(
+        DeploymentAffinityCheck.get_session_affinity_cache_key(SESSION_GROUP, "session-1", user_key="caller"),
+        {"model_id": session_pin},
+        60,
+    )
+    if user_key_pin is not None:
+        await pins.set(
+            DeploymentAffinityCheck.get_affinity_cache_key(SESSION_GROUP, "caller"), {"model_id": user_key_pin}, 60
+        )
+    return DeploymentAffinityCheck(
+        pins=pins,
+        ttl_seconds=60,
+        enable_user_key_affinity=user_key_pin is not None,
+        enable_responses_api_affinity=responses_api,
+        enable_session_id_affinity=True,
+        session_pin_admits=pin_check or _admitting(admits),
+    )
+
+
+async def _filtered_ids(check: DeploymentAffinityCheck, request_kwargs: Mapping[str, object]) -> tuple[str, ...]:
+    filtered: Final = await check.async_filter_deployments(
+        model=SESSION_GROUP,
+        healthy_deployments=[dict(deployment) for deployment in SESSION_DEPLOYMENTS],
+        messages=None,
+        request_kwargs=dict(request_kwargs),
+    )
+    return tuple(deployment["model_info"]["id"] for deployment in filtered)
+
+
+SESSION_REQUEST: Final = {"metadata": {"session_id": "session-1", "user_api_key_hash": "caller"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("admits", "expected"), [(True, ("A",)), (False, ("A", "B"))])
+async def test_a_declined_session_pin_falls_through_to_every_healthy_deployment(
+    admits: bool, expected: tuple[str, ...]
+):
+    check: Final = await _session_affinity_check(admits)
+    assert await _filtered_ids(check, SESSION_REQUEST) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("user_key_pin", "expected"), [("A", ("A", "B")), ("B", ("B",))])
+async def test_a_declined_session_pin_also_skips_a_caller_pin_to_the_same_deployment(
+    user_key_pin: str, expected: tuple[str, ...]
+):
+    check: Final = await _session_affinity_check(False, user_key_pin=user_key_pin)
+    assert await _filtered_ids(check, SESSION_REQUEST) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_session_pin_to_a_deployment_outside_the_healthy_list_keeps_the_healthy_deployments():
+    check: Final = await _session_affinity_check(True, session_pin="C")
+    assert await _filtered_ids(check, SESSION_REQUEST) == ("A", "B")
+
+
+async def _undecidable(
+    model_group: str,
+    deployment: Mapping[str, object],
+    messages: object,
+    request_kwargs: Mapping[str, object],
+) -> bool:
+    raise ConnectionError("limit store unreachable")
+
+
+@pytest.mark.asyncio
+async def test_a_session_pin_check_that_fails_keeps_the_pin():
+    check: Final = await _session_affinity_check(False, pin_check=_undecidable)
+    assert await _filtered_ids(check, SESSION_REQUEST) == ("A",)
+
+
+@pytest.mark.asyncio
+async def test_a_previous_response_id_pin_holds_even_when_the_session_pin_is_declined():
+    check: Final = await _session_affinity_check(False, responses_api=True)
+    request: Final = {
+        **SESSION_REQUEST,
+        "previous_response_id": ResponsesAPIRequestUtils._build_responses_api_response_id(
+            custom_llm_provider="openai", model_id="A", response_id="resp_upstream"
+        ),
+    }
+    assert await _filtered_ids(check, request) == ("A",)
+
+
+class _SuccessSeen(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: asyncio.Queue[None] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.put_nowait(None)
+
+
+@pytest.fixture
+def router_successes() -> Iterator[_SuccessSeen]:
+    seen: Final = _SuccessSeen()
+    litellm.callbacks.append(seen)
+    try:
+        yield seen
+    finally:
+        if seen in litellm.callbacks:
+            litellm.callbacks.remove(seen)
+
+
+FROZEN_LATENCY_NOW: Final = datetime(2026, 3, 2, 9, 15, 30)
+
+
+class _LatencyClock:
+    def __init__(self, at: datetime) -> None:
+        self.at = at
+
+    def now(self) -> datetime:
+        return self.at
+
+    def advance(self, by: timedelta) -> None:
+        self.at = self.at + by
+
+
+@pytest.fixture
+def latency_clock(monkeypatch: pytest.MonkeyPatch) -> _LatencyClock:
+    clock: Final = _LatencyClock(FROZEN_LATENCY_NOW)
+    monkeypatch.setattr("litellm.router_strategy.lowest_latency.datetime", clock)
+    return clock
+
+
+def _capped_session_router(router_settings: Mapping[str, object]) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": SESSION_GROUP,
+                "litellm_params": {"model": "gpt-4o", "api_key": "fake-api-key", "mock_response": "ok", "rpm": 1},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("A", "B")
+        ],
+        model_group_alias={SESSION_ALIAS: SESSION_GROUP},
+        **router_settings,
+    )
+
+
+async def _session_turn(
+    router: litellm.Router, successes: _SuccessSeen, model: str, request_settings: Mapping[str, object]
+) -> str:
+    try:
+        request: Final = {"metadata": {"session_id": "capped-session"}, **request_settings}
+        response: Final = await router.acompletion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            **request,
+        )
+        await asyncio.wait_for(successes.logged.get(), timeout=10)
+        return response._hidden_params["model_id"]
+    finally:
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+
+
+SESSION_ALIAS: Final = "session-alias"
+LATENCY_SESSION: Final = {
+    "routing_strategy": "latency-based-routing",
+    "optional_pre_call_checks": ["session_affinity"],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("latency_clock")
+@pytest.mark.parametrize(
+    ("router_settings", "models", "second_turn_settings", "moves"),
+    [
+        (LATENCY_SESSION, (SESSION_GROUP, SESSION_GROUP), {}, True),
+        (
+            {**LATENCY_SESSION, "optional_pre_call_checks": ["session_affinity", "enforce_model_rate_limits"]},
+            (SESSION_GROUP, SESSION_GROUP),
+            {},
+            True,
+        ),
+        (LATENCY_SESSION, (SESSION_ALIAS, SESSION_ALIAS), {}, True),
+        (LATENCY_SESSION, (SESSION_GROUP, SESSION_ALIAS), {}, False),
+        (
+            {
+                **LATENCY_SESSION,
+                "routing_strategy": "simple-shuffle",
+                "routing_groups": [
+                    {"group_name": "latency", "models": [SESSION_GROUP], "routing_strategy": "latency-based-routing"}
+                ],
+            },
+            (SESSION_GROUP, SESSION_GROUP),
+            {},
+            True,
+        ),
+        ({**LATENCY_SESSION, "routing_strategy": "simple-shuffle"}, (SESSION_GROUP, SESSION_GROUP), {}, False),
+        (LATENCY_SESSION, (SESSION_GROUP, SESSION_GROUP), {"routing_strategy": "simple-shuffle"}, False),
+        (
+            {
+                **LATENCY_SESSION,
+                "routing_groups": [
+                    {"group_name": "shuffled", "models": [SESSION_GROUP], "routing_strategy": "simple-shuffle"}
+                ],
+            },
+            (SESSION_GROUP, SESSION_GROUP),
+            {},
+            False,
+        ),
+    ],
+    ids=[
+        "latency",
+        "latency-with-model-rate-limits",
+        "alias",
+        "alias-after-group-traffic",
+        "latency-routing-group",
+        "simple-shuffle",
+        "request-override",
+        "simple-shuffle-routing-group",
+    ],
+)
+async def test_a_session_moves_off_its_pin_only_when_latency_routing_finds_the_pin_exhausted(
+    router_successes: _SuccessSeen,
+    router_settings: Mapping[str, object],
+    models: tuple[str, str],
+    second_turn_settings: Mapping[str, object],
+    moves: bool,
+):
+    router: Final = _capped_session_router(router_settings)
+    first: Final = await _session_turn(router, router_successes, models[0], {})
+    second: Final = await _session_turn(router, router_successes, models[1], second_turn_settings)
+    assert {first, second} <= {"A", "B"}
+    assert (second != first) is moves
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repin", [True, False], ids=["repin-on-failover", "default"])
+async def test_a_capacity_failover_moves_the_session_pin_only_with_repinning_enabled(
+    router_successes: _SuccessSeen, latency_clock: _LatencyClock, repin: bool
+) -> None:
+    router: Final = _capped_session_router({**LATENCY_SESSION, "session_affinity_repin_on_failover": repin})
+    first: Final = await _session_turn(router, router_successes, SESSION_GROUP, {})
+    second: Final = await _session_turn(router, router_successes, SESSION_GROUP, {})
+    assert {first, second} == {"A", "B"}
+
+    latency_clock.advance(timedelta(minutes=1))
+
+    assert await _session_turn(router, router_successes, SESSION_GROUP, {}) == (second if repin else first)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("latency_clock")
+@pytest.mark.parametrize(
+    "session_in_provider_metadata", [True, False], ids=["session-in-provider-metadata", "session-in-internal-metadata"]
+)
+async def test_capacity_failover_keeps_declined_pin_out_of_provider_metadata(
+    router_successes: _SuccessSeen, session_in_provider_metadata: bool
+) -> None:
+    router: Final = _capped_session_router({**LATENCY_SESSION, "session_affinity_repin_on_failover": True})
+    session: Final = {"session_id": "capped-session"}
+    provider_metadata: Final = {"customer_id": "customer-123", **(session if session_in_provider_metadata else {})}
+    internal_metadata: Final = {} if session_in_provider_metadata else dict(session)
+    request: Final = {"metadata": provider_metadata, "litellm_metadata": internal_metadata}
+
+    first: Final = await _session_turn(router, router_successes, SESSION_GROUP, request)
+    second: Final = await _session_turn(router, router_successes, SESSION_GROUP, request)
+
+    assert {first, second} == {"A", "B"}
+    assert provider_metadata["customer_id"] == "customer-123"
+    assert SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY not in provider_metadata
+    assert internal_metadata[SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY] == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pick_input", "expected"),
+    [(None, "A"), ("tokens past the budget", "B"), (["tokens past the budget"], "B")],
+    ids=["no-input", "text", "text-list"],
+)
+async def test_input_passed_beside_the_request_counts_against_the_pinned_deployment_budget(
+    latency_clock: _LatencyClock, pick_input: object, expected: str
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": SESSION_GROUP,
+                "litellm_params": {"model": "gpt-4o", "api_key": "fake-api-key", "tpm": 1000},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("A", "B")
+        ],
+        routing_strategy="latency-based-routing",
+        optional_pre_call_checks=["session_affinity"],
+    )
+    try:
+        minute: Final = latency_clock.now().strftime("%Y-%m-%d-%H-%M")
+        router.lowestlatency_logger.router_cache.set_cache(
+            key=f"{SESSION_GROUP}_map", value={"A": {minute: {"tpm": 1000, "rpm": 0}}}
+        )
+        await router.health().session_pins.set(
+            DeploymentAffinityCheck.get_session_affinity_cache_key(SESSION_GROUP, "budget-session", None),
+            {"model_id": "A"},
+            60,
+        )
+
+        picked: Final = await router.async_get_available_deployment(
+            model=SESSION_GROUP, request_kwargs={"metadata": {"session_id": "budget-session"}}, input=pick_input
+        )
+
+        assert picked["model_info"]["id"] == expected
+    finally:
+        router.discard()

@@ -243,6 +243,12 @@ RESTORED_GLOBALS: Final = (
     "token_counter",
     "initialized_langfuse_clients",
 )
+IMPORTED_LISTS: Final = MappingProxyType(
+    {
+        name: (getattr(litellm, name), tuple(getattr(litellm, name)))
+        for name in ("_known_custom_logger_compatible_callbacks",)
+    }
+)
 MODULE_LEVEL_CLIENTS: Final = ("module_level_client", "module_level_aclient")
 SESSION_CLIENTS: Final = ("base_llm_aiohttp_handler", "httpx_client", "aclient", "client")
 ONE_PIXEL_PNG: Final = base64.b64decode(
@@ -430,6 +436,9 @@ def isolate_litellm_globals() -> Iterator[None]:
     for name in MODULE_LEVEL_CLIENTS:
         litellm.__dict__.pop(name, None)
     tool_registry_writer_module._tool_policy_registry = None
+    for name, (imported_list, entries) in IMPORTED_LISTS.items():
+        imported_list[:] = entries
+        setattr(litellm, name, imported_list)
     yield
     _flush_client_caches()
     clear_cached_imports()
