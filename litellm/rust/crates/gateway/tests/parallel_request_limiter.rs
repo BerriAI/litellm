@@ -235,15 +235,15 @@ async fn a_complete_answer_gives_its_parallel_slot_back_before_it_goes_out() {
     })
     .await;
 
-    let answered = send(&app, complete()).await;
+    let response = send(&app, complete()).await;
     let again = send(&app, complete()).await;
     let failed = send(&app, failing()).await;
     let after_the_failure = send(&app, complete()).await;
 
     assert_eq!(
         (
-            answered.status(),
-            ratelimit_headers(&answered),
+            response.status(),
+            ratelimit_headers(&response),
             again.status(),
             failed.status(),
             ratelimit_headers(&failed),

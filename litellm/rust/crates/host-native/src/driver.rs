@@ -85,7 +85,7 @@ where
                 MachineStep::Complete(complete) => return Ok(Boundary::Complete(complete)),
                 MachineStep::Suspended(request) => request,
             };
-            let answered = match request {
+            let handled = match request {
                 HostRequest::Intercept(InterceptRequest::ResultReady { facts, reply }) => {
                     reply.send(self.interceptors.result_ready(facts).await);
                     Ok(())
@@ -112,7 +112,7 @@ where
                     Ok(())
                 }
                 HostRequest::Stream(StreamDelivery::Offer(head, chunks, reply)) => {
-                    if self.takes_streams && !self.services.answers_calls() {
+                    if self.takes_streams && !self.services.handles_calls() {
                         reply.send(Offered::Taken);
                         return Ok(Boundary::Stream(head, chunks));
                     }
@@ -128,7 +128,7 @@ where
                     return Ok(Boundary::Chunk(chunk));
                 }
             };
-            if let Err(error) = answered {
+            if let Err(error) = handled {
                 return self.fail(error).await.map(Boundary::Complete);
             }
         }

@@ -503,7 +503,7 @@ fn azure_module_settings<'py>(
     })
 }
 
-enum Answered {
+enum ResponseKind {
     Stream,
     Whole { verbatim: bool },
 }
@@ -533,11 +533,11 @@ pub(super) struct MessagesPythonHost {
     requested_stream: bool,
     arguments: Option<Py<PyDict>>,
     interceptor: Option<Py<PyAny>>,
-    pending_answer: Option<Reply<()>>,
+    pending_response: Option<Reply<()>>,
     pending_intercept: Option<Reply<bool>>,
     pending_short_circuit: Option<(bool, Reply<bool>)>,
-    answer: Option<Py<PyAny>>,
-    answered: Option<Answered>,
+    host_response: Option<Py<PyAny>>,
+    response_kind: Option<ResponseKind>,
     stream_opened: bool,
 }
 
@@ -561,11 +561,11 @@ impl MessagesPythonHost {
             requested_stream: false,
             arguments: None,
             interceptor: None,
-            pending_answer: None,
+            pending_response: None,
             pending_intercept: None,
             pending_short_circuit: None,
-            answer: None,
-            answered: None,
+            host_response: None,
+            response_kind: None,
             stream_opened: false,
         }
     }
@@ -618,15 +618,15 @@ impl MessagesPythonHost {
         py: Python<'_>,
         stream: bool,
         reply: Reply<bool>,
-        answer: Py<PyAny>,
+        host_response: Py<PyAny>,
     ) -> PyResult<Option<Py<PyAny>>> {
-        if answer.is_none(py) {
+        if host_response.is_none(py) {
             return self.begin_interceptor(py, stream, reply);
         }
-        self.answer = Some(answer);
-        self.answered = Some(match stream {
-            true => Answered::Stream,
-            false => Answered::Whole { verbatim: false },
+        self.host_response = Some(host_response);
+        self.response_kind = Some(match stream {
+            true => ResponseKind::Stream,
+            false => ResponseKind::Whole { verbatim: false },
         });
         reply.send(true);
         Ok(None)
@@ -643,29 +643,29 @@ impl MessagesPythonHost {
             reply.send(false);
             return Ok(None);
         }
-        let pending = self.start_answer(py, stream)?;
+        let pending = self.start_response(py, stream)?;
         self.pending_intercept = Some(reply);
         Ok(Some(pending))
     }
 
-    fn begin_answer(
+    fn begin_response(
         &mut self,
         py: Python<'_>,
         stream: bool,
         reply: Reply<()>,
     ) -> PyResult<Option<Py<PyAny>>> {
-        let pending = self.start_answer(py, stream)?;
-        self.pending_answer = Some(reply);
+        let pending = self.start_response(py, stream)?;
+        self.pending_response = Some(reply);
         Ok(Some(pending))
     }
 
-    fn start_answer(&mut self, py: Python<'_>, stream: bool) -> PyResult<Py<PyAny>> {
+    fn start_response(&mut self, py: Python<'_>, stream: bool) -> PyResult<Py<PyAny>> {
         let module = py.import(ROUTE_HOST_MODULE)?;
         let request = self.view.request(py)?;
         let pending = match &self.interceptor {
             Some(interceptor) => {
                 module
-                    .getattr("answer")?
+                    .getattr("respond")?
                     .call1((interceptor, request, stream, self.hooked))?
             }
             None => module
@@ -675,10 +675,10 @@ impl MessagesPythonHost {
         if pending.is_none() {
             return Err(litellm_host_python::Error::MissingState.into());
         }
-        self.answered = Some(match (stream, &self.interceptor) {
-            (true, _) => Answered::Stream,
-            (false, Some(_)) => Answered::Whole { verbatim: false },
-            (false, None) => Answered::Whole { verbatim: true },
+        self.response_kind = Some(match (stream, &self.interceptor) {
+            (true, _) => ResponseKind::Stream,
+            (false, Some(_)) => ResponseKind::Whole { verbatim: false },
+            (false, None) => ResponseKind::Whole { verbatim: true },
         });
         Ok(pending.unbind())
     }
@@ -1315,8 +1315,8 @@ impl PythonBinding for MessagesPythonHost {
         py: Python<'_>,
         response: litellm_inference_messages::MessagesBody,
     ) -> PyResult<Py<PyAny>> {
-        if let Some(answer) = self.answer.take() {
-            return Ok(answer);
+        if let Some(host_response) = self.host_response.take() {
+            return Ok(host_response);
         }
         let public = public_json_response(py, ROUTE_HOST_MODULE, &response)?;
         py.import(ROUTE_HOST_MODULE)?
@@ -1326,9 +1326,9 @@ impl PythonBinding for MessagesPythonHost {
     }
 
     fn deliver_response(&mut self, py: Python<'_>, response: Py<PyAny>) -> PyResult<Py<PyAny>> {
-        match self.answered.take() {
-            Some(Answered::Stream) => return self.cache.wrap_stream(py, response),
-            Some(Answered::Whole { verbatim }) => {
+        match self.response_kind.take() {
+            Some(ResponseKind::Stream) => return self.cache.wrap_stream(py, response),
+            Some(ResponseKind::Whole { verbatim }) => {
                 self.cache.store_response(py, response.bind(py), verbatim)?;
             }
             None if self.requested_stream => {}
@@ -1415,7 +1415,7 @@ impl PythonHostCalls<Messages> for MessagesPythonHost {
             }
             MessagesHostCall::PreRequest(reply) => self.begin_pre_request(py, reply).map(Some),
             MessagesHostCall::Safeguards(op) => self.safeguards.begin(py, op).map(Some),
-            MessagesHostCall::Answer { stream, reply } => self.begin_answer(py, stream, reply),
+            MessagesHostCall::Respond { stream, reply } => self.begin_response(py, stream, reply),
             MessagesHostCall::Intercept { stream, reply } => {
                 self.begin_intercept(py, stream, reply)
             }
@@ -1436,13 +1436,13 @@ impl PythonHostCalls<Messages> for MessagesPythonHost {
                 .resume_short_circuit(py, stream, reply, result?)
                 .map_err(InvokeError::Python);
         }
-        if let Some(reply) = self.pending_answer.take() {
-            self.answer = Some(result?);
+        if let Some(reply) = self.pending_response.take() {
+            self.host_response = Some(result?);
             reply.send(());
             return Ok(None);
         }
         if let Some(reply) = self.pending_intercept.take() {
-            self.answer = Some(result?);
+            self.host_response = Some(result?);
             reply.send(true);
             return Ok(None);
         }
@@ -1471,11 +1471,11 @@ impl PythonOwned for MessagesPythonHost {
         self.pre_request = None;
         self.safeguards.close();
         self.interceptor = None;
-        self.pending_answer = None;
+        self.pending_response = None;
         self.pending_intercept = None;
         self.pending_short_circuit = None;
-        self.answer = None;
-        self.answered = None;
+        self.host_response = None;
+        self.response_kind = None;
         self.arguments = None;
     }
     fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -1485,7 +1485,7 @@ impl PythonOwned for MessagesPythonHost {
         self.safeguards.traverse(visit)?;
         visit.call(&self.interceptor)?;
         visit.call(&self.arguments)?;
-        visit.call(&self.answer)
+        visit.call(&self.host_response)
     }
 }
 

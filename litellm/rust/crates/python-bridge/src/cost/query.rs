@@ -244,15 +244,31 @@ pub(crate) fn rates<V: CatalogView + ?Sized>(
     })
 }
 
-/// `_apply_cost_discount` then `_apply_cost_margin`: the adjusted cost, the discount percent and amount, and the
-/// margin percent, fixed amount and total
+/// A cost after `_apply_cost_discount` then `_apply_cost_margin`
+#[pyclass(
+    frozen,
+    get_all,
+    name = "AdjustedCost",
+    module = "litellm.rust_bridge._native"
+)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct AdjustedCost {
+    cost: f64,
+    discount_percent: f64,
+    discount_amount: f64,
+    margin_percent: f64,
+    margin_fixed_amount: f64,
+    margin_total_amount: f64,
+}
+
+/// `_apply_cost_discount` then `_apply_cost_margin`
 pub(crate) fn adjust(
     config: &CostConfig,
     cost: f64,
     provider: Option<&str>,
     model: Option<&str>,
     region: Option<&str>,
-) -> (f64, f64, f64, f64, f64, f64) {
+) -> AdjustedCost {
     let applied = adjusted(
         &config.discounts,
         &config.margins,
@@ -263,14 +279,14 @@ pub(crate) fn adjust(
             region,
         },
     );
-    (
-        applied.cost,
-        applied.discount.percent,
-        applied.discount.amount,
-        applied.margin.percent,
-        applied.margin.fixed,
-        applied.margin.total,
-    )
+    AdjustedCost {
+        cost: applied.cost,
+        discount_percent: applied.discount.percent,
+        discount_amount: applied.discount.amount,
+        margin_percent: applied.margin.percent,
+        margin_fixed_amount: applied.margin.fixed,
+        margin_total_amount: applied.margin.total,
+    }
 }
 
 #[cfg(test)]

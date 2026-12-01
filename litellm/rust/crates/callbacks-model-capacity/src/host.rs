@@ -169,7 +169,7 @@ pub trait HostTransport: Send + Sync + 'static {
     fn call_now(&self, method: &'static str, args: Value) -> Result<Value, String>;
 }
 
-fn answered<T: DeserializeOwned>(method: &'static str, raw: Value) -> Result<T, CapacityError> {
+fn parsed_reply<T: DeserializeOwned>(method: &'static str, raw: Value) -> Result<T, CapacityError> {
     let reply: Reply = serde_json::from_value(raw).map_err(|error| CapacityError::Shape {
         method,
         detail: error.to_string(),
@@ -196,7 +196,7 @@ impl<D: HostTransport> JsonHost<D> {
             let raw = pending
                 .await
                 .map_err(|detail| CapacityError::Shape { method, detail })?;
-            answered(method, raw)
+            parsed_reply(method, raw)
         })
     }
 
@@ -209,7 +209,7 @@ impl<D: HostTransport> JsonHost<D> {
             .0
             .call_now(method, args)
             .map_err(|detail| CapacityError::Shape { method, detail })?;
-        answered(method, raw)
+        parsed_reply(method, raw)
     }
 }
 

@@ -4,7 +4,8 @@
 mod query;
 
 pub(crate) use query::{
-    NativeRateCard, RoutePricing, adjust, adjustment_config, bound, price, rates, token_call,
+    AdjustedCost, NativeRateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
+    token_call,
 };
 
 use std::borrow::Cow;

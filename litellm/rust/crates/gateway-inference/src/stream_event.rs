@@ -70,9 +70,9 @@ pub enum Kind {
     Lifecycle,
     /// Generated output: the stream is the answer from here on.
     Content,
-    /// The provider's error. `status` and `answer` are what the provider answers a request with
+    /// The provider's error. `status` and `data` are what the provider answers a request with
     /// when it fails the same way before any stream.
-    Failed { status: u16, answer: String },
+    Failed { status: u16, data: String },
 }
 
 /// What one event of a stream says.
