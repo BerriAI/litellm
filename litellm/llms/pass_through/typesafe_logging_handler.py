@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.litellm_logging import (
     get_standard_logging_object_payload,  # pyright: ignore[reportUnknownVariableType]  # legacy helper has an untyped signature
 )
+from litellm.litellm_core_utils.model_cost_table import priced_now
 from litellm.llms.eu_jev.common_utils import EU_JEV_LATEST_MODEL, eu_jev_registry_model
 from litellm.llms.laya.common_utils import laya_response_model
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -55,7 +56,7 @@ def _pricing_for(model_keys: tuple[str, ...]) -> _RegistryPricing:
         try:
             return _REGISTRY_PRICING_ADAPTER.validate_python(
                 apply_decisions_pricing(
-                    litellm.model_cost[model_key]  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # registry is dynamically typed
+                    priced_now(litellm.model_cost[model_key])  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # registry is dynamically typed
                 )
             )
         except ValidationError:

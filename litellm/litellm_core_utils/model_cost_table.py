@@ -9,6 +9,7 @@ from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
+from itertools import chain
 from typing import Final, Generic, ParamSpec, TypeVar
 
 from litellm._internal_context import current_billing_time
@@ -102,11 +103,12 @@ class _Switches:
 
 
 def _switches_of(rows: Iterable[object]) -> tuple[datetime, ...]:
+    scheduled: Final = (row for row in rows if isinstance(row, Mapping) and SCHEDULED_PRICING in row)
     return tuple(
-        moment
-        for row in rows
-        if isinstance(row, Mapping) and SCHEDULED_PRICING in row
-        for moment in scheduled_switches(row[SCHEDULED_PRICING])  # pyright: ignore[reportUnknownArgumentType]  # an untyped cost map row
+        chain.from_iterable(
+            scheduled_switches(row[SCHEDULED_PRICING])  # pyright: ignore[reportUnknownArgumentType]  # an untyped cost map row
+            for row in scheduled
+        )
     )
 
 

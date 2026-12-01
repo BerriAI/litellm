@@ -79,6 +79,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.litellm_core_utils.model_cost_table import priced_now
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -301,7 +302,7 @@ def _backend_cost_entry(
     except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
         return None
     entry: Final[object] = host.dynamic().model_cost.get(str(info.get("key") or ""))
-    return _MODEL_INFO_ADAPTER.validate_python(entry) if isinstance(entry, dict) else None
+    return _MODEL_INFO_ADAPTER.validate_python(priced_now(entry)) if isinstance(entry, dict) else None
 
 
 def _inherited_cache_pricing(
