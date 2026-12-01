@@ -1076,11 +1076,10 @@ async def get_mcp_diagnostics_target(
     )
     if stored is None:
         raise HTTPException(status_code=404, detail="MCP server not found")
-    row: Final = LiteLLM_MCPServerTable.model_validate(stored.model_dump())
-    await require_eligible_remote_server(row, protected, status=MCPApprovalStatus.active)
-    if row.url is None:
+    await require_eligible_remote_server(stored, protected, status=MCPApprovalStatus.active)
+    if stored.url is None:
         raise HTTPException(status_code=403, detail="MCP server is not eligible")
-    return row.url, TypeAdapter[MCPTransportType](MCPTransportType).validate_python(row.transport)
+    return stored.url, TypeAdapter[MCPTransportType](MCPTransportType).validate_python(stored.transport)
 
 
 async def get_mcp_servers(prisma_client: PrismaClient, server_ids: Iterable[str]) -> list[LiteLLM_MCPServerTable]:

@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from datetime import datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
@@ -91,7 +92,12 @@ def changed_audit_fields(
 def _changed_values(snapshot: MCPAuditTransition | None, fields: tuple[str, ...]) -> MCPAuditTransition | None:
     if snapshot is None or not fields:
         return None
-    return MCPAuditTransition.model_validate(snapshot.model_dump(include=frozenset(fields)))
+    return MCPAuditTransition.model_validate(_changed_snapshot(snapshot, fields))
+
+
+def _changed_snapshot(snapshot: MCPAuditTransition, fields: tuple[str, ...]) -> Mapping[str, object]:
+    values: Final[Mapping[str, object]] = snapshot.model_dump()
+    return MappingProxyType({field: values[field] for field in fields if field in values})
 
 
 def _event(row: "LiteLLM_AuditLog") -> MCPAuditEvent:
@@ -132,7 +138,7 @@ class _AuditStoredValue(MCPAuditTransition):
 
 def audit_snapshot(snapshot: MCPAuditTransition, principal: MCPAuditPrincipal, fields: tuple[str, ...]) -> str:
     value: Final = _AuditStoredValue(effective_subject=principal.subject)
-    return value.model_copy(update=snapshot.model_dump(include=frozenset(fields))).model_dump_json(exclude_none=True)
+    return value.model_copy(update=_changed_snapshot(snapshot, fields)).model_dump_json(exclude_none=True)
 
 
 async def list_mcp_audit_events(prisma: "PrismaClient", *, limit: int, offset: int) -> MCPAuditPage:

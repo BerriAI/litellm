@@ -3019,7 +3019,7 @@ if MCP_AVAILABLE:
         mcp_server_record_deleted: Final = await delete_mcp_server(
             prisma_client,
             server_id,
-            **({"check_stored": check_stored} if delegated else {}),
+            check_stored=check_stored if delegated else None,
             **_registry_audit_args(user_api_key_dict),
         )
 

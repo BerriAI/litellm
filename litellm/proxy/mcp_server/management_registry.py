@@ -38,7 +38,6 @@ _RESERVED: Final = frozenset(
 class DelegatedServerFields(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    server_name: _Name | None = None
     alias: _Name | None = None
     description: _Description | None = None
     allowed_tools: _Tools | None = None
@@ -62,6 +61,7 @@ class DelegatedServerCreate(DelegatedServerFields):
 
 class DelegatedServerUpdate(DelegatedServerFields):
     server_id: _Name
+    server_name: _Name | None = None
 
 
 class _ImportedConnector(BaseModel):
