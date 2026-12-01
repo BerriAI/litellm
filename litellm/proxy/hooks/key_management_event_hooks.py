@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes
 from litellm.proxy._types import (
     GenerateKeyRequest,
@@ -590,12 +591,23 @@ class KeyManagementEventHooks:
                     team_id=response.get("team_id", "Default Team"),
                     key_alias=response.get("key_alias", None),
                 )
-                for email_logger in initialized_email_loggers:
-                    if isinstance(email_logger, BaseEmailLogger):
+
+                async def _failure(email_logger: CustomLogger) -> Exception | None:
+                    if not isinstance(email_logger, BaseEmailLogger):
+                        return None
+                    try:
                         await email_logger.send_key_created_email(
                             send_key_created_email_event=event,
                             await_delivery=await_delivery,
                         )
+                    except Exception as e:  # noqa: BLE001  # one provider failing must not stop the others
+                        return e
+                    return None
+
+                failures: Final = tuple([await _failure(email_logger) for email_logger in initialized_email_loggers])
+                undelivered: Final = tuple(failure for failure in failures if failure is not None)
+                if undelivered and len(undelivered) == len(failures):
+                    raise undelivered[0]
                 return True
         except ImportError:
             pass

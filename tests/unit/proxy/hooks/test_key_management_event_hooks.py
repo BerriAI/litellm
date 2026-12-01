@@ -931,3 +931,40 @@ async def test_key_created_email_reports_a_refusing_mail_server_only_when_delive
             await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
     else:
         assert await KeyManagementEventHooks.send_key_created_email(response) is True
+
+
+@pytest.mark.asyncio
+async def test_awaited_key_created_email_counts_as_sent_when_another_provider_accepts_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm_enterprise.enterprise_callbacks.send_emails.base_email import BaseEmailLogger
+
+    class _RefusingEmailLogger(BaseEmailLogger):
+        async def send_email_and_confirm(
+            self, from_email: str, to_email: list[str], subject: str, html_body: str
+        ) -> None:
+            raise ValueError("The SMTP server did not accept the email, see the proxy logs")
+
+    class _AcceptingEmailLogger(BaseEmailLogger):
+        recipients: tuple[str, ...] = ()
+
+        async def send_email(self, from_email: str, to_email: list[str], subject: str, html_body: str) -> None:
+            self.recipients = (*self.recipients, *to_email)
+
+    class _UserTable:
+        async def find_unique(self, where: dict[str, str]) -> LiteLLM_UserTable:
+            return LiteLLM_UserTable(user_id=where["user_id"], user_email="alice@example.com")
+
+    accepting: Final = _AcceptingEmailLogger()
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_usertable=_UserTable()))
+    )
+
+    def _email_loggers(callback_type: type[BaseEmailLogger]) -> list[BaseEmailLogger]:
+        return [_RefusingEmailLogger(), accepting]
+
+    monkeypatch.setattr(litellm.logging_callback_manager, "get_custom_loggers_for_type", _email_loggers)
+    response: Final = GenerateKeyResponse(key="sk-smtp-email", token="hashed", user_id="alice")
+
+    assert await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True) is True
+    assert accepting.recipients == ("alice@example.com",)
