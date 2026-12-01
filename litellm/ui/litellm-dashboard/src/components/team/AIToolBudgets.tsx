@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, ChevronDown } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { ArrowUpRight, ChevronDown, ChevronRight } from "lucide-react";
+import { useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { parseUsageClient } from "@/app/(dashboard)/usage/_components/components/overview/agentCatalog";
 import { usageHrefForTeam, usageHrefForTeamMemberClient } from "@/app/(dashboard)/usage/_components/usageUrlState";
@@ -8,11 +8,11 @@ import { AIToolLogo } from "@/components/shared/AIToolLogo";
 import { AI_TOOLS } from "@/components/shared/aiTools";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
+import { formatNumberWithCommas } from "@/utils/dataUtils";
 
 const memberPath = "/team/{team_id}/member/{user_id}/ai_tool_budgets";
 const teamPath = "/team/{team_id}/ai_tool_budgets";
@@ -38,14 +38,20 @@ const budgetQuery = (teamId: string, userId?: string) => {
   };
 };
 
-const usdOptions = {
-  style: "currency",
-  currency: "USD",
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 8,
-} as const;
-const usd = new Intl.NumberFormat("en-US", usdOptions);
-const money = (value: number) => (value > 0 && value < 0.00000001 ? "<$0.00000001" : usd.format(value));
+const belowCent = "<$0.01";
+const isSubcent = (value: number) => value > 0 && value < 0.01;
+const money = (value: number) => (isSubcent(value) ? belowCent : `$${formatNumberWithCommas(value, 2)}`);
+const inputAmount = (value: number | null | undefined) => {
+  if (value == null) return "";
+  return isSubcent(value) ? belowCent : formatNumberWithCommas(value, 2).replaceAll(",", "");
+};
+const parseAmount = (draft: string | undefined, saved: number | null) => {
+  if (draft === undefined) return saved;
+  const text = draft.trim();
+  if (text === "") return null;
+  return /^(?:\d+\.?\d*|\.\d+)$/.test(text) ? Number(text) : NaN;
+};
+const toolLabel = (toolId: string) => knownTools.get(toolId) ?? toolId.replace(/^user-agent:/, "");
 
 const limitState = ({ spend, max_budget }: Budget) => {
   if (max_budget == null) return null;
@@ -55,41 +61,50 @@ const limitState = ({ spend, max_budget }: Budget) => {
 
 const meterColor = { atLimit: "bg-destructive", nearLimit: "bg-amber-500" };
 
-export function AIToolBudgetAction({
-  teamId,
-  userId,
-  onOpen,
-}: {
-  teamId: string;
-  userId?: string;
-  onOpen: () => void;
-}) {
+const priority = (budget: Budget) => {
+  const state = limitState(budget);
+  if (state === "atLimit") return 0;
+  if (state === "nearLimit") return 1;
+  return budget.max_budget != null ? 2 : 3;
+};
+
+const compareBudgets = (a: Budget, b: Budget) => priority(a) - priority(b) || b.spend - a.spend;
+
+export function AIToolBudgetCell({ teamId, userId, onOpen }: { teamId: string; userId: string; onOpen: () => void }) {
   const { t } = useTranslation();
   const { data } = useQuery(budgetQuery(teamId, userId));
-  const atLimit = data?.filter((budget) => limitState(budget) === "atLimit").length ?? 0;
-  const nearLimit = data?.filter((budget) => limitState(budget) === "nearLimit").length ?? 0;
+  if (!data) return <span className="text-muted-foreground">–</span>;
+  const tools = data.filter(({ spend, max_budget }) => spend > 0 || max_budget != null).sort(compareBudgets);
   return (
-    <div className="flex flex-col items-start gap-1">
-      <Button variant="outline" size="sm" onClick={onOpen}>
-        {t("teams.aiToolBudgets.title")}
-      </Button>
-      {data && (
-        <p className="text-xs text-muted-foreground tabular-nums">
-          {t("teams.aiToolBudgets.totalSpend", {
-            spend: money(data.reduce((total, budget) => total + budget.spend, 0)),
-          })}
-          {atLimit > 0 && (
-            <span className="text-destructive"> · {t("teams.aiToolBudgets.atLimitCount", { count: atLimit })}</span>
-          )}
-          {nearLimit > 0 && (
-            <span className="text-amber-700 dark:text-amber-400">
-              {" "}
-              · {t("teams.aiToolBudgets.nearLimitCount", { count: nearLimit })}
+    <Button
+      variant="ghost"
+      size="sm"
+      onClick={onOpen}
+      aria-label={t("teams.aiToolBudgets.viewDetails")}
+      className="h-auto gap-2 px-2 py-1 text-xs tabular-nums"
+    >
+      {tools.length === 0 && <span className="text-muted-foreground">–</span>}
+      {tools.slice(0, 2).map((budget) => {
+        const label = toolLabel(budget.tool_id);
+        const state = limitState(budget);
+        const status = state ? ` · ${t(`teams.aiToolBudgets.${state}`)}` : "";
+        const spend = money(budget.spend);
+        return (
+          <span key={budget.tool_id} className="inline-flex items-center gap-1" title={`${label}: ${spend}${status}`}>
+            <span className="sr-only">
+              {label}
+              {status}:{" "}
             </span>
-          )}
-        </p>
-      )}
-    </div>
+            <AIToolLogo toolId={budget.tool_id} />
+            {!knownTools.has(budget.tool_id) && <span className="max-w-16 truncate">{label}</span>}
+            {spend}
+            {state && <span aria-hidden className={`size-1.5 rounded-full ${meterColor[state]}`} />}
+          </span>
+        );
+      })}
+      {tools.length > 2 && <span className="text-muted-foreground">+{tools.length - 2}</span>}
+      {tools.length > 0 && <ChevronRight aria-hidden className="size-3 text-muted-foreground" />}
+    </Button>
   );
 }
 
@@ -109,29 +124,35 @@ function ToolBudgetEditor({
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
-  const saved = budget.max_budget == null || budget.limit_source === "team_default" ? "" : String(budget.max_budget);
+  const savedLimit = budget.limit_source === "team_default" ? null : budget.max_budget;
+  const saved = inputAmount(savedLimit);
   const [draft, setDraft] = useState<string>();
   const [defaultDraft, setDefaultDraft] = useState<string>();
   const [durationDraft, setDurationDraft] = useState<BudgetDuration | "">();
   const value = draft ?? saved;
-  const savedDefault = budget.default_member_max_budget?.toString() ?? "";
+  const savedDefaultLimit = budget.default_member_max_budget ?? null;
+  const savedDefault = inputAmount(savedDefaultLimit);
   const defaultValue = defaultDraft ?? savedDefault;
   const savedDuration = budget.budget_duration ?? "";
   const duration = durationDraft ?? savedDuration;
-  const changed = value !== saved || (isTeam && defaultValue !== savedDefault) || duration !== savedDuration;
-
-  const submit = (event: FormEvent) => {
+  const limit = parseAmount(draft, savedLimit);
+  const defaultLimit = parseAmount(defaultDraft, savedDefaultLimit);
+  const defaultChanged = isTeam && defaultLimit !== savedDefaultLimit;
+  const changed = limit !== savedLimit || defaultChanged || duration !== savedDuration;
+  const invalidLimit = (amount: number | null) => amount !== null && (!Number.isFinite(amount) || amount < 0);
+  const canSave = changed && !saving && !invalidLimit(limit) && (!isTeam || !invalidLimit(defaultLimit));
+  const submit = () => {
+    if (!canSave) return;
+    onSave(limit, defaultChanged ? defaultLimit : undefined, duration === savedDuration ? undefined : duration || null);
+  };
+  const submitOnEnter = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Enter") return;
     event.preventDefault();
-    const defaultLimit = defaultValue === "" ? null : Number(defaultValue);
-    onSave(
-      value === "" ? null : Number(value),
-      isTeam && defaultValue !== savedDefault ? defaultLimit : undefined,
-      duration === savedDuration ? undefined : duration || null,
-    );
+    submit();
   };
 
   return (
-    <form onSubmit={submit} className="mt-3 flex flex-wrap items-center gap-2 rounded-md bg-muted/50 p-2">
+    <div className="mt-3 flex flex-wrap items-center gap-2 rounded-md bg-muted/50 p-2">
       <label className="flex items-center gap-2 text-sm">
         {t("teams.aiToolBudgets.limit")}
         <Input
@@ -142,12 +163,12 @@ function ToolBudgetEditor({
               ? "teams.aiToolBudgets.teamDefault"
               : "teams.aiToolBudgets.unlimited",
           )}
-          type="number"
-          min={0}
-          step="any"
+          type="text"
+          inputMode="decimal"
           value={value}
           disabled={saving}
           onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={submitOnEnter}
         />
       </label>
       <label className="flex items-center gap-2 text-sm">
@@ -171,19 +192,20 @@ function ToolBudgetEditor({
           {t("teams.aiToolBudgets.memberDefaultLimit")}
           <Input
             className="w-28"
-            type="number"
-            min={0}
-            step="any"
+            type="text"
+            inputMode="decimal"
             value={defaultValue}
             disabled={saving}
             onChange={(event) => setDefaultDraft(event.target.value)}
+            onKeyDown={submitOnEnter}
           />
         </label>
       )}
       <Button
         size="sm"
-        type="submit"
-        disabled={saving || !changed}
+        type="button"
+        disabled={!canSave}
+        onClick={submit}
         aria-label={t("teams.aiToolBudgets.saveFor", { tool: label })}
       >
         {t("teams.aiToolBudgets.save")}
@@ -191,21 +213,11 @@ function ToolBudgetEditor({
       <Button size="sm" type="button" variant="ghost" disabled={saving} onClick={onCancel}>
         {t("teams.aiToolBudgets.cancel")}
       </Button>
-    </form>
+    </div>
   );
 }
 
-export function AIToolBudgets({
-  teamId,
-  userId,
-  name,
-  onClose,
-}: {
-  teamId: string;
-  userId?: string;
-  name: string;
-  onClose: () => void;
-}) {
+export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: string }) {
   const { i18n, t } = useTranslation();
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<string>();
@@ -245,7 +257,7 @@ export function AIToolBudgets({
 
   const renderTool = (budget: Budget) => {
     const { tool_id, spend, max_budget } = budget;
-    const label = knownTools.get(tool_id) ?? tool_id.replace(/^user-agent:/, "");
+    const label = toolLabel(tool_id);
     const isEditing = editing === tool_id;
     const state = limitState(budget);
     const client = userId !== undefined && spend > 0 ? parseUsageClient(tool_id) : null;
@@ -356,46 +368,34 @@ export function AIToolBudgets({
       </li>
     );
   };
-  const priority = (budget: Budget) => {
-    const state = limitState(budget);
-    if (state === "atLimit") return 0;
-    if (state === "nearLimit") return 1;
-    return budget.max_budget != null ? 2 : 3;
-  };
-
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{t("teams.aiToolBudgets.title")}</DialogTitle>
-          <DialogDescription>
-            <span className="block font-medium text-foreground">{name}</span>
-            {t(userId === undefined ? "teams.aiToolBudgets.teamDescription" : "teams.aiToolBudgets.description")}
-          </DialogDescription>
-        </DialogHeader>
-        {budgets.isPending && <p role="status">{t("teams.aiToolBudgets.loading")}</p>}
-        {budgets.isError && <p role="alert">{t("teams.aiToolBudgets.loadError")}</p>}
-        {budgets.isSuccess && (
-          <div>
-            <ul>{tracked.sort((a, b) => priority(a) - priority(b) || b.spend - a.spend).map(renderTool)}</ul>
-            {inactive.length > 0 && (
-              <details className="group mt-2 rounded-md border px-3">
-                <summary className="flex cursor-pointer items-center justify-between py-2.5 text-sm font-medium">
-                  {t("teams.aiToolBudgets.moreTools")}
-                  <ChevronDown aria-hidden className="size-4 group-open:rotate-180" />
-                </summary>
-                <ul>{inactive.map(renderTool)}</ul>
-              </details>
-            )}
-            <a
-              className="mt-4 inline-flex items-center gap-1 text-sm font-medium underline-offset-4 hover:underline"
-              href={usageHrefForTeam(teamId)}
-            >
-              {t("teams.aiToolBudgets.teamUsage")} <ArrowUpRight aria-hidden className="size-3.5" />
-            </a>
-          </div>
-        )}
-      </DialogContent>
-    </Dialog>
+    <section aria-label={t("teams.aiToolBudgets.title")} className="space-y-2 border-t pt-3">
+      <h3 className="text-sm font-medium">{t("teams.aiToolBudgets.title")}</h3>
+      <p className="text-xs text-muted-foreground">
+        {t(userId === undefined ? "teams.aiToolBudgets.teamDescription" : "teams.aiToolBudgets.description")}
+      </p>
+      {budgets.isPending && <p role="status">{t("teams.aiToolBudgets.loading")}</p>}
+      {budgets.isError && <p role="alert">{t("teams.aiToolBudgets.loadError")}</p>}
+      {budgets.isSuccess && (
+        <div>
+          <ul>{tracked.sort(compareBudgets).map(renderTool)}</ul>
+          {inactive.length > 0 && (
+            <details className="group mt-2 rounded-md border px-3">
+              <summary className="flex cursor-pointer items-center justify-between py-2.5 text-sm font-medium">
+                {t("teams.aiToolBudgets.moreTools")}
+                <ChevronDown aria-hidden className="size-4 group-open:rotate-180" />
+              </summary>
+              <ul>{inactive.map(renderTool)}</ul>
+            </details>
+          )}
+          <a
+            className="mt-4 inline-flex items-center gap-1 text-sm font-medium underline-offset-4 hover:underline"
+            href={usageHrefForTeam(teamId)}
+          >
+            {t("teams.aiToolBudgets.teamUsage")} <ArrowUpRight aria-hidden className="size-3.5" />
+          </a>
+        </div>
+      )}
+    </section>
   );
 }

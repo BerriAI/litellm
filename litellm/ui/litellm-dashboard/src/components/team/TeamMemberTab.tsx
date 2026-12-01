@@ -20,7 +20,7 @@ import { CircleHelp } from "lucide-react";
 import { useMemo, useState, type ComponentProps } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { TeamData, TeamMemberBudgetSource, TeamMembership } from "./TeamInfo";
-import { AIToolBudgetAction, AIToolBudgets } from "./AIToolBudgets";
+import { AIToolBudgetCell } from "./AIToolBudgets";
 
 const BUDGET_SOURCE_LABEL_KEYS: Record<Exclude<TeamMemberBudgetSource, "none">, ParseKeys> = {
   team_default: "teams.memberTab.budgetSource.teamDefault",
@@ -77,7 +77,6 @@ export default function TeamMemberTab({
   const { t } = useTranslation();
   const [memberToResetSpend, setMemberToResetSpend] = useState<Member | null>(null);
   const [memberToResetBudget, setMemberToResetBudget] = useState<Member | null>(null);
-  const [toolBudgetMember, setToolBudgetMember] = useState<Member | null>(null);
   const { mutate: resetMemberSpend, isPending: isResettingSpend } = useResetTeamMemberSpend();
   const { mutate: resetMemberBudget, isPending: isResettingBudget } = useResetTeamMemberBudget();
   const teamDefaultBudget = teamData.team_info.team_member_budget_table?.max_budget ?? null;
@@ -89,6 +88,17 @@ export default function TeamMemberTab({
 
   const findMembership = (userId: string | null): TeamMembership | undefined =>
     userId ? membershipsByUserId.get(userId) : undefined;
+
+  const openMemberEditor = (member: Member) => {
+    setSelectedEditMember(
+      seedMemberBudgetFields(
+        member,
+        findMembership(member.user_id)?.litellm_budget_table,
+        teamData.team_info.team_member_budget_table?.model_max_budget,
+      ),
+    );
+    setIsEditMemberModalVisible(true);
+  };
 
   const formatNumber = (value: number | null): string => {
     if (value === null || value === undefined) return "0";
@@ -176,6 +186,22 @@ export default function TeamMemberTab({
   };
 
   const extraColumns: NonNullable<ComponentProps<typeof MemberTable>["extraColumns"]> = [
+    ...(canEditTeam
+      ? [
+          {
+            title: t("teams.aiToolBudgets.column"),
+            key: "ai_tools",
+            render: (record: Member) =>
+              record.user_id && (
+                <AIToolBudgetCell
+                  teamId={teamData.team_id}
+                  userId={record.user_id}
+                  onOpen={() => openMemberEditor(record)}
+                />
+              ),
+          },
+        ]
+      : []),
     {
       title: (
         <span className="flex items-center gap-1">
@@ -353,17 +379,7 @@ export default function TeamMemberTab({
         key={teamData.team_id}
         members={teamData.team_info.members_with_roles}
         canEdit={canEditTeam}
-        onEdit={(record) => {
-          const membership = findMembership(record.user_id);
-          setSelectedEditMember(
-            seedMemberBudgetFields(
-              record,
-              membership?.litellm_budget_table,
-              teamData.team_info.team_member_budget_table?.model_max_budget,
-            ),
-          );
-          setIsEditMemberModalVisible(true);
-        }}
+        onEdit={openMemberEditor}
         onDelete={handleMemberDelete}
         onAddMember={() => setIsAddMemberModalVisible(true)}
         roleColumnTitle={t("teams.memberTab.roleColumn.title")}
@@ -373,25 +389,8 @@ export default function TeamMemberTab({
           isProxyAdmin || (canEditTeam && !isUserTeamAdmin) || (isUserTeamAdmin && !disableTeamAdminDeleteTeamUser)
         }
         onResetSpend={setMemberToResetSpend}
-        extraActions={(record) =>
-          record.user_id && (
-            <AIToolBudgetAction
-              teamId={teamData.team_id}
-              userId={record.user_id}
-              onOpen={() => setToolBudgetMember(record)}
-            />
-          )
-        }
         resetSpendDisabledReason={resetSpendDisabledReason}
       />
-      {toolBudgetMember?.user_id && (
-        <AIToolBudgets
-          teamId={teamData.team_id}
-          userId={toolBudgetMember.user_id}
-          name={toolBudgetMember.user_email || toolBudgetMember.user_id}
-          onClose={() => setToolBudgetMember(null)}
-        />
-      )}
       <Dialog open={memberToResetSpend !== null} onOpenChange={(open) => !open && setMemberToResetSpend(null)}>
         <DialogContent>
           <DialogHeader>
