@@ -40,6 +40,11 @@ pub struct PricingIdentity {
     pub vertex_location: Option<String>,
     #[serde(default)]
     pub data_residency: Option<String>,
+    /// The deployment sets prices of its own, so the call is priced from the row the router registered under
+    /// `deployment_id`, as main prices a call with custom pricing. The Python host leaves such a call to
+    /// `completion_cost` and never sets it
+    #[serde(default)]
+    pub custom_pricing: bool,
 }
 
 /// One finished call to price
@@ -81,6 +86,7 @@ impl PricedCall {
                 response_model: self.response_model.clone(),
                 base_model: identity.base_model.clone(),
                 deployment_id: identity.deployment_id.clone(),
+                custom_pricing: identity.custom_pricing,
                 region: identity.region.clone(),
                 ..CallIdentity::default()
             }),

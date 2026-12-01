@@ -1,8 +1,10 @@
 # How a deployment says what its calls cost. One that names another model's prices with
 # `base_model`, in `litellm_params` or `model_info`, is priced natively from that model's cost map
 # row. A `base_model` the cost map does not list is priced at the deployment's own model, as Python
-# prices it. A deployment with prices of its own goes to Python, since the native app builds no cost
-# map row under its id, and so does a group that falls back to one.
+# prices it. A deployment with prices of its own, in `litellm_params` or `model_info`, is priced
+# natively from the row registered under its id, as Python's router registers it, so a key with a
+# budget is charged for it. One Python prices another way goes to Python: off-peak rates or a
+# `pricing_provider` in its `model_info`. So does a group that falls back to one.
 config:
   model_list:
     - model_name: claude
@@ -38,13 +40,28 @@ config:
         api_key: provider-key
       model_info:
         input_cost_per_token: 0.000001
+        cache_read_input_token_cost: 0.0000001
+    - model_name: claude-priced-off-peak
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        input_cost_per_token: 0.000001
+        off_peak_pricing: {hours_utc: [0, 6]}
+    - model_name: claude-priced-by-another-provider
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        input_cost_per_token: 0.000001
+        pricing_provider: anthropic
     - model_name: claude-backed
       litellm_params:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
   router_settings:
     fallbacks:
-      - claude-backed: [claude-priced-in-params]
+      - claude-backed: [claude-priced-off-peak]
   general_settings:
     master_key: gateway-key
     disable_budget_reservation: true
@@ -76,22 +93,32 @@ requests:
     expect: rust
 
   - name: its own token prices in litellm_params
-    headers: {authorization: Bearer gateway-key}
+    headers: {authorization: Bearer sk-budget}
     body: {model: claude-priced-in-params, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: model_list.litellm_params.input_cost_per_token
+    expect: rust
 
-  - name: its own token price in model_info
-    headers: {authorization: Bearer gateway-key}
+  - name: its own token and cache read prices in model_info
+    headers: {authorization: Bearer sk-budget}
     body: {model: claude-priced-in-model-info, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: its own prices with off-peak rates
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-priced-off-peak, max_tokens: 16, messages: []}
     expect: python
     reason: model
-    over: model_list.model_info.input_cost_per_token
+    over: model_list.model_info.off_peak_pricing
 
-  - name: a group that falls back to one with its own prices
+  - name: its own prices read under another provider
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-priced-by-another-provider, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.model_info.pricing_provider
+
+  - name: a group that falls back to one with off-peak rates
     headers: {authorization: Bearer gateway-key}
     body: {model: claude-backed, max_tokens: 16, messages: []}
     expect: python
     reason: model
-    over: 'router_settings fallback to claude-priced-in-params: model_list.litellm_params.input_cost_per_token'
+    over: 'router_settings fallback to claude-priced-off-peak: model_list.model_info.off_peak_pricing'
