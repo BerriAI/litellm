@@ -395,11 +395,7 @@ pub fn standard_logging_payload(
         litellm_call_id: entries.call_id.clone(),
         trace_id: entries.trace_id.clone(),
         session_id: String::new(),
-        call_type: entries
-            .call_type
-            .map(<&str>::from)
-            .unwrap_or_default()
-            .to_owned(),
+        call_type: entries.call_type,
         cache_hit: Some(cache_hit),
         cache_key: None,
         stream: (entries.stream() && response.is_some()).then_some(true),

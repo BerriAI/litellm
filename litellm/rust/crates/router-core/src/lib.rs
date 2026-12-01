@@ -177,7 +177,7 @@ impl RouterStateSnapshot {
         request: &RouterRequest,
         name: &str,
     ) -> Result<(), Error> {
-        if strategy::request_override(request.routing_strategy.as_deref()).is_some() {
+        if strategy::request_override(request.routing_strategy.as_ref()).is_some() {
             return Ok(());
         }
         match self.registry.missing_member_group(name) {

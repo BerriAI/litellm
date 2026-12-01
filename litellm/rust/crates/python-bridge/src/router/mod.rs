@@ -24,6 +24,7 @@ use litellm_router_core::{
     registry::{DeploymentFilter, ResolveKind, ResolveScope},
     strategy::routing_context,
 };
+use litellm_router_types::RoutingStrategy;
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
@@ -970,10 +971,14 @@ impl RouterCoreHandle {
             .map_or((ResolveKind::Group, model.to_owned()), |resolution| {
                 (resolution.kind, resolution.group)
             });
+        let routing_strategy = routing_strategy.map(|raw| {
+            raw.parse()
+                .unwrap_or_else(|_| RoutingStrategy::Other(raw.to_owned()))
+        });
         let (strategy, scope) = routing_context(
             &registry,
             &settings.routing_strategy,
-            routing_strategy,
+            routing_strategy.as_ref(),
             &kind,
             &group,
         );

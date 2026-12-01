@@ -866,7 +866,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .first()
                 .cloned()
                 .ok_or_else(no_deployment)?;
-            if let Some(strategy) = request_override(request.routing_strategy.as_deref())
+            if let Some(strategy) = request_override(request.routing_strategy.as_ref())
                 && !matches!(
                     strategy,
                     RoutingStrategy::SimpleShuffle | RoutingStrategy::Unset
@@ -897,7 +897,7 @@ impl<H: RouterHost> Call<'_, H> {
         let (strategy, scope) = routing_context(
             &snapshot.registry,
             &snapshot.settings.routing_strategy,
-            request.routing_strategy.as_deref(),
+            request.routing_strategy.as_ref(),
             &candidates.kind,
             &candidates.model_group,
         );

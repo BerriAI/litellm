@@ -2527,17 +2527,7 @@ class NativeTokenRedactor:
 @final
 class RustSpendLogRowBuilder:
     def __new__(
-        cls,
-        *,
-        token_redactor: NativeTokenRedactor,
-        latest_turn_only: bool,
-        redact_tokens: bool,
-        drop_requester_ip_address: bool,
-        omit_missing_session_id: bool,
-        max_string_length_prompt_in_db: int,
-        disable_end_user_cost_tracking: bool,
-        request_correlation_in_logs: bool,
-        turn_off_message_logging: bool,
+        cls, *, token_redactor: NativeTokenRedactor, config: Mapping[str, bool | int]
     ) -> RustSpendLogRowBuilder: ...
     def build_row(self, input_json: bytes) -> NativeSpendLogRow: ...
     @staticmethod
