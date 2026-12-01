@@ -1350,3 +1350,49 @@ async fn assertion_grants_are_unsupported_where_no_identity_provider_is_configur
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(reply.body["error"], "unsupported_grant_type");
 }
+
+#[tokio::test]
+async fn the_per_server_relay_routes_answer_anonymously_with_rfc6749_errors_and_register_public_clients()
+ {
+    let (app, _) = app_for(BASE, 100, &[]);
+    // `/{s}/register` registers a public client like the aggregate route does.
+    let registered = call(
+        &app,
+        "POST",
+        "/relay/register",
+        PEER,
+        &[],
+        Some(registration_body()),
+    )
+    .await;
+    assert_eq!(
+        registered.status,
+        StatusCode::CREATED,
+        "{}",
+        registered.body
+    );
+    let client = registered.body["client_id"].as_str().unwrap().to_owned();
+
+    // The token route needs no gateway credential: a bridge code or a refresh envelope is the
+    // credential, and one the gateway did not issue is `invalid_grant`, never a 401.
+    for form in [
+        format!(
+            "grant_type=authorization_code&client_id={client}&code=bridge.not-issued&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&code_verifier={}",
+            "x".repeat(43)
+        ),
+        format!("grant_type=refresh_token&client_id={client}&refresh_token=not.an.envelope"),
+    ] {
+        let reply = call(
+            &app,
+            "POST",
+            "/relay/token",
+            PEER,
+            &[],
+            Some(("application/x-www-form-urlencoded", form)),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        assert_eq!(reply.body["error"], "invalid_grant");
+        assert_eq!(reply.headers.get(CACHE_CONTROL).unwrap(), "no-store");
+    }
+}
