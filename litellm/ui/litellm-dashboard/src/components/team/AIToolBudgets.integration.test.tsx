@@ -92,16 +92,26 @@ it("shows at-risk tools on the member row and updates it when a limit changes", 
   expect(screen.getByTitle("Cursor: <$0.01 · Near limit")).toBeInTheDocument();
   expect(screen.getByRole("meter", { name: "Claude Code" })).toHaveAttribute("aria-valuetext", "$0.15 of $0.14");
   expect(screen.getByRole("meter", { name: "Cursor" })).toHaveAttribute("aria-valuetext", "<$0.01 of $0.01");
-  const link = screen.getByRole("link", { name: "View Claude Code usage for this member" });
+  const link = screen.getByRole("link", { name: "View usage for Claude Code" });
+  expect(link).toHaveTextContent("View usage");
   const url = new URL(link.getAttribute("href") ?? "", "http://localhost");
   const scope = {
     view: "team",
     team: "demo",
-    client: "claude-code",
+    budget_tool: "claude-code",
     client_team: "demo",
     client_user: "alice",
   };
   expect(Object.fromEntries(url.searchParams)).toEqual(scope);
+  expect(screen.getByRole("link", { name: "View usage for Cursor" })).toHaveAttribute(
+    "href",
+    expect.stringContaining("budget_tool=cursor"),
+  );
+  const allTools = screen.getByRole("link", { name: "View usage for all AI tools" });
+  expect(Object.fromEntries(new URL(allTools.getAttribute("href") ?? "", url).searchParams)).toEqual({
+    ...scope,
+    budget_tool: "all",
+  });
 
   fireEvent.click(screen.getByRole("button", { name: "Edit Claude Code limit" }));
   const limit = screen.getByRole("textbox", { name: "Claude Code limit (USD)" });

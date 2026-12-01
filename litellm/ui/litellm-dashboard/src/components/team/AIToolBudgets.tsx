@@ -2,10 +2,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronDown, ChevronRight } from "lucide-react";
 import { useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { parseUsageClient } from "@/app/(dashboard)/usage/_components/components/overview/agentCatalog";
-import { usageHrefForTeam, usageHrefForTeamMemberClient } from "@/app/(dashboard)/usage/_components/usageUrlState";
+import { usageHrefForToolBudget } from "@/app/(dashboard)/usage/_components/usageUrlState";
 import { AIToolLogo } from "@/components/shared/AIToolLogo";
-import { AI_TOOLS } from "@/components/shared/aiTools";
+import { AI_TOOLS, isAIToolBudgetId } from "@/components/shared/aiTools";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -260,7 +259,6 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
     const label = toolLabel(tool_id);
     const isEditing = editing === tool_id;
     const state = limitState(budget);
-    const client = userId !== undefined && spend > 0 ? parseUsageClient(tool_id) : null;
     const balance =
       max_budget == null
         ? t("teams.aiToolBudgets.withoutLimit", { spend: money(spend) })
@@ -272,22 +270,9 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-sm font-medium">
               <AIToolLogo toolId={tool_id} />
-              {client && userId !== undefined ? (
-                <a
-                  className="flex min-w-0 items-center gap-1 hover:underline"
-                  href={usageHrefForTeamMemberClient(teamId, userId, client)}
-                  aria-label={t("teams.aiToolBudgets.clientUsage", { tool: label })}
-                >
-                  <span className="truncate" title={label}>
-                    {label}
-                  </span>
-                  <ArrowUpRight aria-hidden className="size-3 shrink-0" />
-                </a>
-              ) : (
-                <span className="truncate" title={label}>
-                  {label}
-                </span>
-              )}
+              <span className="truncate" title={label}>
+                {label}
+              </span>
               {state && (
                 <Badge
                   variant={state === "atLimit" ? "destructive" : "outline"}
@@ -321,6 +306,15 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
               <p className="text-xs text-muted-foreground">
                 {t("teams.aiToolBudgets.memberDefaultSummary", { limit: money(budget.default_member_max_budget) })}
               </p>
+            )}
+            {isAIToolBudgetId(tool_id) && (
+              <a
+                className="mt-1 inline-flex items-center gap-1 text-xs font-medium underline underline-offset-4"
+                href={usageHrefForToolBudget(teamId, userId, tool_id)}
+                aria-label={t("teams.aiToolBudgets.clientUsage", { tool: label })}
+              >
+                {t("teams.aiToolBudgets.viewUsage")} <ArrowUpRight aria-hidden className="size-3 shrink-0" />
+              </a>
             )}
           </div>
           <Button
@@ -374,6 +368,12 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
       <p className="text-xs text-muted-foreground">
         {t(userId === undefined ? "teams.aiToolBudgets.teamDescription" : "teams.aiToolBudgets.description")}
       </p>
+      <a
+        className="inline-flex items-center gap-1 text-xs font-medium underline underline-offset-4"
+        href={usageHrefForToolBudget(teamId, userId)}
+      >
+        {t("teams.aiToolBudgets.allToolsUsage")} <ArrowUpRight aria-hidden className="size-3 shrink-0" />
+      </a>
       {budgets.isPending && <p role="status">{t("teams.aiToolBudgets.loading")}</p>}
       {budgets.isError && <p role="alert">{t("teams.aiToolBudgets.loadError")}</p>}
       {budgets.isSuccess && (
@@ -388,12 +388,6 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
               <ul>{inactive.map(renderTool)}</ul>
             </details>
           )}
-          <a
-            className="mt-4 inline-flex items-center gap-1 text-sm font-medium underline-offset-4 hover:underline"
-            href={usageHrefForTeam(teamId)}
-          >
-            {t("teams.aiToolBudgets.teamUsage")} <ArrowUpRight aria-hidden className="size-3.5" />
-          </a>
         </div>
       )}
     </section>

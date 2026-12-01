@@ -15985,6 +15985,10 @@
       "view": "View user record"
     },
     "clientPanel": {
+      "allAITools": "All AI tools",
+      "toolMemberFilter": "Showing {{tool}} usage for {{member}} in {{team}}",
+      "toolTeamFilter": "Showing {{tool}} usage in {{team}}",
+      "clearFilters": "Clear filters",
       "tokenBreakdown": {
         "unavailable": "Unavailable",
         "cacheReads": "Cache reads",
@@ -17601,7 +17605,7 @@
       "empty": "No permissions available"
     },
     "aiToolBudgets": {
-      "title": "Per-tool limits",
+      "title": "Per AI tool limits",
       "column": "AI tools",
       "viewDetails": "View AI tool spend and limits",
       "description": "Set a spend limit and optional reset period for each tool.",
@@ -17633,8 +17637,9 @@
       "saved": "AI tool budget saved",
       "saveError": "Could not save the AI tool budget. Please try again.",
       "moreTools": "Tools with no spend or limit",
-      "teamUsage": "View team usage",
-      "clientUsage": "View {{tool}} usage for this member",
+      "allToolsUsage": "View usage for all AI tools",
+      "viewUsage": "View usage",
+      "clientUsage": "View usage for {{tool}}",
       "loadError": "Could not load AI tool budgets.",
       "loading": "Loading AI tool budgets…"
     },

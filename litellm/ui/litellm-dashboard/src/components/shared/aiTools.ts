@@ -36,3 +36,16 @@ export type AIToolId = (typeof AI_TOOLS)[number]["id"];
 export const aiToolById = (id: string) => AI_TOOLS.find((tool) => tool.id === id);
 
 export const aiToolForUserAgent = (userAgent: string) => AI_TOOLS.find((tool) => tool.match.test(userAgent.trim()));
+
+export type AIToolBudgetId = AIToolId | `user-agent:${string}`;
+
+export const isAIToolBudgetId = (id: string): id is AIToolBudgetId =>
+  aiToolById(id) !== undefined || /^user-agent:[a-z0-9][a-z0-9_.-]{0,127}$/.test(id);
+
+export const aiToolBudgetIdForUserAgent = (value: string): AIToolBudgetId | null => {
+  const agent = value.trim();
+  const tool = aiToolForUserAgent(agent);
+  if (tool) return tool.id;
+  const product = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?=[/\s]|$)/.exec(agent)?.[0];
+  return product ? `user-agent:${product.toLowerCase()}` : null;
+};
