@@ -1,0 +1,13 @@
+# Legacy gateway activity, model insight and user-agent routes (appendix A.2 g33) and where they went
+# (plan P10 Task 31). The targets are the equivalences design 8.26.5 states.
+rows = [
+  ["GET", "/gateway/daily/activity", "route", "GET /admin/v1/analytics/requests"],
+  ["GET", "/gateway/errors/activity", "route", "GET /admin/v1/analytics/errors"],
+  ["GET", "/global/activity/cache_hits", "route", "GET /admin/v1/analytics/cache"],
+  ["GET", "/model-insights", "route", "GET /admin/v1/analytics/model-insights"],
+  ["GET", "/tag/dau", "route", "GET /admin/v1/analytics/user-agents"],
+  ["GET", "/tag/wau", "route", "GET /admin/v1/analytics/user-agents"],
+  ["GET", "/tag/mau", "route", "GET /admin/v1/analytics/user-agents"],
+  ["GET", "/tag/summary", "route", "GET /admin/v1/analytics/user-agents"],
+  ["GET", "/tag/user-agent/per-user-analytics", "route", "GET /admin/v1/analytics/user-agents"],
+]
