@@ -371,6 +371,19 @@ struct PatchBody {
     policies: Option<Vec<String>>,
     allowed_prompts: Option<Vec<String>>,
     allowed_search_tools: Option<Vec<String>>,
+    /// Absent: unchanged; null: back to the default (no list); a list: the new list.
+    #[serde(default, deserialize_with = "nullable_list")]
+    #[schema(value_type = Option<Vec<String>>)]
+    allowed_passthrough_routes: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "nullable_list")]
+    #[schema(value_type = Option<Vec<String>>)]
+    denied_passthrough_routes: Option<Option<Vec<String>>>,
+}
+
+fn nullable_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error> {
+    <Option<Vec<String>> as Deserialize>::deserialize(deserializer).map(Some)
 }
 
 impl From<PatchBody> for KeyPatch {
@@ -383,6 +396,8 @@ impl From<PatchBody> for KeyPatch {
             policies: body.policies,
             allowed_prompts: body.allowed_prompts,
             allowed_search_tools: body.allowed_search_tools,
+            allowed_passthrough_routes: body.allowed_passthrough_routes,
+            denied_passthrough_routes: body.denied_passthrough_routes,
         }
     }
 }
