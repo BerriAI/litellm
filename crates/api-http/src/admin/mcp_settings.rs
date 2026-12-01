@@ -216,8 +216,25 @@ fn section_of(name: &str) -> Result<Section, AdminError> {
     }
 }
 
+/// One section (`tool-search`, `client-allowlist` or `public-catalog`) of the platform document or
+/// of an organization's: `value` is what is stored (an organization's override, `null` when it has
+/// none), `effective` what the scope runs under, `version` the version of the whole document to
+/// send back as `If-Match`. The members of the documents depend on the section.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpSectionReply {
+    #[schema(value_type = Object, nullable)]
+    pub value: Value,
+    #[schema(value_type = Object, nullable)]
+    pub effective: Value,
+    pub version: Option<u64>,
+}
+
 fn section_json(view: &SectionView) -> Value {
-    json!({"value": view.value, "effective": view.effective, "version": view.version})
+    shape(&McpSectionReply {
+        value: view.value.clone(),
+        effective: view.effective.clone(),
+        version: view.version,
+    })
 }
 
 async fn read_section<Au: AdminAuthority, S: SectionFlows>(

@@ -30,9 +30,9 @@ use url::Url;
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, json_body};
 use super::mcp_servers::{
-    ServerBody, definition, definition_from_value, idempotent, request_digest, row_json,
+    ServerBody, definition, definition_from_value, idempotent, request_digest, row_view,
 };
-use super::{created, no_content, ok, parsed, path_id, query_param};
+use super::{count, created, id_reply, no_content, ok, parsed, path_id, query_param, shape};
 
 /// The routes of the server operations: import, tests, health, pin, listing flag and drafts.
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
@@ -166,47 +166,101 @@ impl From<OpenApiSpecError> for AdminError {
     }
 }
 
-fn tool_json(tool: &ToolDef) -> Value {
-    json!({
-        "name": tool.name,
-        "description": tool.description,
-        "input_schema": tool.input_schema,
-    })
+/// A tool of an upstream server: its name, description and JSON Schema of the arguments.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpToolDefView {
+    pub name: String,
+    pub description: Option<String>,
+    #[schema(value_type = Object)]
+    pub input_schema: Value,
 }
 
-fn import_error_json(error: &ImportItemError) -> Value {
-    match error {
-        ImportItemError::Forbidden => json!({"code": "forbidden"}),
-        ImportItemError::Invalid(reason) => {
-            json!({"code": "invalid_server", "reason": reason.to_string()})
-        }
-        ImportItemError::NameTaken => json!({"code": "name_taken"}),
-        ImportItemError::PrefixTaken => json!({"code": "short_prefix_taken"}),
-        ImportItemError::NotApplied => json!({"code": "not_applied"}),
-        ImportItemError::Unavailable => json!({"code": "unavailable"}),
+fn tool_view(tool: &ToolDef) -> McpToolDefView {
+    McpToolDefView {
+        name: tool.name.clone(),
+        description: tool.description.clone(),
+        input_schema: tool.input_schema.clone(),
+    }
+}
+
+fn tool_views(tools: &[ToolDef]) -> Vec<McpToolDefView> {
+    tools.iter().map(tool_view).collect()
+}
+
+/// Why one server of an import was not written: `forbidden`, `invalid_server` (with `reason`),
+/// `name_taken`, `short_prefix_taken`, `not_applied` or `unavailable`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpImportError {
+    pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The outcome of one server of an import: `created` with its `id`, or `failed` with its `error`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpImportResult {
+    pub index: u64,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<McpImportError>,
+}
+
+/// The per-item results of an import; `committed` is false when nothing was written (the reply
+/// then answers `422`).
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpImportReply {
+    pub committed: bool,
+    pub results: Vec<McpImportResult>,
+}
+
+fn import_error_view(error: &ImportItemError) -> McpImportError {
+    let (code, reason) = match error {
+        ImportItemError::Forbidden => ("forbidden", None),
+        ImportItemError::Invalid(reason) => ("invalid_server", Some(reason.to_string())),
+        ImportItemError::NameTaken => ("name_taken", None),
+        ImportItemError::PrefixTaken => ("short_prefix_taken", None),
+        ImportItemError::NotApplied => ("not_applied", None),
+        ImportItemError::Unavailable => ("unavailable", None),
+    };
+    McpImportError {
+        code: code.to_owned(),
+        reason,
     }
 }
 
 fn report_json(report: &ImportReport) -> Value {
-    let results: Vec<Value> = report
+    let results = report
         .items
         .iter()
         .enumerate()
         .map(|(index, item)| match item {
-            ImportItem::Created(id) => {
-                json!({"index": index, "status": "created", "id": id.to_string()})
-            }
-            ImportItem::Failed(error) => {
-                json!({"index": index, "status": "failed", "error": import_error_json(error)})
-            }
+            ImportItem::Created(id) => McpImportResult {
+                index: count(index),
+                status: "created".to_owned(),
+                id: Some(id.to_string()),
+                error: None,
+            },
+            ImportItem::Failed(error) => McpImportResult {
+                index: count(index),
+                status: "failed".to_owned(),
+                id: None,
+                error: Some(import_error_view(error)),
+            },
         })
         .collect();
-    json!({"committed": report.committed, "results": results})
+    shape(&McpImportReply {
+        committed: report.committed,
+        results,
+    })
 }
 
-#[derive(Deserialize)]
+/// The servers of an import, written all or none.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ImportBody {
+#[schema(as = McpImportBody)]
+pub(super) struct ImportBody {
     servers: Vec<ServerBody>,
 }
 
@@ -234,13 +288,50 @@ async fn import<Au: AdminAuthority, S: ServerOpsFlows>(
     })
 }
 
-/// What a test is about: a definition in the body, a draft, or a saved server.
-#[derive(Deserialize)]
+/// What a test is about: a definition in the body, a draft, or a saved server (exactly one).
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ProbeBody {
+#[schema(as = McpProbeBody)]
+pub(crate) struct ProbeBody {
     server: Option<ServerBody>,
     draft_id: Option<String>,
     server_id: Option<String>,
+}
+
+/// The result of a connection test: `tool_count` when the upstream answered, `error_class` (never
+/// the upstream's text) when it did not.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpConnectionTestReply {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+}
+
+/// What the upstream lists: `tools` when it answered, `error_class` when it did not.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpToolListReply {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<McpToolDefView>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+}
+
+fn tool_list_json(outcome: &ProbeOutcome) -> Value {
+    shape(&match outcome {
+        ProbeOutcome::Listed(tools) => McpToolListReply {
+            ok: true,
+            tools: Some(tool_views(tools)),
+            error_class: None,
+        },
+        ProbeOutcome::Failed(failure) => McpToolListReply {
+            ok: false,
+            tools: None,
+            error_class: Some(failure.name().to_owned()),
+        },
+    })
 }
 
 async fn run_probe<Au: AdminAuthority, S: ServerOpsFlows>(
@@ -284,10 +375,18 @@ async fn test_connection<Au: AdminAuthority, S: ServerOpsFlows>(
     caller: AdminCaller,
     request: Request,
 ) -> Result<Response, AdminError> {
-    Ok(ok(&match run_probe(&st, &caller, request).await? {
-        ProbeOutcome::Listed(tools) => json!({"ok": true, "tool_count": tools.len()}),
-        ProbeOutcome::Failed(failure) => json!({"ok": false, "error_class": failure.name()}),
-    }))
+    Ok(ok(&shape(&match run_probe(&st, &caller, request).await? {
+        ProbeOutcome::Listed(tools) => McpConnectionTestReply {
+            ok: true,
+            tool_count: Some(count(tools.len())),
+            error_class: None,
+        },
+        ProbeOutcome::Failed(failure) => McpConnectionTestReply {
+            ok: false,
+            tool_count: None,
+            error_class: Some(failure.name().to_owned()),
+        },
+    })))
 }
 
 async fn test_list_tools<Au: AdminAuthority, S: ServerOpsFlows>(
@@ -295,19 +394,24 @@ async fn test_list_tools<Au: AdminAuthority, S: ServerOpsFlows>(
     caller: AdminCaller,
     request: Request,
 ) -> Result<Response, AdminError> {
-    Ok(ok(&match run_probe(&st, &caller, request).await? {
-        ProbeOutcome::Listed(tools) => {
-            json!({"ok": true, "tools": tools.iter().map(tool_json).collect::<Vec<_>>()})
-        }
-        ProbeOutcome::Failed(failure) => json!({"ok": false, "error_class": failure.name()}),
-    }))
+    Ok(ok(&tool_list_json(
+        &run_probe(&st, &caller, request).await?,
+    )))
+}
+
+/// The health of a server: `status`, the class of the last failure and when it was checked.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpHealthView {
+    pub status: String,
+    pub error_class: Option<String>,
+    pub checked_at: Option<String>,
 }
 
 fn health_json(view: &HealthView) -> Value {
-    json!({
-        "status": view.status.name(),
-        "error_class": view.error_class.map(|class| class.name()),
-        "checked_at": view.checked_at.map(|at| at.to_string()),
+    shape(&McpHealthView {
+        status: view.status.name().to_owned(),
+        error_class: view.error_class.map(|class| class.name().to_owned()),
+        checked_at: view.checked_at.map(|at| at.to_string()),
     })
 }
 
@@ -331,10 +435,17 @@ async fn pin<Au: AdminAuthority, S: ServerOpsFlows>(
 ) -> Result<Response, AdminError> {
     let id: McpServerId = path_id(&id)?;
     let tools = st.service.pin(&caller.actor, id).await?;
-    Ok(ok(&json!({
-        "pinned": true,
-        "tools": tools.iter().map(tool_json).collect::<Vec<_>>(),
+    Ok(ok(&shape(&McpPinReply {
+        pinned: true,
+        tools: tool_views(&tools),
     })))
+}
+
+/// The tools a server is pinned to.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpPinReply {
+    pub pinned: bool,
+    pub tools: Vec<McpToolDefView>,
 }
 
 async fn unpin<Au: AdminAuthority, S: ServerOpsFlows>(
@@ -354,21 +465,18 @@ async fn tools<Au: AdminAuthority, S: ServerOpsFlows>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let id: McpServerId = path_id(&id)?;
-    Ok(ok(&match st
-        .service
-        .probe(&caller.actor, ProbeInput::Saved(id))
-        .await?
-    {
-        ProbeOutcome::Listed(tools) => {
-            json!({"ok": true, "tools": tools.iter().map(tool_json).collect::<Vec<_>>()})
-        }
-        ProbeOutcome::Failed(failure) => json!({"ok": false, "error_class": failure.name()}),
-    }))
+    Ok(ok(&tool_list_json(
+        &st.service
+            .probe(&caller.actor, ProbeInput::Saved(id))
+            .await?,
+    )))
 }
 
-#[derive(Deserialize)]
+/// Whether the server shows in the public catalog.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ListingBody {
+#[schema(as = McpListingBody)]
+pub(super) struct ListingBody {
     public_listing: bool,
 }
 
@@ -387,11 +495,35 @@ async fn patch_server<Au: AdminAuthority, S: ServerOpsFlows>(
         .service
         .set_public_listing(&caller.actor, id, body.public_listing, version)
         .await?;
-    let mut reply = row_json(&row)?;
-    if let Some(map) = reply.as_object_mut() {
-        map.insert("public_listing".to_owned(), json!(body.public_listing));
-    }
-    Ok(ok(&reply))
+    let mut view = row_view(&row)?;
+    view.public_listing = Some(body.public_listing);
+    Ok(ok(&shape(&view)))
+}
+
+/// A draft's creation: its id and how long it lives.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpDraftCreated {
+    pub id: String,
+    pub expires_in_secs: u64,
+}
+
+/// The client a draft's OAuth relay registered or was given.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpDraftOAuthClientView {
+    pub issuer: String,
+    pub client_id: String,
+    pub redirect_uris: Vec<String>,
+}
+
+/// A draft as its creator sees it: the server body with the values of its static headers reduced
+/// to their names, the OAuth client and whether a token is parked; never the token.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpDraftView {
+    pub id: String,
+    #[schema(value_type = Object)]
+    pub server: Value,
+    pub oauth_client: Option<McpDraftOAuthClientView>,
+    pub has_oauth_token: bool,
 }
 
 async fn create_draft<Au: AdminAuthority, S: ServerOpsFlows>(
@@ -405,9 +537,10 @@ async fn create_draft<Au: AdminAuthority, S: ServerOpsFlows>(
         .map_err(|_| AdminError::bad_request("the body is not a valid server"))?;
     let def = definition(parsed_body)?;
     let id = st.service.create_draft(&caller.actor, &def, raw).await?;
-    Ok(created(
-        &json!({"id": id, "expires_in_secs": DRAFT_TTL.as_secs()}),
-    ))
+    Ok(created(&shape(&McpDraftCreated {
+        id,
+        expires_in_secs: DRAFT_TTL.as_secs(),
+    })))
 }
 
 /// Replaces the `static_headers` object of a body with the list of its names.
@@ -437,15 +570,18 @@ async fn read_draft<Au: AdminAuthority, S: ServerOpsFlows>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let draft = st.service.open_draft(&caller.actor, &id).await?;
-    Ok(ok(&json!({
-        "id": draft.id,
-        "server": redacted(&draft.body),
-        "oauth_client": draft.oauth_client.as_ref().map(|client| json!({
-            "issuer": client.issuer,
-            "client_id": client.client_id,
-            "redirect_uris": client.redirect_uris,
-        })),
-        "has_oauth_token": draft.has_oauth_token,
+    Ok(ok(&shape(&McpDraftView {
+        server: redacted(&draft.body),
+        oauth_client: draft
+            .oauth_client
+            .as_ref()
+            .map(|client| McpDraftOAuthClientView {
+                issuer: client.issuer.clone(),
+                client_id: client.client_id.clone(),
+                redirect_uris: client.redirect_uris.clone(),
+            }),
+        has_oauth_token: draft.has_oauth_token,
+        id: draft.id,
     })))
 }
 
@@ -479,24 +615,58 @@ async fn save_draft<Au: AdminAuthority, S: ServerOpsFlows>(
             idempotent(idempotency, digest),
         )
         .await?;
-    Ok(created(&json!({"id": server.to_string()})))
+    Ok(created(&id_reply(&server)))
+}
+
+/// A stored OpenAPI spec of an OpenAPI-backed server, without its text.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpOpenapiSpecView {
+    pub id: String,
+    pub owner_org: Option<String>,
+    pub name: String,
+    pub source_url: Option<String>,
+    pub content_sha256: String,
+    pub fetched_at: Option<String>,
+    pub version: u64,
+}
+
+/// The specs a caller may see.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpOpenapiSpecList {
+    pub items: Vec<McpOpenapiSpecView>,
+}
+
+/// The tools a spec would give a server.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpOpenapiToolList {
+    pub tools: Vec<McpToolDefView>,
+}
+
+fn spec_view(spec: &StoredOpenApiSpec) -> McpOpenapiSpecView {
+    McpOpenapiSpecView {
+        id: spec.id.to_string(),
+        owner_org: spec.owner_org.map(|org| org.to_string()),
+        name: spec.name.clone(),
+        source_url: spec.source_url.clone(),
+        content_sha256: spec
+            .content_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        fetched_at: spec.fetched_at.map(|at| at.to_string()),
+        version: spec.version,
+    }
 }
 
 fn spec_json(spec: &StoredOpenApiSpec) -> Value {
-    json!({
-        "id": spec.id.to_string(),
-        "owner_org": spec.owner_org.map(|org| org.to_string()),
-        "name": spec.name,
-        "source_url": spec.source_url,
-        "content_sha256": spec.content_sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        "fetched_at": spec.fetched_at.map(|at| at.to_string()),
-        "version": spec.version,
-    })
+    shape(&spec_view(spec))
 }
 
-#[derive(Deserialize)]
+/// A spec to store: exactly one of `url` (fetched now and on refresh) and `content` (inline).
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct SpecBody {
+#[schema(as = McpOpenapiSpecBody)]
+pub(super) struct SpecBody {
     #[serde(default)]
     owner_org: Option<String>,
     name: String,
@@ -543,9 +713,9 @@ async fn list_specs<Au: AdminAuthority, S: OpenApiSpecFlows>(
 ) -> Result<Response, AdminError> {
     let owner: Option<OrgId> = query_param(&query, "org_id")?;
     let specs = st.service.list(&caller.actor, owner).await?;
-    Ok(ok(
-        &json!({"items": specs.iter().map(spec_json).collect::<Vec<_>>()}),
-    ))
+    Ok(ok(&shape(&McpOpenapiSpecList {
+        items: specs.iter().map(spec_view).collect(),
+    })))
 }
 
 async fn read_spec<Au: AdminAuthority, S: OpenApiSpecFlows>(
@@ -577,9 +747,9 @@ async fn preview_spec<Au: AdminAuthority, S: OpenApiSpecFlows>(
 ) -> Result<Response, AdminError> {
     let id: McpOpenapiSpecId = path_id(&id)?;
     let tools = st.service.preview(&caller.actor, id).await?;
-    Ok(ok(
-        &json!({"tools": tools.iter().map(tool_json).collect::<Vec<_>>()}),
-    ))
+    Ok(ok(&shape(&McpOpenapiToolList {
+        tools: tool_views(&tools),
+    })))
 }
 
 /// What the draft OAuth routes work with: the server operations that open a draft for its
@@ -692,9 +862,11 @@ fn upstream_error(fault: RelayFault) -> AdminError {
     }
 }
 
-#[derive(Deserialize, Default)]
+/// What a draft's creator says about the client to register (RFC 7591 members).
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct RegisterClientBody {
+#[schema(as = McpDraftClientBody)]
+pub(super) struct RegisterClientBody {
     #[serde(default)]
     client_name: Option<String>,
     #[serde(default)]
@@ -703,9 +875,28 @@ struct RegisterClientBody {
     application_type: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// The registered client as the creator sees it: never the secret.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpDraftClientView {
+    pub issuer: String,
+    pub client_id: String,
+    pub redirect_uris: Vec<String>,
+    pub token_endpoint_auth_method: Option<String>,
+    pub has_client_secret: bool,
+}
+
+/// Where the browser goes to authorize a draft.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpDraftAuthorizeReply {
+    pub authorization_url: String,
+}
+
+/// The parameters of a draft's authorization: an optional `client_id` (otherwise the registered
+/// one), the scopes, and the console path the browser returns to.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct AuthorizeDraftBody {
+#[schema(as = McpDraftAuthorizeBody)]
+pub(super) struct AuthorizeDraftBody {
     #[serde(default)]
     client_id: Option<String>,
     #[serde(default)]
@@ -746,12 +937,12 @@ async fn register_draft_client<Au: AdminAuthority, S: ServerOpsFlows, O: DraftOA
             },
         )
         .await?;
-    Ok(created(&json!({
-        "issuer": client.issuer,
-        "client_id": client.client_id,
-        "redirect_uris": client.redirect_uris,
-        "token_endpoint_auth_method": client.token_endpoint_auth_method,
-        "has_client_secret": client.has_secret,
+    Ok(created(&shape(&McpDraftClientView {
+        issuer: client.issuer,
+        client_id: client.client_id,
+        redirect_uris: client.redirect_uris,
+        token_endpoint_auth_method: client.token_endpoint_auth_method,
+        has_client_secret: client.has_secret,
     })))
 }
 
@@ -778,5 +969,7 @@ async fn authorize_draft<Au: AdminAuthority, S: ServerOpsFlows, O: DraftOAuthFlo
             },
         )
         .await?;
-    Ok(ok(&json!({"authorization_url": url.as_str()})))
+    Ok(ok(&shape(&McpDraftAuthorizeReply {
+        authorization_url: url.as_str().to_owned(),
+    })))
 }

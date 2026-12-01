@@ -19,12 +19,12 @@ use litellm_app::mcp::me::{
 };
 use litellm_domain::ids::{McpServerId, UserId};
 use litellm_util::secret::SecretValue;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, json_body};
-use super::{no_content, ok, path_id};
+use super::{no_content, ok, path_id, shape};
 use crate::session::{form_pairs, only};
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
@@ -129,33 +129,165 @@ impl From<CatalogReadError> for AdminError {
     }
 }
 
-fn info_json(info: &CredentialInfo) -> Value {
-    json!({
-        "kind": info.kind.name(),
-        "expires_at": info.expires_at.map(|at| at.to_string()),
-        "scopes": info.scopes,
-        "updated_at": info.updated_at.to_string(),
-    })
+/// What a stored credential is, never what it holds: `kind` is `api_key` or `oauth`.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpCredentialInfoView {
+    pub kind: String,
+    pub expires_at: Option<String>,
+    pub scopes: Vec<String>,
+    pub updated_at: String,
 }
 
-fn row_json(row: &UserCredentialRow) -> Value {
-    let mut body = info_json(&row.info);
-    if let Some(map) = body.as_object_mut() {
-        map.insert("user_id".to_owned(), json!(row.user.to_string()));
-        map.insert("org_id".to_owned(), json!(row.org.to_string()));
+/// The credential of one user for a server, as an administrator sees it.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpUserCredentialView {
+    pub kind: String,
+    pub expires_at: Option<String>,
+    pub scopes: Vec<String>,
+    pub updated_at: String,
+    pub user_id: String,
+    pub org_id: String,
+}
+
+/// One server of the user's own credential view: how it authenticates the user (`byok`, `oauth`
+/// or `none`), the credential if the user has one, and the user variables still unset.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpOwnServerView {
+    pub server_id: String,
+    pub name: String,
+    pub auth: String,
+    pub credential: Option<McpCredentialInfoView>,
+    pub missing_variables: Vec<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpOwnServerList {
+    pub items: Vec<McpOwnServerView>,
+}
+
+/// A server the user may see and how the user stands with it.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpVisibleServerView {
+    pub server_id: String,
+    pub name: String,
+    pub transport: String,
+    pub auth: String,
+    pub credential: Option<McpCredentialInfoView>,
+    pub missing_variables: Vec<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpVisibleServerList {
+    pub items: Vec<McpVisibleServerView>,
+}
+
+/// Whether the user has authorized an OAuth server, and the credential's metadata.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpAuthorizationStatus {
+    pub authorized: bool,
+    pub credential: Option<McpCredentialInfoView>,
+}
+
+/// A user variable of a server: whether it is secret and whether the user has set it; never the
+/// value.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpVariableStateView {
+    pub name: String,
+    pub secret: bool,
+    pub description: Option<String>,
+    pub set: bool,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpVariableStateList {
+    pub items: Vec<McpVariableStateView>,
+}
+
+/// The variables of a server the user has not set.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpMissingVariablesView {
+    pub server_id: String,
+    pub missing: Vec<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpMissingVariablesList {
+    pub items: Vec<McpMissingVariablesView>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpUserCredentialList {
+    pub items: Vec<McpUserCredentialView>,
+}
+
+/// An entry of the built-in MCP server catalog.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpCatalogEntryView {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub category: String,
+    pub transport: String,
+    pub url: String,
+    pub auth: String,
+    pub homepage: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpCatalogList {
+    pub items: Vec<McpCatalogEntryView>,
+}
+
+/// An entry of the built-in catalog of OpenAPI specs.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct OpenapiCatalogEntryView {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub category: String,
+    pub spec_url: String,
+    pub homepage: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct OpenapiCatalogList {
+    pub items: Vec<OpenapiCatalogEntryView>,
+}
+
+fn info_view(info: &CredentialInfo) -> McpCredentialInfoView {
+    McpCredentialInfoView {
+        kind: info.kind.name().to_owned(),
+        expires_at: info.expires_at.map(|at| at.to_string()),
+        scopes: info.scopes.clone(),
+        updated_at: info.updated_at.to_string(),
     }
-    body
 }
 
-#[derive(Deserialize)]
+fn row_view(row: &UserCredentialRow) -> McpUserCredentialView {
+    let info = info_view(&row.info);
+    McpUserCredentialView {
+        kind: info.kind,
+        expires_at: info.expires_at,
+        scopes: info.scopes,
+        updated_at: info.updated_at,
+        user_id: row.user.to_string(),
+        org_id: row.org.to_string(),
+    }
+}
+
+/// The body that stores a user's own key for a BYOK server; write-only.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct KeyBody {
+#[schema(as = McpKeyBody)]
+pub(super) struct KeyBody {
     key: String,
 }
 
-#[derive(Deserialize)]
+/// The values of the user variables a server declares; write-only.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct VariablesBody {
+#[schema(as = McpVariablesBody)]
+pub(super) struct VariablesBody {
     values: BTreeMap<String, String>,
 }
 
@@ -164,19 +296,18 @@ async fn own_credentials<Au: AdminAuthority, S: CredentialAdminFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let servers = st.service.own_credentials(&caller.actor).await?;
-    let items: Vec<Value> = servers
-        .iter()
-        .map(|server| {
-            json!({
-                "server_id": server.server.to_string(),
-                "name": server.name,
-                "auth": server.auth,
-                "credential": server.credential.as_ref().map(info_json),
-                "missing_variables": server.missing_variables,
+    Ok(ok(&shape(&McpOwnServerList {
+        items: servers
+            .iter()
+            .map(|server| McpOwnServerView {
+                server_id: server.server.to_string(),
+                name: server.name.clone(),
+                auth: server.auth.to_owned(),
+                credential: server.credential.as_ref().map(info_view),
+                missing_variables: server.missing_variables.clone(),
             })
-        })
-        .collect();
-    Ok(ok(&json!({ "items": items })))
+            .collect(),
+    })))
 }
 
 async fn visible_servers<Au: AdminAuthority, S: CredentialAdminFlows>(
@@ -184,20 +315,19 @@ async fn visible_servers<Au: AdminAuthority, S: CredentialAdminFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let servers = st.service.visible_servers(&caller.actor).await?;
-    let items: Vec<Value> = servers
-        .iter()
-        .map(|server| {
-            json!({
-                "server_id": server.server.to_string(),
-                "name": server.name,
-                "transport": server.transport,
-                "auth": server.auth,
-                "credential": server.credential.as_ref().map(info_json),
-                "missing_variables": server.missing_variables,
+    Ok(ok(&shape(&McpVisibleServerList {
+        items: servers
+            .iter()
+            .map(|server| McpVisibleServerView {
+                server_id: server.server.to_string(),
+                name: server.name.clone(),
+                transport: server.transport.to_owned(),
+                auth: server.auth.to_owned(),
+                credential: server.credential.as_ref().map(info_view),
+                missing_variables: server.missing_variables.clone(),
             })
-        })
-        .collect();
-    Ok(ok(&json!({ "items": items })))
+            .collect(),
+    })))
 }
 
 async fn store_key<Au: AdminAuthority, S: CredentialAdminFlows>(
@@ -244,9 +374,9 @@ async fn authorization_status<Au: AdminAuthority, S: CredentialAdminFlows>(
         .service
         .authorization_status(&caller.actor, path_id(&id)?)
         .await?;
-    Ok(ok(&json!({
-        "authorized": info.is_some(),
-        "credential": info.as_ref().map(info_json),
+    Ok(ok(&shape(&McpAuthorizationStatus {
+        authorized: info.is_some(),
+        credential: info.as_ref().map(info_view),
     })))
 }
 
@@ -256,18 +386,17 @@ async fn variables<Au: AdminAuthority, S: CredentialAdminFlows>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let states = st.service.variables(&caller.actor, path_id(&id)?).await?;
-    let items: Vec<Value> = states
-        .iter()
-        .map(|state| {
-            json!({
-                "name": state.name,
-                "secret": state.secret,
-                "description": state.description,
-                "set": state.set,
+    Ok(ok(&shape(&McpVariableStateList {
+        items: states
+            .iter()
+            .map(|state| McpVariableStateView {
+                name: state.name.clone(),
+                secret: state.secret,
+                description: state.description.clone(),
+                set: state.set,
             })
-        })
-        .collect();
-    Ok(ok(&json!({ "items": items })))
+            .collect(),
+    })))
 }
 
 async fn store_variables<Au: AdminAuthority, S: CredentialAdminFlows>(
@@ -301,11 +430,15 @@ async fn variable_status<Au: AdminAuthority, S: CredentialAdminFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let status = st.service.variable_status(&caller.actor).await?;
-    let items: Vec<Value> = status
-        .iter()
-        .map(|(server, names)| json!({"server_id": server.to_string(), "missing": names}))
-        .collect();
-    Ok(ok(&json!({ "items": items })))
+    Ok(ok(&shape(&McpMissingVariablesList {
+        items: status
+            .iter()
+            .map(|(server, names)| McpMissingVariablesView {
+                server_id: server.to_string(),
+                missing: names.clone(),
+            })
+            .collect(),
+    })))
 }
 
 async fn list_user_credentials<Au: AdminAuthority, S: CredentialAdminFlows>(
@@ -317,8 +450,9 @@ async fn list_user_credentials<Au: AdminAuthority, S: CredentialAdminFlows>(
         .service
         .list_user_credentials(&caller.actor, path_id(&id)?)
         .await?;
-    let items: Vec<Value> = rows.iter().map(row_json).collect();
-    Ok(ok(&json!({ "items": items })))
+    Ok(ok(&shape(&McpUserCredentialList {
+        items: rows.iter().map(row_view).collect(),
+    })))
 }
 
 async fn revoke_user_credentials<Au: AdminAuthority, S: CredentialAdminFlows>(
@@ -345,12 +479,40 @@ async fn discover<Au: AdminAuthority, C: EmbeddedCatalogFlows>(
         only(&pairs, "query"),
         only(&pairs, "category"),
     )?;
-    Ok(ok(&json!({ "items": entries })))
+    Ok(ok(&shape(&McpCatalogList {
+        items: entries
+            .into_iter()
+            .map(|entry| McpCatalogEntryView {
+                id: entry.id,
+                title: entry.title,
+                description: entry.description,
+                category: entry.category,
+                transport: entry.transport,
+                url: entry.url,
+                auth: entry.auth,
+                homepage: entry.homepage,
+            })
+            .collect(),
+    })))
 }
 
 async fn openapi<Au: AdminAuthority, C: EmbeddedCatalogFlows>(
     State(st): State<Group<Au, C>>,
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
-    Ok(ok(&json!({ "items": st.service.openapi(&caller.actor)? })))
+    Ok(ok(&shape(&OpenapiCatalogList {
+        items: st
+            .service
+            .openapi(&caller.actor)?
+            .into_iter()
+            .map(|entry| OpenapiCatalogEntryView {
+                id: entry.id,
+                title: entry.title,
+                description: entry.description,
+                category: entry.category,
+                spec_url: entry.spec_url,
+                homepage: entry.homepage,
+            })
+            .collect(),
+    })))
 }

@@ -20,7 +20,7 @@ use litellm_app::auth::RequestContext;
 use litellm_app::identity::sessions::IssuedSession;
 use litellm_util::secret::SecretValue;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::client_ip::{TrustedProxies, request_context};
 
@@ -206,8 +206,20 @@ pub(crate) fn json_reply(status: StatusCode, body: &Value) -> Response {
     resp
 }
 
+/// `{"code": "<code>"}`, the failure body of the public routes (the registry, the hub, the sign-in
+/// routes): a short machine readable reason.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CodeReply {
+    pub code: String,
+}
+
 pub(crate) fn error_reply(status: StatusCode, code: &str) -> Response {
-    json_reply(status, &json!({"code": code}))
+    json_reply(
+        status,
+        &crate::admin::shape(&CodeReply {
+            code: code.to_owned(),
+        }),
+    )
 }
 
 pub(crate) fn internal_error(error: &InvalidHeaderValue) -> Response {

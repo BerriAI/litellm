@@ -11,12 +11,12 @@ use axum::routing::get;
 use http::StatusCode;
 use litellm_app::mcp::toolsets::{McpToolsetRow, ToolsetError, ToolsetFlows};
 use litellm_domain::ids::{McpServerId, McpToolsetId, OrgId};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
-use super::{created, no_content, ok, parsed, path_id, query_param};
+use super::{created, no_content, ok, parsed, path_id, query_param, shape};
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
 where
@@ -68,9 +68,11 @@ impl From<ToolsetError> for AdminError {
     }
 }
 
-#[derive(Deserialize)]
+/// A toolset to create; `tools` maps a server id to the names of its tools in the set.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = McpToolsetCreateBody)]
+pub(super) struct CreateBody {
     #[serde(default)]
     owner_org: Option<String>,
     name: String,
@@ -78,10 +80,22 @@ struct CreateBody {
     tools: BTreeMap<String, BTreeSet<String>>,
 }
 
-#[derive(Deserialize)]
+/// The tools a toolset has from now on, by server id.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ReplaceBody {
+#[schema(as = McpToolsetReplaceBody)]
+pub(super) struct ReplaceBody {
     tools: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// A toolset: a named set of tools per server.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpToolsetView {
+    pub id: String,
+    pub owner_org: Option<String>,
+    pub name: String,
+    pub tools: BTreeMap<String, BTreeSet<String>>,
+    pub version: u64,
 }
 
 fn tools_of(
@@ -93,18 +107,17 @@ fn tools_of(
 }
 
 fn row_json(row: &McpToolsetRow) -> Value {
-    let tools: BTreeMap<String, &BTreeSet<String>> = row
-        .tools
-        .tools
-        .iter()
-        .map(|(server, tools)| (server.to_string(), tools))
-        .collect();
-    json!({
-        "id": row.id.to_string(),
-        "owner_org": row.owner_org.map(|org| org.to_string()),
-        "name": row.name,
-        "tools": tools,
-        "version": row.version,
+    shape(&McpToolsetView {
+        id: row.id.to_string(),
+        owner_org: row.owner_org.map(|org| org.to_string()),
+        name: row.name.clone(),
+        tools: row
+            .tools
+            .tools
+            .iter()
+            .map(|(server, tools)| (server.to_string(), tools.clone()))
+            .collect(),
+        version: row.version,
     })
 }
 
