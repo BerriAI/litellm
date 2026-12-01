@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "_native"
+name = "_rust"
 crate-type = ["cdylib"]
 
 [features]

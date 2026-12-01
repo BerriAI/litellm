@@ -14,7 +14,7 @@ from typing import Final, Generic, ParamSpec, TypeVar
 
 from litellm._internal_context import current_billing_time
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
-from litellm.rust_bridge._native import scheduled_prices, scheduled_switches
+from litellm.rust_bridge._rust import scheduled_prices, scheduled_switches
 
 SCHEDULED_PRICING: Final = "scheduled_pricing"
 

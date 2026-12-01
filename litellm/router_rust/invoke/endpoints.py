@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from litellm.router_api import RouterRegistry
     from litellm.router_rust.core import RustCore
     from litellm.router_rust.steps.selection import StrategySelectors
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.router import Deployment
 
 

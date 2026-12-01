@@ -61,7 +61,7 @@ pub struct RouterRequest {
     /// filters keep it (`_narrow_to_video_deployment`).
     pub pinned_deployment_id: Option<String>,
     /// A per-request `routing_strategy` override, as Python normalizes it.
-    pub routing_strategy: Option<String>,
+    pub routing_strategy: Option<RoutingStrategy>,
     /// Whether tag routing may apply to this request (router, request or model setting), so the
     /// host's tag stage runs.
     pub filter_tags: bool,

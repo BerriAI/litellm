@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::{
     parallel_request_limiter::{limiter_admission, python_clock, system_now},
-    redis::store::{rate_limits::NativeRateLimits, relabel, request::NativeRequestRedis},
+    redis::store::{rate_limits::PyRateLimits, relabel, request::PyRequestRedis},
 };
 
 struct PyHostTransport(Py<PyAny>);
@@ -50,17 +50,17 @@ impl HostTransport for PyHostTransport {
     }
 }
 
-#[pyclass(frozen, name = "NativeModelCapacity")]
-pub struct NativeModelCapacity {
+#[pyclass(frozen, name = "ModelCapacity")]
+pub struct PyModelCapacity {
     inner: Arc<ModelCapacity>,
     rate_limits: Arc<RateLimits>,
 }
 
-#[pyclass(frozen, name = "NativeModelCapacityState")]
-pub struct NativeModelCapacityState(SharedStash);
+#[pyclass(frozen, name = "ModelCapacityState")]
+pub struct ModelCapacityState(SharedStash);
 
 #[pymethods]
-impl NativeModelCapacityState {
+impl ModelCapacityState {
     fn take_output_cap(&self) -> Option<(i64, Option<String>)> {
         self.0.lock().output_cap.take()
     }
@@ -83,12 +83,12 @@ fn named<T: DeserializeOwned>(name: &str) -> PyResult<T> {
 }
 
 #[pymethods]
-impl NativeModelCapacity {
+impl PyModelCapacity {
     #[new]
     #[pyo3(signature = (delegate, rate_limits, window_size, tpm_reservation_enabled, now = None))]
     fn new(
         delegate: Py<PyAny>,
-        rate_limits: PyRef<'_, NativeRateLimits>,
+        rate_limits: PyRef<'_, PyRateLimits>,
         window_size: i64,
         tpm_reservation_enabled: bool,
         now: Option<Py<PyAny>>,
@@ -119,8 +119,8 @@ impl NativeModelCapacity {
         Ok(RustCallback::new(callback)?)
     }
 
-    fn request_state(&self) -> NativeModelCapacityState {
-        NativeModelCapacityState(SharedStash::default())
+    fn request_state(&self) -> ModelCapacityState {
+        ModelCapacityState(SharedStash::default())
     }
 
     #[pyo3(signature = (hook, fields, call, state, facts, /, request = None))]
@@ -131,9 +131,9 @@ impl NativeModelCapacity {
         hook: &str,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
-        state: Option<PyRef<'py, NativeModelCapacityState>>,
+        state: Option<PyRef<'py, ModelCapacityState>>,
         facts: &Bound<'py, PyAny>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let facts = self::facts(facts)?;
         let hook = named(hook)?;
@@ -176,12 +176,12 @@ impl NativeModelCapacity {
     fn fallback_target_allowed<'py>(
         &self,
         py: Python<'py>,
-        state: PyRef<'py, NativeModelCapacityState>,
+        state: PyRef<'py, ModelCapacityState>,
         key: &Bound<'py, PyAny>,
         model: String,
         commit: bool,
         facts: &Bound<'py, PyAny>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let key = key_facts(key)?;
         let facts = self::facts(facts)?;
@@ -205,11 +205,11 @@ impl NativeModelCapacity {
     fn enforce_frame<'py>(
         &self,
         py: Python<'py>,
-        connection: Option<PyRef<'py, NativeModelCapacityState>>,
+        connection: Option<PyRef<'py, ModelCapacityState>>,
         key: &Bound<'py, PyAny>,
         model: String,
         facts: &Bound<'py, PyAny>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let key = key_facts(key)?;
         let facts = self::facts(facts)?;
@@ -245,12 +245,12 @@ impl NativeModelCapacity {
     fn charge_turn<'py>(
         &self,
         py: Python<'py>,
-        connection: Option<PyRef<'py, NativeModelCapacityState>>,
+        connection: Option<PyRef<'py, ModelCapacityState>>,
         key: &Bound<'py, PyAny>,
         model: String,
         usage: (i64, i64, i64, i64),
         facts: &Bound<'py, PyAny>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let key = key_facts(key)?;
         let facts = self::facts(facts)?;

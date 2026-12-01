@@ -29,7 +29,7 @@ use super::{
     payloads::Logged,
     spend_log_input::{self, Served},
 };
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 const MODEL: &str = "model";
 
@@ -65,7 +65,7 @@ pub enum Unwritable {
 /// budget and metadata are what the proxy's `get_sanitized_user_information_from_key` logs of the
 /// `UserAPIKeyAuth`: the key row's own, and for the master key the defaults of the admin identity
 /// `return_user_api_key_auth_obj` builds, no spend, no budget and empty metadata.
-pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
+pub(super) fn charged(identity: &Authenticated<RustRows>) -> Charged {
     let Caller {
         credential,
         affiliation:
@@ -835,7 +835,7 @@ mod tests {
         );
     }
 
-    fn member() -> Authenticated<NativeRows> {
+    fn member() -> Authenticated<RustRows> {
         crate::test_support::key(
             "stored",
             Some("ci"),
@@ -870,7 +870,7 @@ mod tests {
         )
     }
 
-    fn unstored() -> Authenticated<NativeRows> {
+    fn unstored() -> Authenticated<RustRows> {
         crate::test_support::key(
             "stored",
             None,
@@ -886,7 +886,7 @@ mod tests {
         )
     }
 
-    fn jwt(holder: Holder<NativeRows>) -> Authenticated<NativeRows> {
+    fn jwt(holder: Holder<RustRows>) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Jwt {
                 jwt: JwtStamp {
@@ -913,7 +913,7 @@ mod tests {
         }))
     }
 
-    fn jwt_team() -> Team<NativeRows> {
+    fn jwt_team() -> Team<RustRows> {
         Team::Row(TeamRecord {
             team_id: "t1".to_owned(),
             team_alias: Some("team one".to_owned()),
@@ -921,7 +921,7 @@ mod tests {
         })
     }
 
-    fn master_for(end_user_id: &str) -> Authenticated<NativeRows> {
+    fn master_for(end_user_id: &str) -> Authenticated<RustRows> {
         Authenticated::from(Caller::master_key(Some(EndUserRecord {
             end_user_id: Some(end_user_id.to_owned()),
             ..EndUserRecord::default()
@@ -1007,7 +1007,7 @@ mod tests {
         }
     )]
     fn a_call_is_charged_to_everything_its_caller_belongs_to(
-        #[case] identity: Authenticated<NativeRows>,
+        #[case] identity: Authenticated<RustRows>,
         #[case] expected: Charged,
     ) {
         assert_eq!(charged(&identity), expected);

@@ -23,7 +23,7 @@ use crate::PythonHostCalls;
 use crate::caller::{PythonCaller, PythonResult, Yielded};
 use crate::handle::{Execution, ExecutionBody, ExecutionStep, StepTypes};
 use crate::hooks::{HookStep, PythonCallEvent, PythonCallHooks};
-use crate::native::{NativeMachine, NativePoll};
+use crate::rust::{RustMachine, RustPoll};
 use crate::{Error, InvokeError, PythonBinding};
 
 type ProtocolOf<H> = <H as PythonBinding>::Protocol;
@@ -108,15 +108,15 @@ enum Setup<E> {
     Decode(InvokeError<E>),
 }
 
-/// The route's public exception for a native failure. When classification itself fails,
-/// that failure is raised with the native error's text as its `__context__`.
+/// The route's public exception for a Rust failure. When classification itself fails,
+/// that failure is raised with the Rust error's text as its `__context__`.
 fn classified<H: PythonBinding>(py: Python<'_>, binding: &H, error: ErrorOf<H>) -> PyErr {
-    let native = litellm_error::Report::new(&error).to_string();
+    let rust = litellm_error::Report::new(&error).to_string();
     let classifier_error = match binding.map_error(py, error) {
         Ok(failure) => return failure.into(),
         Err(classifier_error) => classifier_error,
     };
-    classifier_error.set_context(py, Some(PyRuntimeError::new_err(native)));
+    classifier_error.set_context(py, Some(PyRuntimeError::new_err(rust)));
     classifier_error
 }
 
@@ -129,7 +129,7 @@ where
 {
     caller: PythonCaller,
     parts: SharedParts<H, L>,
-    native: NativeMachine<M>,
+    rust: RustMachine<M>,
     start: Option<StartMachine<<H as PythonBinding>::Decoded, M>>,
     streaming: bool,
     detached: bool,
@@ -155,7 +155,7 @@ where
             Err(Setup::Decode(InvokeError::Python(error))) => {
                 self.failure(error, FailureOrigin::Call).await
             }
-            Err(Setup::Decode(InvokeError::Native(error))) => self.machine_failed(error).await,
+            Err(Setup::Decode(InvokeError::Rust(error))) => self.machine_failed(error).await,
         }
     }
 
@@ -212,7 +212,7 @@ where
                 .ok_or_else(|| Setup::Host(Error::MissingState.into()))?;
             Python::attach(|py| start(py, arguments.bind(py), request)).map_err(Setup::Host)?
         };
-        self.native.start(machine);
+        self.rust.start(machine);
         Ok(())
     }
 
@@ -235,11 +235,11 @@ where
     async fn execute(&mut self) -> PyResult<Py<PyAny>> {
         let mut interruption: Interruption<H> = None;
         loop {
-            let poll = Python::attach(|py| self.native.resume(py, interruption.take()))?;
+            let poll = Python::attach(|py| self.rust.resume(py, interruption.take()))?;
             let result = match poll {
-                NativePoll::Ready(result) => result,
-                NativePoll::Suspend(awaitable) => match self.caller.await_python(awaitable).await {
-                    Ok(_) => self.native.take_result()?,
+                RustPoll::Ready(result) => result,
+                RustPoll::Suspend(awaitable) => match self.caller.await_python(awaitable).await {
+                    Ok(_) => self.rust.take_result()?,
                     Err(error) if self.drains_after(&error) => {
                         self.detached = true;
                         Python::attach(|py| {
@@ -263,7 +263,7 @@ where
             };
             interruption = match self.handle_op(op).await {
                 Ok(()) => None,
-                Err(InvokeError::Native(error)) => Some(HostFailure::Error(error)),
+                Err(InvokeError::Rust(error)) => Some(HostFailure::Error(error)),
                 Err(InvokeError::Python(error)) => Some(self.interrupt(error)),
             };
         }
@@ -280,17 +280,17 @@ where
     fn interrupt(&self, error: PyErr) -> HostFailure<ErrorOf<H>> {
         Python::attach(|py| {
             let cancelled = is_cancellation(py, &error);
-            let native = H::host_error(&error);
+            let rust = H::host_error(&error);
             self.parts().interrupted = Some(error.into_value(py));
             if cancelled {
-                HostFailure::Cancelled(native)
+                HostFailure::Cancelled(rust)
             } else {
-                HostFailure::Error(native)
+                HostFailure::Error(rust)
             }
         })
     }
 
-    /// Answers one machine op. A Python error interrupts the call as raised, a native
+    /// Answers one machine op. A Python error interrupts the call as raised, a Rust
     /// rejection resumes the machine with it.
     async fn handle_op(
         &mut self,
@@ -702,7 +702,7 @@ where
             CallBody {
                 caller: PythonCaller::new(co),
                 parts,
-                native: NativeMachine::new(asynchronous),
+                rust: RustMachine::new(asynchronous),
                 start: Some(Box::new(start)),
                 streaming: false,
                 detached: false,

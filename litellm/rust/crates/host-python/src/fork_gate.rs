@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const UNSET: u32 = 0;
 
 /// Decides which process may use the Tokio runtime. Its worker threads do not survive
-/// `fork()`: a child forked after they started hangs on its first native call. The gate turns
+/// `fork()`: a child forked after they started hangs on its first Rust call. The gate turns
 /// both halves of that hazard into errors, keyed by pid so a fork needs no hook to be seen:
 /// a process reserved for forking can never start the runtime, and a child of a process that
 /// did start it is refused instead of hanging.
@@ -15,20 +15,20 @@ pub(crate) struct ForkGate {
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Refused {
     #[error(
-        "this process is reserved for forking workers and cannot run native routes; \
+        "this process is reserved for forking workers and cannot run Rust routes; \
          move the call into a worker, after the fork"
     )]
     ReservedForForking,
     #[error(
-        "this process was forked after the native runtime started, and runtime threads \
+        "this process was forked after the Rust runtime started, and runtime threads \
          do not survive fork(); start workers with spawn or forkserver, or fork before \
-         the first native call"
+         the first Rust call"
     )]
     ForkedAfterStart,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the native runtime already started in this process")]
+#[error("the Rust runtime already started in this process")]
 pub struct RuntimeAlreadyStarted;
 
 impl ForkGate {

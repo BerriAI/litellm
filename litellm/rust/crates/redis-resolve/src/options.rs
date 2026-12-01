@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::{
     Entry, Error, Expected, Kwargs,
-    keys::{self, Asked, Kwarg},
+    keys::{self, Kwarg, RejectWhen},
 };
 
 /// Every setting the resolver reads. A setting is `None` when it is unset, null or empty, except that a null
@@ -155,12 +155,12 @@ pub(super) fn refuse_unenforceable<'a>(
     entries
         .into_iter()
         .filter_map(|(key, entry)| Some((keys::refusal(key)?, entry)))
-        .try_for_each(|((check, asked), entry)| {
-            let asks = match asked {
-                Asked::WhenTrue => flag(Some(entry))?,
-                Asked::WhenSet => is_present(&entry.value),
+        .try_for_each(|((check, rejected_when), entry)| {
+            let rejected = match rejected_when {
+                RejectWhen::WhenTrue => flag(Some(entry))?,
+                RejectWhen::WhenSet => is_present(&entry.value),
             };
-            match asks {
+            match rejected {
                 true => Err(Error::Unenforceable {
                     setting: entry.source.clone(),
                     check,
@@ -271,9 +271,9 @@ mod tests {
     // a Read row that Options never asks for would be neither modeled nor passed through nor warned about
     #[rstest]
     fn options_ask_for_exactly_the_read_rows() {
-        let asked = RefCell::new(BTreeSet::new());
+        let looked_up = RefCell::new(BTreeSet::new());
         let _ = Options::from_lookup(|kwarg| {
-            asked.borrow_mut().insert(kwarg.name());
+            looked_up.borrow_mut().insert(kwarg.name());
             None
         });
 
@@ -281,6 +281,6 @@ mod tests {
             .filter(|kwarg| kwarg.setting().is_read())
             .map(Kwarg::name)
             .collect();
-        assert_eq!(asked.into_inner(), read);
+        assert_eq!(looked_up.into_inner(), read);
     }
 }

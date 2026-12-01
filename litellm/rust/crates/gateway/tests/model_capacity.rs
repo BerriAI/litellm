@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::{Router, body::to_bytes, http::StatusCode, response::Response};
 use rstest::rstest;
 use serde_json::{Value, json};
-use support::{MASTER_KEY, Served, asking, send_as};
+use support::{MASTER_KEY, Served, messages_body, send_as};
 
 const RESERVED: &str = "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3]\n  priority_reservation: {prod: 0.9, dev: 0.1}\n";
 const SPLIT_BY_KEY: &str = "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3]\n  priority_reservation: {prod: 0.9, dev: 0.1}\n  priority_reservation_settings:\n    priority_class_share_config:\n      split_equally_among_active: [key]\n";
@@ -35,7 +35,7 @@ async fn served(litellm_settings: &str) -> Served {
 }
 
 async fn call(app: &Router, token: &str, model: &str) -> Response {
-    send_as(app, token, asking(model, Some(16))).await
+    send_as(app, token, messages_body(model, Some(16))).await
 }
 
 async fn statuses<const N: usize>(app: &Router, tokens: [&str; N]) -> Vec<StatusCode> {

@@ -57,8 +57,8 @@ impl RecordingHost {
     pub fn request(&self) -> Result<MessagesCall, Error> {
         self.call.request()
     }
-    pub fn runtime(&self) -> litellm_host_native::in_process::Host<'_, (), Self, ()> {
-        litellm_host_native::in_process::Host {
+    pub fn runtime(&self) -> litellm_host_rust::in_process::Host<'_, (), Self, ()> {
+        litellm_host_rust::in_process::Host {
             services: &(),
             interceptors: self,
             stream: &(),
@@ -166,7 +166,7 @@ async fn rejected_results_are_not_delivered_or_cached(
         }
     }
     let result = if hosted {
-        litellm_host_native::in_process::run_hosted(
+        litellm_host_rust::in_process::run_hosted(
             route.clone().machine(host.request().unwrap(), None),
             host.runtime(),
         )
@@ -214,7 +214,7 @@ async fn response_hook_declines_are_terminal(call: MessagesCall, #[case] hosted:
     };
     let route = messages_route(no_secrets());
     let result = if hosted {
-        litellm_host_native::in_process::run_hosted(
+        litellm_host_rust::in_process::run_hosted(
             route.machine(host.request().unwrap(), None),
             host.runtime(),
         )
@@ -238,7 +238,7 @@ async fn response_hook_declines_are_terminal(call: MessagesCall, #[case] hosted:
 }
 
 async fn run_through(host: &RecordingHost) -> Result<MessagesOutput, Error> {
-    litellm_host_native::in_process::run_hosted(
+    litellm_host_rust::in_process::run_hosted(
         machine(Arc::new(RecordingSecrets::empty()))(host.request()?),
         host.runtime(),
     )

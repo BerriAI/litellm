@@ -74,7 +74,7 @@ pub fn failed_on(entries: &CallState) -> Option<&str> {
 /// `user_api_key_*` of the key the call is charged to, as `get_sanitized_user_information_from_key`
 /// stamps it: the key, its owner, the team, organization and project labels it names and the
 /// end user. The team's and owner's spend, budget and email stay unset because admit sends a key
-/// with a team or owner row to Python, and no customer or app is served natively.
+/// with a team or owner row to Python, and no customer or app is served in Rust.
 fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
     let Charged {
         key_hash,
@@ -395,11 +395,7 @@ pub fn standard_logging_payload(
         litellm_call_id: entries.call_id.clone(),
         trace_id: entries.trace_id.clone(),
         session_id: String::new(),
-        call_type: entries
-            .call_type
-            .map(<&str>::from)
-            .unwrap_or_default()
-            .to_owned(),
+        call_type: entries.call_type,
         cache_hit: Some(cache_hit),
         cache_key: None,
         stream: (entries.stream() && response.is_some()).then_some(true),

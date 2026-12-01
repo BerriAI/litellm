@@ -65,7 +65,7 @@ pub(super) struct HostedTransport {
 
 impl HostedTransport {
     /// Whether the call sends through Python's client, and the secrets the host read to decide it,
-    /// which the native route reuses rather than reading again.
+    /// which the Rust route reuses rather than reading again.
     pub(super) fn select(
         &mut self,
         py: Python<'_>,

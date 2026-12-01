@@ -451,7 +451,7 @@ impl AuthHost for PythonAuthHost {
     // TODO: declined until Python's request body check calls the Rust one, which asks Python's
     // CredentialAccessor through a `RustAuthStep` added in that change
     async fn credential(&self, _: &str) -> Result<Option<Params>, Error> {
-        Err(Error::HostDeclined)
+        Err(Error::NeedsPython)
     }
     async fn db_key(
         &self,

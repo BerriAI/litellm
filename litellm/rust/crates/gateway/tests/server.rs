@@ -303,7 +303,7 @@ fn deployment(name: &str, id: &str, upstream: &MockServer) -> String {
     )
 }
 
-fn asking(body: &Value) -> Request<Body> {
+fn messages_request(body: &Value) -> Request<Body> {
     Request::post("/v1/messages")
         .header("authorization", "Bearer gateway-key")
         .header("content-type", "application/json")
@@ -322,7 +322,11 @@ async fn app(config: &str) -> axum::Router {
 async fn routed(config: &str, model: &str) -> axum::response::Response {
     let body =
         json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
-    app(config).await.oneshot(asking(&body)).await.unwrap()
+    app(config)
+        .await
+        .oneshot(messages_request(&body))
+        .await
+        .unwrap()
 }
 
 /// The headers that tell what the router did for a call.
@@ -714,10 +718,10 @@ async fn a_deployment_the_gateway_cannot_reach_cools_down_and_its_group_keeps_se
     );
 }
 
-/// router-core checks no setting when it builds, so a strategy the native host does not pick by
+/// router-core checks no setting when it builds, so a strategy the Rust host does not pick by
 /// fails each call that reaches it, where the provider is never asked.
 #[tokio::test]
-async fn a_strategy_the_native_host_does_not_pick_by_fails_the_call() {
+async fn a_strategy_the_rust_host_does_not_pick_by_fails_the_call() {
     let provider = MockServer::start().await;
     let config = Config::from_yaml(&format!(
         "model_list:\n  - model_name: public-model\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\nrouter_settings:\n  routing_strategy: usage-based-routing-v2\ngeneral_settings:\n  master_key: gateway-key\n",
@@ -792,7 +796,11 @@ async fn a_prompt_reaches(#[case] words: usize, #[case] expected: (bool, bool)) 
     let app = app(&two_windows(&small, &large, UNLISTED)).await;
 
     for _ in 0..30 {
-        let response = app.clone().oneshot(asking(&prompt(words))).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(messages_request(&prompt(words)))
+            .await
+            .unwrap();
         assert_eq!(response.status().as_u16(), 200);
     }
 
@@ -810,7 +818,7 @@ async fn a_prompt_no_deployment_fits_is_refused_before_any_provider_call(
     let (small, large) = (upstream_server().await, upstream_server().await);
     let app = app(&two_windows(&small, &large, large_model)).await;
 
-    let response = app.oneshot(asking(&prompt(words))).await.unwrap();
+    let response = app.oneshot(messages_request(&prompt(words))).await.unwrap();
 
     let status = response.status().as_u16();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -858,7 +866,7 @@ async fn stream_read_to_its_end(app: &axum::Router, model: &str) -> (u16, String
 async fn a_stream_that_goes_out_with_the_providers_error_counts_against_its_deployment_by_that_error(
     #[case] error: &str,
     #[case] expected_statuses: [u16; 3],
-    #[case] asked: usize,
+    #[case] expected_calls: usize,
 ) {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
@@ -884,7 +892,7 @@ async fn a_stream_that_goes_out_with_the_providers_error_counts_against_its_depl
 
     assert_eq!(
         (statuses, upstream.received_requests().await.unwrap().len()),
-        (expected_statuses, asked)
+        (expected_statuses, expected_calls)
     );
 }
 
@@ -1529,10 +1537,10 @@ async fn behind_the_auth_cache(
     litellm_settings: &str,
     upstream: &MockServer,
 ) -> axum::response::Response {
-    asking_behind_the_auth_cache(cached, litellm_settings, upstream, "claude").await
+    send_behind_the_auth_cache(cached, litellm_settings, upstream, "claude").await
 }
 
-async fn asking_behind_the_auth_cache(
+async fn send_behind_the_auth_cache(
     cached: Option<Value>,
     litellm_settings: &str,
     upstream: &MockServer,
@@ -1637,7 +1645,7 @@ async fn a_key_the_auth_cache_does_not_answer_is_read_from_the_database(
 #[case::a_model_off_its_list("claude-down", 403, 0)]
 #[tokio::test]
 async fn a_virtual_key_with_a_model_list_reaches_only_the_models_it_lists(
-    #[case] asked: &str,
+    #[case] requested_model: &str,
     #[case] status: u16,
     #[case] sent: u64,
 ) {
@@ -1650,18 +1658,18 @@ async fn a_virtual_key_with_a_model_list_reaches_only_the_models_it_lists(
     let mut cached = python_cached_key();
     cached["models"] = json!(["claude"]);
 
-    let response = asking_behind_the_auth_cache(
+    let response = send_behind_the_auth_cache(
         Some(cached),
         "  enable_redis_auth_cache: true\n",
         &upstream,
-        asked,
+        requested_model,
     )
     .await;
 
     assert_eq!(response.status().as_u16(), status);
 }
 
-/// A native answer for `group`, whose deployment `claude-a` carries `limits`, while Python has
+/// A Rust answer for `group`, whose deployment `claude-a` carries `limits`, while Python has
 /// already counted 100 tokens and 5 requests against it this minute and the next, in the
 /// coordination Redis under the router core's `global_router:` counters. Returns the response and
 /// each counter's two minutes as Redis then holds them.
@@ -1741,7 +1749,7 @@ const GROUP_LIMIT_HEADERS: [&str; 4] = [
 #[case::requests_only("      rpm: 10\n", vec![("x-ratelimit-remaining-requests", "4"), ("x-ratelimit-limit-requests", "10")])]
 #[case::unlimited("", vec![])]
 #[tokio::test]
-async fn a_native_answer_tells_its_model_groups_remaining_usage_counted_with_python(
+async fn a_rust_answer_tells_its_model_groups_remaining_usage_counted_with_python(
     #[case] limits: &str,
     #[case] headers: Vec<(&str, &str)>,
 ) {

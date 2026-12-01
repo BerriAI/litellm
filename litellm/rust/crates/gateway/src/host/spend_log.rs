@@ -234,27 +234,21 @@ impl RustSpendLogHost {
             }
             AccountingContext::NAME => Ok(json!({})),
             BUDGET_WINDOWS => {
-                let asked: Entities = parsed(request)?;
-                Ok(json!(vec![json!([]); asked.entities.len()]))
+                let body: Entities = parsed(request)?;
+                Ok(json!(vec![json!([]); body.entities.len()]))
             }
             STORED_SPEND => {
-                let asked: StoredSpend = parsed(request)?;
+                let body: StoredSpend = parsed(request)?;
                 let stored = join_all(
-                    asked
-                        .counters
+                    body.counters
                         .into_iter()
                         .map(|counter| self.stored(counter)),
                 );
                 Ok(json!(stored.await))
             }
             CACHED_SPEND => {
-                let asked: Sources = parsed(request)?;
-                let cached = join_all(
-                    asked
-                        .sources
-                        .into_iter()
-                        .map(|sources| self.cached(sources)),
-                );
+                let body: Sources = parsed(request)?;
+                let cached = join_all(body.sources.into_iter().map(|sources| self.cached(sources)));
                 Ok(json!(cached.await))
             }
             FailedTrackingAlert::NAME => {

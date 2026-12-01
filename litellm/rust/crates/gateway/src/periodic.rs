@@ -64,7 +64,7 @@ impl PeriodicJob {
 
 /// `proxy_batch_write_at + random.randint(0, 5)`, the jitter picked once per job, and at least a
 /// second so a zero cannot spin. Only `PROXY_BATCH_WRITE_AT` is read:
-/// `general_settings.proxy_batch_write_at` refuses native, so Python answers any config that sets
+/// `general_settings.proxy_batch_write_at` refuses Rust, so Python answers any config that sets
 /// it.
 pub fn batch_write_interval(environment: &Environment) -> Duration {
     interval(

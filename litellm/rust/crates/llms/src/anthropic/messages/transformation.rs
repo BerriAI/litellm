@@ -293,10 +293,10 @@ pub fn should_retry_anthropic_messages_on_http_error(
     if drops_rejected_strict_tools {
         return true;
     }
-    let caller_asked_for_this_error =
+    let caller_requested_this_error =
         anthropic_request_errors_on_thinking_binding_mismatch(request_body)
             && is_anthropic_thinking_binding_mismatch_error(error_text);
-    !caller_asked_for_this_error
+    !caller_requested_this_error
         && is_anthropic_invalid_thinking_block_error(error_text)
         && strip_thinking_blocks_from_anthropic_messages_request(request_body.clone())
             != *request_body

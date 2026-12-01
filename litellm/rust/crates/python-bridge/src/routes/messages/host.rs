@@ -737,7 +737,7 @@ impl MessagesPythonHost {
         let api_key = string("api_key")?;
         let api_base = string("api_base")?;
         // Python's handler resolves a bare model name (`claude-sonnet-4-5`) through
-        // `get_llm_provider`'s model lists, which the native prefix lookup does not carry.
+        // `get_llm_provider`'s model lists, which the Rust prefix lookup does not carry.
         let custom_llm_provider = match string("custom_llm_provider")? {
             Some(provider) => Some(provider),
             None => py
@@ -1120,19 +1120,19 @@ impl MessagesPythonHost {
             &error,
             Error::Auth(auth) | Error::Llm(litellm_llms::Error::Auth(auth)) if is_missing_region(auth)
         );
-        route_failure(py, error, RequestMarker::Messages, |native| {
+        route_failure(py, error, RequestMarker::Messages, |rust| {
             if self.stream_opened {
-                native.value(py).setattr(MESSAGES_STREAM_FAILURE, true)?;
+                rust.value(py).setattr(MESSAGES_STREAM_FAILURE, true)?;
             }
             if unresolved_provider {
                 // Python never resolved the provider, so its error names the model as requested.
-                let value = native.value(py);
+                let value = rust.value(py);
                 value.setattr(MESSAGES_PROVIDER, "")?;
                 if let Some(model) = self.view.request(py)?.get_item("model")? {
                     value.setattr(MESSAGES_PROVIDER_MODEL, model)?;
                 }
             } else if let Some(model) = self.claude_platform_model(py)? {
-                let value = native.value(py);
+                let value = rust.value(py);
                 value.setattr(MESSAGES_PROVIDER_MODEL, model)?;
                 if missing_platform_region {
                     value.setattr(crate::errors::MESSAGES_LATE_REJECTION, true)?;
@@ -1145,7 +1145,7 @@ impl MessagesPythonHost {
                     value.setattr(MESSAGES_CREDENTIAL_FAILURE, UNAVAILABLE_CREDENTIALS)?;
                 }
             } else if let Some(models) = self.mantle_models(py)? {
-                let value = native.value(py);
+                let value = rust.value(py);
                 value.setattr(MESSAGES_PROVIDER_MODEL, models.sent)?;
                 value.setattr(MESSAGES_LOGGED_MODEL, models.logged)?;
                 if bad_request {
@@ -1162,7 +1162,7 @@ impl MessagesPythonHost {
                     value.setattr(MESSAGES_CREDENTIAL_FAILURE, UNAVAILABLE_CREDENTIALS)?;
                 }
             }
-            Ok(self.map_failure(py, native))
+            Ok(self.map_failure(py, rust))
         })
     }
 }
@@ -1210,7 +1210,7 @@ impl MessagesPythonHost {
             .filter(|_| settings.settings.pricing.is_none());
         self.projection(py, arguments, settings)
             .map_err(|error| InvokeError::Python(self.map_failure(py, error)))?
-            .map_err(InvokeError::Native)
+            .map_err(InvokeError::Rust)
     }
 
     fn begin_pre_request(
@@ -1255,7 +1255,7 @@ impl MessagesPythonHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(arguments.clone().unbind());
         match self.decode_call(py, arguments) {
             Ok(call) => reply.send(Ok(call)),
-            Err(InvokeError::Native(error)) => reply.send(Err(error)),
+            Err(InvokeError::Rust(error)) => reply.send(Err(error)),
             Err(error) => return Err(error),
         }
         Ok(())

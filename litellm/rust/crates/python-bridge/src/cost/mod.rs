@@ -4,7 +4,7 @@
 mod query;
 
 pub(crate) use query::{
-    AdjustedCost, NativeRateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
+    AdjustedCost, RateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
     token_call,
 };
 
@@ -70,8 +70,8 @@ pub(crate) fn scheduled_switches(scheduled: &Bound<'_, PyAny>) -> Vec<Timestamp>
     switches
 }
 
-#[pyclass(frozen, name = "NativePrices", module = "litellm.rust_bridge._native")]
-pub(crate) struct NativePrices {
+#[pyclass(frozen, name = "RustPrices", module = "litellm.rust_bridge._rust")]
+pub(crate) struct RustPrices {
     lowered: Lowered,
     scheduled: Option<Scheduled>,
 }
@@ -98,7 +98,7 @@ impl Lowered {
     }
 }
 
-impl NativePrices {
+impl RustPrices {
     fn at(&self, call: &CallContext) -> Cow<'_, Lowered> {
         match &self.scheduled {
             None => Cow::Borrowed(&self.lowered),
@@ -111,27 +111,19 @@ impl NativePrices {
     }
 }
 
-#[pyclass(
-    frozen,
-    name = "NativeTokenUsage",
-    module = "litellm.rust_bridge._native"
-)]
-pub(crate) struct NativeTokenUsage(Usage);
+#[pyclass(frozen, name = "RustTokenUsage", module = "litellm.rust_bridge._rust")]
+pub(crate) struct RustTokenUsage(Usage);
 
-#[pyclass(
-    frozen,
-    name = "NativeCallContext",
-    module = "litellm.rust_bridge._native"
-)]
-pub(crate) struct NativeCallContext(CallContext);
+#[pyclass(frozen, name = "RustCallContext", module = "litellm.rust_bridge._rust")]
+pub(crate) struct RustCallContext(CallContext);
 
 #[pyclass(
     frozen,
     get_all,
-    name = "NativePriced",
-    module = "litellm.rust_bridge._native"
+    name = "RustPriced",
+    module = "litellm.rust_bridge._rust"
 )]
-pub(crate) struct NativePriced {
+pub(crate) struct RustPriced {
     prompt_cost: f64,
     completion_cost: f64,
 }
@@ -140,10 +132,10 @@ pub(crate) struct NativePriced {
 #[pyclass(
     frozen,
     get_all,
-    name = "NativeQuote",
-    module = "litellm.rust_bridge._native"
+    name = "RustQuote",
+    module = "litellm.rust_bridge._rust"
 )]
-pub(crate) struct NativeQuote {
+pub(crate) struct RustQuote {
     input: f64,
     output: f64,
     reasoning: f64,
@@ -161,7 +153,7 @@ pub(crate) struct NativeQuote {
 }
 
 #[pymethods]
-impl NativePrices {
+impl RustPrices {
     /// `provider` is the call's provider and replaces the row's `litellm_provider`
     #[new]
     fn new(row: &Bound<'_, PyMapping>, provider: Option<&str>) -> PyResult<Self> {
@@ -177,22 +169,22 @@ impl NativePrices {
         Ok(Self { lowered, scheduled })
     }
 
-    fn calculate(&self, usage: &NativeTokenUsage, call: &NativeCallContext) -> NativePriced {
+    fn calculate(&self, usage: &RustTokenUsage, call: &RustCallContext) -> RustPriced {
         let lowered = self.at(&call.0);
         let prices = lowered.prices.for_prompt(usage.0.prompt_tokens);
         match litellm_cost::calculate(prices, &lowered.adjustments, &usage.0, &call.0) {
-            Outcome::Priced(priced) => NativePriced {
+            Outcome::Priced(priced) => RustPriced {
                 prompt_cost: priced.prompt.get(),
                 completion_cost: priced.completion.get(),
             },
-            Outcome::Unpriced { .. } => NativePriced {
+            Outcome::Unpriced { .. } => RustPriced {
                 prompt_cost: 0.0,
                 completion_cost: 0.0,
             },
         }
     }
 
-    fn quote(&self, prompt_tokens: u64, call: &NativeCallContext) -> NativeQuote {
+    fn quote(&self, prompt_tokens: u64, call: &RustCallContext) -> RustQuote {
         let lowered = self.at(&call.0);
         let quote = lowered
             .prices
@@ -207,7 +199,7 @@ impl NativePrices {
                 },
             )
         };
-        NativeQuote {
+        RustQuote {
             input: billed(&quote, &text(Meter::Input, InputUnit::Token)),
             output: billed(&quote, &text(Meter::Output, OutputUnit::Token)),
             reasoning: billed(&quote, &Meter::Output(OutputUnit::ReasoningToken)),
@@ -233,7 +225,7 @@ impl NativePrices {
 }
 
 #[pymethods]
-impl NativeTokenUsage {
+impl RustTokenUsage {
     /// The billed quantities Python's parsing already settled, as the pricing core's `TokenUsage` document reads them
     #[new]
     fn new(quantities: &Bound<'_, PyAny>) -> PyResult<Self> {
@@ -246,7 +238,7 @@ impl NativeTokenUsage {
 }
 
 #[pymethods]
-impl NativeCallContext {
+impl RustCallContext {
     /// `at` is the aware moment the call is billed at, for off-peak windows
     #[new]
     #[pyo3(signature = (*, service_tier, data_residency, vertex_location, at))]

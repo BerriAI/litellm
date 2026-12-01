@@ -28,9 +28,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    Checked, Error, Gateway, JsonObject,
+    CallType, Checked, Error, Gateway, JsonObject,
     error::ErrorFormat,
-    hooks::CallType,
     model_restamp::{ReportedModel, Stamp},
     observed_stream::ObservedStream,
     pricing,

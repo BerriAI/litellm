@@ -14,7 +14,7 @@ from litellm.proxy._types import JWTAuthBuilderResult, LiteLLM_JWTAuth
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.team_grants import team_grants
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     JWT_ID_JAG_TYP,
     RustAuth,
     RustAuthOutcome,

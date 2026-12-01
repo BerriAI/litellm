@@ -129,7 +129,7 @@ async fn check_team<H: AuthHost>(
     let has_model = match model {
         None => true,
         Some(model) => match host.team_model_access(&team.row, model).await {
-            Err(Error::HostDeclined) => return Err(Error::HostDeclined),
+            Err(Error::NeedsPython) => return Err(Error::NeedsPython),
             access => access == Ok(ModelAccess::Allowed),
         },
     };
@@ -682,7 +682,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::claimed(&["a"], Err(Error::HostDeclined))]
+    #[case::claimed(&["a"], Err(Error::NeedsPython))]
     #[case::none_claimed(&[], Ok(None))]
     #[tokio::test]
     async fn a_model_the_host_has_not_read_declines_only_a_token_that_claims_teams(
@@ -708,7 +708,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::listed(&["b"], Err(Error::HostDeclined))]
+    #[case::listed(&["b"], Err(Error::NeedsPython))]
     #[case::none_listed(&[], Ok(None))]
     #[tokio::test]
     async fn db_fallback_declines_a_model_the_host_has_not_read_only_with_teams_to_pick_from(
@@ -750,7 +750,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::declined(Error::HostDeclined, Err(Error::HostDeclined))]
+    #[case::declined(Error::NeedsPython, Err(Error::NeedsPython))]
     #[case::failed(Error::HostFailed, Ok(Some("a".to_owned())))]
     #[tokio::test]
     async fn only_a_declined_model_answer_ends_the_selection(
@@ -1121,7 +1121,7 @@ mod tests {
     #[case::absent(Some("x"), true, Ok(None), &["team x upsert"])]
     #[case::unreadable(Some("u"), true, Ok(None), &["team u upsert"])]
     #[case::lookup_fails(Some("down"), true, Ok(None), &["team down upsert"])]
-    #[case::declined(Some("held"), true, Err(Error::HostDeclined), &["team held upsert"])]
+    #[case::declined(Some("held"), true, Err(Error::NeedsPython), &["team held upsert"])]
     #[tokio::test]
     async fn attaches_an_admin_header_team(
         #[case] header_value: Option<&str>,
@@ -1134,7 +1134,7 @@ mod tests {
                 ("a", found("a")),
                 ("u", Ok(TeamRead::Unreadable)),
                 ("down", Err(Error::HostFailed)),
-                ("held", Err(Error::HostDeclined)),
+                ("held", Err(Error::NeedsPython)),
             ]),
             ..ScriptedHost::default()
         };

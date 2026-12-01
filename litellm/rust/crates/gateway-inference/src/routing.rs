@@ -42,7 +42,7 @@ use crate::{
 pub type RouteChunks = ObservedStream<litellm_host_http::Error<InferenceError>>;
 
 /// The host the routes are served through. It answers router-core's hostcalls and the callback
-/// hooks for one call, and the gateway crate attaches the native one.
+/// hooks for one call, and the gateway crate attaches the Rust one.
 pub trait Host: Send + Sync + Sized + 'static {
     type RouterHost<'a, A: RouteAttempt + 'a>: RouterHost<Response = Attempted<A::Output>, Failure = Error>
     where

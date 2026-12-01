@@ -360,7 +360,7 @@ static PROCESS_ENVIRONMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 async fn azure_username_and_password_come_from_the_process_environment(
     call: MessagesCall,
     #[case] process_env: &[(&'static str, &'static str)],
-    #[case] asks_the_host: bool,
+    #[case] calls_the_host: bool,
 ) {
     let _serialized = PROCESS_ENVIRONMENT.lock().await;
     for (name, value) in process_env {
@@ -390,8 +390,8 @@ async fn azure_username_and_password_come_from_the_process_environment(
         unsafe { std::env::remove_var(name) };
     }
 
-    assert_eq!(outcome.is_err(), asks_the_host, "{outcome:?}");
-    assert_eq!(received(&upstream).await.is_empty(), asks_the_host);
+    assert_eq!(outcome.is_err(), calls_the_host, "{outcome:?}");
+    assert_eq!(received(&upstream).await.is_empty(), calls_the_host);
 }
 
 #[rstest]
@@ -1394,11 +1394,8 @@ async fn run_with_google_token(call: MessagesCall) -> Result<MessagesOutput, Err
         },
     );
     let host = LocalMessagesHost::new(call);
-    litellm_host_native::in_process::run_hosted(
-        route.machine(host.request()?, None),
-        host.runtime(),
-    )
-    .await
+    litellm_host_rust::in_process::run_hosted(route.machine(host.request()?, None), host.runtime())
+        .await
 }
 
 #[rstest]

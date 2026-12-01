@@ -30,14 +30,6 @@ use crate::{
     stream_outcome::{self, Outcome, StreamFailure},
 };
 
-/// The route a call came in on, each named as Python's `call_type` for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub enum CallType {
-    AnthropicMessages,
-    Aocr,
-}
-
 /// A call a callback refused, as the proxy's `ProxyException` carries it to a route's handler.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Refusal {
