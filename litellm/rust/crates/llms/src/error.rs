@@ -60,7 +60,7 @@ impl Error {
     /// resolution, which always runs before it, can tell whether the request reached the provider.
     pub fn dispatched(&self) -> bool {
         match self {
-            Self::Http(error) => error.dispatched(),
+            Self::Http(error) => error.may_have_reached_provider(),
             Self::Auth(_) => false,
             Self::InvalidType { .. }
             | Self::MissingField(_)

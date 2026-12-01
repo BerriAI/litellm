@@ -110,7 +110,7 @@ pub(crate) fn load(
 }
 
 impl ExternalAuthorizedUser {
-    fn rotated(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+    fn lock_rotated(&self) -> std::sync::MutexGuard<'_, Option<String>> {
         self.rotated.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -119,7 +119,7 @@ impl ExternalAuthorizedUser {
         self.held
             .get_or_fetch(async {
                 let refresh_token = self
-                    .rotated()
+                    .lock_rotated()
                     .clone()
                     .unwrap_or_else(|| refresh.refresh_token.clone());
                 let basic =
@@ -136,7 +136,7 @@ impl ExternalAuthorizedUser {
                 )
                 .await?;
                 if let Some(rotated) = &granted.refresh_token {
-                    *self.rotated() = Some(rotated.clone());
+                    *self.lock_rotated() = Some(rotated.clone());
                 }
                 Ok(granted)
             })
@@ -145,7 +145,7 @@ impl ExternalAuthorizedUser {
 }
 
 impl CompatLogin for ExternalAuthorizedUser {
-    async fn token(&self) -> Result<SecretValue, GoogleLoginFailure> {
+    async fn fetch_token(&self) -> Result<SecretValue, GoogleLoginFailure> {
         match &self.refresh {
             Some(refresh) => self.refresh(refresh).await,
             None => Err(GoogleLoginFailure::new(

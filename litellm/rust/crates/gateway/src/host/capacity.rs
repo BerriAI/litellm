@@ -97,7 +97,7 @@ impl CapacityHost for RustCapacityHost {
         Ok(Touched::Members(members(listed, &touch)))
     }
 
-    fn touched(&self, pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
+    fn finish_touch(&self, pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
         Box::pin(async move {
             let Some(touch) = self.pending.lock().remove(&pending) else {
                 return Ok(Vec::new());
@@ -120,7 +120,7 @@ impl CapacityHost for RustCapacityHost {
         Box::pin(async { Ok(false) })
     }
 
-    fn throttled<'a>(&'a self, _: &'a Throttle) -> SeamFuture<'a, ()> {
+    fn record_throttle<'a>(&'a self, _: &'a Throttle) -> SeamFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 

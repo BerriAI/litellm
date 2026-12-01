@@ -112,14 +112,14 @@ async fn standalone(
     let admit = Arc::new(Admit::new(&config, &state, stored));
     refresh_cost_map(environment, &state, &config)?;
     let in_flight = InFlight::new();
-    let live = Arc::new(Live::new(served(
+    let live = Arc::new(Live::new(build_served(
         state,
         Some(admit),
         &config,
         environment,
         &in_flight,
     )));
-    let poller = polled(source, &config, &live, environment, &in_flight);
+    let poller = start_config_poller(source, &config, &live, environment, &in_flight);
     let app = alone(live.clone());
     let listener = tokio::net::TcpListener::bind((settings.host.as_str(), settings.port)).await?;
 
@@ -131,7 +131,7 @@ async fn standalone(
     )
     .with_graceful_shutdown(shutdown_signal())
     .await;
-    closed(poller, &live).await;
+    shut_down(poller, &live).await;
     Ok(served?)
 }
 
@@ -151,7 +151,7 @@ async fn admitted_or_not_served(
     request: Request,
     rust: Next,
 ) -> Response {
-    match live.admitted(request).await {
+    match live.admit(request).await {
         Ok(request) => rust.run(request).await,
         Err((_, why)) => not_served(why),
     }
@@ -270,32 +270,32 @@ async fn in_front_of_python(
         refresh_cost_map(environment, &state, &config)?;
     }
     let in_flight = InFlight::new();
-    let live = Arc::new(Live::new(served(
+    let live = Arc::new(Live::new(build_served(
         state,
         admit,
         &config,
         environment,
         &in_flight,
     )));
-    let poller = polled(source, &config, &live, environment, &in_flight);
+    let poller = start_config_poller(source, &config, &live, environment, &in_flight);
     let admitting = live.clone();
     let ran = litellm_gateway_forward::run(
         forward,
         live.clone().rust(),
-        move |request| admitting.clone().admitted(request),
+        move |request| admitting.clone().admit(request),
         async move {
             tokio::select! { () = shutdown_signal() => (), () = stdin_closed => () }
         },
     )
     .await;
-    closed(poller, &live).await;
+    shut_down(poller, &live).await;
     Ok(ran?)
 }
 
 /// Reads the config stored in the database again on the interval `config` sets, and on every
 /// change the proxy announces on Redis, when boot read it from a database, and swaps `live` to each
 /// config that changed. Both modes start it here, so they reload alike.
-fn polled(
+fn start_config_poller(
     source: Option<Source>,
     config: &Config,
     live: &Arc<Live>,
@@ -313,7 +313,7 @@ fn polled(
             async move {
                 let state = current.state.next(&config).await?;
                 let admit = Arc::new(Admit::new(&config, &state, stored));
-                Ok(served(
+                Ok(build_served(
                     state,
                     Some(admit),
                     &config,
@@ -326,7 +326,7 @@ fn polled(
 }
 
 /// Stops the poller before the database pools close, so no read is left on a closed pool.
-async fn closed(poller: Option<Poller>, live: &Live) {
+async fn shut_down(poller: Option<Poller>, live: &Live) {
     if let Some(poller) = poller {
         poller.stop().await;
     }
@@ -335,7 +335,7 @@ async fn closed(poller: Option<Poller>, live: &Live) {
 
 /// What both modes serve from `config`: the Rust app built from `state`, with `admit` deciding
 /// which requests it answers. `in_flight` counts requests across every config the process serves.
-fn served(
+fn build_served(
     state: AppState,
     admit: Option<Arc<Admit>>,
     config: &Config,
@@ -481,7 +481,7 @@ mod tests {
     }
 
     fn live(state: AppState, admit: Option<Arc<Admit>>, config: &Config) -> Arc<Live> {
-        let served = served(
+        let served = build_served(
             state,
             admit,
             config,
@@ -498,7 +498,7 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         live(state.clone(), admit, &Config::default())
-            .admitted(request)
+            .admit(request)
             .await
             .err()
             .map(|(_, why)| why.into())
@@ -513,7 +513,7 @@ mod tests {
             )))
             .unwrap();
         live.clone()
-            .admitted(request)
+            .admit(request)
             .await
             .err()
             .map(|(_, why)| why.into())
@@ -531,7 +531,7 @@ mod tests {
         } = rust_state(pythons_config(Some(file.path())).await, &environment)
             .await
             .unwrap();
-        served(state, admit, &config, &environment, &InFlight::new())
+        build_served(state, admit, &config, &environment, &InFlight::new())
     }
 
     fn deploying(model: &str) -> String {
@@ -711,7 +711,7 @@ mod tests {
         } = rust_state(Some(unstored(config)), &environment)
             .await
             .unwrap();
-        let live = Arc::new(Live::new(served(
+        let live = Arc::new(Live::new(build_served(
             state.clone(),
             admit,
             &config,
@@ -725,7 +725,7 @@ mod tests {
                     .unwrap()
                     .status(),
             ),
-            Front::Python => match live.clone().admitted(request).await {
+            Front::Python => match live.clone().admit(request).await {
                 Ok(request) => Some(
                     tower::ServiceExt::oneshot(live.rust(), request)
                         .await

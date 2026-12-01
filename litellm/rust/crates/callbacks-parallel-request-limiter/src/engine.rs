@@ -234,7 +234,11 @@ impl Engine {
         self
     }
 
-    async fn labelled<F: Future>(&self, call_type: &'static str, operation: F) -> F::Output {
+    async fn run_with_call_tag<F: Future>(
+        &self,
+        call_type: &'static str,
+        operation: F,
+    ) -> F::Output {
         match (self.relabel.as_ref(), current_tag()) {
             (Some(relabel), Some(tag)) => tagged(relabel(&tag, call_type), operation).await,
             _ => operation.await,
@@ -246,7 +250,7 @@ impl Engine {
         if local.is_some() || !self.store.has_redis() {
             return Ok(local);
         }
-        self.labelled("async_get_cache", self.store.get(ctx.request, &entry, None))
+        self.run_with_call_tag("async_get_cache", self.store.get(ctx.request, &entry, None))
             .await
             .map_err(|_| Unverifiable)
     }
@@ -570,7 +574,7 @@ impl Engine {
                 group.iter().map(|&index| counters[index].clone()).collect();
             let reply = match self.store.read_counters(RedisSend::Now, &members) {
                 Some(pending) => self
-                    .labelled("batch_counter_read_script", pending)
+                    .run_with_call_tag("batch_counter_read_script", pending)
                     .await
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
@@ -635,7 +639,7 @@ impl Engine {
             let declared = pending.next().flatten();
             let reply = match declared {
                 Some(declared) => self
-                    .labelled("batch_rate_limiter_script", declared)
+                    .run_with_call_tag("batch_rate_limiter_script", declared)
                     .await
                     .map_err(Failure::from),
                 None => match self
@@ -643,7 +647,7 @@ impl Engine {
                     .sliding_window(RedisSend::Now, group, now_int, window_size)
                 {
                     Some(now) => self
-                        .labelled("batch_rate_limiter_script", now)
+                        .run_with_call_tag("batch_rate_limiter_script", now)
                         .await
                         .map_err(Failure::from),
                     None => Err(Failure::no_redis()),
@@ -668,8 +672,9 @@ impl Engine {
                         self.refund(Self::batch_refunds(&applied, &values)).await;
                         for (later, declared) in groups[index + 1..].iter().zip(pending.by_ref()) {
                             let Some(declared) = declared else { continue };
-                            let Ok(counts) =
-                                self.labelled("batch_rate_limiter_script", declared).await
+                            let Ok(counts) = self
+                                .run_with_call_tag("batch_rate_limiter_script", declared)
+                                .await
                             else {
                                 continue;
                             };
@@ -729,7 +734,7 @@ impl Engine {
             };
             let outcome = match self.store.guarded_increment(RedisSend::Now, &increment) {
                 Some(pending) => self
-                    .labelled("window_guarded_token_increment_script", pending)
+                    .run_with_call_tag("window_guarded_token_increment_script", pending)
                     .await
                     .map(|_| ())
                     .map_err(Failure::from),
@@ -775,7 +780,7 @@ impl Engine {
             let counts = if self.store.has_redis() {
                 let reply = match self.store.parallel_count(RedisSend::Now, &scopes, slot_ttl) {
                     Some(pending) => self
-                        .labelled("parallel_count_script", pending)
+                        .run_with_call_tag("parallel_count_script", pending)
                         .await
                         .map_err(Failure::from),
                     None => Err(Failure::no_redis()),
@@ -835,7 +840,7 @@ impl Engine {
                 .parallel_acquire(RedisSend::Now, &specs, slot_ttl, slot_id)
             {
                 Some(pending) => self
-                    .labelled("parallel_acquire_script", pending)
+                    .run_with_call_tag("parallel_acquire_script", pending)
                     .await
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
@@ -931,7 +936,7 @@ impl Engine {
                 &acquisition.slot_id,
             ) {
                 Some(pending) => self
-                    .labelled("parallel_release_script", pending)
+                    .run_with_call_tag("parallel_release_script", pending)
                     .await
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
@@ -1155,7 +1160,7 @@ impl Engine {
         for (index, (counters, meta)) in groups.iter().enumerate() {
             let reply = match self.store.check_and_increment(RedisSend::Now, counters) {
                 Some(pending) => self
-                    .labelled("check_and_increment_by_n_script", pending)
+                    .run_with_call_tag("check_and_increment_by_n_script", pending)
                     .await
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
@@ -1214,7 +1219,7 @@ impl Engine {
             join_all(declared.into_iter().map(|declared| async move {
                 match declared {
                     Some(pending) => self
-                        .labelled("check_and_increment_by_n_script", pending)
+                        .run_with_call_tag("check_and_increment_by_n_script", pending)
                         .await
                         .map_err(Failure::from),
                     None => Err(Failure::no_redis()),
@@ -1666,7 +1671,7 @@ impl Engine {
             }
             let outcome = match self.store.token_increment(RedisSend::Now, &members) {
                 Some(pending) => self
-                    .labelled("token_increment_script", pending)
+                    .run_with_call_tag("token_increment_script", pending)
                     .await
                     .map(|_| ())
                     .map_err(Failure::from),
@@ -1676,7 +1681,7 @@ impl Engine {
                 tracing::warn!(
                     "TTL preservation failed, falling back to regular pipeline: {error}"
                 );
-                self.labelled(
+                self.run_with_call_tag(
                     "async_increment_pipeline",
                     self.store.increment_many(&members),
                 )
@@ -1746,7 +1751,7 @@ impl Engine {
         for operation in operations {
             if let Op::Plain(increment) = operation {
                 let _ = self
-                    .labelled("async_increment", self.store.increment(increment))
+                    .run_with_call_tag("async_increment", self.store.increment(increment))
                     .await;
             }
         }
@@ -1807,7 +1812,7 @@ impl Engine {
                 };
                 let outcome = match self.store.guarded_increment(RedisSend::Now, &guarded) {
                     Some(pending) => self
-                        .labelled("window_guarded_token_increment_script", pending)
+                        .run_with_call_tag("window_guarded_token_increment_script", pending)
                         .await
                         .map(|_| ())
                         .map_err(Failure::from),
@@ -1823,7 +1828,7 @@ impl Engine {
             }
             if increment.amount.as_f64() > 0.0 {
                 let _ = self
-                    .labelled("async_increment", self.store.increment(increment))
+                    .run_with_call_tag("async_increment", self.store.increment(increment))
                     .await;
             }
         }

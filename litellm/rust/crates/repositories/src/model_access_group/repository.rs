@@ -39,17 +39,17 @@ impl ModelAccessGroupRepository {
     }
 
     /// Up to `limit` names of groups that have a budget row.
-    pub async fn names(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
+    pub async fn find_names(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
         self.database
             .run(GROUP_NAMES, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::model_access_group_names(session.executor(), limit).await
             })
             .await
     }
 
     /// The budgets of whichever of `names` have a budget row.
-    pub async fn budgets(
+    pub async fn find_budgets(
         &self,
         names: &[String],
     ) -> Result<Vec<ModelAccessGroupBudget>, litellm_db::Error> {
@@ -59,7 +59,7 @@ impl ModelAccessGroupRepository {
         let rows = self
             .database
             .run(GROUP_BUDGETS, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_model_access_group_budgets(session.executor(), names).await
             })
             .await?;

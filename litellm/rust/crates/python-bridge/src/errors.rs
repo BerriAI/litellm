@@ -292,7 +292,7 @@ pub(crate) fn route_failure(
     marker: RequestMarker,
     public: impl FnOnce(PyErr) -> PyResult<PyErr>,
 ) -> PyResult<PyErr> {
-    if let Some(decline) = error.declined() {
+    if let Some(decline) = error.as_declined() {
         return Ok(RustBridgeDeclined::new_err(decline.reason));
     }
     if let Some(raised) = crate::secrets::python_error(py, &error) {

@@ -359,7 +359,7 @@ async fn the_timeout_covers_a_stalled_stream_body(call: MessagesCall) {
         .expect("the stalled stream gives up within the timeout")
         .expect_err("a stalled body fails the call");
 
-    assert!(error.dispatched(), "{error:?}");
+    assert!(error.may_have_reached_provider(), "{error:?}");
     assert!(!error.is_request(), "{error:?}");
     assert_eq!(error.upstream_response(), None);
     let seen = host.seen.into_inner().unwrap();
@@ -499,7 +499,7 @@ async fn a_stalled_stream_error_body_reads_as_empty(call: MessagesCall) {
         .expect("the stalled error body gives up within the timeout")
         .expect_err("a stalled error body fails the call");
 
-    assert!(error.dispatched(), "{error:?}");
+    assert!(error.may_have_reached_provider(), "{error:?}");
     assert_eq!(error.upstream_response(), Some((429, "")));
     assert!(host.seen.into_inner().unwrap().is_empty());
     tokio::time::timeout(Duration::from_secs(5), connection)
@@ -536,7 +536,7 @@ async fn the_sdk_yields_a_body_error_once_after_delivered_chunks(call: MessagesC
         .expect("the stalled body times out")
         .unwrap()
         .unwrap_err();
-    assert!(error.dispatched(), "{error:?}");
+    assert!(error.may_have_reached_provider(), "{error:?}");
     assert!(!error.is_request(), "{error:?}");
     assert_eq!(error.upstream_response(), None);
     assert!(chunks.next().await.is_none());

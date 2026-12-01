@@ -3,7 +3,7 @@ use std::time::Duration;
 use litellm_http::{ClientVariant, HttpClientConfig};
 use litellm_model_catalog_refresh::{
     Access, Failed, Fetched, GcsAccess, Remote, RemoteSource, RetryPolicy, S3Access, Source,
-    redacted,
+    redact_url,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -43,7 +43,7 @@ impl Connection {
     /// With a client of its own, so an importing process can still fork
     pub(super) fn unpooled(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
         let client = crate::http::pool()
-            .unpooled(&self.http, ClientVariant::Provider)
+            .build_unpooled(&self.http, ClientVariant::Provider)
             .map_err(crate::http::client_error)?;
         Ok(RemoteSource::new(
             self.url.clone(),
@@ -84,7 +84,7 @@ impl CostMapSource {
     /// The URL as source info and logs show it, without the credentials a presigned URL carries
     #[getter]
     fn shown_url(&self) -> String {
-        redacted(&self.0.url).into_owned()
+        redact_url(&self.0.url).into_owned()
     }
 
     /// Fetches on a throwaway runtime with a client of its own

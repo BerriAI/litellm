@@ -218,7 +218,7 @@ async fn a_connection_that_is_never_established_returns_a_connect_error(
     .await
     .expect_err("nothing is listening");
 
-    assert!(!error.dispatched(), "{error:?}");
+    assert!(!error.may_have_reached_provider(), "{error:?}");
 }
 
 #[rstest]
@@ -254,7 +254,7 @@ async fn a_timeout_after_sending_returns_a_network_error(request: ChatCompletion
     .await
     .expect_err("the call times out");
 
-    assert!(error.dispatched(), "{error:?}");
+    assert!(error.may_have_reached_provider(), "{error:?}");
     assert!(!error.is_request(), "{error:?}");
 }
 
@@ -367,7 +367,7 @@ async fn a_post_call_hook_failure_never_looks_safe_to_retry(
         )
         .await
         .unwrap_err();
-    assert!(error.dispatched(), "{error:?}");
+    assert!(error.may_have_reached_provider(), "{error:?}");
     assert!(!error.is_request(), "{error:?}");
     let report = litellm_error::Report::new(&error).to_string();
     assert!(report.contains("callback rejected"), "{report}");

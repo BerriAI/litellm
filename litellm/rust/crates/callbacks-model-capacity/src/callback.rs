@@ -136,7 +136,7 @@ pub struct ModelCapacity {
     engine: Engine,
 }
 
-fn failed(error: CapacityError) -> CallbackError {
+fn into_callback_error(error: CapacityError) -> CallbackError {
     CallbackError::Failed(error.to_string())
 }
 
@@ -146,11 +146,13 @@ fn raise(error: CapacityError) -> HookOutput {
             Ok(Some(Verdict::Abort(reraise(raised.token, &raised.message))))
         }
         CapacityError::Unverifiable => Ok(Some(Verdict::Abort(unverifiable()))),
-        error => Err(failed(error)),
+        error => Err(into_callback_error(error)),
     }
 }
 
-fn projected<T: DeserializeOwned + Default>(input: &HookInput) -> Result<T, CallbackError> {
+fn decode_deprecated_kwargs<T: DeserializeOwned + Default>(
+    input: &HookInput,
+) -> Result<T, CallbackError> {
     match input.fields.raw(Field::DeprecatedKwargs)? {
         None | Some(Value::Null) => Ok(T::default()),
         Some(value) => {
@@ -161,7 +163,7 @@ fn projected<T: DeserializeOwned + Default>(input: &HookInput) -> Result<T, Call
 
 fn key_facts(input: &HookInput) -> Result<KeyFacts, CallbackError> {
     let identity = input.fields.get::<typed::KeyIdentity>()?;
-    let gaps: KeyGaps = projected(input)?;
+    let gaps: KeyGaps = decode_deprecated_kwargs(input)?;
     Ok(KeyFacts::new(identity.as_ref(), gaps))
 }
 
@@ -171,7 +173,7 @@ impl ModelCapacity {
             manifest: Manifest {
                 selection: Selection {
                     activation: Activation::Required,
-                    ..Selection::named(NAME)
+                    ..Selection::with_name(NAME)
                 },
                 subscriptions: vec![
                     Subscription {
@@ -303,10 +305,10 @@ impl ModelCapacity {
         let Some(outcome) = input.fields.get::<typed::Outcome>()? else {
             return Ok(None);
         };
-        let gaps: AttemptGaps = projected(input)?;
+        let gaps: AttemptGaps = decode_deprecated_kwargs(input)?;
         let turn_group = stash.and_then(|stash| stash.lock().turn_model_group.clone());
         let group = match turn_group {
-            Some(served) => Ok(Some(LoggedGroup::served(served))),
+            Some(served) => Ok(Some(LoggedGroup::from_served_text(served))),
             None => LoggedGroup::read(input.fields.get::<typed::LoggedModelGroup>()?.as_ref()),
         };
         let identity = input.fields.get::<typed::LoggedKeyIdentity>()?;
@@ -315,12 +317,12 @@ impl ModelCapacity {
         let host = Host { redis, facts };
         match outcome {
             Outcome::Failure => {
-                let used = UsageTokens::failed(usage.as_ref());
+                let used = UsageTokens::from_failure(usage.as_ref());
                 self.failure(&gaps, group, identity.as_ref(), used, stash, host)
                     .await
             }
             Outcome::Success => {
-                let used = UsageTokens::delivered(usage.as_ref());
+                let used = UsageTokens::from_success(usage.as_ref());
                 let call_type = input.call.as_ref().map(|call| call.kind.call_type.as_str());
                 if let Err(error) = self
                     .success(
@@ -378,7 +380,7 @@ impl ModelCapacity {
             };
         let charge = match estimate {
             Some(tokens) => Charge::Estimated(tokens),
-            None => Charge::Reported(UsageTokens::charged(
+            None => Charge::Reported(UsageTokens::charged_tokens(
                 used.as_ref(),
                 settings.rate_limit_type,
                 embedding,
@@ -416,7 +418,7 @@ impl ModelCapacity {
         let Ok(settings) = host.facts.settings() else {
             return Ok(None);
         };
-        let used = UsageTokens::settled(used.as_ref(), settings.rate_limit_type);
+        let used = UsageTokens::tokens_for_limit_type(used.as_ref(), settings.rate_limit_type);
         let Ok(holds) = self
             .engine
             .settle_failure(&settings, &stash, group.as_ref(), used, host.redis)
@@ -524,7 +526,7 @@ impl ModelCapacity {
             model_group: model,
             priority: priority.as_ref().and_then(Value::as_str),
             team_id: key.team_str(),
-            tokens: UsageTokens::settled(Some(used), settings.rate_limit_type),
+            tokens: UsageTokens::tokens_for_limit_type(Some(used), settings.rate_limit_type),
         };
         self.engine
             .charge_turn(&settings, connection, &turn, redis)

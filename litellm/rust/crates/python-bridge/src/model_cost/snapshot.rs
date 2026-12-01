@@ -210,7 +210,7 @@ impl CatalogView for CallView<'_> {
             .unwrap_or_default()
     }
 
-    fn lowered(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
+    fn lower_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
         Some(self.lowered.lowered(key, provider, self.fields(key)?))
     }
 }

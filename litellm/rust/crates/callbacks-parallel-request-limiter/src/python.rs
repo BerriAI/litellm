@@ -8,7 +8,7 @@ pub fn raw_scalar(value: &Value) -> Option<&str> {
     }
 }
 
-fn saturated(value: &Value) -> Option<i64> {
+fn parse_saturating_int(value: &Value) -> Option<i64> {
     match value {
         Value::Number(number) => number
             .as_i64()
@@ -29,7 +29,7 @@ fn saturated(value: &Value) -> Option<i64> {
 
 pub fn saturating_int<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     let value = <Value as serde::Deserialize>::deserialize(deserializer)?;
-    saturated(&value)
+    parse_saturating_int(&value)
         .ok_or_else(|| serde::de::Error::custom(format!("an int was expected, not {value}")))
 }
 
@@ -53,7 +53,7 @@ pub fn saturating_optional_int<'de, D: serde::Deserializer<'de>>(
     if value.is_null() {
         return Ok(None);
     }
-    saturated(&value)
+    parse_saturating_int(&value)
         .map(Some)
         .ok_or_else(|| serde::de::Error::custom(format!("an int was expected, not {value}")))
 }
@@ -70,7 +70,7 @@ pub struct Stringified<'a> {
     pub type_name: Option<&'a str>,
 }
 
-pub fn stringified(value: &Value) -> Option<Stringified<'_>> {
+pub fn as_stringified(value: &Value) -> Option<Stringified<'_>> {
     let Value::Object(members) = value.as_object()?.get(STRINGIFIED)? else {
         return None;
     };
@@ -107,15 +107,15 @@ pub fn scalar_member(value: Value) -> Value {
 }
 
 pub fn truthy(value: &Value) -> bool {
-    stringified(value).map_or_else(|| value_truthy(value), |found| found.truthy)
+    as_stringified(value).map_or_else(|| value_truthy(value), |found| found.truthy)
 }
 
 pub fn python_str(value: &Value) -> String {
-    stringified(value).map_or_else(|| value_str(value), |found| found.text.to_owned())
+    as_stringified(value).map_or_else(|| value_str(value), |found| found.text.to_owned())
 }
 
 pub fn hash_error(value: &Value) -> Option<String> {
-    let found = stringified(value)?;
+    let found = as_stringified(value)?;
     if found.hashable {
         return None;
     }

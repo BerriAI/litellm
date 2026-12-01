@@ -327,7 +327,7 @@ fn rate_limit_refusal(error: &litellm_router_core::Error) -> Option<String> {
 }
 
 fn route_status(error: &InferenceError) -> StatusCode {
-    if error.declined().is_some() {
+    if error.as_declined().is_some() {
         return StatusCode::NOT_IMPLEMENTED;
     }
     if let Some((status, _)) = error.upstream_response() {

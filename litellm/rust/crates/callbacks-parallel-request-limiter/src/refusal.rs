@@ -180,7 +180,7 @@ pub fn ptu_share_exceeded(ceiling: &Ceiling, needed_tokens: &str) -> Abort {
                 ("needed_tokens".to_owned(), json!(needed_tokens)),
             ]),
         }),
-        ..Abort::new(400, ceiling.exceeded(needed_tokens))
+        ..Abort::new(400, ceiling.exceeded_message(needed_tokens))
     }
 }
 

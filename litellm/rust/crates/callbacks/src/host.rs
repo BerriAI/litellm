@@ -152,7 +152,7 @@ impl fmt::Debug for Host {
 
 pub type Hosted<C> = Coroutine<HostRequest, C>;
 
-pub fn hosted<C, F>(run: impl FnOnce(Host) -> F) -> Hosted<C>
+pub fn hosted_coroutine<C, F>(run: impl FnOnce(Host) -> F) -> Hosted<C>
 where
     F: Future<Output = C> + Send + 'static,
 {
@@ -212,7 +212,7 @@ mod tests {
 
     fn spend_of(key: &str) -> Hosted<Result<Spend, HostCallError>> {
         let key = key.to_owned();
-        hosted(|host| async move { host.call(CurrentSpend { key }).await })
+        hosted_coroutine(|host| async move { host.call(CurrentSpend { key }).await })
     }
 
     #[rstest]
@@ -293,7 +293,7 @@ mod tests {
 
     #[rstest]
     fn sequential_calls_are_answered_in_order_and_the_body_sees_each_reply() {
-        let mut hosted = hosted(|host| async move {
+        let mut hosted = hosted_coroutine(|host| async move {
             let first = host.call(CurrentSpend { key: "a".into() }).await?;
             host.call(Reseed).await?;
             let second = host.call(CurrentSpend { key: "b".into() }).await?;
@@ -316,7 +316,7 @@ mod tests {
 
     #[rstest]
     fn concurrent_calls_surface_one_at_a_time() {
-        let mut hosted = hosted(|host| async move {
+        let mut hosted = hosted_coroutine(|host| async move {
             let (first, second) = futures_util::future::join(
                 host.call(CurrentSpend { key: "a".into() }),
                 host.call(CurrentSpend { key: "b".into() }),
@@ -346,7 +346,7 @@ mod tests {
         }
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let guard = Dropped(Arc::clone(&dropped));
-        let mut hosted = hosted(|host| async move {
+        let mut hosted = hosted_coroutine(|host| async move {
             let _guard = guard;
             host.call(Reseed).await
         });

@@ -101,7 +101,7 @@ impl Key {
 
 #[cfg(test)]
 impl Key {
-    pub(crate) fn stored(hash: &str, alias: Option<&str>) -> Self {
+    pub(crate) fn from_hash(hash: &str, alias: Option<&str>) -> Self {
         Self {
             record: KeyRecord {
                 token: Some(KeyHash::new(hash)),
@@ -178,7 +178,7 @@ struct Held {
 /// project fields are only filled for a key that names one, and the last group
 /// only describes the key or the request that cached it. A field this build does not name, which
 /// a newer pod wrote, is not asked about either unless that pod wrote it empty.
-fn held(key: &KeyEntry) -> Held {
+fn classify_key_fields(key: &KeyEntry) -> Held {
     let KeyEntry {
         token: _,
         key_name: _,
@@ -368,7 +368,7 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
         budget,
         checked_budget,
         aliased,
-    } = held(key);
+    } = classify_key_fields(key);
     let metadata = Metadata::read(&key.metadata);
     let unread = metadata.is_none().then_some("metadata");
     if let Some(field) = unasked.or(unread).filter(|_| !blocked) {
@@ -376,7 +376,7 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
     }
     let logged_metadata = metadata
         .as_ref()
-        .map_or_else(Map::new, |_| metadata::logged(&key.metadata));
+        .map_or_else(Map::new, |_| metadata::to_logged_json(&key.metadata));
     let metadata = metadata.unwrap_or_default();
     let expires = key.expires.as_deref().map(expiry).transpose()?;
     let record = KeyRecord {
