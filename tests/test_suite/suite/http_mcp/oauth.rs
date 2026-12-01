@@ -225,6 +225,7 @@ fn server(rig: &Rig, cfg: Arc<OAuthConfig>) -> Arc<Server> {
         Directory,
         NoByok,
         None,
+        Arc::clone(&rig.keys) as Arc<dyn litellm_ports::oauth::EnvelopeJws>,
         shared_keys(),
         Arc::new(OsSecretRng),
         Arc::new(rig.clock.clone()),
@@ -234,6 +235,15 @@ fn server(rig: &Rig, cfg: Arc<OAuthConfig>) -> Arc<Server> {
 }
 
 fn app_for(base: &str, limit: u32, trusted: &[&str]) -> (Router, Rig) {
+    app_with(base, limit, trusted, NoSessions)
+}
+
+fn app_with<A: SessionFlows>(
+    base: &str,
+    limit: u32,
+    trusted: &[&str],
+    sessions: A,
+) -> (Router, Rig) {
     let rig = rig();
     let service = server(&rig, config(base));
     let proxies = TrustedProxies {
@@ -256,7 +266,7 @@ fn app_for(base: &str, limit: u32, trusted: &[&str]) -> (Router, Rig) {
     ));
     let app = router(
         Arc::clone(&service),
-        Arc::new(NoSessions),
+        Arc::new(sessions),
         Arc::clone(&limiter),
         edge.clone(),
     )
@@ -900,4 +910,165 @@ async fn byok_flow_requires_a_login_session_and_answers_token_errors_as_rfc6749(
     )
     .await;
     assert_eq!(missing.body["error"], "invalid_request");
+}
+
+/// Every session cookie is the login of one user.
+struct LoggedIn(UserId);
+
+impl SessionFlows for LoggedIn {
+    async fn authenticate(
+        &self,
+        _: &SecretValue,
+        _: Option<&SecretValue>,
+        _: Option<&SecretValue>,
+        _: bool,
+        _: &RequestContext,
+    ) -> Result<Actor, AuthError> {
+        Ok(Actor {
+            subject: Subject {
+                caller: Caller::Session { user: self.0 },
+                grants: vec![RoleGrant {
+                    role: Role::Member,
+                    scope: RoleScope::Org(OrgId::new(Ulid::new())),
+                }],
+            },
+            audit_id: "suite".to_owned(),
+        })
+    }
+
+    async fn logout(&self, _: &SecretValue) -> Result<Option<Url>, SessionError> {
+        Ok(None)
+    }
+}
+
+const SESSION: (&str, &str) = ("cookie", "litellm_session=s1");
+const BRIDGE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+fn location(reply: &Reply) -> Url {
+    Url::parse(reply.headers.get("location").unwrap().to_str().unwrap()).unwrap()
+}
+
+fn query(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+#[tokio::test]
+async fn bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes() {
+    let user = UserId::new(Ulid::new());
+    let (app, rig) = app_with(BASE, 100, &[], LoggedIn(user));
+    *rig.upstream.bridge.lock().unwrap() =
+        Some(("relay".to_owned(), McpServerId::new(Ulid::new())));
+    let registered = call(
+        &app,
+        "POST",
+        "/register",
+        PEER,
+        &[],
+        Some(registration_body()),
+    )
+    .await;
+    let client = registered.body["client_id"].as_str().unwrap().to_owned();
+    let challenge = litellm_domain::oauth::pkce::challenge_s256(BRIDGE_VERIFIER);
+    let authorize = format!(
+        "/relay/authorize?response_type=code&client_id={client}&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&state=client-state&code_challenge={challenge}&code_challenge_method=S256"
+    );
+
+    // Anonymous: the login redirect, as for any other name.
+    let anonymous = get(&app, &authorize).await;
+    assert!(location(&anonymous).path().starts_with("/login"));
+
+    // Signed in: the upstream's authorization page, and no gateway connection flow cookie.
+    let to_upstream = call(&app, "GET", &authorize, PEER, &[SESSION], None).await;
+    assert_eq!(to_upstream.status, StatusCode::SEE_OTHER);
+    assert!(to_upstream.headers.get("set-cookie").is_none());
+    let upstream = location(&to_upstream);
+    assert_eq!(upstream.host_str(), Some("idp.example.test"));
+    let state = query(&upstream, "state").unwrap();
+
+    // The upstream's answer reaches the gateway callback, which hands a bridge code to the client.
+    let callback =
+        format!("/callback?code=upstream-code&state={state}&iss=https%3A%2F%2Fidp.example.test");
+    let stranger = get(&app, &callback).await;
+    assert_eq!(
+        stranger.status,
+        StatusCode::FORBIDDEN,
+        "no session, no continuation"
+    );
+    let back = call(&app, "GET", &callback, PEER, &[SESSION], None).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER);
+    let back = location(&back);
+    assert_eq!(back.host_str(), Some("127.0.0.1"));
+    assert_eq!(query(&back, "state").as_deref(), Some("client-state"));
+    let code = query(&back, "code").unwrap();
+    assert!(code.starts_with("bridge."));
+
+    // The token endpoint, on either route, answers with envelopes and the right headers.
+    let form = |code: &str| {
+        (
+            "application/x-www-form-urlencoded",
+            format!(
+                "grant_type=authorization_code&client_id={client}&code={code}&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&code_verifier={BRIDGE_VERIFIER}"
+            ),
+        )
+    };
+    let tokens = call(&app, "POST", "/relay/token", PEER, &[], Some(form(&code))).await;
+    assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.body);
+    assert_eq!(tokens.headers.get(CACHE_CONTROL).unwrap(), "no-store");
+    let access = tokens.body["access_token"].as_str().unwrap();
+    let refresh = tokens.body["refresh_token"].as_str().unwrap();
+    assert!(access.contains('.') && refresh.contains('.'));
+    assert!(!String::from_utf8_lossy(&tokens.raw).contains("upstream-access-1"));
+    let replay = call(&app, "POST", "/token", PEER, &[], Some(form(&code))).await;
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replay.body["error"], "invalid_grant");
+
+    // Refreshing the envelope renews upstream and answers with new envelopes.
+    let renewed = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[],
+        Some((
+            "application/x-www-form-urlencoded",
+            format!("grant_type=refresh_token&client_id={client}&refresh_token={refresh}"),
+        )),
+    )
+    .await;
+    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
+    assert_ne!(renewed.body["access_token"].as_str().unwrap(), access);
+    assert_eq!(
+        *rig.upstream.renewed.lock().unwrap(),
+        ["upstream-refresh-1".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_is_not_bridged_keeps_the_aggregate_connection_flow() {
+    let user = UserId::new(Ulid::new());
+    let (app, rig) = app_with(BASE, 100, &[], LoggedIn(user));
+    *rig.upstream.bridge.lock().unwrap() =
+        Some(("relay".to_owned(), McpServerId::new(Ulid::new())));
+    let client = call(
+        &app,
+        "POST",
+        "/register",
+        PEER,
+        &[],
+        Some(registration_body()),
+    )
+    .await
+    .body["client_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let challenge = litellm_domain::oauth::pkce::challenge_s256(BRIDGE_VERIFIER);
+    let authorize = format!(
+        "/files/authorize?response_type=code&client_id={client}&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&code_challenge={challenge}&code_challenge_method=S256"
+    );
+    let reply = call(&app, "GET", &authorize, PEER, &[SESSION], None).await;
+    assert_eq!(location(&reply).path(), "/authorize/flow");
+    assert!(reply.headers.get("set-cookie").is_some());
 }

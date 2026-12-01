@@ -6,6 +6,7 @@
 //! rendering: tokens are `SecretValue`, records that hold one are sealed before they are parked.
 
 pub mod authorize;
+pub mod bridge;
 pub mod byok;
 pub mod device;
 pub mod envelope;
@@ -165,7 +166,7 @@ impl SubkeySource for SharedKeys {
 use litellm_domain::ids::{McpServerId, TeamId, UserId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::client::{RegisteredClient, RegistrationRequest};
-use litellm_ports::oauth::{GrantRepo, OAuthClientRepo};
+use litellm_ports::oauth::{EnvelopeJws, GrantRepo, OAuthClientRepo};
 use litellm_ports::sessions::FlowStore;
 use litellm_util::secret::SecretValue as Secret;
 
@@ -202,8 +203,10 @@ pub fn reads_all_grants(actor: &Actor) -> bool {
         Decision::Allow
     )
 }
+use self::bridge::{BridgeService, BridgedTokens};
 use self::byok::{ByokRequest, ByokServers, ByokService, ByokTarget};
 use self::device::{DevicePrompt, DeviceService, DeviceStart};
+use self::envelope::BridgeEnvelopes;
 use self::exchange::{ClientAuth, IdentityExchange};
 use self::grants::{GrantService, Introspection, IssuedTokens};
 use self::registration::RegistrationService;
@@ -354,6 +357,27 @@ pub trait OAuthFlows: Send + Sync + 'static {
         verifier: Option<&Secret>,
     ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send;
 
+    /// The upstream redirect back to `/callback` of a bridged authorization: where to send the
+    /// browser next, the client with a bridge code or the error.
+    fn bridge_callback(
+        &self,
+        user: UserId,
+        result: UpstreamResult<'_>,
+    ) -> impl Future<Output = Result<String, OAuthError>> + Send;
+
+    /// `authorization_code` with a bridge code (see [`bridge::is_bridge_code`]): envelopes.
+    fn bridge_code(
+        &self,
+        req: CodeExchange<'_>,
+    ) -> impl Future<Output = Result<BridgedTokens, OAuthError>> + Send;
+
+    /// `refresh_token` with a refresh envelope (see [`bridge::is_bridge_refresh`]).
+    fn bridge_refresh(
+        &self,
+        client_id: &str,
+        refresh: &Secret,
+    ) -> impl Future<Output = Result<BridgedTokens, OAuthError>> + Send;
+
     /// The public keys the gateway signs its tokens with, as a JWK Set.
     fn jwks(&self) -> serde_json::Value;
 
@@ -372,6 +396,7 @@ pub struct OAuthServer<R, F, G, T, U, D, S> {
     tokens: TokenService<RegistrationService<R, F>, F, G>,
     device: DeviceService<RegistrationService<R, F>, F, G, T>,
     byok: ByokService<RegistrationService<R, F>, F, G, T, S>,
+    bridge: BridgeService<RegistrationService<R, F>, F, U>,
     exchange: Option<Arc<dyn IdentityExchange>>,
     grants: Arc<GrantService<G>>,
     resources: Arc<dyn ResourceDirectory>,
@@ -385,7 +410,7 @@ where
     F: FlowStore + Clone,
     G: GrantRepo,
     T: UserTeams + Clone,
-    U: UpstreamAuthorizer,
+    U: UpstreamAuthorizer + Clone,
     D: ResourceDirectory + Clone + 'static,
     S: ByokServers + 'static,
 {
@@ -400,6 +425,7 @@ where
         resources: D,
         byok_servers: S,
         exchange: Option<Arc<dyn IdentityExchange>>,
+        jws: Arc<dyn EnvelopeJws>,
         keys: SharedKeys,
         rng: Arc<dyn SecretRng>,
         clock: Arc<dyn litellm_ports::clock::Clock>,
@@ -407,6 +433,21 @@ where
         jwks: serde_json::Value,
     ) -> OAuthServer<R, F, G, T, U, D, S> {
         let directory: Arc<dyn ResourceDirectory> = Arc::new(resources.clone());
+        let bridge = BridgeService::new(
+            Arc::clone(&registration),
+            flows.clone(),
+            upstream.clone(),
+            Arc::new(BridgeEnvelopes::new(
+                jws,
+                keys.clone(),
+                Arc::clone(&clock),
+                Arc::clone(&cfg),
+            )),
+            keys.clone(),
+            Arc::clone(&rng),
+            Arc::clone(&clock),
+            Arc::clone(&cfg),
+        );
         OAuthServer {
             authorize: AuthorizeService::new(
                 Arc::clone(&registration),
@@ -447,6 +488,7 @@ where
                 clock,
                 Arc::clone(&cfg),
             ),
+            bridge,
             exchange,
             cfg,
             registration,
@@ -464,7 +506,7 @@ where
     F: FlowStore + Clone + 'static,
     G: GrantRepo + 'static,
     T: UserTeams + Clone + 'static,
-    U: UpstreamAuthorizer + 'static,
+    U: UpstreamAuthorizer + Clone + 'static,
     D: ResourceDirectory + Clone + 'static,
     S: ByokServers + 'static,
 {
@@ -509,7 +551,20 @@ where
         req: AuthorizeRequest,
         user: Option<UserId>,
     ) -> impl Future<Output = Result<AuthorizeStep, AuthorizeFailure>> + Send {
-        self.authorize.start(req, user)
+        async move {
+            if let Some(user) = user {
+                let bridged = self
+                    .bridge
+                    .bridged(&req.route, user)
+                    .await
+                    .map_err(AuthorizeFailure::Page)?;
+                if let Some(server) = bridged {
+                    let to = self.bridge.start(req, user, server).await?;
+                    return Ok(AuthorizeStep::Upstream { to });
+                }
+            }
+            self.authorize.start(req, user).await
+        }
     }
 
     fn flow_page(
@@ -607,6 +662,29 @@ where
         reads_all: bool,
     ) -> impl Future<Output = Result<Introspection, OAuthError>> + Send {
         self.grants.introspect(token, caller, reads_all)
+    }
+
+    fn bridge_callback(
+        &self,
+        user: UserId,
+        result: UpstreamResult<'_>,
+    ) -> impl Future<Output = Result<String, OAuthError>> + Send {
+        self.bridge.callback(user, result)
+    }
+
+    fn bridge_code(
+        &self,
+        req: CodeExchange<'_>,
+    ) -> impl Future<Output = Result<BridgedTokens, OAuthError>> + Send {
+        self.bridge.authorization_code(req)
+    }
+
+    fn bridge_refresh(
+        &self,
+        client_id: &str,
+        refresh: &Secret,
+    ) -> impl Future<Output = Result<BridgedTokens, OAuthError>> + Send {
+        self.bridge.refresh_token(client_id, refresh)
     }
 
     fn jwks(&self) -> serde_json::Value {

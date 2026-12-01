@@ -1112,12 +1112,12 @@ where
         ),
         snapshot.clone(),
     ));
-    let connect = UpstreamConnect {
+    let connect = Shared(Arc::new(UpstreamConnect {
         credentials: Arc::clone(&admin),
         actors: UserActors(PgMcpDirectory::new(pools)),
         users: PgCredentialUsers::new(pools),
         upstream,
-    };
+    }));
     let byok = CredentialByok {
         credentials: admin,
         actors: UserActors(PgMcpDirectory::new(pools)),
@@ -1133,6 +1133,7 @@ where
         SnapshotResources(snapshot.clone()),
         byok,
         None,
+        Arc::clone(&gateway_keys) as Arc<dyn litellm_ports::oauth::EnvelopeJws>,
         litellm_app::oauth::SharedKeys(subkeys),
         Arc::new(OsSecretRng),
         clock,
