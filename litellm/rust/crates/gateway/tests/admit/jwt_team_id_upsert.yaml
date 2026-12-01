@@ -33,8 +33,8 @@ requests:
     jwt: {claims: {sub: user-123, team_id: team-capped}}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
-    reason: credential
-    over: max_budget
+    reason: settings
+    over: general_settings.disable_budget_reservation
 
   - name: a JWT naming a team only Python can create
     jwt: {claims: {sub: user-123, team_id: team-missing}}
