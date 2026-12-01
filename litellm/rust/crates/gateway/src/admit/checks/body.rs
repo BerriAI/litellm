@@ -85,7 +85,7 @@ mod tests {
         fields(&admit, &sent).map(|reason| reason.over.into())
     }
 
-    fn asking(rest: &str) -> Option<String> {
+    fn named_with(rest: &str) -> Option<String> {
         named(&format!(r#"{{"model":"claude","messages":[]{rest}}}"#))
     }
 
@@ -104,7 +104,7 @@ mod tests {
         r#","drop_params":"yes","additional_drop_params":["metadata.user_id"]"#
     )]
     fn a_body_of_messages_params_is_kept(#[case] rest: &str) {
-        assert_eq!(asking(rest), None);
+        assert_eq!(named_with(rest), None);
     }
 
     #[rstest]
@@ -126,7 +126,7 @@ mod tests {
         "hosted_tool"
     )]
     fn a_body_with_something_the_proxy_reads_is_named(#[case] rest: &str, #[case] over: &str) {
-        assert_eq!(asking(rest).as_deref(), Some(over));
+        assert_eq!(named_with(rest).as_deref(), Some(over));
     }
 
     #[rstest]

@@ -475,13 +475,13 @@ impl KeyLimiter {
             limiter: limiter.clone(),
             caller: Caller::of(identity),
             state: LimiterState::default(),
-            phase: Mutex::new(Phase::Asked),
+            phase: Mutex::new(Phase::Pending),
         })
     }
 
     /// `requested` with the group `model_group_alias` gives it, so a limit keyed by either is
     /// found.
-    fn asked(&self, requested: String) -> RateLimitedModel {
+    fn rate_limited_model(&self, requested: String) -> RateLimitedModel {
         let registry = self.router.registry();
         let group = registry
             .alias_of(&requested)
@@ -578,7 +578,7 @@ impl KeyLimiter {
             .fields
             .get::<typed::Model>()?
             .filter(|model| !model.is_empty())
-            .map(|model| self.asked(model));
+            .map(|model| self.rate_limited_model(model));
         let call_type = input
             .call
             .as_ref()
@@ -668,7 +668,7 @@ impl KeyLimiter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// Not admitted, so the limiter holds nothing for it.
-    Asked,
+    Pending,
     Admitted,
     /// A complete answer gave its slot back, so its limits are known to name in its headers.
     Succeeded,
@@ -718,7 +718,7 @@ impl Callback for KeyLimiter {
             };
             let phase = *admission.phase.lock();
             match (input.hook, phase) {
-                (Hook::PreCall, Phase::Asked) => self.pre_call(input, admission).await,
+                (Hook::PreCall, Phase::Pending) => self.pre_call(input, admission).await,
                 (Hook::PostCallSuccess, Phase::Admitted) => {
                     self.limiter
                         .post_call_success(&admission.state, PostCallSuccessFacts::default())

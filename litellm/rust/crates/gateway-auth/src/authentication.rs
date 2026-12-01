@@ -258,7 +258,7 @@ mod tests {
         /// The JWKS the identity provider serves, which this host fetches when it holds one.
         jwks: Option<Value>,
         /// The team id the core first asked `team` for.
-        team_asked: OnceLock<String>,
+        team_requested: OnceLock<String>,
     }
 
     struct NoHooks;
@@ -400,7 +400,7 @@ mod tests {
             Err(auth_core::Error::HostDeclined)
         }
         async fn team(&self, team_id: &str, _: bool) -> Result<TeamRead<()>, auth_core::Error> {
-            let _ = self.team_asked.set(team_id.to_owned());
+            let _ = self.team_requested.set(team_id.to_owned());
             Err(auth_core::Error::HostDeclined)
         }
         async fn granting_team(&self, _: &str) -> Result<TeamRead<()>, auth_core::Error> {
@@ -722,7 +722,7 @@ MC4CAQAwBQYDK2VwBCIEIEjkuYWkj6THWjxVRFL36QT1XS2a1KjdV89JMvLev7r2
         let _ = auth.authenticate(&token, &request, Model::Unread).await;
 
         assert_eq!(
-            auth.host.team_asked.get().map(String::as_str),
+            auth.host.team_requested.get().map(String::as_str),
             Some("team-1")
         );
     }

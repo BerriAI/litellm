@@ -997,7 +997,7 @@ mod tests {
         #[case] env: &[(&'static str, &str)],
         #[case] found_project: Option<&'static str>,
         #[case] expected: Result<&str, &str>,
-        #[case] asked: usize,
+        #[case] expected_calls: usize,
     ) {
         let google = google.await;
         let directory = tempfile::tempdir().unwrap();
@@ -1028,7 +1028,7 @@ mod tests {
             *fake.resource_manager_urls.lock().unwrap(),
             vec![
                 "https://cloudresourcemanager.googleapis.com/v1/projects/123456".to_owned();
-                asked
+                expected_calls
             ]
         );
     }
