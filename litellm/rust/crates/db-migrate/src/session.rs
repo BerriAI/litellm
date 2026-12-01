@@ -71,7 +71,7 @@ pub struct DbError {
 }
 
 /// The SQLSTATE codes the engine decides on.
-#[derive(Clone, Debug, PartialEq, Eq, strum::EnumString)]
+#[derive(Clone, Debug, PartialEq, Eq, strum::EnumString, strum::Display)]
 pub enum SqlState {
     #[strum(serialize = "57014")]
     QueryCanceled,
@@ -87,7 +87,7 @@ pub enum SqlState {
     FeatureNotSupported,
     #[strum(serialize = "3D000")]
     InvalidCatalogName,
-    #[strum(default)]
+    #[strum(default, transparent)]
     Other(String),
 }
 
@@ -114,8 +114,9 @@ mod tests {
     #[rstest]
     #[case::canceled("57014", SqlState::QueryCanceled)]
     #[case::unknown("42P01", SqlState::Other("42P01".into()))]
-    fn parses_sqlstate_codes(#[case] code: &str, #[case] expected: SqlState) {
+    fn round_trips_sqlstate_codes(#[case] code: &str, #[case] expected: SqlState) {
         assert_eq!(code.parse::<SqlState>().unwrap(), expected);
+        assert_eq!(expected.to_string(), code);
     }
 
     #[rstest]

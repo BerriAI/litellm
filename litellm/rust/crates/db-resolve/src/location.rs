@@ -49,7 +49,14 @@ impl Location {
         if ((hostless || host.is_empty()) && params.host.is_none()) || username.is_empty() {
             return Err(Error::Incomplete { setting: source });
         }
-        let database = decoded(url.path().trim_start_matches('/'));
+        // Prisma names the database after the first path segment exactly as written, escapes included.
+        let database = url
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
         Ok(Self {
             source,
             host: if host.is_empty() {
