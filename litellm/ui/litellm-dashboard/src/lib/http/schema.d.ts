@@ -51243,7 +51243,7 @@ export interface components {
             /**
              * Settle Days
              * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
-             * @default 1
+             * @default 3
              */
             settle_days: number;
             /**

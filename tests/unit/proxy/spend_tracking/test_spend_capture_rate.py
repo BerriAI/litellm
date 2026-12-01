@@ -206,7 +206,7 @@ async def test_check_reads_the_closed_window_before_today_and_publishes_the_rate
 
     results = await run_spend_capture_rate_check(
         prisma,
-        SpendCaptureRateCheckSettings(lookback_days=2, threshold=0.9),
+        SpendCaptureRateCheckSettings(lookback_days=2, settle_days=1, threshold=0.9),
         alert=alert,
         publish=publish,
         today=date(2026, 9, 23),
@@ -237,7 +237,7 @@ async def test_check_alerts_under_the_threshold_and_still_publishes_the_rate(mon
 
     await run_spend_capture_rate_check(
         prisma,
-        SpendCaptureRateCheckSettings(lookback_days=1),
+        SpendCaptureRateCheckSettings(lookback_days=1, settle_days=1),
         alert=alert,
         publish=publish,
         today=date(2026, 9, 23),
@@ -258,7 +258,12 @@ async def test_check_alerts_on_a_missing_admin_key_and_publishes_nothing(monkeyp
     publish = MagicMock()
 
     (result,) = await run_spend_capture_rate_check(
-        prisma, SpendCaptureRateCheckSettings(), alert=alert, publish=publish, today=date(2026, 9, 23), http_get=api
+        prisma,
+        SpendCaptureRateCheckSettings(settle_days=1),
+        alert=alert,
+        publish=publish,
+        today=date(2026, 9, 23),
+        http_get=api,
     )
 
     assert result == ProviderBillingCredentialMissing("openai", OPENAI_ADMIN_KEY_ENV_VAR)
@@ -277,7 +282,12 @@ async def test_check_alerts_on_an_unreadable_bill_and_publishes_no_rate(monkeypa
     publish = MagicMock()
 
     (result,) = await run_spend_capture_rate_check(
-        prisma, SpendCaptureRateCheckSettings(), alert=alert, publish=publish, today=date(2026, 9, 23), http_get=api
+        prisma,
+        SpendCaptureRateCheckSettings(settle_days=1),
+        alert=alert,
+        publish=publish,
+        today=date(2026, 9, 23),
+        http_get=api,
     )
 
     assert result == ProviderBillingRequestFailed("openai", "HTTP 401: " + api.responses[0].text[:300])
@@ -327,7 +337,7 @@ async def _scheduled_run(
     publish = MagicMock()
     await run_scheduled_spend_capture_rate_check(
         prisma or _fake_prisma([{"date": "2026-09-22", "spend": captured}]),
-        SpendCaptureRateCheckSettings(lookback_days=1),
+        SpendCaptureRateCheckSettings(lookback_days=1, settle_days=1),
         pod_lock_manager=lock,
         alert=alert,
         publish=publish,
@@ -434,6 +444,23 @@ def test_settings_reject_typos_and_out_of_range_values():
 
 
 @pytest.mark.asyncio
+async def test_check_leaves_out_the_latest_three_days_by_default(monkeypatch):
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+
+    (report,) = await run_spend_capture_rate_check(
+        _fake_prisma([{"date": "2026-09-20", "spend": 100.0}]),
+        SpendCaptureRateCheckSettings(lookback_days=1),
+        alert=AsyncMock(),
+        publish=MagicMock(),
+        today=date(2026, 9, 23),
+        http_get=_FakeCostsApi(_page(_bucket("2026-09-20", 100.0))),
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert (report.start_date, report.end_date) == ("2026-09-20", "2026-09-20")
+
+
+@pytest.mark.asyncio
 async def test_check_compares_bedrock_spend_against_the_scoped_cost_explorer_bill():
     requests: list[dict[str, object]] = []
 
@@ -521,6 +548,7 @@ async def test_check_compares_azure_spend_against_the_cost_management_bill_of_th
         SpendCaptureRateCheckSettings(
             providers=("azure",),
             lookback_days=1,
+            settle_days=1,
             upper_threshold=1.1,
             azure_cost_management_scopes=("/subscriptions/aaaa",),
             azure_cost_service_names=("Azure OpenAI",),

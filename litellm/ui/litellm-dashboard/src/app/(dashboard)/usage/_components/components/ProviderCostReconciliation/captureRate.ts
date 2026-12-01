@@ -18,7 +18,7 @@ export const CAPTURE_RATE_PROVIDER_NAMES: Record<CaptureRateProvider, string> = 
 export type CaptureRateStatus = "healthy" | "below" | "above" | "no_bill";
 
 export const DEFAULT_THRESHOLD = 0.9;
-export const DEFAULT_SETTLE_DAYS = 2;
+export const DEFAULT_SETTLE_DAYS = 3;
 export const DEFAULT_WINDOW_DAYS = 30;
 export const WINDOW_PRESETS = [7, 30, 90] as const;
 const DAY_MS = 24 * 60 * 60 * 1000;
