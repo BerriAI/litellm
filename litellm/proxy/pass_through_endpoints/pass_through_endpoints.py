@@ -4216,6 +4216,10 @@ def _placed_ahead(routes: Sequence[BaseRoute], moving: BaseRoute, before: BaseRo
     return (*kept[:at], moving, *kept[at:])
 
 
+def _swapped_in(routes: Sequence[BaseRoute], old: BaseRoute, new: BaseRoute) -> tuple[BaseRoute, ...]:
+    return tuple(new if route is old else route for route in routes if route is not new)
+
+
 def _is_pass_through_route(route: Route) -> bool:
     return getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
 
@@ -4242,17 +4246,26 @@ class SafeRouteAdder:
         )
 
     @staticmethod
-    def _is_path_registered(app: FastAPI, path: str, methods: list[str]) -> bool:
-        """
-        True when a route the app itself defines already serves the path with one of the methods, or a
-        pass-through route serves it with exactly these methods. A pass-through route with other methods
-        is an edited endpoint's old route, so the new one goes ahead of it.
-        """
-        lazy_owned: Final = lazy_owned_routes(app)
+    def _pass_through_route_with_methods(app: FastAPI, path: str, methods: Iterable[str]) -> Route | None:
         wanted: Final = _method_set(methods)
+        return next(
+            (
+                route
+                for route in app.routes
+                if isinstance(route, Route)
+                and route.path == path
+                and _is_pass_through_route(route)
+                and _method_set(route.methods or ()) == wanted
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _is_path_registered(app: FastAPI, path: str, methods: Sequence[str], replaced: Route | None = None) -> bool:
+        """True when a route the app itself defines already serves the path with one of the methods."""
+        lazy_owned: Final = lazy_owned_routes(app)
         return any(
-            id(route) not in lazy_owned
-            and (not _is_pass_through_route(route) or _method_set(route.methods or ()) == wanted)
+            id(route) not in lazy_owned and route is not replaced
             for route in SafeRouteAdder._colliding_routes(app, path, methods)
         )
 
@@ -4269,23 +4282,23 @@ class SafeRouteAdder:
                 return f"{path}/{{subpath:path}}"
             return None
 
-        def registered_routes(route_info: _RegisteredPassThroughRoute) -> tuple[tuple[str, frozenset[str]], ...]:
+        def registered_route_methods(route_info: _RegisteredPassThroughRoute) -> tuple[tuple[str, str], ...]:
             starlette_path: Final = registered_route_path(route_info)
             methods: Final = route_info.get("methods")
             if starlette_path is None or not isinstance(methods, (list, tuple)):
                 return ()
-            return ((starlette_path, _method_set(methods)),)
+            return tuple((starlette_path, method.upper()) for method in methods)
 
         registered: Final = frozenset(
-            chain.from_iterable(map(registered_routes, _registered_pass_through_routes.values()))
+            chain.from_iterable(map(registered_route_methods, _registered_pass_through_routes.values()))
         )
         app.router.routes[:] = [  # rebind-ok: the app owns its route table
             route
             for route in app.router.routes
             if not (
                 isinstance(route, Route)
-                and _is_pass_through_route(route)
-                and (route.path, _method_set(route.methods or ())) not in registered
+                and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+                and not any((route.path, method) in registered for method in (route.methods or ()))
             )
         ]
 
@@ -4296,6 +4309,7 @@ class SafeRouteAdder:
         endpoint: Callable[..., object],
         methods: list[str],
         dependencies: Sequence[params.Depends] | None = None,
+        replaced_methods: Iterable[str] | None = None,
     ) -> bool:
         """
         Add an API route to the app only if it doesn't already exist.
@@ -4306,11 +4320,17 @@ class SafeRouteAdder:
             endpoint: The endpoint function/callable
             methods: List of HTTP methods
             dependencies: Optional list of dependencies
+            replaced_methods: Methods of this endpoint's own route at the path, which the new route takes the place of
 
         Returns:
             True if route was added, False if it already existed
         """
-        if SafeRouteAdder._is_path_registered(app=app, path=path, methods=methods):
+        replaced: Final = (
+            None
+            if replaced_methods is None
+            else SafeRouteAdder._pass_through_route_with_methods(app, path, replaced_methods)
+        )
+        if SafeRouteAdder._is_path_registered(app=app, path=path, methods=methods, replaced=replaced):
             verbose_proxy_logger.debug(
                 "Skipping route registration - path %s with methods %s already registered on app",
                 path,
@@ -4325,7 +4345,11 @@ class SafeRouteAdder:
             methods=methods,
             dependencies=dependencies,
         )
-        if shadowed:
+        if replaced is not None:
+            app.router.routes[:] = _swapped_in(  # rebind-ok: the app owns its route table
+                app.router.routes, replaced, app.router.routes[-1]
+            )
+        elif shadowed:
             app.router.routes[:] = _placed_ahead(  # rebind-ok: the app owns its route table
                 app.router.routes, app.router.routes[-1], shadowed[0]
             )
@@ -4390,9 +4414,11 @@ class InitPassThroughEndpointHelpers:
         )
 
         # Use SafeRouteAdder to only add route if it doesn't exist on the app
+        previous: Final = InitPassThroughEndpointHelpers._registry_entry_of_endpoint(endpoint_id, "exact")
         SafeRouteAdder.add_api_route_if_not_exists(
             app=app,
             path=path,
+            replaced_methods=InitPassThroughEndpointHelpers._replaced_route_methods(previous, path, methods),
             endpoint=create_pass_through_route(
                 path,
                 target,
@@ -4412,24 +4438,28 @@ class InitPassThroughEndpointHelpers:
         )
 
         # Always register/update the route metadata (headers, target) even if FastAPI route exists
-        _registered_pass_through_routes[route_key] = {
-            "endpoint_id": endpoint_id,
-            "path": path,
-            "type": "exact",
-            "methods": methods,
-            "auth": auth,
-            "passthrough_params": {
-                "target": target,
-                "custom_headers": custom_headers,
-                "forward_headers": forward_headers,
-                "merge_query_params": merge_query_params,
-                "default_query_params": default_query_params,
-                "dependencies": dependencies,
-                "cost_per_request": cost_per_request,
-                "guardrails": guardrails,
-                "timeout": timeout,
+        InitPassThroughEndpointHelpers._put_registry_entry(
+            route_key,
+            previous,
+            {
+                "endpoint_id": endpoint_id,
+                "path": path,
+                "type": "exact",
+                "methods": methods,
+                "auth": auth,
+                "passthrough_params": {
+                    "target": target,
+                    "custom_headers": custom_headers,
+                    "forward_headers": forward_headers,
+                    "merge_query_params": merge_query_params,
+                    "default_query_params": default_query_params,
+                    "dependencies": dependencies,
+                    "cost_per_request": cost_per_request,
+                    "guardrails": guardrails,
+                    "timeout": timeout,
+                },
             },
-        }
+        )
 
     @staticmethod
     def add_subpath_route(
@@ -4474,9 +4504,11 @@ class InitPassThroughEndpointHelpers:
         )
 
         # Use SafeRouteAdder to only add route if it doesn't exist on the app
+        previous: Final = InitPassThroughEndpointHelpers._registry_entry_of_endpoint(endpoint_id, "subpath")
         SafeRouteAdder.add_api_route_if_not_exists(
             app=app,
             path=wildcard_path,
+            replaced_methods=InitPassThroughEndpointHelpers._replaced_route_methods(previous, path, methods),
             endpoint=create_pass_through_route(
                 path,
                 target,
@@ -4497,24 +4529,28 @@ class InitPassThroughEndpointHelpers:
         )
 
         # Register the route to prevent duplicates only if it was added
-        _registered_pass_through_routes[route_key] = {
-            "endpoint_id": endpoint_id,
-            "path": path,
-            "type": "subpath",
-            "methods": methods,
-            "auth": auth,
-            "passthrough_params": {
-                "target": target,
-                "custom_headers": custom_headers,
-                "forward_headers": forward_headers,
-                "merge_query_params": merge_query_params,
-                "default_query_params": default_query_params,
-                "dependencies": dependencies,
-                "cost_per_request": cost_per_request,
-                "guardrails": guardrails,
-                "timeout": timeout,
+        InitPassThroughEndpointHelpers._put_registry_entry(
+            route_key,
+            previous,
+            {
+                "endpoint_id": endpoint_id,
+                "path": path,
+                "type": "subpath",
+                "methods": methods,
+                "auth": auth,
+                "passthrough_params": {
+                    "target": target,
+                    "custom_headers": custom_headers,
+                    "forward_headers": forward_headers,
+                    "merge_query_params": merge_query_params,
+                    "default_query_params": default_query_params,
+                    "dependencies": dependencies,
+                    "cost_per_request": cost_per_request,
+                    "guardrails": guardrails,
+                    "timeout": timeout,
+                },
             },
-        }
+        )
 
     @staticmethod
     def remove_endpoint_routes(endpoint_id: str):
@@ -4538,12 +4574,53 @@ class InitPassThroughEndpointHelpers:
             verbose_proxy_logger.debug("Removed pass-through route from registry: %s", key)
 
     @staticmethod
-    def drop_registry_entries_of_endpoint(endpoint_id: str) -> None:
-        stale_keys: Final = tuple(
-            key for key, value in _registered_pass_through_routes.items() if value["endpoint_id"] == endpoint_id
+    def _registry_entry_of_endpoint(
+        endpoint_id: str, route_type: str
+    ) -> tuple[str, _RegisteredPassThroughRoute] | None:
+        return next(
+            (
+                (key, value)
+                for key, value in _registered_pass_through_routes.items()
+                if value["endpoint_id"] == endpoint_id and value["type"] == route_type
+            ),
+            None,
         )
-        for key in stale_keys:
-            del _registered_pass_through_routes[key]
+
+    @staticmethod
+    def _replaced_route_methods(
+        previous: tuple[str, _RegisteredPassThroughRoute] | None, path: str, methods: Sequence[str]
+    ) -> tuple[str, ...] | None:
+        if previous is None or previous[1]["path"] != path:
+            return None
+        previous_methods: Final = previous[1]["methods"]
+        if not isinstance(previous_methods, (list, tuple)) or _method_set(previous_methods) == _method_set(methods):
+            return None
+        route_shared_with_another_endpoint: Final = any(
+            key != previous[0]
+            and value["path"] == path
+            and value["type"] == previous[1]["type"]
+            and isinstance(value["methods"], (list, tuple))
+            and _method_set(value["methods"]) == _method_set(previous_methods)
+            for key, value in _registered_pass_through_routes.items()
+        )
+        return None if route_shared_with_another_endpoint else tuple(previous_methods)
+
+    @staticmethod
+    def _put_registry_entry(
+        route_key: str,
+        previous: tuple[str, _RegisteredPassThroughRoute] | None,
+        entry: _RegisteredPassThroughRoute,
+    ) -> None:
+        if previous is None or previous[0] == route_key:
+            _registered_pass_through_routes[route_key] = entry
+            return
+        entries: Final = tuple(
+            (route_key, entry) if key == previous[0] else (key, value)
+            for key, value in _registered_pass_through_routes.items()
+            if key != route_key
+        )
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(entries)
 
     @staticmethod
     def _llm_api_routes_of_route(route_info: Mapping[str, object]) -> tuple[str, ...]:
@@ -5201,8 +5278,23 @@ async def update_pass_through_endpoints(
     _custom_headers = await set_env_variables_in_header(custom_headers=_custom_headers)
 
     registry_endpoint_id: Final = updated_endpoint.id or endpoint_id or ""
-    InitPassThroughEndpointHelpers.drop_registry_entries_of_endpoint(registry_endpoint_id)
     route_app: Final = _request_app(request)
+    InitPassThroughEndpointHelpers.add_exact_path_route(
+        app=route_app,
+        path=updated_endpoint.path,
+        target=updated_endpoint.target,
+        custom_headers=_custom_headers,
+        forward_headers=None,
+        merge_query_params=None,
+        dependencies=None,
+        cost_per_request=updated_endpoint.cost_per_request,
+        endpoint_id=registry_endpoint_id,
+        guardrails=getattr(updated_endpoint, "guardrails", None),
+        methods=updated_endpoint.methods,
+        default_query_params=updated_endpoint.default_query_params,
+        auth=updated_endpoint.auth,
+        timeout=updated_endpoint.timeout,
+    )
     if updated_endpoint.include_subpath:
         InitPassThroughEndpointHelpers.add_subpath_route(
             app=route_app,
@@ -5210,23 +5302,6 @@ async def update_pass_through_endpoints(
             target=updated_endpoint.target,
             custom_headers=_custom_headers,
             forward_headers=None,  # Defaults not available in model? assuming None logic handles it
-            merge_query_params=None,
-            dependencies=None,
-            cost_per_request=updated_endpoint.cost_per_request,
-            endpoint_id=registry_endpoint_id,
-            guardrails=getattr(updated_endpoint, "guardrails", None),
-            methods=updated_endpoint.methods,
-            default_query_params=updated_endpoint.default_query_params,
-            auth=updated_endpoint.auth,
-            timeout=updated_endpoint.timeout,
-        )
-    else:
-        InitPassThroughEndpointHelpers.add_exact_path_route(
-            app=route_app,
-            path=updated_endpoint.path,
-            target=updated_endpoint.target,
-            custom_headers=_custom_headers,
-            forward_headers=None,
             merge_query_params=None,
             dependencies=None,
             cost_per_request=updated_endpoint.cost_per_request,
