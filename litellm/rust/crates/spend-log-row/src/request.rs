@@ -369,7 +369,7 @@ mod tests {
     use rstest::rstest;
     use serde_json::{Value as Json, json};
 
-    use crate::privacy::truncated;
+    use crate::privacy::truncate_for_db;
     use crate::test_support::token_redactor;
     use crate::{DEFAULT_MAX_STRING_LENGTH_PROMPT_IN_DB, RowConfig, RowInput, SpendLogRowBuilder};
 
@@ -441,7 +441,7 @@ mod tests {
         let expected = if kept_whole {
             signed.clone()
         } else {
-            truncated(&signed, DEFAULT_MAX_STRING_LENGTH_PROMPT_IN_DB)
+            truncate_for_db(&signed, DEFAULT_MAX_STRING_LENGTH_PROMPT_IN_DB)
         };
 
         assert_eq!(

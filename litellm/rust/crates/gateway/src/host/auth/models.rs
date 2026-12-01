@@ -1,4 +1,4 @@
-//! The model lists the native host read for a caller, as the auth core's model rule and the
+//! The model lists the Rust host read for a caller, as the auth core's model rule and the
 //! router read them.
 
 use litellm_gateway_auth::Authenticated;
@@ -7,12 +7,12 @@ use litellm_gateway_auth_core::{
     authz::{Layer, ModelList},
 };
 
-use super::NativeRows;
+use super::RustRows;
 
-/// The model lists the native host read for `identity`: a key's own and its team's, and none for
+/// The model lists the Rust host read for `identity`: a key's own and its team's, and none for
 /// the master key. A key that names an owner or anything else that carries a list was declined
 /// when it was authenticated. A team the caller names with no row behind it has no list.
-pub(crate) fn layers(identity: &Authenticated<NativeRows>) -> impl Iterator<Item = Layer<'_>> {
+pub(crate) fn layers(identity: &Authenticated<RustRows>) -> impl Iterator<Item = Layer<'_>> {
     let key = match &identity.credential {
         Credential::MasterKey | Credential::Jwt { .. } => None,
         Credential::Key { key, .. } => Some(Layer::Key(ModelList::read(key.models()))),
@@ -27,8 +27,8 @@ pub(crate) fn layers(identity: &Authenticated<NativeRows>) -> impl Iterator<Item
 }
 
 /// The team's `models` column, read into a `ModelList`. A key's copy of its team is never served
-/// natively, so it reaches no model.
-fn team_list(team: &Team<NativeRows>) -> Option<ModelList<'_>> {
+/// in Rust, so it reaches no model.
+fn team_list(team: &Team<RustRows>) -> Option<ModelList<'_>> {
     match team {
         Team::Row(record) => Some(record.model_list()),
         Team::KeyCopy(_) => Some(ModelList::Unread),
@@ -39,7 +39,7 @@ fn team_list(team: &Team<NativeRows>) -> Option<ModelList<'_>> {
 /// The raw entries of the key's and then the team's `models`, special values included. The router
 /// narrows a caller that reaches a model only through an access group by these, like a key's
 /// `models` plus its `team_models` in `can_key_call_model`.
-pub(crate) fn allowed_models(identity: &Authenticated<NativeRows>) -> Vec<String> {
+pub(crate) fn allowed_models(identity: &Authenticated<RustRows>) -> Vec<String> {
     let key = match &identity.credential {
         Credential::MasterKey | Credential::Jwt { .. } => &[][..],
         Credential::Key { key, .. } => key.models(),
@@ -61,7 +61,7 @@ mod tests {
 
     use super::{super::Key, *};
 
-    fn row(models: &[&str]) -> Team<NativeRows> {
+    fn row(models: &[&str]) -> Team<RustRows> {
         Team::Row(TeamRecord {
             team_id: "team-1".to_owned(),
             team_alias: None,
@@ -70,7 +70,7 @@ mod tests {
         })
     }
 
-    fn key_copy() -> Team<NativeRows> {
+    fn key_copy() -> Team<RustRows> {
         Team::KeyCopy(TeamCopy {
             team_id: "team-1".to_owned(),
             object_permission: None,
@@ -83,7 +83,7 @@ mod tests {
     #[case::a_keys_copy_of_a_team(key_copy(), Some(false))]
     #[case::a_team_no_row_stands_behind(Team::Unstored("team-1".to_owned()), None)]
     fn only_a_teams_own_row_reaches_a_model(
-        #[case] team: Team<NativeRows>,
+        #[case] team: Team<RustRows>,
         #[case] reaches_every_model: Option<bool>,
     ) {
         assert_eq!(
@@ -93,9 +93,9 @@ mod tests {
     }
 
     fn in_team(
-        credential: Credential<NativeRows>,
-        team: Option<Team<NativeRows>>,
-    ) -> Authenticated<NativeRows> {
+        credential: Credential<RustRows>,
+        team: Option<Team<RustRows>>,
+    ) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential,
             affiliation: Affiliation {
@@ -107,7 +107,7 @@ mod tests {
         })
     }
 
-    fn jwt_in(team: Option<Team<NativeRows>>) -> Authenticated<NativeRows> {
+    fn jwt_in(team: Option<Team<RustRows>>) -> Authenticated<RustRows> {
         let credential = Credential::Jwt {
             jwt: JwtStamp {
                 claims: serde_json::Map::new(),
@@ -130,7 +130,7 @@ mod tests {
     #[case::a_team_no_row_stands_behind(Some(Team::Unstored("team-1".to_owned())), None)]
     #[case::no_team(None, None)]
     fn a_jwt_is_checked_against_its_teams_list(
-        #[case] team: Option<Team<NativeRows>>,
+        #[case] team: Option<Team<RustRows>>,
         #[case] listed: Option<&[&str]>,
     ) {
         let identity = jwt_in(team);

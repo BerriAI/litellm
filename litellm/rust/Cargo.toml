@@ -35,7 +35,7 @@ litellm-call-scope = { path = "crates/call-scope" }
 litellm-coroutine = { path = "crates/coroutine" }
 litellm-host = { path = "crates/host" }
 litellm-host-http = { path = "crates/host-http" }
-litellm-host-native = { path = "crates/host-native" }
+litellm-host-rust = { path = "crates/host-rust" }
 litellm-callbacks = { path = "crates/callbacks" }
 litellm-callbacks-legacy-python = { path = "crates/callbacks-legacy-python" }
 litellm-callbacks-parallel-request-limiter = { path = "crates/callbacks-parallel-request-limiter" }
