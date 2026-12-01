@@ -229,16 +229,15 @@ const groupedMetricFields = {
   total_response_time_ms: count,
   timed_requests: count,
 };
-const groupedUsage = z.array(
-  z.object({
-    date: z.string(),
-    model: z.string(),
-    model_group: z.string(),
-    provider: z.string(),
-    cache_available: z.boolean(),
-    ...groupedMetricFields,
-  }),
-);
+const usageGroupFields = {
+  date: z.string(),
+  model: z.string(),
+  model_group: z.string(),
+  provider: z.string(),
+  cache_available: z.boolean(),
+  ...groupedMetricFields,
+};
+const groupedUsage = z.array(z.object(usageGroupFields));
 type UsageGroup = z.infer<typeof groupedUsage>[number];
 
 const groupedMetrics = (rows: readonly UsageGroup[]): SpendMetrics =>
