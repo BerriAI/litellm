@@ -5610,7 +5610,7 @@ provides-extras = ["test"]
 
 [[package]]
 name = "litellm-enterprise"
-version = "0.1.92"
+version = "0.1.93"
 source = { editable = "litellm/enterprise" }
 
 [[package]]
@@ -5620,7 +5620,7 @@ source = { editable = "litellm/packaging/litellm-proxy" }
 
 [[package]]
 name = "litellm-proxy-extras"
-version = "0.4.123"
+version = "0.4.124"
 source = { editable = "litellm/proxy-extras" }
 dependencies = [
     { name = "psycopg" },
