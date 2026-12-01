@@ -15,6 +15,8 @@ interface AuthState {
   me: Me | undefined;
   signIn: (email: string, password: string) => Promise<Me>;
   signOut: () => Promise<void>;
+  /** Reads the caller again: after a flow that signs in without the login form (onboarding). */
+  refresh: () => Promise<Me>;
 }
 
 const AuthContext = createContext<AuthState | undefined>(undefined);
@@ -62,13 +64,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return data;
   }, []);
 
+  const refresh = useCallback(async () => {
+    const { data } = await getMe();
+    setMe(data);
+    setStatus('authenticated');
+    return data;
+  }, []);
+
   const signOut = useCallback(async () => {
     await logoutCall();
     setMe(undefined);
     setStatus('anonymous');
   }, []);
 
-  const value = useMemo(() => ({ status, me, signIn, signOut }), [status, me, signIn, signOut]);
+  const value = useMemo(
+    () => ({ status, me, signIn, signOut, refresh }),
+    [status, me, signIn, signOut, refresh],
+  );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
