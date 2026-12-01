@@ -62,7 +62,7 @@ impl KeyDatabase {
     }
 }
 
-/// The entry `main`'s `get_key_object` cached for the row, which Python's `cache_key_object` still
+/// The entry Python's `get_key_object` cached for the row, which Python's `cache_key_object` still
 /// writes for every key a management endpoint changes: the row through the view model with its
 /// nulls dropped, then the full `UserAPIKeyAuth` dump. The paired cases in this crate's
 /// `tests/key.rs` and `tests/unit/redis/stores/test_auth_cache_key.py` pin the two to the same

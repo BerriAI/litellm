@@ -84,6 +84,7 @@ from litellm.constants import (
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
+    SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
 )
@@ -10334,16 +10335,15 @@ def validate_chat_completion_user_messages(
 
     Args:
         messages: List of message dictionaries
-        model: Model named on the error raised for a message without a role
+        model: Model named on the error raised for a malformed message
         request_kwargs: The request's provider settings, read to name the provider on that error
-        message_content_type: Type to validate content against
 
     Returns:
         List[dict]: The validated messages
 
     Raises:
         MissingMessageRoleError: If a message has no role
-        ValueError: If any message is invalid
+        MalformedRequestFieldError: If a user content part has an unknown type
     """
     for idx, m in enumerate(messages):
         if "role" not in m or not m["role"]:
@@ -10356,24 +10356,25 @@ def validate_chat_completion_user_messages(
                     "param": f"messages[{idx}].role",
                 },
             )
-        try:
-            if m["role"] == "user":
-                user_content = m.get("content")
-                if user_content is not None:
-                    if isinstance(user_content, str):
-                        continue
-                    elif isinstance(user_content, list):
-                        for item in user_content:
-                            if isinstance(item, dict):
-                                if item.get("type") not in ValidUserMessageContentTypes:
-                                    raise Exception(f"invalid content type={item.get('type')}")
-        except Exception as e:
-            if "invalid content type" in str(e):
-                raise Exception(
-                    f"Invalid user message at index {idx}. Please ensure all user messages are valid OpenAI chat completion messages."
-                )
-            else:
-                raise e
+        if m["role"] != "user":
+            continue
+        user_content = m.get("content")
+        if not isinstance(user_content, list):
+            continue
+        for part_idx, item in enumerate(user_content):
+            if not isinstance(item, dict) or item.get("type") in ValidUserMessageContentTypes:
+                continue
+            field = f"messages[{idx}].content[{part_idx}].type"
+            raise MalformedRequestFieldError(
+                message=(
+                    f"Invalid user message at index {idx}. Please ensure all user messages are valid OpenAI chat "
+                    f"completion messages. Invalid value at '{field}': {item.get('type')!r}. Supported values are: "
+                    f"{', '.join(repr(content_type) for content_type in ValidUserMessageContentTypes)}."
+                ),
+                model=model,
+                llm_provider=_deployment_provider({**(request_kwargs or {}), "model": model}),
+                body={"type": "invalid_request_error", "param": field},
+            )
 
     return messages
 
@@ -12663,7 +12664,9 @@ def add_openai_metadata(
         return None
     # Only include non-hidden parameters
     visible_metadata: dict[str, str] = {
-        str(k): v for k, v in metadata.items() if k != "hidden_params" and isinstance(v, str)
+        str(k): v
+        for k, v in metadata.items()
+        if k not in {"hidden_params", SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY} and isinstance(v, str)
     }
 
     # max 16 keys allowed by openai - trim down to 16

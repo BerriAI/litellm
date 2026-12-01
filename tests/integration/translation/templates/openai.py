@@ -30,15 +30,10 @@ _OPENAI_RESPONSES_REQUEST_FROM_CHAT_COMPLETIONS_CAPTURED: Final[Mapping[str, Jso
         {
             "type": "function_call_output",
             "call_id": "toolu_synthetic_search_01",
-            "output": [
-                {
-                    "type": "input_text",
-                    "text": '{"matches": [{"path": "shop/validation.py", "line": 18, "text": '
-                    '"def validate_quantity(quantity):"}, {"path": '
-                    '"tests/test_validation.py", "line": 7, "text": "def '
-                    'test_zero_quantity():"}]}',
-                }
-            ],
+            "output": '{"matches": [{"path": "shop/validation.py", "line": 18, "text": '
+            '"def validate_quantity(quantity):"}, {"path": '
+            '"tests/test_validation.py", "line": 7, "text": "def '
+            'test_zero_quantity():"}]}',
         },
         {
             "type": "message",
@@ -550,26 +545,16 @@ _OPENAI_RESPONSES_AGENT_REQUEST_CAPTURED: Final[Mapping[str, JsonValue]] = {
         {
             "type": "function_call_output",
             "call_id": "call_read_source",
-            "output": [
-                {
-                    "type": "input_text",
-                    "text": '{"path":"src/retry.py","content":"def retries_remaining(limit: int, '
-                    'attempts: int) -> int:\\n    return limit + attempts\\n"}',
-                }
-            ],
+            "output": '{"path":"src/retry.py","content":"def retries_remaining(limit: int, '
+            'attempts: int) -> int:\\n    return limit + attempts\\n"}',
         },
         {
             "type": "function_call_output",
             "call_id": "call_read_tests",
-            "output": [
-                {
-                    "type": "input_text",
-                    "text": '{"path":"tests/test_retry.py","content":"from src.retry import '
-                    "retries_remaining\\n\\ndef test_retries_remaining():\\n    assert "
-                    "retries_remaining(3, 1) == 2\\n    assert retries_remaining(3, 5) == "
-                    '0\\n"}',
-                }
-            ],
+            "output": '{"path":"tests/test_retry.py","content":"from src.retry import '
+            "retries_remaining\\n\\ndef test_retries_remaining():\\n    assert "
+            "retries_remaining(3, 1) == 2\\n    assert retries_remaining(3, 5) == "
+            '0\\n"}',
         },
         {
             "type": "message",
