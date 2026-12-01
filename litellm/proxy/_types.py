@@ -2057,6 +2057,18 @@ TeamMemberKeyDuration: TypeAlias = Annotated[
     AfterValidator(_parseable_key_duration),
 ]
 
+_TEAM_MEMBER_KEY_DURATION_ADAPTER: Final = TypeAdapter(TeamMemberKeyDuration)
+
+
+def _metadata_with_checked_key_duration(metadata: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    if metadata is None or "team_member_key_duration" not in metadata:
+        return metadata
+    try:
+        duration: Final = _TEAM_MEMBER_KEY_DURATION_ADAPTER.validate_python(metadata["team_member_key_duration"])
+    except ValidationError as e:
+        raise ValueError(f"metadata.team_member_key_duration: {e.errors()[0]['msg']}") from e
+    return {**metadata, "team_member_key_duration": duration}
+
 
 class NewTeamRequest(TeamBase):
     budget_limits: BudgetLimitList | None = None
@@ -2106,6 +2118,11 @@ class NewTeamRequest(TeamBase):
     enforced_file_expires_after: dict | None = None
 
     model_config = ConfigDict(protected_namespaces=())
+
+    @field_validator("metadata")
+    @classmethod
+    def check_metadata_key_duration(cls, metadata: Mapping[str, object] | None) -> Mapping[str, object] | None:
+        return _metadata_with_checked_key_duration(metadata)
 
     @field_validator("team_id", mode="before")
     @classmethod
@@ -2189,6 +2206,11 @@ class UpdateTeamRequest(LiteLLMPydanticObjectBase):
             "(e.g. {'gpt-4o': {'max_budget': 10, 'budget_duration': '1d'}})"
         ),
     )
+
+    @field_validator("metadata")
+    @classmethod
+    def check_metadata_key_duration(cls, metadata: Mapping[str, object] | None) -> Mapping[str, object] | None:
+        return _metadata_with_checked_key_duration(metadata)
 
 
 class PatchTeamRequest(UpdateTeamRequest):
