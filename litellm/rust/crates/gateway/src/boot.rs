@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::host::NativeBootHost;
+use crate::host::RustBootHost;
 use litellm_config::{Config, Environment, LiteLlmSettings, Spelled};
 use litellm_inference_messages::MessagesSettings;
 use litellm_python_compat::number::float;
@@ -43,7 +43,7 @@ fn entries(config: &Config) -> Vec<Map<String, Value>> {
         .collect()
 }
 
-/// `litellm_settings.request_timeout` as Python's `float()` reads it, when the native call keeps
+/// `litellm_settings.request_timeout` as Python's `float()` reads it, when the Rust call keeps
 /// it as a timeout: zero and a value no `Duration` holds are none.
 pub(crate) fn request_timeout(settings: &LiteLlmSettings) -> Option<f64> {
     let seconds = match settings.request_timeout.as_ref()? {
@@ -98,7 +98,7 @@ pub(crate) async fn router(config: &Config) -> Result<Router, Error> {
     let router = Router::new(settings, dynamic)?;
     router
         .build(
-            &NativeBootHost,
+            &RustBootHost,
             BuildPath::Create,
             entries(config),
             true,

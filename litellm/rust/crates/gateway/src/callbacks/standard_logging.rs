@@ -74,7 +74,7 @@ pub fn failed_on(entries: &CallState) -> Option<&str> {
 /// `user_api_key_*` of the key the call is charged to, as `get_sanitized_user_information_from_key`
 /// stamps it: the key, its owner, the team, organization and project labels it names and the
 /// end user. The team's and owner's spend, budget and email stay unset because admit sends a key
-/// with a team or owner row to Python, and no customer or app is served natively.
+/// with a team or owner row to Python, and no customer or app is served in Rust.
 fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
     let Charged {
         key_hash,

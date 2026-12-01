@@ -54,7 +54,7 @@ pub(super) async fn read(request: &Parts, mut body: Body, limit: usize) -> (Body
     (Body::from(whole.clone()), Some(whole))
 }
 
-/// [`read`], with the bytes parsed as the JSON object a native route takes. A body that is not
+/// [`read`], with the bytes parsed as the JSON object a Rust route takes. A body that is not
 /// one is sent on as the client sent it.
 pub(super) async fn parsed(
     request: &Parts,
@@ -111,7 +111,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_body_larger_than_the_native_route_reads_is_sent_on_whole() {
+    async fn a_body_larger_than_the_rust_route_reads_is_sent_on_whole() {
         let chunk = Bytes::from(vec![b' '; 1024 * 1024]);
         let chunks = MAX_BODY_BYTES / chunk.len() + 2;
         let sent = Body::from_stream(stream::iter(
@@ -128,7 +128,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_body_that_says_it_is_larger_than_the_native_route_reads_is_not_read() {
+    async fn a_body_that_says_it_is_larger_than_the_rust_route_reads_is_not_read() {
         let (body, whole) = read(
             &parts(Some(MAX_BODY_BYTES + 1)),
             Body::from("{}"),

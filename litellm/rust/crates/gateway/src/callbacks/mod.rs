@@ -1,4 +1,4 @@
-//! The callbacks the gateway runs itself around an inference call, the native counterpart of
+//! The callbacks the gateway runs itself around an inference call, the Rust counterpart of
 //! the proxy's `custom_logger_v2` dispatcher. [`Callbacks`] holds them in the order Python runs
 //! them, and the [`Call`] of one request runs each hook the route tells it over them in that
 //! order, reading and patching the call's record (`litellm_gateway_inference::record`) by contract field
@@ -46,7 +46,7 @@ use self::{
     hosted::HostCallHandler,
     payloads::{Logged, LoggingPayloads},
 };
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 /// A hook the gateway runs for a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, VariantArray)]
@@ -116,7 +116,7 @@ enum Cause {
     NoRecord,
 }
 
-type FromCaller = Box<dyn Fn(&Authenticated<NativeRows>) -> RequestState + Send + Sync>;
+type FromCaller = Box<dyn Fn(&Authenticated<RustRows>) -> RequestState + Send + Sync>;
 
 /// One callback of the stage and how its state for a request is made.
 pub struct Registered {
@@ -151,7 +151,7 @@ impl Registered {
     /// `callback`, with its state for each request made from that request's caller.
     pub fn for_caller<C: Callback>(
         callback: Arc<C>,
-        state: impl Fn(&Authenticated<NativeRows>) -> C::State + Send + Sync + 'static,
+        state: impl Fn(&Authenticated<RustRows>) -> C::State + Send + Sync + 'static,
     ) -> Self {
         Self {
             callback,
@@ -222,7 +222,7 @@ impl Callbacks {
         }
     }
 
-    pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<NativeRows>) -> Call {
+    pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<RustRows>) -> Call {
         Call {
             charged: fields::charged(identity),
             states: self

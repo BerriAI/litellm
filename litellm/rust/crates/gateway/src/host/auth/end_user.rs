@@ -1,6 +1,6 @@
 //! The end user a request names, read through the store and turned into the core's record. The
-//! native app charges and limits no end user. A column a plain value holds is copied onto the
-//! record, and [`unserved`] names the first one nothing native reads yet, which `admit` sends the
+//! Rust app charges and limits no end user. A column a plain value holds is copied onto the
+//! record, and [`unserved`] names the first one nothing Rust reads yet, which `admit` sends the
 //! request to Python over. A column that holds a structure, or a value whose type the record has no
 //! counterpart for, is declined here, naming the field.
 
@@ -16,7 +16,7 @@ use super::{
     store::EndUserRead,
 };
 
-/// The end user `end_user_id` as the native app serves it: one with no row, or a row that only
+/// The end user `end_user_id` as the Rust app serves it: one with no row, or a row that only
 /// describes it. With no database no end user has a row, so the request is served under the id
 /// alone. A row the database could not give sends the request to Python.
 pub(crate) async fn end_user(
@@ -37,7 +37,7 @@ pub(crate) async fn end_user(
                 field,
                 "the end user's row holds what only the proxy applies"
             );
-            Error::HostDeclined
+            Error::NeedsPython
         }),
         EndUserRead::Unread => Err(Error::HostFailed),
     }
@@ -85,9 +85,9 @@ fn record(end_user: &EndUserEntry) -> Result<EndUserRecord, &'static str> {
     }
 }
 
-/// The first column of `end_user` that holds something nothing in the native app reads yet, which
+/// The first column of `end_user` that holds something nothing in the Rust app reads yet, which
 /// sends its request to Python. The record is taken apart by name, so a column added to it does
-/// not compile here until it is named as read or listed. Whoever makes the native app honor a
+/// not compile here until it is named as read or listed. Whoever makes the Rust app honor a
 /// column takes it off the list in the same change.
 pub(crate) fn unserved(end_user: &EndUserRecord) -> Option<&'static str> {
     let EndUserRecord {
@@ -183,7 +183,7 @@ mod tests {
         "object_permission"
     )]
     #[case::a_field_this_build_does_not_name(json!({"future_limit": 1}), "unread")]
-    fn a_row_that_holds_what_the_native_app_does_not_apply_is_declined_by_its_field(
+    fn a_row_that_holds_what_the_rust_app_does_not_apply_is_declined_by_its_field(
         #[case] columns: Value,
         #[case] field: &str,
     ) {

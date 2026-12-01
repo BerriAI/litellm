@@ -9,21 +9,21 @@ use litellm_repositories::{ConfigParam, Credential, ProxyModel, RawJson, StoredO
 use litellm_secrets::{OidcResolver, SecretManagerState, SecretResolver};
 
 use crate::{
-    host::{Key, NativeRows},
+    host::{Key, RustRows},
     stored::StoredRows,
 };
 
 /// The caller the master key authenticates.
-pub(crate) fn master() -> Authenticated<NativeRows> {
+pub(crate) fn master() -> Authenticated<RustRows> {
     Authenticated::from(Caller::master_key(None))
 }
 
 pub(crate) fn key(
     hash: &str,
     alias: Option<&str>,
-    affiliation: Affiliation<NativeRows>,
+    affiliation: Affiliation<RustRows>,
     end_user: EndUserRecord,
-) -> Authenticated<NativeRows> {
+) -> Authenticated<RustRows> {
     Authenticated::from(Caller {
         credential: auth_core::Credential::Key {
             key: Key::stored(hash, alias),

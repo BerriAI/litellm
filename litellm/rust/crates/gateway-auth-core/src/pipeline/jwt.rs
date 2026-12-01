@@ -751,7 +751,7 @@ mod tests {
     #[tokio::test]
     async fn an_admin_header_team_the_host_declines_ends_the_call() {
         let host = ScriptedHost {
-            teams: HashMap::from([("t1", Err(Error::HostDeclined))]),
+            teams: HashMap::from([("t1", Err(Error::NeedsPython))]),
             users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
             ..host(json!({"sub": "u1", "scope": "litellm_proxy_admin"}))
         };
@@ -767,7 +767,7 @@ mod tests {
         let denial = authorize_with(&host, request, &settings, PROVISIONED)
             .await
             .unwrap_err();
-        assert_eq!(denial, Error::HostDeclined);
+        assert_eq!(denial, Error::NeedsPython);
     }
 
     #[tokio::test]

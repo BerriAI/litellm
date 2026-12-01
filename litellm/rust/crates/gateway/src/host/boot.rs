@@ -4,9 +4,9 @@ use serde_json::Value;
 
 /// What the gateway knows about deployments while it boots: the provider each one's model
 /// resolves to. The config load already resolved their `os.environ/` references.
-pub struct NativeBootHost;
+pub struct RustBootHost;
 
-impl RegistryHost for NativeBootHost {
+impl RegistryHost for RustBootHost {
     async fn provider(
         &self,
         call: &DeploymentBuildCall<'_>,

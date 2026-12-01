@@ -24,8 +24,8 @@ pub enum Error {
     Forbidden,
     /// The credential is held, with something this server does not serve.
     #[error("credential is not served by this server")]
-    #[strum(serialize = "not_native")]
-    NotNative,
+    #[strum(serialize = "needs_python")]
+    NeedsPython,
     #[error("authentication service unavailable")]
     #[strum(serialize = "unavailable")]
     Unavailable(#[source] Source),
@@ -41,7 +41,7 @@ impl Error {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::InvalidToken | Self::InvalidApiKey | Self::Expired => StatusCode::UNAUTHORIZED,
-            Self::Forbidden | Self::NotNative => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::NeedsPython => StatusCode::FORBIDDEN,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unconfigured | Self::MissingIdentity => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -53,7 +53,7 @@ impl Error {
             | Self::InvalidApiKey
             | Self::Expired
             | Self::Forbidden
-            | Self::NotNative => true,
+            | Self::NeedsPython => true,
             Self::Unavailable(_) | Self::Unconfigured | Self::MissingIdentity => false,
         }
     }
@@ -64,7 +64,7 @@ impl Error {
 impl From<auth_core::Error> for Error {
     fn from(error: auth_core::Error) -> Self {
         match error {
-            auth_core::Error::HostDeclined => Self::NotNative,
+            auth_core::Error::NeedsPython => Self::NeedsPython,
             auth_core::Error::HostFailed => Self::Unavailable(Source::new(error)),
             auth_core::Error::Key(KeyDenial::Expired { .. }) => Self::Expired,
             auth_core::Error::Key(
@@ -159,7 +159,7 @@ impl From<NotACaller> for Error {
         match identity {
             NotACaller::NoMasterKey => Self::Unconfigured,
             NotACaller::UserAuthRoute | NotACaller::CachedAdmin | NotACaller::AutoRegisteredJwt => {
-                Self::NotNative
+                Self::NeedsPython
             }
         }
     }
@@ -213,7 +213,7 @@ mod tests {
 
     #[rstest]
     #[case::a_host_that_failed(auth_core::Error::HostFailed, "unavailable")]
-    #[case::a_key_the_host_does_not_serve(auth_core::Error::HostDeclined, "not_native")]
+    #[case::a_key_the_host_does_not_serve(auth_core::Error::NeedsPython, "needs_python")]
     #[case::an_expired_key(expired(), "expired")]
     #[case::a_route_for_the_master_key_alone(master_key_only(), "forbidden")]
     #[case::a_feature_the_license_lacks(PremiumRequired::Jwt.into(), "forbidden")]
@@ -294,9 +294,9 @@ mod tests {
 
     #[rstest]
     #[case::no_master_key(NotACaller::NoMasterKey, "unconfigured")]
-    #[case::the_user_auth_route(NotACaller::UserAuthRoute, "not_native")]
-    #[case::a_cached_admin_key(NotACaller::CachedAdmin, "not_native")]
-    #[case::an_auto_registered_jwt(NotACaller::AutoRegisteredJwt, "not_native")]
+    #[case::the_user_auth_route(NotACaller::UserAuthRoute, "needs_python")]
+    #[case::a_cached_admin_key(NotACaller::CachedAdmin, "needs_python")]
+    #[case::an_auto_registered_jwt(NotACaller::AutoRegisteredJwt, "needs_python")]
     fn an_identity_no_host_serves_is_refused(#[case] identity: NotACaller, #[case] expected: &str) {
         assert_eq!(<&'static str>::from(Error::from(identity)), expected);
     }

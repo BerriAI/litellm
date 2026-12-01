@@ -1,7 +1,7 @@
 # Claude Code calls a model by the id `/v1/models` lists for it: a route not named after Claude in
 # hex behind `claude-router-`, and a route with a million-token window marked `[1m]`. The gateway
 # reads the id back as the route it stands for before it authenticates, as Python's auth does, so a
-# JWT's team is picked by that route and every check and the native call see it. A route that owns
+# JWT's team is picked by that route and every check and the Rust call see it. A route that owns
 # the id as written keeps it, and an id no route stands for goes to Python, which refuses it.
 enterprise: true
 

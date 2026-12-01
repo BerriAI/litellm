@@ -1,4 +1,4 @@
-//! The `metadata` of a key or a team that the native app reads, an allowlist both rows share.
+//! The `metadata` of a key or a team that the Rust app reads, an allowlist both rows share.
 
 use std::collections::BTreeMap;
 
@@ -7,7 +7,7 @@ use litellm_redis_store::auth_cache::Bag;
 use serde::Deserialize;
 use serde_json::Map;
 
-/// The `metadata` the native app honors: the row's own limit for each model it names one for,
+/// The `metadata` the Rust app honors: the row's own limit for each model it names one for,
 /// which `/key/generate` and `/team/new` store from `model_rpm_limit` and `model_tpm_limit`, and
 /// the priority class `dynamic_rate_limiter_v3` counts the row under, when it is written as text.
 #[derive(Default, Deserialize)]
