@@ -1746,8 +1746,13 @@ def _routed_deployment_pricing_details(
     model_group: Final = _request_metadata_name(model_call_details, "model_group")
     request_groups: Final = (model_group, _request_metadata_name(model_call_details, "original_model_group"))
     if model_group is not None and logged_model not in request_groups:
-        return attempt_details
-    routed_params: Final = _as_str_mapping(for_requested_model(deployment, model_group).get("litellm_params"))
+        return _attempt_priced_under(pricing_provider, attempt_details, logged_model, deployment)
+    routed_name: Final = (
+        resolve_model_group_alias(llm_router.registry().aliases(), model_group) or model_group
+        if llm_router is not None and model_group is not None
+        else model_group
+    )
+    routed_params: Final = _as_str_mapping(for_requested_model(deployment, routed_name).get("litellm_params"))
     routed_model: Final = routed_params.get("model")
     if not isinstance(routed_model, str) or "*" in routed_model:
         return attempt_details
@@ -1755,6 +1760,18 @@ def _routed_deployment_pricing_details(
     if pricing_provider is not None:
         return {**attempt_details, "model": resolved_model}
     return {**model_call_details, "model": routed_model, "custom_llm_provider": resolved_provider}
+
+
+def _attempt_priced_under(
+    pricing_provider: str | None,
+    attempt_details: Mapping[str, object],
+    logged_model: object,
+    deployment: Mapping[str, object],
+) -> Mapping[str, object]:
+    if pricing_provider is None or not isinstance(logged_model, str):
+        return attempt_details
+    attempt_model, _ = _deployment_model_and_provider(logged_model, _as_str_mapping(deployment.get("litellm_params")))
+    return {**attempt_details, "model": attempt_model}
 
 
 def _pricing_provider(model_info: object) -> str | None:
