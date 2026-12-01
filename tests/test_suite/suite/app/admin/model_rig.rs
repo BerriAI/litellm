@@ -205,7 +205,13 @@ impl Rig {
             gate(),
             UlidGen,
             Arc::new(Directory),
-            Arc::new(move |_provider: &str, _model: &str| priced),
+            Arc::new(
+                move |_provider: &str,
+                      _model: &str,
+                      _family: litellm_domain::usage::detail::EndpointFamily| {
+                    priced
+                },
+            ),
             Arc::new(ReachabilityProbe::new(outbound)),
         );
         PgKekStore::new(&pools)

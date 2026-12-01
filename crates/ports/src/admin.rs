@@ -12,6 +12,7 @@ use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId, RouterProfileId};
 use litellm_domain::router::fallback::FallbackPolicy;
 use litellm_domain::router::policy::RoutingPolicy;
+use litellm_domain::usage::detail::EndpointFamily;
 use litellm_util::secret::SecretValue;
 
 use crate::config::DeploymentRow;
@@ -245,15 +246,16 @@ pub trait CredentialAdminRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<DeploymentRef>, ModelRepoError>> + Send;
 }
 
-/// Whether the price catalog prices a model: the admission rule that every extra endpoint of a
-/// deployment is priced reads it.
+/// Whether the price catalog, with the price overrides laid over it, prices the metered units a
+/// model has on an endpoint family: the admission rule that every extra endpoint of a deployment
+/// is priced reads it.
 pub trait ModelPrices: Send + Sync {
-    fn priced(&self, provider: &str, model: &str) -> bool;
+    fn priced(&self, provider: &str, model: &str, family: EndpointFamily) -> bool;
 }
 
-impl<F: Fn(&str, &str) -> bool + Send + Sync> ModelPrices for F {
-    fn priced(&self, provider: &str, model: &str) -> bool {
-        self(provider, model)
+impl<F: Fn(&str, &str, EndpointFamily) -> bool + Send + Sync> ModelPrices for F {
+    fn priced(&self, provider: &str, model: &str, family: EndpointFamily) -> bool {
+        self(provider, model, family)
     }
 }
 

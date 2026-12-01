@@ -880,8 +880,8 @@ where
         fields.check("params", d.params.validate());
         fields.check(
             "params.extra_endpoints",
-            check_extra_endpoints(&d.params, &|_| {
-                self.prices.priced(&d.provider, &d.upstream_model)
+            check_extra_endpoints(&d.params, &|family| {
+                self.prices.priced(&d.provider, &d.upstream_model, family)
             }),
         );
         if let (Some(batch), Some(adapter)) = (
@@ -1296,5 +1296,82 @@ impl<O: AgentOutbound + 'static> DeploymentProbe for ReachabilityProbe<O> {
                 latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             })
         })
+    }
+}
+
+/// Whether `prices` holds a rate for the metered units a call on `family` bills. A family that
+/// bills no unit of its own (files, batches, threads, passthrough) needs no price.
+pub fn family_priced(prices: &litellm_domain::cost::price::Prices, family: EndpointFamily) -> bool {
+    use litellm_domain::cost::meter::{Feature, InputUnit, Meter, OutputUnit, TokenKind};
+    use litellm_domain::usage::detail::EndpointFamily as F;
+    let any = |meter: fn(&Meter) -> bool| prices.prices_any(meter);
+    match family {
+        F::Chat
+        | F::Messages
+        | F::Responses
+        | F::TextCompletion
+        | F::Embeddings
+        | F::Moderations
+        | F::Rerank
+        | F::Decisions
+        | F::Extraction
+        | F::GenerateContent
+        | F::Interactions
+        | F::Realtime
+        | F::WsResponses
+        | F::RagQuery
+        | F::RagIngest => any(|m| matches!(m, Meter::Input(_) | Meter::Output(_))),
+        F::Images => any(|m| {
+            matches!(
+                m,
+                Meter::Output(OutputUnit::Image(_) | OutputUnit::Pixel)
+                    | Meter::Input(
+                        InputUnit::Image | InputUnit::Pixel | InputUnit::Token(TokenKind::Image)
+                    )
+            )
+        }),
+        F::Audio => any(|m| {
+            matches!(
+                m,
+                Meter::Input(
+                    InputUnit::AudioSecond | InputUnit::Second | InputUnit::Token(TokenKind::Audio)
+                ) | Meter::Output(OutputUnit::AudioSecond | OutputUnit::Token(TokenKind::Audio))
+            )
+        }),
+        F::Video => any(|m| {
+            matches!(
+                m,
+                Meter::Input(InputUnit::VideoSecond { .. })
+                    | Meter::Output(OutputUnit::VideoSecond(_))
+            )
+        }),
+        F::Ocr => any(|m| matches!(m, Meter::Feature(Feature::OcrPage | Feature::OcrCredit))),
+        F::Search | F::VectorStoreSearch => any(|m| {
+            matches!(
+                m,
+                Meter::WebSearch(_) | Meter::Input(InputUnit::Query { .. })
+            )
+        }),
+        F::FineTuning => any(|m| matches!(m, Meter::Feature(Feature::TrainingToken))),
+        F::Sandbox => any(|m| {
+            matches!(
+                m,
+                Meter::Feature(Feature::SandboxSecond | Feature::SandboxSession)
+            )
+        }),
+        F::Provisioned
+        | F::Passthrough
+        | F::A2a
+        | F::Containers
+        | F::Files
+        | F::VectorStores
+        | F::VectorStoreFiles
+        | F::Assistants
+        | F::Threads
+        | F::Evals
+        | F::Skills
+        | F::Batches
+        | F::EvalRuns
+        | F::AssistantRuns => true,
     }
 }
