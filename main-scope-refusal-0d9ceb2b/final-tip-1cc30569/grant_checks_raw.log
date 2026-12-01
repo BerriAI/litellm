@@ -1,0 +1,54 @@
+query-engine ac9d7041ed77bcc8a8dbd2ab6616b39013829574
+source_sha f8d7ea422d124b5b25f1d6eba3c19578c5738ac8 module litellm.proxy.mcp_server.db
+{"timestamp":"2026-12-01T20:29:06.594402Z","level":"INFO","fields":{"message":"Started query engine http server on http://127.0.0.1:39469","ip":"127.0.0.1","port":"39469"},"target":"query_engine::server"}
+20:29:12 - LiteLLM Proxy:ERROR: proxy_server.py:3053 - Packaged UI at /src/litellm/proxy/_experimental/out is invalid or incomplete. UI may not function correctly.
+20:29:12 - LiteLLM Proxy:ERROR: proxy_server.py:3109 - Selected UI path /src/litellm/proxy/_experimental/out is invalid or incomplete. UI may not work correctly.
+== current grant (grant_id + connected_at): seeded -> {'access': 'old-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | decodes as OAuth grant True
+H0 plain refresh                                         -> {'access': 'refreshed-access-1', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | refresh ok True
+H1 refusal read, refresh completes, refusal write        -> {'access': 'refreshed-access-2', 'needs_scopes': ['write:b'], 'has_connected_at': True, 'has_grant_id': True} | refresh ok True | PASS
+H2 refresh in flight, refusal noted, refresh answer      -> {'access': 'refreshed-access-3', 'needs_scopes': ['write:b'], 'has_connected_at': True, 'has_grant_id': True} | refresh ok True | PASS
+H3 refusal read, fresh consent saved, refusal write      -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | PASS
+H4 refresh in flight, fresh consent saved, refresh answer -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | PASS
+H5 two refusals, both read the same row first            -> {'access': 'old-access', 'needs_scopes': ['write:c', 'write:b'], 'has_connected_at': True, 'has_grant_id': True} | PASS
+H6 refusal read, row deleted, refusal write              -> no row | PASS
+H7 refresh in flight, row deleted, refresh answer        -> no row | refresh returned False | PASS
+H8 refusal read, BYOK credential saved, refusal write    -> byok row intact | PASS
+H9 refresh in flight, BYOK credential saved, refresh answer -> byok row intact | refresh returned False | PASS
+I1 grant invalidated, then refusal                       -> {'access': '', 'needs_scopes': ['write:b'], 'has_connected_at': True, 'has_grant_id': True} | invalidated True | visible to callers False | PASS
+I2 refusal read, grant invalidated, refusal write        -> {'access': '', 'needs_scopes': ['write:b'], 'has_connected_at': True, 'has_grant_id': True} | invalidated True | visible to callers False | PASS
+I3 refusal noted, then grant invalidated                 -> {'access': '', 'needs_scopes': ['write:b'], 'has_connected_at': True, 'has_grant_id': True} | invalidated True | PASS
+I4 refresh in flight, grant invalidated, refresh answer  -> {'access': 'refreshed-access-7', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | refresh returned True | FAIL
+I5 refusal noted, invalidated, fresh consent saved       -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | PASS
+== legacy grant (connected_at only, no grant_id): seeded -> {'access': 'old-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': False} | decodes as OAuth grant True
+H0 plain refresh                                         -> {'access': 'refreshed-access-8', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': False} | refresh ok True
+H1 refusal read, refresh completes, refusal write        -> {'access': 'refreshed-access-9', 'needs_scopes': ['write:b'], 'has_connected_at': True, 'has_grant_id': False} | refresh ok True | PASS
+H2 refresh in flight, refusal noted, refresh answer      -> {'access': 'refreshed-access-10', 'needs_scopes': ['write:b'], 'has_connected_at': True, 'has_grant_id': False} | refresh ok True | PASS
+H3 refusal read, fresh consent saved, refusal write      -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | PASS
+H4 refresh in flight, fresh consent saved, refresh answer -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | PASS
+H5 two refusals, both read the same row first            -> {'access': 'old-access', 'needs_scopes': ['write:c', 'write:b'], 'has_connected_at': True, 'has_grant_id': False} | PASS
+H6 refusal read, row deleted, refusal write              -> no row | PASS
+H7 refresh in flight, row deleted, refresh answer        -> no row | refresh returned False | PASS
+H8 refusal read, BYOK credential saved, refusal write    -> byok row intact | PASS
+H9 refresh in flight, BYOK credential saved, refresh answer -> byok row intact | refresh returned False | PASS
+I1 grant invalidated, then refusal                       -> {'access': '', 'needs_scopes': ['write:b'], 'has_connected_at': True, 'has_grant_id': False} | invalidated True | visible to callers False | PASS
+I2 refusal read, grant invalidated, refusal write        -> {'access': '', 'needs_scopes': ['write:b'], 'has_connected_at': True, 'has_grant_id': False} | invalidated True | visible to callers False | PASS
+I3 refusal noted, then grant invalidated                 -> {'access': '', 'needs_scopes': ['write:b'], 'has_connected_at': True, 'has_grant_id': False} | invalidated True | PASS
+I4 refresh in flight, grant invalidated, refresh answer  -> {'access': 'refreshed-access-14', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': False} | refresh returned True | FAIL
+I5 refusal noted, invalidated, fresh consent saved       -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | PASS
+== legacy grant (neither connected_at nor grant_id): seeded -> {'access': 'old-access', 'needs_scopes': None, 'has_connected_at': False, 'has_grant_id': False} | decodes as OAuth grant True
+H0 plain refresh                                         -> {'access': 'refreshed-access-15', 'needs_scopes': None, 'has_connected_at': False, 'has_grant_id': False} | refresh ok True
+H1 refusal read, refresh completes, refusal write        -> {'access': 'refreshed-access-16', 'needs_scopes': ['write:b'], 'has_connected_at': False, 'has_grant_id': False} | refresh ok True | PASS
+H2 refresh in flight, refusal noted, refresh answer      -> {'access': 'refreshed-access-17', 'needs_scopes': ['write:b'], 'has_connected_at': False, 'has_grant_id': False} | refresh ok True | PASS
+H3 refusal read, fresh consent saved, refusal write      -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | PASS
+H4 refresh in flight, fresh consent saved, refresh answer -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | PASS
+H5 two refusals, both read the same row first            -> {'access': 'old-access', 'needs_scopes': ['write:c', 'write:b'], 'has_connected_at': False, 'has_grant_id': False} | PASS
+H6 refusal read, row deleted, refusal write              -> no row | PASS
+H7 refresh in flight, row deleted, refresh answer        -> no row | refresh returned False | PASS
+H8 refusal read, BYOK credential saved, refusal write    -> byok row intact | PASS
+H9 refresh in flight, BYOK credential saved, refresh answer -> byok row intact | refresh returned False | PASS
+I1 grant invalidated, then refusal                       -> {'access': '', 'needs_scopes': ['write:b'], 'has_connected_at': False, 'has_grant_id': False} | invalidated True | visible to callers False | PASS
+I2 refusal read, grant invalidated, refusal write        -> {'access': '', 'needs_scopes': ['write:b'], 'has_connected_at': False, 'has_grant_id': False} | invalidated True | visible to callers False | PASS
+I3 refusal noted, then grant invalidated                 -> {'access': '', 'needs_scopes': ['write:b'], 'has_connected_at': False, 'has_grant_id': False} | invalidated True | PASS
+I4 refresh in flight, grant invalidated, refresh answer  -> {'access': 'refreshed-access-21', 'needs_scopes': None, 'has_connected_at': False, 'has_grant_id': False} | refresh returned True | FAIL
+I5 refusal noted, invalidated, fresh consent saved       -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True, 'has_grant_id': True} | PASS
+cleanup synthetic row present: False

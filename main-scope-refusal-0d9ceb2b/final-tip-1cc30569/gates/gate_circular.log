@@ -1,0 +1,3 @@
+### circular: bash -c cd litellm && python ../tests/documentation_tests/test_circular_imports.py
+No LiteLLM type hints found.
+circular EXIT 0

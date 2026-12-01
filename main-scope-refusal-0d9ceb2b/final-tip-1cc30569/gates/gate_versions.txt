@@ -1,0 +1,8 @@
+ruff 0.15.3
+basedpyright 1.39.7
+based on pyright 1.1.410
+Python 3.12.16
+git version 2.56.0
+1cc305699daf1943c0571288ea87821c3be4c807
+base f8d7ea422d124b5b25f1d6eba3c19578c5738ac8
+f8d7ea422d124b5b25f1d6eba3c19578c5738ac8

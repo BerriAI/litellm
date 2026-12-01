@@ -1,0 +1,26 @@
+Final tip 1cc30569 vs candidate 0d9ceb2b vs baseline f8d7ea42, 2 gateway workers + Redis. Compared: http_status, www_authenticate, content_type, parsed body.
+
+prompts/get                allowed                          status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+prompts/get                refused_403_insufficient_scope   status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+prompts/get                note after refusal: [stored grant: scopes ['offline_access', 'read:a', 'read:b'] | grant_id set True | refresh token True | needs_scopes ['admin:x']]
+prompts/list               allowed                          status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+prompts/list               refused_403_insufficient_scope   status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+prompts/list               note after refusal: [stored grant: scopes ['offline_access', 'read:a', 'read:b'] | grant_id set True | refresh token True | needs_scopes ['admin:x']]
+resources/list             allowed                          status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+resources/list             refused_403_insufficient_scope   status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+resources/list             note after refusal: [stored grant: scopes ['offline_access', 'read:a', 'read:b'] | grant_id set True | refresh token True | needs_scopes ['admin:x']]
+resources/read             allowed                          status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+resources/read             refused_403_insufficient_scope   status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+resources/read             note after refusal: [stored grant: scopes ['offline_access', 'read:a', 'read:b'] | grant_id set True | refresh token True | needs_scopes ['admin:x']]
+resources/templates/list   allowed                          status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+resources/templates/list   refused_403_insufficient_scope   status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+resources/templates/list   note after refusal: [stored grant: scopes ['offline_access', 'read:a', 'read:b'] | grant_id set True | refresh token True | needs_scopes ['admin:x']]
+tools/call                 allowed                          status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+tools/call                 refused_403_insufficient_scope   status 403 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+tools/call                 note after refusal: [stored grant: scopes ['offline_access', 'read:a', 'read:b'] | grant_id set True | refresh token True | needs_scopes ['admin:x']]
+tools/list                 allowed                          status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+tools/list                 refused_403_insufficient_scope   status 200 | vs 0d9ceb2b IDENTICAL | vs baseline IDENTICAL
+tools/list                 note after refusal: [stored grant: scopes ['offline_access', 'read:a', 'read:b'] | grant_id set True | refresh token True | needs_scopes ['admin:x']]
+
+14 response pairs: 0 different from 0d9ceb2b, 0 different from baseline
+needs_scopes after refusal is ['admin:x'] for all 7 operations on both tips, None after the allowed call: True

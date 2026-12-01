@@ -9,6 +9,8 @@ Verification evidence only. Nothing here changes product code. The candidate is 
 
 `git merge-base` of the two is the baseline. The diff touches `litellm/proxy/mcp_server/db.py` (9 lines), `litellm/proxy/mcp_server/mcp_server_manager.py` (30 lines) and their two mapped test files. No Rust or Cargo input changes, so the same Rust bridge artifact serves both sides.
 
+A later test-only commit, `1cc30569`, is covered in `final-tip-1cc30569/README.md`. Everything else in this file was run at `0d9ceb2b`.
+
 ## Setup
 
 - Rust bridge: CI artifact `rust-bridge-46722829835-1` (id 15526529988) from workflow run 46722829835, whose head SHA is the baseline. 102198826 bytes, sha256 `6af36597668ca507c0ab1d629d68071e7b5a824529da67f5aa37c9b38a4556b0`, matched after download. No local Rust build.

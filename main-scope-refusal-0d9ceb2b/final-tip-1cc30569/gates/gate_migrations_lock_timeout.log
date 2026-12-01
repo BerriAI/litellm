@@ -1,0 +1,3 @@
+### migrations_lock_timeout: python ./tests/code_coverage_tests/check_migrations_lock_timeout.py
+All new migrations start with SET LOCAL lock_timeout.
+migrations_lock_timeout EXIT 0

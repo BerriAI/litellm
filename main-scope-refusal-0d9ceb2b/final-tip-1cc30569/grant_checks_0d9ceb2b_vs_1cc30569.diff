@@ -1,0 +1,4 @@
+36c36
+< H5 two refusals, both read the same row first            -> {'access': 'old-access', 'needs_scopes': ['write:b', 'write:c'], 'has_connected_at': False, 'has_grant_id': False} | PASS
+---
+> H5 two refusals, both read the same row first            -> {'access': 'old-access', 'needs_scopes': ['write:c', 'write:b'], 'has_connected_at': False, 'has_grant_id': False} | PASS
