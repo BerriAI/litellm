@@ -29,8 +29,11 @@ from litellm.types.integrations.argilla import (
 )
 from litellm.types.logged_response import (
     LoggedChatResponse,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
     LoggedItemsResponse,
     LoggedOtherResponse,
+    LoggedRerankResponse,
     LoggedTextResponse,
     parse_logged_response,
 )
@@ -168,6 +171,8 @@ class ArgillaLogger(CustomBatchLogger):
             case LoggedTextResponse(text=text):
                 return text
             case LoggedOtherResponse(extra=extra) if "choices" not in extra:
+                return ""
+            case LoggedEmbeddingResponse() | LoggedImageResponse() | LoggedRerankResponse():
                 return ""
             case LoggedChatResponse(choices=(first_choice, *_)) if "message" not in first_choice.extra:
                 return first_choice.message.get("content", "") if first_choice.message is not None else ""

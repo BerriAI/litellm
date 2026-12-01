@@ -20,8 +20,11 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.types.logged_response import (
     LoggedChatResponse,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
     LoggedItemsResponse,
     LoggedOtherResponse,
+    LoggedRerankResponse,
     LoggedTextResponse,
     parse_logged_response,
 )
@@ -37,7 +40,16 @@ def _first_message(response: object) -> object:
     match parse_logged_response(response):
         case LoggedChatResponse(choices=(first_choice, *_)):
             return first_choice.message if first_choice.message is not None else first_choice.extra["message"]
-        case LoggedChatResponse() | LoggedTextResponse() | LoggedItemsResponse() | LoggedOtherResponse() | None:
+        case (
+            LoggedChatResponse()
+            | LoggedEmbeddingResponse()
+            | LoggedImageResponse()
+            | LoggedRerankResponse()
+            | LoggedTextResponse()
+            | LoggedItemsResponse()
+            | LoggedOtherResponse()
+            | None
+        ):
             return None
 
 
