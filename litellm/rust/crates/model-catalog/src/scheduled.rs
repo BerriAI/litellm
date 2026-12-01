@@ -28,9 +28,13 @@ pub(crate) fn is_price_key(key: &str) -> bool {
     PRICE_BLOCKS.contains(&key) || FlatKey::parse(key).is_some()
 }
 
-/// A flat price is `null` or what the row's own key of that name reads as a price
-fn is_price(key: &str, value: &Value) -> bool {
-    PRICE_BLOCKS.contains(&key) || value.is_null() || UnitPrice::deserialize(value).is_ok()
+/// The value a scheduled key writes on the row: a block or `null` as written, and a flat price as the number the
+/// row's own key of that name reads, so a numeric string never reaches a calculator. Anything else is no price
+fn price(key: &str, value: &Value) -> Option<Value> {
+    if PRICE_BLOCKS.contains(&key) || value.is_null() {
+        return Some(value.clone());
+    }
+    Some(UnitPrice::deserialize(value).ok()?.get().into())
 }
 
 /// A calendar date with no hour is midnight UTC. Anything else needs its own UTC offset
@@ -58,8 +62,8 @@ pub fn changes_at(scheduled: &Value, at: Timestamp) -> Fields {
     due.sort_by_key(|(from, _)| *from);
     due.into_iter()
         .flat_map(|(_, entry)| entry)
-        .filter(|(key, value)| is_price_key(key) && is_price(key, value))
-        .map(|(key, value)| (key.clone(), value.clone()))
+        .filter(|(key, _)| is_price_key(key))
+        .filter_map(|(key, value)| Some((key.clone(), price(key, value)?)))
         .collect()
 }
 
@@ -361,14 +365,14 @@ mod tests {
     }
 
     #[rstest]
-    fn a_scheduled_price_written_as_a_numeric_string_replaces_the_price_before_it() {
+    fn a_scheduled_price_written_as_a_numeric_string_is_applied_as_a_number() {
         let scheduled = json!([{"effective_at": "2027-01-01", "input_cost_per_token": "0.000002"}]);
 
         let changes = changes_at(&scheduled, at("2027-01-02T00:00:00Z"));
 
         assert_eq!(
             Value::Object(changes),
-            json!({"input_cost_per_token": "0.000002"})
+            json!({"input_cost_per_token": 2e-6})
         );
     }
 }
