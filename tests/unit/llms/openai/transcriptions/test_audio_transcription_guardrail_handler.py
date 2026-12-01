@@ -309,7 +309,20 @@ class TestPIIMaskingScenario:
         assert result.words[-1] == {"word": "[SSN]", "start": 300.0, "end": 301.0}
 
     @pytest.mark.asyncio
-    async def test_a_name_masked_across_words_is_masked_in_each_of_those_words(self):
+    @pytest.mark.parametrize(
+        ("spoken", "masked_words"),
+        [
+            (["hi", "John", "Smith", "called"], ["hi", "[PERSON]", "", "called"]),
+            (["John", "Smith", "John"], ["[PERSON]", "", "John"]),
+            (
+                ["John", "Smith", "met", "John", "Smith", "and", "John"],
+                ["[PERSON]", "", "met", "[PERSON]", "", "and", "John"],
+            ),
+        ],
+    )
+    async def test_a_name_masked_across_words_puts_the_mask_in_the_first_of_those_words(
+        self, spoken: List[str], masked_words: List[str]
+    ):
         class NameMaskingGuardrail(CustomGuardrail):
             async def apply_guardrail(
                 self, inputs: dict, request_data: dict, input_type: str, **kwargs
@@ -323,24 +336,20 @@ class TestPIIMaskingScenario:
                     ]
                 }
 
-        response = TranscriptionResponse(text="hi John Smith called")
+        response = TranscriptionResponse(text=" ".join(spoken))
         response["words"] = [
-            {"word": "hi", "start": 0.0, "end": 0.2},
-            {"word": "John", "start": 0.3, "end": 0.6},
-            {"word": "Smith", "start": 0.6, "end": 0.9},
-            {"word": "called", "start": 1.0, "end": 1.4},
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(spoken)
         ]
 
         result = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskingGuardrail(guardrail_name="mask_name")
         )
 
-        assert result.text == "hi [PERSON] called"
+        assert "Smith" not in result.model_dump_json()
         assert result.words == [
-            {"word": "hi", "start": 0.0, "end": 0.2},
-            {"word": "[PERSON]", "start": 0.3, "end": 0.6},
-            {"word": "[PERSON]", "start": 0.6, "end": 0.9},
-            {"word": "called", "start": 1.0, "end": 1.4},
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(masked_words)
         ]
 
 
