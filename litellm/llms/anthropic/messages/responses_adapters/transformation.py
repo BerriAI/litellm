@@ -474,6 +474,14 @@ class ToolSearchReplay:
         }
 
 
+def _default_request_effort(deployment_effort: str | None) -> str | None:
+    return (
+        ANTHROPIC_DEFAULT_EFFORT
+        if deployment_effort is None
+        else requested_reasoning_effort_or(None, deployment_effort)
+    )
+
+
 class LiteLLMAnthropicToResponsesAPIAdapter:
     """
     Converts Anthropic /v1/messages requests to OpenAI Responses API format and
@@ -1089,7 +1097,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
     ) -> object:
         match thinking.get("type"):
             case "adaptive":
-                return configured_effort or default_effort or ANTHROPIC_DEFAULT_EFFORT
+                return configured_effort or _default_request_effort(default_effort)
             case "enabled":
                 return requested_reasoning_effort_or(
                     reasoning_effort_from_thinking(thinking, model=model, drop_params=drop_params), configured_effort
@@ -1098,7 +1106,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 return REASONING_EFFORT_OFF
             case "between_tools":
                 return (
-                    (configured_effort or default_effort or ANTHROPIC_DEFAULT_EFFORT)
+                    (configured_effort or _default_request_effort(default_effort))
                     if between_tool_calls
                     else REASONING_EFFORT_OFF
                 )
