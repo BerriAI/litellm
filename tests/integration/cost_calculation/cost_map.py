@@ -2028,6 +2028,25 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
         "output_cost_per_token_above_272k_tokens": 2.025e-05,
         "cache_read_input_token_cost_above_272k_tokens": 2.7e-07,
     },
+    "azure/gpt-6.1-terra": {
+        "cache_read_input_token_cost": 9.5e-08,
+        "cache_creation_input_token_cost": 2.375e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 4.75e-06,
+        "input_cost_per_token": 1.9e-06,
+        "litellm_provider": "azure",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 9.5e-06,
+        "supports_function_calling": True,
+        "supports_none_reasoning_effort": False,
+        "supports_reasoning": True,
+        "supports_prompt_caching": True,
+        "supported_endpoints": ["/v1/chat/completions", "/v1/responses"],
+        "input_cost_per_token_above_272k_tokens": 3.8e-06,
+        "output_cost_per_token_above_272k_tokens": 1.425e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 1.9e-07,
+    },
 }
 
 FALLBACK_GENERALIZATIONS: Final[dict[str, JsonValue]] = {
