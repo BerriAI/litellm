@@ -16100,6 +16100,8 @@
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
         "opencode": "开源终端编程智能体",
+        "antigravity": "Google 的智能体开发平台",
+        "geminiCli": "Google 的终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",
         "hermes": "开源智能体",
@@ -17512,6 +17514,20 @@
         "allowAccess": "允许访问"
       },
       "empty": "无可用权限"
+    },
+    "aiToolBudgets": {
+      "title": "按 AI 工具设置预算",
+      "description": "为每个工具设置美元限额。支出按客户端发送的 User-Agent 统计，不会重置。",
+      "spend": "支出",
+      "limit": "限额（美元）",
+      "limitFor": "{{tool}} 的限额（美元）",
+      "unlimited": "无限额",
+      "save": "保存",
+      "saveFor": "保存 {{tool}} 的限额",
+      "saved": "已保存 AI 工具预算",
+      "other": "其他已观测到的用户代理",
+      "loadError": "无法加载 AI 工具预算。",
+      "loading": "正在加载 AI 工具预算…"
     },
     "memberTab": {
       "budgetSource": {

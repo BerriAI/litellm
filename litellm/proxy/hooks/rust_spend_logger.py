@@ -37,6 +37,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _batch_accounting_for,  # pyright: ignore[reportPrivateUsage]  # the cost callback's batch costing outcome
 )
 from litellm.proxy.hooks.search_free_tier import record_freed_cost
+from litellm.proxy.spend_tracking.ai_tool_budget import record_ai_tool_spend
 from litellm.proxy.spend_tracking.customer_cost_margin import apply_callback_customer_cost_margin
 from litellm.proxy.spend_tracking.rust_spend_counters import (
     _CounterHost,  # pyright: ignore[reportPrivateUsage]  # the counter step's host, which the callback's host delegates to
@@ -265,20 +266,23 @@ class SpendLogHost:
         )
 
     def after_charge(self, request: Mapping[str, object]) -> None:
-        from litellm.proxy.proxy_server import proxy_logging_obj, update_cache
+        from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, update_cache
 
         token: Final = _text(request.get("token"))
         end_user_id: Final = _text(request.get("end_user_id"))
         response_cost: Final = _cost(request.get("response_cost"))
+        user_id: Final = _text(request.get("user_id"))
+        team_id: Final = _text(request.get("team_id"))
         tags: Final = request.get("tags")
         max_budget: Final = request.get("end_user_max_budget")
+        _spawn(record_ai_tool_spend(prisma_client, team_id, user_id, response_cost, _row_kwargs(0)), "AI tool spend")
         _spawn(
             update_cache(
                 token=token,
-                user_id=_text(request.get("user_id")),
+                user_id=user_id,
                 end_user_id=end_user_id,
                 response_cost=response_cost,
-                team_id=_text(request.get("team_id")),
+                team_id=team_id,
                 parent_otel_span=get_parent_otel_span_from_kwargs(dict(_row_kwargs(0))),
                 tags=None if tags is None else list(_texts(tags)),
             ),

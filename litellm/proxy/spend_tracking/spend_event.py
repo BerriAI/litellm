@@ -26,6 +26,7 @@ import litellm
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.spend_log_tool_index import logged_full_tool_names, response_tool_call_names
+from litellm.proxy.spend_tracking.ai_tool_budget import request_ai_tool_id
 from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
@@ -50,6 +51,7 @@ _NoLogParam: Final = TypedDict("_NoLogParam", {"no-log": ReadOnly[bool | None]},
 
 
 class _LitellmParams(_NoLogParam, total=False):
+    ai_tool_id: ReadOnly[str | None]
     api_base: ReadOnly[str | None]
     custom_llm_provider: ReadOnly[str | None]
     litellm_call_id: ReadOnly[str | None]
@@ -281,6 +283,7 @@ def _litellm_params_for_event(
         None,
     )
     projected: Final[_LitellmParams] = {
+        "ai_tool_id": request_ai_tool_id(litellm_params.get("proxy_server_request")),
         "api_base": litellm_params.get("api_base"),
         "custom_llm_provider": litellm_params.get("custom_llm_provider"),
         "litellm_call_id": litellm_params.get("litellm_call_id"),

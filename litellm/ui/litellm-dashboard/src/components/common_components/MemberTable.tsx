@@ -43,6 +43,7 @@ export interface MemberTableProps {
   extraColumns?: MemberTableColumn[];
   showDeleteForMember?: (member: Member) => boolean;
   onResetSpend?: (member: Member) => void;
+  extraActions?: (member: Member) => React.ReactNode;
   resetSpendDisabledReason?: (member: Member) => string | null;
   emptyText?: string;
 }
@@ -99,6 +100,7 @@ interface MemberColumnDeps {
   extraColumns: MemberTableColumn[];
   showDeleteForMember?: (member: Member) => boolean;
   onResetSpend?: (member: Member) => void;
+  extraActions?: (member: Member) => React.ReactNode;
   resetSpendDisabledReason?: (member: Member) => string | null;
 }
 
@@ -136,6 +138,7 @@ const buildColumns = ({
   extraColumns,
   showDeleteForMember,
   onResetSpend,
+  extraActions,
   resetSpendDisabledReason,
 }: MemberColumnDeps): ColumnDef<Member>[] => [
   {
@@ -192,13 +195,14 @@ const buildColumns = ({
   {
     id: "actions",
     header: t("memberTable.columns.actions"),
-    size: ACTIONS_COLUMN_WIDTH,
+    size: ACTIONS_COLUMN_WIDTH + (extraActions ? 136 : 0),
     enableSorting: false,
     enableGlobalFilter: false,
     meta: { pinned: "right" },
     cell: ({ row }) =>
       canEdit ? (
         <span className="inline-flex items-center gap-2">
+          {extraActions?.(row.original)}
           <TableIconActionButton
             variant="Edit"
             tooltipText={t("memberTable.actions.edit")}
@@ -235,6 +239,7 @@ export default function MemberTable({
   extraColumns = [],
   showDeleteForMember,
   onResetSpend,
+  extraActions,
   resetSpendDisabledReason,
   emptyText,
 }: MemberTableProps) {
@@ -267,6 +272,7 @@ export default function MemberTable({
     extraColumns,
     showDeleteForMember,
     onResetSpend,
+    extraActions,
     resetSpendDisabledReason,
   };
   const columns = buildColumns(columnDeps);

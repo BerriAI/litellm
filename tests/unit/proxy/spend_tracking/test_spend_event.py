@@ -126,6 +126,21 @@ def test_event_carries_bodies_when_spend_logs_store_them():
     assert decoded["litellm_params"]["proxy_server_request"]["body"]["messages"][0]["content"] == _BIG_PROMPT
 
 
+def test_compact_spend_event_retains_the_budget_bucket_without_retaining_request_headers():
+    kwargs = _success_kwargs()
+    kwargs["litellm_params"]["proxy_server_request"]["headers"] = {
+        "user-agent": "claude-code/2.1",
+        "authorization": "example-header-value",
+    }
+    line = _build(kwargs, _response())
+    event = decode_spend_event(line)
+    assert not isinstance(event, SpendEventDecodeError)
+    params = spend_event_callback_args(event).kwargs["litellm_params"]
+    assert params.get("ai_tool_id") == "claude-code"
+    assert params.get("proxy_server_request") is None
+    assert b"example-header-value" not in line
+
+
 def test_round_trip_preserves_identity_usage_reservation_and_tools():
     line: Final = _build(_success_kwargs(), _response(tool_name="get_weather"))
     event: Final = decode_spend_event(line)

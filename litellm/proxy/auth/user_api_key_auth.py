@@ -192,6 +192,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.spend_tracking.ai_tool_budget import AIToolBudgetStore
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
     carry_team_and_user_budget_state,
@@ -2951,6 +2952,12 @@ async def run_centralized_common_checks(
                 project_object if isinstance(project_object, LiteLLM_ProjectTableCachedObj) else None
             )
             if not route_skips_budget_checks(route=route):
+                if prisma_client is not None and RouteChecks.runs_inference_checks(route):
+                    await AIToolBudgetStore(prisma_client).check(
+                        user_api_key_auth_obj.team_id,
+                        user_api_key_auth_obj.user_id,
+                        safe_get_request_headers(request).get("user-agent"),
+                    )
                 await _check_team_member_model_budget_with_fallback(
                     valid_token=user_api_key_auth_obj,
                     model_max_budget_limiter=model_max_budget_limiter,

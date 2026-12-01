@@ -1017,7 +1017,18 @@ model LiteLLM_TeamMembership {
   total_spend Float @default(0.0)
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
+  ai_tool_spend LiteLLM_TeamMemberAIToolSpend[]
   @@id([user_id, team_id])
+}
+
+model LiteLLM_TeamMemberAIToolSpend {
+  team_id    String
+  user_id    String
+  tool_id    String
+  spend      Float @default(0)
+  max_budget Float?
+  membership LiteLLM_TeamMembership @relation(fields: [user_id, team_id], references: [user_id, team_id], onDelete: Cascade)
+  @@id([team_id, user_id, tool_id])
 }
 
 model LiteLLM_OrganizationMembership {

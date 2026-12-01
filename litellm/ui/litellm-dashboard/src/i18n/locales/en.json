@@ -16185,6 +16185,8 @@
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
         "opencode": "Open-source terminal coding agent",
+        "antigravity": "Google's agentic development platform",
+        "geminiCli": "Google's terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
         "hermes": "Open-source agent",
@@ -17597,6 +17599,20 @@
         "allowAccess": "Allow Access"
       },
       "empty": "No permissions available"
+    },
+    "aiToolBudgets": {
+      "title": "Budget by AI tools",
+      "description": "Set a USD limit for each tool. Spend is tracked by the User-Agent sent by the client and does not reset.",
+      "spend": "Spend",
+      "limit": "Limit (USD)",
+      "limitFor": "{{tool}} limit (USD)",
+      "unlimited": "No limit",
+      "save": "Save",
+      "saveFor": "Save {{tool}} limit",
+      "saved": "AI tool budget saved",
+      "other": "Other observed user agents",
+      "loadError": "Could not load AI tool budgets.",
+      "loading": "Loading AI tool budgets…"
     },
     "memberTab": {
       "rolledOver": "${{amount}} carried over",

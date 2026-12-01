@@ -20,6 +20,7 @@ import { CircleHelp } from "lucide-react";
 import { useMemo, useState, type ComponentProps } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { TeamData, TeamMemberBudgetSource, TeamMembership } from "./TeamInfo";
+import { MemberAIToolBudgets } from "./MemberAIToolBudgets";
 
 const BUDGET_SOURCE_LABEL_KEYS: Record<Exclude<TeamMemberBudgetSource, "none">, ParseKeys> = {
   team_default: "teams.memberTab.budgetSource.teamDefault",
@@ -76,6 +77,7 @@ export default function TeamMemberTab({
   const { t } = useTranslation();
   const [memberToResetSpend, setMemberToResetSpend] = useState<Member | null>(null);
   const [memberToResetBudget, setMemberToResetBudget] = useState<Member | null>(null);
+  const [toolBudgetMember, setToolBudgetMember] = useState<Member | null>(null);
   const { mutate: resetMemberSpend, isPending: isResettingSpend } = useResetTeamMemberSpend();
   const { mutate: resetMemberBudget, isPending: isResettingBudget } = useResetTeamMemberBudget();
   const teamDefaultBudget = teamData.team_info.team_member_budget_table?.max_budget ?? null;
@@ -371,8 +373,21 @@ export default function TeamMemberTab({
           isProxyAdmin || (canEditTeam && !isUserTeamAdmin) || (isUserTeamAdmin && !disableTeamAdminDeleteTeamUser)
         }
         onResetSpend={setMemberToResetSpend}
+        extraActions={(record) => record.user_id && (
+          <Button variant="outline" size="sm" onClick={() => setToolBudgetMember(record)}>
+            {t("teams.aiToolBudgets.title")}
+          </Button>
+        )}
         resetSpendDisabledReason={resetSpendDisabledReason}
       />
+      {toolBudgetMember?.user_id && (
+        <MemberAIToolBudgets
+          teamId={teamData.team_id}
+          userId={toolBudgetMember.user_id}
+          memberName={toolBudgetMember.user_email || toolBudgetMember.user_id}
+          onClose={() => setToolBudgetMember(null)}
+        />
+      )}
       <Dialog open={memberToResetSpend !== null} onOpenChange={(open) => !open && setMemberToResetSpend(null)}>
         <DialogContent>
           <DialogHeader>
