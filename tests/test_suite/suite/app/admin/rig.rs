@@ -132,7 +132,7 @@ pub(super) async fn rig(case: &str) -> Rig {
         UlidGen,
         Arc::new(GateCounters::default()),
     );
-    let settings = SettingsAdmin::new(PgSettingsRepo::new(&pools), UlidGen, gate, 365);
+    let settings = SettingsAdmin::new(PgSettingsRepo::new(&pools), UlidGen, gate, 365, Default::default());
     Rig {
         _db: db,
         pool,
