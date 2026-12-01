@@ -240,7 +240,7 @@ impl CohereAdapter {
         let entry = self
             .deps
             .prices
-            .model(price, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model)
             .ok_or(fail("cost", "price_missing"))?;
         let inputs = bound_inputs(body);
         let mut usage = Usage {

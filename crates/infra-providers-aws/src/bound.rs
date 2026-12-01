@@ -96,7 +96,7 @@ impl CostBoundProvider for BedrockAdapter {
         let entry = self
             .deps
             .prices
-            .model(price, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model)
             .ok_or(fail("cost", "price_missing"))?;
         let caps = &entry.capabilities;
         let claude = is_claude(d);
@@ -159,7 +159,7 @@ impl BedrockAdapter {
         let entry = self
             .deps
             .prices
-            .model(price, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model)
             .ok_or(fail("cost", "price_missing"))?;
         let prices = &entry.lowered.prices;
         let usage = match body {

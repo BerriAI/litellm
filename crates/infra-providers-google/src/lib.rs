@@ -611,7 +611,7 @@ pub(crate) fn bound(
     let model = upstream_model_of(d.row, d.captured_model);
     let entry = deps
         .prices
-        .model(price, provider, &model)
+        .model_for(price, d.row, provider, &model)
         .ok_or(fail("cost", "price_missing"))?;
     let (input, output) = token_bounds(deps, rules, req, &entry.capabilities)?;
     let inputs = BoundInputs {
@@ -643,7 +643,7 @@ pub(crate) fn media_bound(
     let model = upstream_model_of(d.row, d.captured_model);
     let entry = deps
         .prices
-        .model(price, provider, &model)
+        .model_for(price, d.row, provider, &model)
         .ok_or(fail("cost", "price_missing"))?;
     let prices = &entry.lowered.prices;
     let usage = match body {
