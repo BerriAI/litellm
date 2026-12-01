@@ -15,6 +15,7 @@ import { modelSpecs } from './specs/models';
 import { platformSpecs } from './specs/platform';
 import { tenancySpecs } from './specs/tenancy';
 import { topSpecs } from './specs/top';
+import { usageSpecs } from './specs/usage';
 
 /** Every page made of declared functions, by page id. */
 export const specs: Readonly<Record<string, PageSpec>> = {
@@ -24,6 +25,7 @@ export const specs: Readonly<Record<string, PageSpec>> = {
   ...integrationSpecs,
   ...platformSpecs,
   ...modelSpecs,
+  ...usageSpecs,
 };
 
 const components: Readonly<Record<string, () => ReactElement>> = {

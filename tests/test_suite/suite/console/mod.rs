@@ -12,6 +12,7 @@ mod pages_platform;
 mod pages_shell;
 mod pages_tenancy;
 mod pages_top;
+mod pages_usage;
 mod serving;
 mod supply_chain;
 
