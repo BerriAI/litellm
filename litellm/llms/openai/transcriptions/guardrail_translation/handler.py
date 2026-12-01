@@ -5,8 +5,11 @@ This module provides guardrail translation support for OpenAI's audio transcript
 The handler processes the output transcribed text (input is audio, so no text to guardrail).
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from itertools import chain
 from typing import TYPE_CHECKING, Final
+
+from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
@@ -17,6 +20,54 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.utils import TranscriptionResponse
+
+
+_TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_ENTRY_TEXT_KEYS: Final = (("segments", "text"), ("words", "word"))
+
+
+def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
+    try:
+        return _TRANSCRIPT_ENTRIES.validate_python(getattr(response, field, None) or ())
+    except ValidationError:
+        return ()
+
+
+def _field_texts(response: "TranscriptionResponse", field: str, key: str) -> Iterator[str]:
+    return (text for entry in _transcript_entries(response, field) if isinstance(text := entry.get(key), str))
+
+
+def _entry_texts(response: "TranscriptionResponse") -> Iterator[str]:
+    return chain.from_iterable(_field_texts(response, field, key) for field, key in _ENTRY_TEXT_KEYS)
+
+
+def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
+    polished: Final = getattr(response, "polished_text", None)
+    return (polished,) if isinstance(polished, str) else ()
+
+
+def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Iterator[str]) -> Mapping[str, object]:
+    original: Final = entry.get(key)
+    return {**entry, key: next(guardrailed, original)} if isinstance(original, str) else entry
+
+
+def _guardrailed_entries(
+    response: "TranscriptionResponse", field: str, key: str, guardrailed: Iterator[str]
+) -> tuple[tuple[str, object], ...]:
+    entries: Final = _transcript_entries(response, field)
+    return ((field, [_guardrailed_entry(entry, key, guardrailed) for entry in entries]),) if entries else ()
+
+
+def _guardrailed_fields(
+    response: "TranscriptionResponse", original_text: str, guardrailed: Iterator[str]
+) -> tuple[tuple[str, object], ...]:
+    polished: Final = _polished_text(response)
+    text: Final = (("text", next(guardrailed, original_text)),)
+    polished_field: Final = (("polished_text", next(guardrailed, polished[0])),) if polished else ()
+    entry_fields: Final = tuple(
+        chain.from_iterable(_guardrailed_entries(response, field, key, guardrailed) for field, key in _ENTRY_TEXT_KEYS)
+    )
+    return (*text, *polished_field, *entry_fields)
 
 
 class OpenAIAudioTranscriptionHandler(BaseTranslation):
@@ -94,7 +145,9 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 if user_metadata:
                     request_data["litellm_metadata"] = user_metadata
 
-            inputs: Final = GenericGuardrailAPIInputs(texts=[original_text])
+            inputs: Final = GenericGuardrailAPIInputs(
+                texts=[original_text, *_polished_text(response), *_entry_texts(response)]
+            )
             # Include model information from the response if available
             if hasattr(response, "model") and response.model:
                 inputs["model"] = response.model
@@ -105,7 +158,8 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 logging_obj=litellm_logging_obj,
             )
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-            response.text = guardrailed_texts[0] if guardrailed_texts else original_text
+            for field, value in _guardrailed_fields(response, original_text, iter(guardrailed_texts)):
+                response[field] = value
 
             verbose_proxy_logger.debug(
                 "OpenAI Audio Transcription: Applied guardrail to transcribed text. "

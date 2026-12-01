@@ -229,6 +229,49 @@ class TestPIIMaskingScenario:
         assert "[EMAIL_REDACTED]" in result.text
 
 
+    @pytest.mark.asyncio
+    async def test_pii_is_masked_in_every_copy_of_the_transcript(self):
+        class SSNMaskingGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                import re
+
+                return {
+                    "texts": [
+                        re.sub(r"\d{3}-\d{2}-\d{4}", "[SSN]", text)
+                        for text in inputs.get("texts", [])
+                    ]
+                }
+
+        response = TranscriptionResponse(
+            text="my ssn is 123-45-6789",
+            polished_text="My SSN is 123-45-6789.",
+            segments=[
+                {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is 123-45-6789"}
+            ],
+            words=[
+                {"word": "ssn", "start": 0.2, "end": 0.6},
+                {"word": "123-45-6789", "start": 0.9, "end": 2.0},
+            ],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, SSNMaskingGuardrail(guardrail_name="mask_ssn")
+        )
+
+        assert "123-45-6789" not in result.model_dump_json()
+        assert result.text == "my ssn is [SSN]"
+        assert result.polished_text == "My SSN is [SSN]."
+        assert result.segments == [
+            {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is [SSN]"}
+        ]
+        assert result.words == [
+            {"word": "ssn", "start": 0.2, "end": 0.6},
+            {"word": "[SSN]", "start": 0.9, "end": 2.0},
+        ]
+
+
 class TestContentModerationScenario:
     """Test real-world scenario: Content moderation on transcriptions"""
 
