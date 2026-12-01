@@ -1,0 +1,11 @@
+ruff_format EXIT 0
+mcp_boundary EXIT 0
+ruff_litellm EXIT 0
+ruff_tests EXIT 0
+ruff_strict EXIT 0
+type_discipline EXIT 0
+test_quality EXIT 0
+circular EXIT 0
+openapi EXIT 1
+type_check EXIT 1
+ALLDONE

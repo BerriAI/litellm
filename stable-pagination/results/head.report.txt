@@ -1,0 +1,6 @@
+Name                                       Stmts   Miss Branch BrPart  Cover
+----------------------------------------------------------------------------
+litellm/proxy/mcp_server/catalog.py          629    186    146     21    68%
+litellm/proxy/mcp_server/state_tokens.py      65      0     20      0   100%
+----------------------------------------------------------------------------
+TOTAL                                        694    186    166     21    71%
