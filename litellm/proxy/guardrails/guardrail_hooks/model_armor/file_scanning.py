@@ -115,9 +115,10 @@ def plan_file_scans(messages: Sequence[AllMessageValues]) -> FileScanPlan:
     return _plan_file_blocks(chain.from_iterable(_content_blocks(message) for message in messages))
 
 
-def plan_responses_file_scans(items: Sequence[object]) -> FileScanPlan:
-    """Classify file parts in Responses input using the Chat Completions file policy."""
-    return _plan_file_blocks(chain.from_iterable(_responses_item_file_blocks(item) for item in items))
+def plan_responses_file_scans(items: Sequence[object]) -> FileScanPlan | None:
+    """Classify Responses file parts, or return None when none were supplied."""
+    blocks: Final = tuple(chain.from_iterable(_responses_item_file_blocks(item) for item in items))
+    return _plan_file_blocks(blocks) if blocks else None
 
 
 def _responses_item_file_blocks(item: object) -> Iterable[object]:

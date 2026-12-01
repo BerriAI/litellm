@@ -881,16 +881,18 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if not is_responses and not messages:
             verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
             return data
-        await self._scan_request_files(
-            messages=messages or (),
-            data=data,
-            responses_plan=plan_responses_file_scans(responses_items) if is_responses else None,
-        )
         responses_text: Final = (
             responses_input if isinstance(responses_input, str) else "\n".join(text for _, _, text in targets)
         )
         use_responses_text: Final = is_responses and bool(responses_text.strip())
         use_messages: Final = not use_responses_text and (not is_responses or isinstance(messages, list))
+        responses_plan: Final = plan_responses_file_scans(responses_items) if is_responses else None
+        await self._scan_request_files(
+            messages=messages if use_messages and responses_plan is None and messages else (),
+            data=data,
+            responses_plan=responses_plan,
+        )
+
         messages_text: Final = get_last_user_message(messages) if use_messages and messages else None
         content: Final = responses_text if use_responses_text else messages_text
         if not content:
