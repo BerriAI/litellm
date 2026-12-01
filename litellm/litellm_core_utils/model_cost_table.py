@@ -193,8 +193,8 @@ class VersionCached(Generic[P, R]):
     __slots__ = ("_call", "cache_clear", "cache_info")
 
     def __init__(self, function: Callable[P, R | FailedLookup[R]]) -> None:
-        lasting: Final = OrderedDict[Hashable, _Kept[R]]()  # mutable-ok: the cache itself, changed under ``lock``
-        failures: Final = OrderedDict[Hashable, _Failure[R]]()  # mutable-ok: the cache itself, changed under ``lock``
+        lasting: Final = OrderedDict[Hashable, _Kept[R]]()
+        failures: Final = OrderedDict[Hashable, _Failure[R]]()
         counts: Final = _Hits()
         lock: Final = threading.Lock()
 
