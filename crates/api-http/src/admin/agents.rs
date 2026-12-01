@@ -194,12 +194,14 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct AgentBody {
+pub(crate) struct AgentBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org_id: Option<OrgId>,
     name: String,
+    #[schema(value_type = Object)]
     card: Value,
     #[serde(default)]
     card_version: Option<String>,
@@ -207,24 +209,28 @@ struct AgentBody {
     #[serde(default)]
     backend_url: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<CredentialId>>,
     #[serde(default)]
     static_headers: BTreeMap<String, String>,
     #[serde(default)]
     passthrough_headers: Vec<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     kill_switch: Option<Value>,
     #[serde(default = "yes")]
     enabled: bool,
     #[serde(default)]
     execution_mode: Option<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     price: Option<AgentPrice>,
     #[serde(default)]
     require_trace_id: bool,
     #[serde(default)]
     guardrails: Vec<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     limit_policy: Option<Value>,
 }
 
@@ -442,15 +448,17 @@ async fn kill_switch<Au: AdminAuthority, S: AgentFlows>(
     Ok(json_reply(status, &fired_json(id, &fired)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct DiscoverBody {
+pub(crate) struct DiscoverBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
     url: String,
     #[serde(default)]
     discovery_mode: Option<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     params: Option<Map<String, Value>>,
     #[serde(default)]
     allow_private_network: bool,
@@ -577,4 +585,69 @@ async fn revoke<Au: AdminAuthority, S: AgentFlows>(
     let grant_id: GrantId = path_id(&grant_id)?;
     st.service.revoke_grant(&caller.actor, id, grant_id).await?;
     Ok(no_content())
+}
+
+/// A kill switch as shown: header, query and body values are masked and a credential is only
+/// reported as set.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AgentKillSwitchView {
+    pub url: Option<String>,
+    pub method: String,
+    pub headers: BTreeMap<String, String>,
+    pub query_params: BTreeMap<String, String>,
+    #[schema(value_type = Option<Object>)]
+    pub body: Option<Value>,
+    #[schema(value_type = Option<Object>)]
+    pub auth: Option<Value>,
+    pub has_credential: bool,
+    pub disable_on_fire: bool,
+}
+
+/// An agent of the registry; `static_headers` values are masked.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AgentView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    #[schema(value_type = Object)]
+    pub card: Value,
+    pub card_version: String,
+    pub backend_kind: String,
+    pub backend_url: Option<String>,
+    pub has_credential: bool,
+    pub static_headers: BTreeMap<String, String>,
+    pub passthrough_headers: Vec<String>,
+    pub kill_switch: Option<AgentKillSwitchView>,
+    pub enabled: bool,
+    pub execution_mode: String,
+    #[schema(value_type = Option<Object>)]
+    pub price: Option<Value>,
+    pub require_trace_id: bool,
+    pub guardrails: Vec<String>,
+    #[schema(value_type = Option<Object>)]
+    pub limit_policy: Option<Value>,
+    pub visibility: String,
+    pub identity_managed: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub version: u64,
+}
+
+/// What firing an agent's kill switch got back; the status of this response is the vendor's.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AgentKillSwitchFired {
+    pub agent_id: String,
+    pub url: String,
+    pub method: String,
+    pub status_code: Option<u16>,
+    pub response_body: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The agent card that discovery fetched.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AgentDiscoverReply {
+    pub url: String,
+    #[schema(value_type = Object)]
+    pub agent_card: Value,
 }

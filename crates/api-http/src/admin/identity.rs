@@ -184,16 +184,20 @@ async fn get_provider<Au: AdminAuthority, P: ProviderFlows>(
     Ok(ok(&provider_json(&row)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ProviderBody {
+pub(crate) struct ProviderBody {
+    #[schema(value_type = Option<String>)]
     owner_org: Option<OrgId>,
     name: String,
     kind: String,
     enabled: Option<bool>,
     mode: Option<String>,
+    #[schema(value_type = Object)]
     config: Value,
+    #[schema(value_type = Option<String>)]
     credential_id: Option<CredentialId>,
+    #[schema(value_type = Option<String>)]
     aux_credential_id: Option<CredentialId>,
     max_role: String,
     role_sync: Option<String>,
@@ -232,16 +236,19 @@ async fn create_provider<Au: AdminAuthority, P: ProviderFlows>(
     Ok(created(&json!({"id": id})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ProviderPatchBody {
+pub(crate) struct ProviderPatchBody {
     name: Option<String>,
     enabled: Option<bool>,
     mode: Option<String>,
+    #[schema(value_type = Option<Object>)]
     config: Option<Value>,
     #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<CredentialId>>,
     #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
     aux_credential_id: Option<Option<CredentialId>>,
     max_role: Option<String>,
     role_sync: Option<String>,
@@ -307,26 +314,28 @@ async fn list_mappings<Au: AdminAuthority, P: ProviderFlows>(
     Ok(page.reply(rows, |row| row.id.to_string(), mapping_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum MatchBody {
+pub(crate) enum MatchBody {
     Group { value: String },
     ClaimValue { claim: String, value: String },
     ScimGroup { value: String },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct TargetBody {
+pub(crate) struct TargetBody {
     scope: String,
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
+    #[schema(value_type = Option<String>)]
     team_id: Option<TeamId>,
     role: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct MappingBody {
+pub(crate) struct MappingBody {
     #[serde(rename = "match")]
     matched: MatchBody,
     target: TargetBody,
@@ -401,12 +410,14 @@ async fn list_jwt_mappings<Au: AdminAuthority, P: ProviderFlows>(
     Ok(page.reply(rows, |row| row.id.to_string(), jwt_mapping_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct JwtMappingBody {
+pub(crate) struct JwtMappingBody {
+    #[schema(value_type = String)]
     provider_id: IdentityProviderId,
     claim_name: String,
     claim_value: String,
+    #[schema(value_type = String)]
     key_id: litellm_domain::ids::ApiKeyId,
 }
 
@@ -431,11 +442,12 @@ async fn create_jwt_mapping<Au: AdminAuthority, P: ProviderFlows>(
     Ok(created(&json!({"id": id})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct JwtMappingPatchBody {
+pub(crate) struct JwtMappingPatchBody {
     claim_name: Option<String>,
     claim_value: Option<String>,
+    #[schema(value_type = Option<String>)]
     key_id: Option<litellm_domain::ids::ApiKeyId>,
 }
 
@@ -596,10 +608,11 @@ async fn list_scim_tokens<Au: AdminAuthority, S: ScimAdminFlows>(
     ))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(default, deny_unknown_fields)]
-struct ScimTokenBody {
+pub(crate) struct ScimTokenBody {
     ttl_seconds: Option<i64>,
+    #[schema(value_type = Option<Vec<String>>)]
     allowed_cidrs: Option<Vec<ipnet::IpNet>>,
 }
 
@@ -699,10 +712,11 @@ async fn get_group_link<Au: AdminAuthority, S: ScimAdminFlows>(
         .ok_or_else(AdminError::not_found)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateGroupLinkBody {
+pub(crate) struct CreateGroupLinkBody {
     external_group: String,
+    #[schema(value_type = String)]
     team_id: TeamId,
 }
 
@@ -722,9 +736,10 @@ async fn create_group_link<Au: AdminAuthority, S: ScimAdminFlows>(
     Ok(created(&group_link_json(&link)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct UpdateGroupLinkBody {
+pub(crate) struct UpdateGroupLinkBody {
+    #[schema(value_type = String)]
     team_id: TeamId,
 }
 
@@ -770,9 +785,10 @@ async fn scim_guard<Au: AdminAuthority, S: ScimAdminFlows>(
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ApproveBody {
+pub(crate) struct ApproveBody {
+    #[schema(value_type = String, format = DateTime)]
     until: Timestamp,
 }
 
@@ -853,9 +869,10 @@ async fn list_claims<Au: AdminAuthority, D: EmailDomainFlows>(
     Ok(page.reply(claims, |view| view.claim.id.to_string(), claim_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ClaimBody {
+pub(crate) struct ClaimBody {
+    #[schema(value_type = String)]
     org_id: OrgId,
     domain: String,
 }
@@ -962,10 +979,12 @@ async fn unlink<Au: AdminAuthority, I: IdentityLinkFlows>(
     Ok(no_content())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct MergeBody {
+pub(crate) struct MergeBody {
+    #[schema(value_type = String)]
     from_user: UserId,
+    #[schema(value_type = String)]
     into_user: UserId,
 }
 
@@ -1052,4 +1071,187 @@ async fn revoke_session<Au: AdminAuthority, S: SessionAdminFlows>(
 ) -> Result<Response, AdminError> {
     st.service.revoke(&caller.actor, &id).await?;
     Ok(no_content())
+}
+
+/// An identity provider as listed and shown; its credentials are ids, never secrets.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IdentityProviderView {
+    pub id: String,
+    pub owner_org: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub mode: String,
+    #[schema(value_type = Object)]
+    pub config: Value,
+    pub credential_id: Option<String>,
+    pub aux_credential_id: Option<String>,
+    pub max_role: String,
+    pub role_sync: String,
+    pub jit_enabled: bool,
+    pub version: u64,
+}
+
+/// What a role mapping matches: `type` is `group`, `claim_value` (with `claim`) or `scim_group`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct MappingMatchView {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub claim: Option<String>,
+    pub value: String,
+}
+
+/// Where a role mapping grants: `scope` is `platform`, `org` or `team`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct MappingTargetView {
+    pub scope: String,
+    pub org_id: Option<String>,
+    pub team_id: Option<String>,
+    pub role: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RoleMappingView {
+    pub id: String,
+    pub provider_id: String,
+    #[serde(rename = "match")]
+    pub matched: MappingMatchView,
+    pub target: MappingTargetView,
+    pub confirm_platform_role: bool,
+    pub created_by_user: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct JwtKeyMappingView {
+    pub id: String,
+    pub provider_id: String,
+    pub claim_name: String,
+    pub claim_value: String,
+    pub key_id: String,
+    pub created_by: String,
+    pub version: u64,
+}
+
+/// The platform authentication settings (the `AuthSettings` JSON) and their version.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AuthSettingsReply {
+    #[schema(value_type = Object)]
+    pub settings: Value,
+    pub version: u64,
+}
+
+/// `PUT /admin/v1/organizations/{id}/auth-policy`: the organization's login policy.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct OrgAuthPolicyView {
+    pub sso_enforced: bool,
+    pub allowed_providers: Vec<String>,
+}
+
+/// The request body of the same route; both members default (the open policy).
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+pub struct OrgAuthPolicyBody {
+    pub sso_enforced: Option<bool>,
+    pub allowed_providers: Option<Vec<String>>,
+}
+
+/// A SCIM token as listed: its prefix, never the secret.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ScimTokenView {
+    pub id: String,
+    pub prefix: String,
+    pub expires_at: String,
+    pub allowed_cidrs: Option<Vec<String>>,
+    pub revoked_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+/// A SCIM token issued by this call; `token` is shown here and never again.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ScimTokenIssued {
+    pub id: String,
+    pub token: String,
+    pub prefix: String,
+    pub expires_at: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ScimGroupLinkView {
+    pub external_group: String,
+    pub team_id: String,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ScimGuardView {
+    pub tripped_at: Option<String>,
+    pub approved_until: Option<String>,
+    pub in_window: u64,
+}
+
+/// The TXT record that proves control of a domain.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DomainChallengeView {
+    pub txt_name: String,
+    pub txt_value: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DomainClaimView {
+    pub id: String,
+    pub org_id: String,
+    pub domain: String,
+    pub status: String,
+    pub verified_at: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub challenge: Option<DomainChallengeView>,
+}
+
+/// A claim opened by this call, with its challenge.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DomainClaimOpened {
+    pub id: String,
+    pub txt_name: String,
+    pub txt_value: String,
+}
+
+/// `outcome` is `verified` or `unverified`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DomainVerifyReply {
+    pub outcome: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct UserIdentityView {
+    pub id: String,
+    pub user_id: String,
+    pub provider_id: String,
+    pub provider_owner_org: Option<String>,
+    pub subject: String,
+    pub channel: String,
+    pub linked_at: String,
+    pub linked_by: String,
+    pub last_login_at: Option<String>,
+}
+
+/// What a user merge moved.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct UserMergeReply {
+    pub identities: u64,
+    pub invitations_voided: u64,
+    pub memberships_moved: u64,
+    pub memberships_dropped: u64,
+    pub keys: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SessionView {
+    pub id: String,
+    pub provider_id: Option<String>,
+    pub created_at: String,
+    pub last_seen_at: String,
+    pub absolute_expires_at: String,
+    pub client_ip: String,
 }

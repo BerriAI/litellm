@@ -357,15 +357,17 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = GuardrailCreateBody)]
+pub(crate) struct CreateBody {
     owner_org: Option<String>,
     name: String,
     driver: String,
     group_name: Option<String>,
     modes: Vec<String>,
     #[serde(default = "empty_params")]
+    #[schema(value_type = Object)]
     params: Value,
     credential_id: Option<String>,
     #[serde(default)]
@@ -426,16 +428,20 @@ impl CreateBody {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = GuardrailPatchBody)]
+pub(crate) struct PatchBody {
     name: Option<String>,
     driver: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     group_name: Option<Option<String>>,
     modes: Option<Vec<String>>,
+    #[schema(value_type = Option<Object>)]
     params: Option<Value>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<String>>,
     default_on: Option<bool>,
     enforced: Option<bool>,
@@ -444,14 +450,19 @@ struct PatchBody {
     run_in_parallel: Option<bool>,
     scan_raw_request: Option<bool>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     stream_policy: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     on_unreachable: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     on_error: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<u32>)]
     timeout_ms: Option<Option<u32>>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<u8>)]
     num_retries: Option<Option<u8>>,
 }
 
@@ -486,23 +497,27 @@ impl PatchBody {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct TrialBody {
+#[schema(as = GuardrailTrialBody)]
+pub(crate) struct TrialBody {
     draft: CreateBody,
     mode: String,
     texts: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct MountBody {
+#[schema(as = GuardrailMountBody)]
+pub(crate) struct MountBody {
     scopes: Vec<MountItem>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct MountItem {
+#[schema(as = GuardrailMountItem)]
+pub(crate) struct MountItem {
+    /// `org`, `team`, `project`, `key`, `model_group` or `deployment`.
     #[serde(rename = "type")]
     kind: String,
     id: String,
@@ -834,4 +849,78 @@ where
         )
         .route(&p("/guardrail-drivers"), get(list_drivers::<A, S>))
         .with_state(Arc::new(api))
+}
+
+/// A guardrail instance; the response also carries its version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailView {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub group_name: Option<String>,
+    pub modes: Vec<String>,
+    #[schema(value_type = Object)]
+    pub params: Value,
+    pub credential_id: Option<String>,
+    pub default_on: bool,
+    pub enforced: bool,
+    pub priority: i32,
+    pub weight: u32,
+    pub run_in_parallel: bool,
+    pub scan_raw_request: bool,
+    pub stream_policy: Option<String>,
+    pub on_unreachable: Option<String>,
+    pub on_error: Option<String>,
+    pub timeout_ms: Option<u32>,
+    pub num_retries: Option<u8>,
+    pub owner_org: Option<String>,
+    pub status: String,
+    pub version: u64,
+}
+
+/// A scope a guardrail is mounted on; `type` is `org`, `team`, `project`, `key`, `model_group` or
+/// `deployment`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailMountView {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailMountsReply {
+    pub scopes: Vec<GuardrailMountView>,
+}
+
+/// What a detection found: the categories of data.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailDetectionView {
+    pub categories: Vec<String>,
+}
+
+/// The outcome of a trial run of a draft guardrail over texts.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailTrialReply {
+    pub verdict: String,
+    pub reason: Option<String>,
+    pub texts: Vec<String>,
+    pub detection: Option<GuardrailDetectionView>,
+    pub took_ms: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailDriverView {
+    pub name: String,
+    pub registered: bool,
+    pub modes: Vec<String>,
+    pub license_feature: Option<String>,
+    pub data_categories: Vec<String>,
+    pub request_overridable: Vec<String>,
+    pub default_api_base: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailDriversReply {
+    pub data: Vec<GuardrailDriverView>,
+    pub decision_model_providers: Vec<String>,
 }

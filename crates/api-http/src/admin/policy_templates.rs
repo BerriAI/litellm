@@ -83,10 +83,11 @@ async fn read<Au: AdminAuthority, S: PolicyTemplateFlows>(
     Ok(ok(&json!(template)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct EnrichBody {
+pub(crate) struct EnrichBody {
     template_id: String,
+    #[schema(value_type = Object)]
     parameters: Map<String, Value>,
     #[serde(default)]
     model: Option<String>,
@@ -124,9 +125,9 @@ async fn enrich<Au: AdminAuthority, S: PolicyTemplateFlows>(
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct SuggestBody {
+pub(crate) struct SuggestBody {
     #[serde(default)]
     attack_examples: Vec<String>,
     #[serde(default)]
@@ -163,9 +164,11 @@ async fn suggest<Au: AdminAuthority, S: PolicyTemplateFlows>(
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct TestBody {
+#[schema(as = PolicyTemplateTestBody)]
+pub(crate) struct TestBody {
+    #[schema(value_type = Vec<Object>)]
     guardrail_definitions: Vec<Value>,
     text: String,
 }
@@ -194,4 +197,69 @@ async fn test<Au: AdminAuthority, S: PolicyTemplateFlows>(
             }))
             .collect::<Vec<_>>(),
     })))
+}
+
+/// A built-in policy template; `parameters` and `guardrailDefinitions` are the template's own
+/// JSON documents and `llm_enrichment` is present only for a template a model can enrich.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyTemplateView {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub example_sentences: Vec<String>,
+    pub icon: String,
+    #[serde(rename = "iconColor")]
+    pub icon_color: String,
+    #[serde(rename = "iconBg")]
+    pub icon_bg: String,
+    pub guardrails: Vec<String>,
+    pub complexity: String,
+    #[schema(value_type = Vec<Object>)]
+    pub parameters: Vec<Value>,
+    #[schema(value_type = Option<Object>)]
+    pub llm_enrichment: Option<Value>,
+    #[serde(rename = "guardrailDefinitions")]
+    #[schema(value_type = Vec<Object>)]
+    pub guardrail_definitions: Vec<Value>,
+}
+
+/// Every built-in template.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyTemplateList(pub Vec<PolicyTemplateView>);
+
+/// A template with the names a model discovered; a refusal of the model is a `warnings` entry.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyTemplateEnrichReply {
+    #[serde(rename = "guardrailDefinitions")]
+    #[schema(value_type = Vec<Object>)]
+    pub guardrail_definitions: Vec<Value>,
+    pub competitors: Vec<String>,
+    pub competitor_variations: std::collections::BTreeMap<String, Vec<String>>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SelectedTemplateView {
+    pub template_id: String,
+    pub reason: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyTemplateSuggestReply {
+    pub selected_templates: Vec<SelectedTemplateView>,
+    pub explanation: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct TemplateTestEntry {
+    pub guardrail_name: String,
+    pub action: String,
+    pub output_text: String,
+    pub details: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyTemplateTestReply {
+    pub overall_action: String,
+    pub results: Vec<TemplateTestEntry>,
 }

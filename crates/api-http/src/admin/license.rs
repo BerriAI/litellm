@@ -177,9 +177,9 @@ async fn get_license<Au: AdminAuthority, L: LicenseAdminFlows>(
     Ok(ok(&summary_json(license)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ImportBody {
+pub(crate) struct ImportBody {
     envelopes: Vec<String>,
 }
 
@@ -245,9 +245,9 @@ async fn revocations<Au: AdminAuthority, L: LicenseAdminFlows>(
     Ok(ok(&json!({"srl": body})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct RevocationBody {
+pub(crate) struct RevocationBody {
     envelope: String,
 }
 
@@ -271,4 +271,101 @@ async fn deployment_identity<Au: AdminAuthority, L: LicenseAdminFlows>(
 ) -> Result<Response, AdminError> {
     let install_id = st.service.install_id(&caller.actor).await?;
     Ok(ok(&json!({"install_id": install_id.to_string()})))
+}
+
+/// A license as listed; `status` is `effective`, `superseded`, `pending_srl`, `not_yet_valid`,
+/// `install_mismatch`, `revoked` or `invalid`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseSummaryView {
+    pub id: String,
+    pub licensee_name: String,
+    pub issued_at: String,
+    pub not_before: String,
+    pub expires_at: String,
+    pub features: Vec<String>,
+    pub status: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseLimitsView {
+    pub max_users: Option<u64>,
+    pub max_orgs: Option<u64>,
+    pub max_teams: Option<u64>,
+    pub max_idp_users: Option<u64>,
+}
+
+/// `GET /admin/v1/license`: the license state, its limits and the usage counted against them.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseStateView {
+    pub state: String,
+    pub effective: Option<LicenseSummaryView>,
+    pub features: Vec<String>,
+    pub limits: LicenseLimitsView,
+    pub usage: std::collections::BTreeMap<String, u64>,
+    pub t_eval: String,
+    pub expires_at: Option<String>,
+    pub grace_until: Option<String>,
+    pub rollback_detected_at: Option<String>,
+    pub blocked_by_feature: std::collections::BTreeMap<String, u64>,
+    pub skipped_by_feature: std::collections::BTreeMap<String, u64>,
+}
+
+/// Each feature id and whether the license grants it.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseEntitlementsReply(pub std::collections::BTreeMap<String, bool>);
+
+/// A configured object that a missing license feature blocks.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GatedConfigView {
+    pub feature_id: String,
+    pub owner_org: Option<String>,
+    pub object_kind: String,
+    pub object_id: String,
+    pub summary: String,
+}
+
+/// One envelope of an import and what became of it: `status` is `inserted`, `restored` or
+/// `already_imported`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseImportItem {
+    pub id: String,
+    pub status: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseImportReply {
+    pub licenses: Vec<LicenseImportItem>,
+    pub srl: Option<u64>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RevokedLicenseView {
+    pub license_id: String,
+    pub revoked_at: String,
+    pub reason: Option<String>,
+}
+
+/// The signed revocation list that is in force.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RevocationListView {
+    pub srl_id: String,
+    pub sequence: u64,
+    pub issued_at: String,
+    pub revoked: Vec<RevokedLicenseView>,
+}
+
+/// `srl` is null while no list has been imported.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RevocationsReply {
+    pub srl: Option<RevocationListView>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RevocationImportReply {
+    pub sequence: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DeploymentIdentityReply {
+    pub install_id: String,
 }

@@ -74,10 +74,12 @@ async fn me<Au: AdminAuthority, Lo: LocalFlows>(
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PasswordBody {
+pub(crate) struct PasswordBody {
+    #[schema(value_type = String)]
     current_password: SecretValue,
+    #[schema(value_type = String)]
     new_password: SecretValue,
 }
 
@@ -179,4 +181,10 @@ async fn playground_key<Au: AdminAuthority, P: PlaygroundFlows>(
         "secret": issued.secret.expose(),
         "expires_at": issued.expires_at.to_string(),
     })))
+}
+
+/// The session that replaces the one the password change ended; its cookies ride on the response.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PasswordChangeReply {
+    pub expires_at: String,
 }
