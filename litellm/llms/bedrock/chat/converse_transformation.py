@@ -219,7 +219,7 @@ def _with_the_response_format_tool(params: Mapping[str, object], extra_body_tool
     if params.get("json_mode") is not True:
         return {}
     try:
-        sent_tools: Final = _TOOLS_AS_SENT.validate_python(extra_body_tools)
+        sent_tools: Final = _TOOLS_AS_SENT.validate_python(() if extra_body_tools is None else extra_body_tools)
         current_tools: Final = _TOOLS_AS_SENT.validate_python(params.get("tools"))
     except ValidationError:
         return {}

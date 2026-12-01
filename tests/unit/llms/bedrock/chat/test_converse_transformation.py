@@ -676,6 +676,21 @@ def test_bedrock_converse_extra_body_tools_keep_the_response_format_tool_like_to
     ]
 
 
+def test_bedrock_converse_null_extra_body_tools_keep_the_response_format_tool() -> None:
+    request: Final = {
+        "model": "bedrock/converse/us.meta.llama4-maverick-17b-instruct-v1:0",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+        },
+    }
+
+    sent: Final = _converse_body_sent(**request, extra_body={"tools": None})
+
+    assert sent == _converse_body_sent(**request)
+    assert [tool["toolSpec"]["name"] for tool in sent["toolConfig"]["tools"]] == ["json_tool_call"]
+
+
 def test_bedrock_converse_extra_body_skips_the_model_and_additional_drop_params() -> None:
     sent: Final = _converse_body_sent(
         extra_body={"instructions": "Answer in French.", "store": True, "model": "bedrock/converse/other-model"},
