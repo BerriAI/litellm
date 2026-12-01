@@ -95,7 +95,7 @@ PRISMA_SCHEMA = REPO_ROOT / "litellm" / "proxy" / "schema.prisma"
 # caller-set value while preserving the caller's other NODE_OPTIONS flags.
 NODE_HEAP_OPTION = "--max-old-space-size=8192"
 
-BASEDPYRIGHT_THREADS: Final = int(os.environ.get("DIAG_THREADS") or min(os.cpu_count() or 1, 4))
+BASEDPYRIGHT_THREADS: Final = min(os.cpu_count() or 1, 4)
 
 # Bucket for a basedpyright diagnostic with no `rule`. Counted so it's gated.
 UNCODED = "<uncoded>"
