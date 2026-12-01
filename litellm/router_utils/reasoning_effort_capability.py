@@ -148,15 +148,8 @@ def nearest_declared_reasoning_effort(requested: str, declared: Sequence[str]) -
     )
 
 
-def reasoning_effort_within_thinking_budget(
-    requested: object, budget_effort: str | None, strongest_effort: str | None = None
-) -> str | None:
-    ceiling: Final = strongest_effort or budget_effort
-    ceiling_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(ceiling) if budget_effort and ceiling else None
-    if ceiling_rank is None or not isinstance(requested, str) or requested in ("", DEFAULT_REASONING_EFFORT):
-        return budget_effort
-    requested_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(requested)
-    return ceiling if requested_rank is not None and requested_rank > ceiling_rank else requested
+def requested_reasoning_effort_or(fallback: str | None, requested: object) -> str | None:
+    return requested if isinstance(requested, str) and requested not in ("", DEFAULT_REASONING_EFFORT) else fallback
 
 
 def _requested_level(requested: object) -> str | None:

@@ -27,15 +27,11 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import cache_control_as_prompt_cache_breakpoint
-from litellm.litellm_core_utils.reasoning_effort_utils import (
-    reasoning_effort_level,
-    strongest_reasoning_effort_within_thinking_budget,
-)
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.stored_system_prompt import awithout_stored_instructions, without_stored_instructions
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
-from litellm.router_utils.reasoning_effort_capability import REASONING_EFFORT_STRENGTH_RANK
 from litellm.rust_bridge.public_call import optional_str
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic import (
@@ -293,22 +289,13 @@ def _responses_api_refuses_reasoning_effort(model: str, custom_llm_provider: str
     )
 
 
-def _effort_rank(reasoning: object) -> int | None:
-    reasoning_params: Final = as_str_mapping(reasoning)
-    effort: Final = reasoning_params.get("effort") if reasoning_params is not None else None
-    return REASONING_EFFORT_STRENGTH_RANK.get(effort) if isinstance(effort, str) else None
-
-
 def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool:
     thinking_params: Final = as_str_mapping(thinking)
-    if requested_reasoning is None or thinking_params is None or thinking_params.get("type") != "enabled":
-        return False
-    if requested_reasoning is ClientEffort.DROPPED:
-        return True
-    ceiling: Final = strongest_reasoning_effort_within_thinking_budget(thinking)
-    requested_rank: Final = _effort_rank(requested_reasoning)
-    ceiling_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(ceiling) if ceiling else None
-    return requested_rank is not None and ceiling_rank is not None and requested_rank > ceiling_rank
+    return (
+        requested_reasoning is ClientEffort.DROPPED
+        and thinking_params is not None
+        and thinking_params.get("type") == "enabled"
+    )
 
 
 @dataclass(frozen=True, slots=True)

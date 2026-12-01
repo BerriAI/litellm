@@ -24,8 +24,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    ANTHROPIC_DEFAULT_EFFORT,
     reasoning_effort_from_thinking_budget,
-    strongest_reasoning_effort_within_thinking_budget,
 )
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.pass_through.deferred_tools import (
@@ -49,7 +49,7 @@ from litellm.llms.anthropic.pass_through.utils import (
     requested_reasoning_summary,
 )
 from litellm.llms.base_llm.base_utils import as_json_object
-from litellm.router_utils.reasoning_effort_capability import reasoning_effort_within_thinking_budget
+from litellm.router_utils.reasoning_effort_capability import requested_reasoning_effort_or
 from litellm.types.llms.anthropic import (
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
@@ -1101,19 +1101,21 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
     ) -> object:
         match thinking.get("type"):
             case "adaptive":
-                return configured_effort or default_effort or "medium"
+                return configured_effort or default_effort or ANTHROPIC_DEFAULT_EFFORT
             case "enabled":
                 raw_budget: Final = thinking.get("budget_tokens", 0)
                 budget_tokens: Final = raw_budget if isinstance(raw_budget, (int, float)) else 0
-                return reasoning_effort_within_thinking_budget(
-                    configured_effort,
-                    reasoning_effort_from_thinking_budget(budget_tokens),
-                    strongest_reasoning_effort_within_thinking_budget(thinking),
+                return requested_reasoning_effort_or(
+                    reasoning_effort_from_thinking_budget(budget_tokens), configured_effort
                 )
             case "disabled":
                 return REASONING_EFFORT_OFF
             case "between_tools":
-                return (configured_effort or default_effort or "medium") if between_tool_calls else REASONING_EFFORT_OFF
+                return (
+                    (configured_effort or default_effort or ANTHROPIC_DEFAULT_EFFORT)
+                    if between_tool_calls
+                    else REASONING_EFFORT_OFF
+                )
             case _:
                 return configured_effort or None
 

@@ -15,9 +15,8 @@ import respx
 import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
-    DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
-    DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -42,7 +41,6 @@ from litellm.llms.anthropic.pass_through.adapters.transformation import (
 from litellm.llms.anthropic.pass_through.messages.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
-from litellm.router_utils.reasoning_effort_capability import REASONING_EFFORT_STRENGTH_RANK
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.anthropic import (
     AnthopicMessagesAssistantMessageParam,
@@ -2806,14 +2804,14 @@ def test_thinking_still_translated_to_reasoning_effort_for_non_claude_model():
     "output_effort, drop_params, reasoning_effort",
     [
         pytest.param("low", False, "low", id="lower-effort-wins"),
-        pytest.param("high", False, "medium", id="budget-caps-a-stronger-effort"),
+        pytest.param("high", False, "high", id="a-stronger-effort-wins-over-the-budget"),
         pytest.param("turbo", False, "turbo", id="unknown-effort-goes-to-the-target"),
         pytest.param("turbo", True, "medium", id="drop-params-drops-an-unknown-effort-for-the-budget"),
         pytest.param("none", True, "none", id="drop-params-keeps-a-known-effort"),
         pytest.param("default", False, "medium", id="default-names-no-level-so-the-budget-decides"),
     ],
 )
-def test_explicit_output_effort_beside_an_enabled_budget_reaches_a_non_claude_model_up_to_the_budget(
+def test_explicit_output_effort_beside_an_enabled_budget_reaches_a_non_claude_model_over_the_budget(
     output_effort: str, drop_params: bool, reasoning_effort: str
 ) -> None:
     new_kwargs: Final = {"model": CACHE_CONTROL_NON_ANTHROPIC_MODEL}
@@ -3429,7 +3427,7 @@ def _gpt_request_with_budget(budget: float) -> dict[str, object]:
 
 
 def _effort_sent_to_a_model_accepting(
-    levels: Sequence[str], budget_tokens: int, effort: str, monkeypatch: pytest.MonkeyPatch
+    levels: Sequence[str], thinking: Mapping[str, object], effort: str, monkeypatch: pytest.MonkeyPatch
 ) -> str | None:
     model: Final = "reasoning-chat-model-with-its-own-levels"
     monkeypatch.setattr(litellm, "drop_params", False)
@@ -3443,7 +3441,7 @@ def _effort_sent_to_a_model_accepting(
             "model": model,
             "max_tokens": 32000,
             "messages": [{"role": "user", "content": "Say ok"}],
-            "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
+            "thinking": thinking,
             "output_config": {"effort": effort},
         }
     )
@@ -3451,23 +3449,30 @@ def _effort_sent_to_a_model_accepting(
     return reasoning_effort_level(translated["reasoning_effort"])
 
 
-def test_translate_completion_input_params_lowers_max_effort_to_the_models_strongest_level_beside_a_big_budget(
+def test_translate_completion_input_params_lowers_max_effort_beside_a_small_budget_to_the_models_strongest_level(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sent: Final = _effort_sent_to_a_model_accepting(
-        ("low", "medium", "high"), DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET, "max", monkeypatch
+        ("low", "medium", "high"),
+        {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET},
+        "max",
+        monkeypatch,
     )
     assert sent == "high"
 
 
-def test_translate_completion_input_params_stays_within_the_budget_when_the_model_accepts_only_stronger_levels(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "levels, sent_level",
+    [(("none", "max"), "max"), (("low", "medium", "high", "xhigh"), "xhigh")],
+    ids=["only-max", "up-to-xhigh"],
+)
+def test_translate_completion_input_params_sends_xhigh_beside_a_small_budget_as_the_nearest_level_the_model_takes(
+    levels: Sequence[str], sent_level: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sent: Final = _effort_sent_to_a_model_accepting(
-        ("none", "max"), DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET, "xhigh", monkeypatch
+        levels, {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET}, "xhigh", monkeypatch
     )
-    assert sent is not None
-    assert REASONING_EFFORT_STRENGTH_RANK[sent] <= REASONING_EFFORT_STRENGTH_RANK["xhigh"]
+    assert sent == sent_level
 
 
 def test_translate_completion_input_params_reads_a_nan_budget_like_an_empty_one() -> None:
