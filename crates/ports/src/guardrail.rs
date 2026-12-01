@@ -240,6 +240,7 @@ pub struct VaultSpan {
 struct VaultState {
     by_token: BTreeMap<String, String>,
     by_entity: BTreeMap<String, BTreeMap<String, String>>,
+    session: Option<String>,
 }
 
 /// What a request was masked with, so its response can be restored: token to the original text.
@@ -291,6 +292,22 @@ impl PiiVault {
 
     pub fn is_empty(&self) -> bool {
         self.state().by_token.is_empty()
+    }
+
+    /// The id under which a vendor that keeps the token mapping itself holds this request's
+    /// values: minted at the first call, unguessable, never taken from the caller, and the same
+    /// for the pre call, post call and stream checks of the request.
+    pub fn session_id(&self) -> String {
+        self.state()
+            .session
+            .get_or_insert_with(|| format!("litellm-{}-{}", ulid::Ulid::new(), ulid::Ulid::new()))
+            .clone()
+    }
+
+    /// The id [`PiiVault::session_id`] minted, or `None` while no check of this request has
+    /// stored anything at a vendor.
+    pub fn minted_session_id(&self) -> Option<String> {
+        self.state().session.clone()
     }
 
     /// The tokens in `window`, leftmost first and the longest where several start together;
