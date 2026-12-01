@@ -122,12 +122,16 @@ fn reject_all(_: &str, _: &Alert) -> bool {
 #[test]
 fn alert_type_names_match_appendix_a38() {
     let names: Vec<&str> = AlertType::ALL.iter().map(|a| a.name()).collect();
-    assert_eq!(names.len(), 43);
+    assert_eq!(names.len(), 45);
     assert_eq!(names[..27], A38_DESIGNED);
     assert_eq!(names[27..42], A38_OPS);
     assert_eq!(names[42], "ops_alert_channel_down");
+    assert_eq!(
+        names[43..],
+        ["license_feature_skipped", "license_usage_drift"]
+    );
     let unique: std::collections::BTreeSet<_> = names.iter().collect();
-    assert_eq!(unique.len(), 43);
+    assert_eq!(unique.len(), 45);
     for a in AlertType::ALL {
         assert_eq!(AlertType::from_str(a.name()), Ok(a));
     }
@@ -135,6 +139,39 @@ fn alert_type_names_match_appendix_a38() {
     let ops: Vec<bool> = AlertType::ALL.iter().map(|a| a.is_ops()).collect();
     assert!(ops[..27].iter().all(|o| !o));
     assert!(ops[27..].iter().all(|o| *o));
+}
+
+#[test]
+fn p6_license_alert_types_mirror_license_feature_blocked_and_differ_only_in_the_dedup_window() {
+    let blocked = AlertType::LicenseFeatureBlocked;
+    for alert_type in [
+        AlertType::LicenseFeatureSkipped,
+        AlertType::LicenseUsageDrift,
+    ] {
+        assert!(alert_type.is_ops(), "{alert_type:?}");
+        assert_eq!(alert_type.category(), blocked.category(), "{alert_type:?}");
+        assert_eq!(
+            alert_type.default_level(),
+            blocked.default_level(),
+            "{alert_type:?}"
+        );
+    }
+    assert_eq!(
+        dedup_window(AlertType::LicenseFeatureSkipped),
+        DedupWindow::PerHour
+    );
+    assert_eq!(
+        dedup_window(AlertType::LicenseUsageDrift),
+        DedupWindow::PerDay
+    );
+    assert_eq!(
+        AlertType::from_str("license_feature_skipped"),
+        Ok(AlertType::LicenseFeatureSkipped)
+    );
+    assert_eq!(
+        AlertType::from_str("license_usage_drift"),
+        Ok(AlertType::LicenseUsageDrift)
+    );
 }
 
 #[test]
