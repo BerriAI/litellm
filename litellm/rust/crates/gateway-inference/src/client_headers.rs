@@ -199,7 +199,7 @@ mod tests {
             "LiteLLM-Disable-Message-Redaction"
         )]
         name: &str,
-        #[values("Bearer sk-1234", "sk-ant-oat01-token", "Bearer sk-ant-oat01-token")] value: &str,
+        #[values("Bearer sk-litellm-caller-key", "sk-ant-oat01-token", "Bearer sk-ant-oat01-token")] value: &str,
     ) {
         assert_eq!(
             forwarded(&sent(&[(name, value), ("x-app", "cli")])),

@@ -234,11 +234,7 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the native app
-/// cannot resolve as Python does. `forward_client_headers_to_llm_api` is
-/// `litellm_gateway_inference::client_headers`, Python's rule while `litellm_key_header_name`,
-/// `forward_llm_provider_auth_headers` and `add_user_information_to_llm_headers` stay unset, which
-/// this check and [`litellm`] hold them to, and `head::unsendable_forwarded_header` names a header
-/// Python fails the call over.
+/// cannot resolve as Python does.
 fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
