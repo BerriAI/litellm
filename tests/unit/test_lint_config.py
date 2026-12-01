@@ -300,7 +300,10 @@ def _model_entry(litellm_params: str, model_info: str = "") -> str:
                 "unexpected value: expected true or false, got 1"
             ],
         ),
-        ("{supports_vision: false, supports_function_calling: true, supports_pdf_input: os.environ/OPENAI_API_KEY}", []),
+        (
+            "{supports_vision: false, supports_function_calling: true, supports_pdf_input: os.environ/OPENAI_API_KEY}",
+            [],
+        ),
         ("[max_output_tokens]", ["config.yaml:4: error: model_list[0].model_info: must be a mapping"]),
         ("{my_team_label: blue, max_output_tokens: 100, input_cost_per_token: os.environ/OPENAI_API_KEY}", []),
     ],
