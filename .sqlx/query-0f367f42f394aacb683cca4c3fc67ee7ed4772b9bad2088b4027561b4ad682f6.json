@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE idempotency_keys SET expires_at = clock_timestamp() - interval '1 second'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "0f367f42f394aacb683cca4c3fc67ee7ed4772b9bad2088b4027561b4ad682f6"
+}

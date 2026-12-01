@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE teams\n                  SET name = COALESCE($3, name),\n                      allowed_models = COALESCE($4::text[], allowed_models),\n                      model_aliases = COALESCE($5::jsonb, model_aliases),\n                      blocked = COALESCE($6, blocked),\n                      allowed_tags = COALESCE($7::text[], allowed_tags),\n                      default_tags = COALESCE($8::text[], default_tags),\n                      end_user_sources = COALESCE($9::text[], end_user_sources),\n                      priority_class = CASE WHEN $10 THEN $11 ELSE priority_class END,\n                      ptu_share = CASE WHEN $12 THEN $13::numeric ELSE ptu_share END,\n                      store_policy = CASE WHEN $14 THEN $15::jsonb ELSE store_policy END,\n                      joinable = COALESCE($16, joinable),\n                      policies = COALESCE($17::text[], policies),\n                      allowed_prompts = COALESCE($18::text[], allowed_prompts),\n                      allowed_plugins = COALESCE($19::text[], allowed_plugins),\n                      allowed_search_tools = COALESCE($20::text[], allowed_search_tools),\n                      allowed_harnesses = COALESCE($21::text[], allowed_harnesses),\n                      version = version + 1, updated_at = now()\n                WHERE id = $1 AND version = $2 AND deleted_at IS NULL\n            RETURNING org_id, version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "TextArray",
+        "Jsonb",
+        "Bool",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Bool",
+        "Text",
+        "Bool",
+        "Numeric",
+        "Bool",
+        "Jsonb",
+        "Bool",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "a9a9422c710eac9a6a6bd1e1ccca30f8721aece6f446b3d31b93227cd0acc33f"
+}

@@ -191,12 +191,15 @@ async fn org_revision(rig: &Rig, org: OrgId) -> i64 {
 }
 
 #[tokio::test]
-async fn org_admin_updates_only_own_org() {
+async fn only_a_platform_admin_updates_an_organization() {
+    // `Write(Organizations)` is a platform permission in `authorize` (org_admin_allows): the same
+    // action also flips org-level security switches. Design §8.11.2 lists O for "update own
+    // organization"; that gap is recorded in the P10 ledger, not closed by widening the write here.
     let rig = rig("tenancy_admin_own_org").await;
     let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
     rig.admin
         .update_org(
-            &boss,
+            &rig.root,
             rig.org_a,
             1,
             OrgPatch {
@@ -206,6 +209,20 @@ async fn org_admin_updates_only_own_org() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        rig.admin
+            .update_org(
+                &boss,
+                rig.org_a,
+                2,
+                OrgPatch {
+                    name: Some("x".into()),
+                    ..OrgPatch::default()
+                }
+            )
+            .await,
+        Err(TenancyError::Forbidden)
+    );
     assert_eq!(
         rig.admin
             .update_org(

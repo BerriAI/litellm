@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT response AS \"response!\" FROM idempotency_keys",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "response!",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "bff66ba0f47f0cd3ad3315955f7576d38c0f7c5cd2da36cf5d5a85c3188e34b7"
+}

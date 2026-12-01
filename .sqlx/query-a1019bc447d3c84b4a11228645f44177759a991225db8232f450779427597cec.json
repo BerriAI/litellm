@@ -1,0 +1,83 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.scope_kind, a.scope_id, a.resource_kind, a.resource_id::text AS resource_id,\n                      a.period_type, a.period_start::text AS \"period_start!\",\n                      a.hard_limit, a.soft_limit, a.settled, a.reserved, a.adjustments\n                 FROM budget_accounts a\n                WHERE a.scope_kind = 'key'\n                  AND a.scope_id = $1\n                  AND ($2::text IS NULL\n                       OR ($2 = '-' AND a.resource_kind IS NULL) OR a.resource_kind = $2)\n                  AND a.period_start = CASE a.period_type\n                        WHEN 'day' THEN (now() AT TIME ZONE 'UTC')::date\n                        WHEN 'week' THEN date_trunc('week', now() AT TIME ZONE 'UTC')::date\n                        WHEN 'month' THEN date_trunc('month', now() AT TIME ZONE 'UTC')::date\n                        ELSE DATE '1970-01-01' END\n                ORDER BY a.period_type, a.resource_kind NULLS FIRST",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scope_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "scope_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "resource_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "period_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "period_start!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "hard_limit",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 7,
+        "name": "soft_limit",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 8,
+        "name": "settled",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 9,
+        "name": "reserved",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 10,
+        "name": "adjustments",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null,
+      false,
+      null,
+      true,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a1019bc447d3c84b4a11228645f44177759a991225db8232f450779427597cec"
+}

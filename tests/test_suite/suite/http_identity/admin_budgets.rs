@@ -2,20 +2,30 @@
 //! §8.11.3, §8.11.8) over the real authentication chain and ledger.
 
 use http::{Method, StatusCode};
+use jiff::Timestamp;
+use litellm_domain::limits::account::{AccountKey, account_id};
+use litellm_domain::limits::{BudgetPeriod, LimitScope, ScopeKind, period_start};
 use serde_json::{Value, json};
+use sqlx::types::Uuid;
 
 use super::admin_identity::{AdminRig, Browser, code};
 use super::body_json;
 
 /// A monthly account of the fixture team with a hard limit of 1.00.
 async fn account(rig: &AdminRig) {
-    let id = Ulid::new();
+    // The id an admission derives for this account: an adjustment finds the row by it.
+    let team = rig.base.team.to_string();
+    let id = Uuid::from_bytes(account_id(&AccountKey {
+        scope: LimitScope::owner(ScopeKind::Team, team.clone()),
+        period: BudgetPeriod::Month,
+        period_start: period_start(BudgetPeriod::Month, Timestamp::now()),
+    }));
     sqlx::query(
         "INSERT INTO budget_accounts (id, scope_kind, scope_id, period_type, period_start, hard_limit, policy_version)
          VALUES ($1, 'team', $2, 'month', date_trunc('month', now() AT TIME ZONE 'UTC')::date, 1.00, 1)",
     )
-    .bind(uuid::Uuid::from_u128(id.0))
-    .bind(rig.base.team.to_string())
+    .bind(id)
+    .bind(team)
     .execute(&rig.base.pool)
     .await
     .unwrap();
@@ -186,7 +196,11 @@ async fn scope_me_lists_only_the_callers_own_accounts_and_resource_kind_filters(
         .get("/admin/v1/budget-balances?scope=me")
         .send(&rig.app)
         .await;
-    assert_eq!(theirs.status(), StatusCode::FORBIDDEN, "no role, no self-read");
+    assert_eq!(
+        theirs.status(),
+        StatusCode::FORBIDDEN,
+        "no role, no self-read"
+    );
     // resource_kind: "-" keeps the owner's own budget, another kind keeps none of these.
     let own_budget = body_json(
         alice

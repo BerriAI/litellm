@@ -1164,7 +1164,17 @@ async fn team_admin_reads_its_teams_prompts_with_content_and_never_another_teams
             env.svc.info(&other, private_a, &any).await.unwrap_err(),
             PromptError::NotFound
         );
-        assert!(env.svc.list(&other, &any).await.unwrap().is_empty());
+        // What it lists is its own organization's prompt, never this one's.
+        assert_eq!(
+            env.svc
+                .list(&other, &any)
+                .await
+                .unwrap()
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            vec![private_b]
+        );
         // Reading is all it may do.
         assert_eq!(
             env.svc
@@ -1225,17 +1235,26 @@ async fn project_admin_reads_only_its_projects_prompts_and_never_writes() {
             env.svc.info(&reader, private_b, &any).await.unwrap_err(),
             PromptError::NotFound
         );
-        // A project of another organization reaches nothing of this one, and a project that
-        // does not exist reaches nothing at all.
-        for stranger in [
-            project_admin(foreign),
-            project_admin(ProjectId::new(Ulid::new())),
+        // A project of another organization lists only its own organization's prompts and
+        // reaches nothing of this one, and a project that does not exist reaches nothing at all.
+        for (stranger, listed) in [
+            (project_admin(foreign), vec![private_b]),
+            (project_admin(ProjectId::new(Ulid::new())), Vec::new()),
         ] {
             assert_eq!(
                 env.svc.info(&stranger, private_a, &any).await.unwrap_err(),
                 PromptError::NotFound
             );
-            assert!(env.svc.list(&stranger, &any).await.unwrap().is_empty());
+            assert_eq!(
+                env.svc
+                    .list(&stranger, &any)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.id)
+                    .collect::<Vec<_>>(),
+                listed
+            );
         }
         assert_eq!(
             env.svc
