@@ -49,7 +49,7 @@ class CredentialsManagementClient:
             return_request (bool): If True, returns the prepared request object instead of executing it
 
         Returns:
-            Union[Dict[str, Any], requests.Request]: Either the response from the server or
+            object | requests.Request: Either the server's decoded JSON body, unvalidated (normally a dict), or
             a prepared request object if return_request is True
 
         Raises:

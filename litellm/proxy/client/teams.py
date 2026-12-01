@@ -135,7 +135,7 @@ class TeamsManagementClient:
         Get list of available teams that the user can join.
 
         Returns:
-            List[Dict[str, Any]]: List of available team objects
+            object: The server's decoded JSON body, unvalidated (normally a list of available team dicts)
 
         Raises:
             requests.exceptions.HTTPError: If the request fails

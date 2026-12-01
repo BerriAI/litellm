@@ -59,3 +59,12 @@ def test_list_v2_unauthorized_error():
 
     with pytest.raises(UnauthorizedError):
         client.list_v2()
+
+
+@responses.activate
+def test_get_available_returns_the_teams_the_proxy_lists():
+    client = TeamsManagementClient(base_url="http://localhost:8000", api_key="sk-test")
+    teams = [{"team_id": "team-1", "team_alias": "research"}, {"team_id": "team-2", "team_alias": "ops"}]
+    responses.add(responses.GET, "http://localhost:8000/team/available", json=teams, status=200)
+
+    assert client.get_available() == teams

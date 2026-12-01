@@ -44,8 +44,8 @@ class ModelGroupsManagementClient:
             return_request (bool): If True, returns the prepared request object instead of executing it
 
         Returns:
-            Union[List[Dict[str, Any]], requests.Request]: Either a list of model group information dictionaries
-            or a prepared request object if return_request is True
+            object | requests.Request: Either the decoded `data` field, unvalidated (normally a list of model
+            group dicts), or a prepared request object if return_request is True
 
         Raises:
             UnauthorizedError: If the request fails with a 401 status code

@@ -47,8 +47,8 @@ class ModelsManagementClient:
                                  Useful for inspection or modification before sending.
 
         Returns:
-            Union[List[Dict[str, Any]], requests.Request]: Either a list of model information dictionaries
-            or a prepared request object if return_request is True.
+            object | requests.Request: Either the decoded `data` field, unvalidated (normally a list of model
+            dicts), or a prepared request object if return_request is True.
 
         Raises:
             UnauthorizedError: If the request fails with a 401 status code
@@ -173,7 +173,7 @@ class ModelsManagementClient:
             return_request (bool): If True, returns the prepared request object instead of executing it
 
         Returns:
-            dict[str, object] | requests.Request: Either the model information from the server or
+            object | requests.Request: Either the matching model entry, unvalidated (normally a dict), or
             a prepared request object if return_request is True
 
         Raises:
@@ -224,8 +224,8 @@ class ModelsManagementClient:
             return_request (bool): If True, returns the prepared request object instead of executing it
 
         Returns:
-            Union[List[Dict[str, Any]], requests.Request]: Either a list of model information dictionaries
-            or a prepared request object if return_request is True
+            object | requests.Request: Either the decoded `data` field, unvalidated (normally a list of model
+            dicts), or a prepared request object if return_request is True
 
         Raises:
             UnauthorizedError: If the request fails with a 401 status code

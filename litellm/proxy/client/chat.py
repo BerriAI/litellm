@@ -149,7 +149,7 @@ class ChatClient:
             user (Optional[str]): Unique identifier for the end user
 
         Yields:
-            Dict[str, Any]: Streaming response chunks from the server
+            object: Each streamed chunk as decoded JSON, unvalidated (normally a dict)
 
         Raises:
             UnauthorizedError: If the request fails with a 401 status code

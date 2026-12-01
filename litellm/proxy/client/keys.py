@@ -67,9 +67,9 @@ class KeysManagementClient:
             return_request (bool): If True, returns the prepared request object instead of executing it
 
         Returns:
-            Union[Dict[str, Any], requests.Request]: Either the response from the server or
-            a prepared request object if return_request is True. The response contains a list
-            of API keys with their configurations.
+            object | requests.Request: Either the server's decoded JSON body, unvalidated (normally a dict
+            holding a list of API keys with their configurations), or a prepared request object if
+            return_request is True.
 
         Raises:
             UnauthorizedError: If the request fails with a 401 status code
