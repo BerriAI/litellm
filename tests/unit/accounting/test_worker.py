@@ -1,8 +1,9 @@
+import asyncio
 import json
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
 from typing import Final, Literal
@@ -229,3 +230,102 @@ async def test_customer_daily_and_lifetime_totals_commit_once_after_delivery_rep
     assert ledger.daily["api_requests"] == 1
     assert ledger.entities == {"organization": 0.75, "team": 0.75, "member": 0.75}
     assert ledger.pending is False
+
+
+_DELIVERY_LOCK: Final = "cronjob_lock:accounting_delivery_apply"
+_Query = Callable[..., Awaitable[tuple[Mapping[str, object], ...]]]
+
+
+@dataclass
+class _GatedClaims:
+    ledger: _Ledger
+    first_claim_started: asyncio.Event = field(default_factory=asyncio.Event)
+    release_first_claim: asyncio.Event = field(default_factory=asyncio.Event)
+    claims: int = 0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery_id, attempts") and args[1] is False:
+            self.claims += 1
+            if self.claims == 1:
+                self.first_claim_started.set()
+                await self.release_first_claim.wait()
+        return await self.ledger.query(query, *args)
+
+
+def _database_over(ledger: _Ledger, query: _Query) -> PrismaClient:
+    transaction: Final = MagicMock()
+    transaction.query_raw = AsyncMock(side_effect=query)
+    transaction.execute_raw = AsyncMock(side_effect=ledger.execute)
+    batcher: Final = MagicMock()
+    batcher.litellm_verificationtoken.update_many.side_effect = ledger.update_key
+    transaction.batch_.return_value.__aenter__ = AsyncMock(return_value=batcher)
+    transaction.batch_.return_value.__aexit__ = AsyncMock(return_value=False)
+    database: Final = MagicMock(spec=PrismaClient)
+    database.tx.return_value.__aenter__ = AsyncMock(return_value=transaction)
+    database.tx.return_value.__aexit__ = AsyncMock(return_value=False)
+    return database
+
+
+@asynccontextmanager
+async def _shared_redis() -> AsyncIterator[tuple[FakeRedis, RedisCache]]:
+    server: Final = FakeServer()
+    redis: Final = FakeRedis(server=server)
+    sync_redis: Final = FakeSyncRedis(server=server)
+    cache: Final = RedisCache(host="accounting-unit.example", connection_pool=sync_redis.connection_pool)
+    cache_key: Final = cache._get_async_client_cache_key()
+    in_memory_llm_clients_cache.set_cache(key=cache_key, value=redis)
+    try:
+        yield redis, cache
+    finally:
+        in_memory_llm_clients_cache.delete_cache(key=cache_key)
+        await redis.aclose()
+        sync_redis.close()
+
+
+@pytest.mark.asyncio
+async def test_a_second_pod_claims_no_deliveries_while_the_first_pod_is_delivering() -> None:
+    gate: Final = _GatedClaims(_Ledger(pending=True, unavailable=False))
+    database: Final = _database_over(gate.ledger, gate.query)
+    first: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    second: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    async with _shared_redis() as (_redis, cache):
+        first.pod_lock_manager.redis_cache = cache
+        second.pod_lock_manager.redis_cache = cache
+        delivering: Final = asyncio.create_task(flush_accounting_deliveries(first, database, logger))
+        await gate.first_claim_started.wait()
+        await flush_accounting_deliveries(second, database, logger)
+        gate.release_first_claim.set()
+        await delivering
+
+    assert gate.claims == 1
+    assert gate.ledger.spend == 0.25
+    assert gate.ledger.pending is False
+
+
+@pytest.mark.asyncio
+async def test_the_delivery_lock_is_released_when_the_flush_finishes() -> None:
+    ledger: Final = _Ledger(pending=True, unavailable=False)
+    database: Final = _database_over(ledger, ledger.query)
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    async with _shared_redis() as (redis, cache):
+        writer.pod_lock_manager.redis_cache = cache
+        await flush_accounting_deliveries(writer, database, logger)
+
+        assert ledger.spend == 0.25
+        assert await redis.get(_DELIVERY_LOCK) is None
+
+
+@pytest.mark.asyncio
+async def test_the_delivery_lock_is_released_when_delivery_raises() -> None:
+    ledger: Final = _Ledger(pending=True, unavailable=False)
+    database: Final = _database_over(ledger, AsyncMock(side_effect=RuntimeError("claim failed")))
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    async with _shared_redis() as (redis, cache):
+        writer.pod_lock_manager.redis_cache = cache
+        with pytest.raises(RuntimeError, match="claim failed"):
+            await flush_accounting_deliveries(writer, database, logger)
+
+        assert await redis.get(_DELIVERY_LOCK) is None
