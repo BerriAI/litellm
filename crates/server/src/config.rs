@@ -2029,8 +2029,8 @@ pub(crate) struct InferenceSection {
     stream_write_timeout: Duration,
     /// Platform switch of the `fault_injection` control.
     allow_fault_injection: bool,
-    /// The capabilities every principal holds until RBAC supplies them per key and team; none by
-    /// default, so the `Capability` controls are refused.
+    /// The platform table of capabilities every principal holds (per key and team ones are decided
+    /// with plan OD-17); none by default, so the `Capability` controls are refused.
     #[serde(deserialize_with = "de_capabilities")]
     capabilities: BTreeSet<Capability>,
 }

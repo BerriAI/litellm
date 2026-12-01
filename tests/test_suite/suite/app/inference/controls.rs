@@ -494,3 +494,42 @@ async fn mock_responses_have_each_endpoints_shape() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rbac_capabilities_replace_the_platform_table() {
+    use litellm_app::identity::api_auth::ApiAuthentication;
+    use litellm_app::inference::{CapabilitySource, RbacCapabilities};
+    bounded(async {
+        let mut rig = Rig::open("inf_rbac_caps", Setup::default()).await;
+        rig.publish().await;
+        let inbound = rig.inbound(json!({}), &[]);
+        let principal = rig
+            .services()
+            .auth
+            .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
+            .await
+            .unwrap();
+        let none = RbacCapabilities::default();
+        assert!(none.capabilities(&principal).is_empty(), "the empty table refuses every capability");
+        let table = RbacCapabilities::new(std::collections::BTreeSet::from([
+            Capability::DeploymentPin,
+            Capability::Mock,
+        ]));
+        let granted = table.capabilities(&principal);
+        assert_eq!(
+            granted,
+            std::collections::BTreeSet::from([Capability::DeploymentPin, Capability::Mock])
+        );
+        assert!(!granted.contains(&Capability::ByokRequest), "a capability the table lacks is refused");
+        let mut other = (*principal).clone();
+        other.team = litellm_domain::ids::TeamId::new(ulid::Ulid::new());
+        assert_eq!(
+            table.capabilities(&other),
+            granted,
+            "the platform table is the base of every principal"
+        );
+        rig.close().await;
+    })
+    .await;
+}
