@@ -109,7 +109,6 @@ from litellm.router_rust.surface.indexes import HostedIndexes
 from litellm.router_rust.surface.model_info import HostModelInfo
 from litellm.router_rust.surface.model_list import HostedModelList
 from litellm.router_rust.surface.replay import live_registries
-from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
 from litellm.router_utils.deployment_numbers import refuse_unservable_numbers, refuse_wide_numbers
 from litellm.router_utils.endpoint_eligibility import warn_on_unenforced_endpoint_flag
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_has_io_token_limits
@@ -128,7 +127,7 @@ from litellm.types.router import (
     holds_secret_pointer,
     validate_litellm_params_strictly,
 )
-from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders
+from litellm.types.utils import LlmProviders
 from litellm.utils import (
     get_secret,
 )
@@ -299,53 +298,10 @@ def cost_map_backend_model(deployment: Deployment) -> str:
     return model_cost_inputs.backend_model(*_dumped(deployment))
 
 
-def deployment_model_cost_payload(deployment: Deployment) -> Mapping[str, object]:
-    """The ``model_info`` a deployment contributes to ``litellm.model_cost``
-    (``_deployment_model_cost_payload``): its model_info, its custom pricing, then the inherited rates."""
-    return model_cost_inputs.deployment_payload(*_dumped(deployment))
-
-
-def register_deployment_in_model_cost(
-    host: "PythonHost",
-    *,
-    model_id: str | None,
-    model_info: Mapping[str, object],
-    model: str,
-    custom_llm_provider: str | None,
-    pricing_provider: str | None = None,
-) -> None:
-    """Write a deployment's metadata into ``litellm.model_cost`` (``_register_deployment_in_model_cost``):
-    the whole entry under its id, the schema fields under its backend model key(s)."""
-    registered: Final = (
-        without(model_info, *CustomPricingLiteLLMParams.model_fields)
-        if classify_strategy_router_model(model) is not None
-        else dict(model_info)
-    )
-    register_model: Final = host.invoke("register_model")
-    if model_id is not None:
-        register_model(
-            model_cost={model_id: registered},
-            persist_across_reloads=False,
-            warning_display_name=model,
-            custom_llm_provider=pricing_provider or custom_llm_provider,
-            add_to_provider_model_sets=False,
-        )
-    register_model(
-        model_cost=model_cost_inputs.shared_registrations(model, custom_llm_provider, registered),
-        persist_across_reloads=False,
-    )
-
-
-def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> None:
-    """Register a deployment's custom and inherited pricing (``_register_deployment_pricing``)."""
-    register_deployment_in_model_cost(
-        host,
-        model_id=deployment.model_info.id,
-        model_info=deployment_model_cost_payload(deployment),
-        model=deployment.litellm_params.model,
-        custom_llm_provider=deployment.litellm_params.custom_llm_provider,
-        pricing_provider=deployment.model_info.pricing_provider,
-    )
+def register_deployment_pricing(deployment: Deployment) -> None:
+    """Register a deployment's custom and inherited pricing (``_register_deployment_pricing``): its payload under its
+    id, then its shared backend rows."""
+    model_cost_inputs.register_deployment(deployment.model_info.id, *_dumped(deployment))
 
 
 def withdraw_shared_capabilities(
@@ -1025,7 +981,7 @@ class HostRegistry(HostModelInfo):
         )
         # The values as typed: a cost written as "inf", a share written as 1e20.
         refuse_unservable_numbers(deployment.to_json(exclude_none=True, warnings=False))
-        register_deployment_pricing(self._host, deployment)
+        register_deployment_pricing(deployment)
         if model_info_is_active_for_environment(model_info=deployment.model_info) is not True:  # pyright: ignore[reportArgumentType]  # ModelInfo reads like a mapping
             verbose_router_logger.warning(
                 "Ignoring deployment %s as it is not active for environment %s",
@@ -1116,7 +1072,7 @@ class HostRegistry(HostModelInfo):
         if build.path == "create":
             return {"entry": deployment.to_json(exclude_none=True)}
         entry: Final = build.stored if build.stored is not None else deployment.to_json(exclude_none=True)
-        register_deployment_pricing(self._host, deployment)
+        register_deployment_pricing(deployment)
         build.result = deployment  # rebind-ok: the build's state, which each step advances
         return {"entry": entry}
 
@@ -1488,7 +1444,7 @@ class HostRegistry(HostModelInfo):
                     "Router: could not rebuild cost-map entry for a deployment during a price data reload"
                 )
                 continue
-            register_deployment_pricing(self._host, deployment)
+            register_deployment_pricing(deployment)
         self._invalidate_model_group_info_cache()
         if provider_unresolved:
             self._on_change()

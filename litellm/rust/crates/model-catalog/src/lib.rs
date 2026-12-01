@@ -41,6 +41,7 @@ macro_rules_attribute::attribute_alias! {
 mod bundled;
 mod catalog;
 mod cost_map;
+mod deployment;
 mod error;
 mod fallback;
 mod lower;
@@ -62,6 +63,7 @@ pub mod wire;
 pub use bundled::*;
 pub use catalog::*;
 pub use cost_map::*;
+pub use deployment::{DeploymentFields, DeploymentTable, register_deployment};
 pub use error::*;
 pub use fallback::*;
 pub use lower::{BilledPrices, billed_prices};

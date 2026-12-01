@@ -118,6 +118,13 @@ impl<'a, 'py> Published<'a, 'py> {
     pub(super) fn py(&self) -> Python<'py> {
         self.py
     }
+
+    /// Reads the published table again, after a `register_model` call that may have replaced it
+    pub(super) fn republished(&mut self) -> PyResult<()> {
+        self.rows = host::published(self.py)?;
+        self.providers = OnceCell::new();
+        Ok(())
+    }
 }
 
 impl<'py> CatalogSource<Field<'py>> for Published<'_, 'py> {

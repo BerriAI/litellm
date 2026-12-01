@@ -153,3 +153,18 @@ def attributes_ptu_cost(model_info: Mapping[str, object]) -> bool:
     from litellm.litellm_core_utils.ptu_pricing import is_ptu_cost_attribution_enabled, ptu_terms
 
     return ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled()
+
+
+def register_model(
+    rows: dict[str, object], model: str | None, custom_llm_provider: str | None, add_to_provider_model_sets: bool
+) -> None:
+    """``register_model`` of rows a deployment's registration writes, kept only until the cost map is next installed."""
+    from litellm.router_python_host import PythonHost
+
+    PythonHost().invoke("register_model")(
+        model_cost=rows,
+        persist_across_reloads=False,
+        warning_display_name=model,
+        custom_llm_provider=custom_llm_provider,
+        add_to_provider_model_sets=add_to_provider_model_sets,
+    )
