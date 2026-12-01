@@ -55,7 +55,10 @@ fn db(e: impl fmt::Display) -> UserCredentialError {
 fn seal_failure(e: OrgSealError) -> UserCredentialError {
     match e {
         OrgSealError::Dek(OrgDekError::Db(message)) => UserCredentialError::Db(message),
-        OrgSealError::NoActiveKek | OrgSealError::Dek(_) | OrgSealError::Envelope(_) => {
+        OrgSealError::NoActiveKek | OrgSealError::Dek(OrgDekError::StaleKek) => {
+            UserCredentialError::StaleKek
+        }
+        OrgSealError::Dek(_) | OrgSealError::Envelope(_) => {
             UserCredentialError::Unreadable
         }
     }
