@@ -11,7 +11,7 @@ use litellm_api_http::admin::{
     mcp_catalog, mcp_servers, mcp_sessions, mcp_settings, mcp_toolsets, tools,
 };
 use litellm_app::UlidGen;
-use litellm_app::mcp::access::{AccessGroupService, GrantService};
+use litellm_app::mcp::access::GrantService;
 use litellm_app::mcp::permissions::{PermissionService, ToolPriceService};
 use litellm_app::mcp::servers::ServerService;
 use litellm_app::mcp::sessions::SessionAdminService;
@@ -55,6 +55,9 @@ pub(crate) fn redis_config(cfg: &McpSection) -> McpRedisConfig {
     }
 }
 
+/// The MCP management routes. `/admin/v1/access-groups` is not among them: the tenancy router owns
+/// that path (one router per route), and `mcp_catalog::access_groups_router` stays unmounted until
+/// the two access group surfaces are merged (integration notes, semantic conflict 1).
 pub(crate) fn admin_routes(parts: McpAdminParts<'_>) -> Router {
     let McpAdminParts {
         cfg,
@@ -99,11 +102,6 @@ pub(crate) fn admin_routes(parts: McpAdminParts<'_>) -> Router {
                 SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)
                     .with_bootstrap_allowlist(bootstrap_allowlist(cfg)),
             ),
-            edge(),
-        ))
-        .merge(mcp_catalog::access_groups_router(
-            auth(),
-            Arc::new(AccessGroupService::new(repo(), UlidGen)),
             edge(),
         ))
         .merge(mcp_catalog::grants_router(

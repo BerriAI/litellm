@@ -84,14 +84,16 @@ impl<A, S> Clone for AdminAuth<A, S> {
     }
 }
 
-/// Routes whose last path segment names a bulk, export, erasure or manual-check operation.
-const EXPENSIVE_SEGMENTS: [&str; 6] = [
+/// Routes whose last path segment names a bulk, export, erasure, manual-check or invitation resend
+/// operation.
+const EXPENSIVE_SEGMENTS: [&str; 7] = [
     "bulk",
     "bulk-update",
     "bulk-create",
     "erasure",
     "exports",
     "health-checks",
+    "resend",
 ];
 
 /// The throttle class of a call: reads count apart from writes, and the expensive operations are
