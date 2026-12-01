@@ -546,8 +546,8 @@ fn scripted(
     CallMachine::new(None, move |host| {
         Box::pin(async move {
             for op in ops {
-                let answered = host.services.call(|reply| reply).await?;
-                assert_eq!(answered, *op);
+                let response = host.services.call(|reply| reply).await?;
+                assert_eq!(response, *op);
             }
             outcome
         })

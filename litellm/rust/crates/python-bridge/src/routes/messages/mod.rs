@@ -97,16 +97,16 @@ const SYNC_NOT_IMPLEMENTED: &str = "anthropic_messages_handler is not implemente
 #[pyfunction]
 #[pyo3(signature = (call))]
 pub(crate) fn messages(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
-    let answer = py
+    let served = py
         .import(host::ROUTE_HOST_MODULE)?
-        .getattr("sync_answer")?
+        .getattr("sync_respond")?
         .call1((call.resolved()?,))?;
-    if answer.is_none() {
+    if served.is_none() {
         return Err(pyo3::exceptions::PyValueError::new_err(
             SYNC_NOT_IMPLEMENTED,
         ));
     }
-    Ok(answer.unbind())
+    Ok(served.unbind())
 }
 
 #[pyfunction]

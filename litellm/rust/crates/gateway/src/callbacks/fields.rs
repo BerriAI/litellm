@@ -269,11 +269,11 @@ fn served_deployment(entries: &CallState) -> Option<Deployment> {
 /// The id the call's spend log row is written under, as `get_spend_logs_id` picks it: the
 /// provider's id for the answer, else the call id.
 fn spend_log_id(entries: &CallState) -> SpendLogId {
-    let answered = entries
+    let response_id = entries
         .served()
         .and_then(|served| served.response_id.as_deref());
     SpendLogId {
-        id: answered
+        id: response_id
             .into_iter()
             .chain(entries.call_id.as_deref())
             .find(|id| !id.is_empty())

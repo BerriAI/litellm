@@ -190,14 +190,14 @@ impl NativeModelCapacity {
         let redis = request.map(|request| request.0.clone());
         let in_memory = !self.rate_limits.has_redis();
         limiter_admission(py, in_memory, async move {
-            let answer = match inner
+            let response = match inner
                 .fallback_target_allowed(&stash, &key, &model, commit, redis.as_ref(), &facts)
                 .await
             {
                 Ok(allowed) => json!({"allowed": allowed}),
                 Err(error) => failure(&error),
             };
-            Ok(Pythonized(answer))
+            Ok(Pythonized(response))
         })
     }
 
@@ -218,7 +218,7 @@ impl NativeModelCapacity {
         let redis = request.map(|request| request.0.clone());
         let in_memory = !self.rate_limits.has_redis();
         limiter_admission(py, in_memory, async move {
-            let answer = match inner
+            let response = match inner
                 .enforce_frame(connection.as_ref(), &key, &model, redis.as_ref(), &facts)
                 .await
             {
@@ -230,13 +230,13 @@ impl NativeModelCapacity {
                     "model": refusal.model,
                 }}),
                 Ok(Frame::Unverifiable(error)) => {
-                    let mut answer = failure(&error);
-                    answer["unverifiable"] = json!(true);
-                    answer
+                    let mut response = failure(&error);
+                    response["unverifiable"] = json!(true);
+                    response
                 }
                 Err(error) => failure(&error),
             };
-            Ok(Pythonized(answer))
+            Ok(Pythonized(response))
         })
     }
 
@@ -266,7 +266,7 @@ impl NativeModelCapacity {
             cached_tokens,
         };
         limiter_admission(py, in_memory, async move {
-            let answer = match inner
+            let response = match inner
                 .charge_turn(
                     connection.as_ref(),
                     &key,
@@ -280,7 +280,7 @@ impl NativeModelCapacity {
                 Ok(()) => json!({}),
                 Err(error) => failure(&error),
             };
-            Ok(Pythonized(answer))
+            Ok(Pythonized(response))
         })
     }
 }

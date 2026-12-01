@@ -142,13 +142,13 @@ pub struct Resolved {
     pub policy: PolicyFacts,
 }
 
-fn truthy(value: Option<&Value>) -> bool {
-    value.is_some_and(json_truthy)
-}
-
 /// Python's `first or second`.
 fn either<'a>(first: Option<&'a Value>, second: Option<&'a Value>) -> Option<&'a Value> {
-    if truthy(first) { first } else { second }
+    if first.is_some_and(json_truthy) {
+        first
+    } else {
+        second
+    }
 }
 
 /// A Python `int`, a `bool` among them; a count that is not one counts nothing.
@@ -165,7 +165,7 @@ fn count(value: Option<&Value>) -> i64 {
 
 /// `f"{value}"` of a truthy scalar, else None.
 fn text(value: Option<&Value>) -> Option<String> {
-    if !truthy(value) {
+    if !value.is_some_and(json_truthy) {
         return None;
     }
     match value? {
@@ -243,7 +243,7 @@ pub fn aggregate_only(usage: Option<&UsageObject>) -> i64 {
         ),
         Some(UsageObject::Other) | None => return 0,
     };
-    if truthy(prompt) || truthy(completion) {
+    if prompt.is_some_and(json_truthy) || completion.is_some_and(json_truthy) {
         return 0;
     }
     count(total)
@@ -279,7 +279,7 @@ pub fn reconciled(usage: Option<&UsageObject>) -> Option<Usage> {
             ));
             let cache_reads = count(members.get("cache_read_input_tokens"));
             let cache_writes = count(members.get("cache_creation_input_tokens"));
-            let anthropic_shaped = !truthy(members.get("prompt_tokens"))
+            let anthropic_shaped = !members.get("prompt_tokens").is_some_and(json_truthy)
                 && detailed.is_none()
                 && (cache_reads != 0 || cache_writes != 0);
             if anthropic_shaped {
@@ -409,7 +409,7 @@ impl LoggedCall {
     /// Background evaluations are exempt from the caller's token limits; foreground compaction is
     /// caller traffic and is charged.
     fn exempt(&self) -> bool {
-        truthy(Some(&self.origin)) && self.origin.as_str() != Some(COMPACTION_ORIGIN)
+        json_truthy(&self.origin) && self.origin.as_str() != Some(COMPACTION_ORIGIN)
     }
 
     fn targets(&self) -> TargetFacts {
@@ -447,18 +447,18 @@ impl LoggedCall {
 
     /// `recovered_partial_usage_tokens`: the usage a failed stream recovered before it broke,
     /// charged under the rate limit type, and its reconciled split.
-    pub fn recovered(&self, kind: TokenRateLimitType) -> (i64, i64, Option<Usage>) {
+    pub fn post_call_failure_facts(&self, kind: TokenRateLimitType) -> PostCallFailureFacts {
         match self.combined_usage() {
             Some(usage @ UsageObject::Chat { members })
                 if self.provider_billed || count(members.get("completion_tokens")) > 0 =>
             {
-                (
-                    charged_tokens(Some(usage), kind),
-                    cached_tokens_left_out(Some(usage), kind),
-                    reconciled(Some(usage)),
-                )
+                PostCallFailureFacts {
+                    tpm_actual: charged_tokens(Some(usage), kind),
+                    cached_tokens_left_out: cached_tokens_left_out(Some(usage), kind),
+                    partial_usage: reconciled(Some(usage)),
+                }
             }
-            _ => (0, 0, None),
+            _ => PostCallFailureFacts::default(),
         }
     }
 
@@ -469,18 +469,13 @@ impl LoggedCall {
     }
 
     pub fn failure_facts(&self, kind: TokenRateLimitType) -> FailureFacts {
-        let (tpm_actual, cached_tokens_left_out, partial_usage) = self.recovered(kind);
-        FailureFacts {
-            call_id: self.call_id.clone(),
+        let PostCallFailureFacts {
             tpm_actual,
             cached_tokens_left_out,
             partial_usage,
-        }
-    }
-
-    pub fn post_call_failure_facts(&self, kind: TokenRateLimitType) -> PostCallFailureFacts {
-        let (tpm_actual, cached_tokens_left_out, partial_usage) = self.recovered(kind);
-        PostCallFailureFacts {
+        } = self.post_call_failure_facts(kind);
+        FailureFacts {
+            call_id: self.call_id.clone(),
             tpm_actual,
             cached_tokens_left_out,
             partial_usage,
@@ -730,20 +725,20 @@ mod tests {
             ..LoggedCall::default()
         };
         assert_eq!(
-            partial(0).recovered(TokenRateLimitType::Total),
-            (0, 0, None)
+            partial(0).post_call_failure_facts(TokenRateLimitType::Total),
+            PostCallFailureFacts::default()
         );
         assert_eq!(
-            partial(5).recovered(TokenRateLimitType::Total),
-            (
-                15,
-                0,
-                Some(Usage {
+            partial(5).post_call_failure_facts(TokenRateLimitType::Total),
+            PostCallFailureFacts {
+                tpm_actual: 15,
+                cached_tokens_left_out: 0,
+                partial_usage: Some(Usage {
                     prompt_tokens: 10,
                     completion_tokens: 5,
                     cached_tokens: 0,
-                })
-            )
+                }),
+            }
         );
     }
 
@@ -759,16 +754,16 @@ mod tests {
             ..LoggedCall::default()
         };
         assert_eq!(
-            call.recovered(TokenRateLimitType::Total),
-            (
-                777,
-                0,
-                Some(Usage {
+            call.post_call_failure_facts(TokenRateLimitType::Total),
+            PostCallFailureFacts {
+                tpm_actual: 777,
+                cached_tokens_left_out: 0,
+                partial_usage: Some(Usage {
                     prompt_tokens: 777,
                     completion_tokens: 0,
                     cached_tokens: 0,
-                })
-            )
+                }),
+            }
         );
     }
 

@@ -1728,7 +1728,7 @@ mod tests {
             _skip_parallel_check: bool,
             _ctx: Ctx<'a>,
         ) -> SeamFuture<'a, LimiterResponse> {
-            Box::pin(async move { Ok(answer("OK", Vec::new())) })
+            Box::pin(async move { Ok(limiter_response("OK", Vec::new())) })
         }
 
         fn apply<'a>(
@@ -1833,7 +1833,7 @@ mod tests {
         }
     }
 
-    fn answer(code: &str, statuses: Vec<Status>) -> LimiterResponse {
+    fn limiter_response(code: &str, statuses: Vec<Status>) -> LimiterResponse {
         LimiterResponse {
             overall_code: code.into(),
             statuses,
@@ -1923,7 +1923,11 @@ mod tests {
     #[tokio::test]
     async fn saturation_check_cache_ttl_configuration_backfills_each_read_for_its_ttl_like_python()
     {
-        let limiter = Arc::new(FakeLimiter::new(Ok(None), None, answer("OK", Vec::new())));
+        let limiter = Arc::new(FakeLimiter::new(
+            Ok(None),
+            None,
+            limiter_response("OK", Vec::new()),
+        ));
         let host = Arc::new(FakeHost);
         let engine = engine(&limiter, &host);
         let model_group = group(Some(1000), Some(100));
@@ -1953,7 +1957,7 @@ mod tests {
         let limiter = Arc::new(FakeLimiter::new(
             Err("redis down".into()),
             Some(json!(3)),
-            answer("OK", Vec::new()),
+            limiter_response("OK", Vec::new()),
         ));
         let host = Arc::new(FakeHost);
         let lines = Lines::default();
@@ -2015,7 +2019,7 @@ mod tests {
         let limiter = Arc::new(FakeLimiter::new(
             Ok(None),
             None,
-            answer("OVER_LIMIT", vec![unknown]),
+            limiter_response("OVER_LIMIT", vec![unknown]),
         ));
         let host = Arc::new(FakeHost);
         let PreCall::Refuse(refusal) = pre_call(
@@ -2065,12 +2069,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_priority_counter_is_reported_and_the_rest_are_still_counted_without_it() {
-        let limiter = Arc::new(FakeLimiter::new(Ok(None), None, answer("OK", Vec::new())));
+        let limiter = Arc::new(FakeLimiter::new(
+            Ok(None),
+            None,
+            limiter_response("OK", Vec::new()),
+        ));
         let full = status("OVER_LIMIT", PRIORITY_MODEL, "m:high", "tokens");
         let counted = status("OK", PRIORITY_MODEL, "m:high", "requests");
         limiter.script.lock().extend([
-            answer("OVER_LIMIT", vec![counted.clone(), full.clone()]),
-            answer("OK", vec![counted.clone()]),
+            limiter_response("OVER_LIMIT", vec![counted.clone(), full.clone()]),
+            limiter_response("OK", vec![counted.clone()]),
         ]);
         let host = Arc::new(FakeHost);
         let engine = engine(&limiter, &host);

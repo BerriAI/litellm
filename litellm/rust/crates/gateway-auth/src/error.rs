@@ -287,9 +287,9 @@ mod tests {
     )]
     fn a_credential_the_core_did_not_authenticate_is_answered_in_this_servers_words(
         #[case] denied: auth_core::Error,
-        #[case] answered: &str,
+        #[case] expected: &str,
     ) {
-        assert_eq!(<&'static str>::from(Error::from(denied)), answered);
+        assert_eq!(<&'static str>::from(Error::from(denied)), expected);
     }
 
     #[rstest]
@@ -297,8 +297,8 @@ mod tests {
     #[case::the_user_auth_route(NotACaller::UserAuthRoute, "not_native")]
     #[case::a_cached_admin_key(NotACaller::CachedAdmin, "not_native")]
     #[case::an_auto_registered_jwt(NotACaller::AutoRegisteredJwt, "not_native")]
-    fn an_identity_no_host_serves_is_refused(#[case] identity: NotACaller, #[case] answered: &str) {
-        assert_eq!(<&'static str>::from(Error::from(identity)), answered);
+    fn an_identity_no_host_serves_is_refused(#[case] identity: NotACaller, #[case] expected: &str) {
+        assert_eq!(<&'static str>::from(Error::from(identity)), expected);
     }
 
     #[rstest]
