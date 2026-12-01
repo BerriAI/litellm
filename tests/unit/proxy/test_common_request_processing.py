@@ -2265,14 +2265,10 @@ class TestProxyBaseLLMRequestProcessing:
         assert "x-litellm-response-cost-discount-amount" in headers
         assert float(headers["x-litellm-response-cost-discount-amount"]) == 0.000005
 
-    def test_stream_response_headers_omit_incomplete_cost(self):
-        processing = ProxyBaseLLMRequestProcessing.__new__(ProxyBaseLLMRequestProcessing)
-        processing.data = {}
-        user = MagicMock(spec=UserAPIKeyAuth)
-        user.tpm_limit = None
-        user.rpm_limit = None
-        user.max_budget = None
-        user.spend = 0
+    @pytest.mark.parametrize("served_image", [False, True])
+    def test_stream_response_headers_only_include_available_cost(self, served_image: bool):
+        processing = ProxyBaseLLMRequestProcessing(data={})
+        user = ProxyUserAPIKeyAuth()
         logging_obj = LiteLLMLoggingObj(
             model="gpt-4",
             messages=[{"role": "user", "content": "test"}],
@@ -2293,19 +2289,24 @@ class TestProxyBaseLLMRequestProcessing:
         )
 
         headers = processing._stream_response_headers(
-            hidden_params={"response_cost": 0.001},
+            served_image=served_image,
+            hidden_params={"response_cost": 0.001, "additional_headers": {"x-extra-counter": 3}},
             user_api_key_dict=user,
             logging_obj=logging_obj,
             version=None,
             callback_headers={
-                "x-litellm-response-cost": "0.067",
+                "X-LiteLLM-Response-Cost": "0.067",
                 "x-custom-header": "custom-value",
             },
         )
 
         assert "x-litellm-call-id" in headers
         assert headers["x-custom-header"] == "custom-value"
-        assert not any(key.startswith("x-litellm-response-cost") for key in headers)
+        assert headers["x-extra-counter"] == "3"
+        if served_image:
+            assert headers["x-litellm-response-cost"] == "0.001"
+        else:
+            assert not any(key.lower().startswith("x-litellm-response-cost") for key in headers)
 
     def test_get_custom_headers_without_discount_info(self):
         """
