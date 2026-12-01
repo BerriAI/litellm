@@ -91,6 +91,15 @@ pub trait PriceOverrideRepo: Send + Sync {
         org: OrgId,
         key: &str,
     ) -> impl Future<Output = Result<bool, PricingAdminError>> + Send;
+
+    /// The provider of the first live deployment of `group` that serves `model` (`<model>` or
+    /// `<provider>/<model>`): the provider a call to that group is settled under, which selects
+    /// the cost adjustment that applies to it.
+    fn group_provider(
+        &self,
+        group: ModelGroupId,
+        model: &str,
+    ) -> impl Future<Output = Result<Option<String>, PricingAdminError>> + Send;
 }
 
 /// What a cost adjustment applies to.

@@ -293,6 +293,24 @@ impl PriceOverrideRepo for PgPricingAdminRepo {
         to_u64(next)
     }
 
+    async fn group_provider(
+        &self,
+        group: ModelGroupId,
+        model: &str,
+    ) -> Result<Option<String>, PricingAdminError> {
+        sqlx::query_scalar!(
+            r#"SELECT provider FROM deployments
+                WHERE model_group_id = $1 AND deleted_at IS NULL
+                  AND (upstream_model = $2 OR provider || '/' || upstream_model = $2)
+                ORDER BY id LIMIT 1"#,
+            to_uuid(group.ulid()),
+            model
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)
+    }
+
     async fn org_deployment_priced_by(
         &self,
         org: OrgId,

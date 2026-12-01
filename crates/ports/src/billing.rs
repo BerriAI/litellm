@@ -17,8 +17,8 @@ use litellm_domain::cost::free_quota::FreeQuotaClaim;
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{
-    ApiKeyId, DeploymentId, EndUserId, EventId, InstanceId, McpServerId, MembershipId, OperationId,
-    OrgId, ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
+    ApiKeyId, DeploymentId, EndUserId, EventId, InstanceId, McpServerId, MembershipId,
+    ModelGroupId, OperationId, OrgId, ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{Budget, LimitScope};
@@ -914,6 +914,11 @@ pub struct BackfillCandidate {
     pub upstream_model: Option<String>,
     /// The model a wildcard deployment captured for the call, when the event records it.
     pub captured_model: Option<String>,
+    /// The organization a private deployment belongs to, whose own price overrides price the
+    /// event; `None` for a gateway-wide deployment or without one.
+    pub owner_org: Option<OrgId>,
+    /// The model group of the event's deployment, which selects the cost adjustment.
+    pub model_group: Option<ModelGroupId>,
     /// What earlier adjustments of the event added.
     pub adjusted: Money,
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::provider::{PriceLookup, ProviderId, upstream_model_of};
+use litellm_ports::provider::{PriceLookup, ProviderId, priced_at_or, upstream_model_of};
 
 use crate::config::SnapshotHandle;
 
@@ -50,11 +50,13 @@ impl PriceLookup for SnapshotPrices {
         if active.id != version.catalog {
             return None;
         }
+        let markup = snapshot.adjustment_for(
+            provider.0.as_str(),
+            None,
+            priced_at_or(jiff::Timestamp::now()),
+        );
         snapshot
-            .catalog
-            .as_deref()
-            .and_then(|catalog| lookup(catalog, provider.0.as_str(), model))
-            .cloned()
+            .entry_for(None, provider.0.as_str(), model, markup)
             .map(Arc::new)
     }
 
@@ -75,10 +77,10 @@ impl PriceLookup for SnapshotPrices {
             provider.0.as_str(),
             model,
         )?;
-        let adjustment = snapshot.cost_adjustments.resolve(
+        let adjustment = snapshot.adjustment_for(
             &row.provider,
             Some(row.model_group_id),
-            jiff::Timestamp::now(),
+            priced_at_or(jiff::Timestamp::now()),
         );
         Some(Arc::new(match adjustment {
             Some(markup) => entry.clone().with_markup(markup),

@@ -50,7 +50,6 @@ use super::{
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, NotArmed, PlannedOp, Ticket};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end, settle_item_partial};
-use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
@@ -231,18 +230,20 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
         let (deployment, in_flight, probe) =
             (decision.deployment, decision.in_flight, decision.probe);
         let overrides = S::session_overrides(&deployment, &inbound.query);
-        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
-            lookup(
-                catalog,
-                &deployment.provider,
-                &upstream_model_of(&deployment, requested.captured.as_deref()),
-            )
-        });
-        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        let entry = snapshot.priced_entry(
+            &deployment,
+            &upstream_model_of(&deployment, requested.captured.as_deref()),
+            self.svc.clock.now(),
+        );
+        let prices = entry
+            .as_ref()
+            .map(|e| e.lowered.prices.clone())
+            .unwrap_or_default();
         let adjustments = entry
+            .as_ref()
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
-        let context_tokens = entry.and_then(|e| e.capabilities.max_input_tokens);
+        let context_tokens = entry.as_ref().and_then(|e| e.capabilities.max_input_tokens);
         let mut live = Live {
             request_id: inbound.request_id,
             principal,

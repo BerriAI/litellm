@@ -135,9 +135,7 @@ fn token_bound(
     now: Timestamp,
 ) -> Result<UpperBound, Unboundable> {
     let entry = snapshot
-        .catalog
-        .as_deref()
-        .and_then(|catalog| lookup(catalog, &deployment.provider, model))
+        .priced_entry(deployment, model, now)
         .ok_or(Unboundable {
             unit: "cost",
             reason: "price_missing",
@@ -165,8 +163,7 @@ fn catalog_caps<'a>(
     model: &str,
 ) -> Option<&'a litellm_domain::cost::catalog::Capabilities> {
     snapshot
-        .catalog
-        .as_deref()
+        .catalog_for(deployment.owner_org)
         .and_then(|catalog| lookup(catalog, &deployment.provider, model))
         .map(|entry| &entry.capabilities)
 }

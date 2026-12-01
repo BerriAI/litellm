@@ -182,6 +182,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 &f.snapshot,
                 &frozen,
                 f.price,
+                f.priced_at,
                 &rows,
                 target.captured.as_deref(),
             );

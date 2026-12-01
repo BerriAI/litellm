@@ -49,7 +49,6 @@ use super::{BindingTarget, Deleters, IdRewriter, ResolvedRef, ResourceEndpoint, 
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp, SettleError};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::CredentialResolver;
@@ -2444,12 +2443,13 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
             catalog: catalog.id,
             overrides: OverridesRevision(snapshot.global.overrides_revision),
         };
-        let entry = snapshot
-            .catalog
-            .as_deref()
-            .and_then(|document| lookup(document, &row.provider, CONTAINER_SERVICE));
-        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        let entry = snapshot.priced_entry(&row, CONTAINER_SERVICE, svc.clock.now());
+        let prices = entry
+            .as_ref()
+            .map(|e| e.lowered.prices.clone())
+            .unwrap_or_default();
         let adjustments = entry
+            .as_ref()
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
         let now = svc.clock.now();

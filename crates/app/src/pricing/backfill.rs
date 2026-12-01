@@ -14,11 +14,15 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use litellm_domain::cost::apply::{CostError, PricingContext};
+use std::collections::BTreeMap;
+
 use litellm_domain::cost::backfill::{
-    ModelPrices, OverrideError, adjustment, explicit_cache, parse_model_prices,
+    CostAdjustments, ModelPrices, OverrideError, ParsedOverrides, adjustment, explicit_cache,
+    parse_model_prices, parse_org_prices,
 };
+use litellm_domain::cost::lower::LoweredEntry;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::EventId;
+use litellm_domain::ids::{EventId, OrgId};
 use litellm_domain::money::Money;
 use litellm_domain::router::policy::CAPTURE_PLACEHOLDER;
 use litellm_ports::billing::{
@@ -96,8 +100,17 @@ pub async fn run<R: PricingRepo, G: IdGen>(
         revision,
         ..BackfillReport::default()
     };
-    if !parsed.prices.is_empty() {
-        scan(repo, ids, lease, cfg, &parsed.prices, &mut report).await?;
+    let orgs = parse_org_prices(&latest.content)
+        .map_err(|source| BackfillError::Overrides { revision, source })?;
+    let adjustments = CostAdjustments::parse(&latest.content)
+        .map_err(|source| BackfillError::Overrides { revision, source })?;
+    let held = Held {
+        global: parsed.prices,
+        orgs,
+        adjustments,
+    };
+    if !held.global.is_empty() || held.orgs.values().any(|org| !org.prices.is_empty()) {
+        scan(repo, ids, lease, cfg, &held, &mut report).await?;
     }
     if !latest.finished && !report.truncated {
         repo.mark_revision(lease, revision).await?;
@@ -117,7 +130,7 @@ async fn scan<R: PricingRepo, G: IdGen>(
     ids: &G,
     lease: &LeaderLease,
     cfg: BackfillConfig,
-    prices: &ModelPrices,
+    held: &Held,
     report: &mut BackfillReport,
 ) -> Result<(), BackfillError> {
     let revision = report.revision;
@@ -132,7 +145,7 @@ async fn scan<R: PricingRepo, G: IdGen>(
             .await?;
         let mut items = Vec::new();
         for candidate in &page {
-            match outcome(prices, ids, revision, candidate) {
+            match outcome(held, ids, revision, candidate) {
                 Ok(Outcome::Adjust(item)) => items.push(item),
                 Ok(Outcome::Unchanged) => report.unchanged += 1,
                 Ok(Outcome::Unresolved) => report.unresolved += 1,
@@ -177,10 +190,52 @@ fn model_of(candidate: &BackfillCandidate) -> Option<String> {
     Some(template.replace(CAPTURE_PLACEHOLDER, captured))
 }
 
+/// What an override version holds: the gateway-wide prices, each organization's own and the live
+/// cost adjustments.
+struct Held {
+    global: ModelPrices,
+    orgs: BTreeMap<OrgId, ParsedOverrides>,
+    adjustments: CostAdjustments,
+}
+
+impl Held {
+    /// The entry that prices `model` for an event of `candidate`, as settlement under this version
+    /// would: the organization's entry over the gateway-wide one for a private deployment, with
+    /// the cost adjustment in force at the event's time laid over the rates.
+    fn entry(
+        &self,
+        candidate: &BackfillCandidate,
+        provider: &str,
+        model: &str,
+    ) -> Option<LoweredEntry> {
+        let own = candidate
+            .owner_org
+            .and_then(|org| self.orgs.get(&org))
+            .and_then(|org| org.prices.lookup(provider, model));
+        let base = self.global.lookup(provider, model);
+        let mut entry = match (own, base) {
+            (Some(own), Some(base)) => LoweredEntry {
+                prices: base.prices.overlaid(&own.prices),
+                adjustments: base.adjustments.clone(),
+                report: base.report.clone(),
+            },
+            (Some(only), None) | (None, Some(only)) => only.clone(),
+            (None, None) => return None,
+        };
+        if let Some(markup) =
+            self.adjustments
+                .resolve(provider, candidate.model_group, candidate.at.event_at)
+        {
+            entry.adjustments = entry.adjustments.with_markup(markup);
+        }
+        Some(entry)
+    }
+}
+
 /// What the version adds for one event: the original's missing meters priced under the model's
 /// entry, less what earlier adjustments added. A version that prices them lower adds nothing.
 fn outcome<G: IdGen>(
-    prices: &ModelPrices,
+    held: &Held,
     ids: &G,
     revision: u64,
     candidate: &BackfillCandidate,
@@ -189,7 +244,7 @@ fn outcome<G: IdGen>(
         return Ok(Outcome::Unresolved);
     };
     let provider = candidate.provider.as_deref().unwrap_or_default();
-    let Some(entry) = prices.lookup(provider, &model) else {
+    let Some(entry) = held.entry(candidate, provider, &model) else {
         return Ok(Outcome::Unchanged);
     };
     let ctx = PricingContext {
@@ -200,7 +255,7 @@ fn outcome<G: IdGen>(
             overrides: OverridesRevision(revision),
         },
     };
-    let breakdown = adjustment(&candidate.detail, &candidate.missing, entry, &ctx)?;
+    let breakdown = adjustment(&candidate.detail, &candidate.missing, &entry, &ctx)?;
     let amount = breakdown.total.checked_sub(candidate.adjusted)?;
     if amount <= Money::ZERO {
         return Ok(Outcome::Unchanged);

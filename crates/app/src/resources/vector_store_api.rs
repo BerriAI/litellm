@@ -42,7 +42,6 @@ use super::vector_stores::{
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::count_tokens::counted_in_rate;
@@ -275,15 +274,17 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
         let svc = &*self.svc;
         let snapshot = svc.snapshot.load();
         let price = price_version(&snapshot)?;
-        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
-            lookup(
-                catalog,
-                &deployment.provider,
-                &upstream_model_of(&deployment, None),
-            )
-        });
-        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        let entry = snapshot.priced_entry(
+            &deployment,
+            &upstream_model_of(&deployment, None),
+            svc.clock.now(),
+        );
+        let prices = entry
+            .as_ref()
+            .map(|e| e.lowered.prices.clone())
+            .unwrap_or_default();
         let adjustments = entry
+            .as_ref()
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
         let ctx = PricingContext {

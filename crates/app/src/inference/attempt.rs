@@ -558,6 +558,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             snapshot,
             resume.map_or(&f.frozen, |resume| &resume.frozen),
             f.price,
+            f.priced_at,
             std::slice::from_ref(deployment),
             target.captured.as_deref(),
         );
@@ -795,8 +796,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let model = upstream_model_of(row, target.captured.as_deref()).into_owned();
         let entry = f
             .snapshot
-            .catalog
-            .as_deref()
+            .catalog_for(row.owner_org)
             .and_then(|catalog| lookup(catalog, &row.provider, &model));
         let caps = entry.map_or_else(Default::default, |entry| {
             crate::bridge::ModelCaps::of_catalog(&entry.capabilities)
@@ -962,8 +962,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             provider_params: &prepared.row.params.provider,
             flags: f
                 .snapshot
-                .catalog
-                .as_deref()
+                .catalog_for(prepared.row.owner_org)
                 .and_then(|catalog| {
                     lookup(
                         catalog,
@@ -1134,10 +1133,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         deployment: &DeploymentRow,
         captured: Option<&str>,
     ) -> OwnedPricing {
+        // The adjustment is the one the call was bounded under, pinned at its freeze.
         let entry = f.snapshot.priced_entry(
             deployment,
             &upstream_model_of(deployment, captured),
-            event_at,
+            f.priced_at,
         );
         OwnedPricing::new(entry.as_ref(), event_at, f.price)
     }
@@ -1712,6 +1712,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 &f.snapshot,
                 &f.frozen,
                 f.price,
+                f.priced_at,
                 std::slice::from_ref(deployment),
                 f.requested.captured.as_deref(),
             );

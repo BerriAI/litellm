@@ -593,8 +593,7 @@ impl BatchesService {
             .div_ceil(self.cfg.min_line_bytes.max(1))
             .clamp(1, MAX_BATCH_LINES);
         let caps = snapshot
-            .catalog
-            .as_deref()
+            .catalog_for(deployment.owner_org)
             .and_then(|catalog| lookup(catalog, &deployment.provider, &deployment.upstream_model))
             .map(|entry| &entry.capabilities);
         GroupBound {
@@ -631,9 +630,7 @@ impl BatchesService {
             .find(|d| d.provider == exec.provider)
             .ok_or(missing)?;
         let entry = snapshot
-            .catalog
-            .as_deref()
-            .and_then(|catalog| lookup(catalog, &priced_by.provider, &priced_by.upstream_model))
+            .priced_entry(&priced_by, &priced_by.upstream_model, self.clock.now())
             .ok_or(missing)?;
         let inputs = BoundInputs {
             input_tokens: Some(row.input_tokens),

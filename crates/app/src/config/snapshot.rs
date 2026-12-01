@@ -7,7 +7,8 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use litellm_domain::cost::backfill::CostAdjustments;
 use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry};
-use litellm_domain::ids::{DeploymentId, OrgId};
+use litellm_domain::cost::price::Markup;
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
 use litellm_ports::config::{DeploymentRow, GlobalConfig, McpConfig, OrgConfig, RevisionVector};
 use tokio::sync::watch;
 
@@ -38,25 +39,45 @@ impl Snapshot {
             .or(self.catalog.as_deref())
     }
 
-    /// The catalog entry that prices `model` served by `row` at `at`, with the cost adjustment of
-    /// the price version that applies to the row's provider and model group. The one lookup the
-    /// admission bound, the settlement and the estimate price a deployment's call from.
+    /// The cost adjustment of the price version that applies at `at` to a call served by
+    /// `provider`; a call of a model group names it, one without a group (a resource, a guardrail,
+    /// a passthrough) is adjusted at the provider's level only.
+    pub fn adjustment_for(
+        &self,
+        provider: &str,
+        group: Option<ModelGroupId>,
+        at: jiff::Timestamp,
+    ) -> Option<Markup> {
+        self.cost_adjustments.resolve(provider, group, at)
+    }
+
+    /// The catalog entry that prices `model` served by `provider` for `owner`: the owner
+    /// organization's own catalog for its private deployments, the cost adjustment `markup` laid
+    /// over the rates. The one function every billing path prices from, so the admission bound, the
+    /// settlement and the estimate agree.
+    pub fn entry_for(
+        &self,
+        owner: Option<OrgId>,
+        provider: &str,
+        model: &str,
+        markup: Option<Markup>,
+    ) -> Option<CatalogEntry> {
+        let entry = crate::catalog::lookup(self.catalog_for(owner)?, provider, model)?;
+        Some(match markup {
+            Some(markup) => entry.clone().with_markup(markup),
+            None => entry.clone(),
+        })
+    }
+
+    /// [`entry_for`](Snapshot::entry_for) for a call of the deployment `row`, adjusted as of `at`.
     pub fn priced_entry(
         &self,
         row: &DeploymentRow,
         model: &str,
         at: jiff::Timestamp,
     ) -> Option<CatalogEntry> {
-        let entry = crate::catalog::lookup(self.catalog_for(row.owner_org)?, &row.provider, model)?;
-        Some(
-            match self
-                .cost_adjustments
-                .resolve(&row.provider, Some(row.model_group_id), at)
-            {
-                Some(markup) => entry.clone().with_markup(markup),
-                None => entry.clone(),
-            },
-        )
+        let markup = self.adjustment_for(&row.provider, Some(row.model_group_id), at);
+        self.entry_for(row.owner_org, &row.provider, model, markup)
     }
 
     /// The deployment `id` among the global ones and those of `org`, with the name of its model

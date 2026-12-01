@@ -409,8 +409,7 @@ fn expand_wildcard(
         .flat_map(|deployment| {
             let listed = view
                 .snapshot
-                .catalog
-                .as_deref()
+                .catalog_for(deployment.owner_org)
                 .filter(|_| from_catalog)
                 .map(|catalog| catalog_captures(catalog, deployment))
                 .unwrap_or_default();

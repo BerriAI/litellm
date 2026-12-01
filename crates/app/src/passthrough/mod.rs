@@ -696,7 +696,7 @@ impl PassthroughService {
         };
         let request_meter = Meter::Input(InputUnit::Request);
         CallPlan {
-        captured_model: None,
+            captured_model: None,
             admit_effects: effects,
             served_group: target
                 .group
@@ -812,15 +812,16 @@ impl PassthroughService {
         })?;
         let version = self.version().ok()?;
         let snapshot = self.p.snapshot.load();
-        let catalog = snapshot.catalog.as_deref()?;
-        let entry = crate::catalog::lookup(catalog, handler.catalog_provider(), &limits.model)?;
+        let at = jiff::Timestamp::now();
+        let markup = snapshot.adjustment_for(handler.catalog_provider(), None, at);
+        let entry = snapshot.entry_for(None, handler.catalog_provider(), &limits.model, markup)?;
         let usage = Usage {
             input_uncached: u64::try_from(prepared.body.len()).ok()?,
             output_text: limits.max_output_tokens,
             ..Usage::estimated()
         };
         let ctx = PricingContext {
-            at: jiff::Timestamp::now(),
+            at,
             explicit_cache: false,
             price_version: version,
         };

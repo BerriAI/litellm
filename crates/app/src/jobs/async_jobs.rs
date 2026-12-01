@@ -51,7 +51,6 @@ use serde_json::Value;
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::catalog::lookup;
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::error::AppError;
 use crate::inference::{
@@ -530,9 +529,7 @@ pub(crate) fn service_bound(
     now: Timestamp,
 ) -> Result<UpperBound, Unboundable> {
     let entry = snapshot
-        .catalog
-        .as_deref()
-        .and_then(|catalog| lookup(catalog, &deployment.provider, model))
+        .priced_entry(deployment, model, now)
         .ok_or(Unboundable {
             unit: "cost",
             reason: "price_missing",
@@ -937,14 +934,11 @@ impl AsyncJobService {
             self.admission.abandon(ticket).await;
             return Err(AppError::Admission(error));
         }
-        let pricing_entry = self.snapshot.load().catalog.clone();
-        let owned = OwnedPricing::new(
-            pricing_entry.as_deref().and_then(|catalog| {
-                lookup(catalog, &deployment.provider, &deployment.upstream_model)
-            }),
-            event_at,
-            price,
-        );
+        let pricing_entry =
+            self.snapshot
+                .load()
+                .priced_entry(&deployment, &deployment.upstream_model, event_at);
+        let owned = OwnedPricing::new(pricing_entry.as_ref(), event_at, price);
         let credentials = match self.access.credentials.resolve(deployment, None).await {
             Ok(credentials) => credentials,
             Err(error) => {
