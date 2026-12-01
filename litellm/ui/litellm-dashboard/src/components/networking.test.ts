@@ -571,18 +571,20 @@ describe("uiSpendLogsCall refused request", () => {
     global.fetch = originalFetch;
   });
 
+  const request = {
+    accessToken: "token",
+    start_date: "2026-01-01 00:00:00",
+    end_date: "2026-01-02 00:00:00",
+    params: { error_code: "429" },
+  };
+
   const refusedWith = (status: number, message: string) => {
     global.fetch = vi.fn().mockResolvedValue({
       ok: false,
       status,
       json: vi.fn().mockResolvedValue({ error: { message, type: "bad_request", param: "error_code", code: "400" } }),
     } as any) as any;
-    return Networking.uiSpendLogsCall({
-      accessToken: "token",
-      start_date: "2026-01-01 00:00:00",
-      end_date: "2026-01-02 00:00:00",
-      params: { error_code: "429" },
-    }).then(
+    return Networking.uiSpendLogsCall(request).then(
       () => null,
       (error: unknown) => error,
     );
