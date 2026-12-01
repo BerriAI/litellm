@@ -464,3 +464,21 @@ async fn send(rig: &AdminRig, req: super::Req) -> (StatusCode, Value) {
     let status = resp.status();
     (status, body_json(resp).await)
 }
+
+#[tokio::test]
+async fn team_filter_narrows_the_key_list_and_never_widens_the_visible_scope() {
+    let rig = AdminRig::new("keys_list_team_filter").await;
+    let alice = member(&rig, "alice@example.test").await;
+    create(&rig, &alice, "a-1", &create_body(rig.base.team)).await;
+    let team = rig.base.team;
+    let (status, of_team) =
+        get_json(&rig, &alice.browser, &format!("/admin/v1/keys?team_id={team}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(of_team["items"].as_array().unwrap().len(), 1, "{of_team}");
+    let other = litellm_domain::ids::TeamId::new(ulid::Ulid::new());
+    let (_, elsewhere) =
+        get_json(&rig, &alice.browser, &format!("/admin/v1/keys?team_id={other}")).await;
+    assert!(elsewhere["items"].as_array().unwrap().is_empty(), "{elsewhere}");
+    let (status, bad) = get_json(&rig, &alice.browser, "/admin/v1/keys?team_id=nope").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+}

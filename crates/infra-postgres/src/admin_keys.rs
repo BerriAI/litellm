@@ -158,6 +158,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
                   AND ($7::text IS NULL OR name ILIKE $7 OR key_prefix ILIKE $7)
                   AND ($8::uuid IS NULL OR project_id = $8)
                   AND ($9::uuid IS NULL OR owner_user_id = $9)
+                  AND ($13::uuid IS NULL OR team_id = $13)
                   AND ($10::uuid IS NULL OR id > $10)
                   AND state <> 'pending_claim'
                 ORDER BY id
@@ -173,7 +174,8 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             filter.owner.map(|u| to_uuid(u.ulid())),
             after.map(|a| to_uuid(a.ulid())),
             i64::from(limit),
-            &projects
+            &projects,
+            filter.team.map(|t| to_uuid(t.ulid()))
         )
         .fetch_all(&self.pool)
         .await

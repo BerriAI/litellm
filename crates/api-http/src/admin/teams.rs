@@ -64,7 +64,7 @@ fn team_json(row: &TeamRow) -> Value {
     })
 }
 
-#[utoipa::path(get, path = "/admin/v1/teams", tag = "teams", operation_id = "teams_list", params(("joinable" = Option<String>, Query, description = "true: the teams the caller may join"), ("state" = Option<String>, Query, description = "deleted"), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::TeamPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(get, path = "/admin/v1/teams", tag = "teams", operation_id = "teams_list", params(("joinable" = Option<String>, Query, description = "true: the teams the caller may join"), ("state" = Option<String>, Query, description = "deleted"), ("org_id" = Option<String>, Query, description = "only the teams of this organization, within the caller's visible scope"), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::TeamPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn list<Au: AdminAuthority, T: TenancyFlows>(
     State(st): State<Group<Au, T>>,
     caller: AdminCaller,
@@ -74,6 +74,7 @@ async fn list<Au: AdminAuthority, T: TenancyFlows>(
     let joinable: Option<String> = query_param(&query, "joinable")?;
     let state: Option<String> = query_param(&query, "state")?;
     let q: Option<String> = query_param(&query, "q")?;
+    let org: Option<OrgId> = query_param(&query, "org_id")?;
     let deleted = match state.as_deref() {
         None | Some("active") => false,
         Some("deleted") => true,
@@ -91,7 +92,7 @@ async fn list<Au: AdminAuthority, T: TenancyFlows>(
     let rows = match joinable.as_deref() {
         None => {
             st.service
-                .list_teams(&caller.actor, deleted, q, after, limit)
+                .list_teams(&caller.actor, deleted, q, org, after, limit)
                 .await
         }
         Some("true") if !deleted => {

@@ -404,6 +404,7 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
         scope: &VisibleScope,
         deleted: bool,
         q: Option<&str>,
+        org: Option<litellm_domain::ids::OrgId>,
         after: Option<(String, TeamId)>,
         limit: u32,
     ) -> Result<Vec<TeamRow>, TenancyError> {
@@ -431,6 +432,7 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                   AND (deleted_at IS NOT NULL) = $4
                   AND ($5::text IS NULL OR (name, id) > ($5, $6::uuid))
                   AND ($8::text IS NULL OR strpos(lower(name), lower($8)) > 0)
+                  AND ($9::uuid IS NULL OR org_id = $9)
                 ORDER BY name, id
                 LIMIT $7"#,
             platform,
@@ -440,7 +442,8 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             after_name,
             after_id,
             i64::from(limit),
-            q
+            q,
+            org.map(|o| to_uuid(o.ulid()))
         )
         .fetch_all(&self.pool)
         .await

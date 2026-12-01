@@ -302,7 +302,7 @@ fn key_json(key: &KeyRow) -> Value {
     })
 }
 
-#[utoipa::path(get, path = "/admin/v1/keys", tag = "keys", operation_id = "keys_list", params(("q" = Option<String>, Query), ("state" = Option<String>, Query, description = "deleted"), ("owner" = Option<String>, Query, description = "me"), ("project_id" = Option<String>, Query), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::KeyPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(get, path = "/admin/v1/keys", tag = "keys", operation_id = "keys_list", params(("q" = Option<String>, Query), ("state" = Option<String>, Query, description = "deleted"), ("owner" = Option<String>, Query, description = "me"), ("project_id" = Option<String>, Query), ("team_id" = Option<String>, Query, description = "only the keys of this team, within the caller's visible scope"), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::KeyPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn list<Au: AdminAuthority, V: KeyViewFlows>(
     State(st): State<Group<Au, V>>,
     caller: AdminCaller,
@@ -319,6 +319,7 @@ async fn list<Au: AdminAuthority, V: KeyViewFlows>(
             Some(_) => return Err(AdminError::bad_request("`state` is `deleted` or absent")),
         },
         project: query_param::<ProjectId>(&query, "project_id")?,
+        team: query_param::<TeamId>(&query, "team_id")?,
         owner: match owner.as_deref() {
             None => None,
             Some("me") => Some(caller_user(&caller)?),
