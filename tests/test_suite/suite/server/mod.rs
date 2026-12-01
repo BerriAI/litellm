@@ -2,18 +2,18 @@
 //! `pg_heavy` serial group: each server holds about eight PostgreSQL connections.
 
 mod config;
+mod mcp_assembly;
+mod mcp_wiring;
 mod metrics_port;
+mod p10_maintenance;
+mod p10_wiring;
 mod p2_wiring;
 pub(crate) mod p3_wiring;
 mod p4_wiring;
 mod p5_tokenizer_wiring;
 pub(crate) mod p6_wiring;
 mod p8_wiring;
-mod mcp_assembly;
-mod mcp_wiring;
 mod p9_wiring;
-mod p10_maintenance;
-mod p10_wiring;
 mod roles;
 mod seed;
 mod startup;

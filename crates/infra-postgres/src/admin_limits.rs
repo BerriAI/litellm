@@ -15,11 +15,15 @@ use litellm_ports::tenancy::{
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::admin_tenancy::{check_violation, expected, nonneg, scope_arrays, stale_or_missing, version_of};
+use crate::admin_tenancy::{
+    check_violation, expected, nonneg, scope_arrays, stale_or_missing, version_of,
+};
 use crate::end_users::notify_end_user;
 use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
-use crate::tenancy::{Audited, blocked_by, bump_org, commit, org_id, persistence, record, write_error};
+use crate::tenancy::{
+    Audited, blocked_by, bump_org, commit, org_id, persistence, record, write_error,
+};
 
 /// Templates through the admin pool.
 #[derive(Debug, Clone)]
@@ -111,7 +115,11 @@ async fn referrers(
         )
         .fetch_all(&mut *conn)
         .await
-        .map(|rows| rows.into_iter().map(|r| (r.id, r.org_id)).collect::<Vec<_>>())
+        .map(|rows| {
+            rows.into_iter()
+                .map(|r| (r.id, r.org_id))
+                .collect::<Vec<_>>()
+        })
     } else {
         sqlx::query!(
             "SELECT id, org_id FROM end_users WHERE limit_template_id = $1",
@@ -119,7 +127,11 @@ async fn referrers(
         )
         .fetch_all(&mut *conn)
         .await
-        .map(|rows| rows.into_iter().map(|r| (r.id, r.org_id)).collect::<Vec<_>>())
+        .map(|rows| {
+            rows.into_iter()
+                .map(|r| (r.id, r.org_id))
+                .collect::<Vec<_>>()
+        })
     }
     .map_err(persistence)?;
     found.count = u64::try_from(teams.len() + keys.len() + end_users.len()).map_err(persistence)?;

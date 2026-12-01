@@ -16,15 +16,19 @@ use litellm_domain::limits::LimitPolicy;
 use litellm_domain::responses::StorePolicy;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 use super::error::AdminError;
 use super::etag::with_etag;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
 use super::identity::present;
+use super::openapi::{JoinReply, TeamView};
 use super::paging::{decode_cursor, encode_cursor, paged};
-use super::{LimitPolicyBody, created, ok, parsed, path_id, query_param, tenancy_error};
+use super::{
+    LimitPolicyBody, count, created, id_reply, ok, page_reply, parsed, path_id, query_param, shape,
+    tenancy_error, version_reply,
+};
 use crate::session::PublicEdge;
 
 pub fn router<Au, T>(auth: Au, service: Arc<T>, edge: PublicEdge) -> Router
@@ -36,7 +40,9 @@ where
         .route("/admin/v1/teams", get(list::<Au, T>).post(create::<Au, T>))
         .route(
             "/admin/v1/teams/{id}",
-            get(read::<Au, T>).patch(update::<Au, T>).delete(remove::<Au, T>),
+            get(read::<Au, T>)
+                .patch(update::<Au, T>)
+                .delete(remove::<Au, T>),
         )
         .route("/admin/v1/teams/{id}/join", post(join::<Au, T>))
         .route("/admin/v1/teams/{id}/block", post(block::<Au, T>))
@@ -45,7 +51,10 @@ where
             "/admin/v1/teams/{id}/member-permissions",
             get(member_permissions::<Au, T>),
         )
-        .route("/admin/v1/teams/{id}/limit-policy", put(put_policy::<Au, T>))
+        .route(
+            "/admin/v1/teams/{id}/limit-policy",
+            put(put_policy::<Au, T>),
+        )
         .with_state(Group {
             auth,
             service,
@@ -53,15 +62,19 @@ where
         })
 }
 
+fn team_view(row: &TeamRow) -> TeamView {
+    TeamView {
+        id: row.id.to_string(),
+        org_id: row.org.to_string(),
+        name: row.name.clone(),
+        version: row.version,
+        blocked: row.blocked,
+        deleted: row.deleted,
+    }
+}
+
 fn team_json(row: &TeamRow) -> Value {
-    json!({
-        "id": row.id,
-        "org_id": row.org,
-        "name": row.name,
-        "version": row.version,
-        "blocked": row.blocked,
-        "deleted": row.deleted,
-    })
+    shape(&team_view(row))
 }
 
 #[utoipa::path(get, path = "/admin/v1/teams", tag = "teams", operation_id = "teams_list", params(("joinable" = Option<String>, Query, description = "true: the teams the caller may join"), ("state" = Option<String>, Query, description = "deleted"), ("org_id" = Option<String>, Query, description = "only the teams of this organization, within the caller's visible scope"), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::TeamPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
@@ -110,10 +123,10 @@ async fn list<Au: AdminAuthority, T: TenancyFlows>(
     let (rows, next_cursor) = paged(rows, page.limit, |t| {
         encode_cursor(&t.name, &t.id.to_string())
     });
-    Ok(ok(&json!({
-        "items": rows.iter().map(team_json).collect::<Vec<_>>(),
-        "next_cursor": next_cursor,
-    })))
+    Ok(ok(&page_reply(
+        rows.iter().map(team_json).collect(),
+        next_cursor,
+    )))
 }
 
 #[utoipa::path(post, path = "/admin/v1/teams/{id}/join", tag = "teams", params(("id" = String, Path)), responses((status = 201, body = crate::admin::openapi::JoinReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
@@ -128,41 +141,45 @@ async fn join<Au: AdminAuthority, T: TenancyFlows>(
         .join_team(&caller.actor, team)
         .await
         .map_err(|e| AdminError::from(to_failure(e)))?;
-    Ok(created(
-        &json!({"membership_id": membership, "team_id": team}),
-    ))
+    Ok(created(&shape(&JoinReply {
+        membership_id: membership.to_string(),
+        team_id: team.to_string(),
+    })))
 }
 
 fn detail_json(detail: &TeamDetail) -> Value {
-    let mut view = team_json(&detail.row);
-    if let Value::Object(map) = &mut view {
-        for (name, value) in [
-            ("allowed_models", json!(detail.allowed_models)),
-            ("model_aliases", detail.model_aliases.clone()),
-            ("allowed_tags", json!(detail.allowed_tags)),
-            ("default_tags", json!(detail.default_tags)),
-            ("end_user_sources", json!(detail.end_user_sources)),
-            ("priority_class", json!(detail.priority_class)),
-            ("ptu_share", json!(detail.ptu_share)),
-            ("store_policy", json!(detail.store_policy)),
-            ("joinable", json!(detail.joinable)),
-            ("policies", json!(detail.policies)),
-            ("allowed_prompts", json!(detail.allowed_prompts)),
-            ("allowed_plugins", json!(detail.allowed_plugins)),
-            ("allowed_search_tools", json!(detail.allowed_search_tools)),
-            ("allowed_harnesses", json!(detail.allowed_harnesses)),
-        ] {
-            map.insert(name.to_owned(), value);
-        }
-    }
-    view
+    let row = &detail.row;
+    shape(&TeamDetailView {
+        id: row.id.to_string(),
+        org_id: row.org.to_string(),
+        name: row.name.clone(),
+        version: row.version,
+        blocked: row.blocked,
+        deleted: row.deleted,
+        allowed_models: detail.allowed_models.clone(),
+        model_aliases: detail.model_aliases.clone(),
+        allowed_tags: detail.allowed_tags.clone(),
+        default_tags: detail.default_tags.clone(),
+        end_user_sources: detail.end_user_sources.clone(),
+        priority_class: detail.priority_class.clone(),
+        ptu_share: detail.ptu_share.clone(),
+        store_policy: detail.store_policy.clone(),
+        joinable: detail.joinable,
+        policies: detail.policies.clone(),
+        allowed_prompts: detail.allowed_prompts.clone(),
+        allowed_plugins: detail.allowed_plugins.clone(),
+        allowed_search_tools: detail.allowed_search_tools.clone(),
+        allowed_harnesses: detail.allowed_harnesses.clone(),
+    })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = TeamCreateBody)]
+pub(crate) struct CreateBody {
     org_id: String,
     name: String,
+    #[schema(value_type = Option<Object>)]
     limit_policy: Option<LimitPolicy>,
     allowed_models: Option<Vec<String>>,
 }
@@ -187,7 +204,7 @@ async fn create<Au: AdminAuthority, T: TenancyFlows>(
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 async fn read<Au: AdminAuthority, T: TenancyFlows>(
@@ -203,9 +220,10 @@ async fn read<Au: AdminAuthority, T: TenancyFlows>(
     Ok(with_etag(ok(&detail_json(&detail)), detail.row.version))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = TeamPatchBody)]
+pub(crate) struct PatchBody {
     name: Option<String>,
     allowed_models: Option<Vec<String>>,
     model_aliases: Option<BTreeMap<String, String>>,
@@ -214,10 +232,13 @@ struct PatchBody {
     default_tags: Option<Vec<String>>,
     end_user_sources: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
     priority_class: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
     ptu_share: Option<Option<Decimal>>,
     #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<Object>)]
     store_policy: Option<Option<StorePolicy>>,
     joinable: Option<bool>,
     policies: Option<Vec<String>>,
@@ -265,7 +286,7 @@ async fn update<Au: AdminAuthority, T: TenancyFlows>(
         .update_team(&caller.actor, path_id(&id)?, version, body.into())
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn set_blocked<Au: AdminAuthority, T: TenancyFlows>(
@@ -285,7 +306,7 @@ async fn set_blocked<Au: AdminAuthority, T: TenancyFlows>(
         .update_team(&caller.actor, path_id(id)?, version, patch)
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn block<Au: AdminAuthority, T: TenancyFlows>(
@@ -327,10 +348,10 @@ async fn remove<Au: AdminAuthority, T: TenancyFlows>(
         .delete_team(&caller.actor, path_id(&id)?, mode)
         .await
         .map_err(tenancy_error)?;
-    Ok(ok(&json!({
-        "revoked_keys": effects.revoked_keys,
-        "revoked_pending": effects.revoked_pending,
-        "disabled_service_accounts": effects.disabled_service_accounts,
+    Ok(ok(&shape(&super::organizations::OrgDeleteEffects {
+        revoked_keys: count(effects.revoked_keys),
+        revoked_pending: count(effects.revoked_pending),
+        disabled_service_accounts: count(effects.disabled_service_accounts),
     })))
 }
 
@@ -344,7 +365,9 @@ async fn member_permissions<Au: AdminAuthority, T: TenancyFlows>(
         .member_permissions(&caller.actor, path_id(&id)?)
         .await
         .map_err(tenancy_error)?;
-    Ok(ok(&json!({"permissions": permissions})))
+    Ok(ok(&shape(&TeamMemberPermissionsReply {
+        permissions: permissions.into_iter().map(str::to_owned).collect(),
+    })))
 }
 
 async fn put_policy<Au: AdminAuthority, T: TenancyFlows>(
@@ -363,5 +386,39 @@ async fn put_policy<Au: AdminAuthority, T: TenancyFlows>(
         .set_limit_policy(&caller.actor, LimitTarget::Team(team), body.policy, version)
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
+}
+
+/// A team in full: the listed members and the settings `GET /teams/{id}` adds; the response also
+/// carries its version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct TeamDetailView {
+    pub id: String,
+    pub org_id: String,
+    pub name: String,
+    pub version: u64,
+    pub blocked: bool,
+    pub deleted: bool,
+    pub allowed_models: Vec<String>,
+    #[schema(value_type = Object)]
+    pub model_aliases: Value,
+    pub allowed_tags: Vec<String>,
+    pub default_tags: Vec<String>,
+    pub end_user_sources: Vec<String>,
+    pub priority_class: Option<String>,
+    pub ptu_share: Option<String>,
+    #[schema(value_type = Option<Object>)]
+    pub store_policy: Option<Value>,
+    pub joinable: bool,
+    pub policies: Vec<String>,
+    pub allowed_prompts: Vec<String>,
+    pub allowed_plugins: Vec<String>,
+    pub allowed_search_tools: Vec<String>,
+    pub allowed_harnesses: Vec<String>,
+}
+
+/// The permissions a plain member of the team holds.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct TeamMemberPermissionsReply {
+    pub permissions: Vec<String>,
 }

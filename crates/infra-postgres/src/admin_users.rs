@@ -466,7 +466,9 @@ impl ServiceAccountTagRepo for PgServiceAccountTagRepo {
         .await
         .map_err(persistence)?
         .ok_or(TenancyError::NotFound)?;
-        service_account_row(r.id, r.org_id, r.team_id, r.name, &r.role, r.status, r.version)
+        service_account_row(
+            r.id, r.org_id, r.team_id, r.name, &r.role, r.status, r.version,
+        )
     }
 
     async fn list_service_accounts(
@@ -495,7 +497,9 @@ impl ServiceAccountTagRepo for PgServiceAccountTagRepo {
         .map_err(persistence)?;
         rows.into_iter()
             .map(|r| {
-                service_account_row(r.id, r.org_id, r.team_id, r.name, &r.role, r.status, r.version)
+                service_account_row(
+                    r.id, r.org_id, r.team_id, r.name, &r.role, r.status, r.version,
+                )
             })
             .collect()
     }
@@ -748,7 +752,8 @@ impl ServiceAccountTagRepo for PgServiceAccountTagRepo {
         .await
         .map_err(persistence)?
         .ok_or(TenancyError::NotFound)?;
-        let keys = rewrite_tag_references(&mut tx, tag.org_id, &tag.name, None, Rewrite::Keys).await?;
+        let keys =
+            rewrite_tag_references(&mut tx, tag.org_id, &tag.name, None, Rewrite::Keys).await?;
         let teams =
             rewrite_tag_references(&mut tx, tag.org_id, &tag.name, None, Rewrite::Teams).await?;
         sqlx::query!(
@@ -1077,4 +1082,3 @@ impl EndUserAdminRepo for PgEndUserAdminRepo {
         commit(tx).await
     }
 }
-

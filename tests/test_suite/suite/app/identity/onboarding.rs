@@ -2404,7 +2404,10 @@ impl Rig {
         self.accepted(invitation).await
     }
 
-    pub(in crate::app) async fn membership_rows(&self, user: UserId) -> Vec<(String, Option<Ulid>)> {
+    pub(in crate::app) async fn membership_rows(
+        &self,
+        user: UserId,
+    ) -> Vec<(String, Option<Ulid>)> {
         self.memberships(user).await
     }
 

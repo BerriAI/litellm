@@ -24,10 +24,17 @@ fn the_effective_policy_is_the_platform_tightened_by_org_and_team() {
         teams: vec![(team, policy(BodyMode::All, 5))],
     });
     let effective = cache.resolve(org, team);
-    assert_eq!(effective.body_mode, BodyMode::ErrorsOnly, "a team cannot widen its org");
+    assert_eq!(
+        effective.body_mode,
+        BodyMode::ErrorsOnly,
+        "a team cannot widen its org"
+    );
     assert_eq!(effective.body_retention_days, 5);
     assert_eq!(cache.resolve(org, other_team).body_retention_days, 10);
-    assert_eq!(cache.resolve(other_org, other_team).body_mode, BodyMode::All);
+    assert_eq!(
+        cache.resolve(other_org, other_team).body_mode,
+        BodyMode::All
+    );
     assert_eq!(cache.platform().body_retention_days, 20);
 }
 

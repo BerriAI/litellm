@@ -770,7 +770,10 @@ async fn credential_writes_carry_their_own_audit_entry_and_no_secret() {
     // One entry for the write and one for the removed key; the OAuth kind held no row.
     let audits = r.creds.audits();
     assert_eq!(audits.len(), 2, "{audits:?}");
-    assert_ne!(audits[0].id, audits[1].id, "each write is its own audit row");
+    assert_ne!(
+        audits[0].id, audits[1].id,
+        "each write is its own audit row"
+    );
     assert!(
         audits
             .iter()

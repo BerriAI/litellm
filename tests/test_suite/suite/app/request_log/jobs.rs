@@ -59,14 +59,25 @@ async fn rig(case: &str) -> Rig {
     )
     .await
     .unwrap();
-    Rig { _db: db, pool, pools, lock }
+    Rig {
+        _db: db,
+        pool,
+        pools,
+        lock,
+    }
 }
 
 async fn lease(rig: &Rig, job: &impl Job) -> LeaderLease {
     rig.lock.try_acquire(Job::name(job)).await.unwrap().unwrap()
 }
 
-async fn log_row(pool: &PgPool, org: Option<OrgId>, user: Option<UserId>, days_ago: i64, body: bool) -> String {
+async fn log_row(
+    pool: &PgPool,
+    org: Option<OrgId>,
+    user: Option<UserId>,
+    days_ago: i64,
+    body: bool,
+) -> String {
     let id = format!("req_{}", Ulid::new());
     let at = Timestamp::now()
         .checked_sub(SignedDuration::from_hours(24 * days_ago))
@@ -131,7 +142,11 @@ async fn count(pool: &PgPool, org: OrgId) -> i64 {
 async fn partitions_ensure_creates_7_days_and_3_months_idempotently() {
     let r = rig("rl_jobs_partitions").await;
     let job = RequestLogPartitions {
-        repo: PgPartitionMaintenance::new(&r.pools, Duration::from_millis(500), std::sync::Arc::new(UlidGen)),
+        repo: PgPartitionMaintenance::new(
+            &r.pools,
+            Duration::from_millis(500),
+            std::sync::Arc::new(UlidGen),
+        ),
     };
     let lease = lease(&r, &job).await;
     job.run_once(&lease).await.unwrap();
@@ -153,7 +168,11 @@ async fn partitions_ensure_creates_7_days_and_3_months_idempotently() {
     };
     assert_eq!(named("request_logs", 8).await, 8, "today and 7 days ahead");
     assert_eq!(named("request_log_bodies", 8).await, 8);
-    for t in ["request_rollups", "tool_call_rollups", "deployment_health_checks"] {
+    for t in [
+        "request_rollups",
+        "tool_call_rollups",
+        "deployment_health_checks",
+    ] {
         assert_eq!(named(t, 6).await, 4, "this month and 3 ahead: {t}");
     }
 }
@@ -161,8 +180,12 @@ async fn partitions_ensure_creates_7_days_and_3_months_idempotently() {
 #[tokio::test]
 async fn retention_drops_only_partitions_older_than_the_policy_and_never_the_default_partition() {
     let r = rig("rl_jobs_retention").await;
-    let old = Timestamp::now().checked_sub(SignedDuration::from_hours(24 * 40)).unwrap();
-    let recent = Timestamp::now().checked_sub(SignedDuration::from_hours(24 * 5)).unwrap();
+    let old = Timestamp::now()
+        .checked_sub(SignedDuration::from_hours(24 * 40))
+        .unwrap();
+    let recent = Timestamp::now()
+        .checked_sub(SignedDuration::from_hours(24 * 5))
+        .unwrap();
     for at in [old, recent] {
         let day = at.to_zoned(jiff::tz::TimeZone::UTC).date();
         let start = day.to_zoned(jiff::tz::TimeZone::UTC).unwrap().timestamp();
@@ -178,7 +201,11 @@ async fn retention_drops_only_partitions_older_than_the_policy_and_never_the_def
         .unwrap();
     }
     let job = RequestLogRetentionJob {
-        repo: PgPartitionMaintenance::new(&r.pools, Duration::from_millis(500), std::sync::Arc::new(UlidGen)),
+        repo: PgPartitionMaintenance::new(
+            &r.pools,
+            Duration::from_millis(500),
+            std::sync::Arc::new(UlidGen),
+        ),
         clock: Now,
         retention: RequestLogRetention::default(),
     };
@@ -216,13 +243,20 @@ async fn org_short_retention_deletes_in_batches_without_touching_other_orgs() {
     };
     let lease = lease(&r, &job).await;
     job.run_once(&lease).await.unwrap();
-    assert_eq!(count(&r.pool, short).await, 1, "only the row inside its day is left: {fresh}");
+    assert_eq!(
+        count(&r.pool, short).await,
+        1,
+        "only the row inside its day is left: {fresh}"
+    );
     assert_eq!(count(&r.pool, normal).await, 3);
     let bodies = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM request_log_bodies"#)
         .fetch_one(&r.pool)
         .await
         .unwrap();
-    assert_eq!(bodies, 3, "the short organization's bodies went with its rows");
+    assert_eq!(
+        bodies, 3,
+        "the short organization's bodies went with its rows"
+    );
 }
 
 #[tokio::test]
@@ -306,13 +340,28 @@ async fn erasure_nulls_identifiers_deletes_bodies_resumes_and_never_touches_anot
             .unwrap()
         }
     };
-    assert_eq!(rollup(a, true).await, 0, "the user is gone from the rollups of its organization");
-    assert_eq!(rollup(a, false).await, 6, "the counts are kept, merged into the row without a user");
-    assert_eq!((rollup(b, true).await, rollup(b, false).await), (7, 1), "another organization is untouched");
-    let state = sqlx::query!("SELECT state, rows_done FROM request_log_erasures WHERE id = $1", to_uuid(request))
-        .fetch_one(&r.pool)
-        .await
-        .unwrap();
+    assert_eq!(
+        rollup(a, true).await,
+        0,
+        "the user is gone from the rollups of its organization"
+    );
+    assert_eq!(
+        rollup(a, false).await,
+        6,
+        "the counts are kept, merged into the row without a user"
+    );
+    assert_eq!(
+        (rollup(b, true).await, rollup(b, false).await),
+        (7, 1),
+        "another organization is untouched"
+    );
+    let state = sqlx::query!(
+        "SELECT state, rows_done FROM request_log_erasures WHERE id = $1",
+        to_uuid(request)
+    )
+    .fetch_one(&r.pool)
+    .await
+    .unwrap();
     assert_eq!((state.state.as_str(), state.rows_done), ("done", 3));
     let untouched = sqlx::query_scalar!(
         r#"SELECT user_id IS NOT NULL AS "named!" FROM request_logs WHERE request_id = $1"#,
@@ -346,7 +395,10 @@ async fn jobs_are_fenced_by_leader_epoch() {
     let short = org(&r.pool, "short-fenced", Some(0)).await;
     log_row(&r.pool, Some(short), None, 3, false).await;
     let error = job.run_once(&stale).await.unwrap_err();
-    assert!(matches!(error, litellm_ports::jobs::JobError::Fenced { .. }), "{error:?}");
+    assert!(
+        matches!(error, litellm_ports::jobs::JobError::Fenced { .. }),
+        "{error:?}"
+    );
     assert_eq!(count(&r.pool, short).await, 1);
 }
 
@@ -393,7 +445,10 @@ async fn erasure_nulls_the_key_of_a_key_the_subject_owns_and_keeps_other_keys() 
             id
         }
     };
-    let (own_key, other_key) = (key_of(subject, "ownkey00").await, key_of(colleague, "othkey00").await);
+    let (own_key, other_key) = (
+        key_of(subject, "ownkey00").await,
+        key_of(colleague, "othkey00").await,
+    );
     // One row names the subject only through the key it owns (a service call under that key),
     // one belongs to the colleague and the colleague's key.
     let through_key = log_row(&r.pool, Some(a), None, 0, false).await;
@@ -437,7 +492,11 @@ async fn erasure_nulls_the_key_of_a_key_the_subject_owns_and_keeps_other_keys() 
             .unwrap()
         }
     };
-    assert_eq!(key_of_row(through_key).await, None, "the subject's own key is gone from the row");
+    assert_eq!(
+        key_of_row(through_key).await,
+        None,
+        "the subject's own key is gone from the row"
+    );
     assert_eq!(
         key_of_row(colleague_row).await,
         Some(uuid::Uuid::from_u128(other_key.0)),

@@ -8,8 +8,8 @@ use axum::Router;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use http::StatusCode;
+use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use jiff::Timestamp;
 use litellm_app::admin::request_logs::{
     ErasureRequest, ErasureSubject, ListRequest, LogCursor, LogDetail, LogFilter, LogPage, LogRow,
@@ -75,8 +75,8 @@ fn cursor_of(query: &Option<String>) -> Result<Option<LogCursor>, AdminError> {
     };
     let bad = || AdminError::bad_request("`cursor` is not valid");
     let (micros, id) = raw.split_once('.').ok_or_else(bad)?;
-    let started_at = Timestamp::from_microsecond(micros.parse().map_err(|_| bad())?)
-        .map_err(|_| bad())?;
+    let started_at =
+        Timestamp::from_microsecond(micros.parse().map_err(|_| bad())?).map_err(|_| bad())?;
     Ok(Some(LogCursor {
         started_at,
         request_id: id.to_owned(),
@@ -97,7 +97,11 @@ fn filter_of(query: &Option<String>) -> Result<(LogFilter, bool), AdminError> {
         team_id: uuid_param(query, "team_id")?,
         project_id: uuid_param(query, "project_id")?,
         key_id: uuid_param(query, "key_id")?,
-        user_id: if me { None } else { uuid_param(query, "user_id")? },
+        user_id: if me {
+            None
+        } else {
+            uuid_param(query, "user_id")?
+        },
         end_user_id: uuid_param(query, "end_user_id")?,
         agent_id: uuid_param(query, "agent_id")?,
         model_group_id: uuid_param(query, "model_group_id")?,
@@ -207,8 +211,8 @@ async fn list<Au: AdminAuthority, S: RequestLogFlows>(
     caller: AdminCaller,
     RawQuery(query): RawQuery,
 ) -> Result<Response, AdminError> {
-    let from = timestamp(&query, "from")?
-        .ok_or_else(|| AdminError::bad_request("`from` is required"))?;
+    let from =
+        timestamp(&query, "from")?.ok_or_else(|| AdminError::bad_request("`from` is required"))?;
     let to = timestamp(&query, "to")?.ok_or_else(|| AdminError::bad_request("`to` is required"))?;
     let (filter, me) = filter_of(&query)?;
     let page = st
@@ -311,9 +315,7 @@ async fn erase<Au: AdminAuthority, S: RequestLogFlows>(
     let (parts, body) = req.into_parts();
     let body: ErasureBody = json_body(&parts.headers, body).await?;
     let subject = match (&body.user_id, &body.end_user_id) {
-        (Some(user), None) => {
-            ErasureSubject::User(parsed::<UserId>(user, "user_id")?.ulid())
-        }
+        (Some(user), None) => ErasureSubject::User(parsed::<UserId>(user, "user_id")?.ulid()),
         (None, Some(end_user)) => {
             ErasureSubject::EndUser(parsed::<EndUserId>(end_user, "end_user_id")?.ulid())
         }

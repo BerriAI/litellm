@@ -355,7 +355,8 @@ async fn provider_route_needs_a_key_and_never_takes_a_path_the_router_serves() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_never_reach_the_client() {
+async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_never_reach_the_client()
+ {
     use std::sync::{Arc, Mutex};
 
     use litellm_app::request_log::{PolicyCache, RequestLogHook};
@@ -398,7 +399,10 @@ async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_n
         capture.reply_with(Reply {
             headers: vec![
                 ("content-type", "application/json".to_owned()),
-                ("x-litellm-deployment", "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+                (
+                    "x-litellm-deployment",
+                    "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                ),
                 ("x-litellm-response-cost", "123456".to_owned()),
                 ("x-litellm-fallback", "true".to_owned()),
             ],
@@ -414,10 +418,7 @@ async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_n
             .await
             .unwrap();
         wiring.config.reload().await.unwrap();
-        let app = attach(
-            site.app_with_request_log(hook),
-            Arc::clone(&wiring.service),
-        );
+        let app = attach(site.app_with_request_log(hook), Arc::clone(&wiring.service));
         let key = site.key().to_owned();
         let (status, headers, _) = send(
             &app,
@@ -426,8 +427,9 @@ async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_n
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            headers.keys().all(|name| !name.as_str().starts_with("x-litellm-")
-                ),
+            headers
+                .keys()
+                .all(|name| !name.as_str().starts_with("x-litellm-")),
             "no forged x-litellm header reaches the client: {headers:?}"
         );
         for _ in 0..100 {
@@ -439,9 +441,18 @@ async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_n
         let seen = sink.0.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
         let record = &seen[0];
-        assert!(record.cost_display.is_none(), "the forged cost is not logged");
-        assert!(record.deployment_id.is_none(), "the forged deployment is not logged");
-        assert!(!record.fallback_used, "the forged fallback flag is not logged");
+        assert!(
+            record.cost_display.is_none(),
+            "the forged cost is not logged"
+        );
+        assert!(
+            record.deployment_id.is_none(),
+            "the forged deployment is not logged"
+        );
+        assert!(
+            !record.fallback_used,
+            "the forged fallback flag is not logged"
+        );
         site.close().await;
     })
     .await;

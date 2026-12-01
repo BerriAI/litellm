@@ -87,58 +87,91 @@ macro_rules! report {
     };
 }
 
-report!(overview, "/admin/v1/analytics/overview", "analytics_overview", |st, actor, d| {
-    let daily = st.service.requests(actor, d, RequestGrouping::None).await?;
-    let errors = st.service.errors(actor, d).await?;
-    let cache = st.service.cache(actor, d).await?;
-    json!({
-        "requests": series(&daily),
-        "errors_by_status": series(&errors.by_status),
-        "cache": series(&cache),
-    })
-});
+report!(
+    overview,
+    "/admin/v1/analytics/overview",
+    "analytics_overview",
+    |st, actor, d| {
+        let daily = st.service.requests(actor, d, RequestGrouping::None).await?;
+        let errors = st.service.errors(actor, d).await?;
+        let cache = st.service.cache(actor, d).await?;
+        json!({
+            "requests": series(&daily),
+            "errors_by_status": series(&errors.by_status),
+            "cache": series(&cache),
+        })
+    }
+);
 
-report!(errors, "/admin/v1/analytics/errors", "analytics_errors", |st, actor, d| {
-    let report = st.service.errors(actor, d).await?;
-    json!({
-        "daily": series(&report.daily),
-        "by_status": series(&report.by_status),
-        "top_keys": series(&report.top_keys),
-        "top_teams": series(&report.top_teams),
-        "top_users": series(&report.top_users),
-        "top_groups": series(&report.top_groups),
-        "top_deployments": series(&report.top_deployments),
-    })
-});
+report!(
+    errors,
+    "/admin/v1/analytics/errors",
+    "analytics_errors",
+    |st, actor, d| {
+        let report = st.service.errors(actor, d).await?;
+        json!({
+            "daily": series(&report.daily),
+            "by_status": series(&report.by_status),
+            "top_keys": series(&report.top_keys),
+            "top_teams": series(&report.top_teams),
+            "top_users": series(&report.top_users),
+            "top_groups": series(&report.top_groups),
+            "top_deployments": series(&report.top_deployments),
+        })
+    }
+);
 
-report!(cache, "/admin/v1/analytics/cache", "analytics_cache", |st, actor, d| {
-    series(&st.service.cache(actor, d).await?)
-});
+report!(
+    cache,
+    "/admin/v1/analytics/cache",
+    "analytics_cache",
+    |st, actor, d| { series(&st.service.cache(actor, d).await?) }
+);
 
-report!(prompt_caching, "/admin/v1/analytics/prompt-caching", "analytics_prompt_caching", |st, actor, d| {
-    series(&st.service.prompt_caching(actor, d).await?)
-});
+report!(
+    prompt_caching,
+    "/admin/v1/analytics/prompt-caching",
+    "analytics_prompt_caching",
+    |st, actor, d| { series(&st.service.prompt_caching(actor, d).await?) }
+);
 
-report!(tags, "/admin/v1/analytics/tags", "analytics_tags", |st, actor, d| {
-    series(&st.service.tag_activity(actor, d).await?)
-});
+report!(
+    tags,
+    "/admin/v1/analytics/tags",
+    "analytics_tags",
+    |st, actor, d| { series(&st.service.tag_activity(actor, d).await?) }
+);
 
-report!(leaky_keys, "/admin/v1/analytics/prompt-caching/leaky-keys", "analytics_leaky_keys", |st, actor, d| {
-    series(&st.service.leaky_keys(actor, d).await?)
-});
+report!(
+    leaky_keys,
+    "/admin/v1/analytics/prompt-caching/leaky-keys",
+    "analytics_leaky_keys",
+    |st, actor, d| { series(&st.service.leaky_keys(actor, d).await?) }
+);
 
-report!(tools, "/admin/v1/analytics/tools", "analytics_tools", |st, actor, d| {
-    series(&st.service.tools(actor, d).await?)
-});
+report!(
+    tools,
+    "/admin/v1/analytics/tools",
+    "analytics_tools",
+    |st, actor, d| { series(&st.service.tools(actor, d).await?) }
+);
 
-report!(guardrails, "/admin/v1/analytics/guardrails", "analytics_guardrails", |st, actor, d| {
-    series(&st.service.guardrails(actor, d, None).await?)
-});
+report!(
+    guardrails,
+    "/admin/v1/analytics/guardrails",
+    "analytics_guardrails",
+    |st, actor, d| { series(&st.service.guardrails(actor, d, None).await?) }
+);
 
-report!(user_agents, "/admin/v1/analytics/user-agents", "analytics_user_agents", |st, actor, d| {
-    let (activity, users) = st.service.user_agents(actor, d).await?;
-    json!({ "activity": series(&activity), "users": series(&users) })
-});
+report!(
+    user_agents,
+    "/admin/v1/analytics/user-agents",
+    "analytics_user_agents",
+    |st, actor, d| {
+        let (activity, users) = st.service.user_agents(actor, d).await?;
+        json!({ "activity": series(&activity), "users": series(&users) })
+    }
+);
 
 #[utoipa::path(get, path = "/admin/v1/analytics/requests", tag = "analytics", operation_id = "analytics_requests",
     params(("from" = String, Query), ("to" = String, Query), ("group_by" = Option<String>, Query, description = "route_family or status")),

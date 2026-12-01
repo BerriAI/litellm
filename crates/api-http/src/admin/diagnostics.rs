@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group};
-use super::{ok, path_id};
+use super::{ok, path_id, shape};
 use crate::session::{
     PublicEdge, append_cookie, error_reply, expire, form_pairs, internal_error, json_reply, only,
     single_cookie,
@@ -61,12 +61,15 @@ where
         })
 }
 
-fn check_json(check: &Check) -> Value {
+fn check_view(check: &Check) -> IdentityCheckView {
     let status = match check.result {
         Ok(()) => "ok".to_owned(),
         Err(kind) => format!("error:{kind}"),
     };
-    json!({"name": check.name, "status": status})
+    IdentityCheckView {
+        name: check.name.to_owned(),
+        status,
+    }
 }
 
 fn binding_cookie(edge: &PublicEdge, value: &str) -> Cookie<'static> {
@@ -86,9 +89,9 @@ async fn test<Au: AdminAuthority, Dg: DiagnosticsFlows>(
 ) -> Result<Response, AdminError> {
     let id: IdentityProviderId = path_id(&id)?;
     let checks = st.service.test(&caller.actor, id).await?;
-    Ok(ok(
-        &json!({"checks": checks.iter().map(check_json).collect::<Vec<_>>()}),
-    ))
+    Ok(ok(&shape(&IdentityChecksReply {
+        checks: checks.iter().map(check_view).collect(),
+    })))
 }
 
 async fn refresh<Au: AdminAuthority, Dg: DiagnosticsFlows>(
@@ -98,7 +101,7 @@ async fn refresh<Au: AdminAuthority, Dg: DiagnosticsFlows>(
 ) -> Result<Response, AdminError> {
     let id: IdentityProviderId = path_id(&id)?;
     let refreshed = st.service.refresh_jwks(&caller.actor, id).await?;
-    Ok(ok(&check_json(&refreshed)))
+    Ok(ok(&shape(&check_view(&refreshed))))
 }
 
 async fn debug_login<Au: AdminAuthority, Dg: DiagnosticsFlows>(
@@ -108,7 +111,9 @@ async fn debug_login<Au: AdminAuthority, Dg: DiagnosticsFlows>(
 ) -> Result<Response, AdminError> {
     let id: IdentityProviderId = path_id(&id)?;
     let started = st.service.debug_start(&caller.actor, id).await?;
-    let mut resp = ok(&json!({"authorize_url": started.authorize_url.as_str()}));
+    let mut resp = ok(&shape(&DebugLoginReply {
+        authorize_url: started.authorize_url.as_str().to_owned(),
+    }));
     append_cookie(
         &mut resp,
         &binding_cookie(&st.edge, started.binding.expose()),
@@ -153,4 +158,22 @@ async fn debug_callback<Au: AdminAuthority, Dg: DiagnosticsFlows>(
         Ok(()) => resp,
         Err(error) => internal_error(&error),
     }
+}
+
+/// One diagnostic check: `status` is `ok` or `error:<kind>`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IdentityCheckView {
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IdentityChecksReply {
+    pub checks: Vec<IdentityCheckView>,
+}
+
+/// Where a debug login starts; the binding cookie rides on the same response.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DebugLoginReply {
+    pub authorize_url: String,
 }

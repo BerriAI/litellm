@@ -329,11 +329,7 @@ fn decode(items: Vec<Value>) -> Result<SessionRecord, SessionStoreError> {
     };
     let sso_verified_email = match fields.get(b"v".as_slice()) {
         None => None,
-        Some(raw) => Some(
-            std::str::from_utf8(raw)
-                .map_err(|_| corrupt())?
-                .to_owned(),
-        ),
+        Some(raw) => Some(std::str::from_utf8(raw).map_err(|_| corrupt())?.to_owned()),
     };
     Ok(SessionRecord {
         sso_verified_email,

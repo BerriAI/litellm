@@ -12,11 +12,11 @@ use axum::routing::{get, post};
 use litellm_app::admin::cache::{CacheFlows, parse_cache_key};
 use litellm_domain::ids::TeamId;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IdempotencyKey, json_body};
-use super::{no_content, ok, parsed};
+use super::{count, no_content, ok, parsed, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
@@ -41,7 +41,10 @@ async fn ping<Au: AdminAuthority, S: CacheFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let latency_us = st.service.ping(&caller.actor).await?;
-    Ok(ok(&json!({"status": "ok", "latency_us": latency_us})))
+    Ok(ok(&shape(&CachePingReply {
+        status: "ok".to_owned(),
+        latency_us: count(latency_us),
+    })))
 }
 
 async fn info<Au: AdminAuthority, S: CacheFlows>(
@@ -49,17 +52,17 @@ async fn info<Au: AdminAuthority, S: CacheFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let info = st.service.info(&caller.actor).await?;
-    Ok(ok(&json!({
-        "keyspace_keys": info.keyspace_keys,
-        "used_memory_bytes": info.used_memory_bytes,
-        "keyspace_hits": info.keyspace_hits,
-        "keyspace_misses": info.keyspace_misses,
+    Ok(ok(&shape(&CacheInfoReply {
+        keyspace_keys: count(info.keyspace_keys),
+        used_memory_bytes: count(info.used_memory_bytes),
+        keyspace_hits: count(info.keyspace_hits),
+        keyspace_misses: count(info.keyspace_misses),
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct DeleteBody {
+pub(crate) struct DeleteBody {
     cache_key: String,
 }
 
@@ -75,9 +78,9 @@ async fn delete_key<Au: AdminAuthority, S: CacheFlows>(
     Ok(no_content())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct FlushBody {
+pub(crate) struct FlushBody {
     namespace: String,
 }
 
@@ -94,9 +97,32 @@ async fn flush<Au: AdminAuthority, S: CacheFlows>(
         .service
         .flush(&caller.actor, namespace, idem.0.as_deref())
         .await?;
-    Ok(ok(&json!({
-        "namespace": reply.namespace,
-        "removed": reply.removed,
-        "replayed": replayed,
+    Ok(ok(&shape(&CacheFlushReply {
+        namespace: shape(&reply.namespace),
+        removed: count(reply.removed),
+        replayed,
     })))
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CachePingReply {
+    pub status: String,
+    pub latency_us: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CacheInfoReply {
+    pub keyspace_keys: u64,
+    pub used_memory_bytes: u64,
+    pub keyspace_hits: u64,
+    pub keyspace_misses: u64,
+}
+
+/// What a flush of a team's cache namespace removed; `replayed` is true for a retry.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CacheFlushReply {
+    #[schema(value_type = String)]
+    pub namespace: Value,
+    pub removed: u64,
+    pub replayed: bool,
 }

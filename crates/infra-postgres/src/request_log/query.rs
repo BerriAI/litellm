@@ -307,7 +307,8 @@ impl RequestLogQuery for PgRequestLogQuery {
         cursor: Option<&LogCursor>,
         limit: u32,
     ) -> Result<Vec<LogRow>, RequestLogError> {
-        self.select(scope, from, to, filter, None, cursor, limit).await
+        self.select(scope, from, to, filter, None, cursor, limit)
+            .await
     }
 
     async fn get(
@@ -318,7 +319,15 @@ impl RequestLogQuery for PgRequestLogQuery {
     ) -> Result<Option<(LogRow, Vec<LedgerLine>)>, RequestLogError> {
         let (from, to) = around_window(around);
         let rows = self
-            .select(scope, from, to, &LogFilter::default(), Some(request_id), None, 1)
+            .select(
+                scope,
+                from,
+                to,
+                &LogFilter::default(),
+                Some(request_id),
+                None,
+                1,
+            )
             .await?;
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
@@ -375,7 +384,15 @@ impl RequestLogQuery for PgRequestLogQuery {
         // The row is read under the scope first: a body is only ever reached through a log row
         // its reader may see.
         let rows = self
-            .select(scope, from, to, &LogFilter::default(), Some(request_id), None, 1)
+            .select(
+                scope,
+                from,
+                to,
+                &LogFilter::default(),
+                Some(request_id),
+                None,
+                1,
+            )
             .await?;
         let Some(row) = rows.into_iter().next().filter(|r| r.body_stored) else {
             return Ok(None);

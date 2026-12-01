@@ -4,8 +4,8 @@
 
 pub mod admin;
 pub mod admission;
-pub mod alerting;
 pub mod agents;
+pub mod alerting;
 pub mod auth;
 pub mod billing;
 pub mod bridge;
@@ -36,8 +36,8 @@ pub mod responses;
 pub mod router;
 pub mod sandbox;
 pub mod secrets;
-pub mod session_summary;
 pub mod session;
+pub mod session_summary;
 pub mod subcall;
 pub mod uploads;
 

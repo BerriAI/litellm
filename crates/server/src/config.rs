@@ -3964,8 +3964,14 @@ pub(crate) struct AdminSection {
 impl AdminSection {
     fn check(&self) -> Result<(), ConfigError> {
         for (key, value) in [
-            ("admin.rate_limit.read_per_min", self.rate_limit.read_per_min),
-            ("admin.rate_limit.write_per_min", self.rate_limit.write_per_min),
+            (
+                "admin.rate_limit.read_per_min",
+                self.rate_limit.read_per_min,
+            ),
+            (
+                "admin.rate_limit.write_per_min",
+                self.rate_limit.write_per_min,
+            ),
             (
                 "admin.rate_limit.expensive_per_min",
                 self.rate_limit.expensive_per_min,
@@ -3979,7 +3985,10 @@ impl AdminSection {
             return Err(invalid("admin.limits.bulk_max_items", "must be at least 1"));
         }
         if self.limits.export_max_rows == 0 {
-            return Err(invalid("admin.limits.export_max_rows", "must be at least 1"));
+            return Err(invalid(
+                "admin.limits.export_max_rows",
+                "must be at least 1",
+            ));
         }
         Ok(())
     }
@@ -4094,16 +4103,28 @@ impl RequestLogSection {
         for (key, value) in [
             ("request_log.queue_capacity", self.queue_capacity),
             ("request_log.batch_rows", self.batch_rows),
-            ("request_log.max_redaction_patterns", self.max_redaction_patterns),
-            ("request_log.max_redaction_pattern_chars", self.max_redaction_pattern_chars),
+            (
+                "request_log.max_redaction_patterns",
+                self.max_redaction_patterns,
+            ),
+            (
+                "request_log.max_redaction_pattern_chars",
+                self.max_redaction_pattern_chars,
+            ),
         ] {
             if value == 0 {
                 return Err(invalid(key, "must be at least 1"));
             }
         }
         for (key, value) in [
-            ("request_log.auth_failure_per_second", self.auth_failure_per_second),
-            ("request_log.auth_failure_per_ip_per_minute", self.auth_failure_per_ip_per_minute),
+            (
+                "request_log.auth_failure_per_second",
+                self.auth_failure_per_second,
+            ),
+            (
+                "request_log.auth_failure_per_ip_per_minute",
+                self.auth_failure_per_ip_per_minute,
+            ),
             ("request_log.rollup_days", self.rollup_days),
             ("request_log.health_check_days", self.health_check_days),
         ] {

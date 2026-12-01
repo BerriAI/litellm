@@ -48,7 +48,10 @@ impl HealthCheckLog for PgHealthChecks {
                 ts_to_micros(e.checked_at),
                 e.source.name(),
                 e.status,
-                e.latency_ms.map(i32::try_from).transpose().map_err(unavailable)?,
+                e.latency_ms
+                    .map(i32::try_from)
+                    .transpose()
+                    .map_err(unavailable)?,
                 e.error_class,
                 e.error_message,
                 e.checked_by,

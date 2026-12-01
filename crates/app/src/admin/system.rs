@@ -21,11 +21,11 @@ use litellm_ports::tenancy::Actor;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-pub use litellm_ports::secrets::KekId;
-pub use litellm_ports::system_admin::{AckKind, DependencyStatus, JobRunRow};
 use super::failure::{AdminFailure, FieldError};
 use super::scope::permit;
 use super::tenancy::audit_entry;
+pub use litellm_ports::secrets::KekId;
+pub use litellm_ports::system_admin::{AckKind, DependencyStatus, JobRunRow};
 
 /// The longest an acknowledgement silences a warning.
 pub const MAX_ACK: SignedDuration = SignedDuration::from_hours(30 * 24);
@@ -73,7 +73,12 @@ pub struct SystemWarning {
     pub message: String,
 }
 
-fn warning(kind: &'static str, fingerprint: &str, severity: Severity, message: String) -> SystemWarning {
+fn warning(
+    kind: &'static str,
+    fingerprint: &str,
+    severity: Severity,
+    message: String,
+) -> SystemWarning {
     let digest = hex::encode(Sha256::digest(fingerprint.as_bytes()));
     SystemWarning {
         id: format!("{kind}:{}", &digest[..12]),
@@ -449,11 +454,7 @@ where
 
     /// Starts a rotation toward `target`, which must be a KEK of the bootstrap configuration this
     /// instance holds; the rotation itself is the leader jobs' work.
-    pub async fn rotate_kek(
-        &self,
-        actor: &Actor,
-        target: KekId,
-    ) -> Result<KekState, AdminFailure> {
+    pub async fn rotate_kek(&self, actor: &Actor, target: KekId) -> Result<KekState, AdminFailure> {
         self.write(actor)?;
         if !self.probe.loaded_keks().contains(&target) {
             return Err(AdminFailure::Validation {

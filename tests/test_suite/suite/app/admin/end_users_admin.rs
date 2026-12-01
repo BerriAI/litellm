@@ -38,7 +38,10 @@ async fn delete_decrements_quota_and_block_is_noop_when_unchanged() {
     assert!(blocked.blocked);
     rig.ends.set_blocked(&rig.root, id, true).await.unwrap();
     let again = rig.ends.get_end_user(&rig.root, id).await.unwrap();
-    assert_eq!(again.version, blocked.version, "blocking a blocked end user changes nothing");
+    assert_eq!(
+        again.version, blocked.version,
+        "blocking a blocked end user changes nothing"
+    );
     let audits = sqlx::query_scalar!(
         r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'end_user.block' AND target_id = $1"#,
         id.to_string()
@@ -60,7 +63,8 @@ async fn delete_decrements_quota_and_block_is_noop_when_unchanged() {
 async fn org_admin_manages_only_own_org_end_users() {
     let rig = rig("end_users_scope").await;
     let boss = actor(
-        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None).await,
+        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None)
+            .await,
         Role::OrgAdmin,
         RoleScope::Org(rig.org_a),
     );
@@ -78,20 +82,41 @@ async fn org_admin_manages_only_own_org_end_users() {
         .create_end_user(&rig.root, rig.org_b, "foreign".into())
         .await
         .unwrap();
-    assert_eq!(rig.ends.set_blocked(&boss, foreign, true).await, Err(TenancyError::Forbidden));
-    assert_eq!(rig.ends.delete_end_user(&boss, foreign).await, Err(TenancyError::Forbidden));
-    assert_eq!(rig.ends.get_end_user(&boss, foreign).await, Err(TenancyError::NotFound));
-    let listed = rig.ends.list_end_users(&boss, None, None, 10).await.unwrap();
+    assert_eq!(
+        rig.ends.set_blocked(&boss, foreign, true).await,
+        Err(TenancyError::Forbidden)
+    );
+    assert_eq!(
+        rig.ends.delete_end_user(&boss, foreign).await,
+        Err(TenancyError::Forbidden)
+    );
+    assert_eq!(
+        rig.ends.get_end_user(&boss, foreign).await,
+        Err(TenancyError::NotFound)
+    );
+    let listed = rig
+        .ends
+        .list_end_users(&boss, None, None, 10)
+        .await
+        .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, own);
     // A team administrator has no end-user rights.
     let lead = actor(
-        rig.member("lead@example.test", Role::TeamAdmin, rig.org_a, Some(rig.team_a))
-            .await,
+        rig.member(
+            "lead@example.test",
+            Role::TeamAdmin,
+            rig.org_a,
+            Some(rig.team_a),
+        )
+        .await,
         Role::TeamAdmin,
         RoleScope::Team(rig.team_a),
     );
-    assert_eq!(rig.ends.delete_end_user(&lead, own).await, Err(TenancyError::Forbidden));
+    assert_eq!(
+        rig.ends.delete_end_user(&lead, own).await,
+        Err(TenancyError::Forbidden)
+    );
 }
 
 #[tokio::test]

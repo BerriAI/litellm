@@ -19,9 +19,9 @@ pub use litellm_ports::request_log::{ErasureSubject, LedgerLine, LogCursor, LogF
 use litellm_ports::request_log::{RequestLogError, RequestLogQuery};
 use sha2::{Digest, Sha256};
 
+use super::Actor;
 use super::failure::{AdminFailure, FieldError};
 use super::tenancy::audit_entry;
-use super::Actor;
 
 /// The longest window of a list.
 pub const MAX_WINDOW_DAYS: i64 = 31;
@@ -169,9 +169,10 @@ impl<Q: RequestLogQuery, G: IdGen, C: Clock> RequestLogAdmin<Q, G, C> {
             return Err(invalid("limit", "must be between 1 and 200"));
         }
         if req.me {
-            req.filter.user_id = Some(Self::me(actor).ok_or_else(|| {
-                invalid("user_id", "`me` needs a caller that is a user")
-            })?);
+            req.filter.user_id = Some(
+                Self::me(actor)
+                    .ok_or_else(|| invalid("user_id", "`me` needs a caller that is a user"))?,
+            );
         }
         if span > SignedDuration::from_hours(24 * UNFILTERED_WINDOW_DAYS)
             && !is_selective(&req.filter, req.me)
@@ -196,13 +197,10 @@ impl<Q: RequestLogQuery, G: IdGen, C: Clock> RequestLogAdmin<Q, G, C> {
             .map_err(fail)?;
         let more = rows.len() > req.limit as usize;
         rows.truncate(req.limit as usize);
-        let next = more
-            .then(|| rows.last())
-            .flatten()
-            .map(|r| LogCursor {
-                started_at: r.started_at,
-                request_id: r.request_id.clone(),
-            });
+        let next = more.then(|| rows.last()).flatten().map(|r| LogCursor {
+            started_at: r.started_at,
+            request_id: r.request_id.clone(),
+        });
         Ok(LogPage { rows, next })
     }
 
@@ -348,9 +346,8 @@ impl<Q: RequestLogQuery, G: IdGen, C: Clock> RequestLogAdmin<Q, G, C> {
         {
             return Err(AdminFailure::Forbidden);
         }
-        let digest = Sha256::digest(
-            [principal_id(actor).as_bytes(), b"\0", key.as_bytes()].concat(),
-        );
+        let digest =
+            Sha256::digest([principal_id(actor).as_bytes(), b"\0", key.as_bytes()].concat());
         let mut raw = [0u8; 16];
         raw.copy_from_slice(&digest[..16]);
         let id = ulid::Ulid::from(u128::from_be_bytes(raw));

@@ -204,6 +204,53 @@ pub(crate) fn no_content() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// The JSON of a reply shape: the documentation struct of a reply is the reply, so the OpenAPI
+/// document and the wire cannot differ. The shapes hold strings, numbers, options, sequences and
+/// string-keyed maps only, so serialization does not fail; a failure is logged and answered as
+/// null.
+pub(crate) fn shape<T: serde::Serialize>(reply: &T) -> Value {
+    serde_json::to_value(reply).unwrap_or_else(|error| {
+        tracing::error!(%error, "a reply shape did not serialize");
+        Value::Null
+    })
+}
+
+/// `{"id"}`, the reply of a create that returns only the new id.
+pub(crate) fn id_reply(id: &impl ToString) -> Value {
+    shape(&openapi::IdReply { id: id.to_string() })
+}
+
+/// `{"version"}`, the reply of an update that returns only the new version.
+pub(crate) fn version_reply(version: u64) -> Value {
+    shape(&openapi::VersionReply { version })
+}
+
+#[derive(serde::Serialize)]
+struct DataReply {
+    data: Vec<Value>,
+}
+
+#[derive(serde::Serialize)]
+struct DataPageReply {
+    data: Vec<Value>,
+    next_cursor: Option<String>,
+}
+
+/// `{"data": [..]}`, the list reply of integrations, alerting and guardrails; the generated
+/// `<item>Data` components describe it.
+pub fn data_reply(items: Vec<Value>) -> Value {
+    shape(&DataReply { data: items })
+}
+
+/// `{"data": [..], "next_cursor"}`, the paged list reply of the same routes; the generated
+/// `<item>DataPage` components describe it.
+pub fn data_page_reply(items: Vec<Value>, next_cursor: Option<String>) -> Value {
+    shape(&DataPageReply {
+        data: items,
+        next_cursor,
+    })
+}
+
 /// A tenancy use case's refusal as the API's error.
 pub(crate) fn tenancy_error(error: litellm_app::admin::types::TenancyError) -> AdminError {
     AdminError::from(litellm_app::admin::scope::failure(error))
@@ -215,4 +262,21 @@ pub(crate) fn tenancy_error(error: litellm_app::admin::types::TenancyError) -> A
 pub(crate) struct LimitPolicyBody {
     #[schema(value_type = Object, nullable)]
     pub(crate) policy: Option<litellm_domain::limits::LimitPolicy>,
+}
+
+/// A count of any integer width as the `u64` that replies carry.
+pub(crate) fn count<T: TryInto<u64>>(value: T) -> u64 {
+    value.try_into().unwrap_or(u64::MAX)
+}
+
+#[derive(serde::Serialize)]
+struct PageReply {
+    items: Vec<Value>,
+    next_cursor: Option<String>,
+}
+
+/// `{"items": [..], "next_cursor"}`, the keyset page of the tenancy lists; the generated
+/// `<item>Page` components describe it (as they do the replies of `Page::reply`).
+pub fn page_reply(items: Vec<Value>, next_cursor: Option<String>) -> Value {
+    shape(&PageReply { items, next_cursor })
 }

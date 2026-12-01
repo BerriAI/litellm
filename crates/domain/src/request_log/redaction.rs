@@ -51,7 +51,12 @@ pub fn body_decision(
     }
 }
 
-const STORED_HEADERS: [&str; 4] = ["content-type", "user-agent", "anthropic-beta", "openai-beta"];
+const STORED_HEADERS: [&str; 4] = [
+    "content-type",
+    "user-agent",
+    "anthropic-beta",
+    "openai-beta",
+];
 const STRIPPED_HEADERS: [&str; 3] = ["authorization", "x-api-key", "cookie"];
 
 /// The request headers that may be kept: an allowlist, then everything that carries a

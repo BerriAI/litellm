@@ -389,11 +389,7 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
         value: Value,
         expected_version: Option<u64>,
     ) -> Result<SettingView, AdminFailure> {
-        let current = self
-            .repo
-            .get(ns.name(), org, team)
-            .await
-            .map_err(failure)?;
+        let current = self.repo.get(ns.name(), org, team).await.map_err(failure)?;
         if ns == Namespace::UiSettings {
             let before = current.as_ref().and_then(|row| branding_digest(&row.value));
             self.gate_branding(actor, ns.name(), before, branding_digest(&value))

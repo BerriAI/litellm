@@ -26,15 +26,14 @@ macro_rules! persisted_names {
     };
 }
 
-pub mod admission;
 pub mod admin;
+pub mod admission;
 pub mod alerting;
 pub mod authz;
 pub mod billing;
 pub mod cache;
 pub mod continuity;
 pub mod controls;
-pub mod permissions;
 pub mod cost;
 pub mod credential;
 pub mod decisions;
@@ -55,6 +54,7 @@ pub mod money;
 pub mod net;
 pub mod oauth;
 pub mod passthrough;
+pub mod permissions;
 pub mod platform;
 pub mod rag;
 pub mod ratelimit;

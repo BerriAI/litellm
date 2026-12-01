@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use litellm_domain::request_log::{Outcome, RollupAccumulator};
 use litellm_app::request_log::RequestLogQueue;
+use litellm_domain::request_log::{Outcome, RollupAccumulator};
 use litellm_ports::request_log::{RecordSource, RequestLogSink};
 
 use super::{CountingMetrics, record};
@@ -28,7 +28,8 @@ fn queue_full_drops_and_counts_without_blocking() {
 #[tokio::test]
 async fn order_is_preserved_per_producer_and_metrics_track_depth() {
     let metrics = Arc::new(CountingMetrics::default());
-    let (sink, mut rx) = RequestLogQueue::new(10, metrics.clone(), Arc::new(RollupAccumulator::new()));
+    let (sink, mut rx) =
+        RequestLogQueue::new(10, metrics.clone(), Arc::new(RollupAccumulator::new()));
     let sent: Vec<_> = (0..4)
         .map(|_| {
             let r = record(Outcome::Success, 200);
@@ -59,7 +60,10 @@ fn a_record_with_zero_weight_only_counts() {
     let drained = rollups.drain();
     assert_eq!(drained.requests.len(), 1);
     let (key, counts) = &drained.requests[0];
-    assert_eq!((counts.requests, counts.errors, counts.sampled_logs), (1, 1, 0));
+    assert_eq!(
+        (counts.requests, counts.errors, counts.sampled_logs),
+        (1, 1, 0)
+    );
     assert_eq!(key.http_status, 401);
 }
 

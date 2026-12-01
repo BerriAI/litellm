@@ -11,8 +11,8 @@ use axum::response::Response;
 use axum::routing::{get, post, put};
 use litellm_app::admin::end_user_admin::EndUserFlows;
 use litellm_app::admin::types::{
-    BulkFailure, EndUserAdminRow, NewServiceAccount, NewTag, NewUser,
-    ServiceAccountPatch, ServiceAccountRow, TagRow, UserFilter, UserPatch, UserRow,
+    BulkFailure, EndUserAdminRow, NewServiceAccount, NewTag, NewUser, ServiceAccountPatch,
+    ServiceAccountRow, TagRow, UserFilter, UserPatch, UserRow,
 };
 use litellm_app::admin::users::UserFlows;
 use litellm_domain::authz::Role;
@@ -25,8 +25,12 @@ use super::error::AdminError;
 use super::etag::with_etag;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
 use super::identity::present;
+use super::openapi::IdReply;
 use super::paging::{decode_cursor, encode_cursor, paged};
-use super::{LimitPolicyBody, created, no_content, ok, parsed, path_id, query_param, tenancy_error};
+use super::{
+    LimitPolicyBody, count, created, id_reply, no_content, ok, parsed, path_id, query_param, shape,
+    tenancy_error, version_reply,
+};
 use crate::session::PublicEdge;
 
 /// The state of the user routes: users, ServiceAccounts and tags, and end users.
@@ -53,7 +57,10 @@ where
     E: EndUserFlows,
 {
     Router::new()
-        .route("/admin/v1/users", get(list_users::<Au, U, E>).post(create_user::<Au, U, E>))
+        .route(
+            "/admin/v1/users",
+            get(list_users::<Au, U, E>).post(create_user::<Au, U, E>),
+        )
         .route(
             "/admin/v1/users/{id}",
             get(read_user::<Au, U, E>)
@@ -63,7 +70,10 @@ where
         .route("/admin/v1/users/bulk-create", post(bulk_create::<Au, U, E>))
         .route("/admin/v1/users/bulk-update", post(bulk_update::<Au, U, E>))
         .route("/admin/v1/users/{id}/block", post(block_user::<Au, U, E>))
-        .route("/admin/v1/users/{id}/unblock", post(unblock_user::<Au, U, E>))
+        .route(
+            "/admin/v1/users/{id}/unblock",
+            post(unblock_user::<Au, U, E>),
+        )
         .route(
             "/admin/v1/service-accounts",
             get(list_service_accounts::<Au, U, E>).post(create_service_account::<Au, U, E>),
@@ -74,7 +84,10 @@ where
                 .patch(update_service_account::<Au, U, E>)
                 .delete(delete_service_account::<Au, U, E>),
         )
-        .route("/admin/v1/tags", get(list_tags::<Au, U, E>).post(create_tag::<Au, U, E>))
+        .route(
+            "/admin/v1/tags",
+            get(list_tags::<Au, U, E>).post(create_tag::<Au, U, E>),
+        )
         .route(
             "/admin/v1/tags/{id}",
             get(read_tag::<Au, U, E>)
@@ -93,8 +106,14 @@ where
             "/admin/v1/end-users/{id}/limit-policy",
             put(put_end_user_policy::<Au, U, E>),
         )
-        .route("/admin/v1/end-users/{id}/block", post(block_end_user::<Au, U, E>))
-        .route("/admin/v1/end-users/{id}/unblock", post(unblock_end_user::<Au, U, E>))
+        .route(
+            "/admin/v1/end-users/{id}/block",
+            post(block_end_user::<Au, U, E>),
+        )
+        .route(
+            "/admin/v1/end-users/{id}/unblock",
+            post(unblock_end_user::<Au, U, E>),
+        )
         .with_state(Group {
             auth,
             service: Arc::new(UserState { users, end_users }),
@@ -103,13 +122,13 @@ where
 }
 
 fn user_json(row: &UserRow) -> Value {
-    json!({
-        "id": row.id,
-        "email": row.email,
-        "status": row.status,
-        "platform_role": row.platform_role.map(|r| r.name()),
-        "display_name": row.display_name,
-        "version": row.version,
+    shape(&UserView {
+        id: row.id.to_string(),
+        email: row.email.clone(),
+        status: row.status.clone(),
+        platform_role: row.platform_role.map(|r| r.name().to_owned()),
+        display_name: row.display_name.clone(),
+        version: row.version,
     })
 }
 
@@ -134,7 +153,10 @@ fn page_reply<T>(
     render: impl Fn(&T) -> Value,
 ) -> Response {
     let (rows, next_cursor) = paged(rows, page.limit, |row| encode_cursor(&(), &id(row)));
-    ok(&json!({"items": rows.iter().map(render).collect::<Vec<_>>(), "next_cursor": next_cursor}))
+    ok(&super::page_reply(
+        rows.iter().map(render).collect(),
+        next_cursor,
+    ))
 }
 
 async fn list_users<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
@@ -157,9 +179,10 @@ async fn list_users<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
     Ok(page_reply(rows, &page, |u| u.id.to_string(), user_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct NewUserBody {
+#[schema(as = UserCreateBody)]
+pub(crate) struct NewUserBody {
     email: String,
     platform_role: Option<String>,
 }
@@ -189,7 +212,7 @@ async fn create_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .create_user(&caller.actor, body.into_new()?)
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 async fn read_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
@@ -206,13 +229,15 @@ async fn read_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
     Ok(with_etag(ok(&user_json(&row)), row.version))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct UserPatchBody {
+pub(crate) struct UserPatchBody {
     email: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
     display_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
     platform_role: Option<Option<String>>,
 }
 
@@ -248,7 +273,7 @@ async fn update_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .update_user(&caller.actor, path_id(&id)?, version, body.into_patch()?)
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn delete_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
@@ -262,10 +287,10 @@ async fn delete_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .delete_user(&caller.actor, path_id(&id)?)
         .await
         .map_err(tenancy_error)?;
-    Ok(ok(&json!({
-        "blocked_keys": effects.blocked_keys,
-        "revoked_keys": effects.revoked_keys,
-        "revoked_pending": effects.revoked_pending,
+    Ok(ok(&shape(&UserDeleteEffects {
+        blocked_keys: count(effects.blocked_keys),
+        revoked_keys: count(effects.revoked_keys),
+        revoked_pending: count(effects.revoked_pending),
     })))
 }
 
@@ -280,9 +305,9 @@ async fn block_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .block_user(&caller.actor, path_id(&id)?)
         .await
         .map_err(tenancy_error)?;
-    Ok(ok(&json!({
-        "blocked_keys": effects.blocked_keys,
-        "revoked_keys": effects.revoked_keys,
+    Ok(ok(&shape(&UserBlockEffects {
+        blocked_keys: count(effects.blocked_keys),
+        revoked_keys: count(effects.revoked_keys),
     })))
 }
 
@@ -297,7 +322,7 @@ async fn unblock_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .unblock_user(&caller.actor, path_id(&id)?)
         .await
         .map_err(tenancy_error)?;
-    Ok(ok(&json!({"changed": changed})))
+    Ok(ok(&shape(&UserUnblockReply { changed })))
 }
 
 /// A failed bulk request: the status of the item's refusal, with `details.index` naming the item.
@@ -309,9 +334,10 @@ fn bulk_error(failure: BulkFailure) -> AdminError {
         .with_details(json!({"index": index}))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct BulkCreateBody {
+#[schema(as = UserBulkCreateBody)]
+pub(crate) struct BulkCreateBody {
     items: Vec<NewUserBody>,
 }
 
@@ -333,23 +359,28 @@ async fn bulk_create<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .bulk_create_users(&caller.actor, items)
         .await
         .map_err(bulk_error)?;
-    Ok(created(&json!({
-        "results": ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
+    Ok(created(&shape(&UserBulkCreateReply {
+        results: ids
+            .iter()
+            .map(|id| IdReply { id: id.to_string() })
+            .collect(),
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct BulkUpdateItem {
+#[schema(as = UserBulkUpdateItem)]
+pub(crate) struct BulkUpdateItem {
     id: String,
     version: u64,
     #[serde(flatten)]
     patch: UserPatchBody,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct BulkUpdateBody {
+#[schema(as = UserBulkUpdateBody)]
+pub(crate) struct BulkUpdateBody {
     items: Vec<BulkUpdateItem>,
 }
 
@@ -378,20 +409,27 @@ async fn bulk_update<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .bulk_update_users(&caller.actor, items)
         .await
         .map_err(bulk_error)?;
-    Ok(ok(&json!({
-        "results": ids.iter().zip(versions).map(|(id, version)| json!({"id": id, "version": version})).collect::<Vec<_>>(),
+    Ok(ok(&shape(&UserBulkUpdateReply {
+        results: ids
+            .iter()
+            .zip(versions)
+            .map(|(id, version)| UserBulkUpdated {
+                id: id.to_string(),
+                version,
+            })
+            .collect(),
     })))
 }
 
 fn service_account_json(row: &ServiceAccountRow) -> Value {
-    json!({
-        "id": row.id,
-        "org_id": row.org,
-        "team_id": row.team,
-        "name": row.name,
-        "role": row.role.name(),
-        "status": row.status,
-        "version": row.version,
+    shape(&ServiceAccountView {
+        id: row.id.to_string(),
+        org_id: row.org.to_string(),
+        team_id: row.team.to_string(),
+        name: row.name.clone(),
+        role: row.role.name().to_owned(),
+        status: row.status.clone(),
+        version: row.version,
     })
 }
 
@@ -406,12 +444,18 @@ async fn list_service_accounts<Au: AdminAuthority, U: UserFlows, E: EndUserFlows
         .list_service_accounts(&caller.actor, cursor_id(&page)?, fetch_limit(&page))
         .await
         .map_err(tenancy_error)?;
-    Ok(page_reply(rows, &page, |s| s.id.to_string(), service_account_json))
+    Ok(page_reply(
+        rows,
+        &page,
+        |s| s.id.to_string(),
+        service_account_json,
+    ))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct NewServiceAccountBody {
+#[schema(as = ServiceAccountCreateBody)]
+pub(crate) struct NewServiceAccountBody {
     team_id: String,
     name: String,
     role: String,
@@ -437,7 +481,7 @@ async fn create_service_account<Au: AdminAuthority, U: UserFlows, E: EndUserFlow
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 async fn read_service_account<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
@@ -454,9 +498,10 @@ async fn read_service_account<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>
     Ok(with_etag(ok(&service_account_json(&row)), row.version))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ServiceAccountPatchBody {
+#[schema(as = ServiceAccountPatchBody)]
+pub(crate) struct ServiceAccountPatchBody {
     name: Option<String>,
     role: Option<String>,
     disabled: Option<bool>,
@@ -474,19 +519,21 @@ async fn update_service_account<Au: AdminAuthority, U: UserFlows, E: EndUserFlow
     let body: ServiceAccountPatchBody = json_body(&parts.headers, body).await?;
     let patch = ServiceAccountPatch {
         name: body.name,
-        role: body
-            .role
-            .map(|r| parsed::<Role>(&r, "role"))
-            .transpose()?,
+        role: body.role.map(|r| parsed::<Role>(&r, "role")).transpose()?,
         disabled: body.disabled,
     };
     let new_version = st
         .service
         .users
-        .update_service_account(&caller.actor, path_id::<ServiceAccountId>(&id)?, version, patch)
+        .update_service_account(
+            &caller.actor,
+            path_id::<ServiceAccountId>(&id)?,
+            version,
+            patch,
+        )
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn delete_service_account<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
@@ -500,11 +547,18 @@ async fn delete_service_account<Au: AdminAuthority, U: UserFlows, E: EndUserFlow
         .delete_service_account(&caller.actor, path_id(&id)?)
         .await
         .map_err(tenancy_error)?;
-    Ok(ok(&json!({"revoked_keys": effects.revoked_keys})))
+    Ok(ok(&shape(&ServiceAccountDeleteEffects {
+        revoked_keys: count(effects.revoked_keys),
+    })))
 }
 
 fn tag_json(row: &TagRow) -> Value {
-    json!({"id": row.id, "org_id": row.org, "name": row.name, "version": row.version})
+    shape(&TagView {
+        id: row.id.to_string(),
+        org_id: row.org.to_string(),
+        name: row.name.clone(),
+        version: row.version,
+    })
 }
 
 async fn list_tags<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
@@ -521,12 +575,14 @@ async fn list_tags<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
     Ok(page_reply(rows, &page, |t| t.id.to_string(), tag_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct NewTagBody {
+#[schema(as = TagCreateBody)]
+pub(crate) struct NewTagBody {
     org_id: String,
     name: String,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     policy: Option<LimitPolicy>,
 }
 
@@ -550,7 +606,7 @@ async fn create_tag<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 async fn read_tag<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
@@ -567,9 +623,9 @@ async fn read_tag<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
     Ok(with_etag(ok(&tag_json(&row)), row.version))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct TagPatchBody {
+pub(crate) struct TagPatchBody {
     name: String,
 }
 
@@ -589,7 +645,7 @@ async fn update_tag<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .update_tag(&caller.actor, path_id::<TagId>(&id)?, version, body.name)
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn delete_tag<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
@@ -603,18 +659,21 @@ async fn delete_tag<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .delete_tag(&caller.actor, path_id(&id)?)
         .await
         .map_err(tenancy_error)?;
-    Ok(ok(&json!({"cleaned_keys": cleanup.keys, "cleaned_teams": cleanup.teams})))
+    Ok(ok(&shape(&TagDeleteCleanup {
+        cleaned_keys: count(cleanup.keys),
+        cleaned_teams: count(cleanup.teams),
+    })))
 }
 
 fn end_user_json(row: &EndUserAdminRow) -> Value {
-    json!({
-        "id": row.id,
-        "org_id": row.org,
-        "external_id": row.external_id,
-        "blocked": row.blocked,
-        "limit_policy": row.policy,
-        "limit_template_id": row.template.map(|t| t.to_string()),
-        "version": row.version,
+    shape(&EndUserView {
+        id: row.id.to_string(),
+        org_id: row.org.to_string(),
+        external_id: row.external_id.clone(),
+        blocked: row.blocked,
+        limit_policy: row.policy.as_ref().map(shape),
+        limit_template_id: row.template.map(|t| t.to_string()),
+        version: row.version,
     })
 }
 
@@ -634,9 +693,10 @@ async fn list_end_users<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
     Ok(page_reply(rows, &page, |e| e.id.to_string(), end_user_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct NewEndUserBody {
+#[schema(as = EndUserCreateBody)]
+pub(crate) struct NewEndUserBody {
     org_id: String,
     external_id: String,
 }
@@ -658,7 +718,7 @@ async fn create_end_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 async fn read_end_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
@@ -692,7 +752,7 @@ async fn put_end_user_policy<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .update_policy(&caller.actor, end_user, version, body.policy)
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn block_end_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
@@ -732,4 +792,97 @@ async fn delete_end_user<Au: AdminAuthority, U: UserFlows, E: EndUserFlows>(
         .await
         .map_err(tenancy_error)?;
     Ok(no_content())
+}
+
+/// A user as listed and shown; the single read also carries its version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct UserView {
+    pub id: String,
+    pub email: String,
+    /// `active`, `disabled` or `scim_deactivated`.
+    pub status: String,
+    pub platform_role: Option<String>,
+    pub display_name: Option<String>,
+    pub version: u64,
+}
+
+/// What deleting a user did to the user's keys.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct UserDeleteEffects {
+    pub blocked_keys: u64,
+    pub revoked_keys: u64,
+    pub revoked_pending: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct UserBlockEffects {
+    pub blocked_keys: u64,
+    pub revoked_keys: u64,
+}
+
+/// `changed` is false when the user was not blocked.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct UserUnblockReply {
+    pub changed: bool,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct UserBulkCreateReply {
+    pub results: Vec<IdReply>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct UserBulkUpdated {
+    pub id: String,
+    pub version: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct UserBulkUpdateReply {
+    pub results: Vec<UserBulkUpdated>,
+}
+
+/// A service account; `status` is `active` or `disabled`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ServiceAccountView {
+    pub id: String,
+    pub org_id: String,
+    pub team_id: String,
+    pub name: String,
+    pub role: String,
+    pub status: String,
+    pub version: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ServiceAccountDeleteEffects {
+    pub revoked_keys: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct TagView {
+    pub id: String,
+    pub org_id: String,
+    pub name: String,
+    pub version: u64,
+}
+
+/// What deleting a tag removed it from.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct TagDeleteCleanup {
+    pub cleaned_keys: u64,
+    pub cleaned_teams: u64,
+}
+
+/// An end user of an organization; `limit_policy` is the user's own policy, if any.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct EndUserView {
+    pub id: String,
+    pub org_id: String,
+    pub external_id: String,
+    pub blocked: bool,
+    #[schema(value_type = Option<Object>)]
+    pub limit_policy: Option<Value>,
+    pub limit_template_id: Option<String>,
+    pub version: u64,
 }

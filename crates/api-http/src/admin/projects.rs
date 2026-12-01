@@ -12,14 +12,16 @@ use litellm_app::admin::tenancy::TenancyFlows;
 use litellm_app::admin::types::{LimitTarget, ProjectPatch, ProjectRow};
 use litellm_domain::ids::{ProjectId, TeamId};
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::etag::with_etag;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
 use super::identity::present;
 use super::paging::{decode_cursor, encode_cursor, paged};
-use super::{LimitPolicyBody, created, ok, parsed, path_id, tenancy_error};
+use super::{
+    LimitPolicyBody, created, id_reply, ok, page_reply, parsed, path_id, shape, tenancy_error,
+    version_reply,
+};
 use crate::session::PublicEdge;
 
 pub fn router<Au, T>(auth: Au, service: Arc<T>, edge: PublicEdge) -> Router
@@ -50,19 +52,19 @@ where
 }
 
 fn project_json(row: &ProjectRow) -> Value {
-    json!({
-        "id": row.id,
-        "org_id": row.org,
-        "team_id": row.team,
-        "name": row.name,
-        "version": row.version,
-        "allowed_models": row.allowed_models,
-        "priority_class": row.priority_class,
-        "policies": row.policies,
-        "allowed_prompts": row.allowed_prompts,
-        "allowed_plugins": row.allowed_plugins,
-        "allowed_search_tools": row.allowed_search_tools,
-        "allowed_harnesses": row.allowed_harnesses,
+    shape(&ProjectView {
+        id: row.id.to_string(),
+        org_id: row.org.to_string(),
+        team_id: row.team.to_string(),
+        name: row.name.clone(),
+        version: row.version,
+        allowed_models: row.allowed_models.clone(),
+        priority_class: row.priority_class.clone(),
+        policies: row.policies.clone(),
+        allowed_prompts: row.allowed_prompts.clone(),
+        allowed_plugins: row.allowed_plugins.clone(),
+        allowed_search_tools: row.allowed_search_tools.clone(),
+        allowed_harnesses: row.allowed_harnesses.clone(),
     })
 }
 
@@ -85,15 +87,16 @@ async fn list<Au: AdminAuthority, T: TenancyFlows>(
         .await
         .map_err(tenancy_error)?;
     let (rows, next_cursor) = paged(rows, page.limit, |p| encode_cursor(&(), &p.id.to_string()));
-    Ok(ok(&json!({
-        "items": rows.iter().map(project_json).collect::<Vec<_>>(),
-        "next_cursor": next_cursor,
-    })))
+    Ok(ok(&page_reply(
+        rows.iter().map(project_json).collect(),
+        next_cursor,
+    )))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = ProjectCreateBody)]
+pub(crate) struct CreateBody {
     team_id: String,
     name: String,
 }
@@ -114,7 +117,7 @@ async fn create<Au: AdminAuthority, T: TenancyFlows>(
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 /// Soft-deletes the project; live keys refuse it (409 `cascade_conflict`).
@@ -143,12 +146,14 @@ async fn read<Au: AdminAuthority, T: TenancyFlows>(
     Ok(with_etag(ok(&project_json(&row)), row.version))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = ProjectPatchBody)]
+pub(crate) struct PatchBody {
     name: Option<String>,
     allowed_models: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
     priority_class: Option<Option<String>>,
     policies: Option<Vec<String>>,
     allowed_prompts: Option<Vec<String>>,
@@ -182,7 +187,7 @@ async fn update<Au: AdminAuthority, T: TenancyFlows>(
         .update_project(&caller.actor, path_id(&id)?, version, patch)
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn put_policy<Au: AdminAuthority, T: TenancyFlows>(
@@ -206,5 +211,22 @@ async fn put_policy<Au: AdminAuthority, T: TenancyFlows>(
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
+}
+
+/// A project as listed and shown; the single read also carries its version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ProjectView {
+    pub id: String,
+    pub org_id: String,
+    pub team_id: String,
+    pub name: String,
+    pub version: u64,
+    pub allowed_models: Vec<String>,
+    pub priority_class: Option<String>,
+    pub policies: Vec<String>,
+    pub allowed_prompts: Vec<String>,
+    pub allowed_plugins: Vec<String>,
+    pub allowed_search_tools: Vec<String>,
+    pub allowed_harnesses: Vec<String>,
 }

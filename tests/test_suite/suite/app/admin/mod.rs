@@ -1,6 +1,7 @@
 //! Management use-case helpers (plan P10).
 
 mod audit;
+pub(crate) mod billing_import;
 mod billing_ops;
 mod budget_scope;
 mod cache_admin;
@@ -25,4 +26,3 @@ mod tenancy_orgs;
 mod tenancy_users;
 mod tenant_defaults;
 mod throttle;
-pub(crate) mod billing_import;

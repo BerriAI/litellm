@@ -20,8 +20,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, Role, Subject, Target, authorize,
-    role_ceiling_allows,
+    Action, AdminResource, Caller, Decision, Role, Subject, Target, authorize, role_ceiling_allows,
 };
 use litellm_domain::identity::login::{InviteEmailRejection, invitable_role, invite_email};
 use litellm_domain::identity::password::{PasswordRejection, check_password};
@@ -452,10 +451,7 @@ where
 
     /// The issuer's roles are read again: the invitation grants a role only while the person who
     /// created it could still grant it and still writes invitations there.
-    async fn require_issuer_ceiling(
-        &self,
-        row: &InvitationRow,
-    ) -> Result<(), AcceptExistingError> {
+    async fn require_issuer_ceiling(&self, row: &InvitationRow) -> Result<(), AcceptExistingError> {
         let issuer =
             UserId::from_str(&row.created_by).map_err(|_| AcceptExistingError::InvalidToken)?;
         let grants = match self.tenancy.member_grants(issuer, row.org).await {
@@ -463,7 +459,9 @@ where
             Err(TenancyError::NotFound) => return Err(AcceptExistingError::InvalidToken),
             Err(other) => return Err(accept_unavailable(other)),
         };
-        let scope = row.team.map_or(LimitTarget::Org(row.org), LimitTarget::Team);
+        let scope = row
+            .team
+            .map_or(LimitTarget::Org(row.org), LimitTarget::Team);
         let target = match self.tenancy.load_target(scope).await {
             Ok(target) => target,
             Err(TenancyError::NotFound) => return Err(AcceptExistingError::InvalidToken),

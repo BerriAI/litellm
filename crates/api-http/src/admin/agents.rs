@@ -21,14 +21,15 @@ use litellm_domain::platform::agent::price::AgentPrice;
 use litellm_domain::platform::agent::record::{Agent, AgentSpec, CardVersion, ExecutionMode};
 
 use serde::{Deserialize, Deserializer};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::error::AdminError;
 use super::extract::{
     AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, Page, json_body,
 };
-use super::{created, no_content, ok, path_id};
+use super::openapi::{GrantList, GrantView, GranteeView};
+use super::{created, no_content, ok, path_id, shape};
 use crate::session::{PublicEdge, json_reply};
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
@@ -115,13 +116,11 @@ impl From<AgentError> for AdminError {
     }
 }
 
-fn masked(values: &BTreeMap<String, String>) -> Value {
-    Value::Object(
-        values
-            .keys()
-            .map(|name| (name.clone(), Value::String(MASK.to_owned())))
-            .collect(),
-    )
+fn masked(values: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    values
+        .keys()
+        .map(|name| (name.clone(), MASK.to_owned()))
+        .collect()
 }
 
 fn masked_body(body: &Map<String, Value>) -> Value {
@@ -142,45 +141,45 @@ fn plain_url(text: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-fn kill_switch_json(config: &KillSwitchConfig) -> Value {
-    json!({
-        "url": plain_url(&config.url),
-        "method": config.method.as_str(),
-        "headers": masked(&config.headers),
-        "query_params": masked(&config.query_params),
-        "body": config.body.as_ref().map(masked_body),
-        "auth": config.auth,
-        "has_credential": config.credential_id.is_some(),
-        "disable_on_fire": config.disable_on_fire,
-    })
+fn kill_switch_view(config: &KillSwitchConfig) -> AgentKillSwitchView {
+    AgentKillSwitchView {
+        url: plain_url(&config.url),
+        method: config.method.as_str().to_owned(),
+        headers: masked(&config.headers),
+        query_params: masked(&config.query_params),
+        body: config.body.as_ref().map(masked_body),
+        auth: config.auth.as_ref().map(shape),
+        has_credential: config.credential_id.is_some(),
+        disable_on_fire: config.disable_on_fire,
+    }
 }
 
 pub(crate) fn agent_json(agent: &Agent) -> Value {
     let spec = &agent.spec;
-    json!({
-        "id": agent.id,
-        "owner_org_id": spec.owner_org,
-        "name": spec.name,
-        "card": spec.card,
-        "card_version": spec.card_version.as_str(),
-        "backend_kind": spec.backend_kind,
-        "backend_url": spec.backend_url.as_deref().and_then(plain_url),
-        "has_credential": spec.credential_id.is_some(),
-        "static_headers": masked(&spec.static_headers),
-        "passthrough_headers": spec.passthrough_headers,
-        "kill_switch": spec.kill_switch.as_ref().map(kill_switch_json),
-        "enabled": spec.enabled,
-        "execution_mode": spec.execution_mode.as_str(),
-        "price": spec.price,
-        "require_trace_id": spec.require_trace_id,
-        "guardrails": spec.guardrails,
-        "limit_policy": spec.limit_policy,
-        "bridge_config": spec.bridge_config,
-        "visibility": agent.visibility.as_str(),
-        "identity_managed": agent.identity_managed,
-        "created_at": agent.created_at.to_string(),
-        "updated_at": agent.updated_at.to_string(),
-        "version": agent.version,
+    shape(&AgentView {
+        id: agent.id.to_string(),
+        owner_org_id: spec.owner_org.map(|org| org.to_string()),
+        name: spec.name.clone(),
+        card: spec.card.clone(),
+        card_version: spec.card_version.as_str().to_owned(),
+        backend_kind: spec.backend_kind.clone(),
+        backend_url: spec.backend_url.as_deref().and_then(plain_url),
+        has_credential: spec.credential_id.is_some(),
+        static_headers: masked(&spec.static_headers),
+        passthrough_headers: spec.passthrough_headers.clone(),
+        kill_switch: spec.kill_switch.as_ref().map(kill_switch_view),
+        enabled: spec.enabled,
+        execution_mode: spec.execution_mode.as_str().to_owned(),
+        price: spec.price.as_ref().map(shape),
+        require_trace_id: spec.require_trace_id,
+        guardrails: spec.guardrails.clone(),
+        limit_policy: spec.limit_policy.clone(),
+        bridge_config: spec.bridge_config.clone(),
+        visibility: agent.visibility.as_str().to_owned(),
+        identity_managed: agent.identity_managed,
+        created_at: agent.created_at.to_string(),
+        updated_at: agent.updated_at.to_string(),
+        version: agent.version,
     })
 }
 
@@ -196,12 +195,14 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct AgentBody {
+pub(crate) struct AgentBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org_id: Option<OrgId>,
     name: String,
+    #[schema(value_type = Object)]
     card: Value,
     #[serde(default)]
     card_version: Option<String>,
@@ -209,26 +210,31 @@ struct AgentBody {
     #[serde(default)]
     backend_url: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<CredentialId>>,
     #[serde(default)]
     static_headers: BTreeMap<String, String>,
     #[serde(default)]
     passthrough_headers: Vec<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     kill_switch: Option<Value>,
     #[serde(default = "yes")]
     enabled: bool,
     #[serde(default)]
     execution_mode: Option<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     price: Option<AgentPrice>,
     #[serde(default)]
     require_trace_id: bool,
     #[serde(default)]
     guardrails: Vec<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     limit_policy: Option<Value>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     bridge_config: Option<Value>,
 }
 
@@ -420,13 +426,13 @@ async fn make_public<Au: AdminAuthority, S: AgentFlows>(
 }
 
 fn fired_json(agent: AgentId, fired: &Fired) -> Value {
-    json!({
-        "agent_id": agent,
-        "url": fired.url,
-        "method": fired.method,
-        "status_code": fired.status,
-        "response_body": fired.response_body,
-        "error": fired.error,
+    shape(&AgentKillSwitchFired {
+        agent_id: agent.to_string(),
+        url: fired.url.clone(),
+        method: fired.method.to_owned(),
+        status_code: fired.status,
+        response_body: fired.response_body.clone(),
+        error: fired.error.map(str::to_owned),
     })
 }
 
@@ -447,15 +453,17 @@ async fn kill_switch<Au: AdminAuthority, S: AgentFlows>(
     Ok(json_reply(status, &fired_json(id, &fired)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct DiscoverBody {
+pub(crate) struct DiscoverBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
     url: String,
     #[serde(default)]
     discovery_mode: Option<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     params: Option<Map<String, Value>>,
     #[serde(default)]
     allow_private_network: bool,
@@ -503,7 +511,10 @@ async fn discover<Au: AdminAuthority, S: AgentFlows>(
             },
         )
         .await?;
-    Ok(ok(&json!({"url": url, "agent_card": card})))
+    Ok(ok(&shape(&AgentDiscoverReply {
+        url,
+        agent_card: card,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -535,11 +546,15 @@ fn grantee_of(body: &GrantBody) -> Result<Grantee, AdminError> {
     }
 }
 
-fn grantee_json(grantee: Grantee) -> Value {
-    match grantee {
-        Grantee::Org(id) => json!({"kind": "org", "id": id}),
-        Grantee::Team(id) => json!({"kind": "team", "id": id}),
-        Grantee::Project(id) => json!({"kind": "project", "id": id}),
+fn grantee_view(grantee: Grantee) -> GranteeView {
+    let (kind, id) = match grantee {
+        Grantee::Org(id) => ("org", id.to_string()),
+        Grantee::Team(id) => ("team", id.to_string()),
+        Grantee::Project(id) => ("project", id.to_string()),
+    };
+    GranteeView {
+        kind: kind.to_owned(),
+        id,
     }
 }
 
@@ -550,11 +565,14 @@ async fn grants<Au: AdminAuthority, S: AgentFlows>(
 ) -> Result<Response, AdminError> {
     let id: AgentId = path_id(&id)?;
     let grants = st.service.grants(&caller.actor, id).await?;
-    let items: Vec<Value> = grants
+    let items: Vec<GrantView> = grants
         .iter()
-        .map(|grant| json!({"id": grant.id, "grantee": grantee_json(grant.grantee)}))
+        .map(|grant| GrantView {
+            id: grant.id.to_string(),
+            grantee: grantee_view(grant.grantee),
+        })
         .collect();
-    Ok(ok(&json!({"items": items})))
+    Ok(ok(&shape(&GrantList { items })))
 }
 
 async fn grant<Au: AdminAuthority, S: AgentFlows>(
@@ -568,9 +586,10 @@ async fn grant<Au: AdminAuthority, S: AgentFlows>(
     let body: GrantBody = json_body(&parts.headers, body).await?;
     let grantee = grantee_of(&body)?;
     let grant = st.service.grant(&caller.actor, id, grantee).await?;
-    Ok(created(
-        &json!({"id": grant, "grantee": grantee_json(grantee)}),
-    ))
+    Ok(created(&shape(&GrantView {
+        id: grant.to_string(),
+        grantee: grantee_view(grantee),
+    })))
 }
 
 async fn revoke<Au: AdminAuthority, S: AgentFlows>(
@@ -582,4 +601,71 @@ async fn revoke<Au: AdminAuthority, S: AgentFlows>(
     let grant_id: GrantId = path_id(&grant_id)?;
     st.service.revoke_grant(&caller.actor, id, grant_id).await?;
     Ok(no_content())
+}
+
+/// A kill switch as shown: header, query and body values are masked and a credential is only
+/// reported as set.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AgentKillSwitchView {
+    pub url: Option<String>,
+    pub method: String,
+    pub headers: BTreeMap<String, String>,
+    pub query_params: BTreeMap<String, String>,
+    #[schema(value_type = Option<Object>)]
+    pub body: Option<Value>,
+    #[schema(value_type = Option<Object>)]
+    pub auth: Option<Value>,
+    pub has_credential: bool,
+    pub disable_on_fire: bool,
+}
+
+/// An agent of the registry; `static_headers` values are masked.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AgentView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    #[schema(value_type = Object)]
+    pub card: Value,
+    pub card_version: String,
+    pub backend_kind: String,
+    pub backend_url: Option<String>,
+    pub has_credential: bool,
+    pub static_headers: BTreeMap<String, String>,
+    pub passthrough_headers: Vec<String>,
+    pub kill_switch: Option<AgentKillSwitchView>,
+    pub enabled: bool,
+    pub execution_mode: String,
+    #[schema(value_type = Option<Object>)]
+    pub price: Option<Value>,
+    pub require_trace_id: bool,
+    pub guardrails: Vec<String>,
+    #[schema(value_type = Option<Object>)]
+    pub limit_policy: Option<Value>,
+    #[schema(value_type = Option<Object>)]
+    pub bridge_config: Option<Value>,
+    pub visibility: String,
+    pub identity_managed: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub version: u64,
+}
+
+/// What firing an agent's kill switch got back; the status of this response is the vendor's.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AgentKillSwitchFired {
+    pub agent_id: String,
+    pub url: String,
+    pub method: String,
+    pub status_code: Option<u16>,
+    pub response_body: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The agent card that discovery fetched.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AgentDiscoverReply {
+    pub url: String,
+    #[schema(value_type = Object)]
+    pub agent_card: Value,
 }

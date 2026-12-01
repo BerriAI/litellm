@@ -14,11 +14,12 @@ use litellm_app::admin::failure::AdminFailure;
 use litellm_app::admin::settings::{AssetKind, Namespace, SettingView, SettingsFlows};
 use litellm_domain::admin::settings::MAX_ASSET_BYTES;
 use litellm_domain::ids::{OrgId, TeamId};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, json_body};
-use super::{ok, path_id, query_param};
+use super::openapi::SettingReply;
+use super::{ok, path_id, query_param, shape};
 use crate::session::PublicEdge;
 
 /// The routes behind a management session or key.
@@ -109,10 +110,10 @@ fn namespace(raw: &str) -> Result<Namespace, AdminError> {
 }
 
 fn view(ns: Namespace, setting: &SettingView) -> Response {
-    let mut resp = ok(&json!({
-        "namespace": ns.name(),
-        "value": setting.value,
-        "version": setting.version,
+    let mut resp = ok(&shape(&SettingReply {
+        namespace: ns.name().to_owned(),
+        value: setting.value.clone(),
+        version: setting.version,
     }));
     if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", setting.version)) {
         resp.headers_mut().insert(ETAG, etag);
@@ -129,7 +130,10 @@ async fn read<Au: AdminAuthority, S: SettingsFlows>(
 ) -> Result<Response, AdminError> {
     let ns = namespace(&raw)?;
     if let Some((org, team)) = over.target()? {
-        let setting = st.service.get_override(&caller.actor, ns, org, team).await?;
+        let setting = st
+            .service
+            .get_override(&caller.actor, ns, org, team)
+            .await?;
         return Ok(view(ns, &setting));
     }
     let setting = st.service.get(&caller.actor, ns).await?;

@@ -369,16 +369,18 @@ impl AdminRig {
             )),
             public_edge.clone(),
         );
-        let settings = Arc::new(litellm_app::admin::settings::SettingsAdmin::new(
-            litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
-            UlidGen,
-            gate(),
-            30,
-            Default::default(),
-        )
-        .with_global_groups(Arc::new(
-            litellm_infra_postgres::admin_models::PgModelAdminRepo::new(&base.pools),
-        )));
+        let settings = Arc::new(
+            litellm_app::admin::settings::SettingsAdmin::new(
+                litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
+                UlidGen,
+                gate(),
+                30,
+                Default::default(),
+            )
+            .with_global_groups(Arc::new(
+                litellm_infra_postgres::admin_models::PgModelAdminRepo::new(&base.pools),
+            )),
+        );
         let settings_routes = litellm_api_http::admin::settings::router(
             admin_auth.clone(),
             Arc::clone(&settings),
@@ -593,14 +595,12 @@ impl AdminRig {
             )),
             public_edge.clone(),
         );
-        let ops_routes = super::admin_ops::routes(
-            &base,
-            snapshot,
-            admin_auth.clone(),
-            public_edge.clone(),
-        );
-        let models_routes = super::admin_models::routes(&base, admin_auth.clone(), public_edge.clone());
-        let pricing_routes = super::admin_pricing::routes(&base, admin_auth.clone(), public_edge.clone());
+        let ops_routes =
+            super::admin_ops::routes(&base, snapshot, admin_auth.clone(), public_edge.clone());
+        let models_routes =
+            super::admin_models::routes(&base, admin_auth.clone(), public_edge.clone());
+        let pricing_routes =
+            super::admin_pricing::routes(&base, admin_auth.clone(), public_edge.clone());
         let passthrough_routes =
             super::admin_passthrough::routes(&base, admin_auth.clone(), public_edge.clone());
         let app = admin_router(state)
@@ -1730,8 +1730,12 @@ impl litellm_ports::blob::ChunkSealer for RequestLogMask {
         _: litellm_domain::ids::TeamId,
         _: &'a [u8],
         plain: &'a [u8],
-    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>> {
-        Box::pin(std::future::ready(Ok(plain.iter().map(|b| b ^ 0x5a).collect())))
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>>
+    {
+        Box::pin(std::future::ready(Ok(plain
+            .iter()
+            .map(|b| b ^ 0x5a)
+            .collect())))
     }
 
     fn open<'a>(
@@ -1739,7 +1743,11 @@ impl litellm_ports::blob::ChunkSealer for RequestLogMask {
         _: litellm_domain::ids::TeamId,
         _: &'a [u8],
         sealed: &'a [u8],
-    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>> {
-        Box::pin(std::future::ready(Ok(sealed.iter().map(|b| b ^ 0x5a).collect())))
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>>
+    {
+        Box::pin(std::future::ready(Ok(sealed
+            .iter()
+            .map(|b| b ^ 0x5a)
+            .collect())))
     }
 }

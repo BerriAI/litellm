@@ -534,7 +534,12 @@ async fn a_card_and_a_call_are_recorded_on_the_a2a_surface_with_their_principal(
         let app = app_logged(&site, &service, None, 1024, Some(hook(sink.clone(), 20)));
         let (status, _, _) = send(
             &app,
-            request("POST", "/a2a/planner", Some("sk-badbadbadbad-and-the-rest"), Body::from(RPC)),
+            request(
+                "POST",
+                "/a2a/planner",
+                Some("sk-badbadbadbad-and-the-rest"),
+                Body::from(RPC),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -557,15 +562,26 @@ async fn a_card_and_a_call_are_recorded_on_the_a2a_surface_with_their_principal(
         assert_eq!(status, StatusCode::OK);
         let seen = records(&sink, 3).await;
         assert!(
-            seen.iter().all(|r| r.surface == Surface::A2a && r.route_family.as_str() == "a2a"),
+            seen.iter()
+                .all(|r| r.surface == Surface::A2a && r.route_family.as_str() == "a2a"),
             "the a2a family is never other"
         );
-        let failed = seen.iter().find(|r| r.outcome == Outcome::RejectedAuth).unwrap();
+        let failed = seen
+            .iter()
+            .find(|r| r.outcome == Outcome::RejectedAuth)
+            .unwrap();
         assert_eq!(failed.key_prefix.as_deref(), Some("badbadba"));
         assert!(failed.key_id.is_none() && failed.org_id.is_none());
-        let served: Vec<_> = seen.iter().filter(|r| r.outcome == Outcome::Success).collect();
+        let served: Vec<_> = seen
+            .iter()
+            .filter(|r| r.outcome == Outcome::Success)
+            .collect();
         assert_eq!(served.len(), 2);
-        assert!(served.iter().all(|r| r.key_id.is_some() && r.org_id.is_some() && r.team_id.is_some()));
+        assert!(
+            served
+                .iter()
+                .all(|r| r.key_id.is_some() && r.org_id.is_some() && r.team_id.is_some())
+        );
         site.close().await;
     })
     .await;

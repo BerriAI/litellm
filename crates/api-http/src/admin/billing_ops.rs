@@ -13,11 +13,11 @@ use litellm_app::admin::billing_ops::{
 };
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IdempotencyKey, json_body};
-use super::{ok, query_param};
+use super::{ok, page_reply, query_param, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, B>(auth: Au, service: Arc<B>, edge: PublicEdge) -> Router
@@ -41,26 +41,26 @@ where
 }
 
 fn operation_json(op: &OperationView) -> Value {
-    json!({
-        "id": op.id.to_string(),
-        "request_id": op.request_id,
-        "org_id": op.org.to_string(),
-        "team_id": op.team,
-        "role": op.role,
-        "origin": op.origin,
-        "state": op.state,
-        "charge_policy": op.charge_policy,
-        "settlement_contract": op.settlement_contract,
-        "upper_bound": op.upper_bound.amount().to_string(),
-        "settled_amount": op.settled_amount.map(|m| m.amount().to_string()),
-        "event_at": op.event_at,
-        "resolution": op.resolution.as_ref().map(|z| json!({
-            "decision": z.decision,
-            "verified_amount": z.verified_amount.map(|m| m.amount().to_string()),
-            "evidence": z.evidence,
-            "actor_user_id": z.actor_user_id,
-            "created_at": z.created_at,
-        })),
+    shape(&BillingOperationView {
+        id: op.id.to_string(),
+        request_id: op.request_id.clone(),
+        org_id: op.org.to_string(),
+        team_id: op.team.clone(),
+        role: op.role.clone(),
+        origin: op.origin.clone(),
+        state: op.state.clone(),
+        charge_policy: op.charge_policy.clone(),
+        settlement_contract: op.settlement_contract.clone(),
+        upper_bound: op.upper_bound.amount().to_string(),
+        settled_amount: op.settled_amount.map(|m| m.amount().to_string()),
+        event_at: op.event_at.clone(),
+        resolution: op.resolution.as_ref().map(|z| BillingResolutionView {
+            decision: z.decision.clone(),
+            verified_amount: z.verified_amount.map(|m| m.amount().to_string()),
+            evidence: z.evidence.clone(),
+            actor_user_id: z.actor_user_id.clone(),
+            created_at: z.created_at.clone(),
+        }),
     })
 }
 
@@ -80,10 +80,10 @@ async fn list<Au: AdminAuthority, B: BillingOpsFlows>(
         limit,
     };
     let page = st.service.list(&caller.actor, request).await?;
-    Ok(ok(&json!({
-        "items": page.items.iter().map(operation_json).collect::<Vec<_>>(),
-        "next_cursor": page.next_cursor,
-    })))
+    Ok(ok(&page_reply(
+        page.items.iter().map(operation_json).collect(),
+        page.next_cursor,
+    )))
 }
 
 async fn read<Au: AdminAuthority, B: BillingOpsFlows>(
@@ -95,12 +95,14 @@ async fn read<Au: AdminAuthority, B: BillingOpsFlows>(
     Ok(ok(&operation_json(&op)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ResolveBody {
+#[schema(as = BillingResolveBody)]
+pub(crate) struct ResolveBody {
     verified_amount: Option<String>,
     #[serde(default)]
     not_executed: bool,
+    #[schema(value_type = Object)]
     evidence: Value,
 }
 
@@ -132,14 +134,14 @@ async fn resolve<Au: AdminAuthority, B: BillingOpsFlows>(
     Ok(ok(&reply))
 }
 
-fn check_json(check: &CaptureCheck) -> Value {
-    json!({
-        "day": check.day,
-        "provider": check.provider,
-        "captured": check.captured.amount().to_string(),
-        "billed": check.billed.amount().to_string(),
-        "ratio": check.ratio.map(|m| m.amount().to_string()),
-    })
+fn check_view(check: &CaptureCheck) -> CaptureCheckView {
+    CaptureCheckView {
+        day: check.day.clone(),
+        provider: check.provider.clone(),
+        captured: check.captured.amount().to_string(),
+        billed: check.billed.amount().to_string(),
+        ratio: check.ratio.map(|m| m.amount().to_string()),
+    }
 }
 
 async fn capture_rate<Au: AdminAuthority, B: BillingOpsFlows>(
@@ -153,7 +155,62 @@ async fn capture_rate<Au: AdminAuthority, B: BillingOpsFlows>(
         .service
         .capture_rate(&caller.actor, from.as_deref(), to.as_deref())
         .await?;
-    Ok(ok(
-        &json!({"items": checks.iter().map(check_json).collect::<Vec<_>>()}),
-    ))
+    Ok(ok(&shape(&CaptureRateReply {
+        items: checks.iter().map(check_view).collect(),
+    })))
+}
+
+/// How a billing operation that was uncertain got resolved.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct BillingResolutionView {
+    pub decision: String,
+    pub verified_amount: Option<String>,
+    #[schema(value_type = Object)]
+    pub evidence: Value,
+    pub actor_user_id: String,
+    pub created_at: String,
+}
+
+/// A billing operation; money is a decimal string.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct BillingOperationView {
+    pub id: String,
+    pub request_id: String,
+    pub org_id: String,
+    pub team_id: String,
+    pub role: String,
+    pub origin: String,
+    pub state: String,
+    pub charge_policy: String,
+    pub settlement_contract: String,
+    pub upper_bound: String,
+    pub settled_amount: Option<String>,
+    pub event_at: String,
+    pub resolution: Option<BillingResolutionView>,
+}
+
+/// The answer of a resolution (`resolution_body` of the ports crate, stored and replayed by the
+/// idempotency record) and whether this call was a replay.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct BillingResolveReply {
+    pub id: String,
+    pub decision: String,
+    pub state: String,
+    pub amount: Option<String>,
+    pub replayed: bool,
+}
+
+/// Captured against billed spend of one provider and day; `ratio` is null when nothing was billed.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CaptureCheckView {
+    pub day: String,
+    pub provider: String,
+    pub captured: String,
+    pub billed: String,
+    pub ratio: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CaptureRateReply {
+    pub items: Vec<CaptureCheckView>,
 }

@@ -30,13 +30,13 @@ mod console;
 mod infra_postgres;
 
 mod api_http;
-mod http_mcp;
 mod app;
 mod http_identity;
+mod http_mcp;
 mod infra_guardrails;
 mod infra_http;
-mod infra_integrations;
 mod infra_identity;
+mod infra_integrations;
 mod infra_mcp;
 mod infra_providers;
 

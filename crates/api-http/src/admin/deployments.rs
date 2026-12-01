@@ -16,12 +16,12 @@ use litellm_domain::router::policy::{DeploymentParams, Endpoint};
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
 use super::models::{typed, with_etag};
-use super::{created, no_content, ok, parsed, path_id, query_param};
+use super::{created, no_content, ok, page_reply, parsed, path_id, query_param, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, M>(auth: Au, service: Arc<M>, edge: PublicEdge) -> Router
@@ -58,25 +58,25 @@ where
 }
 
 pub(crate) fn deployment_json(d: &DeploymentRow) -> Value {
-    json!({
-        "id": d.id,
-        "model_group_id": d.model_group_id,
-        "owner_org_id": d.owner_org,
-        "provider": d.provider,
-        "endpoint": d.endpoint,
-        "upstream_model": d.upstream_model,
-        "protocol": d.protocol,
-        "weight": d.weight,
-        "region": d.region,
-        "tags": d.tags,
-        "params": d.params,
-        "credential_id": d.credential_id,
-        "state": if d.enabled { "enabled" } else { "disabled" },
-        "rpm": d.rpm,
-        "tpm": d.tpm,
-        "ptu_count": d.ptu_count,
-        "cost_per_ptu_per_hour": d.cost_per_ptu_per_hour.map(|c| c.to_string()),
-        "version": d.version,
+    shape(&DeploymentView {
+        id: d.id.to_string(),
+        model_group_id: d.model_group_id.to_string(),
+        owner_org_id: d.owner_org.map(|org| org.to_string()),
+        provider: d.provider.clone(),
+        endpoint: shape(&d.endpoint),
+        upstream_model: d.upstream_model.clone(),
+        protocol: d.protocol.clone(),
+        weight: d.weight,
+        region: d.region.clone(),
+        tags: d.tags.clone(),
+        params: shape(&d.params),
+        credential_id: d.credential_id.map(|c| c.to_string()),
+        state: if d.enabled { "enabled" } else { "disabled" }.to_owned(),
+        rpm: d.rpm,
+        tpm: d.tpm,
+        ptu_count: d.ptu_count,
+        cost_per_ptu_per_hour: d.cost_per_ptu_per_hour.map(|c| c.to_string()),
+        version: d.version,
     })
 }
 
@@ -122,10 +122,10 @@ async fn list<Au: AdminAuthority, M: ModelsFlows>(
     } else {
         None
     };
-    Ok(ok(&json!({
-        "items": rows.iter().map(deployment_json).collect::<Vec<_>>(),
-        "next_cursor": next_cursor,
-    })))
+    Ok(ok(&page_reply(
+        rows.iter().map(deployment_json).collect(),
+        next_cursor,
+    )))
 }
 
 async fn read<Au: AdminAuthority, M: ModelsFlows>(
@@ -140,11 +140,14 @@ async fn read<Au: AdminAuthority, M: ModelsFlows>(
     Ok(with_etag(ok(&deployment_json(&row)), row.version))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = DeploymentCreateBody)]
+pub(crate) struct CreateBody {
     group_id: String,
     provider: String,
+    /// The deployment's endpoint document (`Endpoint`).
+    #[schema(value_type = Object)]
     endpoint: Value,
     upstream_model: String,
     protocol: Option<String>,
@@ -152,7 +155,9 @@ struct CreateBody {
     region: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
+    /// The deployment's parameters document (`DeploymentParams`).
     #[serde(default)]
+    #[schema(value_type = Object)]
     params: Value,
     credential_id: Option<String>,
     enabled: Option<bool>,
@@ -206,28 +211,38 @@ async fn create<Au: AdminAuthority, M: ModelsFlows>(
     Ok(with_etag(created(&deployment_json(&row)), row.version))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = DeploymentPatchBody)]
+pub(crate) struct PatchBody {
     provider: Option<String>,
+    #[schema(value_type = Option<Object>)]
     endpoint: Option<Value>,
     upstream_model: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>)]
     protocol: Option<Option<String>>,
     weight: Option<u32>,
     #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>)]
     region: Option<Option<String>>,
     tags: Option<Vec<String>>,
+    #[schema(value_type = Option<Object>)]
     params: Option<Value>,
     #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<u64>)]
     rpm: Option<Option<u64>>,
     #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<u64>)]
     tpm: Option<Option<u64>>,
     #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<u32>)]
     ptu_count: Option<Option<u32>>,
     #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>)]
     cost_per_ptu_per_hour: Option<Option<String>>,
 }
 
@@ -326,10 +341,10 @@ async fn remove<Au: AdminAuthority, M: ModelsFlows>(
 }
 
 fn summary_json(summary: &litellm_app::admin::models::ProbeSummary) -> Value {
-    json!({
-        "reachable": summary.reachable,
-        "status": summary.status,
-        "latency_ms": summary.latency_ms,
+    shape(&ProbeSummaryView {
+        reachable: summary.reachable,
+        status: shape(&summary.status),
+        latency_ms: shape(&summary.latency_ms),
     })
 }
 
@@ -348,12 +363,14 @@ async fn test_saved<Au: AdminAuthority, M: ModelsFlows>(
     Ok(ok(&summary_json(&summary)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct DraftBody {
+#[schema(as = DeploymentDraftBody)]
+pub(crate) struct DraftBody {
     /// Absent: a global definition.
     owner_org_id: Option<String>,
     provider: String,
+    #[schema(value_type = Object)]
     endpoint: Value,
     credential_secret: Option<String>,
 }
@@ -377,4 +394,40 @@ async fn test_draft<Au: AdminAuthority, M: ModelsFlows>(
     };
     let summary = st.service.test_connection(&caller.actor, target).await?;
     Ok(ok(&summary_json(&summary)))
+}
+
+/// A deployment of a model group; `endpoint` and `params` are its own documents, `state` is
+/// `enabled` or `disabled`. The single read and the writes carry the version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DeploymentView {
+    pub id: String,
+    pub model_group_id: String,
+    pub owner_org_id: Option<String>,
+    pub provider: String,
+    #[schema(value_type = Object)]
+    pub endpoint: Value,
+    pub upstream_model: String,
+    pub protocol: Option<String>,
+    pub weight: u32,
+    pub region: Option<String>,
+    pub tags: Vec<String>,
+    #[schema(value_type = Object)]
+    pub params: Value,
+    pub credential_id: Option<String>,
+    pub state: String,
+    pub rpm: Option<u64>,
+    pub tpm: Option<u64>,
+    pub ptu_count: Option<u32>,
+    pub cost_per_ptu_per_hour: Option<String>,
+    pub version: u64,
+}
+
+/// The result of a connection check; no credential is sent.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ProbeSummaryView {
+    pub reachable: bool,
+    #[schema(value_type = Option<u16>)]
+    pub status: Value,
+    #[schema(value_type = Option<u64>)]
+    pub latency_ms: Value,
 }

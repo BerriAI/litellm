@@ -11,8 +11,8 @@ pub mod session_fallback;
 pub mod writer;
 
 pub use analytics::PgAnalytics;
-pub use session_fallback::PgSessionFallback;
 pub use maintenance::PgRequestLogMaintenance;
 pub use policy::PgRequestLogPolicyRepo;
 pub use query::PgRequestLogQuery;
+pub use session_fallback::PgSessionFallback;
 pub use writer::{RequestLogWriter, WriterConfig};

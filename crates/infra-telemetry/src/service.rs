@@ -435,7 +435,11 @@ impl ServiceMetrics for MetricsRegistry {
                 .with_label_values(&[provider])
                 .set(ratio),
             None => {
-                if let Err(error) = self.service.spend_capture_rate.remove_label_values(&[provider]) {
+                if let Err(error) = self
+                    .service
+                    .spend_capture_rate
+                    .remove_label_values(&[provider])
+                {
                     tracing::debug!(%error, provider, "capture rate series was not present");
                 }
             }

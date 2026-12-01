@@ -80,7 +80,11 @@ async fn a_served_call_and_a_bad_key_each_produce_exactly_one_record() {
         let app = site.app_with_request_log(hook(sink.clone(), 20));
         let bad = app
             .clone()
-            .oneshot(post_json(CHAT, Some("sk-badbadbadbad-and-the-rest"), &chat("alpha")))
+            .oneshot(post_json(
+                CHAT,
+                Some("sk-badbadbadbad-and-the-rest"),
+                &chat("alpha"),
+            ))
             .await
             .unwrap();
         assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
@@ -91,20 +95,32 @@ async fn a_served_call_and_a_bad_key_each_produce_exactly_one_record() {
             .await
             .unwrap();
         assert_eq!(served.status(), StatusCode::OK);
-        let request_id = served.headers()["x-request-id"].to_str().unwrap().to_owned();
+        let request_id = served.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
         to_bytes(served.into_body(), usize::MAX).await.unwrap();
         let seen = records(&sink, 2).await;
         assert_eq!(seen.len(), 2, "exactly one record per request");
-        let failed = seen.iter().find(|r| r.outcome == Outcome::RejectedAuth).unwrap();
+        let failed = seen
+            .iter()
+            .find(|r| r.outcome == Outcome::RejectedAuth)
+            .unwrap();
         assert_eq!(failed.http_status, 401);
         assert_eq!(failed.key_prefix.as_deref(), Some("badbadba"));
         assert!(failed.org_id.is_none() && failed.team_id.is_none() && failed.key_id.is_none());
         let ok = seen.iter().find(|r| r.outcome == Outcome::Success).unwrap();
         assert_eq!(ok.request_id.to_string(), request_id);
         assert!(ok.org_id.is_some() && ok.team_id.is_some() && ok.key_id.is_some());
-        assert!(ok.served_group_id.is_some() && ok.deployment_id.is_some(), "the settlement named the route");
+        assert!(
+            ok.served_group_id.is_some() && ok.deployment_id.is_some(),
+            "the settlement named the route"
+        );
         assert!(ok.attempts >= 1);
-        assert!(ok.cost_display.is_some(), "the cost is set once the call settled");
+        assert!(
+            ok.cost_display.is_some(),
+            "the cost is set once the call settled"
+        );
         assert_eq!(failed.route_family.as_str(), "chat");
         site.close().await;
     })
@@ -118,9 +134,15 @@ async fn enqueue_happens_after_the_last_response_byte() {
         let site = Site::open("rl_mw_after_bytes", Setup::default(), 100).await;
         let sink = Arc::new(Recorder::default());
         let app = site.app_with_request_log(hook(sink.clone(), 20));
-        let resp = app.oneshot(request("POST", CHAT, None, Body::from("{}"))).await.unwrap();
+        let resp = app
+            .oneshot(request("POST", CHAT, None, Body::from("{}")))
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(sink.0.lock().unwrap().is_empty(), "nothing is recorded while the body is unread");
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "nothing is recorded while the body is unread"
+        );
         to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(records(&sink, 1).await.len(), 1);
         site.close().await;
@@ -145,7 +167,8 @@ async fn a_full_queue_never_fails_or_delays_the_request() {
     bounded(async {
         let site = Site::open("rl_mw_full_queue", Setup::default(), 100).await;
         let metrics = Arc::new(Counting::default());
-        let (sink, _rx) = RequestLogQueue::new(1, metrics.clone(), Arc::new(RollupAccumulator::new()));
+        let (sink, _rx) =
+            RequestLogQueue::new(1, metrics.clone(), Arc::new(RollupAccumulator::new()));
         let app = site.app_with_request_log(hook(Arc::new(sink), 20));
         for _ in 0..4 {
             let resp = app
@@ -157,7 +180,10 @@ async fn a_full_queue_never_fails_or_delays_the_request() {
             to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(metrics.0.load(std::sync::atomic::Ordering::SeqCst) >= 3, "the overflow was counted");
+        assert!(
+            metrics.0.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "the overflow was counted"
+        );
         site.close().await;
     })
     .await;
@@ -182,10 +208,19 @@ async fn flood_of_bad_keys_increments_rollups_and_caps_detail_rows() {
         }
         let seen = records(&sink, 8).await;
         assert_eq!(seen.len(), 8);
-        assert_eq!(seen.iter().filter(|r| r.sample_weight > 0).count(), 3, "detail rows are capped per client IP");
+        assert_eq!(
+            seen.iter().filter(|r| r.sample_weight > 0).count(),
+            3,
+            "detail rows are capped per client IP"
+        );
         let counted = RollupAccumulator::new();
         seen.iter().for_each(|r| counted.add(r));
-        let total: i64 = counted.drain().requests.iter().map(|(_, c)| c.requests).sum();
+        let total: i64 = counted
+            .drain()
+            .requests
+            .iter()
+            .map(|(_, c)| c.requests)
+            .sum();
         assert_eq!(total, 8, "the rollup counts every request");
         site.close().await;
     })
@@ -241,9 +276,12 @@ async fn a_stream_the_client_cuts_is_recorded_as_cancelled_after_it_settled() {
             .await
             .unwrap();
         let mut frames = resp.into_body().into_data_stream();
-        let first = tokio::time::timeout(Duration::from_secs(10), futures_util::StreamExt::next(&mut frames))
-            .await
-            .unwrap();
+        let first = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures_util::StreamExt::next(&mut frames),
+        )
+        .await
+        .unwrap();
         assert!(first.is_some());
         drop(frames);
         let seen = records(&sink, 1).await;
@@ -333,7 +371,10 @@ async fn bodies_are_stored_only_under_a_policy_that_keeps_them_and_a_masked_only
             &sink,
         )
         .await;
-        assert!(off.1.is_none() && !off.0.body_stored, "the default policy keeps no body");
+        assert!(
+            off.1.is_none() && !off.0.body_stored,
+            "the default policy keeps no body"
+        );
 
         let all = RetentionPolicy {
             body_mode: BodyMode::All,
@@ -463,11 +504,15 @@ async fn the_real_team_sealer_seals_a_served_calls_bodies_and_opens_them_again()
             "what the table holds is not the plaintext"
         );
         let aad = format!("request_log:{}:request", stored.request_id);
-        let plain = ChunkSealer::open(&*sealer, team, aad.as_bytes(), &sealed).await.unwrap();
+        let plain = ChunkSealer::open(&*sealer, team, aad.as_bytes(), &sealed)
+            .await
+            .unwrap();
         assert!(String::from_utf8_lossy(&plain).contains("alpha"));
         let wrong = format!("request_log:{}:response", stored.request_id);
         assert!(
-            ChunkSealer::open(&*sealer, team, wrong.as_bytes(), &sealed).await.is_err(),
+            ChunkSealer::open(&*sealer, team, wrong.as_bytes(), &sealed)
+                .await
+                .is_err(),
             "a body is bound to its request id and part"
         );
         stop.cancel();
@@ -477,18 +522,27 @@ async fn the_real_team_sealer_seals_a_served_calls_bodies_and_opens_them_again()
     .await;
 }
 
-async fn the_only_record(sink: &Recorder, status: StatusCode, resp: axum::response::Response) -> RequestLogRecord {
+async fn the_only_record(
+    sink: &Recorder,
+    status: StatusCode,
+    resp: axum::response::Response,
+) -> RequestLogRecord {
     assert_eq!(resp.status(), status);
     to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let seen = records(sink, 1).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(sink.0.lock().unwrap().len(), 1, "exactly one record for the request");
+    assert_eq!(
+        sink.0.lock().unwrap().len(),
+        1,
+        "exactly one record for the request"
+    );
     seen[0].clone()
 }
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn a_forbidden_a_budget_refusal_and_an_unavailable_limiter_each_leave_one_record_with_their_outcome() {
+async fn a_forbidden_a_budget_refusal_and_an_unavailable_limiter_each_leave_one_record_with_their_outcome()
+ {
     use crate::app::admission::e2e::{RedisChoice, policy, rates};
     use crate::infra_postgres::billing::monthly;
     use litellm_domain::limits::LimitPolicy;
@@ -507,7 +561,10 @@ async fn a_forbidden_a_budget_refusal_and_an_unavailable_limiter_each_leave_one_
             .unwrap();
         let record = the_only_record(&sink, StatusCode::FORBIDDEN, resp).await;
         assert_eq!(record.outcome, Outcome::RejectedForbidden);
-        assert!(record.key_id.is_some() && record.org_id.is_some(), "it authenticated, so the principal is recorded");
+        assert!(
+            record.key_id.is_some() && record.org_id.is_some(),
+            "it authenticated, so the principal is recorded"
+        );
         site.close().await;
 
         // 402: the bound of the call is above what the model budget has left.
@@ -561,7 +618,10 @@ struct Stamped(Mutex<Vec<(RequestLogRecord, jiff::Timestamp)>>);
 
 impl RequestLogSink for Stamped {
     fn try_record(&self, record: RequestLogRecord, _: Option<BodyPayload>) {
-        self.0.lock().unwrap().push((record, jiff::Timestamp::now()));
+        self.0
+            .lock()
+            .unwrap()
+            .push((record, jiff::Timestamp::now()));
     }
 }
 
@@ -620,21 +680,35 @@ async fn a_stream_response_body_is_kept_whole_within_the_bound_and_never_when_ov
         };
         let sink = Arc::new(Bodies::default());
         let stream_call = |hook: Arc<RequestLogHook>| {
-            site.app_with_request_log(hook)
-                .oneshot(post_json(CHAT, Some(site.key()), &streamed("alpha")))
+            site.app_with_request_log(hook).oneshot(post_json(
+                CHAT,
+                Some(site.key()),
+                &streamed("alpha"),
+            ))
         };
         // Within the bound: the frames the client was sent are the stored response.
-        let resp = stream_call(hook_with_policy(sink.clone(), all(64 * 1024))).await.unwrap();
+        let resp = stream_call(hook_with_policy(sink.clone(), all(64 * 1024)))
+            .await
+            .unwrap();
         let sent = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let (_, payload) = wait_one(&sink).await;
         let payload = payload.expect("the body policy keeps the bodies");
-        assert_eq!(payload.response, sent.to_vec(), "what the client saw is what is kept");
+        assert_eq!(
+            payload.response,
+            sent.to_vec(),
+            "what the client saw is what is kept"
+        );
 
         // Over the bound: no response body, and the request body is still kept.
-        let resp = stream_call(hook_with_policy(sink.clone(), all(16))).await.unwrap();
+        let resp = stream_call(hook_with_policy(sink.clone(), all(16)))
+            .await
+            .unwrap();
         to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let (_, payload) = wait_one(&sink).await;
-        assert!(payload.is_none_or(|p| p.response.is_empty()), "over the bound nothing of the stream is kept");
+        assert!(
+            payload.is_none_or(|p| p.response.is_empty()),
+            "over the bound nothing of the stream is kept"
+        );
         assert_eq!(
             sink.1.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -643,16 +717,24 @@ async fn a_stream_response_body_is_kept_whole_within_the_bound_and_never_when_ov
 
         // Cut before the verdict: no response body.
         site.rig.stall_next_stream();
-        let resp = stream_call(hook_with_policy(sink.clone(), all(64 * 1024))).await.unwrap();
-        let mut frames = resp.into_body().into_data_stream();
-        let first = tokio::time::timeout(Duration::from_secs(10), futures_util::StreamExt::next(&mut frames))
+        let resp = stream_call(hook_with_policy(sink.clone(), all(64 * 1024)))
             .await
             .unwrap();
+        let mut frames = resp.into_body().into_data_stream();
+        let first = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures_util::StreamExt::next(&mut frames),
+        )
+        .await
+        .unwrap();
         assert!(first.is_some());
         drop(frames);
         let (record, payload) = wait_one(&sink).await;
         assert_eq!(record.outcome, Outcome::ClientCancelled);
-        assert!(payload.is_none_or(|p| p.response.is_empty()), "a cut stream stores no response body");
+        assert!(
+            payload.is_none_or(|p| p.response.is_empty()),
+            "a cut stream stores no response body"
+        );
         site.close().await;
     })
     .await;

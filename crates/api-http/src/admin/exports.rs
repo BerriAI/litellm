@@ -17,12 +17,12 @@ use http::{HeaderValue, StatusCode};
 use litellm_app::admin::exports::{CreateExport, CreateOutcome, ExportFlows, ExportView};
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use ulid::Ulid;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IdempotencyKey, json_body};
-use super::{created, ok};
+use super::{created, ok, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, E>(auth: Au, service: Arc<E>, edge: PublicEdge) -> Router
@@ -44,9 +44,10 @@ where
         })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = SpendExportCreateBody)]
+pub(crate) struct CreateBody {
     org_id: String,
     format: String,
     from: String,
@@ -54,19 +55,19 @@ struct CreateBody {
 }
 
 fn view_json(view: &ExportView) -> Value {
-    json!({
-        "id": view.id.to_string(),
-        "org_id": view.org.map(|o| o.to_string()),
-        "format": view.format,
-        "from": view.from,
-        "to": view.to,
-        "state": view.state,
-        "row_count": view.row_count,
-        "byte_count": view.byte_count,
-        "error_code": view.error_code,
-        "created_at": view.created_at,
-        "finished_at": view.finished_at,
-        "expires_at": view.expires_at,
+    shape(&SpendExportView {
+        id: view.id.to_string(),
+        org_id: view.org.map(|o| o.to_string()),
+        format: view.format.clone(),
+        from: view.from.clone(),
+        to: view.to.clone(),
+        state: view.state.clone(),
+        row_count: view.row_count,
+        byte_count: view.byte_count,
+        error_code: view.error_code.clone(),
+        created_at: view.created_at.clone(),
+        finished_at: view.finished_at.clone(),
+        expires_at: view.expires_at.clone(),
     })
 }
 
@@ -153,4 +154,21 @@ async fn download<Au: AdminAuthority, E: ExportFlows>(
             .map_err(|_| AdminError::internal(&"the download name is not a header value"))?,
     );
     Ok(response)
+}
+
+/// A spend export job; `state` says whether its file is ready to download.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SpendExportView {
+    pub id: String,
+    pub org_id: Option<String>,
+    pub format: String,
+    pub from: String,
+    pub to: String,
+    pub state: String,
+    pub row_count: i64,
+    pub byte_count: i64,
+    pub error_code: Option<String>,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub expires_at: Option<String>,
 }

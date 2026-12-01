@@ -22,17 +22,17 @@ use litellm_app::admin::budgets::BudgetAdmin;
 use litellm_app::admin::end_user_admin::EndUserAdmin;
 use litellm_app::admin::exports::ExportAdmin;
 use litellm_app::admin::grants::GrantAdmin;
-use litellm_app::admin::limits::LimitTemplateAdmin;
-use litellm_app::admin::users::UserAdmin;
-use litellm_app::billing::ManualResolution;
 use litellm_app::admin::key_views::KeyViews;
-use litellm_app::admin::me::MeService;
 use litellm_app::admin::keys::{KeyStores, Keys};
+use litellm_app::admin::limits::LimitTemplateAdmin;
+use litellm_app::admin::me::MeService;
 use litellm_app::admin::settings::SettingsAdmin;
 use litellm_app::admin::spend::SpendAdmin;
-use litellm_app::admin::throttle::{AdminThrottle, AdminThrottleConfig};
 use litellm_app::admin::tenancy::{Tenancy, TenancyAdmin};
+use litellm_app::admin::throttle::{AdminThrottle, AdminThrottleConfig};
+use litellm_app::admin::users::UserAdmin;
 use litellm_app::auth::bootstrap::Bootstrapper;
+use litellm_app::billing::ManualResolution;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::identity::api_auth::{ApiAuthenticator, IdentityAuth, ProviderSecrets};
 use litellm_app::identity::bearer::TokenAuth;
@@ -56,6 +56,7 @@ use litellm_app::oauth::exchange::IdentityAssertions;
 use litellm_app::secrets::CredentialService;
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::admin::settings::{HubSettings, UiSettings};
+use litellm_domain::ids::InstanceId;
 use litellm_infra_http::{HttpClients, TxtResolver, UrlPolicy};
 use litellm_infra_identity::saml::BergshamraSamlVerifier;
 use litellm_infra_identity::{
@@ -67,20 +68,16 @@ use litellm_infra_postgres::admin_audit::PgAuditReadRepo;
 use litellm_infra_postgres::admin_grants::PgGrantAdminRepo;
 use litellm_infra_postgres::admin_keys::PgKeyAdminRepo;
 use litellm_infra_postgres::admin_limits::PgLimitTemplateRepo;
+use litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo;
 use litellm_infra_postgres::admin_users::{
     PgEndUserAdminRepo, PgServiceAccountTagRepo, PgUserAdminRepo,
 };
-use litellm_infra_postgres::end_users::PgEndUserRepo;
-use litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
-use litellm_domain::ids::InstanceId;
 use litellm_infra_postgres::billing::PgBillingRepo;
-use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
 use litellm_infra_postgres::billing_ops::PgBillingOpsRepo;
 use litellm_infra_postgres::budgets::PgBudgetReadRepo;
-use litellm_infra_postgres::spend_admin::PgSpendReadRepo;
-use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::identity::{PgDomainRepo, PgIdentityRepo, PgUserIdentityRepo};
 use litellm_infra_postgres::invitations::PgInvitationRepo;
@@ -91,6 +88,8 @@ use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::scim::PgScimRepo;
 use litellm_infra_postgres::settings::PgSettingsRepo;
+use litellm_infra_postgres::spend_admin::PgSpendReadRepo;
+use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisFlowStore, RedisLimiter, RedisLoginThrottle, RedisSessionStore,
@@ -101,6 +100,7 @@ use litellm_ports::identity::SamlVerifier;
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::settings::{AssetKind, SettingsRepo};
+use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -534,28 +534,24 @@ pub(crate) async fn build(
         PgEndUserAdminRepo::new(parts.pools),
         PgEndUserRepo::new(parts.pools, Arc::new(UlidGen)),
     ));
-    let tenancy_b_routes = admin::users::router(
-        admin_auth.clone(),
-        user_admin,
-        end_user_admin,
-        edge.clone(),
-    )
-    .merge(admin::tenant_objects::router(
-        admin_auth.clone(),
-        Arc::new(LimitTemplateAdmin::new(
-            tenancy_of(),
-            PgLimitTemplateRepo::new(parts.pools),
-        )),
-        Arc::new(GrantAdmin::new(
-            tenancy_of(),
-            PgGrantAdminRepo::new(parts.pools),
-        )),
-        edge.clone(),
-    ))
-    .merge(admin::tenant_objects::roles_router(
-        admin_auth.clone(),
-        edge.clone(),
-    ));
+    let tenancy_b_routes =
+        admin::users::router(admin_auth.clone(), user_admin, end_user_admin, edge.clone())
+            .merge(admin::tenant_objects::router(
+                admin_auth.clone(),
+                Arc::new(LimitTemplateAdmin::new(
+                    tenancy_of(),
+                    PgLimitTemplateRepo::new(parts.pools),
+                )),
+                Arc::new(GrantAdmin::new(
+                    tenancy_of(),
+                    PgGrantAdminRepo::new(parts.pools),
+                )),
+                edge.clone(),
+            ))
+            .merge(admin::tenant_objects::roles_router(
+                admin_auth.clone(),
+                edge.clone(),
+            ));
     let budgets = Arc::new(BudgetAdmin::new(
         PgBillingRepo::new(parts.pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
         PgBudgetReadRepo::new(parts.pools),
@@ -601,16 +597,18 @@ pub(crate) async fn build(
     ));
     let billing_import_routes =
         admin::billing_import::router(admin_auth.clone(), billing_imports, edge.clone());
-    let settings = Arc::new(SettingsAdmin::new(
-        PgSettingsRepo::new(parts.pools),
-        UlidGen,
-        gate.clone(),
-        cfg.retention.body_retention_cap_days,
-        cfg.request_log.pattern_limits(),
-    )
-    .with_global_groups(Arc::new(
-        litellm_infra_postgres::admin_models::PgModelAdminRepo::new(parts.pools),
-    )));
+    let settings = Arc::new(
+        SettingsAdmin::new(
+            PgSettingsRepo::new(parts.pools),
+            UlidGen,
+            gate.clone(),
+            cfg.retention.body_retention_cap_days,
+            cfg.request_log.pattern_limits(),
+        )
+        .with_global_groups(Arc::new(
+            litellm_infra_postgres::admin_models::PgModelAdminRepo::new(parts.pools),
+        )),
+    );
     let settings_routes =
         admin::settings::router(admin_auth.clone(), Arc::clone(&settings), edge.clone())
             .merge(admin::settings::public_router(settings));
@@ -703,8 +701,18 @@ pub(crate) async fn build(
     .merge(tenancy_a_routes)
     .merge(tenancy_b_routes)
     .merge(audit_routes)
-    .merge(crate::pricing_wiring::routes(&parts, &admin_auth, &public_edge, &gate))
-    .merge(crate::passthrough_wiring::routes(&parts, &admin_auth, &public_edge, &gate))
+    .merge(crate::pricing_wiring::routes(
+        &parts,
+        &admin_auth,
+        &public_edge,
+        &gate,
+    ))
+    .merge(crate::passthrough_wiring::routes(
+        &parts,
+        &admin_auth,
+        &public_edge,
+        &gate,
+    ))
     .merge(ui_config_routes);
     Ok(Identity {
         api,

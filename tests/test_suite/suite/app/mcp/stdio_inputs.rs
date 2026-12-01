@@ -16,13 +16,13 @@ use litellm_domain::mcp::server::{
 use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope};
 use litellm_domain::sandbox::wire::{WireEnv, WireSpec};
 use litellm_domain::secret_ref::SecretRef;
-use litellm_ports::tenancy::AuditEntry;
 use litellm_ports::config::{McpServerRow, ServerFilter};
 use litellm_ports::mcp::{
     CallContext, CallerScope, CredentialSource, NewStdioSpec, OutboundHeaders, ResolvedCredential,
     StdioInputError, StdioInputs, StdioSpecRepo, StdioSpecRepoError, StoredStdioSpec,
     StoredUserVariables, UserCredentialError, UserVariableStore,
 };
+use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::runner_harness::fixture_spec;
 use litellm_util::secret::SecretValue;
 use tokio_util::sync::CancellationToken;

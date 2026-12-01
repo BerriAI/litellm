@@ -61,7 +61,10 @@ async fn bulk_create_is_atomic_with_the_failing_item_named_and_a_cap_of_three() 
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["details"]["index"], 1);
     let (_, listed) = get(&rig, &root, "/admin/v1/users?q=c@example").await;
-    assert!(listed["items"].as_array().unwrap().is_empty(), "nothing was written");
+    assert!(
+        listed["items"].as_array().unwrap().is_empty(),
+        "nothing was written"
+    );
     let (status, _) = call(
         &rig,
         &root,
@@ -74,7 +77,11 @@ async fn bulk_create_is_atomic_with_the_failing_item_named_and_a_cap_of_three() 
         ]}),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "four items are above the cap of three");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "four items are above the cap of three"
+    );
 }
 
 #[tokio::test]
@@ -105,7 +112,11 @@ async fn org_admin_cannot_write_platform_users_and_the_last_platform_admin_stays
     .await;
     assert!(status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND);
     let (status, _) = get(&rig, &boss, &format!("/admin/v1/users/{own}")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "a platform user is outside the organization");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a platform user is outside the organization"
+    );
 }
 
 #[tokio::test]
@@ -114,33 +125,105 @@ async fn tags_end_users_and_templates_round_trip_with_hidden_foreign_rows() {
     let boss = rig.browser_with("oa@example.test", None, true).await;
     let org = rig.base.org.to_string();
     // Tags: create, rename with If-Match, delete.
-    let (status, tag) = call(&rig, &boss, Method::POST, "/admin/v1/tags", None, json!({"org_id": org, "name": "prod"})).await;
+    let (status, tag) = call(
+        &rig,
+        &boss,
+        Method::POST,
+        "/admin/v1/tags",
+        None,
+        json!({"org_id": org, "name": "prod"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{tag}");
     let tag = tag["id"].as_str().unwrap().to_owned();
     let (_, read) = get(&rig, &boss, &format!("/admin/v1/tags/{tag}")).await;
-    let (status, _) = call(&rig, &boss, Method::PATCH, &format!("/admin/v1/tags/{tag}"), Some(read["version"].as_u64().unwrap()), json!({"name": "live"})).await;
+    let (status, _) = call(
+        &rig,
+        &boss,
+        Method::PATCH,
+        &format!("/admin/v1/tags/{tag}"),
+        Some(read["version"].as_u64().unwrap()),
+        json!({"name": "live"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, cleaned) = call(&rig, &boss, Method::DELETE, &format!("/admin/v1/tags/{tag}"), None, json!({})).await;
+    let (status, cleaned) = call(
+        &rig,
+        &boss,
+        Method::DELETE,
+        &format!("/admin/v1/tags/{tag}"),
+        None,
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cleaned["cleaned_keys"], 0);
     // End users: create, block twice, delete.
-    let (status, eu) = call(&rig, &boss, Method::POST, "/admin/v1/end-users", None, json!({"org_id": org, "external_id": "cust-1"})).await;
+    let (status, eu) = call(
+        &rig,
+        &boss,
+        Method::POST,
+        "/admin/v1/end-users",
+        None,
+        json!({"org_id": org, "external_id": "cust-1"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{eu}");
     let eu = eu["id"].as_str().unwrap().to_owned();
     for _ in 0..2 {
-        let (status, _) = call(&rig, &boss, Method::POST, &format!("/admin/v1/end-users/{eu}/block"), None, json!({})).await;
+        let (status, _) = call(
+            &rig,
+            &boss,
+            Method::POST,
+            &format!("/admin/v1/end-users/{eu}/block"),
+            None,
+            json!({}),
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
-    let (status, _) = call(&rig, &boss, Method::DELETE, &format!("/admin/v1/end-users/{eu}"), None, json!({})).await;
+    let (status, _) = call(
+        &rig,
+        &boss,
+        Method::DELETE,
+        &format!("/admin/v1/end-users/{eu}"),
+        None,
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     // Templates: an organization administrator makes its own, not a global one; a referenced one
     // cannot be deleted.
-    let (status, _) = call(&rig, &boss, Method::POST, "/admin/v1/limit-policy-templates", None, json!({"name": "g", "policy": {}})).await;
+    let (status, _) = call(
+        &rig,
+        &boss,
+        Method::POST,
+        "/admin/v1/limit-policy-templates",
+        None,
+        json!({"name": "g", "policy": {}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, tpl) = call(&rig, &boss, Method::POST, "/admin/v1/limit-policy-templates", None, json!({"owner_org_id": org, "name": "silver", "policy": {}})).await;
+    let (status, tpl) = call(
+        &rig,
+        &boss,
+        Method::POST,
+        "/admin/v1/limit-policy-templates",
+        None,
+        json!({"owner_org_id": org, "name": "silver", "policy": {}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{tpl}");
     let tpl = tpl["id"].as_str().unwrap().to_owned();
-    let (status, _) = call(&rig, &boss, Method::DELETE, &format!("/admin/v1/limit-policy-templates/{tpl}"), None, json!({})).await;
+    let (status, _) = call(
+        &rig,
+        &boss,
+        Method::DELETE,
+        &format!("/admin/v1/limit-policy-templates/{tpl}"),
+        None,
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
@@ -148,14 +231,38 @@ async fn tags_end_users_and_templates_round_trip_with_hidden_foreign_rows() {
 async fn grants_access_groups_and_meta_roles() {
     let rig = AdminRig::new("tenancy_http_grants").await;
     let root = platform(&rig).await;
-    let (status, group) = call(&rig, &root, Method::POST, "/admin/v1/access-groups", None, json!({"name": "everyone"})).await;
+    let (status, group) = call(
+        &rig,
+        &root,
+        Method::POST,
+        "/admin/v1/access-groups",
+        None,
+        json!({"name": "everyone"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{group}");
     let group = group["id"].as_str().unwrap().to_owned();
     let (_, read) = get(&rig, &root, &format!("/admin/v1/access-groups/{group}")).await;
     assert_eq!(read["model_group_ids"], json!([]));
-    let (status, _) = call(&rig, &root, Method::PUT, &format!("/admin/v1/access-groups/{group}/members"), None, json!({"model_group_ids": []})).await;
+    let (status, _) = call(
+        &rig,
+        &root,
+        Method::PUT,
+        &format!("/admin/v1/access-groups/{group}/members"),
+        None,
+        json!({"model_group_ids": []}),
+    )
+    .await;
     assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
-    let (status, _) = call(&rig, &root, Method::PUT, &format!("/admin/v1/access-groups/{group}/members"), Some(read["version"].as_u64().unwrap()), json!({"model_group_ids": []})).await;
+    let (status, _) = call(
+        &rig,
+        &root,
+        Method::PUT,
+        &format!("/admin/v1/access-groups/{group}/members"),
+        Some(read["version"].as_u64().unwrap()),
+        json!({"model_group_ids": []}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = call(&rig, &root, Method::PUT, &format!("/admin/v1/access-groups/{group}/members"), Some(2), json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "a write names at least one kind of member");
@@ -173,12 +280,30 @@ async fn grants_access_groups_and_meta_roles() {
         .iter()
         .map(|r| r["name"].as_str().unwrap())
         .collect();
-    for role in ["platform_admin", "org_admin", "team_admin", "project_admin", "member", "viewer", "billing_admin", "platform_viewer"] {
+    for role in [
+        "platform_admin",
+        "org_admin",
+        "team_admin",
+        "project_admin",
+        "member",
+        "viewer",
+        "billing_admin",
+        "platform_viewer",
+    ] {
         assert!(names.contains(&role), "{role}");
     }
-    let viewer = roles["roles"].as_array().unwrap().iter().find(|r| r["name"] == "viewer").unwrap();
+    let viewer = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "viewer")
+        .unwrap();
     assert!(
-        !viewer["permissions"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().ends_with(":write")),
+        !viewer["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_str().unwrap().ends_with(":write")),
         "a viewer holds no write permission"
     );
 }

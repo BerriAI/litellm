@@ -2,8 +2,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
-use litellm_app::request_log::{RequestLogHook, ResponseEnd};
 use litellm_app::request_log::PolicyCache;
+use litellm_app::request_log::{RequestLogHook, ResponseEnd};
 use litellm_domain::request_log::{
     AuthFailureDetailLimiter, Outcome, RequestLogRecord, RouteFamily, Surface,
 };
@@ -76,7 +76,10 @@ fn auth_failure_record_has_the_key_prefix_only_and_no_tenant_columns() {
     let hook = hook(sink.clone(), 20);
     let ctx = begin(&hook);
     ctx.set_presented_key("sk-abcdefgh-the-rest-of-the-secret");
-    ctx.set_error("unauthenticated", "bad key sk-abcdefghijklmnopqrstuvwxyz012345");
+    ctx.set_error(
+        "unauthenticated",
+        "bad key sk-abcdefghijklmnopqrstuvwxyz012345",
+    );
     assert!(ctx.finish(end(401, Some(id()), false)));
     let records = sink.0.lock().expect("records");
     let (r, body) = &records[0];
@@ -84,7 +87,10 @@ fn auth_failure_record_has_the_key_prefix_only_and_no_tenant_columns() {
     assert_eq!(r.key_prefix.as_deref(), Some("abcdefgh"));
     assert!(r.org_id.is_none() && r.team_id.is_none() && r.user_id.is_none() && r.key_id.is_none());
     assert!(body.is_none() && !r.body_stored);
-    assert!(!r.error_message.as_deref().unwrap_or("").contains("klmnop"), "the message is redacted");
+    assert!(
+        !r.error_message.as_deref().unwrap_or("").contains("klmnop"),
+        "the message is redacted"
+    );
     assert_eq!(r.user_agent.as_deref(), Some("curl/8.0"));
 }
 
@@ -110,8 +116,15 @@ fn flood_of_bad_keys_keeps_the_detail_limit_and_counts_every_request() {
         .count();
     assert_eq!(kept, 3);
     let records = sink.0.lock().expect("records");
-    assert_eq!(records.len(), 10, "every request reaches the sink, so the rollup counts all");
-    assert_eq!(records.iter().filter(|(r, _)| r.sample_weight == 0).count(), 7);
+    assert_eq!(
+        records.len(),
+        10,
+        "every request reaches the sink, so the rollup counts all"
+    );
+    assert_eq!(
+        records.iter().filter(|(r, _)| r.sample_weight == 0).count(),
+        7
+    );
 }
 
 #[test]
@@ -132,7 +145,10 @@ fn a_hold_defers_the_record_until_the_work_under_it_has_ended() {
     let ctx = begin(&hook);
     let hold = ctx.hold_end();
     ctx.end_response(end(200, Some(id()), false));
-    assert!(sink.0.lock().expect("records").is_empty(), "the body ended, the settlement did not");
+    assert!(
+        sink.0.lock().expect("records").is_empty(),
+        "the body ended, the settlement did not"
+    );
     drop(hold);
     assert_eq!(sink.0.lock().expect("records").len(), 1);
 }
@@ -156,7 +172,10 @@ fn work_that_finished_before_the_response_ended_records_at_the_end() {
     let hook = hook(sink.clone(), 20);
     let ctx = begin(&hook);
     drop(ctx.hold_end());
-    assert!(sink.0.lock().expect("records").is_empty(), "no response has ended yet");
+    assert!(
+        sink.0.lock().expect("records").is_empty(),
+        "no response has ended yet"
+    );
     ctx.end_response(end(200, Some(id()), false));
     assert_eq!(sink.0.lock().expect("records").len(), 1);
 }
@@ -172,7 +191,10 @@ fn a_socket_closed_by_a_limit_records_the_status_and_outcome_of_the_close() {
     drop(hold);
     let records = sink.0.lock().expect("records");
     let (r, _) = &records[0];
-    assert_eq!((r.http_status, r.outcome), (429, Outcome::RejectedRateLimit));
+    assert_eq!(
+        (r.http_status, r.outcome),
+        (429, Outcome::RejectedRateLimit)
+    );
     assert_eq!(r.error_code.as_deref(), Some("session_limit_reached"));
 }
 
@@ -199,7 +221,10 @@ fn the_edge_can_name_the_surface_and_family_of_what_served_the_request() {
     let sink = Arc::new(Recorder::default());
     let hook = hook(sink.clone(), 20);
     let ctx = begin(&hook);
-    ctx.set_class(Surface::Passthrough, RouteFamily::new("passthrough_provider").expect("family"));
+    ctx.set_class(
+        Surface::Passthrough,
+        RouteFamily::new("passthrough_provider").expect("family"),
+    );
     ctx.finish(end(200, Some(id()), false));
     let records = sink.0.lock().expect("records");
     assert_eq!(records[0].0.surface, Surface::Passthrough);
@@ -222,11 +247,20 @@ async fn facts_set_on_a_task_that_carries_the_context_land_in_a_record_held_open
         .await;
     ctx.end_response(end(200, Some(id()), true));
     assert!(sink.0.lock().expect("records").is_empty());
-    let (group, deployment) = (ModelGroupId::new(Ulid::new()), DeploymentId::new(Ulid::new()));
+    let (group, deployment) = (
+        ModelGroupId::new(Ulid::new()),
+        DeploymentId::new(Ulid::new()),
+    );
     tokio::spawn(async move {
         log.scope(async move {
             RequestLogContext::with_current(|log| {
-                log.set_route("alpha", Some(group), Some(group), Some(deployment), Some("openai"));
+                log.set_route(
+                    "alpha",
+                    Some(group),
+                    Some(group),
+                    Some(deployment),
+                    Some("openai"),
+                );
             });
         })
         .await;
@@ -236,8 +270,15 @@ async fn facts_set_on_a_task_that_carries_the_context_land_in_a_record_held_open
     .expect("the settlement task");
     let records = sink.0.lock().expect("records");
     let (r, _) = &records[0];
-    assert_eq!(r.outcome, Outcome::ClientCancelled, "a cut stream is a client cancel");
-    assert_eq!((r.served_group_id, r.deployment_id), (Some(group), Some(deployment)));
+    assert_eq!(
+        r.outcome,
+        Outcome::ClientCancelled,
+        "a cut stream is a client cancel"
+    );
+    assert_eq!(
+        (r.served_group_id, r.deployment_id),
+        (Some(group), Some(deployment))
+    );
 }
 
 #[test]
@@ -254,7 +295,11 @@ fn guardrail_runs_accumulate_and_a_block_keeps_every_body_out() {
     ctx.add_guardrails(vec![decision("block")], true);
     ctx.finish(end(400, Some(id()), false));
     let records = sink.0.lock().expect("records");
-    assert_eq!(records[0].0.guardrails.len(), 2, "both runs are in the record");
+    assert_eq!(
+        records[0].0.guardrails.len(),
+        2,
+        "both runs are in the record"
+    );
     assert!(!records[0].0.body_stored);
 }
 
@@ -323,8 +368,16 @@ fn a_response_cost_never_overrides_the_settlements_and_fills_in_only_when_nothin
     unsettled.finish(end(200, Some(id()), false));
 
     let records = sink.0.lock().expect("records");
-    assert_eq!(records[0].0.cost_display, Some(money("3")), "the ledger's figure wins");
-    assert_eq!(records[1].0.cost_display, Some(money("7")), "without a settlement the response's figure shows");
+    assert_eq!(
+        records[0].0.cost_display,
+        Some(money("3")),
+        "the ledger's figure wins"
+    );
+    assert_eq!(
+        records[1].0.cost_display,
+        Some(money("7")),
+        "without a settlement the response's figure shows"
+    );
 }
 
 #[derive(Default)]

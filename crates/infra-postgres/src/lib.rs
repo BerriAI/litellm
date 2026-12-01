@@ -2,7 +2,6 @@
 #![forbid(unsafe_code)]
 //! PostgreSQL adapters: schema verification, identifier and timestamp conversions.
 
-mod integrations_admin;
 pub mod admin_audit;
 pub mod admin_grants;
 pub mod admin_keys;
@@ -39,6 +38,7 @@ pub mod identity;
 pub mod ids;
 pub mod instances;
 pub mod integrations;
+mod integrations_admin;
 pub mod invitations;
 pub mod jobs;
 pub mod kek;

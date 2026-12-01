@@ -34,7 +34,12 @@ async fn org_admin_cannot_modify_platform_or_multi_org_users() {
     let boss = actor(boss_user, Role::OrgAdmin, RoleScope::Org(rig.org_a));
     // A user in two organizations is beyond one organization's administrator.
     let both = rig
-        .member("both@example.test", Role::Member, rig.org_a, Some(rig.team_a))
+        .member(
+            "both@example.test",
+            Role::Member,
+            rig.org_a,
+            Some(rig.team_a),
+        )
         .await;
     rig.tenancy
         .add_membership(
@@ -90,7 +95,12 @@ async fn org_admin_cannot_modify_platform_or_multi_org_users() {
     );
     // Nor may it grant a platform role.
     let only_a = rig
-        .member("only-a@example.test", Role::Member, rig.org_a, Some(rig.team_a))
+        .member(
+            "only-a@example.test",
+            Role::Member,
+            rig.org_a,
+            Some(rig.team_a),
+        )
         .await;
     let version = rig.user_version(only_a).await;
     let promote = UserPatch {
@@ -111,7 +121,12 @@ async fn org_admin_can_modify_a_user_only_in_this_org() {
         .await;
     let boss = actor(boss_user, Role::OrgAdmin, RoleScope::Org(rig.org_a));
     let only_a = rig
-        .member("only-a@example.test", Role::Member, rig.org_a, Some(rig.team_a))
+        .member(
+            "only-a@example.test",
+            Role::Member,
+            rig.org_a,
+            Some(rig.team_a),
+        )
         .await;
     let before = rig.org_revision(rig.org_a).await;
     let version = rig.user_version(only_a).await;
@@ -131,7 +146,12 @@ async fn org_admin_can_modify_a_user_only_in_this_org() {
     ));
     // The organization's administrator lists its users, not another organization's.
     let other = rig
-        .member("other@example.test", Role::Member, rig.org_b, Some(rig.team_b))
+        .member(
+            "other@example.test",
+            Role::Member,
+            rig.org_b,
+            Some(rig.team_b),
+        )
         .await;
     let listed = rig
         .users
@@ -222,7 +242,10 @@ async fn bulk_create_is_one_transaction_with_per_item_results() {
         .await;
     assert!(matches!(
         failed,
-        Err(BulkFailure { index: 2, error: TenancyError::Conflict(_) })
+        Err(BulkFailure {
+            index: 2,
+            error: TenancyError::Conflict(_)
+        })
     ));
     let exists = sqlx::query_scalar!(
         r#"SELECT count(*) AS "n!" FROM users WHERE email IN ('b3@example.test', 'b4@example.test')"#
@@ -242,12 +265,12 @@ async fn bulk_over_cap_is_rejected_before_any_write() {
     let refused = rig.users.bulk_create_users(&rig.root, items).await;
     assert!(matches!(
         refused,
-        Err(BulkFailure { index: 0, error: TenancyError::Validation(_) })
+        Err(BulkFailure {
+            index: 0,
+            error: TenancyError::Validation(_)
+        })
     ));
-    let none = rig
-        .users
-        .bulk_create_users(&rig.root, Vec::new())
-        .await;
+    let none = rig.users.bulk_create_users(&rig.root, Vec::new()).await;
     assert!(matches!(none, Err(BulkFailure { .. })));
     let created = sqlx::query_scalar!(
         r#"SELECT count(*) AS "n!" FROM users WHERE email LIKE 'cap%@example.test'"#
@@ -289,7 +312,10 @@ async fn bulk_update_is_atomic_and_returns_versions_in_order() {
         .await;
     assert!(matches!(
         failed,
-        Err(BulkFailure { index: 1, error: TenancyError::Conflict(_) })
+        Err(BulkFailure {
+            index: 1,
+            error: TenancyError::Conflict(_)
+        })
     ));
     assert_eq!(rig.user_version(a).await, va + 1);
 }
@@ -298,7 +324,12 @@ async fn bulk_update_is_atomic_and_returns_versions_in_order() {
 async fn unblock_user_restores_access_and_is_noop_when_unchanged() {
     let rig = rig("users_unblock").await;
     let user = rig
-        .member("sleeper@example.test", Role::Member, rig.org_a, Some(rig.team_a))
+        .member(
+            "sleeper@example.test",
+            Role::Member,
+            rig.org_a,
+            Some(rig.team_a),
+        )
         .await;
     // One key is blocked only by the owner's disabling; the other is also blocked by an admin.
     let plain_key = rig.key(rig.org_a, rig.team_a, user, "active", &[]).await;
@@ -340,7 +371,12 @@ async fn unblock_user_restores_access_and_is_noop_when_unchanged() {
 async fn deleted_user_is_gone_with_its_memberships() {
     let rig = rig("users_delete").await;
     let user: UserId = rig
-        .member("gone@example.test", Role::Member, rig.org_a, Some(rig.team_a))
+        .member(
+            "gone@example.test",
+            Role::Member,
+            rig.org_a,
+            Some(rig.team_a),
+        )
         .await;
     rig.users.delete_user(&rig.root, user).await.unwrap();
     assert_eq!(
@@ -363,7 +399,12 @@ async fn deleted_user_is_gone_with_its_memberships() {
 async fn service_account_writes_stay_inside_the_team_and_the_role_ceiling() {
     let rig = rig("users_service_accounts").await;
     let lead_user = rig
-        .member("lead@example.test", Role::TeamAdmin, rig.org_a, Some(rig.team_a))
+        .member(
+            "lead@example.test",
+            Role::TeamAdmin,
+            rig.org_a,
+            Some(rig.team_a),
+        )
         .await;
     let lead = actor(lead_user, Role::TeamAdmin, RoleScope::Team(rig.team_a));
     let account = |team, name: &str| NewServiceAccount {
@@ -385,7 +426,12 @@ async fn service_account_writes_stay_inside_the_team_and_the_role_ceiling() {
         role: Some(Role::TeamAdmin),
         ..ServiceAccountPatch::default()
     };
-    let version = rig.users.get_service_account(&rig.root, own).await.unwrap().version;
+    let version = rig
+        .users
+        .get_service_account(&rig.root, own)
+        .await
+        .unwrap()
+        .version;
     rig.users
         .update_service_account(&lead, own, version, to_team_admin.clone())
         .await
@@ -426,7 +472,12 @@ async fn service_account_writes_stay_inside_the_team_and_the_role_ceiling() {
     );
     // A plain member cannot write ServiceAccounts at all.
     let member_user = rig
-        .member("member@example.test", Role::Member, rig.org_a, Some(rig.team_a))
+        .member(
+            "member@example.test",
+            Role::Member,
+            rig.org_a,
+            Some(rig.team_a),
+        )
         .await;
     let member = actor(member_user, Role::Member, RoleScope::Team(rig.team_a));
     assert_eq!(
@@ -464,7 +515,11 @@ async fn deleting_a_service_account_revokes_its_keys() {
     .execute(&rig.pool)
     .await
     .unwrap();
-    let effects = rig.users.delete_service_account(&rig.root, account).await.unwrap();
+    let effects = rig
+        .users
+        .delete_service_account(&rig.root, account)
+        .await
+        .unwrap();
     assert_eq!(effects.revoked_keys, 1);
     assert_eq!(rig.key_state(key).await, ("revoked".to_owned(), Vec::new()));
     assert_eq!(

@@ -16,11 +16,11 @@ use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::ids::{ModelGroupId, OrgId};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
-use super::{created, no_content, ok, parsed, path_id};
+use super::{created, no_content, ok, page_reply, parsed, path_id, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, M>(auth: Au, service: Arc<M>, edge: PublicEdge) -> Router
@@ -73,32 +73,32 @@ pub(crate) fn typed<T: DeserializeOwned>(value: Value, field: &str) -> Result<T,
 /// listed), or null when the group names no single priced model.
 fn info_json(info: Option<&ModelInfo>) -> Value {
     info.map_or(Value::Null, |i| {
-        json!({
-            "mode": i.mode,
-            "input_cost_per_token": i.input_cost_per_token,
-            "output_cost_per_token": i.output_cost_per_token,
-            "max_input_tokens": i.max_input_tokens,
-            "max_output_tokens": i.max_output_tokens,
-            "supports": i.supports,
-            "deprecation_date": i.deprecation_date,
+        shape(&ModelInfoView {
+            mode: shape(&i.mode),
+            input_cost_per_token: shape(&i.input_cost_per_token),
+            output_cost_per_token: shape(&i.output_cost_per_token),
+            max_input_tokens: shape(&i.max_input_tokens),
+            max_output_tokens: shape(&i.max_output_tokens),
+            supports: shape(&i.supports),
+            deprecation_date: shape(&i.deprecation_date),
         })
     })
 }
 
 pub(crate) fn group_json(group: &GroupRecord, info: Option<&ModelInfo>) -> Value {
-    json!({
-        "info": info_json(info),
-        "id": group.id,
-        "owner_org_id": group.owner_org,
-        "name": group.name,
-        "aliases": group.aliases,
-        "kind": group.kind.name(),
-        "visibility": if group.public { "public" } else { "private" },
-        "admission": group.admission,
-        "wildcard": group.wildcard,
-        "routing_policy": group.routing,
-        "cache_policy": group.cache,
-        "version": group.version,
+    shape(&ModelGroupView {
+        info: info_json(info),
+        id: group.id.to_string(),
+        owner_org_id: group.owner_org.map(|org| org.to_string()),
+        name: group.name.clone(),
+        aliases: shape(&group.aliases),
+        kind: group.kind.name().to_owned(),
+        visibility: if group.public { "public" } else { "private" }.to_owned(),
+        admission: shape(&group.admission),
+        wildcard: shape(&group.wildcard),
+        routing_policy: shape(&group.routing),
+        cache_policy: shape(&group.cache),
+        version: group.version,
     })
 }
 
@@ -141,10 +141,7 @@ async fn list<Au: AdminAuthority, M: ModelsFlows>(
     } else {
         None
     };
-    Ok(ok(&json!({
-        "items": items,
-        "next_cursor": next_cursor,
-    })))
+    Ok(ok(&page_reply(items, next_cursor)))
 }
 
 async fn read<Au: AdminAuthority, M: ModelsFlows>(
@@ -160,18 +157,23 @@ async fn read<Au: AdminAuthority, M: ModelsFlows>(
     ))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = ModelGroupCreateBody)]
+pub(crate) struct CreateBody {
     /// Absent: a global group (the platform's).
     owner_org_id: Option<String>,
     name: String,
     #[serde(default)]
     aliases: Vec<String>,
+    /// `exact` or `wildcard`.
     kind: Option<String>,
     #[serde(default)]
+    #[schema(value_type = Object)]
     admission: Value,
+    #[schema(value_type = Option<Object>)]
     wildcard: Option<Value>,
+    /// `public` or `private`.
     visibility: Option<String>,
 }
 
@@ -221,14 +223,17 @@ async fn create<Au: AdminAuthority, M: ModelsFlows>(
     Ok(resp)
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = ModelGroupPatchBody)]
+pub(crate) struct PatchBody {
     name: Option<String>,
     aliases: Option<Vec<String>>,
     kind: Option<String>,
     visibility: Option<String>,
+    #[schema(value_type = Option<Object>)]
     admission: Option<Value>,
+    #[schema(value_type = Option<Object>)]
     wildcard: Option<Value>,
 }
 
@@ -278,9 +283,10 @@ async fn update<Au: AdminAuthority, M: ModelsFlows>(
     apply(&st, &caller, &id, if_match, patch.into_patch()?).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct VisibilityBody {
+#[schema(as = ModelGroupVisibilityBody)]
+pub(crate) struct VisibilityBody {
     visibility: String,
 }
 
@@ -300,9 +306,10 @@ async fn set_visibility<Au: AdminAuthority, M: ModelsFlows>(
     apply(&st, &caller, &id, if_match, patch).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct AliasesBody {
+#[schema(as = ModelGroupAliasesBody)]
+pub(crate) struct AliasesBody {
     aliases: Vec<String>,
 }
 
@@ -339,12 +346,73 @@ async fn providers<Au: AdminAuthority, M: ModelsFlows>(
     State(st): State<Group<Au, M>>,
     _caller: AdminCaller,
 ) -> Result<Response, AdminError> {
-    Ok(ok(&json!({
-        "providers": st
+    Ok(ok(&shape(&ProvidersReply {
+        providers: st
             .service
             .providers()
             .iter()
-            .map(|p| json!({"id": p.id, "aliases": p.aliases}))
-            .collect::<Vec<_>>(),
+            .map(|p| ProviderView {
+                id: shape(&p.id),
+                aliases: shape(&p.aliases),
+            })
+            .collect(),
     })))
+}
+
+/// The catalog's price and capability fields of a group's single priced model.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ModelInfoView {
+    #[schema(value_type = Option<String>)]
+    pub mode: Value,
+    #[schema(value_type = Option<f64>)]
+    pub input_cost_per_token: Value,
+    #[schema(value_type = Option<f64>)]
+    pub output_cost_per_token: Value,
+    #[schema(value_type = Option<u64>)]
+    pub max_input_tokens: Value,
+    #[schema(value_type = Option<u64>)]
+    pub max_output_tokens: Value,
+    #[schema(value_type = Object)]
+    pub supports: Value,
+    #[schema(value_type = Option<String>)]
+    pub deprecation_date: Value,
+}
+
+/// A model group; `admission`, `wildcard`, `routing_policy` and `cache_policy` are the group's
+/// own policy documents, `info` is null unless the group names one priced model. The response
+/// of a single read or write carries the version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ModelGroupView {
+    #[schema(value_type = Option<ModelInfoView>)]
+    pub info: Value,
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    #[schema(value_type = Vec<String>)]
+    pub aliases: Value,
+    pub kind: String,
+    pub visibility: String,
+    #[schema(value_type = Object)]
+    pub admission: Value,
+    #[schema(value_type = Option<Object>)]
+    pub wildcard: Value,
+    #[schema(value_type = Option<Object>)]
+    pub routing_policy: Value,
+    #[schema(value_type = Option<Object>)]
+    pub cache_policy: Value,
+    pub version: u64,
+}
+
+/// A provider of the gateway and the names that stand for it.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ProviderView {
+    #[schema(value_type = String)]
+    pub id: Value,
+    #[schema(value_type = Vec<String>)]
+    pub aliases: Value,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ProvidersReply {
+    pub providers: Vec<ProviderView>,
 }

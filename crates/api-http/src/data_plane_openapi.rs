@@ -4,14 +4,67 @@
 //! route-coverage test; the helper below also documents the admin routes that carry no
 //! `#[utoipa::path]` of their own.
 
+use utoipa::openapi::header::Header;
 use utoipa::openapi::path::{HttpMethod, OperationBuilder, ParameterBuilder, ParameterIn};
 use utoipa::openapi::request_body::RequestBodyBuilder;
 use utoipa::openapi::response::ResponseBuilder;
-use utoipa::openapi::schema::{ObjectBuilder, Type};
+use utoipa::openapi::schema::{KnownFormat, ObjectBuilder, SchemaFormat, Type};
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityRequirement, SecurityScheme};
 use utoipa::openapi::{
     Content, InfoBuilder, OpenApi, OpenApiBuilder, Ref, Required, tag::TagBuilder,
 };
+
+/// How the request body of a route is documented.
+pub(crate) enum Body<'a> {
+    /// A JSON object without further description: the route's body is not typed.
+    Generic,
+    /// The route takes no body.
+    Absent,
+    /// A JSON body of the component schema of this name.
+    Schema(&'a str),
+}
+
+/// How the success reply of a route is documented.
+pub(crate) enum Success<'a> {
+    /// `200` without a described body: the route's reply is not typed.
+    Generic,
+    /// `204`.
+    NoContent,
+    /// `202` without a body.
+    Accepted,
+    /// `200` with a file of this media type.
+    Raw { content_type: &'static str },
+    /// A JSON reply of the component schema of this name, with this status.
+    Json {
+        status: &'static str,
+        schema: &'a str,
+    },
+}
+
+/// Whether a request header is needed by a route.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    No,
+    Optional,
+    Required,
+}
+
+/// The headers a route reads and writes: `Idempotency-Key` and `If-Match` of the request, `ETag`
+/// of the reply.
+#[derive(Clone, Copy)]
+pub(crate) struct Headers {
+    pub idempotency: Need,
+    pub if_match: Need,
+    pub etag: bool,
+}
+
+impl Headers {
+    pub(crate) const NONE: Headers = Headers {
+        idempotency: Need::No,
+        if_match: Need::No,
+        etag: false,
+    };
+}
 
 /// One route of a document that is built from a table: `method` is `GET`, `POST`, `PUT`, `PATCH`
 /// or `DELETE`; `path` uses the router's own `{name}` / `{*name}` segments.
@@ -20,6 +73,9 @@ pub(crate) struct RouteDoc<'a> {
     pub path: &'a str,
     pub tag: &'a str,
     pub summary: &'a str,
+    pub body: Body<'a>,
+    pub success: Success<'a>,
+    pub headers: Headers,
 }
 
 /// Prefixes that carry the same operations (`/v1/x`, `/x`, `/openai/v1/x`).
@@ -461,11 +517,12 @@ pub(crate) fn document_routes<'a>(
         {
             continue;
         }
+        let (status, success) = success_reply(&route.success, route.headers.etag);
         let mut operation = OperationBuilder::new()
             .tag(route.tag)
             .summary(Some(route.summary))
             .operation_id(Some(operation_id(route.method, &path)))
-            .response("200", ResponseBuilder::new().description("Success"))
+            .response(status, success)
             .response("default", error_reply(error_schema));
         for name in path_parameters(&path) {
             operation = operation.parameter(
@@ -476,18 +533,120 @@ pub(crate) fn document_routes<'a>(
                     .schema(Some(ObjectBuilder::new().schema_type(Type::String))),
             );
         }
-        if matches!(
+        for (name, need, description) in [
+            (
+                "Idempotency-Key",
+                route.headers.idempotency,
+                "1 to 255 visible ASCII bytes; a retry with the same key and body replays the first answer",
+            ),
+            (
+                "If-Match",
+                route.headers.if_match,
+                "the version last read, as the number or quoted",
+            ),
+        ] {
+            if need != Need::No {
+                operation = operation.parameter(
+                    ParameterBuilder::new()
+                        .name(name)
+                        .parameter_in(ParameterIn::Header)
+                        .required(if need == Need::Required {
+                            Required::True
+                        } else {
+                            Required::False
+                        })
+                        .description(Some(description))
+                        .schema(Some(ObjectBuilder::new().schema_type(Type::String))),
+                );
+            }
+        }
+        let writes = matches!(
             method,
             HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch
-        ) {
-            operation = operation.request_body(Some(
-                RequestBodyBuilder::new()
-                    .content("application/json", Content::new(Some(ObjectBuilder::new())))
-                    .build(),
-            ));
+        );
+        match route.body {
+            Body::Generic if writes => {
+                operation = operation.request_body(Some(
+                    RequestBodyBuilder::new()
+                        .content("application/json", Content::new(Some(ObjectBuilder::new())))
+                        .build(),
+                ));
+            }
+            Body::Schema(name) => {
+                operation = operation.request_body(Some(
+                    RequestBodyBuilder::new()
+                        .required(Some(Required::True))
+                        .content(
+                            "application/json",
+                            Content::new(Some(Ref::from_schema_name(name))),
+                        )
+                        .build(),
+                ));
+            }
+            Body::Generic | Body::Absent => {}
         }
         api.paths
             .add_path_operation(&path, vec![method], operation.build());
+    }
+}
+
+/// The status and description of a route's success reply.
+fn success_reply(
+    success: &Success<'_>,
+    etag: bool,
+) -> (&'static str, utoipa::openapi::response::Response) {
+    let (status, mut response) = success_status(success);
+    if etag {
+        response.headers.insert(
+            "ETag".to_owned(),
+            Header::new(ObjectBuilder::new().schema_type(Type::String)).into(),
+        );
+    }
+    (status, response)
+}
+
+fn success_status(success: &Success<'_>) -> (&'static str, utoipa::openapi::response::Response) {
+    match success {
+        Success::Generic => ("200", ResponseBuilder::new().description("Success").build()),
+        Success::NoContent => (
+            "204",
+            ResponseBuilder::new().description("No Content").build(),
+        ),
+        Success::Accepted => (
+            "202",
+            ResponseBuilder::new().description("Accepted").build(),
+        ),
+        Success::Raw { content_type } => (
+            "200",
+            ResponseBuilder::new()
+                .description("Success")
+                .content(
+                    *content_type,
+                    Content::new(Some(
+                        ObjectBuilder::new()
+                            .schema_type(Type::String)
+                            .format(Some(SchemaFormat::KnownFormat(KnownFormat::Binary))),
+                    )),
+                )
+                .build(),
+        ),
+        Success::Json { status, schema } => {
+            let description = if *status == "201" {
+                "Created"
+            } else {
+                "Success"
+            };
+            (
+                *status,
+                ResponseBuilder::new()
+                    .description(description)
+                    .content(
+                        "application/json",
+                        Content::new(Some(Ref::from_schema_name(*schema))),
+                    )
+                    .build(),
+            )
+        }
     }
 }
 
@@ -495,7 +654,10 @@ fn error_reply(error_schema: Option<&str>) -> utoipa::openapi::response::Respons
     let builder = ResponseBuilder::new().description("Error");
     match error_schema {
         Some(name) => builder
-            .content_ref("application/json", Ref::from_schema_name(name))
+            .content(
+                "application/json",
+                Content::new(Some(Ref::from_schema_name(name))),
+            )
             .build(),
         None => builder.build(),
     }
@@ -530,6 +692,9 @@ pub fn data_plane_document() -> Result<String, serde_json::Error> {
             path,
             tag,
             summary,
+            body: Body::Generic,
+            success: Success::Generic,
+            headers: Headers::NONE,
         }),
         None,
     );

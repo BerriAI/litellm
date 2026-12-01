@@ -404,7 +404,8 @@ impl RequestLoggingSettings {
             });
         }
         if crate::request_log::retention::check_patterns(&self.redaction.extra_patterns, limits)
-            .is_err() {
+            .is_err()
+        {
             return Err(SettingsError {
                 path: "redaction.extra_patterns",
                 reason: "too many patterns, a pattern too long, or one that does not compile within the size limit",

@@ -14,14 +14,17 @@ use litellm_app::admin::types::{OrgPatch, OrgRow};
 use litellm_domain::ids::OrgId;
 use litellm_domain::limits::LimitPolicy;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::etag::with_etag;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
 use super::identity::present;
 use super::paging::{decode_cursor, encode_cursor, paged};
-use super::{LimitPolicyBody, created, ok, parsed, path_id, tenancy_error};
+use super::{
+    LimitPolicyBody, count, created, id_reply, ok, page_reply, parsed, path_id, shape,
+    tenancy_error, version_reply,
+};
 use crate::session::PublicEdge;
 
 pub fn router<Au, T>(auth: Au, service: Arc<T>, edge: PublicEdge) -> Router
@@ -52,13 +55,13 @@ where
 }
 
 fn org_json(row: &OrgRow) -> Value {
-    json!({
-        "id": row.id,
-        "name": row.name,
-        "version": row.version,
-        "allowed_models": row.allowed_models,
-        "end_user_auto_create": row.end_user_auto_create,
-        "end_user_cap": row.end_user_cap,
+    shape(&OrgView {
+        id: row.id.to_string(),
+        name: row.name.clone(),
+        version: row.version,
+        allowed_models: row.allowed_models.clone(),
+        end_user_auto_create: row.end_user_auto_create,
+        end_user_cap: row.end_user_cap,
     })
 }
 
@@ -82,15 +85,16 @@ async fn list<Au: AdminAuthority, T: TenancyFlows>(
         .await
         .map_err(tenancy_error)?;
     let (rows, next_cursor) = paged(rows, page.limit, |o| encode_cursor(&(), &o.id.to_string()));
-    Ok(ok(&json!({
-        "items": rows.iter().map(org_json).collect::<Vec<_>>(),
-        "next_cursor": next_cursor,
-    })))
+    Ok(ok(&page_reply(
+        rows.iter().map(org_json).collect(),
+        next_cursor,
+    )))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = OrgCreateBody)]
+pub(crate) struct CreateBody {
     name: String,
 }
 
@@ -106,7 +110,7 @@ async fn create<Au: AdminAuthority, T: TenancyFlows>(
         .create_org(&caller.actor, body.name)
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 async fn read<Au: AdminAuthority, T: TenancyFlows>(
@@ -122,14 +126,16 @@ async fn read<Au: AdminAuthority, T: TenancyFlows>(
     Ok(with_etag(ok(&org_json(&row)), row.version))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = OrgPatchBody)]
+pub(crate) struct PatchBody {
     name: Option<String>,
     allowed_models: Option<Vec<String>>,
     end_user_auto_create: Option<bool>,
     end_user_cap: Option<i32>,
     #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<Object>)]
     end_user_default_policy: Option<Option<LimitPolicy>>,
 }
 
@@ -155,7 +161,7 @@ async fn update<Au: AdminAuthority, T: TenancyFlows>(
         .update_org(&caller.actor, path_id(&id)?, version, patch)
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn remove<Au: AdminAuthority, T: TenancyFlows>(
@@ -168,10 +174,10 @@ async fn remove<Au: AdminAuthority, T: TenancyFlows>(
         .delete_org(&caller.actor, path_id(&id)?)
         .await
         .map_err(tenancy_error)?;
-    Ok(ok(&json!({
-        "revoked_keys": effects.revoked_keys,
-        "revoked_pending": effects.revoked_pending,
-        "disabled_service_accounts": effects.disabled_service_accounts,
+    Ok(ok(&shape(&OrgDeleteEffects {
+        revoked_keys: count(effects.revoked_keys),
+        revoked_pending: count(effects.revoked_pending),
+        disabled_service_accounts: count(effects.disabled_service_accounts),
     })))
 }
 
@@ -196,5 +202,24 @@ async fn put_policy<Au: AdminAuthority, T: TenancyFlows>(
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
+}
+
+/// An organization as listed and shown; the single read also carries its version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct OrgView {
+    pub id: String,
+    pub name: String,
+    pub version: u64,
+    pub allowed_models: Vec<String>,
+    pub end_user_auto_create: bool,
+    pub end_user_cap: i32,
+}
+
+/// What deleting an organization revoked or disabled.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct OrgDeleteEffects {
+    pub revoked_keys: u64,
+    pub revoked_pending: u64,
+    pub disabled_service_accounts: u64,
 }
