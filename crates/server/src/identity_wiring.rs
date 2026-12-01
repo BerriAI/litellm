@@ -17,6 +17,7 @@ use litellm_api_http::session::PublicEdge;
 use litellm_api_http::ui_config::{FnUiConfig, LoginProviderView, UiConfigView};
 use litellm_app::admin::budgets::BudgetAdmin;
 use litellm_app::admin::key_views::KeyViews;
+use litellm_app::admin::me::MeService;
 use litellm_app::admin::keys::{KeyStores, Keys};
 use litellm_app::admin::settings::SettingsAdmin;
 use litellm_app::admin::tenancy::{Tenancy, TenancyAdmin};
@@ -352,16 +353,25 @@ pub(crate) async fn build(
         "dns_resolver_invalid",
     ))?;
     let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone());
+    let license_api = Arc::new(LicenseApi::new(
+        Arc::clone(&service),
+        Arc::clone(&providers),
+    ));
+    let me_routes = admin::me::profile_router(
+        admin_auth.clone(),
+        Arc::new(MeService::new(
+            PgTenancyRepo::new(parts.pools),
+            Arc::clone(&license_api),
+        )),
+        edge.clone(),
+    );
     let admin = AdminState {
         auth: admin_auth.clone(),
         bootstrap: Arc::new(Bootstrapper::new(
             Arc::clone(parts.authenticator),
             Argon2Hasher::new(),
         )),
-        license: Arc::new(LicenseApi::new(
-            Arc::clone(&service),
-            Arc::clone(&providers),
-        )),
+        license: Arc::clone(&license_api),
         providers,
         scim: Arc::clone(&scim),
         domains: Arc::new(EmailDomains::new(
@@ -526,6 +536,7 @@ pub(crate) async fn build(
         edge,
     }))
     .merge(admin::router(admin))
+    .merge(me_routes)
     .merge(playground_routes)
     .merge(settings_routes)
     .merge(budget_routes)

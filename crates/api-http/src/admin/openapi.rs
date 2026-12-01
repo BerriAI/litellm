@@ -159,6 +159,12 @@ pub struct MeReply {
     pub user_id: Option<String>,
     #[schema(value_type = Vec<Object>)]
     pub grants: Vec<serde_json::Value>,
+    pub permissions: Vec<String>,
+    pub features: std::collections::BTreeMap<String, bool>,
+    pub orgs: Vec<String>,
+    pub teams: Vec<String>,
+    #[schema(value_type = Vec<Object>)]
+    pub roles: Vec<serde_json::Value>,
 }
 
 #[derive(OpenApi)]
