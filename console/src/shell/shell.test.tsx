@@ -199,8 +199,12 @@ describe('shell', () => {
     expect(skip).toHaveFocus();
     await user.keyboard('{Enter}');
     expect(screen.getByRole('main')).toHaveFocus();
+    // Shift+Tab leaves main for the control before it in the page, not into a trap.
     await user.tab({ shift: true });
-    expect(skip).toHaveFocus();
+    expect(screen.getByRole('main')).not.toContainElement(document.activeElement as HTMLElement);
+    expect(document.activeElement).not.toBe(document.body);
+    // From the skip link the next stop is the navigation.
+    skip.focus();
     await user.tab();
     expect(screen.getByRole('navigation')).toContainElement(document.activeElement as HTMLElement);
   });

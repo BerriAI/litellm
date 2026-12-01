@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
@@ -19,6 +20,7 @@ const NETWORK_VAR: &str = "LITELLM_TEST_NETWORK";
 const STDERR_LIMIT: usize = 4_000;
 
 static INSTALLED: Mutex<bool> = Mutex::new(false);
+static REPORTS: AtomicU64 = AtomicU64::new(0);
 
 /// `console/`: the only directory packages are installed into.
 pub fn console_dir() -> PathBuf {
@@ -123,9 +125,19 @@ pub struct VitestReport {
 
 /// Runs `vitest run <filter>` in `console/` with `env` as its whole environment (plus `PATH`).
 pub fn run_vitest(filter: &str, env: &[(&str, &str)]) -> Result<VitestReport, SupportError> {
+    // vitest 5 writes the JSON report to a file, not to stdout: the file lives under `dist/`.
+    let out_dir = workspace_root().join("dist/console_vitest");
+    std::fs::create_dir_all(&out_dir)?;
+    let out_file = out_dir.join(format!(
+        "{}-{}.json",
+        std::process::id(),
+        REPORTS.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut command = Command::new(console_dir().join("node_modules/.bin/vitest"));
     command
-        .args(["run", "--reporter=json", filter])
+        .args(["run", "--reporter=json"])
+        .arg(format!("--outputFile.json={}", out_file.display()))
+        .arg(filter)
         .current_dir(console_dir())
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -134,14 +146,14 @@ pub fn run_vitest(filter: &str, env: &[(&str, &str)]) -> Result<VitestReport, Su
         command.env(name, value);
     }
     let output = command.output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let json_start = stdout.find('{').ok_or_else(|| {
+    let text = std::fs::read_to_string(&out_file).map_err(|error| {
         SupportError::Command(format!(
-            "vitest printed no report: {}",
+            "vitest wrote no report ({error}): {}",
             truncated(&output.stderr)
         ))
     })?;
-    let report: Value = serde_json::from_str(stdout.get(json_start..).unwrap_or_default())?;
+    std::fs::remove_file(&out_file)?;
+    let report: Value = serde_json::from_str(&text)?;
     let count = |field: &str| {
         report
             .get(field)

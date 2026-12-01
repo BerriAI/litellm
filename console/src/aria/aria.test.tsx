@@ -135,6 +135,7 @@ async function ask(user: ReturnType<typeof userEvent.setup>, text: string) {
 
 const invitation = (seed: Seed) => ({
   org_id: seed.org_admin.org_id,
+  team_id: seed.org_admin.team_id,
   email: 'invited-by-aria@example.test',
   role: 'member',
 });
@@ -197,6 +198,8 @@ describe('aria', () => {
   });
 
   it('confirm_executes_exactly_one_admin_call_with_session_and_csrf', async () => {
+    // The gateway under test has no invitation mail transport: the call is authorized and audited
+    // once, then answers 503 because the link cannot be delivered. The one call is what is checked.
     const user = await start('org_admin', true);
     model.call('create_invitation', invitation(gateway));
     model.say('Invited.');
