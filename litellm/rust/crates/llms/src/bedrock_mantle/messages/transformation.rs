@@ -806,6 +806,14 @@ impl MessagesAuth for BedrockMantleMessagesConfig {
 }
 
 impl MessagesDialect for BedrockMantleMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,

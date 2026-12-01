@@ -29,7 +29,6 @@ use litellm_env::Lookup;
 use litellm_host::interceptors::{Interceptors, ProviderIdentity, RequestContext, WireRequest};
 use litellm_http::request::without_headers;
 use litellm_inference::context::CallContext;
-use litellm_llms::anthropic::messages::thinking::without_dropped_thinking;
 use litellm_llms::anthropic::messages::transformation::is_claude_model;
 use litellm_llms::base_llm::{
     auth::{
@@ -358,6 +357,7 @@ fn effective_request(
         without_dropped_keys(
             shaped,
             &top_level_paths(&shaping.settings.additional_drop_params),
+            provider,
             context,
         )?,
         provider,
@@ -472,13 +472,14 @@ fn without_additional_drop_params(
 fn without_dropped_keys(
     request: MessagesRequest,
     keys: &[String],
+    provider: MessagesProvider,
     context: &MessagesTransformContext,
 ) -> Result<MessagesRequest, Error> {
     let drops_sent_thinking =
         request.params.thinking.is_some() && keys.iter().any(|key| key == "thinking");
     let trimmed = without_additional_drop_params(request, keys)?;
     Ok(if drops_sent_thinking {
-        without_dropped_thinking(trimmed, &context.thinking)
+        provider.config().without_dropped_thinking(trimmed, context)
     } else {
         trimmed
     })
