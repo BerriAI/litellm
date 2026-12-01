@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from prisma import Json
 
 from litellm.proxy.utils import hash_token
 
@@ -85,18 +86,74 @@ async def test_bulk_generate_replaces_a_blocked_or_expired_key(dead_key_fields, 
     owner = actors.keys[Actor.OWNER].user_id
     admin = actors.keys[Actor.PROXY_ADMIN].cleartext
     await create_scratch_team(db, team_id, organization_id=actors.org_a_id, member_user_ids=[owner])
-    dead_key = await create_scratch_key(gateway_client, admin, team_id, user_id=owner, team_id=team_id)
+    alias = f"{team_id}-{owner}"
+    dead_key = await create_scratch_key(
+        gateway_client, admin, team_id, user_id=owner, team_id=team_id, key_alias=alias
+    )
     await db.db.litellm_verificationtoken.update(where={"token": hash_token(dead_key)}, data=dead_key_fields)
 
     resp = await gateway_client.post(
         "/team/key/bulk_generate",
         headers=_as(actors, Actor.PROXY_ADMIN),
-        json={"team_id": team_id, "user_ids": [owner]},
+        json={"team_id": team_id, "user_ids": [owner], "key_alias_template": f"{team_id}-{{user_id}}"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["failed_members"] == [], resp.text
+    assert [(created["user_id"], created["key_alias"]) for created in resp.json()["created_keys"]] == [
+        (owner, alias)
+    ], resp.text
+    assert resp.json()["skipped_members"] == [], resp.text
+    dead_row = await db.db.litellm_verificationtoken.find_unique(where={"token": hash_token(dead_key)})
+    assert dead_row is not None, "the replaced key must stay in the database"
+    assert dead_row.key_alias != alias, "the replaced key must give up the alias its replacement now carries"
+
+
+async def test_bulk_generate_treats_an_empty_user_ids_as_every_member_without_a_key(
+    gateway_client, db, resources, actors
+):
+    team_id = resources.prefix
+    owner = actors.keys[Actor.OWNER].user_id
+    await create_scratch_team(db, team_id, organization_id=actors.org_a_id, member_user_ids=[owner])
+
+    resp = await gateway_client.post(
+        "/team/key/bulk_generate",
+        headers=_as(actors, Actor.PROXY_ADMIN),
+        json={"team_id": team_id, "all_members_without_key": True, "user_ids": []},
     )
 
     assert resp.status_code == 200, resp.text
     assert [created["user_id"] for created in resp.json()["created_keys"]] == [owner], resp.text
-    assert resp.json()["skipped_members"] == [], resp.text
+    assert await _team_key_owners(db, team_id) == [owner]
+
+
+async def test_bulk_generate_reports_a_member_who_has_no_user_id(gateway_client, db, resources, actors):
+    team_id = resources.prefix
+    owner = actors.keys[Actor.OWNER].user_id
+    email_only = f"{team_id}@example.com"
+    await create_scratch_team(db, team_id, organization_id=actors.org_a_id, member_user_ids=[owner])
+    await db.db.litellm_teamtable.update(
+        where={"team_id": team_id},
+        data={
+            "members_with_roles": Json(
+                [{"user_id": owner, "role": "user"}, {"user_email": email_only, "role": "user"}]
+            )
+        },
+    )
+
+    resp = await gateway_client.post(
+        "/team/key/bulk_generate",
+        headers=_as(actors, Actor.PROXY_ADMIN),
+        json={"team_id": team_id, "all_members_without_key": True},
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["total_requested"] == 2, resp.text
+    assert [created["user_id"] for created in body["created_keys"]] == [owner], resp.text
+    assert [(failed["user_id"], failed["user_email"]) for failed in body["failed_members"]] == [
+        (None, email_only)
+    ], resp.text
 
 
 async def test_bulk_generate_reports_a_non_member_and_still_serves_the_members(gateway_client, db, resources, actors):
@@ -116,7 +173,7 @@ async def test_bulk_generate_reports_a_non_member_and_still_serves_the_members(g
     assert body["total_requested"] == 2, resp.text
     assert [created["user_id"] for created in body["created_keys"]] == [owner], resp.text
     assert body["failed_members"] == [
-        {"user_id": outsider, "failed_reason": f"User is not a member of team {team_id}"}
+        {"user_id": outsider, "user_email": None, "failed_reason": f"User is not a member of team {team_id}"}
     ], resp.text
     assert await _team_key_owners(db, team_id) == [owner]
 
