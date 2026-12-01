@@ -71,20 +71,15 @@ def request_ai_tool_id(proxy_request: object) -> str | None:
     return ai_tool_id(user_agent) if isinstance(user_agent, str) else None
 
 
-async def record_ai_tool_spend(
-    prisma: "PrismaClient | None", team_id: str | None, user_id: str | None, spend: float, kwargs: Mapping[str, object]
-) -> None:
-    if spend <= 0:
-        return
-    if prisma is None or not team_id or not user_id:
-        return
+def spend_ai_tool_id(kwargs: Mapping[str, object]) -> str | None:
     try:
-        params: Final = _OBJECT_MAPPING.validate_python(kwargs.get("litellm_params"))
+        params: Final = _OBJECT_MAPPING.validate_python(kwargs.get("litellm_params", {}))
     except ValidationError:
-        return
-    tool_id: Final = params.get("ai_tool_id") or request_ai_tool_id(params.get("proxy_server_request"))
+        return None
+    tool_id: Final = params.get("ai_tool_id")
     if isinstance(tool_id, str):
-        await AIToolBudgetStore(prisma).record(team_id, user_id, tool_id, spend)
+        return tool_id
+    return request_ai_tool_id(params.get("proxy_server_request") or kwargs.get("proxy_server_request"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,15 +132,3 @@ class AIToolBudgetStore:
                 entity_type="team_member_ai_tool",
                 entity_id=tool_id,
             )
-
-    async def record(self, team_id: str, user_id: str, tool_id: str, spend: float) -> None:
-        await self.prisma.writer_db.execute_raw(
-            'INSERT INTO "LiteLLM_TeamMemberAIToolSpend" AS tool (team_id, user_id, tool_id, spend) '
-            'SELECT team_id, user_id, $3, $4::double precision FROM "LiteLLM_TeamMembership" '
-            "WHERE team_id = $1 AND user_id = $2 "
-            "ON CONFLICT (team_id, user_id, tool_id) DO UPDATE SET spend = tool.spend + EXCLUDED.spend",
-            team_id,
-            user_id,
-            tool_id,
-            spend,
-        )

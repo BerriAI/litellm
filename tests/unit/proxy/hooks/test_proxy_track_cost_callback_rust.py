@@ -17,8 +17,10 @@ from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.litellm_core_utils.llm_cost_calc.finalization import FinalizedCost, finalize_cost
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.hooks.rust_spend_logger import (
     _SPEND_LOG_CALL,  # pyright: ignore[reportPrivateUsage]  # the host reads the call it serves from here
     SpendLogHost,
@@ -34,6 +36,7 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
 from litellm.proxy.spend_tracking.native_budgets import reservation_inputs
 from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spend_log_success_input
 from litellm.proxy.utils import BilledFailedAttempt, PrismaClient
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendLogWriter, SpendCounters
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
@@ -547,6 +550,30 @@ async def test_a_billed_failure_row_raises_the_spend_counters_through_the_proxy(
 
     assert len(await proxy.rows()) == 1
     assert ps.spend_counter_store.handle.get_local("spend:user:user-1") == 2.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rust_logger", [False, True], ids=["python", "rust"])
+async def test_a_billed_failure_enqueues_spend_for_the_callers_ai_tool(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch, rust_logger: bool
+) -> None:
+    writer: Final = DBSpendUpdateWriter()
+    monkeypatch.setattr(ps.proxy_logging_obj, "db_spend_update_writer", writer)
+    request: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "metadata": {},
+        "response_cost": 0.25,
+        "combined_usage_object": litellm.Usage(),
+        "proxy_server_request": {"headers": {"user-agent": "Claude-Code/2.1"}},
+    }
+    error: Final = ValueError("the stream broke")
+    if rust_logger:
+        await bill_failure_in_rust(_auth(), error, request)
+    else:
+        await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(request, error, _auth())
+    await drain_logging_tasks()
+    updates: Final = await writer.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+    assert updates.get("ai_tool_list_transactions") == {'["team-1","user-1","claude-code"]': 0.25}
 
 
 def _attempt(outcome: Outcome, metadata: Mapping[str, object]) -> HookArgs:

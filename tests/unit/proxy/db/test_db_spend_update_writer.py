@@ -4101,6 +4101,29 @@ async def test_failed_window_spend_commit_from_redis_is_restored_to_redis():
 
 
 @pytest.mark.parametrize(("failure", "safe_to_resend"), _REQUEUE_SAFETY_CASES)
+def test_redis_recovery_keeps_ai_tool_increments_when_an_earlier_table_fails(
+    failure: Exception, safe_to_resend: bool
+) -> None:
+    tool_key: Final = '["team-1","user-1","cursor"]'
+    buffered: Final = SpendUpdateQueue().get_aggregated_db_spend_update_transactions(
+        [
+            SpendUpdateQueueItem(
+                entity_type=Litellm_EntityType.TEAM_MEMBER_AI_TOOL, entity_id=tool_key, response_cost=0.25
+            )
+        ]
+    )
+    merged: Final = RedisUpdateBuffer._combine_list_of_transactions([buffered])
+    remaining: Final = _spend_tables_left_to_send(merged, (), failure)
+    assert remaining is not None
+    assert remaining.get("ai_tool_list_transactions") == {tool_key: 0.25}
+    committed: Final = _SPEND_TABLE_COMMIT_ORDER[: _SPEND_TABLE_COMMIT_ORDER.index("ai_tool_list_transactions")]
+    inflight: Final = _spend_tables_left_to_send(merged, committed, failure)
+    assert (None if inflight is None else inflight.get("ai_tool_list_transactions")) == (
+        {tool_key: 0.25} if safe_to_resend else None
+    )
+
+
+@pytest.mark.parametrize(("failure", "safe_to_resend"), _REQUEUE_SAFETY_CASES)
 @pytest.mark.asyncio
 async def test_failed_per_entity_increment_from_redis_restores_only_what_may_still_be_sent(
     failure: Exception, safe_to_resend: bool
@@ -4355,6 +4378,7 @@ async def test_commit_spend_updates_to_db_reports_each_completed_table():
         call("user_list_transactions"),
         call("end_user_list_transactions"),
         call("team_member_list_transactions"),
+        call("ai_tool_list_transactions"),
         call("key_list_transactions"),
         call("project_list_transactions"),
         call("tag_list_transactions"),

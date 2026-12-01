@@ -1,3 +1,5 @@
+SET LOCAL lock_timeout = '10s';
+
 CREATE TABLE IF NOT EXISTS "LiteLLM_TeamMemberAIToolSpend" (
     "team_id" TEXT NOT NULL,
     "user_id" TEXT NOT NULL,

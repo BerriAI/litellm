@@ -17525,6 +17525,7 @@
       "save": "保存",
       "saveFor": "保存 {{tool}} 的限额",
       "saved": "已保存 AI 工具预算",
+      "saveError": "无法保存 AI 工具预算。请重试。",
       "other": "其他已观测到的用户代理",
       "loadError": "无法加载 AI 工具预算。",
       "loading": "正在加载 AI 工具预算…"

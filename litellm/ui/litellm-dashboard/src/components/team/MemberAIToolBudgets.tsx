@@ -7,7 +7,7 @@ import { MoneyCell } from "@/components/shared/table_cells";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { $api, fetchClient } from "@/lib/http/api";
+import { $api, backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 
@@ -84,11 +84,13 @@ export function MemberAIToolBudgets({
   const params = { path: { team_id: teamId, user_id: userId } };
   const budgets = $api.useQuery("get", path, { params });
   const update = useMutation({
-    mutationFn: (body: components["schemas"]["AIToolBudgetUpdate"]) => fetchClient.PUT(path, { params, body }),
+    mutationFn: (body: components["schemas"]["AIToolBudgetUpdate"]) =>
+      backgroundFetchClient.PUT(path, { params, body }),
     onSuccess: async () => {
       await budgets.refetch();
       toast.success(t("teams.aiToolBudgets.saved"));
     },
+    onError: () => toast.error(t("teams.aiToolBudgets.saveError")),
   });
   const byId = new Map(budgets.data?.map((budget) => [budget.tool_id, budget]));
   const others = budgets.data?.filter((budget) => budget.tool_id.startsWith("user-agent:")) ?? [];

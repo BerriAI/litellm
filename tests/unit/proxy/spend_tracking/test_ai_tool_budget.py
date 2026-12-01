@@ -1,10 +1,21 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from litellm import BudgetExceededError
-from litellm.proxy.spend_tracking.ai_tool_budget import AIToolBudgetStore, ai_tool_id
+from litellm.proxy.management_endpoints.team_endpoints import AIToolBudgetUpdate
+from litellm.proxy.spend_tracking.ai_tool_budget import AIToolBudget, AIToolBudgetStore, ai_tool_id
 from litellm.proxy.utils import PrismaClient
+
+
+@pytest.mark.parametrize(
+    "budget",
+    [AIToolBudget(tool_id="cursor", spend=0.5, max_budget=1.0), AIToolBudgetUpdate(tool_id="cursor", max_budget=1.0)],
+)
+def test_validated_ai_tool_budgets_cannot_be_mutated(budget: AIToolBudget | AIToolBudgetUpdate) -> None:
+    with pytest.raises(ValidationError, match="Instance is frozen"):
+        setattr(budget, "max_budget", -1.0)
 
 
 @pytest.mark.parametrize(

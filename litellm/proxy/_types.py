@@ -5700,6 +5700,7 @@ class DBSpendUpdateTransactions(TypedDict):
     key_list_transactions: dict[str, float] | None
     team_list_transactions: dict[str, float] | None
     team_member_list_transactions: dict[str, float] | None
+    ai_tool_list_transactions: ReadOnly[NotRequired[dict[str, float] | None]]  # mutable-ok: aggregated like siblings
     org_list_transactions: dict[str, float] | None
     org_member_list_transactions: ReadOnly[dict[str, float] | None]
     project_list_transactions: ReadOnly[dict[str, float] | None]

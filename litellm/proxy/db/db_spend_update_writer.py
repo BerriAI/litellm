@@ -85,6 +85,7 @@ from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, u
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.route_llm_request import spend_endpoint
+from litellm.proxy.spend_tracking.ai_tool_budget import spend_ai_tool_id
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
@@ -417,6 +418,7 @@ _SpendTableName = Literal[
     "key_list_transactions",
     "team_list_transactions",
     "team_member_list_transactions",
+    "ai_tool_list_transactions",
     "org_list_transactions",
     "org_member_list_transactions",
     "project_list_transactions",
@@ -434,6 +436,7 @@ _SPEND_TABLE_COMMIT_ORDER: Final[tuple[_SpendTableName, ...]] = (
     "user_list_transactions",
     "end_user_list_transactions",
     "team_member_list_transactions",
+    "ai_tool_list_transactions",
     "key_list_transactions",
     "project_list_transactions",
     "tag_list_transactions",
@@ -750,6 +753,25 @@ SET spend = "LiteLLM_TeamMembership".spend + EXCLUDED.spend,
     total_spend = GREATEST("LiteLLM_TeamMembership".total_spend, "LiteLLM_TeamMembership".spend) + EXCLUDED.total_spend
 """
 
+_AI_TOOL_SPEND_SQL: Final = """
+INSERT INTO "LiteLLM_TeamMemberAIToolSpend" AS tool (team_id, user_id, tool_id, spend)
+SELECT charge.team_id, charge.user_id, charge.tool_id, charge.spend
+FROM jsonb_to_recordset($1::jsonb) AS charge(team_id text, user_id text, tool_id text, spend float8)
+JOIN "LiteLLM_TeamMembership" AS member USING (team_id, user_id)
+ORDER BY charge.team_id, charge.user_id, charge.tool_id
+ON CONFLICT (team_id, user_id, tool_id) DO UPDATE SET spend = tool.spend + EXCLUDED.spend
+"""
+_AI_TOOL_SPEND_KEY: Final = TypeAdapter(tuple[str, str, str])
+
+
+async def _write_ai_tool_spend(transaction: _SpendTransaction, updates: Mapping[str, float]) -> None:
+    keyed_costs: Final = ((_AI_TOOL_SPEND_KEY.validate_json(key), cost) for key, cost in updates.items())
+    rows: Final = tuple(
+        {"team_id": team_id, "user_id": user_id, "tool_id": tool_id, "spend": cost}
+        for (team_id, user_id, tool_id), cost in keyed_costs
+    )
+    _ = await transaction.execute_raw(_AI_TOOL_SPEND_SQL, json.dumps(rows))
+
 
 def _org_members_in_key_order(spend_by_member_key: Mapping[str, float]) -> tuple[tuple[tuple[str, str], float], ...]:
     """Sorted by the decoded (organization_id, user_id), the order every other writer locks these rows in, since
@@ -1029,6 +1051,8 @@ class DBSpendUpdateWriter:
             ):
                 return False
 
+            await self._enqueue_ai_tool_spend(prisma_client, team_id, user_id, billable_cost, request_fields)
+
             # The auto-router router-day rollup is an aggregate like the daily spend tables, so it is
             # written whether or not per-request spend logs are kept; per-session rows are not.
             await self._enqueue_autorouter_turn_transaction(
@@ -1105,6 +1129,7 @@ class DBSpendUpdateWriter:
         spend_logs_kept: bool,
         claimed: bool,
     ) -> None:
+        await self._enqueue_ai_tool_spend(prisma_client, team_id, payload["user"], billable_cost, kwargs)
         if claimed and prisma_client is not None:
             await _track_guardrail_usage_of_cost_row(payload, prisma_client, not spend_logs_kept)
         await self._enqueue_autorouter_turn_transaction(
@@ -1122,6 +1147,31 @@ class DBSpendUpdateWriter:
         self._enqueue_tool_registry_upsert(  # pyright: ignore[reportUnknownMemberType]  # the step takes the untyped kwargs dict
             kwargs=dict(kwargs), completion_response=completion_response, hashed_token=hashed_token, team_id=team_id
         )
+
+    async def _enqueue_ai_tool_spend(
+        self,
+        prisma_client: PrismaClient | None,
+        team_id: str | None,
+        user_id: str | None,
+        spend: float | None,
+        kwargs: Mapping[str, object],
+    ) -> None:
+        if prisma_client is None or not team_id or not user_id:
+            return
+        if spend is None or spend <= 0:
+            return
+        try:
+            tool_id: Final = spend_ai_tool_id(kwargs)
+            if tool_id is not None:
+                await self.spend_update_queue.add_update(
+                    SpendUpdateQueueItem(
+                        entity_type=Litellm_EntityType.TEAM_MEMBER_AI_TOOL,
+                        entity_id=_AI_TOOL_SPEND_KEY.dump_json((team_id, user_id, tool_id)).decode(),
+                        response_cost=spend,
+                    )
+                )
+        except Exception:  # noqa: BLE001  # tool attribution must not interrupt request accounting or alerts
+            verbose_proxy_logger.exception("Failed to enqueue AI tool spend")
 
     async def _record_session_spend(
         self, api_key: str | None, spend: float, request_fields: Mapping[str, object]
@@ -2360,12 +2410,24 @@ class DBSpendUpdateWriter:
         db_spend_update_transactions: Final = (
             await self.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
         )
-        await self._commit_spend_updates_to_db(
-            prisma_client=prisma_client,
-            n_retry_times=n_retry_times,
-            proxy_logging_obj=proxy_logging_obj,
-            db_spend_update_transactions=db_spend_update_transactions,
-        )
+        committed: Final[list[_SpendTableName]] = []  # mutable-ok: the commit callback appends completed tables
+        try:
+            await self._commit_spend_updates_to_db(
+                prisma_client=prisma_client,
+                n_retry_times=n_retry_times,
+                proxy_logging_obj=proxy_logging_obj,
+                db_spend_update_transactions=db_spend_update_transactions,
+                on_table_committed=committed.append,
+            )
+        except Exception as error:  # noqa: BLE001  # requeue only tool spend known not to have committed
+            remaining: Final = _spend_tables_left_to_send(db_spend_update_transactions, committed, error)
+            for key, spend in ((remaining or {}).get("ai_tool_list_transactions") or {}).items():
+                await self.spend_update_queue.add_update(
+                    SpendUpdateQueueItem(
+                        entity_type=Litellm_EntityType.TEAM_MEMBER_AI_TOOL, entity_id=key, response_cost=spend
+                    )
+                )
+            raise
 
         ################## Daily Spend Update Transactions ##################
         # Aggregate all in memory daily spend transactions and commit to db
@@ -2877,6 +2939,23 @@ class DBSpendUpdateWriter:
                             )
         elif on_table_committed is not None:
             on_table_committed("team_member_list_transactions")
+
+        ai_tools: Final = db_spend_update_transactions.get("ai_tool_list_transactions")
+        if ai_tools:
+            for attempt in range(n_retry_times + 1):
+                started = time.time()
+                try:
+                    async with _spend_update_tx(
+                        prisma_client, "LiteLLM_TeamMemberAIToolSpend", outer_transaction=outer_transaction
+                    ) as transaction:
+                        await _write_ai_tool_spend(transaction, ai_tools)
+                    break
+                except Exception as error:
+                    if outer_transaction is not None:
+                        raise
+                    await self.handle_spend_update_failure(error, attempt, n_retry_times, started, proxy_logging_obj)
+        if on_table_committed is not None:
+            on_table_committed("ai_tool_list_transactions")
 
         ### UPDATE KEY TABLE ###
         key_list_transactions: Final = db_spend_update_transactions["key_list_transactions"]

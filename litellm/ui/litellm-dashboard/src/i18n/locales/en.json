@@ -17610,6 +17610,7 @@
       "save": "Save",
       "saveFor": "Save {{tool}} limit",
       "saved": "AI tool budget saved",
+      "saveError": "Could not save the AI tool budget. Please try again.",
       "other": "Other observed user agents",
       "loadError": "Could not load AI tool budgets.",
       "loading": "Loading AI tool budgets…"

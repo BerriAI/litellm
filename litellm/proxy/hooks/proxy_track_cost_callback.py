@@ -50,7 +50,6 @@ from litellm.proxy.db.db_spend_update_writer import (
 from litellm.proxy.hooks.search_free_tier import apply_search_free_tier
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, metadata_variable_name_for_request
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.spend_tracking.ai_tool_budget import record_ai_tool_spend
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, warm_committed_counter_keys
 from litellm.proxy.spend_tracking.customer_cost_margin import (
     apply_callback_customer_cost_margin,
@@ -1019,7 +1018,6 @@ class _ProxyDBLogger(CustomLogger):
     ) -> None:
         from litellm.proxy.proxy_server import (
             increment_spend_counters,
-            prisma_client,
             proxy_logging_obj,
             update_cache,
         )
@@ -1146,11 +1144,6 @@ class _ProxyDBLogger(CustomLogger):
                     )
                     if charged_cost is None:
                         return
-
-                    callback_fields: Final = cast(object, kwargs)  # cast-ok: legacy callback is untyped
-                    await record_ai_tool_spend(
-                        prisma_client, team_id, user_id, charged_cost, _str_keyed_fields(callback_fields)
-                    )
 
                     # update cache (fire-and-forget for backward compat:
                     # cached object fields, soft budget alerts, etc.)
