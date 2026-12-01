@@ -9,6 +9,7 @@ from litellm.cost_calculator import cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, priced_now, publish, write
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
 from litellm.types.utils import Usage
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
@@ -115,6 +116,30 @@ def test_a_call_given_its_own_billing_time_is_priced_at_that_time_not_the_pinned
         )
 
     assert prompt + completion == _REGULAR
+
+
+def test_a_request_price_override_keeps_the_deployment_rates_it_does_not_set_on_their_schedule() -> None:
+    deployment_id: Final = "lit-table-deployment"
+    publish(
+        {
+            **litellm.model_cost,
+            deployment_id: {
+                **_row(1.0),
+                "cache_read_input_token_cost": 0.25,
+                "scheduled_pricing": [{"effective_at": "2026-12-01", "cache_read_input_token_cost": 0.5}],
+            },
+        }
+    )
+    call: Final = {"metadata": {"model_info": {"id": deployment_id}}, "input_cost_per_token": 3.0}
+
+    with pinned_billing_time(_SWITCH - timedelta(hours=1)):
+        before: Final = per_call_model_info(_MODEL, "openai", call, "chat")
+    with pinned_billing_time(_SWITCH + timedelta(hours=1)):
+        after: Final = per_call_model_info(_MODEL, "openai", call, "chat")
+
+    assert before is not None and after is not None
+    assert (before["input_cost_per_token"], before["cache_read_input_token_cost"]) == (3.0, 0.25)
+    assert (after["input_cost_per_token"], after["cache_read_input_token_cost"]) == (3.0, 0.5)
 
 
 def test_a_price_read_before_the_switch_is_not_served_after_it() -> None:
